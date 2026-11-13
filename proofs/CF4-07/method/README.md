@@ -13,6 +13,7 @@ Run Python with `-I`.
 - `fnr.py`: brace-matched function spans, to size a function in a mixed module.
 - `enginetests.py`: the probe that sorts cf-engine's test files into reader-only, board-rule-on-the-old-fake,
   and no-window piles (token regexes are generous: the reader pile is an upper bound).
+- `plants.py <repo>`: sorts the 9,457 plants in `tests/plants` by what they edit and the files by what they run (`-p` crates), with the same module rules as the carry table.
 - `assemble.py` → `rows.json`, the carry table: for each crate it asserts kept + cut + left = census.
   The cut figures for cf-proto, cf-engine (mixed modules), cf-panes (pty.rs, pane_handlers.rs), cf-daemon,
   `cf` and app/src-tauri are estimates, marked [inf] in the answer.

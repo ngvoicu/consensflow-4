@@ -28,10 +28,10 @@ kept,left=split('crates/cf-harness',H_L,depth=2)
 add('cf-harness','carried, cut (77% cut)',kept,left,Z,'kept: admin, detect, seams, models, paths, specmint, one_shot, private_bundle, launch_files, role, computer_use, msp, setup; cut: records, adapters, trust/dialog/input_box/pane/compacting, `contract.rs`',crate='crates/cf-harness')
 ec=whole('crates/cf-engine'); E_R_CODE=7848; E_R_TESTS=26210+5559
 add('cf-engine','carried, cut',[ec[0]-E_R_CODE,ec[1]-E_R_TESTS],[E_R_CODE,E_R_TESTS],Z,'cut: the reader half (Q2); of the kept tests 5,950 run as they are, 54,220 are carried as specifications to rewrite onto a new fake [probe: test functions classified by tokens]',crate='crates/cf-engine')
-P_L=[r'arbiter',r'screen',r'pty/turn',r'background',r'tcc',r'privacy',r'alerts',r'cygwin',r'pty/holding',r'@examples',r'@tests/headless']
+P_L=[r'arbiter',r'screen',r'pty/turn',r'pty/keys',r'background',r'tcc',r'privacy',r'alerts',r'cygwin',r'pty/holding',r'@examples',r'@tests/headless']
 kept,left=split('crates/cf-panes',P_L,depth=2)
 add('cf-panes','carried, cut',[kept[0]-435,kept[1]],[left[0]+435,left[1]],Z,'cut: arbiter, screen grid/parser, turn/background (process-table reader, see D2), tcc/privacy/alerts, cygwin, the paste/snapshot/typed/mark handlers in pty.rs and pane_handlers.rs (435 code [inf])',crate='crates/cf-panes')
-w=whole('crates/cf-daemon'); add('cf-daemon','carried, cut',[w[0]-467,w[1]-3845],[467,3845],Z,'cut: `host.rs` (467), tests of host (1,251) and of the Node-order executor (`contract`, 2,594); `seams.rs`, `page/engine.rs`, `page/sessions.rs`, `contract` reworded',crate='crates/cf-daemon')
+w=whole('crates/cf-daemon'); add('cf-daemon','carried, cut',[w[0]-467,w[1]-3845],[467,3845],Z,'cut: `host.rs` (467), tests of host (1,251) and of the Node-order executor (`contract`, 2,594). Not cut but rewired: 47 of its files use `cf_engine`, 16 `cf_harness::contract` (`Work`, `Adapter`, `Records`, `Pane`, `PaneHost`, `Launch`…), 9 `cf_harness::testing`, 5 `cf_engine::testing`; it also imports cut modules `records`, `pi::PiAdapter`, `sweep_launches`, `forget_kept`',crate='crates/cf-daemon')
 w=whole('crates/cf'); add('cf','carried, cut',[w[0]-104,w[1]-118],[104,118],Z,'cut: `hook.rs` (99) and the codex-session entry (5)',crate='crates/cf')
 add('cf-codex-session','left (start of CF4-01)',Z,Z,whole('crates/cf-codex-session'),'broker that pairs the Codex terminal app with the app-server',crate='crates/cf-codex-session')
 add('cf-e2e','left',Z,Z,whole('crates/cf-e2e'),'rig of fake terminals; `live/isolation`, `live/login` candidates to lift later',crate='crates/cf-e2e')
@@ -48,7 +48,7 @@ row('app/ui (page: JS 10,918, CSS 1,403, HTML 446)','left (rewritten as a Rust p
 row('app/tests (Playwright, JS)','left',Z,Z,[0,26040],'')
 row('app/scripts','left [not read]',Z,Z,[693,0],'page bundling and Windows page smoke')
 row('app/feeds.json, tauri*.conf.json, brand/','carried as is',[0,0],Z,Z,'not counted (data/config)')
-row('tests/plants (TOML)','carried where it edits kept code (74,076); left where it edits left code (47,463)',[0,74076],Z,[0,47463],'edit-weighted by `file =`; 6,639 more lines are plants whose every run goes through the rig')
+row('tests/plants (TOML, 9,457 plants in 265 files)','carried where it edits kept code (61%); left where it edits left code (39%)',[0,74590],Z,[0,46949],'[inf] lines apportioned by plant count (`plants.py`: 5,798 plants edit only kept code, 3,653 only left code, 6 both, counted kept)')
 row('tests/*.mjs (install, signature, to-site, specs folder, selftests, helpers)','carried as is',[0,4875],Z,Z,'')
 row('tests/*.mjs (pi-extension, pi-message, board-ui, file-drop, windows-smoke-page)','left',Z,Z,[0,2203],'')
 row('tests/fixtures (ledgers 4,650, install 1,959, other 56)','carried (ledger rows feed the ledger-opening probe)',[0,6665],Z,Z,'')
@@ -67,14 +67,18 @@ tc=collections.OrderedDict((k,[0,0]) for k in('kept','cut','left'))
 for r in rows[:20]:
     for k in tc: tc[k][0]+=r[k][0]; tc[k][1]+=r[k][1]
 def f(n): return f"{n:,}"
-out=['| row | verdict | code kept | code cut | code left | tests kept | tests cut | tests left |','|---|---|--:|--:|--:|--:|--:|--:|']
+REW={'cf-engine':54200+20,'cf-daemon':6385,'cf':363}
+REW['cf-engine']=54220
+for r in rows: r['rew']=REW.get(r['name'],0)
+def f(n): return f"{n:,}"
+out=['| row | verdict | code kept | code cut | code left | tests kept | (of which on a fake or contract to rewire) | tests cut | tests left |','|---|---|--:|--:|--:|--:|--:|--:|--:|']
 for r in rows:
-    out.append(f"| {r['name']} | {r['verdict']} | {f(r['kept'][0])} | {f(r['cut'][0])} | {f(r['left'][0])} | {f(r['kept'][1])} | {f(r['cut'][1])} | {f(r['left'][1])} |")
-out.append(f"| **Rust crates and tools, total** | | **{f(tc['kept'][0])}** | **{f(tc['cut'][0])}** | **{f(tc['left'][0])}** | **{f(tc['kept'][1])}** | **{f(tc['cut'][1])}** | **{f(tc['left'][1])}** |")
-out.append(f"| **Everything counted (evals data excluded)** | | | | | | | |")
+    out.append(f"| {r['name']} | {r['verdict']} | {f(r['kept'][0])} | {f(r['cut'][0])} | {f(r['left'][0])} | {f(r['kept'][1])} | {f(r['rew']) if r['rew'] else ''} | {f(r['cut'][1])} | {f(r['left'][1])} |")
+rew_c=sum(r['rew'] for r in rows[:20])
+out.append(f"| **Rust crates and tools, total** | | **{f(tc['kept'][0])}** | **{f(tc['cut'][0])}** | **{f(tc['left'][0])}** | **{f(tc['kept'][1])}** | **{f(rew_c)}** | **{f(tc['cut'][1])}** | **{f(tc['left'][1])}** |")
 ev=[r for r in rows if r['name'].startswith('evals/')][0]
 tt=collections.OrderedDict((k,[tot[k][0]-(ev[k][0]),tot[k][1]]) for k in tot)
-out.append(f"| **all rows without the evals data** | | **{f(tt['kept'][0])}** | **{f(tt['cut'][0])}** | **{f(tt['left'][0])}** | **{f(tt['kept'][1])}** | **{f(tt['cut'][1])}** | **{f(tt['left'][1])}** |")
+out.append(f"| **all rows, evals data left out** | | **{f(tt['kept'][0])}** | **{f(tt['cut'][0])}** | **{f(tt['left'][0])}** | **{f(tt['kept'][1])}** | **{f(rew_c)}** | **{f(tt['cut'][1])}** | **{f(tt['left'][1])}** |")
 open('carry-table.md','w').write('\n'.join(out)+'\n')
 json.dump(rows,open('rows.json','w'))
 print('\n'.join(out)); print(len(rows))
