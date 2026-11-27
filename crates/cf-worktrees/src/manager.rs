@@ -10,6 +10,12 @@ use crate::git::{self, MergeDryRun, WorktreeError};
 pub struct WorktreeManager {
     copies_root: PathBuf,
     global_excludes: Option<PathBuf>,
+    global_git_configs: Vec<PathBuf>,
+}
+
+/// Where a copy's git config sits: beside the copy, like its ignore file.
+fn git_config_path(copy_path: &str) -> PathBuf {
+    PathBuf::from(format!("{copy_path}.gitconfig"))
 }
 
 /// Where a copy's ignore file sits: beside the copy, outside the project and outside the
@@ -23,7 +29,27 @@ impl WorktreeManager {
         Self {
             copies_root: copies_root.into(),
             global_excludes: None,
+            global_git_configs: Vec::new(),
         }
+    }
+
+    /// Names the person's own global git config files (see
+    /// [`users_global_git_configs`](crate::carry::users_global_git_configs)), which every
+    /// copy's git config includes.
+    pub fn with_global_git_configs(mut self, global_git_configs: Vec<PathBuf>) -> Self {
+        self.global_git_configs = global_git_configs;
+        self
+    }
+
+    /// Writes the two files that sit beside a copy: its ignore file and its git config.
+    fn write_git_files(&self, copy_path: &str, carried: &[String]) -> Result<(), WorktreeError> {
+        let excludes = excludes_path(copy_path);
+        carry::write_copy_excludes(&excludes, self.global_excludes.as_deref(), carried)?;
+        carry::write_copy_git_config(
+            &git_config_path(copy_path),
+            &self.global_git_configs,
+            &excludes,
+        )
     }
 
     /// Names the person's own global git ignore file (see
@@ -34,21 +60,19 @@ impl WorktreeManager {
         self
     }
 
-    /// What a program started in this copy adds to its environment so that git there leaves
-    /// the carried files alone. Nothing is written into the project for it, so git started
-    /// without these variables still sees the carried files as untracked.
+    /// What a program started in this copy is handed so that git there leaves the carried
+    /// files alone: one variable naming the copy's git config. Nothing is written into the
+    /// project for it, so git started without it still sees the carried files as untracked.
+    /// How the variable reaches the agent's own commands is the harness adapter's to say: a
+    /// pane's environment is enough for most, and Codex needs its `shell_environment_policy`.
     pub fn pane_git_env(&self, record: &WorktreeRecord) -> Vec<(String, String)> {
         if record.carried_paths.is_empty() {
             return Vec::new();
         }
-        vec![
-            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
-            ("GIT_CONFIG_KEY_0".to_owned(), "core.excludesFile".to_owned()),
-            (
-                "GIT_CONFIG_VALUE_0".to_owned(),
-                excludes_path(&record.path).to_string_lossy().into_owned(),
-            ),
-        ]
+        vec![(
+            "GIT_CONFIG_GLOBAL".to_owned(),
+            git_config_path(&record.path).to_string_lossy().into_owned(),
+        )]
     }
 
     pub fn copies_root(&self) -> &Path {
@@ -90,11 +114,7 @@ impl WorktreeManager {
 
         let carried_paths = carry::copy_carried_paths(project_dir, &copy_path, &carry_candidates)?;
         if !carried_paths.is_empty() {
-            carry::write_copy_excludes(
-                &excludes_path(&copy_str),
-                self.global_excludes.as_deref(),
-                &carried_paths,
-            )?;
+            self.write_git_files(&copy_str, &carried_paths)?;
         }
 
         Ok(WorktreeRecord {
@@ -131,11 +151,7 @@ impl WorktreeManager {
             }
         }
         if !all_carried.is_empty() {
-            carry::write_copy_excludes(
-                &excludes_path(&record.path),
-                self.global_excludes.as_deref(),
-                &all_carried,
-            )?;
+            self.write_git_files(&record.path, &all_carried)?;
         }
         Ok(carried_now)
     }
@@ -302,6 +318,7 @@ impl WorktreeManager {
         carry::remove_carried_paths(copy_path, &record.carried_paths)?;
         git::run_git(project_dir, &["worktree", "remove", &record.path])?;
         let _ = fs::remove_file(excludes_path(&record.path));
+        let _ = fs::remove_file(git_config_path(&record.path));
         let _ = git::run_git(project_dir, &["branch", "-d", &record.branch]);
         Ok(RemoveOutcome::Removed)
     }
@@ -436,7 +453,13 @@ mod tests {
         let own_ignores = tmp.path().join("own-global-ignore");
         fs::write(&own_ignores, ".DS_Store\n").unwrap();
 
-        let mgr = WorktreeManager::new(&copies).with_global_excludes(Some(own_ignores));
+        // The person's own global git config: what it sets must still hold inside the copy.
+        let own_config = tmp.path().join("own-global-gitconfig");
+        fs::write(&own_config, "[user]\n\tname = The Person\n").unwrap();
+
+        let mgr = WorktreeManager::new(&copies)
+            .with_global_excludes(Some(own_ignores))
+            .with_global_git_configs(vec![own_config]);
         let rec = mgr.create_copy(&repo, "demo", "T-8", None).unwrap();
         let copy = Path::new(&rec.path);
         fs::write(copy.join("feature.txt"), "work\n").unwrap();
@@ -454,7 +477,18 @@ mod tests {
             }
             String::from_utf8(add.output().unwrap().stdout).unwrap()
         };
-        let in_a_pane = would_stage(&mgr.pane_git_env(&rec));
+        let pane_env = mgr.pane_git_env(&rec);
+        assert_eq!(pane_env.len(), 1, "one variable, and no name a harness filters: {pane_env:?}");
+        assert_eq!(pane_env[0].0, "GIT_CONFIG_GLOBAL");
+        let mut who = Program::new("git").args(["config", "--get", "user.name"]).cwd(copy);
+        for (name, value) in &pane_env {
+            who = who.env(name, value);
+        }
+        assert_eq!(
+            String::from_utf8(who.output().unwrap().stdout).unwrap().trim(),
+            "The Person"
+        );
+        let in_a_pane = would_stage(&pane_env);
         assert!(in_a_pane.contains("feature.txt"), "{in_a_pane:?}");
         assert!(!in_a_pane.contains(".env.local"), "{in_a_pane:?}");
         assert!(!in_a_pane.contains(".DS_Store"), "{in_a_pane:?}");
@@ -468,6 +502,7 @@ mod tests {
         assert!(!git::is_tracked(&repo, ".env.local"));
         assert_eq!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed);
         assert!(!ignore_file.exists());
+        assert!(!PathBuf::from(format!("{}.gitconfig", rec.path)).exists());
     }
 
     #[test]

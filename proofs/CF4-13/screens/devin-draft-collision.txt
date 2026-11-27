@@ -1,0 +1,9 @@
+--- screen (main buffer; alt screen entered 0x; 1956 of 1956 bytes; cursor row 11 col 61) ---
+05| ⠀⠻⢿⠿⠃⠀⠀⠀⠀
+07|  Pro · 0% remaining (resets in 1d 17h)
+09|  ⏺ …/85fed61a-9942-467e-a8dd-a78009282685/scratchpad/pane-probe/work-devin
+10| ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+11| ❭ my half typed messageRead your board inbox with cf4 inbox.
+12| ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+13| SWE-2.1 Medium · bypass                                                             Press opt+t to cycle thinking levels
+--- end ---

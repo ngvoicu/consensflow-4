@@ -1,0 +1,12 @@
+--- screen (main buffer; alt screen entered 0x; 56363 of 56363 bytes; cursor row 15 col 3) ---
+02|   Muse Code 1.4.25
+04|   Skills: 38 loaded · 1 warning · 10 details hidden (ctrl+o to expand)
+06| ❯ Run this shell command exactly, then reply DONE: sh inbox.sh
+08| ◆ Running your command now.
+10| ◆ Ran command · Run inbox script · ✓ · 0s · ctrl+o
+12| ◆ DONE
+14| ── Voice input (⌥ + v to start) ────────────────────────────────────────────────────────────────────────────────────────
+15| ❯
+16| ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+17|   muse-wonder-1.0 · xhigh · /p/t/c/-/8/s/pane-probe/work-muse · Launch overrides
+--- end ---

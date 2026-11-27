@@ -1,0 +1,12 @@
+--- screen (main buffer; alt screen entered 0x; 40723 of 40723 bytes; cursor row 17 col 3) ---
+05| ⠀⠻⢿⠿⠃⠀⠀⠀⠀
+07|  Pro · 0% remaining (resets in 1d 17h)
+09| ❭ Run this shell command exactly, then reply DONE: sh inbox.sh
+11|  ✓ sh inbox.sh
+13|  DONE
+15|  ⏺ …/85fed61a-9942-467e-a8dd-a78009282685/scratchpad/pane-probe/work-devin
+16| ────────────────────────────────────────────────────────────────────────────────── Run inbox.sh and confirm completion ─
+17| ❭ Ask Devin to build features, fix bugs, or work on your code
+18| ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+19| SWE-2.1 Medium · bypass                                                                  Context: 17k / 262k tokens (6%)
+--- end ---

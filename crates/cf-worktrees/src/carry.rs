@@ -141,6 +141,56 @@ pub fn write_copy_excludes(
     Ok(())
 }
 
+/// Writes one task copy's git config: the person's own global config files, included in the
+/// order git reads them, then the copy's ignore file as `core.excludesFile`. A program started
+/// in the copy is pointed at this file with the one variable `GIT_CONFIG_GLOBAL`, so git there
+/// keeps everything the person set and leaves the carried files alone.
+pub fn write_copy_git_config(
+    config_path: &Path,
+    persons_configs: &[PathBuf],
+    excludes_path: &Path,
+) -> Result<(), WorktreeError> {
+    fn quoted(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+    let mut text = String::new();
+    if !persons_configs.is_empty() {
+        text.push_str("[include]\n");
+        for own in persons_configs {
+            text.push_str(&format!("\tpath = {}\n", quoted(own)));
+        }
+    }
+    text.push_str(&format!("[core]\n\texcludesFile = {}\n", quoted(excludes_path)));
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(config_path, text)?;
+    Ok(())
+}
+
+/// The person's own global git config files, in the order git reads them: the one
+/// `GIT_CONFIG_GLOBAL` names when it is set, otherwise `git/config` in the config folder and
+/// then `.gitconfig` in the home folder, each only when it is there.
+pub fn users_global_git_configs(env: &Env) -> Vec<PathBuf> {
+    if let Some(named) = env.path("GIT_CONFIG_GLOBAL") {
+        return vec![named];
+    }
+    let config_folder = match env.path("XDG_CONFIG_HOME") {
+        Some(config) => Some(config),
+        None => env.user_home().map(|home| home.join(".config")),
+    };
+    let mut found = Vec::new();
+    if let Some(folder) = config_folder {
+        found.push(folder.join("git").join("config"));
+    }
+    if let Some(home) = env.user_home() {
+        found.push(home.join(".gitconfig"));
+    }
+    found.retain(|file| file.is_file());
+    found
+}
+
 /// The person's own global git ignore file, where git itself looks for it in `project_dir`:
 /// `core.excludesFile` when it is set, otherwise git's default place when a file is there.
 /// A copy's ignore file replaces this one for git started in the copy, so its lines are
@@ -287,6 +337,62 @@ mod tests {
             users_global_excludes(&env, &project),
             Some(home.join("my.ignore"))
         );
+    }
+
+    #[test]
+    fn the_persons_global_git_configs_are_found_in_the_order_git_reads_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(home.join(".config").join("git")).unwrap();
+        let env = Env::from_pairs([("HOME", home.clone().into_os_string())]);
+
+        // Neither file is there: nothing to include.
+        assert!(users_global_git_configs(&env).is_empty());
+
+        // Both are there: the config folder's first, the home folder's second.
+        let in_config = home.join(".config").join("git").join("config");
+        let in_home = home.join(".gitconfig");
+        fs::write(&in_config, "").unwrap();
+        fs::write(&in_home, "").unwrap();
+        assert_eq!(
+            users_global_git_configs(&env),
+            vec![in_config.clone(), in_home.clone()]
+        );
+
+        // A file the person named for git stands in for both.
+        let named = tmp.path().join("named.gitconfig");
+        let env = Env::from_pairs([
+            ("HOME", home.into_os_string()),
+            ("GIT_CONFIG_GLOBAL", named.clone().into_os_string()),
+        ]);
+        assert_eq!(users_global_git_configs(&env), vec![named]);
+    }
+
+    #[test]
+    fn a_copys_git_config_includes_the_persons_own_and_names_its_ignore_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let written = tmp.path().join("copies").join("demo").join("T-1.gitconfig");
+        let own = tmp.path().join("own \"quoted\".gitconfig");
+        write_copy_git_config(
+            &written,
+            std::slice::from_ref(&own),
+            &tmp.path().join("T-1.excludes"),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&written).unwrap();
+        assert!(text.starts_with("[include]\n\tpath = \""), "{text}");
+        assert!(text.contains("own \\\"quoted\\\".gitconfig"), "{text}");
+        assert!(text.contains("[core]\n\texcludesFile = \""), "{text}");
+
+        // Git itself reads it: the ignore file is the one it names.
+        let asked = Program::new("git")
+            .args(["config", "--file"])
+            .arg(&written)
+            .args(["--get", "core.excludesFile"])
+            .output()
+            .unwrap();
+        assert!(asked.success());
+        assert!(String::from_utf8_lossy(&asked.stdout).trim().ends_with("T-1.excludes"));
     }
 
     #[test]

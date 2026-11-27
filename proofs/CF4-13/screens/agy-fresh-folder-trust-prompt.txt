@@ -1,0 +1,11 @@
+--- screen (ALTERNATE buffer; alt screen entered 1x; 2041 of 2041 bytes; cursor row 14 col 98) ---
+01| Accessing workspace:
+03| /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-
+04| a78009282685/scratchpad/pane-probe/work-agy
+06| Do you trust the contents of this project?
+08| Antigravity CLI requires permission to read, edit, and execute files here.
+10| > Yes, I trust this folder
+11|   No, exit
+13|   ↑/↓ Navigate · enter Confirm
+14|                                                                                           auto · Gemini 3.8 Flash · high
+--- end ---
