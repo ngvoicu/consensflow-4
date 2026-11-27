@@ -1,0 +1,12 @@
+//! The board's rules: who may do what, when a task changes state, and when a pane may be
+//! told that it has something to read. No terminal, no git and no process is touched here;
+//! the host does those and asks this crate what is allowed.
+
+pub mod board;
+pub mod delivery;
+pub mod text;
+pub mod unsent;
+
+pub use board::{Board, BoardError, Caller};
+pub use delivery::{may_point, Hold, PaneFacts};
+pub use unsent::UnsentInput;

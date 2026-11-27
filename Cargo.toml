@@ -6,7 +6,11 @@ members = [
     "crates/cf-proto",
     "crates/cf-panes",
     "crates/cf-worktrees",
+    "crates/cf-ledger",
+    "crates/cf-engine",
+    "crates/cf-harness",
     "crates/cf-host",
+    "crates/cf4",
 ]
 
 [workspace.package]
@@ -21,14 +25,20 @@ cf-process = { path = "crates/cf-process" }
 cf-proto = { path = "crates/cf-proto" }
 cf-panes = { path = "crates/cf-panes" }
 cf-worktrees = { path = "crates/cf-worktrees" }
+cf-ledger = { path = "crates/cf-ledger" }
+cf-engine = { path = "crates/cf-engine" }
+cf-harness = { path = "crates/cf-harness" }
+cf-host = { path = "crates/cf-host" }
 base64 = "0.22"
 portable-pty = "0.9"
+rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 ts-rs = { version = "12.0.1", features = ["serde-compat"] }
+vt100 = "0.15"
 uuid = { version = "1", default-features = false, features = ["v4"] }
 
 [workspace.lints.rust]

@@ -1,0 +1,218 @@
+//! Pi.
+//!
+//! Pi reports its status itself, takes a message through its own extension API with no key
+//! typed, and adds an MCP server for one session from the same extension.
+
+use crate::{DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, SeatLaunch, StatusSource};
+
+const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
+
+const FLAGS: &[Flag] = &[
+    Flag {
+        flag: "--extension <launch folder>/cf4-door.mjs",
+        why: "the door: hands in the board's one line while Pi is idle, and adds the board's \
+              MCP server for this session",
+    },
+    Flag {
+        flag: "--approve",
+        why: "only in a copy ConsensFlow made of the project: trusts the project's own Pi \
+              files there for this one launch; nothing is saved",
+    },
+    Flag {
+        flag: "--model <model>",
+        why: "only when the seat names a model",
+    },
+    Flag {
+        flag: "PI_PROGRAM_STATUS=1",
+        why: "Pi reports its status without waiting to be asked",
+    },
+    Flag {
+        flag: "CF4_DOOR=<launch folder>/door.txt",
+        why: "tells the door extension which file to hand in",
+    },
+    Flag {
+        flag: "CF4_MCP=<the board's MCP server>",
+        why: "tells the door extension how to start the board's MCP server",
+    },
+];
+
+pub struct Pi;
+
+impl Harness for Pi {
+    fn id(&self) -> &'static str {
+        "pi"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        FLAGS
+    }
+
+    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+        let extension = seat.launch_dir.join("cf4-door.mjs");
+        let door = seat.launch_dir.join("door.txt");
+
+        let mut args = vec![
+            "--extension".to_owned(),
+            extension.to_string_lossy().into_owned(),
+        ];
+        if seat.in_copy {
+            args.push("--approve".to_owned());
+        }
+        if let Some(model) = seat.model {
+            args.push("--model".to_owned());
+            args.push(model.to_owned());
+        }
+        args.extend(seat.args.iter().cloned());
+
+        let mut env = vec![
+            ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
+            ("CF4_DOOR".to_owned(), door.to_string_lossy().into_owned()),
+        ];
+        if let Some(mcp) = seat.mcp {
+            let server_env: serde_json::Map<String, serde_json::Value> = mcp
+                .env
+                .iter()
+                .map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str())))
+                .collect();
+            let config = serde_json::json!({
+                "name": mcp.name,
+                "command": mcp.command,
+                "args": mcp.args,
+                "env": server_env,
+                "exposure": "direct",
+                "description": "The ConsensFlow board: read your inbox, finish your task, ask a question.",
+            });
+            env.push(("CF4_MCP".to_owned(), config.to_string()));
+        }
+        // Pi hands its own environment to the commands the agent runs.
+        env.extend(seat.agent_env.iter().cloned());
+
+        LaunchSpec {
+            program: "pi".to_owned(),
+            args,
+            env,
+            files: vec![LaunchFile {
+                path: extension,
+                contents: DOOR_EXTENSION.to_owned(),
+            }],
+            door: DeliveryDoor::File { path: door },
+            status: StatusSource { settle_ms: 500 },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::McpServer;
+
+    fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
+        let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
+        Pi.launch(&SeatLaunch {
+            model,
+            args: own,
+            cwd: Path::new("/work/demo"),
+            in_copy,
+            launch_dir: Path::new("/launch/w1"),
+            agent_env: &agent_env,
+            mcp,
+        })
+    }
+
+    #[test]
+    fn the_door_is_a_file_handed_in_by_the_extension_written_for_this_launch() {
+        let spec = launch(false, None, &[], None);
+        assert_eq!(spec.program, "pi");
+        assert_eq!(spec.args, ["--extension", "/launch/w1/cf4-door.mjs"]);
+        assert_eq!(spec.files.len(), 1);
+        assert_eq!(spec.files[0].path, Path::new("/launch/w1/cf4-door.mjs"));
+        assert!(spec.files[0].contents.contains("pi.sendUserMessage"));
+        assert_eq!(
+            spec.door,
+            DeliveryDoor::File {
+                path: "/launch/w1/door.txt".into()
+            }
+        );
+        let env = |name: &str| {
+            spec.env
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(env("PI_PROGRAM_STATUS"), Some("1"));
+        assert_eq!(env("CF4_DOOR"), Some("/launch/w1/door.txt"));
+        // What must reach the agent's commands rides in Pi's own environment.
+        assert_eq!(env("CF4_SEAT"), Some("pass"));
+        assert_eq!(env("CF4_MCP"), None);
+    }
+
+    #[test]
+    fn only_a_copy_is_trusted_for_the_launch_and_the_persons_arguments_come_last() {
+        let own = vec!["--no-session".to_owned()];
+        let in_project = launch(false, Some("openai/small"), &own, None);
+        assert!(!in_project.args.contains(&"--approve".to_owned()));
+        let in_copy = launch(true, Some("openai/small"), &own, None);
+        assert_eq!(
+            in_copy.args,
+            [
+                "--extension",
+                "/launch/w1/cf4-door.mjs",
+                "--approve",
+                "--model",
+                "openai/small",
+                "--no-session"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_boards_mcp_server_is_handed_to_the_extension_as_pi_reads_one() {
+        let mcp = McpServer {
+            name: "cf-board".to_owned(),
+            command: "/app/cf4".to_owned(),
+            args: vec!["mcp".to_owned()],
+            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+        };
+        let spec = launch(true, None, &[], Some(&mcp));
+        let text = spec
+            .env
+            .iter()
+            .find(|(key, _)| key == "CF4_MCP")
+            .map(|(_, value)| value.clone())
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(config["name"], "cf-board");
+        assert_eq!(config["command"], "/app/cf4");
+        assert_eq!(config["args"][0], "mcp");
+        assert_eq!(config["env"]["CF4_SEAT"], "pass");
+        assert_eq!(config["exposure"], "direct");
+    }
+
+    #[test]
+    fn everything_the_adapter_adds_is_in_its_list_of_flags() {
+        let mcp = McpServer {
+            name: "cf-board".to_owned(),
+            command: "/app/cf4".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        let spec = Pi.launch(&SeatLaunch {
+            model: Some("m"),
+            args: &[],
+            cwd: Path::new("/work/demo"),
+            in_copy: true,
+            launch_dir: Path::new("/launch/w1"),
+            agent_env: &[],
+            mcp: Some(&mcp),
+        });
+        let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
+        for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {
+            assert!(listed(arg), "{arg} is passed and not listed");
+        }
+        for (name, _) in &spec.env {
+            assert!(listed(&format!("{name}=")), "{name} is set and not listed");
+        }
+    }
+}

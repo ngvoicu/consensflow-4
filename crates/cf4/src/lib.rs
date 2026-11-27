@@ -1,0 +1,209 @@
+//! `cf4`: the board from the command line, for the person and for every agent in a seat.
+//!
+//! Who is calling is said by `CF4_SEAT`, the pass a seat's pane is handed at launch; without
+//! it the caller is the person. Every command is one call on the host over its socket.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+
+use cf_base::env::Env;
+use cf_host::HostClient;
+use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
+
+pub mod args;
+pub mod mcp;
+pub mod render;
+
+use args::{Command, Invocation};
+
+/// Where a call goes and who it is from.
+struct Line {
+    client: HostClient,
+    seat: Option<String>,
+    project: Option<String>,
+}
+
+impl Line {
+    /// What a seat's terminal shows now, as text.
+    async fn screen(&self, seat: &str) -> Result<String, String> {
+        use base64::Engine as _;
+        let BoardReply::Board { board } = self.call(BoardCall::Show).await? else {
+            return Err("the host did not show the board".to_owned());
+        };
+        let pane_id = board
+            .seats
+            .iter()
+            .find(|shown| shown.name == seat)
+            .ok_or_else(|| format!("no seat is named {seat}"))?
+            .pane_id
+            .clone()
+            .ok_or_else(|| format!("{seat} has no terminal running"))?;
+        let attach = HostRequest::PaneAttach {
+            pane_id: pane_id.clone(),
+            since_seq: None,
+        };
+        let shown = match self.client.request(attach).await {
+            Ok(HostResponse::PaneAttached {
+                pane, replay_base64, ..
+            }) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(replay_base64)
+                    .map_err(|e| e.to_string())?;
+                render::screen(pane.rows, pane.cols, &bytes)
+            }
+            Ok(HostResponse::Error { message, .. }) => return Err(message),
+            Ok(other) => return Err(format!("the host answered something else: {other:?}")),
+            Err(e) => return Err(format!("the host did not answer: {e}")),
+        };
+        let _ = self.client.request(HostRequest::PaneDetach { pane_id }).await;
+        Ok(shown)
+    }
+
+    async fn call(&self, call: BoardCall) -> Result<BoardReply, String> {
+        let request = HostRequest::Board {
+            seat: self.seat.clone(),
+            project: self.project.clone(),
+            call,
+        };
+        match self.client.request(request).await {
+            Ok(HostResponse::Board { reply }) => Ok(reply),
+            Ok(HostResponse::Error { message, .. }) => Err(message),
+            Ok(other) => Err(format!("the host answered something else: {other:?}")),
+            Err(e) => Err(format!("the host did not answer: {e}")),
+        }
+    }
+}
+
+fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
+    invocation
+        .socket
+        .clone()
+        .or_else(|| env.path("CF4_SOCKET"))
+        .or_else(|| env.cf_home().map(|home| home.join("host.sock")))
+        .ok_or_else(|| "no host is named: pass --socket <path>".to_owned())
+}
+
+/// Runs one `cf4` command and gives back its exit code: 0 done, 1 refused, 2 not understood
+/// or no host.
+pub fn run(
+    args: &[String],
+    env: &Env,
+    cwd: &Path,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let invocation = match args::parse(args, cwd) {
+        Ok(invocation) => invocation,
+        Err(why) => {
+            let _ = writeln!(err, "cf4: {why}\nSee: cf4 help");
+            return 2;
+        }
+    };
+    if invocation.command == Command::Help {
+        let _ = write!(out, "{}", args::USAGE);
+        return 0;
+    }
+    let socket = match socket_of(&invocation, env) {
+        Ok(socket) => socket,
+        Err(why) => {
+            let _ = writeln!(err, "cf4: {why}");
+            return 2;
+        }
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(err, "cf4: could not start");
+        return 2;
+    };
+    let line = match runtime.block_on(HostClient::connect(&socket, "cf4")) {
+        Ok((client, _hello)) => Line {
+            client,
+            seat: env.text("CF4_SEAT").map(str::to_owned),
+            project: Some(
+                invocation
+                    .project
+                    .clone()
+                    .unwrap_or_else(|| cwd.to_string_lossy().into_owned()),
+            ),
+        },
+        Err(_) => {
+            let _ = writeln!(
+                err,
+                "cf4: no ConsensFlow host is running on {}",
+                socket.display()
+            );
+            return 2;
+        }
+    };
+
+    let show = |reply: &BoardReply| {
+        if invocation.json {
+            serde_json::to_string_pretty(reply).unwrap_or_default() + "\n"
+        } else {
+            render::reply(reply)
+        }
+    };
+    match invocation.command {
+        Command::Help => 0,
+        Command::Mcp => mcp::serve(input, out, &mut |call| {
+            runtime.block_on(line.call(call)).map(|reply| render::reply(&reply))
+        }),
+        Command::Screen { ref seat } => match runtime.block_on(line.screen(seat)) {
+            Ok(shown) => {
+                let _ = write!(out, "{shown}");
+                0
+            }
+            Err(why) => {
+                let _ = writeln!(err, "cf4: {why}");
+                1
+            }
+        },
+        Command::Call(ref call) => match runtime.block_on(line.call(call.clone())) {
+            Ok(reply) => {
+                let _ = write!(out, "{}", show(&reply));
+                0
+            }
+            Err(why) => {
+                let _ = writeln!(err, "cf4: {why}");
+                1
+            }
+        },
+        Command::Board { watch } => {
+            let mut events = line.client.subscribe();
+            let mut last = String::new();
+            loop {
+                match runtime.block_on(line.call(BoardCall::Show)) {
+                    Ok(reply) => {
+                        let text = show(&reply);
+                        if text != last {
+                            let _ = write!(out, "{text}");
+                            if watch {
+                                let _ = writeln!(out);
+                            }
+                            let _ = out.flush();
+                            last = text;
+                        }
+                    }
+                    Err(why) => {
+                        let _ = writeln!(err, "cf4: {why}");
+                        return 1;
+                    }
+                }
+                if !watch {
+                    return 0;
+                }
+                // Shown again whenever the host says a board changed, until the host is gone.
+                loop {
+                    match runtime.block_on(events.recv()) {
+                        Ok(HostEvent::BoardChanged { .. }) => break,
+                        Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return 0,
+                    }
+                }
+            }
+        }
+    }
+}

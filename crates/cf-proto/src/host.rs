@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::board::{BoardCall, BoardReply};
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
 
@@ -76,6 +77,14 @@ pub enum HostRequest {
     },
     DesktopLeaseForceStop,
     DesktopLeaseStatus,
+    /// One call on the board. `seat` is the pass a seat's pane was handed at launch; without
+    /// it the caller is the person. `project` names the project (its folder, a folder inside
+    /// it, or its short name) for a caller that is not a seat.
+    Board {
+        seat: Option<String>,
+        project: Option<String>,
+        call: BoardCall,
+    },
     Shutdown,
 }
 
@@ -106,6 +115,9 @@ pub enum HostResponse {
     },
     DesktopLeaseStatus {
         snapshot: DesktopLeaseSnapshot,
+    },
+    Board {
+        reply: BoardReply,
     },
     Ok,
     Error {
@@ -145,5 +157,9 @@ pub enum HostEvent {
     },
     DesktopLeaseChanged {
         snapshot: DesktopLeaseSnapshot,
+    },
+    /// Something on a project's board changed; a client that shows the board asks for it again.
+    BoardChanged {
+        project: String,
     },
 }

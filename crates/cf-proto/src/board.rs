@@ -1,0 +1,249 @@
+//! The board on the wire: projects, seats, tasks, messages, and the calls made on them.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::osc7501::Osc7501Record;
+use crate::worktree::{AcceptOutcome, RemoveOutcome, WorktreeDiff, WorktreeRecord};
+
+/// The name a message carries when it comes from, or goes to, the person.
+pub const PERSON: &str = "you";
+/// The name a message carries when the board itself wrote it.
+pub const BOARD: &str = "board";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum SeatRole {
+    Chief,
+    Worker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum TaskState {
+    /// Written down, given to nobody.
+    Backlog,
+    /// Given to a seat, which has not read it yet.
+    Queued,
+    /// Read by its seat.
+    Working,
+    /// Its seat asked a question and waits for the answer.
+    Waiting,
+    /// Its seat reported the result; not accepted yet.
+    Done,
+    /// Accepted and merged.
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum MessageKind {
+    Task,
+    Result,
+    Question,
+    Answer,
+    Note,
+    Nudge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProjectView {
+    pub slug: String,
+    pub name: String,
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatView {
+    pub name: String,
+    pub role: SeatRole,
+    pub harness: String,
+    pub model: Option<String>,
+    /// The person's own launch arguments for this seat, passed to the harness as they are.
+    pub args: Vec<String>,
+    pub pane_id: Option<String>,
+    pub status: Option<Osc7501Record>,
+    /// Messages this seat has not read.
+    pub unread: u32,
+    /// Why a message for this seat is being held back, when one is.
+    pub held: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TaskView {
+    /// `T-<n>`.
+    pub id: String,
+    pub title: String,
+    pub brief: String,
+    pub state: TaskState,
+    pub assignee: Option<String>,
+    pub result: Option<String>,
+    pub copy: Option<WorktreeRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct MessageView {
+    /// `m-<n>`.
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub task_id: Option<String>,
+    pub kind: MessageKind,
+    pub body: String,
+    pub reply_to: Option<String>,
+    #[ts(type = "number")]
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct BoardView {
+    pub project: ProjectView,
+    pub seats: Vec<SeatView>,
+    pub tasks: Vec<TaskView>,
+    /// Messages for the person that the person has not read.
+    pub unread_for_you: u32,
+}
+
+/// One call on the board. Who may make it is the board's rule, not the caller's claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "call", rename_all = "camelCase")]
+#[ts(export)]
+pub enum BoardCall {
+    ProjectAdd {
+        dir: String,
+        name: Option<String>,
+    },
+    ProjectList,
+    SeatAdd {
+        name: String,
+        role: SeatRole,
+        harness: String,
+        model: Option<String>,
+        args: Vec<String>,
+    },
+    Show,
+    Say {
+        to: String,
+        body: String,
+    },
+    TaskNew {
+        title: String,
+        brief: String,
+        assignee: Option<String>,
+    },
+    TaskAssign {
+        task_id: String,
+        seat: String,
+    },
+    TaskShow {
+        task_id: String,
+    },
+    TaskDiff {
+        task_id: String,
+    },
+    TaskAccept {
+        task_id: String,
+    },
+    TaskRework {
+        task_id: String,
+        note: String,
+    },
+    TaskFinish {
+        task_id: Option<String>,
+        result: String,
+    },
+    Inbox,
+    Ask {
+        question: String,
+    },
+    Answer {
+        message_id: String,
+        body: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "reply", rename_all = "camelCase")]
+#[ts(export)]
+pub enum BoardReply {
+    Projects {
+        projects: Vec<ProjectView>,
+    },
+    Project {
+        project: ProjectView,
+    },
+    Seat {
+        seat: SeatView,
+    },
+    Board {
+        board: BoardView,
+    },
+    Task {
+        task: TaskView,
+    },
+    Message {
+        message: MessageView,
+    },
+    Inbox {
+        messages: Vec<MessageView>,
+    },
+    Diff {
+        diff: WorktreeDiff,
+    },
+    Accept {
+        outcome: AcceptOutcome,
+        /// What became of the copy after a merge; `None` when nothing was merged.
+        copy: Option<RemoveOutcome>,
+        task: TaskView,
+    },
+}
+
+/// `T-<n>` for a task's number.
+pub fn task_label(id: i64) -> String {
+    format!("T-{id}")
+}
+
+/// `m-<n>` for a message's number.
+pub fn message_label(id: i64) -> String {
+    format!("m-{id}")
+}
+
+/// The number in `T-<n>` or `m-<n>` (the letter and dash may be left out).
+pub fn parse_label(prefix: char, text: &str) -> Option<i64> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix(prefix)
+        .or_else(|| text.strip_prefix(prefix.to_ascii_lowercase()))
+        .or_else(|| text.strip_prefix(prefix.to_ascii_uppercase()))
+        .map_or(text, |rest| rest.strip_prefix('-').unwrap_or(rest));
+    digits.parse::<i64>().ok().filter(|n| *n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_read_back_with_or_without_their_letter() {
+        assert_eq!(task_label(7), "T-7");
+        assert_eq!(parse_label('T', "T-7"), Some(7));
+        assert_eq!(parse_label('T', "t-7"), Some(7));
+        assert_eq!(parse_label('T', "7"), Some(7));
+        assert_eq!(parse_label('m', "m-12"), Some(12));
+        assert_eq!(parse_label('T', "T-0"), None);
+        assert_eq!(parse_label('T', "T-x"), None);
+    }
+}

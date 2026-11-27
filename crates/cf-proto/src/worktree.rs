@@ -59,6 +59,11 @@ pub enum AcceptOutcome {
         paths: Vec<String>,
         message: String,
     },
+    /// The branch's own commits hold private files that were only lent to the copy.
+    CarriedPathsCommitted {
+        paths: Vec<String>,
+        message: String,
+    },
     HeadMoved {
         expected: String,
         actual: String,

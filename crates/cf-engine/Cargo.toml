@@ -1,0 +1,15 @@
+[package]
+name = "cf-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cf-base.workspace = true
+cf-ledger.workspace = true
+cf-proto.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

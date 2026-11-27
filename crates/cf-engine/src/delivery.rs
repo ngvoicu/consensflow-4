@@ -1,0 +1,130 @@
+//! When a pane may be told that it has something to read.
+//!
+//! One rule for every harness and every door: only a pane whose program has reported idle
+//! since it started, is still idle, has stayed so for the harness's settle time, and holds
+//! none of the person's unsent input. Otherwise the message is held, and the reason is shown.
+
+use cf_proto::ProgramState;
+
+/// What the host knows about a seat's pane, none of it read from the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneFacts {
+    pub alive: bool,
+    /// Whether the program has reported idle, or the end of a turn, since it started.
+    pub idle_since_launch: bool,
+    /// What the program reports now.
+    pub state: Option<ProgramState>,
+    /// How long ago that report last changed.
+    pub unchanged_for_ms: u64,
+    /// How long this harness must stay idle before it is taken to be idle.
+    pub settle_ms: u64,
+    /// Whether the person has typed something into the pane and not sent it.
+    pub unsent_input: bool,
+}
+
+/// Why a message is being held back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    NoPane,
+    Starting,
+    Working,
+    Blocked,
+    Settling,
+    UnsentInput,
+}
+
+impl Hold {
+    /// The reason, as the person reads it beside the seat.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Hold::NoPane => "its terminal is not running",
+            Hold::Starting => "its harness has not reported idle yet",
+            Hold::Working => "it is working",
+            Hold::Blocked => "it waits for an answer in its terminal",
+            Hold::Settling => "it has only just become idle",
+            Hold::UnsentInput => "you have unsent text in its terminal",
+        }
+    }
+}
+
+pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
+    if !facts.alive {
+        return Err(Hold::NoPane);
+    }
+    if !facts.idle_since_launch {
+        return Err(Hold::Starting);
+    }
+    match facts.state {
+        None => return Err(Hold::Starting),
+        Some(ProgramState::Working) => return Err(Hold::Working),
+        Some(ProgramState::Blocked | ProgramState::Error) => return Err(Hold::Blocked),
+        Some(ProgramState::Idle | ProgramState::Done) => {}
+    }
+    if facts.unchanged_for_ms < facts.settle_ms {
+        return Err(Hold::Settling);
+    }
+    if facts.unsent_input {
+        return Err(Hold::UnsentInput);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle() -> PaneFacts {
+        PaneFacts {
+            alive: true,
+            idle_since_launch: true,
+            state: Some(ProgramState::Idle),
+            unchanged_for_ms: 5_000,
+            settle_ms: 1_500,
+            unsent_input: false,
+        }
+    }
+
+    #[test]
+    fn an_idle_settled_pane_with_no_draft_may_be_told() {
+        assert_eq!(may_point(&idle()), Ok(()));
+        let ended = PaneFacts {
+            state: Some(ProgramState::Done),
+            ..idle()
+        };
+        assert_eq!(may_point(&ended), Ok(()));
+    }
+
+    #[test]
+    fn a_pane_that_never_reported_idle_is_never_typed_into() {
+        // A startup screen that reports nothing (a trust or update chooser) looks like this.
+        let silent = PaneFacts {
+            idle_since_launch: false,
+            state: None,
+            ..idle()
+        };
+        assert_eq!(may_point(&silent), Err(Hold::Starting));
+        let asking = PaneFacts {
+            idle_since_launch: false,
+            state: Some(ProgramState::Blocked),
+            ..idle()
+        };
+        assert_eq!(may_point(&asking), Err(Hold::Starting));
+    }
+
+    #[test]
+    fn each_other_reason_holds_the_message() {
+        let cases = [
+            (PaneFacts { alive: false, ..idle() }, Hold::NoPane),
+            (PaneFacts { state: Some(ProgramState::Working), ..idle() }, Hold::Working),
+            (PaneFacts { state: Some(ProgramState::Blocked), ..idle() }, Hold::Blocked),
+            (PaneFacts { state: Some(ProgramState::Error), ..idle() }, Hold::Blocked),
+            // Codex reports idle, works for a second, and reports idle again at startup.
+            (PaneFacts { unchanged_for_ms: 300, ..idle() }, Hold::Settling),
+            (PaneFacts { unsent_input: true, ..idle() }, Hold::UnsentInput),
+        ];
+        for (facts, hold) in cases {
+            assert_eq!(may_point(&facts), Err(hold), "{facts:?}");
+            assert!(!hold.reason().is_empty());
+        }
+    }
+}

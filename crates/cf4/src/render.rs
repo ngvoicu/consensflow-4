@@ -1,0 +1,324 @@
+//! A reply from the board as plain text, for a person or an agent to read.
+
+use std::fmt::Write as _;
+
+use cf_engine::text::guidance;
+use cf_proto::board::PERSON;
+use cf_proto::{
+    AcceptOutcome, BoardReply, BoardView, MessageKind, MessageView, ProgramState, RemoveOutcome,
+    SeatRole, SeatView, TaskState, TaskView,
+};
+
+fn state_word(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Backlog => "backlog",
+        TaskState::Queued => "queued",
+        TaskState::Working => "working",
+        TaskState::Waiting => "waiting",
+        TaskState::Done => "done",
+        TaskState::Finished => "finished",
+    }
+}
+
+fn kind_word(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Task => "task",
+        MessageKind::Result => "result",
+        MessageKind::Question => "question",
+        MessageKind::Answer => "answer",
+        MessageKind::Note => "note",
+        MessageKind::Nudge => "nudge",
+    }
+}
+
+fn seat_status(seat: &SeatView) -> String {
+    let Some(status) = &seat.status else {
+        return "not running".to_owned();
+    };
+    let mut word = match status.state {
+        ProgramState::Idle => "idle",
+        ProgramState::Working => "working",
+        ProgramState::Done => "idle (turn ended)",
+        ProgramState::Blocked => "blocked",
+        ProgramState::Error => "error",
+    }
+    .to_owned();
+    if let Some(msg) = status.msg.as_deref().filter(|msg| !msg.is_empty()) {
+        let _ = write!(word, ": {msg}");
+    }
+    word
+}
+
+fn task_line(task: &TaskView) -> String {
+    format!(
+        "{}  {}  {}  {}",
+        task.id,
+        state_word(task.state),
+        task.assignee.as_deref().unwrap_or("nobody"),
+        task.title
+    )
+}
+
+pub fn board(view: &BoardView) -> String {
+    let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
+    out.push_str("Seats\n");
+    if view.seats.is_empty() {
+        out.push_str("  none yet; add one with: cf4 seat add <name> --harness <harness>\n");
+    }
+    for seat in &view.seats {
+        let role = match seat.role {
+            SeatRole::Chief => "chief",
+            SeatRole::Worker => "worker",
+        };
+        let holds = view
+            .tasks
+            .iter()
+            .find(|task| {
+                task.assignee.as_deref() == Some(seat.name.as_str())
+                    && !matches!(task.state, TaskState::Backlog | TaskState::Finished)
+            })
+            .map(|task| format!("  holds {}", task.id))
+            .unwrap_or_default();
+        let _ = write!(
+            out,
+            "  {}  {}  {}  {}{}",
+            seat.name,
+            role,
+            seat.harness,
+            seat_status(seat),
+            holds
+        );
+        if seat.unread > 0 {
+            let _ = write!(out, "  {} unread", seat.unread);
+        }
+        if let Some(why) = &seat.held {
+            let _ = write!(out, "  held: {why}");
+        }
+        out.push('\n');
+    }
+    out.push_str("Tasks\n");
+    if view.tasks.is_empty() {
+        out.push_str("  none yet\n");
+    }
+    for task in &view.tasks {
+        let _ = writeln!(out, "  {}", task_line(task));
+    }
+    if view.unread_for_you > 0 {
+        let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
+    }
+    out
+}
+
+fn message(message: &MessageView) -> String {
+    let mut out = format!("{} · {} from {}", message.id, kind_word(message.kind), message.from);
+    if let Some(task) = &message.task_id {
+        let _ = write!(out, " · {task}");
+    }
+    if let Some(question) = &message.reply_to {
+        let _ = write!(out, " · answers {question}");
+    }
+    let _ = write!(out, "\n{}\n", message.body);
+    // What to do next is said to an agent; the person knows their own commands.
+    if message.to != PERSON {
+        if let Some(next) = guidance(message.kind, message.task_id.as_deref(), &message.id) {
+            let _ = write!(out, "\n{next}\n");
+        }
+    } else if message.kind == MessageKind::Question {
+        let _ = write!(out, "\nAnswer with: cf4 answer {} \"<your answer>\"\n", message.id);
+    }
+    out
+}
+
+fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView) -> String {
+    match outcome {
+        AcceptOutcome::Merged { merged_commit, .. } => {
+            let short: String = merged_commit.chars().take(10).collect();
+            let mut out = format!("{} is merged into the project ({short}).", task.id);
+            match copy {
+                Some(RemoveOutcome::Kept { explanation, .. }) => {
+                    let _ = write!(out, " Its copy was kept: {explanation}");
+                }
+                Some(RemoveOutcome::Removed) | None => out.push_str(" Its copy is removed."),
+            }
+            out.push('\n');
+            out
+        }
+        AcceptOutcome::Conflict {
+            conflicting_paths, ..
+        } => format!(
+            "{id} was not merged: it conflicts with the project in {paths}. Nothing was changed. \
+             Send it back with: cf4 task rework {id} \"<what to change>\"\n",
+            id = task.id,
+            paths = conflicting_paths.join(", ")
+        ),
+        AcceptOutcome::BlockedByMainFiles { message, .. }
+        | AcceptOutcome::CarriedPathsCommitted { message, .. } => {
+            format!("{} was not merged: {message}. Nothing was changed.\n", task.id)
+        }
+        AcceptOutcome::HeadMoved { .. } => format!(
+            "{} was not merged: the project changed while it was being merged. Nothing was \
+             changed; try again.\n",
+            task.id
+        ),
+    }
+}
+
+/// A terminal's screen as text: everything the pane's program wrote is replayed into a
+/// terminal of the pane's size, and what is on it at the end is read off.
+pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
+    let mut terminal = vt100::Parser::new(rows.max(1), cols.max(1), 0);
+    terminal.process(written);
+    let mut shown = terminal.screen().contents();
+    while shown.ends_with('\n') {
+        shown.pop();
+    }
+    shown.push('\n');
+    shown
+}
+
+pub fn reply(reply: &BoardReply) -> String {
+    match reply {
+        BoardReply::Projects { projects } if projects.is_empty() => {
+            "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
+        }
+        BoardReply::Projects { projects } => projects.iter().fold(String::new(), |mut out, p| {
+            let _ = writeln!(out, "{}  {}  {}", p.slug, p.name, p.dir);
+            out
+        }),
+        BoardReply::Project { project } => {
+            format!("Project {} ({}) is at {}\n", project.name, project.slug, project.dir)
+        }
+        BoardReply::Seat { seat } => format!("Seat {} ({}) is on the board.\n", seat.name, seat.harness),
+        BoardReply::Board { board: view } => board(view),
+        BoardReply::Task { task } => {
+            let mut out = task_line(task);
+            out.push('\n');
+            if !task.brief.is_empty() {
+                let _ = writeln!(out, "{}", task.brief);
+            }
+            if let Some(result) = &task.result {
+                let _ = writeln!(out, "Result: {result}");
+            }
+            if let Some(copy) = &task.copy {
+                let _ = writeln!(out, "Copy: {} (branch {})", copy.path, copy.branch);
+            }
+            out
+        }
+        BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
+        BoardReply::Inbox { messages } if messages.is_empty() => "Nothing new.\n".to_owned(),
+        BoardReply::Inbox { messages } => messages
+            .iter()
+            .map(message)
+            .collect::<Vec<_>>()
+            .join("\n---\n"),
+        BoardReply::Diff { diff } if diff.files.is_empty() => {
+            format!("{} has changed nothing yet.\n", diff.task_id)
+        }
+        BoardReply::Diff { diff } => {
+            let mut out = format!("{} changed {} file(s):\n", diff.task_id, diff.files.len());
+            for file in &diff.files {
+                let _ = writeln!(out, "  {:?}  {}", file.kind, file.path);
+            }
+            let _ = write!(out, "\n{}", diff.patch);
+            out
+        }
+        BoardReply::Accept {
+            outcome,
+            copy,
+            task,
+        } => accept(outcome, copy.as_ref(), task),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cf_proto::ProjectView;
+
+    use super::*;
+
+    fn note(kind: MessageKind, to: &str, task: Option<&str>) -> MessageView {
+        MessageView {
+            id: "m-4".to_owned(),
+            from: "chief".to_owned(),
+            to: to.to_owned(),
+            task_id: task.map(str::to_owned),
+            kind,
+            body: "T-1: Say hi".to_owned(),
+            reply_to: None,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn a_screen_is_what_the_terminal_shows_at_the_end_not_everything_ever_written() {
+        // Text, then the cursor moved home and the first line cleared and written again.
+        let written = b"old first line\r\nsecond line\x1b[H\x1b[2Knew first line";
+        assert_eq!(screen(5, 40, written), "new first line\nsecond line\n");
+        assert_eq!(screen(5, 40, b""), "\n");
+    }
+
+    #[test]
+    fn an_agent_is_told_what_to_do_about_what_it_reads() {
+        let text = reply(&BoardReply::Inbox {
+            messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
+        });
+        assert!(text.starts_with("m-4 · task from chief · T-1\nT-1: Say hi\n"), "{text}");
+        assert!(text.contains("cf4 task finish"), "{text}");
+        assert!(text.contains("cf4 ask"), "{text}");
+
+        let result = reply(&BoardReply::Inbox {
+            messages: vec![note(MessageKind::Result, "chief", Some("T-1"))],
+        });
+        assert!(result.contains("cf4 task diff T-1"), "{result}");
+        assert!(result.contains("cf4 task accept T-1"), "{result}");
+
+        let question = reply(&BoardReply::Inbox {
+            messages: vec![note(MessageKind::Question, PERSON, None)],
+        });
+        assert!(question.contains("cf4 answer m-4"), "{question}");
+        assert_eq!(reply(&BoardReply::Inbox { messages: Vec::new() }), "Nothing new.\n");
+    }
+
+    #[test]
+    fn the_board_shows_each_seats_status_what_it_holds_and_why_it_is_held() {
+        let seat = |name: &str, role, held: Option<&str>| SeatView {
+            name: name.to_owned(),
+            role,
+            harness: "pi".to_owned(),
+            model: None,
+            args: Vec::new(),
+            pane_id: None,
+            status: None,
+            unread: u32::from(held.is_some()),
+            held: held.map(str::to_owned),
+        };
+        let text = board(&BoardView {
+            project: ProjectView {
+                slug: "demo".to_owned(),
+                name: "Demo".to_owned(),
+                dir: "/work/demo".to_owned(),
+            },
+            seats: vec![
+                seat("chief", SeatRole::Chief, None),
+                seat("w1", SeatRole::Worker, Some("you have unsent text in its terminal")),
+            ],
+            tasks: vec![TaskView {
+                id: "T-1".to_owned(),
+                title: "Say hi".to_owned(),
+                brief: String::new(),
+                state: TaskState::Queued,
+                assignee: Some("w1".to_owned()),
+                result: None,
+                copy: None,
+            }],
+            unread_for_you: 2,
+        });
+        assert!(text.contains("  chief  chief  pi  not running\n"), "{text}");
+        assert!(
+            text.contains("  w1  worker  pi  not running  holds T-1  1 unread  held: you have unsent text in its terminal\n"),
+            "{text}"
+        );
+        assert!(text.contains("  T-1  queued  w1  Say hi\n"), "{text}");
+        assert!(text.contains("For you: 2 unread"), "{text}");
+    }
+}

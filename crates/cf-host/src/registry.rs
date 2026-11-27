@@ -81,8 +81,12 @@ impl PaneRegistry {
             .ok()
             .map(|mut guard| guard.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
-        for pane in all {
+        for pane in &all {
             pane.kill();
+        }
+        // The host is about to end: nothing a pane started may outlive it.
+        for pane in &all {
+            pane.wait_ended();
         }
     }
 }

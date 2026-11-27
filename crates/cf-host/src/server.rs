@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::board::{BoardConfig, BoardRuntime};
 use crate::lease::DesktopLeaseManager;
 use crate::registry::PaneRegistry;
 
@@ -30,12 +31,18 @@ pub enum ServerError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("the board could not be opened: {0}")]
+    Board(String),
     #[error("socket I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "camelCase")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "a frame is read, handled and dropped one at a time; none are kept"
+)]
 pub enum WireFrame {
     Request {
         id: u64,
@@ -58,6 +65,7 @@ pub struct HostServer {
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     shutdown_tx: watch::Sender<bool>,
+    board: std::sync::Mutex<Option<BoardConfig>>,
 }
 
 impl HostServer {
@@ -68,7 +76,16 @@ impl HostServer {
             panes: Arc::new(PaneRegistry::new()),
             leases: Arc::new(DesktopLeaseManager::new()),
             shutdown_tx,
+            board: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Gives this host a board to run. Without one, board calls are answered with an error.
+    pub fn with_board(self, config: BoardConfig) -> Self {
+        if let Ok(mut slot) = self.board.lock() {
+            *slot = Some(config);
+        }
+        self
     }
 
     pub fn shutdown_handle(&self) -> watch::Sender<bool> {
@@ -130,6 +147,21 @@ impl HostServer {
             );
         }
 
+        let board = match self.board.lock().ok().and_then(|mut slot| slot.take()) {
+            Some(config) => {
+                let runtime = BoardRuntime::open(
+                    config,
+                    &self.socket_path,
+                    Arc::clone(&self.panes),
+                    tokio::runtime::Handle::current(),
+                )
+                .map_err(|e| ServerError::Board(e.to_string()))?;
+                tokio::spawn(Arc::clone(&runtime).run(self.shutdown_tx.subscribe()));
+                Some(runtime)
+            }
+            None => None,
+        };
+
         let mut shutdown_rx = self.shutdown_tx.subscribe();
         let leases_reaper = Arc::clone(&self.leases);
         let mut reaper_shutdown = self.shutdown_tx.subscribe();
@@ -156,8 +188,9 @@ impl HostServer {
                             let panes = Arc::clone(&self.panes);
                             let leases = Arc::clone(&self.leases);
                             let shutdown = self.shutdown_tx.clone();
+                            let board = board.clone();
                             tokio::spawn(async move {
-                                handle_client(stream, panes, leases, shutdown).await;
+                                handle_client(stream, panes, leases, board, shutdown).await;
                             });
                         }
                         Err(_) => break,
@@ -258,6 +291,7 @@ async fn handle_client(
     stream: UnixStream,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
+    board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -296,6 +330,25 @@ async fn handle_client(
                 break;
             }
         }
+    });
+
+    // Each client is told when a board changes; what changed, it asks for.
+    let board_task = board.as_ref().map(|board| {
+        let mut changes = board.subscribe();
+        let out = out_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                let project = match changes.recv().await {
+                    Ok(project) => project,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                let ev = HostEvent::BoardChanged { project };
+                if out.send(WireFrame::Event { ev }).await.is_err() {
+                    break;
+                }
+            }
+        })
     });
 
     let mut attached: HashSet<String> = HashSet::new();
@@ -389,7 +442,12 @@ async fn handle_client(
             } => match STANDARD.decode(data_base64) {
                 Ok(bytes) => match panes.get(&pane_id) {
                     Some(pane) => match pane.write_input(&bytes) {
-                        Ok(()) => HostResponse::Ok,
+                        Ok(()) => {
+                            if let Some(board) = &board {
+                                board.person_typed(&pane_id, &bytes);
+                            }
+                            HostResponse::Ok
+                        }
                         Err(e) => HostResponse::Error {
                             code: "write-failed".to_owned(),
                             message: e.to_string(),
@@ -477,6 +535,43 @@ async fn handle_client(
             HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus {
                 snapshot: leases.snapshot(),
             },
+            HostRequest::Board {
+                seat,
+                project,
+                call,
+            } => {
+                let Some(board) = board.clone() else {
+                    let res = HostResponse::Error {
+                        code: "no-board".to_owned(),
+                        message: "this host runs no board".to_owned(),
+                    };
+                    if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                // Git and the store are slow next to a keystroke: off the client's own loop.
+                let tx_clone = out_tx.clone();
+                tokio::spawn(async move {
+                    let done = tokio::task::spawn_blocking(move || {
+                        board.handle(seat.as_deref(), project.as_deref(), call)
+                    })
+                    .await;
+                    let res = match done {
+                        Ok(Ok(reply)) => HostResponse::Board { reply },
+                        Ok(Err(e)) => HostResponse::Error {
+                            code: e.code().to_owned(),
+                            message: e.to_string(),
+                        },
+                        Err(e) => HostResponse::Error {
+                            code: "board-failed".to_owned(),
+                            message: e.to_string(),
+                        },
+                    };
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
+            }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);
                 let _ = out_tx
@@ -505,6 +600,9 @@ async fn handle_client(
         task.abort();
     }
     lease_task.abort();
+    if let Some(task) = board_task {
+        task.abort();
+    }
     drop(out_tx);
     let _ = writer_task.await;
 }

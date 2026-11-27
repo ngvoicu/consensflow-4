@@ -1,0 +1,30 @@
+[package]
+name = "cf4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cf4"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+cf-base.workspace = true
+cf-engine.workspace = true
+cf-host.workspace = true
+cf-proto.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+vt100.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+cf-harness.workspace = true
+cf-process.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

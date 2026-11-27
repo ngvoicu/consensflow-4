@@ -109,6 +109,10 @@ pub struct PaneHandle {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
+    /// The program's process, for ending everything it started when the pane is closed.
+    child_pid: Option<u32>,
+    /// Done when everything the program started is gone.
+    tree_end: Mutex<Option<thread::JoinHandle<()>>>,
     attached_clients: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     events: broadcast::Sender<PaneEvent>,
@@ -155,6 +159,7 @@ impl PaneHandle {
         drop(pair.slave);
 
         let killer = child.clone_killer();
+        let child_pid = child.process_id();
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -270,6 +275,8 @@ impl PaneHandle {
             master: Arc::new(Mutex::new(pair.master)),
             writer,
             killer: Arc::new(Mutex::new(Some(killer))),
+            child_pid,
+            tree_end: Mutex::new(None),
             attached_clients,
             closed,
             events,
@@ -380,12 +387,29 @@ impl PaneHandle {
         Ok(())
     }
 
+    /// Closes the pane: its program is ended, and so is everything that program started.
     pub fn kill(&self) {
-        self.closed.store(true, Ordering::Release);
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // The tree is read while the program still lives; once it is gone, what it started
+        // can no longer be found under it.
+        let ending = self.child_pid.and_then(cf_process::tree::end);
+        if let Ok(mut slot) = self.tree_end.lock() {
+            *slot = ending;
+        }
         if let Ok(mut guard) = self.killer.lock() {
             if let Some(mut killer) = guard.take() {
                 let _ = killer.kill();
             }
+        }
+    }
+
+    /// Waits until everything a closed pane's program started is gone.
+    pub fn wait_ended(&self) {
+        let ending = self.tree_end.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(ending) = ending {
+            let _ = ending.join();
         }
     }
 }
@@ -457,6 +481,69 @@ esac
         assert_eq!(snap.osc7501_queries_seen, 1);
         assert_eq!(snap.da1_queries_seen, 1);
         assert_eq!(snap.root_status.unwrap().state, ProgramState::Idle);
+    }
+
+    /// Whether a process is still there.
+    fn alive(pid: &str) -> bool {
+        cf_process::Program::new("kill")
+            .args(["-0", pid])
+            .output()
+            .is_ok_and(|done| done.success())
+    }
+
+    #[tokio::test]
+    async fn closing_a_pane_ends_every_process_the_agent_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().to_string();
+        let mut cfg = PaneConfig::new("/bin/sh", dir);
+        // What an agent leaves running: a command that ignores the terminal going away, one
+        // its shell tool started in a process group of its own, and one that ignores a
+        // polite request to end.
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"
+sh -c 'trap "" HUP; echo $$ > ignores-hangup.pid; exec sleep 300' &
+set -m
+sh -c 'trap "" HUP; echo $$ > own-group.pid; exec sleep 300' &
+set +m
+sh -c 'trap "" HUP TERM; echo $$ > ignores-term.pid; while :; do sleep 1; done' &
+echo $$ > agent.pid
+wait
+"#
+            .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let names = ["agent", "ignores-hangup", "own-group", "ignores-term"];
+        let mut pids = Vec::new();
+        for name in names {
+            let file = tmp.path().join(format!("{name}.pid"));
+            let mut pid = String::new();
+            for _ in 0..100 {
+                pid = std::fs::read_to_string(&file).unwrap_or_default().trim().to_owned();
+                if !pid.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(alive(&pid), "{name} never started");
+            pids.push((name, pid));
+        }
+
+        pane.kill();
+
+        let mut left = pids.clone();
+        for _ in 0..80 {
+            left.retain(|(_, pid)| alive(pid));
+            if left.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Whatever the outcome, nothing this test started is left behind.
+        for (_, pid) in &left {
+            let _ = cf_process::Program::new("kill").args(["-KILL", pid]).output();
+        }
+        assert!(left.is_empty(), "still running after the pane was closed: {left:?}");
     }
 
     #[tokio::test]

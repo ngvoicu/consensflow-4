@@ -230,6 +230,24 @@ impl WorktreeManager {
         let expected_head = git::rev_parse_head(project_dir)?;
         let copy_head = git::rev_parse_head(copy_path)?;
 
+        // 2b. Refuse a branch whose own commits hold a carried path. Those files were lent to
+        // the copy; they are private to the person and belong in no commit, whether or not
+        // they still sit in the project folder.
+        let committed: Vec<String> =
+            git::diff_tree_paths(copy_path, &record.base_commit, &copy_head)?
+                .into_iter()
+                .filter(|path| carry::is_carried(path, &record.carried_paths))
+                .collect();
+        if !committed.is_empty() {
+            return Ok(AcceptOutcome::CarriedPathsCommitted {
+                message: format!(
+                    "its commits hold private files that were only lent to the copy: {}",
+                    committed.join(", ")
+                ),
+                paths: committed,
+            });
+        }
+
         // 3. Dry-run merge with `git merge-tree --write-tree` without touching the project folder.
         let merged_tree = match git::merge_tree_dry_run(project_dir, &expected_head, &copy_head)? {
             MergeDryRun::Clean { tree_oid } => tree_oid,
@@ -573,13 +591,13 @@ mod tests {
         git::commit_staged(copy, "the worker's own commit").unwrap();
         assert!(git::is_tracked(copy, ".env.local"));
 
-        // The same file still sits untracked in the project folder, so the merge is refused
-        // and the secret does not reach the project's branch.
+        // The branch's commits hold the secret, so the merge is refused and it does not reach
+        // the project's branch.
         match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
-            AcceptOutcome::BlockedByMainFiles { paths, .. } => {
+            AcceptOutcome::CarriedPathsCommitted { paths, .. } => {
                 assert_eq!(paths, vec![".env.local".to_owned()]);
             }
-            other => panic!("expected BlockedByMainFiles, got {other:?}"),
+            other => panic!("expected CarriedPathsCommitted, got {other:?}"),
         }
         assert!(!git::is_tracked(&repo, ".env.local"));
         assert!(!git::is_tracked(&repo, "feature.txt"));
@@ -587,6 +605,43 @@ mod tests {
             fs::read_to_string(repo.join(".env.local")).unwrap(),
             "SECRET_TOKEN=12345\n"
         );
+    }
+
+    #[test]
+    fn accept_refuses_a_committed_carried_file_even_when_the_project_no_longer_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let copies = tmp.path().join("copies");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "!.env.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "gitignore negation").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+
+        let mgr = WorktreeManager::new(&copies);
+        let rec = mgr.create_copy(&repo, "demo", "T-8", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("feature.txt"), "work\n").unwrap();
+        git::run_git(copy, &["add", "-A"]).unwrap();
+        git::commit_staged(copy, "the worker's own commit").unwrap();
+        assert!(git::is_tracked(copy, ".env.local"));
+
+        // The person has since removed the file from the project folder. Nothing there stands
+        // in the merge's way any more, and the secret must still not reach the project.
+        fs::remove_file(repo.join(".env.local")).unwrap();
+        let head = git::rev_parse_head(&repo).unwrap();
+        match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
+            AcceptOutcome::CarriedPathsCommitted { paths, .. } => {
+                assert_eq!(paths, vec![".env.local".to_owned()]);
+            }
+            other => panic!("expected CarriedPathsCommitted, got {other:?}"),
+        }
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), head);
+        assert!(!repo.join(".env.local").exists());
+        assert!(!git::is_tracked(&repo, "feature.txt"));
     }
 
     #[test]

@@ -8,8 +8,12 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 cf-base.workspace = true
+cf-engine.workspace = true
+cf-harness.workspace = true
+cf-ledger.workspace = true
 cf-panes.workspace = true
 cf-proto.workspace = true
+cf-worktrees.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

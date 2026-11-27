@@ -1,0 +1,1057 @@
+//! The board: who may do what, and what each step does to a task.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use cf_base::time::Clock;
+use cf_ledger::{Ledger, LedgerError, Message, NewMessage, NewSeat, Party, Project, Seat, Task};
+use cf_proto::board::{message_label, task_label, BOARD, PERSON};
+use cf_proto::{
+    MessageKind, MessageView, ProjectView, SeatRole, TaskState, TaskView, WorktreeRecord,
+};
+use thiserror::Error;
+
+use crate::text;
+
+#[derive(Debug, Error)]
+pub enum BoardError {
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    /// The caller is not who may do this.
+    #[error("{0}")]
+    NotAllowed(String),
+    /// The thing named is not on the board.
+    #[error("{0}")]
+    NotFound(String),
+    /// The thing named is there, and this cannot be done to it as it stands.
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl BoardError {
+    /// A short fixed word for the kind of refusal, for a caller that is a program.
+    pub fn code(&self) -> &'static str {
+        match self {
+            BoardError::Ledger(_) => "store-failed",
+            BoardError::NotAllowed(_) => "not-allowed",
+            BoardError::NotFound(_) => "not-found",
+            BoardError::Refused(_) => "refused",
+        }
+    }
+}
+
+/// Who is making a call: the person at the command line or the window, or a seat's agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    Person,
+    Seat(Seat),
+}
+
+impl Caller {
+    fn party(&self) -> Party {
+        match self {
+            Caller::Person => Party::Person,
+            Caller::Seat(seat) => Party::Seat(seat.id),
+        }
+    }
+}
+
+pub struct Board {
+    ledger: Ledger,
+    clock: Arc<dyn Clock>,
+}
+
+fn refused<T>(why: impl Into<String>) -> Result<T, BoardError> {
+    Err(BoardError::Refused(why.into()))
+}
+
+fn slug_of(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "project".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn seat_name_is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        && !name.starts_with('-')
+        && name != PERSON
+        && name != BOARD
+}
+
+impl Board {
+    pub fn new(ledger: Ledger, clock: Arc<dyn Clock>) -> Self {
+        Self { ledger, clock }
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// Who a call is from. A pass that no seat holds is refused; it is never taken for the
+    /// person.
+    pub fn caller(&self, pass: Option<&str>) -> Result<Caller, BoardError> {
+        match pass {
+            None => Ok(Caller::Person),
+            Some(pass) => self
+                .ledger
+                .seat_by_pass(pass)?
+                .map(Caller::Seat)
+                .ok_or_else(|| BoardError::NotAllowed("no seat holds this pass".to_owned())),
+        }
+    }
+
+    /// The project a call is about: a seat's own; for the person, the one named by its short
+    /// name or by a folder that is the project's or lies inside it.
+    pub fn project_for(
+        &self,
+        caller: &Caller,
+        named: Option<&str>,
+    ) -> Result<Project, BoardError> {
+        if let Caller::Seat(seat) = caller {
+            return self
+                .ledger
+                .project(seat.project_id)?
+                .ok_or_else(|| BoardError::NotFound("this seat's project is gone".to_owned()));
+        }
+        let Some(named) = named else {
+            return Err(BoardError::NotFound("no project was named".to_owned()));
+        };
+        if let Some(project) = self.ledger.project_by_slug(named)? {
+            return Ok(project);
+        }
+        let asked = Path::new(named);
+        self.ledger
+            .projects()?
+            .into_iter()
+            .filter(|project| asked.starts_with(&project.dir))
+            .max_by_key(|project| project.dir.len())
+            .ok_or_else(|| {
+                BoardError::NotFound(format!(
+                    "no project is at {named}; add one with: cf4 project add"
+                ))
+            })
+    }
+
+    fn lead(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {
+        match caller {
+            Caller::Person => Ok(()),
+            Caller::Seat(seat)
+                if seat.role == SeatRole::Chief && seat.project_id == project.id =>
+            {
+                Ok(())
+            }
+            Caller::Seat(_) => Err(BoardError::NotAllowed(format!(
+                "only the Chief or the person may {doing}"
+            ))),
+        }
+    }
+
+    fn person_only(caller: &Caller, doing: &str) -> Result<(), BoardError> {
+        match caller {
+            Caller::Person => Ok(()),
+            Caller::Seat(_) => Err(BoardError::NotAllowed(format!(
+                "only the person may {doing}"
+            ))),
+        }
+    }
+
+    fn task_in(&self, project: &Project, task_id: i64) -> Result<Task, BoardError> {
+        self.ledger
+            .task(task_id)?
+            .filter(|task| task.project_id == project.id)
+            .ok_or_else(|| {
+                BoardError::NotFound(format!("{} is not on this board", task_label(task_id)))
+            })
+    }
+
+    // Setting a project up
+
+    /// Adds a project. `dir` is the project's folder as the host resolved it.
+    pub fn project_add(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+    ) -> Result<Project, BoardError> {
+        Self::person_only(caller, "add a project")?;
+        if let Some(existing) = self
+            .ledger
+            .projects()?
+            .into_iter()
+            .find(|project| project.dir == dir)
+        {
+            return Ok(existing);
+        }
+        let folder = Path::new(dir)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = name.map_or(folder, str::to_owned);
+        let base = slug_of(&name);
+        let mut slug = base.clone();
+        let mut n = 2;
+        while self.ledger.project_by_slug(&slug)?.is_some() {
+            slug = format!("{base}-{n}");
+            n += 1;
+        }
+        Ok(self.ledger.project_add(&slug, &name, dir, self.now())?)
+    }
+
+    /// Adds a seat. `pass` is the fresh pass the host made for it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seat_add(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        role: SeatRole,
+        harness: &str,
+        model: Option<&str>,
+        args: &[String],
+        pass: &str,
+    ) -> Result<Seat, BoardError> {
+        Self::person_only(caller, "add a seat")?;
+        if !seat_name_is_plain(name) {
+            return refused(format!(
+                "a seat's name is lowercase letters, digits and dashes, and not {PERSON:?} or \
+                 {BOARD:?}: {name:?}"
+            ));
+        }
+        if self.ledger.seat_by_name(project.id, name)?.is_some() {
+            return refused(format!("a seat named {name} is already on this board"));
+        }
+        if role == SeatRole::Chief && self.ledger.chief(project.id)?.is_some() {
+            return refused("this project already has a Chief");
+        }
+        let seat = NewSeat {
+            project_id: project.id,
+            name,
+            role,
+            harness,
+            model,
+            args,
+            pass,
+        };
+        Ok(self.ledger.seat_add(&seat, self.now())?)
+    }
+
+    // Messages
+
+    fn party_named(&self, project: &Project, name: &str) -> Result<Party, BoardError> {
+        if name == PERSON {
+            return Ok(Party::Person);
+        }
+        self.ledger
+            .seat_by_name(project.id, name)?
+            .map(|seat| Party::Seat(seat.id))
+            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))
+    }
+
+    /// A plain message from the caller to a seat, or to the person.
+    pub fn say(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        to: &str,
+        body: &str,
+    ) -> Result<Message, BoardError> {
+        let to = self.party_named(project, to)?;
+        if let Caller::Seat(seat) = caller {
+            let to_chief = match to {
+                Party::Seat(id) => self
+                    .ledger
+                    .seat(id)?
+                    .is_some_and(|other| other.role == SeatRole::Chief),
+                Party::Person | Party::Board => true,
+            };
+            if seat.role == SeatRole::Worker && !to_chief {
+                return Err(BoardError::NotAllowed(
+                    "a worker writes to the Chief or to the person".to_owned(),
+                ));
+            }
+            if to == Party::Seat(seat.id) {
+                return refused("a seat does not write to itself");
+            }
+        }
+        Ok(self.ledger.message_add(
+            &NewMessage {
+                project_id: project.id,
+                to,
+                from: caller.party(),
+                task_id: None,
+                kind: MessageKind::Note,
+                body,
+                reply_to: None,
+            },
+            self.now(),
+        )?)
+    }
+
+    /// What the caller has not read, now read. Reading a task is what starts it.
+    pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        let now = self.now();
+        let messages = match caller {
+            Caller::Person => self.ledger.unread_for_person(project.id)?,
+            Caller::Seat(seat) => self.ledger.unread_for_seat(seat.id)?,
+        };
+        let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
+        self.ledger.mark_read(&ids, now)?;
+        if let Caller::Seat(seat) = caller {
+            for message in &messages {
+                let starts = match message.kind {
+                    MessageKind::Task => Some(TaskState::Queued),
+                    MessageKind::Answer => Some(TaskState::Waiting),
+                    _ => None,
+                };
+                let Some(from_state) = starts else { continue };
+                let task = match message.task_id {
+                    Some(id) => self.ledger.task(id)?,
+                    None => self.ledger.open_task_of(seat.id)?,
+                };
+                if let Some(task) = task {
+                    if task.assignee == Some(seat.id) && task.state == from_state {
+                        self.ledger.task_set_state(task.id, TaskState::Working, now)?;
+                    }
+                }
+            }
+        }
+        Ok(messages)
+    }
+
+    /// A question from a seat: a worker's goes to the Chief, the Chief's to the person.
+    pub fn ask(&self, caller: &Caller, question: &str) -> Result<Message, BoardError> {
+        let Caller::Seat(seat) = caller else {
+            return refused("ask is for a seat; to write to a seat, use: cf4 say <seat> <text>");
+        };
+        let now = self.now();
+        let task = self.ledger.open_task_of(seat.id)?;
+        let to = match seat.role {
+            SeatRole::Chief => Party::Person,
+            SeatRole::Worker => self
+                .ledger
+                .chief(seat.project_id)?
+                .map_or(Party::Person, |chief| Party::Seat(chief.id)),
+        };
+        if let Some(task) = &task {
+            if matches!(task.state, TaskState::Queued | TaskState::Working) {
+                self.ledger.task_set_state(task.id, TaskState::Waiting, now)?;
+            }
+        }
+        Ok(self.ledger.message_add(
+            &NewMessage {
+                project_id: seat.project_id,
+                to,
+                from: Party::Seat(seat.id),
+                task_id: task.map(|task| task.id),
+                kind: MessageKind::Question,
+                body: question,
+                reply_to: None,
+            },
+            now,
+        )?)
+    }
+
+    /// The answer to a question, from whoever it was put to (or from the person).
+    pub fn answer(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        body: &str,
+    ) -> Result<Message, BoardError> {
+        let question = self
+            .ledger
+            .message(message_id)?
+            .filter(|message| message.project_id == project.id)
+            .ok_or_else(|| {
+                BoardError::NotFound(format!(
+                    "{} is not on this board",
+                    message_label(message_id)
+                ))
+            })?;
+        if question.kind != MessageKind::Question {
+            return refused(format!("{} is not a question", message_label(message_id)));
+        }
+        let asked = match caller {
+            Caller::Person => true,
+            Caller::Seat(seat) => question.to == Party::Seat(seat.id),
+        };
+        if !asked {
+            return Err(BoardError::NotAllowed(format!(
+                "{} was not put to this seat",
+                message_label(message_id)
+            )));
+        }
+        let now = self.now();
+        self.ledger.mark_read(&[question.id], now)?;
+        if let Some(task_id) = question.task_id {
+            self.ledger.task_set_nudged(task_id, false)?;
+        }
+        Ok(self.ledger.message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: question.from,
+                from: caller.party(),
+                task_id: question.task_id,
+                kind: MessageKind::Answer,
+                body,
+                reply_to: Some(question.id),
+            },
+            now,
+        )?)
+    }
+
+    // Tasks
+
+    pub fn task_new(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+    ) -> Result<Task, BoardError> {
+        self.lead(caller, project, "write a task")?;
+        if title.trim().is_empty() {
+            return refused("a task needs a title");
+        }
+        Ok(self
+            .ledger
+            .task_add(project.id, title.trim(), brief.trim(), self.now())?)
+    }
+
+    /// Whether a task may be given to a seat. Nothing is changed: the host makes the task's
+    /// copy first and then calls [`Board::assigned`].
+    pub fn may_assign(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        seat: &str,
+    ) -> Result<(Task, Seat), BoardError> {
+        self.lead(caller, project, "give out a task")?;
+        let task = self.task_in(project, task_id)?;
+        if task.state != TaskState::Backlog {
+            return refused(format!(
+                "{} is already given out",
+                task_label(task.id)
+            ));
+        }
+        let seat = self
+            .ledger
+            .seat_by_name(project.id, seat)?
+            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {seat}")))?;
+        if seat.role != SeatRole::Worker {
+            return refused("a task is given to a worker; the Chief gives tasks out");
+        }
+        if let Some(open) = self.ledger.open_task_of(seat.id)? {
+            return refused(format!(
+                "{} still holds {}; a worker holds one task at a time",
+                seat.name,
+                task_label(open.id)
+            ));
+        }
+        Ok((task, seat))
+    }
+
+    /// Records that a task was given to a seat, with the copy made for it, and writes the
+    /// task into the seat's inbox.
+    pub fn assigned(
+        &self,
+        caller: &Caller,
+        task: &Task,
+        seat: &Seat,
+        copy: &WorktreeRecord,
+    ) -> Result<Task, BoardError> {
+        let now = self.now();
+        self.ledger.copy_put(task.id, copy)?;
+        self.ledger.task_set_assignee(task.id, Some(seat.id), now)?;
+        self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+        self.ledger.message_add(
+            &NewMessage {
+                project_id: task.project_id,
+                to: Party::Seat(seat.id),
+                from: caller.party(),
+                task_id: Some(task.id),
+                kind: MessageKind::Task,
+                body: &text::task_body(&task_label(task.id), &task.title, &task.brief),
+                reply_to: None,
+            },
+            now,
+        )?;
+        self.reread(task.id)
+    }
+
+    fn reread(&self, task_id: i64) -> Result<Task, BoardError> {
+        self.ledger.task(task_id)?.ok_or_else(|| {
+            BoardError::NotFound(format!("{} is not on this board", task_label(task_id)))
+        })
+    }
+
+    /// A seat reports its task's result. The result goes to the Chief, or to the person when
+    /// the project has no Chief.
+    pub fn task_finish(
+        &self,
+        caller: &Caller,
+        task_id: Option<i64>,
+        result: &str,
+    ) -> Result<Task, BoardError> {
+        let Caller::Seat(seat) = caller else {
+            return refused("a task is finished by the seat that holds it");
+        };
+        if result.trim().is_empty() {
+            return refused("say what the result is, in one line");
+        }
+        let task = match task_id {
+            Some(id) => self.ledger.task(id)?,
+            None => self.ledger.open_task_of(seat.id)?,
+        };
+        let Some(task) = task.filter(|task| task.assignee == Some(seat.id)) else {
+            return Err(BoardError::NotFound(
+                "this seat holds no such task".to_owned(),
+            ));
+        };
+        match task.state {
+            TaskState::Queued | TaskState::Working | TaskState::Waiting => {}
+            TaskState::Done => {
+                return refused(format!(
+                    "{} is already reported as done",
+                    task_label(task.id)
+                ))
+            }
+            TaskState::Backlog | TaskState::Finished => {
+                return refused(format!("{} is not being worked on", task_label(task.id)))
+            }
+        }
+        let now = self.now();
+        self.ledger.task_set_result(task.id, result.trim(), now)?;
+        self.ledger.task_set_state(task.id, TaskState::Done, now)?;
+        let to = self
+            .ledger
+            .chief(task.project_id)?
+            .map_or(Party::Person, |chief| Party::Seat(chief.id));
+        self.ledger.message_add(
+            &NewMessage {
+                project_id: task.project_id,
+                to,
+                from: Party::Seat(seat.id),
+                task_id: Some(task.id),
+                kind: MessageKind::Result,
+                body: &text::result_body(&task_label(task.id), result.trim()),
+                reply_to: None,
+            },
+            now,
+        )?;
+        self.reread(task.id)
+    }
+
+    /// Whether a task may be accepted. Nothing is changed: the host merges the task's copy
+    /// and then calls [`Board::accepted`].
+    pub fn may_accept(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+    ) -> Result<(Task, WorktreeRecord), BoardError> {
+        self.lead(caller, project, "accept a task")?;
+        let task = self.task_in(project, task_id)?;
+        if task.state != TaskState::Done {
+            return refused(format!(
+                "{} is not reported as done; only a done task is accepted",
+                task_label(task.id)
+            ));
+        }
+        let copy = self.ledger.copy_of(task.id)?.ok_or_else(|| {
+            BoardError::NotFound(format!("{} has no copy to merge", task_label(task.id)))
+        })?;
+        Ok((task, copy))
+    }
+
+    /// Records that a task's work was merged. `copy_removed` says whether its copy is gone.
+    pub fn accepted(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
+        self.ledger
+            .task_set_state(task_id, TaskState::Finished, self.now())?;
+        if copy_removed {
+            self.ledger.copy_remove(task_id)?;
+        }
+        self.reread(task_id)
+    }
+
+    /// Sends a done task back to its seat with what to change.
+    pub fn rework(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        note: &str,
+    ) -> Result<Task, BoardError> {
+        self.lead(caller, project, "send a task back")?;
+        let task = self.task_in(project, task_id)?;
+        if task.state != TaskState::Done {
+            return refused(format!(
+                "{} is not reported as done; only a done task is sent back",
+                task_label(task.id)
+            ));
+        }
+        let Some(seat_id) = task.assignee else {
+            return refused(format!("{} is held by nobody", task_label(task.id)));
+        };
+        if note.trim().is_empty() {
+            return refused("say what to change");
+        }
+        let now = self.now();
+        self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+        self.ledger.task_set_nudged(task.id, false)?;
+        self.ledger.message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: Party::Seat(seat_id),
+                from: caller.party(),
+                task_id: Some(task.id),
+                kind: MessageKind::Task,
+                body: &text::rework_body(&task_label(task.id), note.trim()),
+                reply_to: None,
+            },
+            now,
+        )?;
+        self.reread(task.id)
+    }
+
+    /// A seat's turn ended. A worker whose task is being worked on, and who has nothing left
+    /// to read, is told once that the task is not finished. Says whether it was told.
+    pub fn turn_ended(&self, seat_id: i64) -> Result<bool, BoardError> {
+        let Some(seat) = self.ledger.seat(seat_id)? else {
+            return Ok(false);
+        };
+        if seat.role != SeatRole::Worker {
+            return Ok(false);
+        }
+        let Some(task) = self.ledger.open_task_of(seat.id)? else {
+            return Ok(false);
+        };
+        if task.state != TaskState::Working || task.nudged {
+            return Ok(false);
+        }
+        if !self.ledger.unread_for_seat(seat.id)?.is_empty() {
+            return Ok(false);
+        }
+        self.ledger.task_set_nudged(task.id, true)?;
+        self.ledger.message_add(
+            &NewMessage {
+                project_id: seat.project_id,
+                to: Party::Seat(seat.id),
+                from: Party::Board,
+                task_id: Some(task.id),
+                kind: MessageKind::Nudge,
+                body: &text::nudge_body(&task_label(task.id)),
+                reply_to: None,
+            },
+            self.now(),
+        )?;
+        Ok(true)
+    }
+
+    // How things are shown
+
+    pub fn party_name(&self, party: Party) -> Result<String, BoardError> {
+        Ok(match party {
+            Party::Person => PERSON.to_owned(),
+            Party::Board => BOARD.to_owned(),
+            Party::Seat(id) => self
+                .ledger
+                .seat(id)?
+                .map_or_else(|| format!("seat-{id}"), |seat| seat.name),
+        })
+    }
+
+    pub fn project_view(project: &Project) -> ProjectView {
+        ProjectView {
+            slug: project.slug.clone(),
+            name: project.name.clone(),
+            dir: project.dir.clone(),
+        }
+    }
+
+    pub fn task_view(&self, task: &Task) -> Result<TaskView, BoardError> {
+        let assignee = match task.assignee {
+            Some(id) => Some(self.party_name(Party::Seat(id))?),
+            None => None,
+        };
+        Ok(TaskView {
+            id: task_label(task.id),
+            title: task.title.clone(),
+            brief: task.brief.clone(),
+            state: task.state,
+            assignee,
+            result: task.result.clone(),
+            copy: self.ledger.copy_of(task.id)?,
+        })
+    }
+
+    pub fn message_view(&self, message: &Message) -> Result<MessageView, BoardError> {
+        Ok(MessageView {
+            id: message_label(message.id),
+            from: self.party_name(message.from)?,
+            to: self.party_name(message.to)?,
+            task_id: message.task_id.map(task_label),
+            kind: message.kind,
+            body: message.body.clone(),
+            reply_to: message.reply_to.map(message_label),
+            created_at_ms: message.created_at_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cf_base::time::ManualClock;
+
+    use super::*;
+
+    struct Demo {
+        board: Board,
+        project: Project,
+        chief: Caller,
+        worker: Caller,
+    }
+
+    fn seat_of(caller: &Caller) -> &Seat {
+        match caller {
+            Caller::Seat(seat) => seat,
+            Caller::Person => panic!("the person holds no seat"),
+        }
+    }
+
+    fn demo() -> Demo {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let project = board.project_add(&you, "/work/demo", None).unwrap();
+        board
+            .seat_add(&you, &project, "chief", SeatRole::Chief, "pi", None, &[], "pass-chief")
+            .unwrap();
+        board
+            .seat_add(&you, &project, "w1", SeatRole::Worker, "pi", None, &[], "pass-w1")
+            .unwrap();
+        let chief = board.caller(Some("pass-chief")).unwrap();
+        let worker = board.caller(Some("pass-w1")).unwrap();
+        Demo {
+            board,
+            project,
+            chief,
+            worker,
+        }
+    }
+
+    fn copy_for(task: &Task) -> WorktreeRecord {
+        WorktreeRecord {
+            task_id: task_label(task.id),
+            path: format!("/copies/demo/{}", task_label(task.id)),
+            branch: format!("cf4/{}", task_label(task.id)),
+            base_commit: "abc".to_owned(),
+            carried_paths: Vec::new(),
+            uncopied_main_changes: Vec::new(),
+        }
+    }
+
+    /// A task the Chief wrote and gave to the worker.
+    fn given(demo: &Demo) -> Task {
+        let task = demo
+            .board
+            .task_new(&demo.chief, &demo.project, "Say hi", "Write hi into hello.txt.")
+            .unwrap();
+        let (task, seat) = demo
+            .board
+            .may_assign(&demo.chief, &demo.project, task.id, "w1")
+            .unwrap();
+        demo.board
+            .assigned(&demo.chief, &task, &seat, &copy_for(&task))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_task_goes_from_the_chief_to_a_worker_and_back_to_be_accepted() {
+        let demo = demo();
+        let task = given(&demo);
+        assert_eq!(task.state, TaskState::Queued);
+
+        // Reading the task is what starts it: the receipt.
+        let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].kind, MessageKind::Task);
+        assert!(read[0].body.contains("T-1: Say hi"));
+        assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
+        assert!(demo.board.inbox(&demo.worker, &demo.project).unwrap().is_empty());
+
+        // Not done yet: nothing to accept.
+        assert!(matches!(
+            demo.board.may_accept(&demo.chief, &demo.project, task.id),
+            Err(BoardError::Refused(_))
+        ));
+
+        let done = demo
+            .board
+            .task_finish(&demo.worker, None, "hello.txt says hi")
+            .unwrap();
+        assert_eq!(done.state, TaskState::Done);
+        let told = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].kind, MessageKind::Result);
+        assert_eq!(told[0].body, "T-1 is done: hello.txt says hi");
+
+        let (task, copy) = demo
+            .board
+            .may_accept(&demo.chief, &demo.project, task.id)
+            .unwrap();
+        assert_eq!(copy.branch, "cf4/T-1");
+        let finished = demo.board.accepted(task.id, true).unwrap();
+        assert_eq!(finished.state, TaskState::Finished);
+        assert!(demo.board.task_view(&finished).unwrap().copy.is_none());
+        // The worker is free for the next task.
+        assert!(demo
+            .board
+            .ledger()
+            .open_task_of(seat_of(&demo.worker).id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn a_worker_cannot_do_what_is_the_chiefs_to_do() {
+        let demo = demo();
+        let task = given(&demo);
+        let not_allowed = |result: Result<(), BoardError>| {
+            assert!(matches!(result, Err(BoardError::NotAllowed(_))), "{result:?}");
+        };
+        not_allowed(
+            demo.board
+                .task_new(&demo.worker, &demo.project, "Mine", "")
+                .map(|_| ()),
+        );
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        // A worker does not accept its own work, or send it back.
+        not_allowed(
+            demo.board
+                .may_accept(&demo.worker, &demo.project, task.id)
+                .map(|_| ()),
+        );
+        not_allowed(
+            demo.board
+                .rework(&demo.worker, &demo.project, task.id, "again")
+                .map(|_| ()),
+        );
+        // Only the person sets a project up.
+        not_allowed(
+            demo.board
+                .seat_add(&demo.chief, &demo.project, "w2", SeatRole::Worker, "pi", None, &[], "p")
+                .map(|_| ()),
+        );
+        // A pass nobody holds is nobody, never the person.
+        assert!(matches!(
+            demo.board.caller(Some("made-up")),
+            Err(BoardError::NotAllowed(_))
+        ));
+        // The Chief does not finish a worker's task for it.
+        assert!(demo
+            .board
+            .task_finish(&demo.chief, Some(task.id), "I say it is done")
+            .is_err());
+    }
+
+    #[test]
+    fn a_worker_holds_one_task_at_a_time_and_a_task_is_given_out_once() {
+        let demo = demo();
+        let first = given(&demo);
+        let second = demo
+            .board
+            .task_new(&demo.chief, &demo.project, "Second", "")
+            .unwrap();
+        let busy = demo
+            .board
+            .may_assign(&demo.chief, &demo.project, second.id, "w1");
+        assert!(matches!(busy, Err(BoardError::Refused(why)) if why.contains("T-1")));
+        let again = demo
+            .board
+            .may_assign(&demo.chief, &demo.project, first.id, "w1");
+        assert!(matches!(again, Err(BoardError::Refused(_))));
+        let to_chief = demo
+            .board
+            .may_assign(&demo.chief, &demo.project, second.id, "chief");
+        assert!(matches!(to_chief, Err(BoardError::Refused(_))));
+    }
+
+    #[test]
+    fn a_turn_that_ends_without_the_task_finished_is_nudged_once() {
+        let demo = demo();
+        let task = given(&demo);
+        let worker = seat_of(&demo.worker).id;
+
+        // Not read yet: the task itself is still waiting to be read, so no nudge.
+        assert!(!demo.board.turn_ended(worker).unwrap());
+
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert!(demo.board.turn_ended(worker).unwrap());
+        let nudge = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(nudge.len(), 1);
+        assert_eq!(nudge[0].kind, MessageKind::Nudge);
+        assert_eq!(nudge[0].from, Party::Board);
+        assert!(nudge[0].body.contains("cf4 task finish"));
+
+        // Once is enough.
+        assert!(!demo.board.turn_ended(worker).unwrap());
+        // The Chief's turns ending are nobody's business.
+        assert!(!demo.board.turn_ended(seat_of(&demo.chief).id).unwrap());
+
+        // Sent back with a note, the seat may be nudged once more for the new round.
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        assert!(!demo.board.turn_ended(worker).unwrap());
+        demo.board
+            .rework(&demo.chief, &demo.project, task.id, "also say bye")
+            .unwrap();
+        let back = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(back[0].body, "T-1 needs more work: also say bye");
+        assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
+        assert!(demo.board.turn_ended(worker).unwrap());
+    }
+
+    #[test]
+    fn a_question_makes_the_task_wait_until_its_answer_is_read() {
+        let demo = demo();
+        let task = given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+
+        let question = demo.board.ask(&demo.worker, "Which greeting?").unwrap();
+        assert_eq!(question.to, Party::Seat(seat_of(&demo.chief).id));
+        assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Waiting);
+        // A seat that waits for an answer is not nudged.
+        assert!(!demo.board.turn_ended(worker).unwrap());
+
+        // Only who was asked, or the person, answers.
+        assert!(matches!(
+            demo.board
+                .answer(&demo.worker, &demo.project, question.id, "hi"),
+            Err(BoardError::NotAllowed(_))
+        ));
+        let answer = demo
+            .board
+            .answer(&demo.chief, &demo.project, question.id, "Use hi.")
+            .unwrap();
+        assert_eq!(answer.to, Party::Seat(worker));
+        assert_eq!(answer.reply_to, Some(question.id));
+        assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Waiting);
+
+        let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(read[0].kind, MessageKind::Answer);
+        assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
+
+        // The Chief's own question goes to the person.
+        let up = demo.board.ask(&demo.chief, "Ship it?").unwrap();
+        assert_eq!(up.to, Party::Person);
+        let mine = demo.board.inbox(&Caller::Person, &demo.project).unwrap();
+        assert_eq!(mine.len(), 1);
+        demo.board
+            .answer(&Caller::Person, &demo.project, up.id, "Yes.")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_worker_writes_to_the_chief_or_the_person_and_to_no_other_worker() {
+        let demo = demo();
+        demo.board
+            .seat_add(
+                &Caller::Person,
+                &demo.project,
+                "w2",
+                SeatRole::Worker,
+                "pi",
+                None,
+                &[],
+                "pass-w2",
+            )
+            .unwrap();
+        assert!(demo.board.say(&demo.worker, &demo.project, "chief", "hi").is_ok());
+        assert!(demo.board.say(&demo.worker, &demo.project, PERSON, "hi").is_ok());
+        assert!(matches!(
+            demo.board.say(&demo.worker, &demo.project, "w2", "psst"),
+            Err(BoardError::NotAllowed(_))
+        ));
+        assert!(demo.board.say(&demo.chief, &demo.project, "w2", "hello").is_ok());
+        assert!(matches!(
+            demo.board.say(&Caller::Person, &demo.project, "nobody", "hello"),
+            Err(BoardError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
+        let demo = demo();
+        let you = Caller::Person;
+        let inner = demo
+            .board
+            .project_add(&you, "/work/demo/tools/inner", Some("Inner Tool"))
+            .unwrap();
+        assert_eq!(inner.slug, "inner-tool");
+        // Adding the same folder again gives the same project back.
+        assert_eq!(
+            demo.board.project_add(&you, "/work/demo", None).unwrap(),
+            demo.project
+        );
+        // A second project with the same name gets its own short name.
+        let twin = demo
+            .board
+            .project_add(&you, "/elsewhere/demo", None)
+            .unwrap();
+        assert_eq!(twin.slug, "demo-2");
+
+        let named = |text: &str| demo.board.project_for(&you, Some(text)).map(|p| p.slug);
+        assert_eq!(named("demo").unwrap(), "demo");
+        assert_eq!(named("/work/demo/src/deep").unwrap(), "demo");
+        // The innermost project that holds the folder.
+        assert_eq!(named("/work/demo/tools/inner/src").unwrap(), "inner-tool");
+        assert!(matches!(named("/work/other"), Err(BoardError::NotFound(_))));
+        // A folder whose name only starts the same is not inside the project.
+        assert!(matches!(named("/work/demolition"), Err(BoardError::NotFound(_))));
+        // A seat's project is its own, whatever is named.
+        assert_eq!(
+            demo.board
+                .project_for(&demo.worker, Some("inner-tool"))
+                .unwrap(),
+            demo.project
+        );
+    }
+
+    #[test]
+    fn a_seats_name_is_plain_and_a_project_has_one_chief() {
+        let demo = demo();
+        let you = Caller::Person;
+        let add = |name: &str, role: SeatRole| {
+            demo.board
+                .seat_add(&you, &demo.project, name, role, "pi", None, &[], name)
+                .map(|seat| seat.name)
+        };
+        for bad in ["", "You", PERSON, BOARD, "two words", "-x", "w1"] {
+            assert!(matches!(add(bad, SeatRole::Worker), Err(BoardError::Refused(_))), "{bad:?}");
+        }
+        assert!(matches!(add("boss", SeatRole::Chief), Err(BoardError::Refused(_))));
+        assert_eq!(add("w-2", SeatRole::Worker).unwrap(), "w-2");
+    }
+}

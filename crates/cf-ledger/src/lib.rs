@@ -1,0 +1,920 @@
+//! The board's durable store: one SQLite file holding projects, seats, tasks, each task's
+//! copy, and messages. It keeps what is so; the rules about what may happen are `cf-engine`'s.
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use cf_proto::{MessageKind, SeatRole, TaskState, WorktreeRecord};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use thiserror::Error;
+
+/// The store's layout as this code reads and writes it.
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE projects (
+    id            INTEGER PRIMARY KEY,
+    slug          TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    dir           TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE seats (
+    id            INTEGER PRIMARY KEY,
+    project_id    INTEGER NOT NULL REFERENCES projects(id),
+    name          TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    harness       TEXT NOT NULL,
+    model         TEXT,
+    args          TEXT NOT NULL,
+    pass          TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    UNIQUE (project_id, name)
+);
+CREATE TABLE tasks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id    INTEGER NOT NULL REFERENCES projects(id),
+    title         TEXT NOT NULL,
+    brief         TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    assignee      INTEGER REFERENCES seats(id),
+    result        TEXT,
+    nudged        INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE task_copies (
+    task_id               INTEGER PRIMARY KEY REFERENCES tasks(id),
+    path                  TEXT NOT NULL,
+    branch                TEXT NOT NULL,
+    base_commit           TEXT NOT NULL,
+    carried_paths         TEXT NOT NULL,
+    uncopied_main_changes TEXT NOT NULL
+);
+CREATE TABLE messages (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id    INTEGER NOT NULL REFERENCES projects(id),
+    to_seat       INTEGER REFERENCES seats(id),
+    from_seat     INTEGER REFERENCES seats(id),
+    from_board    INTEGER NOT NULL DEFAULT 0,
+    task_id       INTEGER REFERENCES tasks(id),
+    kind          TEXT NOT NULL,
+    body          TEXT NOT NULL,
+    reply_to      INTEGER REFERENCES messages(id),
+    created_at_ms INTEGER NOT NULL,
+    pointed_at_ms INTEGER,
+    read_at_ms    INTEGER
+);
+CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
+";
+
+#[derive(Debug, Error)]
+pub enum LedgerError {
+    #[error("the board's store failed: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("the board's store holds a value this ConsensFlow does not know: {0}")]
+    Unknown(String),
+    #[error("the board's store was left locked by a writer that failed")]
+    Poisoned,
+    #[error("the board's store was written by a newer ConsensFlow (layout {found}; this one reads {known})")]
+    Newer { found: i64, known: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seat {
+    pub id: i64,
+    pub project_id: i64,
+    pub name: String,
+    pub role: SeatRole,
+    pub harness: String,
+    pub model: Option<String>,
+    pub args: Vec<String>,
+    /// What this seat's pane is handed at launch, and shows to make a call as this seat.
+    pub pass: String,
+}
+
+/// A seat as it is first written down.
+#[derive(Debug, Clone)]
+pub struct NewSeat<'a> {
+    pub project_id: i64,
+    pub name: &'a str,
+    pub role: SeatRole,
+    pub harness: &'a str,
+    pub model: Option<&'a str>,
+    pub args: &'a [String],
+    pub pass: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Task {
+    pub id: i64,
+    pub project_id: i64,
+    pub title: String,
+    pub brief: String,
+    pub state: TaskState,
+    pub assignee: Option<i64>,
+    pub result: Option<String>,
+    /// Whether its seat was already told that a turn ended without the task being finished.
+    pub nudged: bool,
+}
+
+/// Who a message is from or for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Party {
+    Person,
+    Board,
+    Seat(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub id: i64,
+    pub project_id: i64,
+    pub to: Party,
+    pub from: Party,
+    pub task_id: Option<i64>,
+    pub kind: MessageKind,
+    pub body: String,
+    pub reply_to: Option<i64>,
+    pub created_at_ms: u64,
+    /// When its seat's pane was told there is something to read.
+    pub pointed_at_ms: Option<u64>,
+    /// When its seat read it: the receipt.
+    pub read_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMessage<'a> {
+    pub project_id: i64,
+    pub to: Party,
+    pub from: Party,
+    pub task_id: Option<i64>,
+    pub kind: MessageKind,
+    pub body: &'a str,
+    pub reply_to: Option<i64>,
+}
+
+pub struct Ledger {
+    conn: Mutex<Connection>,
+}
+
+fn role_text(role: SeatRole) -> &'static str {
+    match role {
+        SeatRole::Chief => "chief",
+        SeatRole::Worker => "worker",
+    }
+}
+
+fn role_from(text: &str) -> Result<SeatRole, LedgerError> {
+    match text {
+        "chief" => Ok(SeatRole::Chief),
+        "worker" => Ok(SeatRole::Worker),
+        other => Err(LedgerError::Unknown(format!("seat role {other:?}"))),
+    }
+}
+
+fn state_text(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Backlog => "backlog",
+        TaskState::Queued => "queued",
+        TaskState::Working => "working",
+        TaskState::Waiting => "waiting",
+        TaskState::Done => "done",
+        TaskState::Finished => "finished",
+    }
+}
+
+fn state_from(text: &str) -> Result<TaskState, LedgerError> {
+    match text {
+        "backlog" => Ok(TaskState::Backlog),
+        "queued" => Ok(TaskState::Queued),
+        "working" => Ok(TaskState::Working),
+        "waiting" => Ok(TaskState::Waiting),
+        "done" => Ok(TaskState::Done),
+        "finished" => Ok(TaskState::Finished),
+        other => Err(LedgerError::Unknown(format!("task state {other:?}"))),
+    }
+}
+
+fn kind_text(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Task => "task",
+        MessageKind::Result => "result",
+        MessageKind::Question => "question",
+        MessageKind::Answer => "answer",
+        MessageKind::Note => "note",
+        MessageKind::Nudge => "nudge",
+    }
+}
+
+fn kind_from(text: &str) -> Result<MessageKind, LedgerError> {
+    match text {
+        "task" => Ok(MessageKind::Task),
+        "result" => Ok(MessageKind::Result),
+        "question" => Ok(MessageKind::Question),
+        "answer" => Ok(MessageKind::Answer),
+        "note" => Ok(MessageKind::Note),
+        "nudge" => Ok(MessageKind::Nudge),
+        other => Err(LedgerError::Unknown(format!("message kind {other:?}"))),
+    }
+}
+
+fn ms(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn from_ms(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+fn list(text: &str) -> Result<Vec<String>, LedgerError> {
+    serde_json::from_str(text).map_err(|e| LedgerError::Unknown(format!("list {text:?}: {e}")))
+}
+
+fn list_text(items: &[String]) -> String {
+    serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
+}
+
+const PROJECT_COLS: &str = "id, slug, name, dir";
+const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass";
+const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged";
+const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
+                            reply_to, created_at_ms, pointed_at_ms, read_at_ms";
+
+/// A row as SQLite hands it over, before the text in it is read as this code's own types.
+type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
+
+fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        slug: row.get(1)?,
+        name: row.get(2)?,
+        dir: row.get(3)?,
+    })
+}
+
+fn seat_row(row: &Row<'_>) -> Raw<Seat> {
+    let role: String = row.get(3)?;
+    let args: String = row.get(6)?;
+    let (id, project_id, name) = (row.get(0)?, row.get(1)?, row.get(2)?);
+    let (harness, model, pass) = (row.get(4)?, row.get(5)?, row.get(7)?);
+    Ok((|| {
+        Ok(Seat {
+            id,
+            project_id,
+            name,
+            role: role_from(&role)?,
+            harness,
+            model,
+            args: list(&args)?,
+            pass,
+        })
+    })())
+}
+
+fn task_row(row: &Row<'_>) -> Raw<Task> {
+    let state: String = row.get(4)?;
+    let nudged: i64 = row.get(7)?;
+    let (id, project_id, title, brief) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+    let (assignee, result) = (row.get(5)?, row.get(6)?);
+    Ok(state_from(&state).map(|state| Task {
+        id,
+        project_id,
+        title,
+        brief,
+        state,
+        assignee,
+        result,
+        nudged: nudged != 0,
+    }))
+}
+
+fn message_row(row: &Row<'_>) -> Raw<Message> {
+    let to_seat: Option<i64> = row.get(2)?;
+    let from_seat: Option<i64> = row.get(3)?;
+    let from_board: i64 = row.get(4)?;
+    let kind: String = row.get(6)?;
+    let created: i64 = row.get(9)?;
+    let pointed: Option<i64> = row.get(10)?;
+    let read: Option<i64> = row.get(11)?;
+    let (id, project_id, task_id, body, reply_to) =
+        (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
+    let from = match (from_seat, from_board != 0) {
+        (Some(seat), _) => Party::Seat(seat),
+        (None, true) => Party::Board,
+        (None, false) => Party::Person,
+    };
+    Ok(kind_from(&kind).map(|kind| Message {
+        id,
+        project_id,
+        to: to_seat.map_or(Party::Person, Party::Seat),
+        from,
+        task_id,
+        kind,
+        body,
+        reply_to,
+        created_at_ms: from_ms(created),
+        pointed_at_ms: pointed.map(from_ms),
+        read_at_ms: read.map(from_ms),
+    }))
+}
+
+impl Ledger {
+    /// Opens the store at `path`, making it when it is not there.
+    pub fn open(path: &Path) -> Result<Self, LedgerError> {
+        if let Some(parent) = path.parent() {
+            // A folder that cannot be made shows as the open's own error just below.
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        Self::prepared(conn)
+    }
+
+    /// A store that lives in memory, for tests.
+    pub fn in_memory() -> Result<Self, LedgerError> {
+        Self::prepared(Connection::open_in_memory()?)
+    }
+
+    fn prepared(conn: Connection) -> Result<Self, LedgerError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match found {
+            0 => {
+                conn.execute_batch(&format!(
+                    "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))?;
+            }
+            SCHEMA_VERSION => {}
+            newer => {
+                return Err(LedgerError::Newer {
+                    found: newer,
+                    known: SCHEMA_VERSION,
+                })
+            }
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
+        self.conn.lock().map_err(|_| LedgerError::Poisoned)
+    }
+
+    fn one<T>(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        read: impl FnOnce(&Row<'_>) -> Raw<T>,
+    ) -> Result<Option<T>, LedgerError> {
+        self.conn()?.query_row(sql, args, read).optional()?.transpose()
+    }
+
+    fn many<T>(
+        &self,
+        sql: &str,
+        args: impl rusqlite::Params,
+        read: impl Fn(&Row<'_>) -> Raw<T>,
+    ) -> Result<Vec<T>, LedgerError> {
+        let conn = self.conn()?;
+        let mut statement = conn.prepare(sql)?;
+        let rows = statement.query_map(args, read)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    // Projects
+
+    pub fn project_add(
+        &self,
+        slug: &str,
+        name: &str,
+        dir: &str,
+        now_ms: u64,
+    ) -> Result<Project, LedgerError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO projects (slug, name, dir, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![slug, name, dir, ms(now_ms)],
+        )?;
+        Ok(Project {
+            id: conn.last_insert_rowid(),
+            slug: slug.to_owned(),
+            name: name.to_owned(),
+            dir: dir.to_owned(),
+        })
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>, LedgerError> {
+        self.many(
+            &format!("SELECT {PROJECT_COLS} FROM projects ORDER BY id"),
+            [],
+            |row| project_row(row).map(Ok),
+        )
+    }
+
+    pub fn project(&self, id: i64) -> Result<Option<Project>, LedgerError> {
+        self.one(
+            &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
+            [id],
+            |row| project_row(row).map(Ok),
+        )
+    }
+
+    pub fn project_by_slug(&self, slug: &str) -> Result<Option<Project>, LedgerError> {
+        self.one(
+            &format!("SELECT {PROJECT_COLS} FROM projects WHERE slug = ?1"),
+            [slug],
+            |row| project_row(row).map(Ok),
+        )
+    }
+
+    // Seats
+
+    pub fn seat_add(&self, seat: &NewSeat<'_>, now_ms: u64) -> Result<Seat, LedgerError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO seats (project_id, name, role, harness, model, args, pass, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                seat.project_id,
+                seat.name,
+                role_text(seat.role),
+                seat.harness,
+                seat.model,
+                list_text(seat.args),
+                seat.pass,
+                ms(now_ms)
+            ],
+        )?;
+        Ok(Seat {
+            id: conn.last_insert_rowid(),
+            project_id: seat.project_id,
+            name: seat.name.to_owned(),
+            role: seat.role,
+            harness: seat.harness.to_owned(),
+            model: seat.model.map(str::to_owned),
+            args: seat.args.to_vec(),
+            pass: seat.pass.to_owned(),
+        })
+    }
+
+    pub fn seat(&self, id: i64) -> Result<Option<Seat>, LedgerError> {
+        self.one(
+            &format!("SELECT {SEAT_COLS} FROM seats WHERE id = ?1"),
+            [id],
+            seat_row,
+        )
+    }
+
+    pub fn seat_by_pass(&self, pass: &str) -> Result<Option<Seat>, LedgerError> {
+        self.one(
+            &format!("SELECT {SEAT_COLS} FROM seats WHERE pass = ?1"),
+            [pass],
+            seat_row,
+        )
+    }
+
+    pub fn seat_by_name(&self, project_id: i64, name: &str) -> Result<Option<Seat>, LedgerError> {
+        self.one(
+            &format!("SELECT {SEAT_COLS} FROM seats WHERE project_id = ?1 AND name = ?2"),
+            params![project_id, name],
+            seat_row,
+        )
+    }
+
+    pub fn seats(&self, project_id: i64) -> Result<Vec<Seat>, LedgerError> {
+        self.many(
+            &format!("SELECT {SEAT_COLS} FROM seats WHERE project_id = ?1 ORDER BY id"),
+            [project_id],
+            seat_row,
+        )
+    }
+
+    pub fn chief(&self, project_id: i64) -> Result<Option<Seat>, LedgerError> {
+        self.one(
+            &format!(
+                "SELECT {SEAT_COLS} FROM seats WHERE project_id = ?1 AND role = 'chief' LIMIT 1"
+            ),
+            [project_id],
+            seat_row,
+        )
+    }
+
+    // Tasks
+
+    pub fn task_add(
+        &self,
+        project_id: i64,
+        title: &str,
+        brief: &str,
+        now_ms: u64,
+    ) -> Result<Task, LedgerError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, brief, state, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, 'backlog', ?4, ?4)",
+            params![project_id, title, brief, ms(now_ms)],
+        )?;
+        Ok(Task {
+            id: conn.last_insert_rowid(),
+            project_id,
+            title: title.to_owned(),
+            brief: brief.to_owned(),
+            state: TaskState::Backlog,
+            assignee: None,
+            result: None,
+            nudged: false,
+        })
+    }
+
+    pub fn task(&self, id: i64) -> Result<Option<Task>, LedgerError> {
+        self.one(
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
+            [id],
+            task_row,
+        )
+    }
+
+    pub fn tasks(&self, project_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY id"),
+            [project_id],
+            task_row,
+        )
+    }
+
+    /// The task a seat holds and has not had accepted, if it holds one.
+    pub fn open_task_of(&self, seat_id: i64) -> Result<Option<Task>, LedgerError> {
+        self.one(
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'finished')
+                 ORDER BY id LIMIT 1"
+            ),
+            [seat_id],
+            task_row,
+        )
+    }
+
+    pub fn task_set_state(
+        &self,
+        id: i64,
+        state: TaskState,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, state_text(state), ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_set_assignee(
+        &self,
+        id: i64,
+        seat_id: Option<i64>,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET assignee = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, seat_id, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_set_result(&self, id: i64, result: &str, now_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET result = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            params![id, result, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn task_set_nudged(&self, id: i64, nudged: bool) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET nudged = ?2 WHERE id = ?1",
+            params![id, i64::from(nudged)],
+        )?;
+        Ok(())
+    }
+
+    // Each task's copy
+
+    pub fn copy_put(&self, task_id: i64, record: &WorktreeRecord) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT OR REPLACE INTO task_copies
+                 (task_id, path, branch, base_commit, carried_paths, uncopied_main_changes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                task_id,
+                record.path,
+                record.branch,
+                record.base_commit,
+                list_text(&record.carried_paths),
+                list_text(&record.uncopied_main_changes)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn copy_of(&self, task_id: i64) -> Result<Option<WorktreeRecord>, LedgerError> {
+        self.one(
+            "SELECT path, branch, base_commit, carried_paths, uncopied_main_changes
+             FROM task_copies WHERE task_id = ?1",
+            [task_id],
+            |row| {
+                let carried: String = row.get(3)?;
+                let uncopied: String = row.get(4)?;
+                let (path, branch, base_commit) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                Ok((|| {
+                    Ok(WorktreeRecord {
+                        task_id: cf_proto::board::task_label(task_id),
+                        path,
+                        branch,
+                        base_commit,
+                        carried_paths: list(&carried)?,
+                        uncopied_main_changes: list(&uncopied)?,
+                    })
+                })())
+            },
+        )
+    }
+
+    pub fn copy_remove(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("DELETE FROM task_copies WHERE task_id = ?1", [task_id])?;
+        Ok(())
+    }
+
+    // Messages
+
+    pub fn message_add(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, LedgerError> {
+        let to_seat = match new.to {
+            Party::Seat(id) => Some(id),
+            Party::Person | Party::Board => None,
+        };
+        let (from_seat, from_board) = match new.from {
+            Party::Seat(id) => (Some(id), 0_i64),
+            Party::Board => (None, 1),
+            Party::Person => (None, 0),
+        };
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO messages
+                 (project_id, to_seat, from_seat, from_board, task_id, kind, body, reply_to,
+                  created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                new.project_id,
+                to_seat,
+                from_seat,
+                from_board,
+                new.task_id,
+                kind_text(new.kind),
+                new.body,
+                new.reply_to,
+                ms(now_ms)
+            ],
+        )?;
+        Ok(Message {
+            id: conn.last_insert_rowid(),
+            project_id: new.project_id,
+            to: to_seat.map_or(Party::Person, Party::Seat),
+            from: new.from,
+            task_id: new.task_id,
+            kind: new.kind,
+            body: new.body.to_owned(),
+            reply_to: new.reply_to,
+            created_at_ms: now_ms,
+            pointed_at_ms: None,
+            read_at_ms: None,
+        })
+    }
+
+    pub fn message(&self, id: i64) -> Result<Option<Message>, LedgerError> {
+        self.one(
+            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"),
+            [id],
+            message_row,
+        )
+    }
+
+    /// What a seat has not read, oldest first.
+    pub fn unread_for_seat(&self, seat_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE to_seat = ?1 AND read_at_ms IS NULL ORDER BY id"
+            ),
+            [seat_id],
+            message_row,
+        )
+    }
+
+    /// What the person has not read in one project, oldest first.
+    pub fn unread_for_person(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE project_id = ?1 AND to_seat IS NULL AND read_at_ms IS NULL ORDER BY id"
+            ),
+            [project_id],
+            message_row,
+        )
+    }
+
+    /// The seats that have something unread their pane was not yet told about.
+    pub fn seats_owed_a_pointer(&self) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT DISTINCT to_seat FROM messages
+             WHERE to_seat IS NOT NULL AND read_at_ms IS NULL AND pointed_at_ms IS NULL
+             ORDER BY to_seat",
+            [],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
+    /// Records that a seat's pane was told there is something to read.
+    pub fn mark_pointed(&self, seat_id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE messages SET pointed_at_ms = ?2
+             WHERE to_seat = ?1 AND read_at_ms IS NULL AND pointed_at_ms IS NULL",
+            params![seat_id, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets that a seat's pane was told, for what it still has not read: the pane that was
+    /// told is gone. With no seat named, for every seat.
+    pub fn forget_pointers(&self, seat_id: Option<i64>) -> Result<(), LedgerError> {
+        let conn = self.conn()?;
+        match seat_id {
+            Some(seat) => conn.execute(
+                "UPDATE messages SET pointed_at_ms = NULL WHERE to_seat = ?1 AND read_at_ms IS NULL",
+                [seat],
+            )?,
+            None => conn.execute(
+                "UPDATE messages SET pointed_at_ms = NULL WHERE read_at_ms IS NULL",
+                [],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {
+        let conn = self.conn()?;
+        for id in ids {
+            conn.execute(
+                "UPDATE messages SET read_at_ms = ?2 WHERE id = ?1 AND read_at_ms IS NULL",
+                params![id, ms(now_ms)],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seat<'a>(project_id: i64, name: &'a str, role: SeatRole, pass: &'a str) -> NewSeat<'a> {
+        NewSeat {
+            project_id,
+            name,
+            role,
+            harness: "pi",
+            model: None,
+            args: &[],
+            pass,
+        }
+    }
+
+    #[test]
+    fn what_is_written_is_read_back_after_the_store_is_closed_and_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("deep").join("board.sqlite3");
+        let record = WorktreeRecord {
+            task_id: "T-1".to_owned(),
+            path: "/copies/demo/T-1".to_owned(),
+            branch: "cf4/T-1".to_owned(),
+            base_commit: "abc".to_owned(),
+            carried_paths: vec![".env".to_owned()],
+            uncopied_main_changes: Vec::new(),
+        };
+        {
+            let ledger = Ledger::open(&path).unwrap();
+            let project = ledger.project_add("demo", "Demo", "/work/demo", 10).unwrap();
+            let args = vec!["--no-session".to_owned()];
+            let mut worker = seat(project.id, "w1", SeatRole::Worker, "pass-w1");
+            worker.model = Some("small");
+            worker.args = &args;
+            let worker = ledger.seat_add(&worker, 11).unwrap();
+            let task = ledger.task_add(project.id, "Say hi", "Write hi.", 12).unwrap();
+            ledger.task_set_assignee(task.id, Some(worker.id), 13).unwrap();
+            ledger.task_set_state(task.id, TaskState::Queued, 13).unwrap();
+            ledger.copy_put(task.id, &record).unwrap();
+        }
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_by_slug("demo").unwrap().unwrap();
+        assert_eq!(project.dir, "/work/demo");
+        let worker = ledger.seat_by_pass("pass-w1").unwrap().unwrap();
+        assert_eq!(worker.role, SeatRole::Worker);
+        assert_eq!(worker.model.as_deref(), Some("small"));
+        assert_eq!(worker.args, vec!["--no-session".to_owned()]);
+        let task = ledger.open_task_of(worker.id).unwrap().unwrap();
+        assert_eq!(task.state, TaskState::Queued);
+        assert_eq!(ledger.copy_of(task.id).unwrap(), Some(record));
+        ledger.copy_remove(task.id).unwrap();
+        assert_eq!(ledger.copy_of(task.id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_message_is_owed_a_pointer_until_told_and_unread_until_read() {
+        let ledger = Ledger::in_memory().unwrap();
+        let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+        let chief = ledger
+            .seat_add(&seat(project.id, "chief", SeatRole::Chief, "pass-c"), 1)
+            .unwrap();
+        let worker = ledger
+            .seat_add(&seat(project.id, "w1", SeatRole::Worker, "pass-w"), 1)
+            .unwrap();
+        let sent = ledger
+            .message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to: Party::Seat(worker.id),
+                    from: Party::Seat(chief.id),
+                    task_id: None,
+                    kind: MessageKind::Note,
+                    body: "hello",
+                    reply_to: None,
+                },
+                5,
+            )
+            .unwrap();
+        assert_eq!(ledger.seats_owed_a_pointer().unwrap(), vec![worker.id]);
+
+        ledger.mark_pointed(worker.id, 6).unwrap();
+        assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+        assert_eq!(ledger.unread_for_seat(worker.id).unwrap().len(), 1);
+
+        // The pane that was told is gone: the seat is owed its pointer again.
+        ledger.forget_pointers(Some(worker.id)).unwrap();
+        assert_eq!(ledger.seats_owed_a_pointer().unwrap(), vec![worker.id]);
+
+        ledger.mark_read(&[sent.id], 7).unwrap();
+        assert!(ledger.unread_for_seat(worker.id).unwrap().is_empty());
+        assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+        let read = ledger.message(sent.id).unwrap().unwrap();
+        assert_eq!(read.read_at_ms, Some(7));
+        assert_eq!(read.from, Party::Seat(chief.id));
+
+        // A message for the person is the person's to read, and owes no pane a pointer.
+        ledger
+            .message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Note,
+                    body: "for you",
+                    reply_to: None,
+                },
+                8,
+            )
+            .unwrap();
+        let mine = ledger.unread_for_person(project.id).unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].from, Party::Board);
+        assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_store_from_a_newer_consensflow_is_not_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        drop(Ledger::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        assert!(matches!(
+            Ledger::open(&path),
+            Err(LedgerError::Newer { found: 99, .. })
+        ));
+    }
+}
