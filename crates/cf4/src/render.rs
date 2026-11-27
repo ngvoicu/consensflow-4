@@ -33,7 +33,11 @@ fn kind_word(kind: MessageKind) -> &'static str {
 
 fn seat_status(seat: &SeatView) -> String {
     let Some(status) = &seat.status else {
-        return "not running".to_owned();
+        return if seat.running {
+            format!("reports nothing; see: cf4 screen {}", seat.name)
+        } else {
+            "not running".to_owned()
+        };
     };
     let mut word = match status.state {
         ProgramState::Idle => "idle",
@@ -288,6 +292,7 @@ mod tests {
             model: None,
             args: Vec::new(),
             pane_id: None,
+            running: false,
             status: None,
             unread: u32::from(held.is_some()),
             held: held.map(str::to_owned),

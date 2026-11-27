@@ -48,6 +48,26 @@ async fn main() -> ExitCode {
         env,
         harnesses: vec![Arc::new(cf_harness::Pi)],
     });
+    // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
+    // the panes' programs started, before it goes.
+    let stop = server.shutdown_handle();
+    tokio::spawn(async move {
+        let interrupted = tokio::signal::ctrl_c();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            if let Ok(mut asked) = signal(SignalKind::terminate()) {
+                tokio::select! {
+                    _ = interrupted => {}
+                    _ = asked.recv() => {}
+                }
+                let _ = stop.send(true);
+                return;
+            }
+        }
+        let _ = interrupted.await;
+        let _ = stop.send(true);
+    });
     match server.run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => refuse(why),

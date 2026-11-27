@@ -151,6 +151,16 @@ pub fn run(
         Command::Mcp => mcp::serve(input, out, &mut |call| {
             runtime.block_on(line.call(call)).map(|reply| render::reply(&reply))
         }),
+        Command::HostStop => match runtime.block_on(line.client.request(HostRequest::Shutdown)) {
+            Ok(_) => {
+                let _ = writeln!(out, "The host is ending, with every terminal it ran.");
+                0
+            }
+            Err(why) => {
+                let _ = writeln!(err, "cf4: the host did not answer: {why}");
+                1
+            }
+        },
         Command::Screen { ref seat } => match runtime.block_on(line.screen(seat)) {
             Ok(shown) => {
                 let _ = write!(out, "{shown}");

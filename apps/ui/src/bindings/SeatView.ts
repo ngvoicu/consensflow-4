@@ -6,7 +6,16 @@ export type SeatView = { name: string, role: SeatRole, harness: string, model: s
 /**
  * The person's own launch arguments for this seat, passed to the harness as they are.
  */
-args: Array<string>, paneId: string | null, status: Osc7501Record | null, 
+args: Array<string>, paneId: string | null, 
+/**
+ * Whether the seat's terminal is running now.
+ */
+running: boolean, 
+/**
+ * What the harness reports. A running terminal that has reported nothing shows a screen
+ * the harness says nothing about, such as a trust question at startup.
+ */
+status: Osc7501Record | null, 
 /**
  * Messages this seat has not read.
  */

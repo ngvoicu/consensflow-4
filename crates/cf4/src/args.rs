@@ -35,6 +35,7 @@ Anywhere
   --socket <path>                     which host
   --json                              the reply as JSON
   cf4 mcp                             the same board as an MCP server on stdin/stdout
+  cf4 host stop                       end the host and every terminal it runs
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,7 @@ pub enum Command {
     Mcp,
     Board { watch: bool },
     Screen { seat: String },
+    HostStop,
     Call(BoardCall),
 }
 
@@ -114,6 +116,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let command = match verb.as_slice() {
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
         ["mcp", ..] => Command::Mcp,
+        ["host", "stop"] => Command::HostStop,
         ["board" | "status", ..] => Command::Board {
             watch: switch(&mut words, "--watch"),
         },

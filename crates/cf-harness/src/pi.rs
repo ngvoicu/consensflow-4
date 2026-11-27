@@ -14,6 +14,11 @@ const FLAGS: &[Flag] = &[
               MCP server for this session",
     },
     Flag {
+        flag: "--append-system-prompt <launch folder>/role.md",
+        why: "adds the seat's place on the board to Pi's own instructions; nothing of Pi's is \
+              replaced",
+    },
+    Flag {
         flag: "--approve",
         why: "only in a copy ConsensFlow made of the project: trusts the project's own Pi \
               files there for this one launch; nothing is saved",
@@ -51,9 +56,12 @@ impl Harness for Pi {
         let extension = seat.launch_dir.join("cf4-door.mjs");
         let door = seat.launch_dir.join("door.txt");
 
+        let role = seat.launch_dir.join("role.md");
         let mut args = vec![
             "--extension".to_owned(),
             extension.to_string_lossy().into_owned(),
+            "--append-system-prompt".to_owned(),
+            role.to_string_lossy().into_owned(),
         ];
         if seat.in_copy {
             args.push("--approve".to_owned());
@@ -91,10 +99,16 @@ impl Harness for Pi {
             program: "pi".to_owned(),
             args,
             env,
-            files: vec![LaunchFile {
-                path: extension,
-                contents: DOOR_EXTENSION.to_owned(),
-            }],
+            files: vec![
+                LaunchFile {
+                    path: extension,
+                    contents: DOOR_EXTENSION.to_owned(),
+                },
+                LaunchFile {
+                    path: role,
+                    contents: seat.role_brief.to_owned(),
+                },
+            ],
             door: DeliveryDoor::File { path: door },
             status: StatusSource { settle_ms: 500 },
         }
@@ -118,6 +132,7 @@ mod tests {
             launch_dir: Path::new("/launch/w1"),
             agent_env: &agent_env,
             mcp,
+            role_brief: "You are a worker.",
         })
     }
 
@@ -125,8 +140,19 @@ mod tests {
     fn the_door_is_a_file_handed_in_by_the_extension_written_for_this_launch() {
         let spec = launch(false, None, &[], None);
         assert_eq!(spec.program, "pi");
-        assert_eq!(spec.args, ["--extension", "/launch/w1/cf4-door.mjs"]);
-        assert_eq!(spec.files.len(), 1);
+        assert_eq!(
+            spec.args,
+            [
+                "--extension",
+                "/launch/w1/cf4-door.mjs",
+                "--append-system-prompt",
+                "/launch/w1/role.md"
+            ]
+        );
+        // The seat's place on the board is added to Pi's instructions from a file.
+        assert_eq!(spec.files.len(), 2);
+        assert_eq!(spec.files[1].path, Path::new("/launch/w1/role.md"));
+        assert_eq!(spec.files[1].contents, "You are a worker.");
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/cf4-door.mjs"));
         assert!(spec.files[0].contents.contains("pi.sendUserMessage"));
         assert_eq!(
@@ -159,6 +185,8 @@ mod tests {
             [
                 "--extension",
                 "/launch/w1/cf4-door.mjs",
+                "--append-system-prompt",
+                "/launch/w1/role.md",
                 "--approve",
                 "--model",
                 "openai/small",
@@ -206,6 +234,7 @@ mod tests {
             launch_dir: Path::new("/launch/w1"),
             agent_env: &[],
             mcp: Some(&mcp),
+            role_brief: "",
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

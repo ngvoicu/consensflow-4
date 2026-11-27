@@ -1,0 +1,84 @@
+# CF4-14 — One harness end to end
+
+**A Chief and one worker, both real Pi, finished one real task from the command line: the person wrote to the Chief, the Chief wrote a task and gave it to the worker, the worker did it in its own copy and reported, the Chief read the diff and accepted, the work was merged and the copy removed. Run it with `scripts/demo-step3.sh`.**
+
+Run on 2026-11-27 on macOS 27.0.1 with Pi 1.6.0. Tags: **[live]** seen in these runs; **[test]** held by a test in this repository; **[doc]** Pi's own documentation; **[inf]** my inference.
+
+## What the owner must decide
+
+1. **Whether the core loop is right**: seats, one task per worker, one copy per task, `finish` → `diff` → `accept` or `rework`.
+2. **The board core was written new and small, not carried from ConsensFlow 3.** ConsensFlow 3's `cf-ledger` and `cf-engine` are about 64,000 lines of code, built on its own base crates and on reading the screen. What ConsensFlow 3's board does and this one does not yet is listed at the end.
+3. **Folder trust.** A copy ConsensFlow made is trusted for the one launch (Pi's `--approve`). The project's own folder is left to the person: there Pi asks its own question, in the Chief's terminal.
+4. **What Pi is launched with** (the list below).
+
+## The run [live]
+
+`scripts/demo-step3.sh`, both seats on `openai/gpt-5.6-luna` through the ChatGPT login, `--no-session --thinking low` as the person's own arguments:
+
+```
+T-1  working  w1  Add hello.txt        w1 working
+T-1  done     w1  Add hello.txt        chief working, w1 idle (turn ended)
+T-1  finished w1  Add hello.txt        w1 not running
+
+The project's history:
+d160e23 Merge cf4/T-1 (T-1: Add hello.txt)
+23d73d1 T-1: Add hello.txt
+05c929c start
+hello.txt: hi
+
+Messages for you:
+m-4 · note from chief
+Task T-1 was completed and accepted. hello.txt is now in the project root containing exactly hi.
+```
+
+- The line "Read your board inbox with cf4 inbox." went in through Pi's own door; no key was typed into either terminal.
+- The worker used the board's MCP tools (`cf-board/inbox_read`, `cf-board/task_finish`); the Chief used the `cf4` command (`cf4 task diff`, `cf4 task accept`) and the MCP tool `say`.
+- The person's own Pi extensions stayed loaded beside the door (`cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access`).
+- Afterwards: no Pi process left, the copy gone, Pi's saved trust decisions and session folders unchanged in number.
+
+## What holds it [test]
+
+- `crates/cf4/tests/contract.rs`: the whole loop on a scripted stand-in, through a typed line and through a door file; the nudge when a turn ends with the task unfinished; a question and its answer; a draft in the terminal holding the board's line until it is sent; a harness that never reports idle never typed into, and the task surviving a new host; a conflicting task not merged. Each of the two delivery rules was removed once to see its test fail.
+- The same file, by name only (`live_pi`): the loop on the real Pi adapter. Passed.
+- `crates/cf-panes`: closing a pane ends every process its program started, including one that ignores the hangup, one in its own process group, and one that ignores a request to end. Written to fail first: three processes survived before.
+- `crates/cf-worktrees`: accept refuses a branch whose commits hold a private file lent to the copy, also when the project no longer has that file (it merged the secret before); a task's diff shows files that are new (it listed them without their content before).
+
+## What Pi is launched with
+
+| Added to the launch | Why |
+|---|---|
+| `--extension <launch folder>/cf4-door.mjs` | the door, and the board's MCP server for the session |
+| `--append-system-prompt <launch folder>/role.md` | the seat's place on the board, added to Pi's own instructions |
+| `--approve` | only in a copy ConsensFlow made |
+| `--model <model>` | only when the seat names one |
+| `PI_PROGRAM_STATUS=1`, `CF4_DOOR`, `CF4_MCP` | status without a probe; where the door file is; how to start the MCP server |
+| `CF4_SOCKET`, `CF4_SEAT`, `PATH`, `GIT_CONFIG_GLOBAL` | reach the agent's own commands: the host, who is calling, where `cf4` is, the copy's git setting |
+
+The person's own arguments for the seat are passed last, as written.
+
+## What was learned about Pi [live]
+
+- `pi.registerMcpServer(name, config)` in the extension adds the server for the session, and the agent calls its tools. [doc] said so; now seen.
+- A project folder that has its own `.pi` files and no saved decision shows "Trust project folder?" and reports no status at all. The board held the message ("its harness has not reported idle yet"), typed nothing, and no turn ran.
+- On the ChatGPT login Pi offers the `openai-codex` models (`gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-6-…`). `openai/gpt-5.4-mini` is refused by OpenAI ("not supported when using Codex with a ChatGPT account"); Pi reports that as `error` with the message, and the board shows it beside the seat.
+- `pi.sendUserMessage` is rejected while Pi is streaming unless a delivery mode is given [doc]; the door hands in only while Pi is idle with nothing queued.
+
+## What ConsensFlow 3's board does and this one does not yet
+
+Work tiers and backups; vacation; meeting mode; the approval gate; wake-ups and the scheduler; roles beyond Chief and worker; resuming a seat's session; restarting a seat whose terminal ended in the middle of a task (it is started again when the next message for it arrives); following up a seat that was told and never read; changing or removing a seat or a project.
+
+## Not tested
+
+- Windows. The process-tree ending and the scripted stand-in are Unix only.
+- The other five harnesses on the board.
+- Skills over MCP (only Claude Code reads them).
+- A Chief in a real project of the owner's.
+
+## Cost
+
+Five real turns on `openai/gpt-5.6-luna` through the owner's ChatGPT login, the route the 13 November study calls clear for a person: the worker alone once, the demo (Chief twice, worker once), and the live test once. Pi counted them against the plan, about $0.005 at list price. One more start was refused before any token was used (the wrong model name). The demo's Chief-and-worker run went beyond the step-2 go-ahead for small live tests; it ran in a scratch folder under `/tmp`.
+
+## Files
+
+- `scripts/demo-step3.sh`: the run above.
+- `crates/cf-ledger`, `crates/cf-engine`, `crates/cf-harness`, `crates/cf4`, `crates/cf-host/src/board.rs`: what was built.

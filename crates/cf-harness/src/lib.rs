@@ -36,6 +36,9 @@ pub struct SeatLaunch<'a> {
     /// over the way its harness needs.
     pub agent_env: &'a [(String, String)],
     pub mcp: Option<&'a McpServer>,
+    /// What the agent is told about its place on the board, added to the harness's own
+    /// instructions for this launch.
+    pub role_brief: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

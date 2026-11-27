@@ -182,7 +182,7 @@ impl WorktreeManager {
             .map(|f| f.path.as_str())
             .collect();
 
-        let patch = if tracked_paths.is_empty() {
+        let mut patch = if tracked_paths.is_empty() {
             String::new()
         } else {
             let mut args = vec!["diff", &record.base_commit, "--"];
@@ -190,6 +190,10 @@ impl WorktreeManager {
             let bytes = git::run_git(copy_path, &args)?;
             String::from_utf8_lossy(&bytes).to_string()
         };
+        // Files that are new and in no commit yet are part of the work, and are shown.
+        for file in files.iter().filter(|f| f.kind == FileChangeKind::Untracked) {
+            patch.push_str(&git::new_file_patch(copy_path, &file.path)?);
+        }
 
         Ok(WorktreeDiff {
             task_id: record.task_id.clone(),
@@ -393,6 +397,9 @@ mod tests {
         let diff = mgr.diff_worktree(&rec).unwrap();
         assert_eq!(diff.files.len(), 2);
         assert!(diff.patch.contains("+changed"));
+        // A file the worker made new is shown too: whoever accepts sees all of the work.
+        assert!(diff.patch.contains("new.txt"), "{}", diff.patch);
+        assert!(diff.patch.contains("+hello"), "{}", diff.patch);
 
         let outcome = mgr.accept_copy(&repo, &rec, "update app").unwrap();
         assert!(matches!(

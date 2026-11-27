@@ -630,6 +630,7 @@ impl BoardRuntime {
             launch_dir: &launch_dir,
             agent_env: &agent_env,
             mcp: Some(&mcp),
+            role_brief: text::role_brief(seat.role == SeatRole::Chief),
         });
         let program = find_program(&self.cfg.env, &spec.program)
             .ok_or_else(|| format!("{} is not installed", spec.program))?;
@@ -782,12 +783,13 @@ impl BoardRuntime {
                 slot.and_then(|s| s.start_error.clone()),
             )
         };
-        let status = pane_id
+        let live = pane_id
             .as_deref()
             .and_then(|id| self.panes.get(id))
             .map(|pane| pane.snapshot())
-            .filter(|snapshot| snapshot.alive)
-            .and_then(|snapshot| snapshot.root_status);
+            .filter(|snapshot| snapshot.alive);
+        let running = live.is_some();
+        let status = live.and_then(|snapshot| snapshot.root_status);
         let held = if !owed {
             None
         } else if let Some(why) = start_error {
@@ -806,6 +808,7 @@ impl BoardRuntime {
             model: seat.model.clone(),
             args: seat.args.clone(),
             pane_id,
+            running,
             status,
             unread: u32::try_from(unread.len()).unwrap_or(u32::MAX),
             held,

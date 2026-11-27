@@ -110,17 +110,22 @@ struct Host {
 
 impl Host {
     fn start(root: &Path, harness: Scripted) -> Self {
+        let env = Env::from_pairs([
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ("HOME", root.join("home").into_os_string()),
+        ]);
+        Self::start_with(root, Arc::new(harness), env)
+    }
+
+    fn start_with(root: &Path, harness: Arc<dyn Harness>, env: Env) -> Self {
         let socket = root.join("host.sock");
         let server = HostServer::new(&socket).with_board(BoardConfig {
             ledger_path: root.join("board.sqlite3"),
             copies_root: root.join("copies"),
             launches_root: root.join("launches"),
             cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
-            env: Env::from_pairs([
-                ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
-                ("HOME", root.join("home").into_os_string()),
-            ]),
-            harnesses: vec![Arc::new(harness)],
+            env,
+            harnesses: vec![harness],
         });
         let shutdown = server.shutdown_handle();
         let thread = std::thread::spawn(move || {
@@ -196,6 +201,10 @@ impl Scene {
     }
 
     fn with(harness: Scripted) -> Self {
+        Self::on(|root| Host::start(root, harness))
+    }
+
+    fn on(host: impl FnOnce(&Path) -> Host) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let project = root.join("demo");
@@ -206,7 +215,7 @@ impl Scene {
         std::fs::write(project.join("README.md"), "demo\n").unwrap();
         git(&project, &["add", "README.md"]);
         git(&project, &["commit", "-q", "-m", "start"]);
-        let host = Host::start(&root, harness);
+        let host = host(&root);
         let scene = Self {
             _tmp: tmp,
             root,
@@ -273,7 +282,11 @@ impl Scene {
     }
 
     fn wait_task(&self, id: &str, state: TaskState) {
-        wait(30, &format!("{id} to be {state:?}"), || {
+        self.wait_task_for(30, id, state);
+    }
+
+    fn wait_task_for(&self, secs: u64, id: &str, state: TaskState) {
+        wait(secs, &format!("{id} to be {state:?}"), || {
             self.task_state(id) == Some(state)
         });
     }
@@ -524,6 +537,11 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
     wait(10, "the seat to be shown as held", || {
         scene.board().seats[0].held.as_deref() == Some("its harness has not reported idle yet")
     });
+    let seat = scene.board().seats.remove(0);
+    assert!(seat.running && seat.status.is_none(), "{seat:?}");
+    // The person is pointed at the terminal, and can read the question there.
+    assert!(scene.cf4(&["board"]).contains("reports nothing; see: cf4 screen w1"));
+    assert!(scene.cf4(&["screen", "w1"]).contains("Do you trust this folder?"));
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
     assert_eq!(scene.board().seats[0].unread, 1);
@@ -573,4 +591,52 @@ fn a_task_that_conflicts_with_the_project_is_not_merged_and_changes_nothing() {
     let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-9"]);
     assert!(!ok);
     assert!(why.contains("T-9 is not on this board"), "{why}");
+}
+
+/// The same loop on the real Pi adapter: one worker, the person as the lead. It runs real
+/// turns on the owner's own Pi login, so it is run by name only:
+///
+/// ```sh
+/// cargo test -p cf4 --test contract -- --ignored --nocapture live_pi
+/// ```
+///
+/// `CF4_LIVE_PI_MODEL` names the model (default `openai/gpt-5.6-luna`). The seat is started
+/// with Pi's own `--no-session`, so no session is saved.
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_merged() {
+    let env = Env::from_process();
+    let model = env
+        .text("CF4_LIVE_PI_MODEL")
+        .unwrap_or("openai/gpt-5.6-luna")
+        .to_owned();
+    let scene = Scene::on(|root| Host::start_with(root, Arc::new(cf_harness::Pi), env));
+    scene.cf4(&[
+        "seat", "add", "w1", "--harness", "pi", "--model", &model, "--", "--no-session",
+        "--thinking", "low",
+    ]);
+    scene.cf4(&[
+        "task",
+        "new",
+        "Say hi",
+        "--brief",
+        "Create a file named hello.txt that contains the single word hi. Then finish the task.",
+        "--to",
+        "w1",
+    ]);
+    scene.wait_task_for(180, "T-1", TaskState::Done);
+    // Its turn ends a moment after it reports.
+    wait(60, "the worker's turn to end", || {
+        scene.board().seats[0]
+            .status
+            .as_ref()
+            .is_some_and(|status| status.state != cf_proto::ProgramState::Working)
+    });
+    let diff = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(diff.contains("hello.txt"), "{diff}");
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    let written = std::fs::read_to_string(scene.project.join("hello.txt")).unwrap();
+    assert_eq!(written.trim(), "hi");
+    assert!(!scene.board().seats[0].running);
 }

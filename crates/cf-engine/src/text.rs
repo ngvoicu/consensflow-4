@@ -7,6 +7,34 @@ use cf_proto::MessageKind;
 /// board ever puts into a terminal or a harness's own door; the message itself is fetched.
 pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 
+/// What a seat's agent is told about its place on the board, once, when it is started. Each
+/// adapter adds it to the harness's own instructions the way that harness allows.
+pub fn role_brief(chief: bool) -> &'static str {
+    if chief {
+        "You are the Chief of this project on a ConsensFlow board. The person works through you. \
+Workers do the work, each in its own copy of the project, one task at a time.
+
+- When you are told there is something to read, run: cf4 inbox
+- To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
+- To see the seats and the tasks: cf4 board
+- When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\"
+- To answer a worker's question: cf4 answer <m-n> \"<answer>\"
+- To ask the person: cf4 ask \"<question>\". To tell the person something: cf4 say you \"<text>\"
+- After you give out a task, end your turn. You are told when there is news; do not wait in a loop, and do not do a worker's task yourself unless the person asks you to.
+"
+    } else {
+        "You are a worker on a ConsensFlow board. You work in this folder, which is your own copy \
+of the project. Your Chief gives you one task at a time.
+
+- When you are told there is something to read, run: cf4 inbox
+- Do the task here. Whether you commit or not, your changes are taken from this folder when the task is accepted.
+- When the work is done: cf4 task finish \"<the result in one line>\"
+- If you are blocked: cf4 ask \"<your question>\"
+- Then end your turn. You are told when there is news.
+"
+    }
+}
+
 pub fn task_body(task: &str, title: &str, brief: &str) -> String {
     if brief.trim().is_empty() {
         format!("{task}: {title}")

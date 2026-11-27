@@ -81,6 +81,32 @@ pub fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeError> {
     }
 }
 
+/// The largest new file whose content is shown in a diff.
+const MAX_NEW_FILE_SHOWN: u64 = 256 * 1024;
+
+/// A file that is new and in no commit, as a patch that adds it. A file too large to read
+/// through is named with its size instead.
+pub fn new_file_patch(dir: &Path, rel_path: &str) -> Result<String, WorktreeError> {
+    let size = std::fs::metadata(dir.join(rel_path)).map(|meta| meta.len()).unwrap_or(0);
+    if size > MAX_NEW_FILE_SHOWN {
+        return Ok(format!(
+            "new file {rel_path}: {size} bytes, too large to show here\n"
+        ));
+    }
+    // Comparing with nothing, git ends with 1 when there is a difference: that is the answer,
+    // not a failure.
+    let args = ["diff", "--no-index", "--no-color", "--", "/dev/null", rel_path];
+    let out = git(dir, &args)?;
+    if out.code == Some(0) || out.code == Some(1) {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(WorktreeError::Git {
+            cmd: format!("git {}", args.join(" ")),
+            stderr: said(&out.stderr),
+        })
+    }
+}
+
 pub fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let bytes = run_git(dir, args)?;
     Ok(said(&bytes))

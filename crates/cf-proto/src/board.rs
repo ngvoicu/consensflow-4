@@ -69,6 +69,10 @@ pub struct SeatView {
     /// The person's own launch arguments for this seat, passed to the harness as they are.
     pub args: Vec<String>,
     pub pane_id: Option<String>,
+    /// Whether the seat's terminal is running now.
+    pub running: bool,
+    /// What the harness reports. A running terminal that has reported nothing shows a screen
+    /// the harness says nothing about, such as a trust question at startup.
     pub status: Option<Osc7501Record>,
     /// Messages this seat has not read.
     pub unread: u32,
