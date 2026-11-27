@@ -32,6 +32,11 @@ use crate::registry::PaneRegistry;
 /// How long after a pane was told before it may be told again without having started a turn.
 /// A door that is a command of the harness's own says how long that harness may take.
 const POINTER_GRACE: Duration = Duration::from_secs(10);
+/// How long a harness has to start a turn after a line was typed into it. All six report
+/// work within a second or two; one that has not by now did not take the Enter.
+const TYPED_GRACE: Duration = Duration::from_secs(4);
+/// How many times Enter is pressed again for a typed line that started no turn.
+const ENTER_TRIES: u32 = 3;
 /// How many times in a row a seat's harness may end at start before the board stops trying.
 const START_TRIES: u32 = 2;
 /// How long an accept waits for the seat's turn to end. A seat reports its task from inside
@@ -73,6 +78,10 @@ struct LivePane {
     /// When the pane was last told, until it starts a turn, and how long it has to start one.
     told_at: Option<Instant>,
     told_grace: Duration,
+    /// Whether it was told by a typed line: the line is in its prompt until a turn starts.
+    told_typed: bool,
+    /// How many times Enter was pressed again for that line.
+    enter_tries: u32,
     /// What the harness calls the agent's session, once a call of the agent's has said.
     session: Option<String>,
     /// Whether the agent has been given the seat's role text.
@@ -539,21 +548,67 @@ impl BoardRuntime {
                 }
             }
         }
+        self.press_enter_again();
+    }
+
+    /// A line was typed into a pane and no turn started: the harness took the text and not
+    /// the Enter. Enter is pressed again, a few times at most, and only into a pane that may
+    /// be told. The line itself is never typed a second time.
+    fn press_enter_again(&self) {
+        let waiting: Vec<i64> = self
+            .slots()
+            .iter()
+            .filter(|(_, slot)| {
+                slot.live.as_ref().is_some_and(|live| {
+                    live.told_typed
+                        && live.enter_tries < ENTER_TRIES
+                        && live.told_at.is_some_and(|at| at.elapsed() >= live.told_grace)
+                })
+            })
+            .map(|(seat_id, _)| *seat_id)
+            .collect();
+        for seat_id in waiting {
+            let unread = self
+                .board
+                .ledger()
+                .unread_for_seat(seat_id)
+                .is_ok_and(|unread| !unread.is_empty());
+            let may = self
+                .facts(seat_id)
+                .is_some_and(|(facts, _)| may_point(&facts).is_ok());
+            if unread && may {
+                self.point(seat_id);
+                self.announce(seat_id);
+            }
+        }
     }
 
     fn point(&self, seat_id: i64) {
-        let Some((pane_id, door, session)) = self
+        let Some((pane_id, door, session, in_prompt)) = self
             .slots()
             .get(&seat_id)
             .and_then(|slot| slot.live.as_ref())
-            .map(|live| (live.pane_id.clone(), live.door.clone(), live.session.clone()))
+            .map(|live| {
+                (
+                    live.pane_id.clone(),
+                    live.door.clone(),
+                    live.session.clone(),
+                    // Typed, and no turn has started since: the line is still in its prompt.
+                    live.told_typed && live.told_at.is_some(),
+                )
+            })
         else {
             return;
         };
+        let was_typed = std::cell::Cell::new(false);
         let typed = |enter_after_ms: u64| {
             let Some(pane) = self.panes.get(&pane_id) else {
                 return false;
             };
+            was_typed.set(true);
+            if in_prompt {
+                return pane.write_input(b"\r").is_ok();
+            }
             pane.write_input(text::POINTER.as_bytes()).is_ok() && {
                 std::thread::sleep(Duration::from_millis(enter_after_ms));
                 pane.write_input(b"\r").is_ok()
@@ -600,7 +655,11 @@ impl BoardRuntime {
             .and_then(|slot| slot.live.as_mut())
         {
             live.told_at = Some(Instant::now());
-            live.told_grace = grace;
+            live.told_typed = was_typed.get();
+            live.told_grace = if live.told_typed { TYPED_GRACE } else { grace };
+            if in_prompt {
+                live.enter_tries += 1;
+            }
         }
         let now = cf_base::time::Clock::now_ms(&SystemClock);
         let _ = self.board.ledger().mark_pointed(seat_id, now);
@@ -752,6 +811,8 @@ impl BoardRuntime {
                 unsent: UnsentInput::default(),
                 told_at: None,
                 told_grace: POINTER_GRACE,
+                told_typed: false,
+                enter_tries: 0,
                 session: None,
                 briefed: spec.briefed,
             },
@@ -809,7 +870,11 @@ impl BoardRuntime {
             ended = turn_ended(before, state);
             match state {
                 ProgramState::Idle | ProgramState::Done => live.idle_seen = true,
-                ProgramState::Working => live.told_at = None,
+                ProgramState::Working => {
+                    live.told_at = None;
+                    live.told_typed = false;
+                    live.enter_tries = 0;
+                }
                 ProgramState::Blocked | ProgramState::Error => {}
             }
         }
@@ -881,8 +946,19 @@ impl BoardRuntime {
             .filter(|snapshot| snapshot.alive);
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
+        let not_taken = self.slots().get(&seat.id).is_some_and(|slot| {
+            slot.live.as_ref().is_some_and(|live| {
+                live.told_typed && live.told_at.is_some() && live.enter_tries >= ENTER_TRIES
+            })
+        });
         let held = if !owed {
-            None
+            // Told, and Enter pressed again as often as the board does: nothing started.
+            (not_taken && !unread.is_empty()).then(|| {
+                format!(
+                    "it was told and has not started; see: cf4 screen {}",
+                    seat.name
+                )
+            })
         } else if let Some(why) = start_error {
             Some(why)
         } else {

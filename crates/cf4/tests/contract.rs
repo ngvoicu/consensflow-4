@@ -35,6 +35,20 @@ turn() {
   if [ -n "$step" ]; then sh -c "$step"; fi
   report done
 }
+# Takes what is typed, a line at a time.
+typed_lines() {
+  pending=""
+  while IFS= read -r line; do
+    echo "[$line]" >> "$steps.lines"
+    if [ -n "$STANDIN_LOSES_ENTER" ] && [ ! -f "$steps.lost" ]; then
+      # The text arrived and the Enter after it was not taken: it stays in the prompt.
+      echo lost > "$steps.lost"; pending="$line"; continue
+    fi
+    # Enter on an empty prompt does nothing.
+    if [ -z "$line" ] && [ -z "$pending" ]; then continue; fi
+    pending=""; turn typed
+  done
+}
 stty -echo 2>/dev/null
 echo started >> "$steps.starts"
 if [ -n "$STANDIN_DIES" ]; then
@@ -70,9 +84,9 @@ elif [ -n "$STANDIN_QUEUE" ]; then
       sleep 0.05
     done
   ) &
-  while IFS= read -r line; do turn typed; done
+  typed_lines
 else
-  while IFS= read -r line; do turn typed; done
+  typed_lines
 fi
 "#;
 
@@ -94,6 +108,8 @@ enum Start {
     Dies,
     /// Reports idle, working and idle again while it starts, with no turn run.
     Blips,
+    /// Takes the first line typed into it and not the Enter that follows.
+    LosesEnter,
 }
 
 struct Scripted {
@@ -121,6 +137,7 @@ impl Harness for Scripted {
             Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
             Start::Dies => env.push(("STANDIN_DIES".to_owned(), "1".to_owned())),
             Start::Blips => env.push(("STANDIN_BLIPS".to_owned(), "1".to_owned())),
+            Start::LosesEnter => env.push(("STANDIN_LOSES_ENTER".to_owned(), "1".to_owned())),
         }
         let door = match self.door {
             Door::TypedLine => DeliveryDoor::TypedLine { enter_after_ms: 50 },
@@ -261,6 +278,27 @@ struct Scene {
     /// Where the stand-ins leave what they saw, outside every copy.
     out: PathBuf,
     host: Host,
+    /// The repository the project is a worktree of, and its branch, when it is one.
+    borrowed: Option<(PathBuf, String)>,
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let Some((repo, branch)) = self.borrowed.take() else {
+            return;
+        };
+        // Everything the scene put into the repository it borrowed is taken out again.
+        self.host.stop();
+        let copy = self.root.join("copies/demo/T-1");
+        let quiet = |args: &[&str]| {
+            let _ = Program::new("git").args(args.iter().copied()).cwd(&repo).output();
+        };
+        quiet(&["worktree", "remove", "--force", &copy.to_string_lossy()]);
+        quiet(&["worktree", "remove", "--force", &self.project.to_string_lossy()]);
+        quiet(&["worktree", "prune"]);
+        quiet(&["branch", "-D", "cf4/T-1"]);
+        quiet(&["branch", "-D", &branch]);
+    }
 }
 
 impl Scene {
@@ -277,16 +315,34 @@ impl Scene {
     }
 
     fn on(host: impl FnOnce(&Path) -> Host) -> Self {
+        Self::make(None, host)
+    }
+
+    /// With `worktree_of`, the project is a worktree of that repository, on a branch of its
+    /// own, in the scene's temporary folder. Claude Code has no flag that trusts a folder for
+    /// one launch; it trusts a worktree of a project its owner has trusted.
+    fn make(worktree_of: Option<&Path>, host: impl FnOnce(&Path) -> Host) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let project = root.join("demo");
         let out = root.join("out");
-        std::fs::create_dir_all(&project).unwrap();
         std::fs::create_dir_all(&out).unwrap();
-        git(&project, &["init", "-q", "-b", "main"]);
-        std::fs::write(project.join("README.md"), "demo\n").unwrap();
-        git(&project, &["add", "README.md"]);
-        git(&project, &["commit", "-q", "-m", "start"]);
+        let mut borrowed = None;
+        match worktree_of {
+            None => {
+                std::fs::create_dir_all(&project).unwrap();
+                git(&project, &["init", "-q", "-b", "main"]);
+                std::fs::write(project.join("README.md"), "demo\n").unwrap();
+                git(&project, &["add", "README.md"]);
+                git(&project, &["commit", "-q", "-m", "start"]);
+            }
+            Some(repo) => {
+                let branch = format!("cf4-live-{}", std::process::id());
+                let at = project.to_string_lossy().into_owned();
+                git(repo, &["worktree", "add", "-q", "-b", &branch, &at, "HEAD"]);
+                borrowed = Some((repo.to_path_buf(), branch));
+            }
+        }
         let host = host(&root);
         let scene = Self {
             _tmp: tmp,
@@ -294,6 +350,7 @@ impl Scene {
             project,
             out,
             host,
+            borrowed,
         };
         scene.cf4(&["project", "add"]);
         scene
@@ -361,6 +418,20 @@ impl Scene {
         wait(secs, &format!("{id} to be {state:?}"), || {
             self.task_state(id) == Some(state)
         });
+    }
+
+    /// As [`Scene::wait_task_for`], for a real harness: when the time is up, the board and
+    /// the seat's terminal are shown, since nothing else says where a real agent stopped.
+    fn wait_live(&self, secs: u64, id: &str, state: TaskState) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while self.task_state(id) != Some(state) {
+            if Instant::now() >= deadline {
+                let (_, board, _) = self.cf4_raw(&["board"]);
+                let (_, screen, why) = self.cf4_raw(&["screen", "w1"]);
+                panic!("timed out waiting for {id} to be {state:?}\n{board}\n{screen}{why}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     fn out(&self, name: &str) -> String {
@@ -679,8 +750,18 @@ fn a_task_that_conflicts_with_the_project_is_not_merged_and_changes_nothing() {
 /// Everything happens in a temporary folder. `own` are the seat's own arguments: the small
 /// model, and whatever lets the harness work there without asking.
 fn live_worker(harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> Scene {
+    live_worker_in(None, harness, model, own)
+}
+
+/// As [`live_worker`], in a project that is a worktree of the repository at `repo`.
+fn live_worker_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+) -> Scene {
     let id = harness.id();
-    let scene = Scene::on(|root| Host::start_with(root, harness, Env::from_process()));
+    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
     let mut add = vec!["seat", "add", "w1", "--harness", id];
     if let Some(model) = model {
         add.extend(["--model", model]);
@@ -706,7 +787,7 @@ fn live_worker(harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> 
                 .is_some_and(|status| status.state != cf_proto::ProgramState::Working)
         });
     };
-    scene.wait_task_for(240, "T-1", TaskState::Done);
+    scene.wait_live(240, "T-1", TaskState::Done);
     turn_over(&scene);
     assert!(scene.cf4(&["task", "diff", "T-1"]).contains("hello.txt"));
 
@@ -716,8 +797,8 @@ fn live_worker(harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> 
         "T-1",
         "Add a second line to hello.txt with the single word bye. Then finish the task again.",
     ]);
-    scene.wait_task_for(60, "T-1", TaskState::Working);
-    scene.wait_task_for(240, "T-1", TaskState::Done);
+    scene.wait_live(60, "T-1", TaskState::Working);
+    scene.wait_live(240, "T-1", TaskState::Done);
     turn_over(&scene);
 
     let merged = scene.cf4(&["task", "accept", "T-1"]);
@@ -739,6 +820,58 @@ fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_merged() {
     // Pi's own `--no-session`: no session is saved.
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
     live_worker(Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    // The project is a worktree of this repository, which its owner has trusted in Claude
+    // Code, on a branch of its own that is deleted at the end. Edits in the copy do not ask;
+    // the board's own tools never do.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_worker_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+    );
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    // A model that costs nothing on the owner's plan. Never asks, in the scratch copy only.
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_worker(
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &["--permission-mode", "dangerous"],
+    );
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    // Never asks, and its sandbox stays on: the agent reaches the board by its tools.
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_worker(
+        Arc::new(cf_harness::Muse),
+        model.as_deref(),
+        &["--approval-mode", "never", "--reasoning-effort", "low"],
+    );
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_worker(
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &["--dangerously-skip-permissions"],
+    );
 }
 
 /// Codex with its door's command passed through a script that notes each use.
@@ -975,4 +1108,20 @@ fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_star
 
     // That turn did end with the task open: now it is nudged, once, and finishes.
     scene.wait_task("T-1", TaskState::Done);
+}
+
+#[test]
+fn a_typed_line_whose_enter_was_not_taken_gets_its_enter_again_and_not_the_line() {
+    // Muse Code does this now and then as it starts: the line is in its prompt, unsent.
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::LosesEnter,
+        briefed: true,
+    });
+    scene.seat("w1", "worker", &["cf4 inbox && cf4 task finish done"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    // The board's line once, then Enter alone: the line is not typed on top of itself.
+    let lines = std::fs::read_to_string(scene.root.join("w1.steps.lines")).unwrap();
+    assert_eq!(lines, "[Read your board inbox with cf4 inbox.]\n[]\n");
 }

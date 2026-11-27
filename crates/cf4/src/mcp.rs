@@ -14,7 +14,7 @@ fn tools(chief: bool) -> Value {
     let nothing = json!({ "type": "object", "properties": {} });
     let inbox = json!({
         "name": "inbox_read",
-        "description": "Read what is new for you on the ConsensFlow board.",
+        "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox: it does what the command `cf4 inbox` does, and it reaches the board where a sandbox keeps a command from it.",
         "inputSchema": nothing
     });
     let ask = json!({
@@ -44,7 +44,7 @@ fn tools(chief: bool) -> Value {
             inbox,
             {
                 "name": "task_finish",
-                "description": "Report the result of the task you hold, in one line.",
+                "description": "Report the result of the task you hold, in one line. It does what the command `cf4 task finish` does.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "result": text("The result, in one line") },

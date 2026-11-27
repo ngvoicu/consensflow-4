@@ -8,15 +8,30 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub mod agy;
+pub mod claude;
 pub mod codex;
+pub mod devin;
+pub mod muse;
 pub mod pi;
 
+pub use agy::Agy;
+pub use claude::Claude;
 pub use codex::Codex;
+pub use devin::Devin;
+pub use muse::Muse;
 pub use pi::Pi;
 
 /// Every harness there is an adapter for.
 pub fn all() -> Vec<Arc<dyn Harness>> {
-    vec![Arc::new(Codex), Arc::new(Pi)]
+    vec![
+        Arc::new(Claude),
+        Arc::new(Codex),
+        Arc::new(Pi),
+        Arc::new(Devin),
+        Arc::new(Muse),
+        Arc::new(Agy),
+    ]
 }
 
 /// The board's MCP server, added beside the person's own servers for one launch.
@@ -162,7 +177,7 @@ mod tests {
         ];
         let harnesses = all();
         let ids: Vec<&str> = harnesses.iter().map(|harness| harness.id()).collect();
-        assert_eq!(ids, ["codex", "pi"]);
+        assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy"]);
         for harness in &harnesses {
             // The fullest launch: in a copy, with a model and the board's server, and none
             // of the person's own arguments.
