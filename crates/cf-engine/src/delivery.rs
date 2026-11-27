@@ -27,10 +27,18 @@ pub struct PaneFacts {
 pub enum Hold {
     NoPane,
     Starting,
+    /// It reported, and has since taken its report back.
+    Silent,
     Working,
     Blocked,
     Settling,
     UnsentInput,
+    /// The person typed in the pane a moment ago.
+    PersonAtIt,
+    /// Its line was typed and Enter pressed as often as the board does; no turn started.
+    ToldNotStarted,
+    /// It was told, and told once more, and did not read.
+    ToldNotRead,
 }
 
 impl Hold {
@@ -39,10 +47,14 @@ impl Hold {
         match self {
             Hold::NoPane => "its terminal is not running",
             Hold::Starting => "its harness has not reported idle yet",
+            Hold::Silent => "its harness reports nothing now",
             Hold::Working => "it is working",
             Hold::Blocked => "it waits for an answer in its terminal",
             Hold::Settling => "it has only just become idle",
             Hold::UnsentInput => "you have unsent text in its terminal",
+            Hold::PersonAtIt => "you are typing in its terminal",
+            Hold::ToldNotStarted => "it was told and has not started",
+            Hold::ToldNotRead => "it was told twice and has not read",
         }
     }
 }
@@ -63,7 +75,7 @@ pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
         return Err(Hold::Starting);
     }
     match facts.state {
-        None => return Err(Hold::Starting),
+        None => return Err(Hold::Silent),
         Some(ProgramState::Working) => return Err(Hold::Working),
         Some(ProgramState::Blocked | ProgramState::Error) => return Err(Hold::Blocked),
         Some(ProgramState::Idle | ProgramState::Done) => {}
