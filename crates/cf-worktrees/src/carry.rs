@@ -219,12 +219,13 @@ pub fn users_global_excludes(env: &Env, project_dir: &Path) -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
-/// What in a copy's lent harness files is new, or is no longer as the project has it. Those
-/// exist nowhere else, and would go with the copy.
+/// What in the files lent to a copy is new there, or is no longer as the project has it.
+/// Those exist nowhere else, and would go with the copy.
 ///
-/// Only the harness's own files are looked at (rules, settings, notes: what an agent or the
-/// person writes by hand). What the person listed in `.worktreeinclude` (dependency and build
-/// folders, environment files) is lent to be used and changed, and goes with the copy.
+/// Looked at: the harness's own files (rules, settings, notes), and anything else that was
+/// lent and that the project's ignore rules do not cover. What git ignores in the project
+/// (dependency and build folders, environment files) is not part of the work by the
+/// project's own word: it is lent to be used and changed, and goes with the copy.
 pub fn changed_since_lent(
     project_dir: &Path,
     worktree_dir: &Path,
@@ -234,7 +235,7 @@ pub fn changed_since_lent(
     let mut changed = Vec::new();
     for rel in carried_paths {
         let norm = normalize_rel(rel)?;
-        if is_carried(&norm, &harness_paths) {
+        if is_carried(&norm, &harness_paths) || !git::is_ignored(project_dir, &norm) {
             collect_changed(project_dir, worktree_dir, Path::new(&norm), &mut changed)?;
         }
     }

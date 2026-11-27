@@ -110,10 +110,9 @@ pub struct PaneHandle {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
     /// The program's process, for ending everything it started when the pane is closed.
-    child_pid: Option<u32>,
-    /// When that program started: with its number it names one process, so a number the
-    /// system has since given away is never signalled.
-    child_started: Option<String>,
+    /// The pane's own program as the system knows it: its number, when it started and its
+    /// terminal. A number the system has since given away is never signalled.
+    child: Option<cf_process::tree::Root>,
     /// Done when everything the program started is gone.
     tree_end: Mutex<Option<thread::JoinHandle<()>>>,
     attached_clients: Arc<AtomicUsize>,
@@ -282,8 +281,7 @@ impl PaneHandle {
             master: Arc::new(Mutex::new(pair.master)),
             writer,
             killer: Arc::new(Mutex::new(Some(killer))),
-            child_started: child_pid.and_then(cf_process::tree::started_at),
-            child_pid,
+            child: child_pid.and_then(cf_process::tree::known),
             tree_end: Mutex::new(None),
             attached_clients,
             closed,
@@ -296,8 +294,8 @@ impl PaneHandle {
     }
 
     /// The pane's own program, as the system knows it: its number and when it started.
-    pub fn program(&self) -> Option<(u32, String)> {
-        Some((self.child_pid?, self.child_started.clone()?))
+    pub fn program(&self) -> Option<cf_process::tree::Root> {
+        self.child.clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PaneEvent> {
@@ -407,16 +405,18 @@ impl PaneHandle {
         }
         // The tree is read while the program still lives; once it is gone, what it started
         // can no longer be found under it.
-        let ending = match (self.child_pid, &self.child_started) {
-            (Some(pid), Some(started)) => cf_process::tree::end(pid, started),
-            _ => None,
-        };
+        let ending = self.child.as_ref().and_then(cf_process::tree::end);
         if let Ok(mut slot) = self.tree_end.lock() {
             *slot = ending;
         }
+        // The program's number is its own only until it has been waited for: after that the
+        // system may give the number to another program, which is not this pane's to signal.
+        let still_ours = self.state.lock().is_ok_and(|state| state.alive);
         if let Ok(mut guard) = self.killer.lock() {
             if let Some(mut killer) = guard.take() {
-                let _ = killer.kill();
+                if still_ours {
+                    let _ = killer.kill();
+                }
             }
         }
     }
@@ -478,6 +478,43 @@ esac
         assert_eq!(snap.osc7501_queries_seen, 1);
         assert_eq!(snap.da1_queries_seen, 1);
         assert_eq!(snap.root_status.unwrap().state, ProgramState::Idle);
+    }
+
+    #[tokio::test]
+    async fn each_report_reaches_whoever_listens_as_it_is_made() {
+        // The program reports only once it is told to, so that the listener is there first.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().to_string());
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"
+stty -echo
+IFS= read -r go
+printf '\033]7501;state=working:app=probe-test\007'
+printf '\033]7501;state=done:app=probe-test\007'
+IFS= read -r go
+"#
+            .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let mut rx = pane.subscribe();
+        pane.write_input(b"go\n").unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        while seen.len() < 2 {
+            tokio::select! {
+                _ = &mut deadline => break,
+                evt = rx.recv() => {
+                    if let Ok(PaneEvent::StatusChanged { root: Some(root), .. }) = evt {
+                        seen.push(root.state);
+                    }
+                }
+            }
+        }
+        pane.kill();
+        assert_eq!(seen, [ProgramState::Working, ProgramState::Done]);
     }
 
     /// Whether the pane's program ended within the time. The pane itself is asked, not its

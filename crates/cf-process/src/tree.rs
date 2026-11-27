@@ -21,12 +21,25 @@ struct Listed {
     pid: u32,
     parent: u32,
     group: u32,
+    /// The terminal it is attached to, as the system names it; `None` when it has none.
+    tty: Option<String>,
     /// When it started, as the system prints it. With the pid it names one process, so a pid
     /// that was given to a new process in the meantime is never signalled.
     started: String,
 }
 
+/// A terminal's name as the system prints it; `None` for "no terminal", however it is written.
+fn terminal(name: &str) -> Option<String> {
+    let name = name.trim();
+    (!name.is_empty() && !matches!(name, "??" | "?" | "-")).then(|| name.to_owned())
+}
+
+/// Reads a listing made with the terminal and the state of each process in it.
 fn parse(listing: &str) -> Vec<Listed> {
+    parse_as(listing, true)
+}
+
+fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
     listing
         .lines()
         .filter_map(|line| {
@@ -34,33 +47,88 @@ fn parse(listing: &str) -> Vec<Listed> {
             let pid = words.next()?.parse().ok()?;
             let parent = words.next()?.parse().ok()?;
             let group = words.next()?.parse().ok()?;
+            let mut tty = None;
+            if with_terminals {
+                tty = terminal(words.next()?);
+                // A process that has ended and only waits to be collected by its parent
+                // does nothing more: it is not listed.
+                if words.next()?.starts_with('Z') {
+                    return None;
+                }
+            }
             let started = words.collect::<Vec<_>>().join(" ");
             Some(Listed {
                 pid,
                 parent,
                 group,
+                tty,
                 started,
             })
         })
         .collect()
 }
 
+/// Every process, with its terminal and without those that have already ended. The system
+/// takes several times as long over this as over [`listed_quickly`].
 #[cfg(unix)]
 fn listed() -> Vec<Listed> {
     Program::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid=,lstart="])
+        .args(["-axo", "pid=,ppid=,pgid=,tty=,stat=,lstart="])
         .output()
         .map(|done| parse(&String::from_utf8_lossy(&done.stdout)))
         .unwrap_or_default()
 }
 
-/// The processes under `root`, `root` included: its descendants, and every process in a
-/// process group that one of them leads (a member whose own parent has already ended is
-/// found that way).
+/// Every process, with who started it and when: enough to follow a process up to whoever
+/// started it.
+#[cfg(unix)]
+fn listed_quickly() -> Vec<Listed> {
+    Program::new("ps")
+        .args(["-axo", "pid=,ppid=,pgid=,lstart="])
+        .output()
+        .map(|done| parse_as(&String::from_utf8_lossy(&done.stdout), false))
+        .unwrap_or_default()
+}
+
+/// The terminal one process is attached to.
+#[cfg(unix)]
+fn terminal_of(pid: u32) -> Option<String> {
+    let done = Program::new("ps")
+        .args(["-o", "tty=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    terminal(&String::from_utf8_lossy(&done.stdout))
+}
+
+/// A program this one started, as the system knows it: its number, when it started, and the
+/// terminal it was given. Number and start time together name one process, so a number the
+/// system has since given away is never taken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Root {
+    pub pid: u32,
+    pub started: String,
+    pub tty: Option<String>,
+}
+
+/// The processes under `root`, `root` included: its descendants, every process in a process
+/// group that one of them leads, and every process on the terminal `root` is attached to. A
+/// pane's program has a terminal of its own, so what was started there and then lost its
+/// parent and its group's leader is still found by it.
 fn members(all: &[Listed], root: u32, me: u32) -> Vec<Listed> {
     let mut found: HashSet<u32> = HashSet::new();
+    let terminal = all
+        .iter()
+        .find(|p| p.pid == root)
+        .and_then(|p| p.tty.as_deref());
     if all.iter().any(|p| p.pid == root) {
         found.insert(root);
+    }
+    if let Some(terminal) = terminal {
+        for p in all {
+            if p.pid > 1 && p.pid != me && p.tty.as_deref() == Some(terminal) {
+                found.insert(p.pid);
+            }
+        }
     }
     loop {
         let leaders: HashSet<u32> = all
@@ -97,44 +165,60 @@ fn tree_of(all: &[Listed], root: u32, started: &str, me: u32) -> Vec<Listed> {
     members(all, root, me)
 }
 
-/// Whether `pid` is inside one of the trees whose programs are `roots`, each given with when
-/// it started.
-fn under(all: &[Listed], pid: u32, roots: &[(u32, String)], me: u32) -> bool {
-    roots.iter().any(|(root, started)| {
-        tree_of(all, *root, started, me)
-            .iter()
-            .any(|member| member.pid == pid)
+/// Whether `pid` is inside one of the trees whose programs are `roots`. `on_terminal` is the
+/// terminal `pid` is attached to: a process left on a root's own terminal is that root's,
+/// whoever started it has ended since.
+fn under(
+    all: &[Listed],
+    pid: u32,
+    on_terminal: Option<&str>,
+    roots: &[Root],
+    me: u32,
+) -> bool {
+    roots.iter().any(|root| {
+        let tree = tree_of(all, root.pid, &root.started, me);
+        // An empty tree: the root has ended, and nothing is its any more.
+        !tree.is_empty()
+            && (tree.iter().any(|member| member.pid == pid)
+                || (on_terminal.is_some() && on_terminal == root.tty.as_deref()))
     })
 }
 
 /// Whether the process `pid` was started, however far down, by one of `roots`: programs this
-/// one started, each with what [`started_at`] said of it.
+/// one started, each as [`known`] gave it. `None` when that cannot be told: the system's list
+/// of processes could not be read, or `pid` is not in it.
 #[cfg(unix)]
-pub fn is_under(pid: u32, roots: &[(u32, String)]) -> bool {
-    under(&listed(), pid, roots, std::process::id())
+pub fn is_under(pid: u32, roots: &[Root]) -> Option<bool> {
+    let all = listed_quickly();
+    if !all.iter().any(|p| p.pid == pid) {
+        return None;
+    }
+    let on_terminal = terminal_of(pid);
+    Some(under(&all, pid, on_terminal.as_deref(), roots, std::process::id()))
 }
 
 #[cfg(not(unix))]
-pub fn is_under(_pid: u32, _roots: &[(u32, String)]) -> bool {
-    false
+pub fn is_under(_pid: u32, _roots: &[Root]) -> Option<bool> {
+    None
 }
 
-/// When the process `pid` started, as the system prints it, for [`end`] to know it by later.
+/// The process `pid`, a program this one has just started, as the system knows it: for
+/// [`end`] and [`is_under`] to know it by later.
 #[cfg(unix)]
-pub fn started_at(pid: u32) -> Option<String> {
+pub fn known(pid: u32) -> Option<Root> {
     let done = Program::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .args(["-o", "tty=,lstart=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    let started = String::from_utf8_lossy(&done.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (!started.is_empty()).then_some(started)
+    let line = String::from_utf8_lossy(&done.stdout);
+    let mut words = line.split_whitespace();
+    let tty = terminal(words.next()?);
+    let started = words.collect::<Vec<_>>().join(" ");
+    (!started.is_empty()).then_some(Root { pid, started, tty })
 }
 
 #[cfg(not(unix))]
-pub fn started_at(_pid: u32) -> Option<String> {
+pub fn known(_pid: u32) -> Option<Root> {
     None
 }
 
@@ -151,15 +235,15 @@ fn signal(name: &str, pids: &[u32]) {
 
 /// Asks every process under `root` to end, `root` included, and ends without asking whichever
 /// is still there after a moment. Returns at once; the handle is done when the tree is gone.
-/// `root` must be a process this program started, and `started` what [`started_at`] said of it
-/// then: a number that has since passed to another process is left alone.
+/// `root` must be a program this one started, as [`known`] gave it then: a number that has
+/// since passed to another process is left alone.
 #[cfg(unix)]
-pub fn end(root: u32, started: &str) -> Option<JoinHandle<()>> {
+pub fn end(root: &Root) -> Option<JoinHandle<()>> {
     let me = std::process::id();
-    if root <= 1 || root == me {
+    if root.pid <= 1 || root.pid == me {
         return None;
     }
-    let tree = tree_of(&listed(), root, started, me);
+    let tree = tree_of(&listed(), root.pid, &root.started, me);
     if tree.is_empty() {
         return None;
     }
@@ -168,20 +252,37 @@ pub fn end(root: u32, started: &str) -> Option<JoinHandle<()>> {
         .name("cf-tree-end".to_owned())
         .spawn(move || {
             std::thread::sleep(GRACE);
-            let now = listed();
-            let left: Vec<u32> = tree
-                .iter()
-                .filter(|was| now.iter().any(|p| p.pid == was.pid && p.started == was.started))
-                .map(|p| p.pid)
-                .collect();
-            signal("KILL", &left);
+            // Ended without being asked, and looked at again until none is left: the same
+            // processes, known by number and start time, and whatever they started since.
+            let mut tree = tree;
+            for _ in 0..30 {
+                let now = listed();
+                let mut left: Vec<Listed> = tree
+                    .iter()
+                    .filter(|was| now.iter().any(|p| p.pid == was.pid && p.started == was.started))
+                    .cloned()
+                    .collect();
+                for survivor in left.clone() {
+                    for child in members(&now, survivor.pid, me) {
+                        if !left.iter().any(|p| p.pid == child.pid) {
+                            left.push(child);
+                        }
+                    }
+                }
+                if left.is_empty() {
+                    break;
+                }
+                signal("KILL", &left.iter().map(|p| p.pid).collect::<Vec<_>>());
+                tree = left;
+                std::thread::sleep(Duration::from_millis(100));
+            }
         })
         .ok()
 }
 
 /// Ending a tree on Windows is done with a Job Object, which this crate does not have yet.
 #[cfg(not(unix))]
-pub fn end(_root: u32, _started: &str) -> Option<JoinHandle<()>> {
+pub fn end(_root: &Root) -> Option<JoinHandle<()>> {
     None
 }
 
@@ -191,14 +292,18 @@ mod tests {
 
     fn all() -> Vec<Listed> {
         parse(
-            "    1     0     1 Fri Nov 27 09:00:00 2026
-  100     1   100 Fri Nov 27 10:00:00 2026
-  200   100   200 Fri Nov 27 10:00:01 2026
-  201   200   200 Fri Nov 27 10:00:02 2026
-  202   201   202 Fri Nov 27 10:00:03 2026
-  203     1   202 Fri Nov 27 10:00:04 2026
-  300   100   300 Fri Nov 27 10:00:05 2026
-  301   300   300 Fri Nov 27 10:00:06 2026
+            "    1     0     1 ??      Fri Nov 27 09:00:00 2026
+  100     1   100 ??      S   Fri Nov 27 10:00:00 2026
+  200   100   200 ttys001 S   Fri Nov 27 10:00:01 2026
+  201   200   200 ttys001 S   Fri Nov 27 10:00:02 2026
+  202   201   202 ttys001 S   Fri Nov 27 10:00:03 2026
+  203     1   202 ttys001 S   Fri Nov 27 10:00:04 2026
+  300   100   300 ttys002 S   Fri Nov 27 10:00:05 2026
+  301   300   300 ttys002 S   Fri Nov 27 10:00:06 2026
+  400     1   999 ttys001 S   Fri Nov 27 10:00:07 2026
+  401     1   401 ttys009 S   Fri Nov 27 10:00:08 2026
+  402     1   402 ??      S   Fri Nov 27 10:00:09 2026
+  403   200   200 ttys001 Z   Fri Nov 27 10:00:10 2026
 ",
         )
     }
@@ -210,16 +315,21 @@ mod tests {
     #[test]
     fn a_listing_is_read_with_the_start_time_kept_whole() {
         let all = all();
-        assert_eq!(all.len(), 8);
+        assert_eq!(all.len(), 11);
         assert_eq!(
             all[2],
             Listed {
                 pid: 200,
                 parent: 100,
                 group: 200,
+                tty: Some("ttys001".to_owned()),
                 started: "Fri Nov 27 10:00:01 2026".to_owned()
             }
         );
+        // A process with no terminal has none, however the system writes that.
+        assert_eq!(all[0].tty, None);
+        // One that has ended and waits to be collected is not listed: 403.
+        assert!(all.iter().all(|p| p.pid != 403));
         assert!(parse("garbage\n\n  x y z\n").is_empty());
     }
 
@@ -228,7 +338,8 @@ mod tests {
         // 200 is the pane's program. 201 is its child; 202 leads a group of its own; 203 is
         // in that group though its own parent has already ended. 300 and 301 belong to a
         // different pane; 100 is the host.
-        assert_eq!(pids(&members(&all(), 200, 100)), [200, 201, 202, 203]);
+        // 400 is on the pane's terminal with no parent and no group left (see below).
+        assert_eq!(pids(&members(&all(), 200, 100)), [200, 201, 202, 203, 400]);
         assert_eq!(pids(&members(&all(), 300, 100)), [300, 301]);
         // A root that is gone has no tree.
         assert!(members(&all(), 999, 100).is_empty());
@@ -237,22 +348,48 @@ mod tests {
     }
 
     #[test]
+    fn a_process_left_behind_on_the_panes_terminal_is_still_the_panes() {
+        // 400 was started by something in the pane 200 that has since ended, and so has the
+        // leader of its group: nothing but the terminal it is attached to says whose it is.
+        assert!(pids(&members(&all(), 200, 100)).contains(&400));
+        // 401 is on a terminal of the person's own, and 402 on none: neither is the pane's.
+        assert!(!pids(&members(&all(), 200, 100)).contains(&401));
+        assert!(!pids(&members(&all(), 200, 100)).contains(&402));
+        assert!(!pids(&members(&all(), 300, 100)).contains(&400));
+    }
+
+    #[test]
     fn a_process_is_known_to_be_inside_a_tree_or_outside_all_of_them() {
+        let root = |pid, started: &str, tty: &str| Root {
+            pid,
+            started: started.to_owned(),
+            tty: Some(tty.to_owned()),
+        };
         let panes = [
-            (200, "Fri Nov 27 10:00:01 2026".to_owned()),
-            (300, "Fri Nov 27 10:00:05 2026".to_owned()),
+            root(200, "Fri Nov 27 10:00:01 2026", "ttys001"),
+            root(300, "Fri Nov 27 10:00:05 2026", "ttys002"),
         ];
+        // The quick listing, as `is_under` reads it: who started whom, and no terminals.
+        let all: Vec<Listed> = all()
+            .into_iter()
+            .map(|p| Listed { tty: None, ..p })
+            .collect();
         // A command an agent ran, three levels down, and one whose own parent has ended.
-        assert!(under(&all(), 202, &panes, 100));
-        assert!(under(&all(), 203, &panes, 100));
-        assert!(under(&all(), 301, &panes, 100));
-        // The host itself, and a process that is under none of them.
-        assert!(!under(&all(), 100, &panes, 100));
-        assert!(!under(&all(), 1, &panes, 100));
-        assert!(!under(&all(), 999, &panes, 100));
-        // A pane whose program has ended, its number since given away, holds nobody.
-        let gone = [(200, "Thu Nov 26 08:00:00 2026".to_owned())];
-        assert!(!under(&all(), 201, &gone, 100));
+        assert!(under(&all, 202, None, &panes, 100));
+        assert!(under(&all, 203, None, &panes, 100));
+        assert!(under(&all, 301, None, &panes, 100));
+        // One with no parent and no group left, known only by the pane's terminal.
+        assert!(!under(&all, 400, None, &panes, 100));
+        assert!(under(&all, 400, Some("ttys001"), &panes, 100));
+        // The host itself, the person's own terminal, and a process under none of them.
+        assert!(!under(&all, 100, None, &panes, 100));
+        assert!(!under(&all, 401, Some("ttys009"), &panes, 100));
+        assert!(!under(&all, 1, None, &panes, 100));
+        // A pane whose program has ended, its number since given away, holds nobody: not
+        // by who started whom, and not by a terminal's name that is in use again.
+        let gone = [root(200, "Thu Nov 26 08:00:00 2026", "ttys001")];
+        assert!(!under(&all, 201, None, &gone, 100));
+        assert!(!under(&all, 400, Some("ttys001"), &gone, 100));
     }
 
     #[test]
@@ -260,7 +397,7 @@ mod tests {
         // The pane's program was 200, started at 10:00:01, and is still that process.
         assert_eq!(
             pids(&tree_of(&all(), 200, "Fri Nov 27 10:00:01 2026", 100)),
-            [200, 201, 202, 203]
+            [200, 201, 202, 203, 400]
         );
         // The pane's program ended long ago and the system gave its number to something
         // else, which has children of its own. None of that is the pane's to end.

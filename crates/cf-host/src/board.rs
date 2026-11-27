@@ -213,6 +213,21 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
+    /// The program of every seat's terminal that runs: what a seat's own commands are
+    /// started under. A terminal that is not a seat's is not among them.
+    pub fn seat_programs(&self) -> Vec<cf_process::tree::Root> {
+        let pane_ids: Vec<String> = self
+            .slots()
+            .values()
+            .filter_map(|slot| slot.live.as_ref().map(|live| live.pane_id.clone()))
+            .collect();
+        pane_ids
+            .iter()
+            .filter_map(|pane_id| self.panes.get(pane_id))
+            .filter_map(|pane| pane.program())
+            .collect()
+    }
+
     fn now_ms(&self) -> u64 {
         u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -812,24 +827,24 @@ impl BoardRuntime {
             .map_err(|e| e.to_string())?
             .ok_or("its task has no copy")?;
         let worktrees = self.worktrees(project);
-        if !Path::new(&copy.path).exists() {
-            let lent_now = worktrees
+        let made_again = if Path::new(&copy.path).exists() {
+            Ok(())
+        } else {
+            worktrees
                 .recreate_copy(Path::new(&project.dir), &copy)
-                .map_err(|e| format!("its copy could not be made again: {e}"))?;
-            // What was lent this time is written down with what was lent before: accept and
-            // the diff leave lent files out only if the board knows which they are.
-            let before = copy.carried_paths.len();
-            for path in lent_now {
-                if !copy.carried_paths.contains(&path) {
-                    copy.carried_paths.push(path);
-                }
-            }
-            if copy.carried_paths.len() != before {
-                ledger
-                    .copy_put(task.id, &copy)
-                    .map_err(|e| format!("its copy could not be written down: {e}"))?;
-            }
+                .map(|_| ())
+        };
+        // What the copy holds of the project's lent files is written down, whatever became of
+        // making it again: accept and the diff leave lent files out only if the board knows
+        // which they are, and a lending that failed half way has still lent something.
+        let lent = worktrees.lent_now(Path::new(&project.dir), &copy);
+        if lent != copy.carried_paths {
+            copy.carried_paths = lent;
+            ledger
+                .copy_put(task.id, &copy)
+                .map_err(|e| format!("its copy could not be written down: {e}"))?;
         }
+        made_again.map_err(|e| format!("its copy could not be made again: {e}"))?;
         Ok(Place {
             cwd: PathBuf::from(&copy.path),
             in_copy: true,

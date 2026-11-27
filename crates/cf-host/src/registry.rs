@@ -31,21 +31,6 @@ impl PaneRegistry {
             .and_then(|guard| guard.get(pane_id).cloned())
     }
 
-    /// The program of every pane that runs: what an agent's own commands are started under.
-    pub fn programs(&self) -> Vec<(u32, String)> {
-        self.panes
-            .lock()
-            .ok()
-            .map(|guard| {
-                guard
-                    .values()
-                    .filter(|pane| pane.snapshot().alive)
-                    .filter_map(|pane| pane.program())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     pub fn list(&self) -> Vec<PaneSummary> {
         let handles: Vec<Arc<PaneHandle>> = self
             .panes

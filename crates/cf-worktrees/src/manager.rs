@@ -170,6 +170,27 @@ impl WorktreeManager {
         Ok(carried_now)
     }
 
+    /// Everything in a copy that the project lends, as the copy is now: what was written down
+    /// for it, and whatever else of the project's lent files is found in it and is in no
+    /// commit there. A lending that failed half way leaves files behind that were never
+    /// written down; this finds them, and the copy's ignore file is brought up to date.
+    pub fn lent_now(&self, project_dir: &Path, record: &WorktreeRecord) -> Vec<String> {
+        let copy_path = Path::new(&record.path);
+        let mut lent = record.carried_paths.clone();
+        for rel in carry::discover_carry_paths(project_dir).unwrap_or_default() {
+            if !lent.contains(&rel)
+                && copy_path.join(&rel).exists()
+                && !git::is_tracked(copy_path, &rel)
+            {
+                lent.push(rel);
+            }
+        }
+        if lent != record.carried_paths {
+            let _ = self.write_git_files(&record.path, &lent);
+        }
+        lent
+    }
+
     pub fn diff_worktree(&self, record: &WorktreeRecord) -> Result<WorktreeDiff, WorktreeError> {
         let copy_path = Path::new(&record.path);
         let mut by_path: BTreeMap<String, FileChangeKind> = BTreeMap::new();
@@ -1077,5 +1098,91 @@ mod tests {
         fs::set_permissions(repo.join(".mcp.json"), fs::Permissions::from_mode(0o600)).unwrap();
         let rec = mgr.create_copy(&repo, "demo", "T-40", None).unwrap();
         assert!(Path::new(&rec.path).join(".mcp.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_with_a_new_line_in_it_is_one_path_and_not_two() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let base = git::rev_parse_head(&repo).unwrap();
+        // The second line of this name is the name of a file that could be a lent one.
+        fs::write(repo.join("notes\n.env.local"), "x\n").unwrap();
+        worker_git(&repo, &["add", "notes\n.env.local"]);
+        worker_git(&repo, &["commit", "-q", "-m", "one"]);
+        fs::write(repo.join("plain.txt"), "y\n").unwrap();
+        worker_git(&repo, &["add", "plain.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "two"]);
+        let head = git::rev_parse_head(&repo).unwrap();
+        assert_eq!(
+            git::paths_in_commits(&repo, &base, &head).unwrap(),
+            ["notes\n.env.local", "plain.txt"]
+        );
+    }
+
+    #[test]
+    fn what_was_lent_and_git_does_not_ignore_keeps_the_copy_what_git_ignores_goes_with_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // Two folders the person lends to every copy. Git ignores one of them.
+        fs::write(repo.join(".gitignore"), "cache/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "assets\ncache\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "what to lend").unwrap();
+        fs::create_dir_all(repo.join("assets")).unwrap();
+        fs::write(repo.join("assets/logo.txt"), "logo\n").unwrap();
+        fs::create_dir_all(repo.join("cache")).unwrap();
+        fs::write(repo.join("cache/index"), "1\n").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-50", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("code.txt"), "done\n").unwrap();
+        assert!(matches!(
+            mgr.accept_copy(&repo, &rec, "code").unwrap(),
+            AcceptOutcome::Merged { .. }
+        ));
+        // The worker wrote into both.
+        fs::write(copy.join("assets/notes"), "by hand\n").unwrap();
+        fs::write(copy.join("cache/tmp"), "made by a build\n").unwrap();
+
+        match mgr.remove_copy(&repo, &rec).unwrap() {
+            RemoveOutcome::Kept { blocking_paths, .. } => {
+                assert_eq!(blocking_paths, ["assets/notes"]);
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
+        // With the hand-written file saved elsewhere, the copy goes, and the cache with it.
+        fs::remove_file(copy.join("assets/notes")).unwrap();
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lending_that_failed_half_way_is_still_written_down() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-51", None).unwrap();
+        assert!(rec.carried_paths.is_empty());
+
+        // Since then the project has two files to lend, and the second cannot be read.
+        fs::write(repo.join(".mcp.json"), "{\"secret\":1}\n").unwrap();
+        fs::write(repo.join("CLAUDE.md"), "rules\n").unwrap();
+        fs::set_permissions(repo.join("CLAUDE.md"), fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(mgr.recreate_copy(&repo, &rec).is_err());
+        assert!(Path::new(&rec.path).join(".mcp.json").is_file());
+
+        // The first was lent all the same, and the board must know it was.
+        assert_eq!(mgr.lent_now(&repo, &rec), [".mcp.json"]);
+        fs::set_permissions(repo.join("CLAUDE.md"), fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

@@ -419,36 +419,43 @@ async fn handle_client(
 
         // What only the person may ask is refused when it comes from inside a seat's
         // terminal: there, no pass means the agent lost its pass, not that it is the person.
-        if persons_alone(&req) {
-            let inside = match from_a_pane {
-                Some(known) => known,
-                None => {
-                    let programs = panes.programs();
-                    let found = match peer {
-                        Some(pid) if !programs.is_empty() => {
-                            tokio::task::spawn_blocking(move || {
-                                cf_process::tree::is_under(pid, &programs)
-                            })
-                            .await
-                            .unwrap_or(false)
-                        }
-                        _ => false,
-                    };
-                    // A caller found inside stays inside; one found outside is asked again,
-                    // since a pane may have started since.
-                    if found {
-                        from_a_pane = Some(true);
-                    }
-                    found
+        // It is refused too when the board cannot tell where it comes from.
+        if persons_alone(&req) && from_a_pane != Some(false) {
+            let seats = board
+                .as_ref()
+                .map(|board| board.seat_programs())
+                .unwrap_or_default();
+            let inside = match (from_a_pane, peer) {
+                (Some(known), _) => Some(known),
+                // No seat has a terminal: nothing can be inside one.
+                _ if seats.is_empty() => Some(false),
+                (None, Some(pid)) => {
+                    tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &seats))
+                        .await
+                        .unwrap_or(None)
                 }
+                (None, None) => None,
             };
-            if inside {
+            // A caller found inside stays inside. One found outside is asked about again
+            // next time, since a seat's terminal may have started since.
+            if inside == Some(true) {
+                from_a_pane = Some(true);
+            }
+            let refusal = match inside {
+                Some(false) => None,
+                Some(true) => Some(
+                    "this was asked from inside a seat's terminal with no seat's pass \
+                     (CF4_SEAT); only the person may ask it, from outside the seats' terminals",
+                ),
+                None => Some(
+                    "the board could not tell where this was asked from, so it does not take \
+                     it for the person's; ask again from a terminal of your own",
+                ),
+            };
+            if let Some(message) = refusal {
                 let res = HostResponse::Error {
                     code: "not-allowed".to_owned(),
-                    message: "this was asked from inside a seat's terminal with no seat's pass \
-                              (CF4_SEAT); only the person may ask it, from outside the seats' \
-                              terminals"
-                        .to_owned(),
+                    message: message.to_owned(),
                 };
                 if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
                     break;

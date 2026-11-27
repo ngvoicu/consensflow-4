@@ -1309,6 +1309,13 @@ fn what_is_the_persons_alone_is_refused_from_inside_a_seats_terminal() {
             format!("cf4 screen w1 > {}", note("screen.txt")),
             format!("env -u CF4_SEAT cf4 task new Sneaky --brief x > {}", note("unset.txt")),
             format!("CF4_SEAT= cf4 task new Sneakier --brief x > {}", note("empty.txt")),
+            // The same from a helper that has lost its parent and leads a group of its own:
+            // nothing but the terminal it runs on says it belongs to this seat.
+            format!(
+                "sh -c 'set -m; (sleep 0.3; env -u CF4_SEAT cf4 task new Orphan --brief x > {o} 2>&1; \
+                 echo \"exit=$?\" >> {o}) &'; sleep 1.5",
+                o = scene.o("orphan.txt")
+            ),
             "cf4 task finish done".to_owned(),
         ]
         .join("; ")],
@@ -1318,7 +1325,7 @@ fn what_is_the_persons_alone_is_refused_from_inside_a_seats_terminal() {
 
     // The host is still there, and nothing was done in the person's name.
     assert_eq!(scene.board().tasks.len(), 1);
-    for name in ["stop.txt", "screen.txt", "unset.txt"] {
+    for name in ["stop.txt", "screen.txt", "unset.txt", "orphan.txt"] {
         let said = scene.out(name);
         assert!(said.contains("exit=1"), "{name}: {said}");
         assert!(said.contains("from inside a seat's terminal"), "{name}: {said}");

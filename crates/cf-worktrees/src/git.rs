@@ -247,6 +247,14 @@ pub fn diff_name_status(
     Ok(out)
 }
 
+/// Whether the project's own ignore rules cover this path.
+pub fn is_ignored(repo_dir: &Path, rel_path: &str) -> bool {
+    matches!(
+        git(repo_dir, &["check-ignore", "-q", "--", rel_path]),
+        Ok(out) if out.success()
+    )
+}
+
 pub fn is_ancestor(repo_dir: &Path, ancestor_ref: &str, descendant_ref: &str) -> bool {
     matches!(
         git(
@@ -313,10 +321,13 @@ pub fn paths_in_commits(
         repo_dir,
         &["log", "-m", "--pretty=format:", "--name-only", "-z", &range],
     )?;
+    // Names end with a NUL. Between two commits git puts one new line, in front of the next
+    // commit's first name; a new line anywhere else is part of a name.
     let mut paths: Vec<String> = raw
-        .split(|&b| b == 0 || b == b'\n')
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).to_string())
+        .split(|&b| b == 0)
+        .map(|name| name.strip_prefix(b"\n").unwrap_or(name))
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).to_string())
         .collect();
     paths.sort();
     paths.dedup();

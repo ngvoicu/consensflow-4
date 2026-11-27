@@ -9,6 +9,7 @@ cf4: the ConsensFlow board from the command line
 
 For an agent in a seat
   cf4 inbox                           read what is new for you
+  cf4 task show                       read the task you hold again
   cf4 task finish \"<result>\"          report your task's result, in one line
   cf4 ask \"<question>\"                ask the Chief (the Chief asks the person)
   cf4 answer <m-n> \"<answer>\"         answer a question put to you
@@ -16,7 +17,6 @@ For an agent in a seat
 
 For the Chief, and for you
   cf4 board [--watch]                 seats, their live status, and tasks
-  cf4 screen <seat>                   what a seat's terminal shows now
   cf4 task new \"<title>\" [--brief \"<text>\"] [--to <seat>]
   cf4 task assign <T-n> <seat>        give a task to a worker; its copy is made
   cf4 task show [T-n]
@@ -24,7 +24,9 @@ For the Chief, and for you
   cf4 task accept <T-n>               merge a done task into the project
   cf4 task rework <T-n> \"<note>\"      send a done task back
 
-Setting up (you only)
+You only, from a terminal of your own
+  cf4 screen <seat>                   what a seat's terminal shows now
+  cf4 host stop                       end the host and every terminal it runs
   cf4 project add [<folder>] [--name <name>]
   cf4 project list
   cf4 seat add <name> --harness <harness> [--role chief|worker] [--model <model>]
@@ -35,7 +37,6 @@ Anywhere
   --socket <path>                     which host
   --json                              the reply as JSON
   cf4 mcp                             the same board as an MCP server on stdin/stdout
-  cf4 host stop                       end the host and every terminal it runs
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
