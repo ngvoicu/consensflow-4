@@ -854,12 +854,13 @@ fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
 #[test]
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
 fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
-    // Never asks, and its sandbox stays on: the agent reaches the board by its tools.
+    // Never asks, and its sandbox stays on: the agent reaches the board by its tools. No
+    // effort is named: Muse Code may save one named on its command line as the default.
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
     live_worker(
         Arc::new(cf_harness::Muse),
         model.as_deref(),
-        &["--approval-mode", "never", "--reasoning-effort", "low"],
+        &["--approval-mode", "never"],
     );
 }
 

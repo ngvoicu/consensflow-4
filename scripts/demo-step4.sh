@@ -22,7 +22,7 @@ case "$HARNESS" in
     codex)  MODEL="${MODEL:-gpt-5.6-luna}"; set -- -a never -s workspace-write -c 'model_reasoning_effort="low"' ;;
     claude) MODEL="${MODEL:-haiku}"; set -- --permission-mode acceptEdits ;;
     devin)  MODEL="${MODEL:-swe-2-1-low}"; set -- --permission-mode dangerous ;;
-    muse)   MODEL="${MODEL:-}"; set -- --approval-mode never --reasoning-effort low ;;
+    muse)   MODEL="${MODEL:-}"; set -- --approval-mode never ;;
     agy)    MODEL="${MODEL:-gemini-3.8-flash-low}"; set -- --dangerously-skip-permissions ;;
     *)      echo "usage: $0 claude|codex|pi|devin|muse|agy" >&2; exit 2 ;;
 esac
