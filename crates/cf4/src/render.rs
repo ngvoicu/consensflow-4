@@ -209,12 +209,18 @@ pub fn reply(reply: &BoardReply) -> String {
             out
         }
         BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
-        BoardReply::Inbox { messages } if messages.is_empty() => "Nothing new.\n".to_owned(),
-        BoardReply::Inbox { messages } => messages
-            .iter()
-            .map(message)
-            .collect::<Vec<_>>()
-            .join("\n---\n"),
+        BoardReply::Inbox { messages, brief } => {
+            let read = if messages.is_empty() {
+                "Nothing new.\n".to_owned()
+            } else {
+                messages.iter().map(message).collect::<Vec<_>>().join("\n---\n")
+            };
+            match brief {
+                // The seat's place on the board, before the first thing it reads.
+                Some(brief) => format!("{}\n---\n{read}", brief.trim_end()),
+                None => read,
+            }
+        }
         BoardReply::Diff { diff } if diff.files.is_empty() => {
             format!("{} has changed nothing yet.\n", diff.task_id)
         }
@@ -265,6 +271,7 @@ mod tests {
     fn an_agent_is_told_what_to_do_about_what_it_reads() {
         let text = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
+            brief: None,
         });
         assert!(text.starts_with("m-4 · task from chief · T-1\nT-1: Say hi\n"), "{text}");
         assert!(text.contains("cf4 task finish"), "{text}");
@@ -272,15 +279,28 @@ mod tests {
 
         let result = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Result, "chief", Some("T-1"))],
+            brief: None,
         });
         assert!(result.contains("cf4 task diff T-1"), "{result}");
         assert!(result.contains("cf4 task accept T-1"), "{result}");
 
         let question = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Question, PERSON, None)],
+            brief: None,
         });
         assert!(question.contains("cf4 answer m-4"), "{question}");
-        assert_eq!(reply(&BoardReply::Inbox { messages: Vec::new() }), "Nothing new.\n");
+        let nothing = BoardReply::Inbox {
+            messages: Vec::new(),
+            brief: None,
+        };
+        assert_eq!(reply(&nothing), "Nothing new.\n");
+
+        // A harness that could not be handed the seat's place at launch reads it first.
+        let first = reply(&BoardReply::Inbox {
+            messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
+            brief: Some("You are a worker.\n".to_owned()),
+        });
+        assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
     }
 
     #[test]

@@ -85,6 +85,7 @@ dependencies = [
  "cf-harness",
  "cf-ledger",
  "cf-panes",
+ "cf-process",
  "cf-proto",
  "cf-worktrees",
  "serde",

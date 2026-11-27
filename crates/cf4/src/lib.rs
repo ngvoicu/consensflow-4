@@ -21,6 +21,8 @@ struct Line {
     client: HostClient,
     seat: Option<String>,
     project: Option<String>,
+    /// What the harness calls the agent's session, when this command was told where to look.
+    session: Option<String>,
 }
 
 impl Line {
@@ -60,10 +62,16 @@ impl Line {
     }
 
     async fn call(&self, call: BoardCall) -> Result<BoardReply, String> {
+        self.call_from(call, None).await
+    }
+
+    /// One call, with the session the harness named for it, when it named one.
+    async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, String> {
         let request = HostRequest::Board {
             seat: self.seat.clone(),
             project: self.project.clone(),
             call,
+            session: session.or_else(|| self.session.clone()),
         };
         match self.client.request(request).await {
             Ok(HostResponse::Board { reply }) => Ok(reply),
@@ -122,6 +130,12 @@ pub fn run(
         Ok((client, _hello)) => Line {
             client,
             seat: env.text("CF4_SEAT").map(str::to_owned),
+            // A harness that names the agent's session in a variable of its own says which.
+            session: env
+                .text("CF4_SESSION_FROM")
+                .and_then(|name| env.text(name))
+                .filter(|session| !session.is_empty())
+                .map(str::to_owned),
             project: Some(
                 invocation
                     .project
@@ -129,6 +143,17 @@ pub fn run(
                     .unwrap_or_else(|| cwd.to_string_lossy().into_owned()),
             ),
         },
+        Err(_) if env.text("CF4_SEAT").is_some() => {
+            // An agent in a seat: its host runs, or it would not have been started. A harness
+            // that runs commands in a sandbox keeps them from the host's socket.
+            let _ = writeln!(
+                err,
+                "cf4: the board cannot be reached from this shell ({}); a sandbox may be in \
+                 the way. Use the tools of cf-board instead: inbox_read, task_finish, ask, say.",
+                socket.display()
+            );
+            return 2;
+        }
         Err(_) => {
             let _ = writeln!(
                 err,
@@ -148,9 +173,21 @@ pub fn run(
     };
     match invocation.command {
         Command::Help => 0,
-        Command::Mcp => mcp::serve(input, out, env.text("CF4_ROLE") == Some("chief"), &mut |call| {
-            runtime.block_on(line.call(call)).map(|reply| render::reply(&reply))
-        }),
+        Command::Mcp => {
+            let chief = env.text("CF4_ROLE") == Some("chief");
+            let served = mcp::Served {
+                chief,
+                session_key: env.text("CF4_SESSION_META"),
+                brief: env
+                    .text("CF4_BRIEF")
+                    .map(|_| cf_engine::text::role_brief(chief)),
+            };
+            mcp::serve_as(input, out, &served, &mut |call, session| {
+                runtime
+                    .block_on(line.call_from(call, session))
+                    .map(|reply| render::reply(&reply))
+            })
+        }
         Command::HostStop => match runtime.block_on(line.client.request(HostRequest::Shutdown)) {
             Ok(_) => {
                 let _ = writeln!(out, "The host is ending, with every terminal it ran.");

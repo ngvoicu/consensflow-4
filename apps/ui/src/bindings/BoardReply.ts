@@ -8,7 +8,12 @@ import type { SeatView } from "./SeatView";
 import type { TaskView } from "./TaskView";
 import type { WorktreeDiff } from "./WorktreeDiff";
 
-export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "seat", seat: SeatView, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "inbox", messages: Array<MessageView>, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
+export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "seat", seat: SeatView, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "inbox", messages: Array<MessageView>, 
+/**
+ * The seat's place on the board, given with the first read of a pane whose harness
+ * could not be handed it at launch.
+ */
+brief: string | null, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
 /**
  * What became of the copy after a merge; `None` when nothing was merged.
  */

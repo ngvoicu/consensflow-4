@@ -12,6 +12,7 @@ cf-engine.workspace = true
 cf-harness.workspace = true
 cf-ledger.workspace = true
 cf-panes.workspace = true
+cf-process.workspace = true
 cf-proto.workspace = true
 cf-worktrees.workspace = true
 serde.workspace = true

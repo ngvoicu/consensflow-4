@@ -20,6 +20,7 @@ Workers do the work, each in its own copy of the project, one task at a time.
 - When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\"
 - To answer a worker's question: cf4 answer <m-n> \"<answer>\"
 - To ask the person: cf4 ask \"<question>\". To tell the person something: cf4 say you \"<text>\"
+- If you have the board's tools (cf-board: inbox_read, board_show, task_new, task_assign, task_diff, task_accept, task_rework, answer, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
 - After you give out a task, end your turn. You are told when there is news; do not wait in a loop, and do not do a worker's task yourself unless the person asks you to.
 "
     } else {
@@ -30,6 +31,7 @@ of the project. Your Chief gives you one task at a time.
 - Do the task here. Whether you commit or not, your changes are taken from this folder when the task is accepted.
 - When the work is done: cf4 task finish \"<the result in one line>\"
 - If you are blocked: cf4 ask \"<your question>\"
+- If you have the board's tools (cf-board: inbox_read, task_finish, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
 - Then end your turn. You are told when there is news.
 "
     }

@@ -172,6 +172,19 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
     })
 }
 
+/// Whom the server serves, and what its harness needs of it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Served<'a> {
+    /// Whose tools are offered: the Chief's, or a worker's.
+    pub chief: bool,
+    /// For a harness that names the agent's session with each tool call: the name it goes by
+    /// in the call's `_meta`. What is found there is handed to the board with the call.
+    pub session_key: Option<&'a str>,
+    /// The seat's role text, given as the server's own instructions: for a harness that
+    /// hands those to its model and has no other way to add to its instructions.
+    pub brief: Option<&'a str>,
+}
+
 /// Serves until stdin ends. `chief` says whose tools are offered. `board` makes one call and
 /// gives back its reply as text, or why it was refused.
 pub fn serve(
@@ -180,6 +193,25 @@ pub fn serve(
     chief: bool,
     board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
 ) -> u8 {
+    let served = Served {
+        chief,
+        ..Served::default()
+    };
+    serve_as(input, out, &served, &mut |call, _session| board(call))
+}
+
+/// As [`serve`], with everything a harness may need of the server.
+pub fn serve_as(
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    served: &Served<'_>,
+    board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
+) -> u8 {
+    let Served {
+        chief,
+        session_key,
+        brief,
+    } = *served;
     let mut line = String::new();
     loop {
         line.clear();
@@ -197,17 +229,28 @@ pub fn serve(
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
-            "initialize" => Ok(json!({
-                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "cf-board", "version": env!("CARGO_PKG_VERSION") }
-            })),
+            "initialize" => {
+                let mut result = json!({
+                    "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "cf-board", "version": env!("CARGO_PKG_VERSION") }
+                });
+                if let Some(brief) = brief {
+                    result["instructions"] = json!(brief);
+                }
+                Ok(result)
+            }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools(chief) })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-                let (text, failed) = match call_for(chief, name, &arguments).and_then(&mut *board) {
+                let session = session_key
+                    .and_then(|key| params.get("_meta")?.get(key)?.as_str())
+                    .map(str::to_owned);
+                let called =
+                    call_for(chief, name, &arguments).and_then(|call| board(call, session));
+                let (text, failed) = match called {
                     Ok(text) => (text, false),
                     Err(why) => (why, true),
                 };
@@ -283,6 +326,52 @@ mod tests {
                 result: "hello.txt says hi".to_owned()
             }]
         );
+    }
+
+    #[test]
+    fn a_harness_that_names_the_session_with_each_call_is_heard() {
+        // Codex 0.172.0 sends this with every tool call.
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "_meta":{"threadId":"01a21e3c-6045","progressToken":1},
+            "name":"inbox_read","arguments":{}}});
+        let plain = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}});
+        let input = format!("{call}\n{plain}\n");
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        let codex = Served {
+            session_key: Some("threadId"),
+            ..Served::default()
+        };
+        serve_as(&mut input.as_bytes(), &mut out, &codex, &mut |_, session| {
+            seen.push(session);
+            Ok("Nothing new.".to_owned())
+        });
+        assert_eq!(seen, vec![Some("01a21e3c-6045".to_owned()), None]);
+
+        // A harness that was not said to name one is not searched for one.
+        let mut seen = Vec::new();
+        serve_as(&mut input.as_bytes(), &mut Vec::new(), &Served::default(), &mut |_, session| {
+            seen.push(session);
+            Ok(String::new())
+        });
+        assert_eq!(seen, vec![None, None]);
+    }
+
+    #[test]
+    fn the_seats_role_text_is_the_servers_own_instructions_only_when_asked_for() {
+        let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        let input = format!("{hello}\n");
+        let answer = |served: &Served<'_>| -> Value {
+            let mut out = Vec::new();
+            serve_as(&mut input.as_bytes(), &mut out, served, &mut |_, _| Ok(String::new()));
+            serde_json::from_slice(&out).unwrap()
+        };
+        let with = answer(&Served {
+            brief: Some("You are a worker."),
+            ..Served::default()
+        });
+        assert_eq!(with["result"]["instructions"], "You are a worker.");
+        assert!(answer(&Served::default())["result"].get("instructions").is_none());
     }
 
     #[test]

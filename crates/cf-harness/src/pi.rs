@@ -111,6 +111,7 @@ impl Harness for Pi {
             ],
             door: DeliveryDoor::File { path: door },
             status: StatusSource { settle_ms: 500 },
+            briefed: true,
         }
     }
 }

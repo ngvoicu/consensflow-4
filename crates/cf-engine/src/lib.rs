@@ -8,5 +8,5 @@ pub mod text;
 pub mod unsent;
 
 pub use board::{Board, BoardError, Caller};
-pub use delivery::{may_point, Hold, PaneFacts};
+pub use delivery::{may_point, turn_ended, Hold, PaneFacts};
 pub use unsent::UnsentInput;

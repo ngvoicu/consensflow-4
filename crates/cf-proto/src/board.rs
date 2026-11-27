@@ -203,6 +203,10 @@ pub enum BoardReply {
     },
     Inbox {
         messages: Vec<MessageView>,
+        /// The seat's place on the board, given with the first read of a pane whose harness
+        /// could not be handed it at launch.
+        #[serde(default)]
+        brief: Option<String>,
     },
     Diff {
         diff: WorktreeDiff,

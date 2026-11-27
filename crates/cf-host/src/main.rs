@@ -1,7 +1,6 @@
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use cf_base::env::Env;
 use cf_host::{BoardConfig, HostServer};
@@ -46,7 +45,7 @@ async fn main() -> ExitCode {
         launches_root: home.join("launches"),
         cf4,
         env,
-        harnesses: vec![Arc::new(cf_harness::Pi)],
+        harnesses: cf_harness::all(),
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
     // the panes' programs started, before it goes.

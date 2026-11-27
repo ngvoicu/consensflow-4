@@ -6,10 +6,18 @@
 //! harness settings are written, and nothing the harness does by itself is switched off.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+pub mod codex;
 pub mod pi;
 
+pub use codex::Codex;
 pub use pi::Pi;
+
+/// Every harness there is an adapter for.
+pub fn all() -> Vec<Arc<dyn Harness>> {
+    vec![Arc::new(Codex), Arc::new(Pi)]
+}
 
 /// The board's MCP server, added beside the person's own servers for one launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +34,8 @@ pub struct SeatLaunch<'a> {
     pub model: Option<&'a str>,
     /// The person's own arguments for this seat, passed on as they are, last.
     pub args: &'a [String],
+    /// Where the pane runs, with no symbolic link in it: a harness that is told which folder
+    /// to trust compares the folder as it resolves it.
     pub cwd: &'a Path,
     /// Whether `cwd` is a copy ConsensFlow made of the project. A copy is trusted for the one
     /// launch by the harness's own flag; the project's own folder is left to the person.
@@ -55,6 +65,16 @@ pub enum DeliveryDoor {
     /// Written to this file, which the harness's own extension hands in. Nothing is typed, so
     /// a half-written message in the prompt is left as it is.
     File { path: PathBuf },
+    /// Handed in by a command of the harness's own, which the host runs once it knows what
+    /// the harness calls the agent's session: `{session}` and `{line}` in `args` are filled
+    /// in. Nothing is typed then. Until the session is known, the line is typed.
+    Command {
+        program: String,
+        args: Vec<String>,
+        enter_after_ms: u64,
+        /// How long the harness may take to start the turn after the command has ended.
+        taken_within_ms: u64,
+    },
 }
 
 /// How the harness's status is read. All six report it themselves (OSC 7501); what differs
@@ -73,6 +93,9 @@ pub struct LaunchSpec {
     pub files: Vec<LaunchFile>,
     pub door: DeliveryDoor,
     pub status: StatusSource,
+    /// Whether this launch put the seat's role text into the harness's own instructions. An
+    /// agent that was not told so reads it with its first inbox.
+    pub briefed: bool,
 }
 
 /// One thing an adapter adds to a launch, and why.
@@ -88,4 +111,92 @@ pub trait Harness: Send + Sync {
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a launch adds, each named the way a list of flags names it: an option by itself,
+    /// a `-c` setting with its key, a variable with `=`. What the host hands every harness
+    /// alike (`agent_env`) is the host's, and is not counted when it is passed on unchanged.
+    fn added(spec: &LaunchSpec, agent_env: &[(String, String)]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut args = spec.args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "-c" {
+                let setting = args.next().map(String::as_str).unwrap_or_default();
+                names.push(format!("-c {}", setting.split('=').next().unwrap_or_default()));
+            } else if arg.starts_with('-') {
+                names.push(arg.clone());
+            }
+        }
+        for pair in &spec.env {
+            if !agent_env.contains(pair) {
+                names.push(format!("{}=", pair.0));
+            }
+        }
+        names
+    }
+
+    /// Whether a list names this addition. An entry stands for it up to where its own part
+    /// begins: `--model <model>` for `--model`, `-c a.b.<NAME>=…` for every `-c a.b.X`.
+    fn listed(flags: &[Flag], name: &str) -> bool {
+        flags.iter().any(|flag| {
+            let head = flag.flag.split(['<', '{']).next().unwrap_or_default().trim_end();
+            !head.is_empty() && (head.starts_with(name) || name.starts_with(head))
+        })
+    }
+
+    #[test]
+    fn everything_every_adapter_adds_to_a_launch_is_in_its_list_of_flags() {
+        let mcp = McpServer {
+            name: "cf-board".to_owned(),
+            command: "/app/cf4".to_owned(),
+            args: vec!["mcp".to_owned()],
+            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+        };
+        let agent_env = vec![
+            ("CF4_SEAT".to_owned(), "pass".to_owned()),
+            ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
+        ];
+        let harnesses = all();
+        let ids: Vec<&str> = harnesses.iter().map(|harness| harness.id()).collect();
+        assert_eq!(ids, ["codex", "pi"]);
+        for harness in &harnesses {
+            // The fullest launch: in a copy, with a model and the board's server, and none
+            // of the person's own arguments.
+            let spec = harness.launch(&SeatLaunch {
+                model: Some("m"),
+                args: &[],
+                cwd: Path::new("/copies/demo/T-1"),
+                in_copy: true,
+                launch_dir: Path::new("/launch/w1"),
+                agent_env: &agent_env,
+                mcp: Some(&mcp),
+                role_brief: "You are a worker.",
+            });
+            for name in added(&spec, &agent_env) {
+                assert!(
+                    listed(harness.flags(), &name),
+                    "{} adds {name} and does not list it",
+                    harness.id()
+                );
+            }
+            for flag in harness.flags() {
+                assert!(!flag.why.is_empty(), "{}: {} has no reason", harness.id(), flag.flag);
+            }
+        }
+    }
+
+    #[test]
+    fn a_flag_that_is_not_listed_is_found() {
+        let flags = [Flag {
+            flag: "--model <model>",
+            why: "only when the seat names a model",
+        }];
+        assert!(listed(&flags, "--model"));
+        assert!(!listed(&flags, "--yolo"));
+        assert!(!listed(&flags, "SECRET="));
+    }
 }

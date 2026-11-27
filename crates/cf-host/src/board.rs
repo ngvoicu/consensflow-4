@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{may_point, text, Board, BoardError, Caller, Hold, PaneFacts, UnsentInput};
+use cf_engine::{
+    may_point, text, turn_ended, Board, BoardError, Caller, Hold, PaneFacts, UnsentInput,
+};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
@@ -28,6 +30,7 @@ use uuid::Uuid;
 use crate::registry::PaneRegistry;
 
 /// How long after a pane was told before it may be told again without having started a turn.
+/// A door that is a command of the harness's own says how long that harness may take.
 const POINTER_GRACE: Duration = Duration::from_secs(10);
 /// How many times in a row a seat's harness may end at start before the board stops trying.
 const START_TRIES: u32 = 2;
@@ -67,8 +70,13 @@ struct LivePane {
     state: Option<ProgramState>,
     changed_at: Instant,
     unsent: UnsentInput,
-    /// When the pane was last told, until it starts a turn.
+    /// When the pane was last told, until it starts a turn, and how long it has to start one.
     told_at: Option<Instant>,
+    told_grace: Duration,
+    /// What the harness calls the agent's session, once a call of the agent's has said.
+    session: Option<String>,
+    /// Whether the agent has been given the seat's role text.
+    briefed: bool,
 }
 
 #[derive(Default)]
@@ -187,10 +195,21 @@ impl BoardRuntime {
         self: &Arc<Self>,
         pass: Option<&str>,
         project: Option<&str>,
+        session: Option<&str>,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
         let caller = self.board.caller(pass)?;
         let looks = only_looks(&call);
+        if let (Caller::Seat(seat), Some(session)) = (&caller, session) {
+            // The agent's own call says what its harness calls its session.
+            if let Some(live) = self
+                .slots()
+                .get_mut(&seat.id)
+                .and_then(|slot| slot.live.as_mut())
+            {
+                live.session = Some(session.to_owned());
+            }
+        }
         if caller == Caller::Person && !looks {
             // The person did something: a harness that ended at start is tried again.
             for slot in self.slots().values_mut() {
@@ -352,7 +371,21 @@ impl BoardRuntime {
                 for m in &read {
                     messages.push(board.message_view(m)?);
                 }
-                Ok(BoardReply::Inbox { messages })
+                // An agent whose harness could not be handed its place at launch reads it
+                // with the first inbox of its pane.
+                let brief = match caller {
+                    Caller::Seat(seat) => self
+                        .slots()
+                        .get_mut(&seat.id)
+                        .and_then(|slot| slot.live.as_mut())
+                        .filter(|live| !live.briefed)
+                        .map(|live| {
+                            live.briefed = true;
+                            text::role_brief(seat.role == SeatRole::Chief).to_owned()
+                        }),
+                    Caller::Person => None,
+                };
+                Ok(BoardReply::Inbox { messages, brief })
             }
             BoardCall::Ask { question } => message(board.ask(caller, &question)?),
             BoardCall::Answer { message_id, body } => {
@@ -468,10 +501,10 @@ impl BoardRuntime {
         let live = slots.get(&seat_id)?.live.as_ref()?;
         let told = live
             .told_at
-            .is_some_and(|at| at.elapsed() < POINTER_GRACE);
+            .is_some_and(|at| at.elapsed() < live.told_grace);
         let door_full = match &live.door {
             DeliveryDoor::File { path } => path.exists(),
-            DeliveryDoor::TypedLine { .. } => false,
+            DeliveryDoor::TypedLine { .. } | DeliveryDoor::Command { .. } => false,
         };
         Some((
             PaneFacts {
@@ -509,24 +542,47 @@ impl BoardRuntime {
     }
 
     fn point(&self, seat_id: i64) {
-        let Some((pane_id, door)) = self
+        let Some((pane_id, door, session)) = self
             .slots()
             .get(&seat_id)
             .and_then(|slot| slot.live.as_ref())
-            .map(|live| (live.pane_id.clone(), live.door.clone()))
+            .map(|live| (live.pane_id.clone(), live.door.clone(), live.session.clone()))
         else {
             return;
         };
-        let sent = match &door {
-            DeliveryDoor::TypedLine { enter_after_ms } => {
-                let Some(pane) = self.panes.get(&pane_id) else {
-                    return;
-                };
-                pane.write_input(text::POINTER.as_bytes()).is_ok() && {
-                    std::thread::sleep(Duration::from_millis(*enter_after_ms));
-                    pane.write_input(b"\r").is_ok()
-                }
+        let typed = |enter_after_ms: u64| {
+            let Some(pane) = self.panes.get(&pane_id) else {
+                return false;
+            };
+            pane.write_input(text::POINTER.as_bytes()).is_ok() && {
+                std::thread::sleep(Duration::from_millis(enter_after_ms));
+                pane.write_input(b"\r").is_ok()
             }
+        };
+        let mut grace = POINTER_GRACE;
+        let sent = match &door {
+            DeliveryDoor::TypedLine { enter_after_ms } => typed(*enter_after_ms),
+            DeliveryDoor::Command {
+                program,
+                args,
+                enter_after_ms,
+                taken_within_ms,
+            } => match session {
+                // The harness's own command hands it in; nothing is typed.
+                Some(session) => {
+                    grace = Duration::from_millis(*taken_within_ms);
+                    let filled = args.iter().map(|arg| {
+                        arg.replace("{session}", &session)
+                            .replace("{line}", text::POINTER)
+                    });
+                    find_program(&self.cfg.env, program)
+                        .and_then(|program| {
+                            cf_process::Program::new(program).args(filled).output().ok()
+                        })
+                        .is_some_and(|ended| ended.success())
+                }
+                None => typed(*enter_after_ms),
+            },
             DeliveryDoor::File { path } => {
                 // Whole or not at all: the extension never reads half a line.
                 let mut partial = path.clone().into_os_string();
@@ -544,6 +600,7 @@ impl BoardRuntime {
             .and_then(|slot| slot.live.as_mut())
         {
             live.told_at = Some(Instant::now());
+            live.told_grace = grace;
         }
         let now = cf_base::time::Clock::now_ms(&SystemClock);
         let _ = self.board.ledger().mark_pointed(seat_id, now);
@@ -653,10 +710,12 @@ impl BoardRuntime {
                 ("CF4_ROLE".to_owned(), role.to_owned()),
             ],
         };
+        // As the harness itself will resolve it: a folder trusted for the launch is named so.
+        let cwd = std::fs::canonicalize(&place.cwd).unwrap_or_else(|_| place.cwd.clone());
         let spec = harness.launch(&SeatLaunch {
             model: seat.model.as_deref(),
             args: &seat.args,
-            cwd: &place.cwd,
+            cwd: &cwd,
             in_copy: place.in_copy,
             launch_dir: &launch_dir,
             agent_env: &agent_env,
@@ -692,6 +751,9 @@ impl BoardRuntime {
                 changed_at: Instant::now(),
                 unsent: UnsentInput::default(),
                 told_at: None,
+                told_grace: POINTER_GRACE,
+                session: None,
+                briefed: spec.briefed,
             },
             pane,
         ))
@@ -729,7 +791,7 @@ impl BoardRuntime {
     }
 
     fn reported(&self, seat_id: i64, pane_id: &str, state: ProgramState) {
-        let mut turn_ended = false;
+        let ended;
         {
             let mut slots = self.slots();
             let Some(live) = slots
@@ -744,16 +806,14 @@ impl BoardRuntime {
                 live.state = Some(state);
                 live.changed_at = Instant::now();
             }
+            ended = turn_ended(before, state);
             match state {
-                ProgramState::Idle | ProgramState::Done => {
-                    live.idle_seen = true;
-                    turn_ended = before == Some(ProgramState::Working);
-                }
+                ProgramState::Idle | ProgramState::Done => live.idle_seen = true,
                 ProgramState::Working => live.told_at = None,
                 ProgramState::Blocked | ProgramState::Error => {}
             }
         }
-        if turn_ended {
+        if ended {
             // A turn that ended with the task unfinished is nudged, once, by the board's rule.
             let _ = self.board.turn_ended(seat_id);
         }

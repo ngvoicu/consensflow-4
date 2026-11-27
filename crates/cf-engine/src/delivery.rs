@@ -47,6 +47,14 @@ impl Hold {
     }
 }
 
+/// Whether a status report ends a turn of the agent's.
+///
+/// All six harnesses report `done` when a turn ends. Going from working back to idle is not
+/// a turn: Codex does it by itself each time it starts.
+pub fn turn_ended(before: Option<ProgramState>, now: ProgramState) -> bool {
+    before == Some(ProgramState::Working) && now == ProgramState::Done
+}
+
 pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
     if !facts.alive {
         return Err(Hold::NoPane);
@@ -82,6 +90,19 @@ mod tests {
             settle_ms: 1_500,
             unsent_input: false,
         }
+    }
+
+    #[test]
+    fn a_turn_ends_with_done_and_not_with_the_idle_a_harness_shows_while_it_starts() {
+        use ProgramState::{Blocked, Done, Idle, Working};
+        assert!(turn_ended(Some(Working), Done));
+        // Codex at startup: idle, working for a second, idle again. No turn was run.
+        assert!(!turn_ended(Some(Working), Idle));
+        // A report that repeats, or follows anything but work, ends nothing.
+        assert!(!turn_ended(Some(Done), Done));
+        assert!(!turn_ended(Some(Idle), Done));
+        assert!(!turn_ended(Some(Blocked), Done));
+        assert!(!turn_ended(None, Done));
     }
 
     #[test]

@@ -539,6 +539,7 @@ async fn handle_client(
                 seat,
                 project,
                 call,
+                session,
             } => {
                 let Some(board) = board.clone() else {
                     let res = HostResponse::Error {
@@ -554,7 +555,7 @@ async fn handle_client(
                 let tx_clone = out_tx.clone();
                 tokio::spawn(async move {
                     let done = tokio::task::spawn_blocking(move || {
-                        board.handle(seat.as_deref(), project.as_deref(), call)
+                        board.handle(seat.as_deref(), project.as_deref(), session.as_deref(), call)
                     })
                     .await;
                     let res = match done {

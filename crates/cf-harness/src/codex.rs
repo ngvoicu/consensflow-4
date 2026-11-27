@@ -1,0 +1,300 @@
+//! Codex.
+//!
+//! Codex reports its status itself. It runs the agent's commands in a sandbox that keeps
+//! them from the host's socket, so the board reaches the agent as an MCP server: its tools
+//! are approved for the launch, and its own instructions carry the seat's role text. A
+//! message goes in by `codex queue` once the board knows the thread, which every tool call
+//! names; until then the board's one line is typed.
+
+use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
+
+const FLAGS: &[Flag] = &[
+    Flag {
+        flag: "--no-daemon",
+        why: "the agent runs inside this pane and not in Codex's shared background server, so \
+              closing the pane ends it",
+    },
+    Flag {
+        flag: "-c check_for_update_on_startup=false",
+        why: "Codex's \"Update available\" chooser reports no status, and its default answer \
+              updates Codex; it is not shown for this launch",
+    },
+    Flag {
+        flag: "-c projects={\"<the copy>\"={trust_level=\"trusted\"}}",
+        why: "only in a copy ConsensFlow made of the project: trusts that folder for this one \
+              launch; nothing is saved",
+    },
+    Flag {
+        flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
+        why: "the board's MCP server, beside the person's own. Its tools are approved for this \
+              launch: Codex's sandbox keeps the cf4 command from the host, so the tools are \
+              how the agent reaches the board. The server's own instructions carry the seat's \
+              role text",
+    },
+    Flag {
+        flag: "-c shell_environment_policy.set.<NAME>=<value>",
+        why: "hands the board's settings (the seat's pass, the host's socket, the copy's git \
+              setting) to the commands the agent runs; Codex does not pass the pane's own \
+              environment on when the person's config says inherit = \"core\"",
+    },
+    Flag {
+        flag: "-m <model>",
+        why: "only when the seat names a model",
+    },
+    Flag {
+        flag: "CF4_SESSION_FROM=CODEX_THREAD_ID",
+        why: "tells the cf4 command which variable names Codex's thread, so the board can \
+              hand later messages in with codex queue",
+    },
+];
+
+/// How Codex names the thread with each MCP tool call, in the call's `_meta`.
+const THREAD_IN_META: &str = "threadId";
+/// The variable that names the thread in the commands the agent runs.
+const THREAD_IN_ENV: &str = "CODEX_THREAD_ID";
+
+/// A string as TOML reads one.
+fn toml_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if ch.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(ch))),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_table(pairs: &[(String, String)]) -> String {
+    let inner: Vec<String> = pairs
+        .iter()
+        .map(|(name, value)| format!("{}={}", toml_string(name), toml_string(value)))
+        .collect();
+    format!("{{{}}}", inner.join(","))
+}
+
+pub struct Codex;
+
+impl Harness for Codex {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        FLAGS
+    }
+
+    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+        let mut args = vec![
+            "--no-daemon".to_owned(),
+            "-c".to_owned(),
+            "check_for_update_on_startup=false".to_owned(),
+        ];
+        let mut set = |key: String, value: String| {
+            args.push("-c".to_owned());
+            args.push(format!("{key}={value}"));
+        };
+        if seat.in_copy {
+            // The whole table at once: a dotted key cannot name a folder with a dot in it.
+            set(
+                "projects".to_owned(),
+                format!(
+                    "{{{}={{trust_level=\"trusted\"}}}}",
+                    toml_string(&seat.cwd.to_string_lossy())
+                ),
+            );
+        }
+        if let Some(mcp) = seat.mcp {
+            let mut env = mcp.env.clone();
+            env.push(("CF4_BRIEF".to_owned(), "1".to_owned()));
+            env.push(("CF4_SESSION_META".to_owned(), THREAD_IN_META.to_owned()));
+            let list: Vec<String> = mcp.args.iter().map(|arg| toml_string(arg)).collect();
+            set(
+                format!("mcp_servers.{}", mcp.name),
+                format!(
+                    "{{command={},args=[{}],env={},default_tools_approval_mode=\"approve\"}}",
+                    toml_string(&mcp.command),
+                    list.join(","),
+                    toml_table(&env)
+                ),
+            );
+        }
+        // What must reach the agent's commands. PATH is left to the pane's own environment:
+        // Codex passes that one on, and adds to it itself.
+        let mut for_commands: Vec<(String, String)> = seat
+            .agent_env
+            .iter()
+            .filter(|(name, _)| name != "PATH")
+            .cloned()
+            .collect();
+        for_commands.push(("CF4_SESSION_FROM".to_owned(), THREAD_IN_ENV.to_owned()));
+        for (name, value) in &for_commands {
+            set(
+                format!("shell_environment_policy.set.{name}"),
+                toml_string(value),
+            );
+        }
+        if let Some(model) = seat.model {
+            args.push("-m".to_owned());
+            args.push(model.to_owned());
+        }
+        args.extend(seat.args.iter().cloned());
+
+        LaunchSpec {
+            program: "codex".to_owned(),
+            args,
+            env: seat.agent_env.to_vec(),
+            files: Vec::new(),
+            door: DeliveryDoor::Command {
+                program: "codex".to_owned(),
+                args: ["queue", "--thread", "{session}", "--message", "{line}"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                // Codex takes keys that arrive in a burst for a paste; Enter waits it out.
+                enter_after_ms: 300,
+                // A queued message is picked up some seconds after it is queued.
+                taken_within_ms: 30_000,
+            },
+            // Starting, Codex reports idle, works for about a second, and reports idle again.
+            status: StatusSource { settle_ms: 1500 },
+            briefed: seat.mcp.is_some(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::McpServer;
+
+    fn board() -> McpServer {
+        McpServer {
+            name: "cf-board".to_owned(),
+            command: "/app/cf4".to_owned(),
+            args: vec!["mcp".to_owned()],
+            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+        }
+    }
+
+    fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
+        let agent_env = vec![
+            ("CF4_SEAT".to_owned(), "pass".to_owned()),
+            ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
+            ("GIT_CONFIG_GLOBAL".to_owned(), "/copies/demo/T-1.gitconfig".to_owned()),
+        ];
+        Codex.launch(&SeatLaunch {
+            model,
+            args: own,
+            cwd: Path::new("/Users/me/.consensflow4/copies/demo/T-1"),
+            in_copy,
+            launch_dir: Path::new("/launch/w1"),
+            agent_env: &agent_env,
+            mcp,
+            role_brief: "You are a worker.",
+        })
+    }
+
+    /// The value given to `-c <key>=`, when it is given.
+    fn config<'a>(spec: &'a LaunchSpec, key: &str) -> Option<&'a str> {
+        spec.args.windows(2).find_map(|pair| {
+            (pair[0] == "-c")
+                .then(|| pair[1].strip_prefix(key)?.strip_prefix('='))
+                .flatten()
+        })
+    }
+
+    #[test]
+    fn the_agent_runs_in_the_pane_and_the_update_chooser_is_not_shown() {
+        let spec = launch(false, None, &[], None);
+        assert_eq!(spec.program, "codex");
+        assert_eq!(spec.args[0], "--no-daemon");
+        assert_eq!(config(&spec, "check_for_update_on_startup"), Some("false"));
+        // Nothing is written for a Codex launch: everything is on the command line.
+        assert!(spec.files.is_empty());
+    }
+
+    #[test]
+    fn only_a_copy_is_trusted_for_the_launch_named_whole_because_its_path_holds_a_dot() {
+        assert_eq!(config(&launch(false, None, &[], None), "projects"), None);
+        assert_eq!(
+            config(&launch(true, None, &[], None), "projects"),
+            Some("{\"/Users/me/.consensflow4/copies/demo/T-1\"={trust_level=\"trusted\"}}")
+        );
+    }
+
+    #[test]
+    fn the_board_comes_as_tools_approved_for_the_launch_that_carry_the_role_text() {
+        let mcp = board();
+        let spec = launch(true, None, &[], Some(&mcp));
+        assert_eq!(
+            config(&spec, "mcp_servers.cf-board"),
+            Some(
+                "{command=\"/app/cf4\",args=[\"mcp\"],env={\"CF4_SEAT\"=\"pass\",\
+                 \"CF4_BRIEF\"=\"1\",\"CF4_SESSION_META\"=\"threadId\"},\
+                 default_tools_approval_mode=\"approve\"}"
+            )
+        );
+        assert!(spec.briefed);
+        // Without the board's server nothing carries the role text: it is read with the
+        // first inbox.
+        assert!(!launch(true, None, &[], None).briefed);
+        // The person's own `developer_instructions` are not replaced.
+        assert_eq!(config(&spec, "developer_instructions"), None);
+    }
+
+    #[test]
+    fn the_boards_settings_reach_the_agents_commands_by_codexs_own_policy() {
+        let spec = launch(true, None, &[], None);
+        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_SEAT"), Some("\"pass\""));
+        assert_eq!(
+            config(&spec, "shell_environment_policy.set.GIT_CONFIG_GLOBAL"),
+            Some("\"/copies/demo/T-1.gitconfig\"")
+        );
+        assert_eq!(
+            config(&spec, "shell_environment_policy.set.CF4_SESSION_FROM"),
+            Some("\"CODEX_THREAD_ID\"")
+        );
+        // PATH rides in the pane's own environment, which Codex passes on and adds to.
+        assert_eq!(config(&spec, "shell_environment_policy.set.PATH"), None);
+        assert!(spec.env.contains(&("PATH".to_owned(), "/app:/usr/bin".to_owned())));
+    }
+
+    #[test]
+    fn a_message_is_typed_until_the_thread_is_known_and_then_queued() {
+        let spec = launch(true, Some("gpt-small"), &["-a".to_owned(), "never".to_owned()], None);
+        assert_eq!(
+            spec.door,
+            DeliveryDoor::Command {
+                program: "codex".to_owned(),
+                args: vec![
+                    "queue".to_owned(),
+                    "--thread".to_owned(),
+                    "{session}".to_owned(),
+                    "--message".to_owned(),
+                    "{line}".to_owned()
+                ],
+                enter_after_ms: 300,
+                taken_within_ms: 30_000,
+            }
+        );
+        // The model, then the person's own arguments, last.
+        let tail: Vec<&str> = spec.args.iter().rev().take(4).rev().map(String::as_str).collect();
+        assert_eq!(tail, ["-m", "gpt-small", "-a", "never"]);
+    }
+
+    #[test]
+    fn text_is_written_as_toml_reads_it() {
+        assert_eq!(toml_string("plain"), "\"plain\"");
+        assert_eq!(toml_string("a \"b\" \\ c\nd"), "\"a \\\"b\\\" \\\\ c\\nd\"");
+        assert_eq!(toml_string("bell\u{7}"), "\"bell\\u0007\"");
+    }
+}

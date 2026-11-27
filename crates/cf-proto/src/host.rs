@@ -79,11 +79,15 @@ pub enum HostRequest {
     DesktopLeaseStatus,
     /// One call on the board. `seat` is the pass a seat's pane was handed at launch; without
     /// it the caller is the person. `project` names the project (its folder, a folder inside
-    /// it, or its short name) for a caller that is not a seat.
+    /// it, or its short name) for a caller that is not a seat. `session` is what the harness
+    /// calls the agent's own session, when the agent's call could tell: a harness whose door
+    /// is a command of its own is reached by it.
     Board {
         seat: Option<String>,
         project: Option<String>,
         call: BoardCall,
+        #[serde(default)]
+        session: Option<String>,
     },
     Shutdown,
 }
