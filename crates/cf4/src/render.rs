@@ -228,17 +228,22 @@ pub fn reply(reply: &BoardReply) -> String {
             out
         }
         BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
-        BoardReply::Inbox { messages, brief } => {
+        BoardReply::Inbox {
+            messages,
+            brief,
+            standing,
+        } => {
             let read = if messages.is_empty() {
                 "Nothing new.\n".to_owned()
             } else {
                 messages.iter().map(message).collect::<Vec<_>>().join("\n---\n")
             };
-            match brief {
-                // The seat's place on the board, before the first thing it reads.
-                Some(brief) => format!("{}\n---\n{read}", brief.trim_end()),
-                None => read,
+            // The seat's place on the board, then the task it holds, before what is new.
+            let mut out = String::new();
+            for first in [brief, standing].into_iter().flatten() {
+                let _ = write!(out, "{}\n---\n", first.trim_end());
             }
+            out + &read
         }
         BoardReply::Diff { diff } if diff.files.is_empty() => {
             format!("{} has changed nothing yet.\n", diff.task_id)
@@ -291,6 +296,7 @@ mod tests {
         let text = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
             brief: None,
+            standing: None,
         });
         assert!(text.starts_with("m-4 · task from chief · T-1\nT-1: Say hi\n"), "{text}");
         assert!(text.contains("cf4 task finish"), "{text}");
@@ -299,6 +305,7 @@ mod tests {
         let result = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Result, "chief", Some("T-1"))],
             brief: None,
+            standing: None,
         });
         assert!(result.contains("cf4 task diff T-1"), "{result}");
         assert!(result.contains("cf4 task accept T-1"), "{result}");
@@ -306,11 +313,13 @@ mod tests {
         let question = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Question, PERSON, None)],
             brief: None,
+            standing: None,
         });
         assert!(question.contains("cf4 answer m-4"), "{question}");
         let nothing = BoardReply::Inbox {
             messages: Vec::new(),
             brief: None,
+            standing: None,
         };
         assert_eq!(reply(&nothing), "Nothing new.\n");
 
@@ -318,6 +327,7 @@ mod tests {
         let first = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
             brief: Some("You are a worker.\n".to_owned()),
+            standing: None,
         });
         assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
     }
@@ -332,6 +342,7 @@ mod tests {
         let text = reply(&BoardReply::Inbox {
             messages: vec![asked.clone()],
             brief: None,
+            standing: None,
         });
         assert!(text.starts_with("m-4 · note from the person\nPlease add a hello file.\n"), "{text}");
         assert!(text.contains("The person you work for wrote this to you. Do what it asks"), "{text}");
@@ -343,6 +354,7 @@ mod tests {
         let own = reply(&BoardReply::Inbox {
             messages: vec![asked],
             brief: None,
+            standing: None,
         });
         assert!(own.starts_with("m-4 · note from chief\n"), "{own}");
         assert!(!own.contains("The person you work for"), "{own}");

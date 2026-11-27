@@ -169,7 +169,8 @@ pub fn run(
             let _ = writeln!(
                 err,
                 "cf4: the board cannot be reached from this shell ({}); a sandbox may be in \
-                 the way. Use the tools of cf-board instead: inbox_read, task_finish, ask, say.",
+                 the way. Use the tools of cf-board instead: inbox_read, task_show, task_finish, ask, \
+                 say.",
                 socket.display()
             );
             return 2;

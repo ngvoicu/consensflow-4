@@ -31,7 +31,8 @@ of the project. Your Chief gives you one task at a time.
 - Do the task here. Whether you commit or not, your changes are taken from this folder when the task is accepted.
 - When the work is done: cf4 task finish \"<the result in one line>\"
 - If you are blocked: cf4 ask \"<your question>\"
-- If you have the board's tools (cf-board: inbox_read, task_finish, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
+- To read your task again: cf4 task show
+- If you have the board's tools (cf-board: inbox_read, task_show, task_finish, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
 - Then end your turn. You are told when there is news.
 "
     }
@@ -51,6 +52,17 @@ pub fn result_body(task: &str, result: &str) -> String {
 
 pub fn rework_body(task: &str, note: &str) -> String {
     format!("{task} needs more work: {note}")
+}
+
+/// What a worker is told of the task it holds when its harness was started again in the
+/// middle of it. `latest` is the last thing it was told to do about the task.
+pub fn standing_task(task: &str, title: &str, latest: &str) -> String {
+    format!(
+        "You hold {task}: {title}. Your harness was started again, so this is what you were \
+         last told about it:\n\n{latest}\n\nGo on with it in this folder; what you had done \
+         is still here. When the work is done, run: cf4 task finish \"<the result in one \
+         line>\". If you are blocked, run: cf4 ask \"<your question>\"."
+    )
 }
 
 pub fn nudge_body(task: &str) -> String {

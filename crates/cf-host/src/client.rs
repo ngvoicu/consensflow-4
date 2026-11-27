@@ -378,6 +378,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lock_that_is_let_go_of_a_moment_later_is_not_taken_for_a_living_host() {
+        // A host that has just ended can leave its lock held for an instant: a program it
+        // was starting then carries a copy of it until that program has started.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(tmp.path().join("host.sock.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let letting_go = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(held);
+        });
+
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let (client, _) = connect_when_ready(&sock, "client").await;
+        assert!(matches!(
+            client.request(HostRequest::Ping).await.unwrap(),
+            HostResponse::Pong
+        ));
+        let _ = shutdown.send(true);
+        assert!(task.await.unwrap().is_ok());
+        letting_go.join().unwrap();
+    }
+
+    #[tokio::test]
     async fn a_client_that_falls_behind_is_resynced_and_the_pane_runs_to_its_end() {
         use tokio::io::AsyncReadExt;
 

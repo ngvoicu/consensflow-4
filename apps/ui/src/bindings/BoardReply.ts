@@ -13,7 +13,12 @@ export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } 
  * The seat's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.
  */
-brief: string | null, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
+brief: string | null, 
+/**
+ * The task the seat holds, as it stands, given with the first read of a pane that
+ * was not there when the task was read: a harness started again remembers nothing.
+ */
+standing: string | null, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
 /**
  * What became of the copy after a merge; `None` when nothing was merged.
  */

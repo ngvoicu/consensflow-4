@@ -43,6 +43,11 @@ fn tools(chief: bool) -> Value {
         return json!([
             inbox,
             {
+                "name": "task_show",
+                "description": "Read the task you hold again: its brief, its state, its copy.",
+                "inputSchema": nothing
+            },
+            {
                 "name": "task_finish",
                 "description": "Report the result of the task you hold, in one line. It does what the command `cf4 task finish` does.",
                 "inputSchema": {
@@ -134,6 +139,7 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
         "board_show" => BoardCall::Show,
+        "task_show" => BoardCall::TaskShow { task_id: None },
         "task_finish" => BoardCall::TaskFinish {
             task_id: None,
             result: need("result")?,
@@ -316,7 +322,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["inbox_read", "task_finish", "ask", "say"]);
+        assert_eq!(names, ["inbox_read", "task_show", "task_finish", "ask", "say"]);
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
         assert_eq!(

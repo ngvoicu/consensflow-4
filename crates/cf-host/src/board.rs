@@ -19,7 +19,8 @@ use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::parse_label;
 use cf_proto::{
-    AcceptOutcome, BoardCall, BoardReply, BoardView, ProgramState, SeatRole, SeatView,
+    AcceptOutcome, BoardCall, BoardReply, BoardView, MessageKind, ProgramState, SeatRole,
+    SeatView,
 };
 use cf_worktrees::{carry, WorktreeManager};
 use tokio::sync::{broadcast, Notify};
@@ -72,6 +73,9 @@ struct LivePane {
     command_running: bool,
     /// Whether the agent has been given the seat's role text.
     briefed: bool,
+    /// Whether the agent in this pane knows the task its seat holds: it read it here, or
+    /// was told it as it stands.
+    knows_its_task: bool,
 }
 
 fn way_of(door: &DeliveryDoor) -> Way {
@@ -366,7 +370,14 @@ impl BoardRuntime {
             BoardCall::TaskAssign { task_id, seat } => {
                 task(self.assign(caller, project, Self::task_id(&task_id)?, &seat)?)
             }
-            BoardCall::TaskShow { task_id } => {
+            BoardCall::TaskShow { task_id: None } => match caller {
+                // With none named, a seat's own.
+                Caller::Seat(seat) => task(board.task_of(seat)?),
+                Caller::Person => Err(refused("name the task (T-<n>)")),
+            },
+            BoardCall::TaskShow {
+                task_id: Some(task_id),
+            } => {
                 let id = Self::task_id(&task_id)?;
                 let found = board
                     .ledger()
@@ -424,7 +435,28 @@ impl BoardRuntime {
                         }),
                     Caller::Person => None,
                 };
-                Ok(BoardReply::Inbox { messages, brief })
+                // A pane that was not there when its seat's task was read is told the task
+                // as it stands, once: a harness started again remembers nothing of it.
+                let standing = match caller {
+                    Caller::Seat(seat) => {
+                        let reads_it_now = read.iter().any(|m| m.kind == MessageKind::Task);
+                        let told = self
+                            .slots()
+                            .get_mut(&seat.id)
+                            .and_then(|slot| slot.live.as_mut())
+                            .map(|live| std::mem::replace(&mut live.knows_its_task, true));
+                        match told {
+                            Some(false) if !reads_it_now => board.standing_task(seat)?,
+                            _ => None,
+                        }
+                    }
+                    Caller::Person => None,
+                };
+                Ok(BoardReply::Inbox {
+                    messages,
+                    brief,
+                    standing,
+                })
             }
             BoardCall::Ask { question } => message(board.ask(caller, &question)?),
             BoardCall::Answer { message_id, body } => {
@@ -872,6 +904,7 @@ impl BoardRuntime {
                 door: spec.door,
                 command_running: false,
                 briefed: spec.briefed,
+                knows_its_task: false,
             },
             pane,
         ))

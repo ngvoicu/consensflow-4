@@ -722,6 +722,31 @@ impl Board {
         self.reread(task.id)
     }
 
+    /// The task a seat holds and has already read, as it stands: for a pane that was not
+    /// there when it was read.
+    pub fn standing_task(&self, seat: &Seat) -> Result<Option<String>, BoardError> {
+        let Some(task) = self.ledger.open_task_of(seat.id)? else {
+            return Ok(None);
+        };
+        // A task not read yet is in the inbox itself, and one that is reported is over.
+        if !matches!(task.state, TaskState::Working | TaskState::Waiting) {
+            return Ok(None);
+        }
+        let label = task_label(task.id);
+        let latest = self
+            .ledger
+            .last_instruction(seat.id, task.id)?
+            .map_or_else(|| text::task_body(&label, &task.title, &task.brief), |m| m.body);
+        Ok(Some(text::standing_task(&label, &task.title, &latest)))
+    }
+
+    /// The task a seat holds, whatever its state.
+    pub fn task_of(&self, seat: &Seat) -> Result<Task, BoardError> {
+        self.ledger
+            .open_task_of(seat.id)?
+            .ok_or_else(|| BoardError::NotFound(format!("{} holds no task", seat.name)))
+    }
+
     /// A seat's turn ended. A worker whose task is being worked on, and who has nothing left
     /// to read, is told once that the task is not finished. Says whether it was told.
     pub fn turn_ended(&self, seat_id: i64) -> Result<bool, BoardError> {

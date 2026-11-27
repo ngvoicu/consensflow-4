@@ -814,6 +814,24 @@ impl Ledger {
         )
     }
 
+    /// The last thing a seat was told to do about a task: the task itself, or what to change
+    /// when it was sent back.
+    pub fn last_instruction(
+        &self,
+        seat_id: i64,
+        task_id: i64,
+    ) -> Result<Option<Message>, LedgerError> {
+        self.one(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE to_seat = ?1 AND task_id = ?2 AND kind = 'task'
+                 ORDER BY id DESC LIMIT 1"
+            ),
+            params![seat_id, task_id],
+            message_row,
+        )
+    }
+
     /// What the person has not read in one project, oldest first.
     pub fn unread_for_person(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(

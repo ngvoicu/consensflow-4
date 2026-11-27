@@ -99,7 +99,25 @@ impl HostServer {
     /// Takes the one-host-per-socket lock, held for as long as the returned file lives.
     /// A lock another host holds means that host is alive; a lock that cannot be asked about
     /// is not taken to mean the host is gone.
-    fn take_instance_lock(&self) -> Result<std::fs::File, ServerError> {
+    ///
+    /// A lock found held is asked for again for a moment before another host is taken to be
+    /// alive. A host that has just ended can leave its lock held a little longer: a program
+    /// it was starting at that instant carries a copy of the lock until it has started.
+    async fn take_instance_lock(&self) -> Result<std::fs::File, ServerError> {
+        let give_up = tokio::time::Instant::now() + LOCK_PATIENCE;
+        loop {
+            match self.try_instance_lock() {
+                Err(ServerError::AlreadyRunning { .. })
+                    if tokio::time::Instant::now() < give_up =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                taken_or_refused => return taken_or_refused,
+            }
+        }
+    }
+
+    fn try_instance_lock(&self) -> Result<std::fs::File, ServerError> {
         let mut lock_path = self.socket_path.clone().into_os_string();
         lock_path.push(".lock");
         let unknown = |source: std::io::Error| ServerError::LockUnknown {
@@ -130,7 +148,7 @@ impl HostServer {
         // One host per socket. While this host holds the lock, a socket file already on disk
         // was left by a host that is gone, so it may be replaced; without the lock it is not
         // touched.
-        let _instance_lock = self.take_instance_lock()?;
+        let _instance_lock = self.take_instance_lock().await?;
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -204,6 +222,10 @@ impl HostServer {
         Ok(())
     }
 }
+
+/// How long a host asks again for a lock it found held, before it takes another host to be
+/// alive.
+const LOCK_PATIENCE: Duration = Duration::from_millis(400);
 
 /// Whether a request is the person's alone: a board call that shows no seat's pass, anything
 /// done to a terminal, and stopping the host or another's use of the desktop.

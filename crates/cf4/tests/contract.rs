@@ -942,7 +942,7 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
         for call in [
             cf_proto::BoardCall::Show,
             cf_proto::BoardCall::TaskShow {
-                task_id: "T-1".to_owned(),
+                task_id: Some("T-1".to_owned()),
             },
             cf_proto::BoardCall::ProjectList,
         ] {
@@ -1093,7 +1093,7 @@ fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_star
             // The worker reads its task, and its harness is then gone in the middle of it.
             "cf4 inbox && kill -9 $PPID",
             &format!("cf4 inbox > {}", scene.o("after.txt")),
-            "cf4 inbox && cf4 task finish done",
+            &format!("cf4 inbox && cf4 task show > {} && cf4 task finish done", scene.o("mine.txt")),
         ],
     );
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
@@ -1109,9 +1109,16 @@ fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_star
     let after = scene.out("after.txt");
     assert!(after.contains("How is it going?"), "{after}");
     assert!(!after.contains("is not finished"), "{after}");
+    // It is a new session of its harness and remembers nothing: with its first read it is
+    // told the task it holds, as it stands.
+    assert!(after.contains("You hold T-1: Say hi"), "{after}");
+    assert!(after.contains("Write hi."), "{after}");
 
-    // That turn did end with the task open: now it is nudged, once, and finishes.
+    // That turn did end with the task open: now it is nudged, once, and finishes. Before it
+    // does, it reads its own task again, without having to name it.
     scene.wait_task("T-1", TaskState::Done);
+    let mine = scene.out("mine.txt");
+    assert!(mine.contains("T-1") && mine.contains("Write hi."), "{mine}");
 }
 
 #[test]

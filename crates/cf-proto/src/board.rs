@@ -152,8 +152,9 @@ pub enum BoardCall {
         task_id: String,
         seat: String,
     },
+    /// One task. With none named, the task the calling seat holds.
     TaskShow {
-        task_id: String,
+        task_id: Option<String>,
     },
     TaskDiff {
         task_id: String,
@@ -207,6 +208,10 @@ pub enum BoardReply {
         /// could not be handed it at launch.
         #[serde(default)]
         brief: Option<String>,
+        /// The task the seat holds, as it stands, given with the first read of a pane that
+        /// was not there when the task was read: a harness started again remembers nothing.
+        #[serde(default)]
+        standing: Option<String>,
     },
     Diff {
         diff: WorktreeDiff,

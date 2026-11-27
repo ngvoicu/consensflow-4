@@ -19,7 +19,7 @@ For the Chief, and for you
   cf4 screen <seat>                   what a seat's terminal shows now
   cf4 task new \"<title>\" [--brief \"<text>\"] [--to <seat>]
   cf4 task assign <T-n> <seat>        give a task to a worker; its copy is made
-  cf4 task show <T-n>
+  cf4 task show [T-n]
   cf4 task diff <T-n>                 what the task changed
   cf4 task accept <T-n>               merge a done task into the project
   cf4 task rework <T-n> \"<note>\"      send a done task back
@@ -174,8 +174,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
             seat: one(&words, 3, "which seat")?.to_owned(),
         }),
+        // With no task named, a seat's own.
         ["task", "show"] => Command::Call(BoardCall::TaskShow {
-            task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
+            task_id: words.get(2).map(|word| (*word).to_owned()),
         }),
         ["task", "diff"] => Command::Call(BoardCall::TaskDiff {
             task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
