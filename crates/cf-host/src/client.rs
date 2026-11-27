@@ -1,0 +1,327 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::server::WireFrame;
+
+#[derive(Debug, Error)]
+pub enum ClientError {
+    #[error("IPC connect error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("host connection closed")]
+    Closed,
+}
+
+pub struct HostClient {
+    next_id: AtomicU64,
+    out_tx: mpsc::Sender<WireFrame>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>>,
+    events: broadcast::Sender<HostEvent>,
+}
+
+impl HostClient {
+    pub async fn connect(
+        socket_path: impl AsRef<Path>,
+        client_name: impl Into<String>,
+    ) -> Result<(Self, HostResponse), ClientError> {
+        let stream = UnixStream::connect(socket_path).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(128);
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (events, _) = broadcast::channel(256);
+
+        tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                let Ok(mut line) = serde_json::to_string(&frame) else {
+                    continue;
+                };
+                line.push('\n');
+                if write_half.write_all(line.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = Arc::clone(&pending);
+        let events_reader = events.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(read_half).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(frame) = serde_json::from_str::<WireFrame>(&line) else {
+                    continue;
+                };
+                match frame {
+                    WireFrame::Response { id, res } => {
+                        let tx = pending_reader
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&id));
+                        if let Some(tx) = tx {
+                            let _ = tx.send(res);
+                        }
+                    }
+                    WireFrame::Event { ev } => {
+                        let _ = events_reader.send(ev);
+                    }
+                    WireFrame::Request { .. } => {}
+                }
+            }
+            if let Ok(mut map) = pending_reader.lock() {
+                map.clear();
+            }
+        });
+
+        let client = Self {
+            next_id: AtomicU64::new(1),
+            out_tx,
+            pending,
+            events,
+        };
+        let hello = client
+            .request(HostRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: client_name.into(),
+            })
+            .await?;
+        Ok((client, hello))
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
+        self.events.subscribe()
+    }
+
+    pub async fn request(&self, req: HostRequest) -> Result<HostResponse, ClientError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id, tx);
+        }
+        self.out_tx
+            .send(WireFrame::Request { id, req })
+            .await
+            .map_err(|_| ClientError::Closed)?;
+        rx.await.map_err(|_| ClientError::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+
+    use super::*;
+    use crate::server::HostServer;
+
+    #[tokio::test]
+    async fn v0_04_decoupled_host_survives_client_disconnect_and_reattaches_under_200ms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Client A spawns a long-lived interactive shell that emits lines continuously
+        // and echoes back anything typed to stdin.
+        let (client_a, hello_a) = HostClient::connect(&sock, "client-a").await.unwrap();
+        assert!(matches!(hello_a, HostResponse::Hello { protocol_version: 1, .. }));
+
+        let pane_id = match client_a
+            .request(HostRequest::PaneSpawn {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "echo LINE_BEFORE_DISCONNECT; sleep 0.25; echo LINE_WHILE_DETACHED; read line; echo ECHOED:$line".into(),
+                ],
+                cwd: tmp.path().to_string_lossy().to_string(),
+                env: vec![],
+                cols: 120,
+                rows: 40,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::PaneSpawned { pane_id } => pane_id,
+            other => panic!("expected PaneSpawned, got {other:?}"),
+        };
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Simulate desktop window crash / close: drop Client A completely!
+        drop(client_a);
+
+        // Wait while ZERO clients are connected; child prints LINE_WHILE_DETACHED!
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        // Fresh Client B connects and reattaches — assert < 200ms!
+        let t0 = Instant::now();
+        let (client_b, _) = HostClient::connect(&sock, "client-b").await.unwrap();
+        let mut events_b = client_b.subscribe();
+        let attached = client_b
+            .request(HostRequest::PaneAttach {
+                pane_id: pane_id.clone(),
+                since_seq: None,
+            })
+            .await
+            .unwrap();
+        let reattach_elapsed = t0.elapsed();
+
+        let (pane, replay_text) = match attached {
+            HostResponse::PaneAttached {
+                pane,
+                replay_base64,
+                truncated,
+            } => {
+                assert!(!truncated);
+                let bytes = STANDARD.decode(replay_base64).unwrap();
+                (pane, String::from_utf8_lossy(&bytes).to_string())
+            }
+            other => panic!("expected PaneAttached, got {other:?}"),
+        };
+
+        assert!(
+            reattach_elapsed < Duration::from_millis(200),
+            "reattach took {reattach_elapsed:?}, budget is 200ms"
+        );
+        assert!(pane.alive, "child process must stay alive across client disconnect");
+        assert!(
+            replay_text.contains("LINE_BEFORE_DISCONNECT"),
+            "missing pre-disconnect line in replay: {replay_text:?}"
+        );
+        assert!(
+            replay_text.contains("LINE_WHILE_DETACHED"),
+            "missing detached output in replay: {replay_text:?}"
+        );
+
+        // Send live input from Client B to prove full bidirectional reattachment
+        client_b
+            .request(HostRequest::PaneInput {
+                pane_id: pane_id.clone(),
+                data_base64: STANDARD.encode(b"HELLO_FROM_B\n"),
+            })
+            .await
+            .unwrap();
+
+        let mut live_out = String::new();
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                ev = events_b.recv() => {
+                    if let Ok(HostEvent::PaneOutput { data_base64, .. }) = ev {
+                        let bytes = STANDARD.decode(data_base64).unwrap();
+                        live_out.push_str(&String::from_utf8_lossy(&bytes));
+                        if live_out.contains("ECHOED:HELLO_FROM_B") {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            live_out.contains("ECHOED:HELLO_FROM_B"),
+            "expected live echo after reattach, got {live_out:?}"
+        );
+
+        let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn desktop_lease_queues_and_broadcasts_over_ipc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("lease.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let (client_a, _) = HostClient::connect(&sock, "worker-a").await.unwrap();
+        let (client_b, _) = HostClient::connect(&sock, "worker-b").await.unwrap();
+
+        let lease_a = match client_a
+            .request(HostRequest::DesktopLeaseAcquire {
+                task_id: "T-10".into(),
+                participant: "claude".into(),
+                ttl_ms: Some(15_000),
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseGranted { lease_id, snapshot } => {
+                assert_eq!(snapshot.holder.unwrap().task_id, "T-10");
+                lease_id
+            }
+            other => panic!("expected grant, got {other:?}"),
+        };
+
+        let acquire_b = tokio::spawn(async move {
+            client_b
+                .request(HostRequest::DesktopLeaseAcquire {
+                    task_id: "T-11".into(),
+                    participant: "codex".into(),
+                    ttl_ms: Some(15_000),
+                })
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match client_a
+            .request(HostRequest::DesktopLeaseStatus)
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseStatus { snapshot } => {
+                assert_eq!(snapshot.holder.unwrap().task_id, "T-10");
+                assert_eq!(snapshot.queue.len(), 1);
+                assert_eq!(snapshot.queue[0].task_id, "T-11");
+            }
+            other => panic!("expected status, got {other:?}"),
+        }
+
+        client_a
+            .request(HostRequest::DesktopLeaseRelease { lease_id: lease_a })
+            .await
+            .unwrap();
+
+        match acquire_b.await.unwrap().unwrap() {
+            HostResponse::DesktopLeaseGranted { snapshot, .. } => {
+                assert_eq!(snapshot.holder.unwrap().task_id, "T-11");
+                assert!(snapshot.queue.is_empty());
+            }
+            other => panic!("expected grant for B, got {other:?}"),
+        }
+
+        let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
+}

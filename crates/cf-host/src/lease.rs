@@ -1,0 +1,262 @@
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cf_proto::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
+use thiserror::Error;
+use tokio::sync::{broadcast, oneshot};
+use uuid::Uuid;
+
+pub const DEFAULT_LEASE_TTL_MS: u64 = 60_000;
+
+#[derive(Debug, Error)]
+pub enum LeaseError {
+    #[error("desktop lease was revoked by human stop")]
+    Revoked,
+    #[error("unknown lease id: {0}")]
+    UnknownLease(String),
+    #[error("desktop lease manager lock poisoned")]
+    Poisoned,
+}
+
+struct ActiveLease {
+    holder: DesktopLeaseHolder,
+}
+
+struct QueuedRequest {
+    waiter: DesktopLeaseWaiter,
+    ttl_ms: u64,
+    tx: oneshot::Sender<Result<(String, DesktopLeaseSnapshot), LeaseError>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    active: Option<ActiveLease>,
+    queue: VecDeque<QueuedRequest>,
+}
+
+pub struct DesktopLeaseManager {
+    inner: Mutex<Inner>,
+    events: broadcast::Sender<DesktopLeaseSnapshot>,
+}
+
+impl Default for DesktopLeaseManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopLeaseManager {
+    pub fn new() -> Self {
+        let (events, _) = broadcast::channel(64);
+        Self {
+            inner: Mutex::new(Inner::default()),
+            events,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<DesktopLeaseSnapshot> {
+        self.events.subscribe()
+    }
+
+    pub fn snapshot(&self) -> DesktopLeaseSnapshot {
+        let Ok(mut guard) = self.inner.lock() else {
+            return DesktopLeaseSnapshot::default();
+        };
+        reap_expired(&mut guard, now_ms());
+        make_snapshot(&guard)
+    }
+
+    pub async fn acquire(
+        &self,
+        task_id: String,
+        participant: String,
+        ttl_ms: Option<u64>,
+    ) -> Result<(String, DesktopLeaseSnapshot), LeaseError> {
+        let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_TTL_MS).clamp(100, 300_000);
+        let rx_opt = {
+            let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+            let now = now_ms();
+            reap_expired(&mut guard, now);
+            if guard.active.is_none() {
+                let lease_id = Uuid::new_v4().to_string();
+                guard.active = Some(ActiveLease {
+                    holder: DesktopLeaseHolder {
+                        lease_id: lease_id.clone(),
+                        task_id,
+                        participant,
+                        acquired_at_ms: now,
+                        expires_at_ms: now.saturating_add(ttl),
+                    },
+                });
+                let snap = make_snapshot(&guard);
+                let _ = self.events.send(snap.clone());
+                return Ok((lease_id, snap));
+            }
+            let (tx, rx) = oneshot::channel();
+            guard.queue.push_back(QueuedRequest {
+                waiter: DesktopLeaseWaiter {
+                    task_id,
+                    participant,
+                    queued_at_ms: now,
+                },
+                ttl_ms: ttl,
+                tx,
+            });
+            let snap = make_snapshot(&guard);
+            let _ = self.events.send(snap);
+            Some(rx)
+        };
+
+        let Some(rx) = rx_opt else {
+            return Err(LeaseError::Revoked);
+        };
+        rx.await.map_err(|_| LeaseError::Revoked)?
+    }
+
+    pub fn release(&self, lease_id: &str) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+        let matches = guard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.holder.lease_id == lease_id);
+        if !matches {
+            return Err(LeaseError::UnknownLease(lease_id.to_owned()));
+        }
+        guard.active = None;
+        promote_next(&mut guard, now_ms());
+        let snap = make_snapshot(&guard);
+        let _ = self.events.send(snap.clone());
+        Ok(snap)
+    }
+
+    pub fn force_stop(&self) -> DesktopLeaseSnapshot {
+        let Ok(mut guard) = self.inner.lock() else {
+            return DesktopLeaseSnapshot::default();
+        };
+        guard.active = None;
+        while let Some(req) = guard.queue.pop_front() {
+            let _ = req.tx.send(Err(LeaseError::Revoked));
+        }
+        let snap = make_snapshot(&guard);
+        let _ = self.events.send(snap.clone());
+        snap
+    }
+
+    pub fn expire_stale(&self) -> Option<DesktopLeaseSnapshot> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        if reap_expired(&mut guard, now_ms()) {
+            let snap = make_snapshot(&guard);
+            let _ = self.events.send(snap.clone());
+            Some(snap)
+        } else {
+            None
+        }
+    }
+}
+
+fn reap_expired(inner: &mut Inner, now: u64) -> bool {
+    let expired = inner
+        .active
+        .as_ref()
+        .is_some_and(|a| now >= a.holder.expires_at_ms);
+    if expired {
+        inner.active = None;
+        promote_next(inner, now);
+        true
+    } else {
+        false
+    }
+}
+
+fn promote_next(inner: &mut Inner, now: u64) {
+    while let Some(next) = inner.queue.pop_front() {
+        let lease_id = Uuid::new_v4().to_string();
+        inner.active = Some(ActiveLease {
+            holder: DesktopLeaseHolder {
+                lease_id: lease_id.clone(),
+                task_id: next.waiter.task_id,
+                participant: next.waiter.participant,
+                acquired_at_ms: now,
+                expires_at_ms: now.saturating_add(next.ttl_ms),
+            },
+        });
+        let snap = make_snapshot(inner);
+        if next.tx.send(Ok((lease_id, snap))).is_ok() {
+            return;
+        }
+        inner.active = None;
+    }
+}
+
+fn make_snapshot(inner: &Inner) -> DesktopLeaseSnapshot {
+    DesktopLeaseSnapshot {
+        holder: inner.active.as_ref().map(|a| a.holder.clone()),
+        queue: inner.queue.iter().map(|q| q.waiter.clone()).collect(),
+    }
+}
+
+fn now_ms() -> u64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn fifo_queue_promotes_next_waiter_on_release() {
+        let mgr = Arc::new(DesktopLeaseManager::new());
+        let (lease1, snap1) = mgr
+            .acquire("T-1".into(), "claude".into(), Some(10_000))
+            .await
+            .unwrap();
+        assert_eq!(snap1.holder.as_ref().unwrap().task_id, "T-1");
+        assert!(snap1.queue.is_empty());
+
+        let mgr2 = Arc::clone(&mgr);
+        let waiter = tokio::spawn(async move {
+            mgr2.acquire("T-2".into(), "codex".into(), Some(10_000))
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mid = mgr.snapshot();
+        assert_eq!(mid.holder.as_ref().unwrap().task_id, "T-1");
+        assert_eq!(mid.queue.len(), 1);
+        assert_eq!(mid.queue[0].task_id, "T-2");
+
+        mgr.release(&lease1).unwrap();
+        let (lease2, snap2) = waiter.await.unwrap().unwrap();
+        assert_ne!(lease1, lease2);
+        assert_eq!(snap2.holder.as_ref().unwrap().task_id, "T-2");
+        assert!(snap2.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn force_stop_revokes_active_and_queued_waiters() {
+        let mgr = Arc::new(DesktopLeaseManager::new());
+        let (_lease1, _) = mgr
+            .acquire("T-1".into(), "claude".into(), Some(10_000))
+            .await
+            .unwrap();
+
+        let mgr2 = Arc::clone(&mgr);
+        let waiter = tokio::spawn(async move {
+            mgr2.acquire("T-2".into(), "pi".into(), Some(10_000)).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let cleared = mgr.force_stop();
+        assert!(cleared.holder.is_none());
+        assert!(cleared.queue.is_empty());
+        assert!(matches!(waiter.await.unwrap(), Err(LeaseError::Revoked)));
+    }
+}

@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cf-proto",
+    "crates/cf-panes",
+    "crates/cf-worktrees",
+    "crates/cf-host",
+]
+
+[workspace.package]
+version = "4.0.0-alpha.1"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+
+[workspace.dependencies]
+cf-proto = { path = "crates/cf-proto" }
+cf-panes = { path = "crates/cf-panes" }
+cf-worktrees = { path = "crates/cf-worktrees" }
+base64 = "0.22"
+portable-pty = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false }
+ts-rs = { version = "12.0.1", features = ["serde-compat"] }
+uuid = { version = "1", default-features = false, features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+print_stdout = "deny"
+print_stderr = "deny"

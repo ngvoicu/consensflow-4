@@ -1,0 +1,133 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::lease::DesktopLeaseSnapshot;
+use crate::osc7501::Osc7501Record;
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PaneSummary {
+    pub pane_id: String,
+    pub alive: bool,
+    pub exit_code: Option<i32>,
+    pub cols: u16,
+    pub rows: u16,
+    #[ts(type = "number")]
+    pub seq: u64,
+    pub root_status: Option<Osc7501Record>,
+    pub sub_statuses: Vec<Osc7501Record>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "op", rename_all = "camelCase")]
+#[ts(export)]
+pub enum HostRequest {
+    Hello {
+        protocol_version: u32,
+        client_name: String,
+    },
+    Ping,
+    PaneSpawn {
+        program: String,
+        args: Vec<String>,
+        cwd: String,
+        env: Vec<(String, String)>,
+        cols: u16,
+        rows: u16,
+    },
+    PaneList,
+    PaneAttach {
+        pane_id: String,
+        #[ts(type = "number | null")]
+        since_seq: Option<u64>,
+    },
+    PaneDetach {
+        pane_id: String,
+    },
+    PaneInput {
+        pane_id: String,
+        data_base64: String,
+    },
+    PaneResize {
+        pane_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    PaneKill {
+        pane_id: String,
+    },
+    DesktopLeaseAcquire {
+        task_id: String,
+        participant: String,
+        #[ts(type = "number | null")]
+        ttl_ms: Option<u64>,
+    },
+    DesktopLeaseRelease {
+        lease_id: String,
+    },
+    DesktopLeaseForceStop,
+    DesktopLeaseStatus,
+    Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+#[ts(export)]
+pub enum HostResponse {
+    Hello {
+        protocol_version: u32,
+        host_version: String,
+        host_pid: u32,
+    },
+    Pong,
+    PaneSpawned {
+        pane_id: String,
+    },
+    PaneList {
+        panes: Vec<PaneSummary>,
+    },
+    PaneAttached {
+        pane: PaneSummary,
+        replay_base64: String,
+        truncated: bool,
+    },
+    DesktopLeaseGranted {
+        lease_id: String,
+        snapshot: DesktopLeaseSnapshot,
+    },
+    DesktopLeaseStatus {
+        snapshot: DesktopLeaseSnapshot,
+    },
+    Ok,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "event", rename_all = "camelCase")]
+#[ts(export)]
+pub enum HostEvent {
+    PaneOutput {
+        pane_id: String,
+        #[ts(type = "number")]
+        seq: u64,
+        data_base64: String,
+    },
+    PaneStatus {
+        pane_id: String,
+        root_status: Option<Osc7501Record>,
+        sub_statuses: Vec<Osc7501Record>,
+    },
+    PaneExited {
+        pane_id: String,
+        exit_code: Option<i32>,
+    },
+    DesktopLeaseChanged {
+        snapshot: DesktopLeaseSnapshot,
+    },
+}
