@@ -77,7 +77,7 @@ Tags: **[live]** seen in a pane in these runs; **[help]** the harness's own `--h
 
 ## Cost
 
-Nine real turns on the owner's logins: Codex 4 (low effort), Devin 1, `agy` 1, Pi 1 (Claude Opus on the subscription), Muse 1, Claude 1 (Haiku). The other runs sent no prompt. No trust decision was saved, no key was sent to a pane that had not reported idle, and no process was left running.
+Nine real turns on the owner's logins: Codex 4 (low effort), Devin 1, `agy` 1, Pi 1 (Claude Opus on the subscription), Muse 1, Claude 1 (Haiku). The other runs sent no prompt. Two more turns followed when the reworked live probes (`crates/cf-panes/tests/v0_02_live_probes.rs`) were run for Codex and `agy`; both passed. No trust decision was saved, no key was sent to a pane that had not reported idle, and no process was left running.
 
 ## Files
 
