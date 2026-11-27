@@ -1332,3 +1332,93 @@ fn what_is_the_persons_alone_is_refused_from_inside_a_seats_terminal() {
     scene.cf4(&["task", "new", "The person's own", "--brief", "x"]);
     assert_eq!(scene.board().tasks.len(), 2);
 }
+
+/// Types into a seat's terminal as the person does from the window.
+fn type_into(scene: &Scene, seat: &str, text: &[u8]) {
+    use base64::Engine as _;
+    let pane_id = scene
+        .board()
+        .seats
+        .into_iter()
+        .find(|shown| shown.name == seat)
+        .and_then(|shown| shown.pane_id)
+        .unwrap();
+    let request = HostRequest::PaneInput {
+        pane_id,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(text),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+            .await
+            .unwrap();
+        assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+    });
+}
+
+fn seat_shown(scene: &Scene, name: &str) -> cf_proto::SeatView {
+    scene.board().seats.into_iter().find(|seat| seat.name == name).unwrap()
+}
+
+#[test]
+fn a_seat_is_not_started_again_in_a_copy_that_is_being_accepted() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(10, "the worker's turn to end", || {
+        seat_shown(&scene, "w1").status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+
+    // Something for the worker that it has not been told of: the person has unsent text in
+    // its terminal, so the board holds its line.
+    type_into(&scene, "w1", b"half a thought");
+    scene.cf4(&["say", "w1", "One more thing."]);
+    wait(10, "the message to be held", || {
+        seat_shown(&scene, "w1").held.as_deref() == Some("you have unsent text in its terminal")
+    });
+
+    // Accepting ends the worker's terminal and removes its copy. While that is under way the
+    // seat has something unread and no terminal: it must not be given a new one there.
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("Its copy is removed"), "{merged}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let starts = std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "started again while its copy was being removed");
+    assert!(!seat_shown(&scene, "w1").running);
+    assert!(!scene.root.join("copies/demo/T-1").exists());
+}
+
+#[test]
+fn a_seat_that_may_not_accept_is_refused_at_once_whoever_is_working() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; sleep 6; cf4 task finish done"],
+    );
+    scene.seat(
+        "w2",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; began=$(date +%s); cf4 task accept T-1 > {out} 2>&1; \
+             echo \"took=$(( $(date +%s) - began ))\" >> {out}; cf4 task finish done",
+            out = scene.o("accept.txt")
+        )],
+    );
+    scene.cf4(&["task", "new", "A long one", "--brief", "x", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    scene.cf4(&["task", "new", "A short one", "--brief", "x", "--to", "w2"]);
+    scene.wait_task("T-2", TaskState::Done);
+    // Refused for what it is, and not after waiting for the other seat's turn to end.
+    let said = scene.out("accept.txt");
+    assert!(said.contains("only the Chief or the person"), "{said}");
+    assert!(said.contains("took=0") || said.contains("took=1"), "{said}");
+}

@@ -659,6 +659,16 @@ impl Ledger {
         )
     }
 
+    /// Takes a task off the board that was written and never given to anyone. One that was
+    /// given, or worked on, stays.
+    pub fn task_withdraw(&self, id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "DELETE FROM tasks WHERE id = ?1 AND state = 'backlog' AND assignee IS NULL",
+            [id],
+        )?;
+        Ok(())
+    }
+
     pub fn task_set_state(
         &self,
         id: i64,

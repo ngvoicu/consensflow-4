@@ -323,34 +323,51 @@ pub fn paths_in_commits(
     Ok(paths)
 }
 
-/// Merges one commit, named by its id, into what `repo_dir` has checked out. The commit that
-/// was checked is the commit that is merged: a branch's name can come to mean another commit
-/// between the check and the merge.
-///
-/// Git's `--no-overwrite-ignore` is not passed: it stops a fast-forward only. A real merge
-/// writes over an ignored file all the same (seen on git 2.56.1), so the check made just
-/// before this call is the guard for such a file.
-pub fn merge_commit_no_ff(
+/// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the
+/// checkout: no file and no branch is touched. Gives its id.
+pub fn commit_merge(
     repo_dir: &Path,
-    commit: &str,
+    tree: &str,
+    ours: &str,
+    theirs: &str,
     message: &str,
 ) -> Result<String, WorktreeError> {
-    let merge = ["merge", "--no-ff", "-m", message, commit];
-    if git(repo_dir, &merge)?.success() {
-        return rev_parse_head(repo_dir);
-    }
-    // Nothing is left half merged before the second try, or after it fails.
-    let _ = git(repo_dir, &["merge", "--abort"]);
-    let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
-    args.extend(merge);
-    let retry = git(repo_dir, &args)?;
-    if retry.success() {
-        rev_parse_head(repo_dir)
+    let made = ["commit-tree", tree, "-p", ours, "-p", theirs, "-m", message];
+    let first = git(repo_dir, &made)?;
+    let done = if first.success() {
+        first
     } else {
-        let _ = git(repo_dir, &["merge", "--abort"]);
+        // No name set for commits: the same fallback as for a copy's leftover changes.
+        let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
+        args.extend(made);
+        git(repo_dir, &args)?
+    };
+    if done.success() {
+        Ok(String::from_utf8_lossy(&done.stdout).trim().to_owned())
+    } else {
         Err(WorktreeError::Git {
-            cmd: format!("git merge --no-ff {commit}"),
-            stderr: said(&retry.stderr),
+            cmd: "git commit-tree".to_owned(),
+            stderr: said(&done.stderr),
         })
     }
 }
+
+/// Steps the checkout forward onto `commit`, which must come after what is checked out. Git
+/// itself refuses when the step would write over a file of the person's that is in no
+/// commit, ignored or not, and when the checkout has moved on since `commit` was made: for
+/// a step forward, unlike for a real merge, `--no-overwrite-ignore` is kept to.
+pub fn step_onto(repo_dir: &Path, commit: &str) -> Result<(), WorktreeError> {
+    let out = git(
+        repo_dir,
+        &["merge", "--ff-only", "--no-overwrite-ignore", commit],
+    )?;
+    if out.success() {
+        Ok(())
+    } else {
+        Err(WorktreeError::Git {
+            cmd: format!("git merge --ff-only {commit}"),
+            stderr: said(&out.stderr),
+        })
+    }
+}
+

@@ -112,19 +112,33 @@ impl WorktreeManager {
             &["worktree", "add", "-b", &branch, &copy_str, &base_commit],
         )?;
 
-        let carried_paths = carry::copy_carried_paths(project_dir, &copy_path, &carry_candidates)?;
-        if !carried_paths.is_empty() {
-            self.write_git_files(&copy_str, &carried_paths)?;
-        }
-
-        Ok(WorktreeRecord {
-            task_id: tid,
-            path: copy_str,
-            branch,
-            base_commit,
+        // From here on the folder and the branch exist. A copy that cannot be finished is
+        // taken away again, so that it does not stand in the way of the next try.
+        let lend = || -> Result<Vec<String>, WorktreeError> {
+            let carried = carry::copy_carried_paths(project_dir, &copy_path, &carry_candidates)?;
+            if !carried.is_empty() {
+                self.write_git_files(&copy_str, &carried)?;
+            }
+            Ok(carried)
+        };
+        let record = |carried_paths| WorktreeRecord {
+            task_id: tid.clone(),
+            path: copy_str.clone(),
+            branch: branch.clone(),
+            base_commit: base_commit.clone(),
             carried_paths,
-            uncopied_main_changes,
-        })
+            uncopied_main_changes: Vec::new(),
+        };
+        match lend() {
+            Ok(carried_paths) => Ok(WorktreeRecord {
+                uncopied_main_changes,
+                ..record(carried_paths)
+            }),
+            Err(why) => {
+                self.discard_new_copy(project_dir, &record(Vec::new()));
+                Err(why)
+            }
+        }
     }
 
     pub fn recreate_copy(
@@ -271,9 +285,19 @@ impl WorktreeManager {
                 .into_iter()
                 .collect();
         let main_untracked_or_ignored = git::status_porcelain_z(project_dir, true)?;
+        // A file where the person has a folder, or a folder where the person has a file, is
+        // in the way as much as the same name is.
+        let in_the_way = |theirs: &str| {
+            let theirs = theirs.trim_end_matches('/');
+            merge_touched.iter().any(|ours| {
+                ours == theirs
+                    || ours.strip_prefix(theirs).is_some_and(|rest| rest.starts_with('/'))
+                    || theirs.strip_prefix(ours.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
         let collisions: Vec<String> = main_untracked_or_ignored
             .into_iter()
-            .filter(|e| (e.is_untracked() || e.is_ignored()) && merge_touched.contains(&e.path))
+            .filter(|e| (e.is_untracked() || e.is_ignored()) && in_the_way(&e.path))
             .map(|e| e.path)
             .collect();
         if !collisions.is_empty() {
@@ -295,15 +319,33 @@ impl WorktreeManager {
             });
         }
 
-        // 6. Execute real merge via git itself, of the very commit that was checked. The
-        // task's branch is not asked: a worker may have left it for another branch or for no
-        // branch, and then the branch's name no longer means the work.
+        // 6. The merge, of the very commit that was checked. The task's branch is not asked:
+        // a worker may have left it for another branch or for no branch.
+        if git::is_ancestor(project_dir, &copy_head, &expected_head) {
+            // Nothing in the copy that the project does not have already.
+            return Ok(AcceptOutcome::Merged {
+                merged_commit: expected_head,
+                committed_leftovers,
+            });
+        }
+        // It is made as a commit beside the checkout, from the tree that was checked, and the
+        // checkout is then stepped onto it. Git refuses that step when it would write over
+        // a file of the person's that is in no commit, ignored or not, and when the checkout
+        // has moved on since: both at the moment of the step, with no gap for either.
         let merge_msg = format!("Merge {} ({}: {task_title})", record.branch, record.task_id);
-        let merged_commit = git::merge_commit_no_ff(project_dir, &copy_head, &merge_msg)?;
-        if !git::is_ancestor(project_dir, &copy_head, "HEAD") {
-            return Err(WorktreeError::Git {
-                cmd: format!("git merge --no-ff {copy_head}"),
-                stderr: "the merge ended and the work is not in the project".to_owned(),
+        let merged_commit =
+            git::commit_merge(project_dir, &merged_tree, &expected_head, &copy_head, &merge_msg)?;
+        if let Err(stopped) = git::step_onto(project_dir, &merged_commit) {
+            let actual = git::rev_parse_head(project_dir)?;
+            if actual != expected_head {
+                return Ok(AcceptOutcome::HeadMoved {
+                    expected: expected_head,
+                    actual,
+                });
+            }
+            return Ok(AcceptOutcome::BlockedByMainFiles {
+                message: format!("git would not write over files of yours in the project: {stopped}"),
+                paths: Vec::new(),
             });
         }
         Ok(AcceptOutcome::Merged {
@@ -400,7 +442,7 @@ fn sanitize_segment(raw: &str) -> Result<String, WorktreeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::StatusEntry;
+    use crate::git::{MergeDryRun, StatusEntry};
 
     fn init_repo(dir: &Path) {
         git::run_git(dir, &["init", "-b", "main"]).unwrap();
@@ -937,5 +979,103 @@ mod tests {
         fs::remove_file(copy.join(".pi/notes.md")).unwrap();
         fs::write(copy.join(".pi/settings.json"), "{}\n").unwrap();
         assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
+    }
+
+    #[test]
+    fn accept_refuses_a_file_that_would_take_the_place_of_an_ignored_folder_of_the_persons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // The project ignores a folder, and the person keeps something in it.
+        fs::write(repo.join(".gitignore"), "artifact/\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into()]).unwrap();
+        git::commit_staged(&repo, "ignore the artifact folder").unwrap();
+        fs::create_dir_all(repo.join("artifact")).unwrap();
+        fs::write(repo.join("artifact/local"), "the person's own\n").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-30", None).unwrap();
+        // The worker makes a file of that name. The names are not the same path, and the
+        // merge would still put the file where the folder is.
+        fs::write(Path::new(&rec.path).join("artifact"), "a file now\n").unwrap();
+        let head = git::rev_parse_head(&repo).unwrap();
+
+        match mgr.accept_copy(&repo, &rec, "artifact").unwrap() {
+            AcceptOutcome::BlockedByMainFiles { .. } => {}
+            other => panic!("expected BlockedByMainFiles, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(repo.join("artifact/local")).unwrap(),
+            "the person's own\n"
+        );
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), head);
+    }
+
+    #[test]
+    fn the_merge_itself_stops_for_a_file_of_the_persons_that_no_check_saw() {
+        // A file made in the project after the checks is met only by the merge. The merge is
+        // prepared as a commit beside the checkout and then stepped onto, and git does not
+        // step onto a file that is in no commit, ignored or not.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into()]).unwrap();
+        git::commit_staged(&repo, "ignore logs").unwrap();
+        let ours = git::rev_parse_head(&repo).unwrap();
+
+        worker_git(&repo, &["switch", "-q", "-c", "side"]);
+        fs::write(repo.join("build.log"), "the branch's own\n").unwrap();
+        worker_git(&repo, &["add", "-f", "build.log"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a log in a commit"]);
+        let theirs = git::rev_parse_head(&repo).unwrap();
+        worker_git(&repo, &["switch", "-q", "main"]);
+        let tree = match git::merge_tree_dry_run(&repo, &ours, &theirs).unwrap() {
+            MergeDryRun::Clean { tree_oid } => tree_oid,
+            other => panic!("{other:?}"),
+        };
+        let merge = git::commit_merge(&repo, &tree, &ours, &theirs, "merge side").unwrap();
+
+        // Now the person makes a file there.
+        fs::write(repo.join("build.log"), "the person's own\n").unwrap();
+        assert!(git::step_onto(&repo, &merge).is_err());
+        assert_eq!(
+            fs::read_to_string(repo.join("build.log")).unwrap(),
+            "the person's own\n"
+        );
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), ours);
+
+        // With the file out of the way, the same commit goes in: two parents, as a merge has.
+        fs::remove_file(repo.join("build.log")).unwrap();
+        git::step_onto(&repo, &merge).unwrap();
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), merge);
+        let parents = git::run_git_text(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_could_not_be_finished_leaves_nothing_in_the_way_of_the_next_try() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // A file to lend that cannot be read: making the copy fails after its folder and its
+        // branch exist.
+        fs::write(repo.join(".mcp.json"), "{}\n").unwrap();
+        fs::set_permissions(repo.join(".mcp.json"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        assert!(mgr.create_copy(&repo, "demo", "T-40", None).is_err());
+        assert!(!tmp.path().join("copies/demo/T-40").exists());
+        assert_eq!(git::run_git_text(&repo, &["branch", "--list", "cf4/T-40"]).unwrap(), "");
+
+        // Put right, the same task gets its copy.
+        fs::set_permissions(repo.join(".mcp.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        let rec = mgr.create_copy(&repo, "demo", "T-40", None).unwrap();
+        assert!(Path::new(&rec.path).join(".mcp.json").is_file());
     }
 }

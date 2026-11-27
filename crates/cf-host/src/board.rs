@@ -78,6 +78,33 @@ struct LivePane {
     knows_its_task: bool,
 }
 
+/// A seat whose task is being accepted, for as long as this is kept: whatever way the accept
+/// ends, the seat is free again after it.
+struct Retiring<'a> {
+    runtime: &'a BoardRuntime,
+    seat_id: Option<i64>,
+}
+
+impl<'a> Retiring<'a> {
+    fn begin(runtime: &'a BoardRuntime, seat_id: Option<i64>) -> Self {
+        if let Some(seat_id) = seat_id {
+            runtime.slots().entry(seat_id).or_default().retiring = true;
+        }
+        Self { runtime, seat_id }
+    }
+}
+
+impl Drop for Retiring<'_> {
+    fn drop(&mut self) {
+        if let Some(seat_id) = self.seat_id {
+            if let Some(slot) = self.runtime.slots().get_mut(&seat_id) {
+                slot.retiring = false;
+            }
+        }
+        self.runtime.wake.notify_one();
+    }
+}
+
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {
         DeliveryDoor::TypedLine { enter_after_ms } => Way::Typed {
@@ -102,6 +129,9 @@ struct SeatSlot {
     ended_pane: Option<String>,
     failed_starts: u32,
     start_error: Option<String>,
+    /// The seat's task is being accepted: its terminal is ending and its copy is going. It
+    /// is given no new terminal until that is over.
+    retiring: bool,
 }
 
 pub struct BoardRuntime {
@@ -228,9 +258,15 @@ impl BoardRuntime {
         let caller = self.board.caller(pass)?;
         let looks = only_looks(&call);
         if let BoardCall::TaskAccept { task_id } = &call {
-            // The seat's turn is waited for before the board's own turn is taken: a seat
-            // that is finishing its turn makes board calls of its own.
-            self.wait_for_the_seat_to_rest(task_id)?;
+            // Whether the caller may accept this task at all comes first: one who may not is
+            // told so at once. Then the seat's turn is waited for, before the board's own
+            // turn is taken: a seat that is finishing its turn makes board calls of its own.
+            let named = project.map(resolved);
+            let in_project = self.board.project_for(&caller, named.as_deref())?;
+            let (task, _) =
+                self.board
+                    .may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
+            self.wait_for_the_seat_to_rest(task.assignee, task_id)?;
         }
         // One change at a time. A call that only looks waits for nobody.
         let _turn = (!looks).then(|| {
@@ -359,12 +395,16 @@ impl BoardRuntime {
                 brief,
                 assignee,
             } => match assignee {
-                // Written and given as one change: a task that could not be given is not
-                // left behind for the next try to make a second time.
-                Some(seat) => task(board.ledger().atomic(|| {
+                // Written, then given. A task that could not be given is taken off again,
+                // so that the next try does not make a second one. The store is not held
+                // while git makes the copy: a slow checkout must not stop the board being
+                // read, and a hook of the project's own may ask the board something.
+                Some(seat) => {
                     let new = board.task_new(caller, project, &title, &brief)?;
-                    self.assign(caller, project, new.id, &seat)
-                })?),
+                    task(self.assign(caller, project, new.id, &seat).inspect_err(|_| {
+                        let _ = board.ledger().task_withdraw(new.id);
+                    })?)
+                }
                 None => task(board.task_new(caller, project, &title, &brief)?),
             },
             BoardCall::TaskAssign { task_id, seat } => {
@@ -493,12 +533,12 @@ impl BoardRuntime {
     /// Waits, for a while, until the seat that holds a task has ended its turn. A seat
     /// reports its task from inside its turn, so whoever accepts at once arrives a moment
     /// before that turn is over.
-    fn wait_for_the_seat_to_rest(&self, task_id: &str) -> Result<(), BoardError> {
-        let Some(seat_id) = Self::task_id(task_id)
-            .ok()
-            .and_then(|id| self.board.ledger().task(id).ok().flatten())
-            .and_then(|task| task.assignee)
-        else {
+    fn wait_for_the_seat_to_rest(
+        &self,
+        seat_id: Option<i64>,
+        task_id: &str,
+    ) -> Result<(), BoardError> {
+        let Some(seat_id) = seat_id else {
             return Ok(());
         };
         let give_up = Instant::now() + ACCEPT_WAIT;
@@ -550,6 +590,9 @@ impl BoardRuntime {
         // The work is in the project: the seat's pane lived in the copy, and both go. The
         // copy is looked at only once everything the pane started has ended: a program on
         // its way out may still write there, and what it writes must be seen, not lost.
+        // Until all of that is over the seat is given no new terminal: it would be started
+        // in the copy that is about to go.
+        let retiring = Retiring::begin(self, task.assignee);
         if let Some(seat_id) = task.assignee {
             self.end_pane(seat_id);
         }
@@ -561,6 +604,7 @@ impl BoardRuntime {
             });
         let gone = matches!(removed, cf_proto::RemoveOutcome::Removed);
         let finished = self.board.accepted(task.id, gone)?;
+        drop(retiring);
         Ok(BoardReply::Accept {
             outcome,
             copy: Some(removed),
@@ -612,10 +656,13 @@ impl BoardRuntime {
             return;
         };
         for seat_id in seats {
-            let has_pane = self
+            let (has_pane, retiring) = self
                 .slots()
                 .get(&seat_id)
-                .is_some_and(|slot| slot.live.is_some());
+                .map_or((false, false), |slot| (slot.live.is_some(), slot.retiring));
+            if retiring {
+                continue;
+            }
             if has_pane {
                 self.step(seat_id);
             } else if self.unread(seat_id).owed_upto.is_some() {
