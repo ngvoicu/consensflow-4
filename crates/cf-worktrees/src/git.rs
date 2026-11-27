@@ -1,6 +1,6 @@
 use std::path::Path;
-use std::process::Command;
 
+use cf_process::{Finished, Program};
 use cf_proto::{FileChange, FileChangeKind};
 use thiserror::Error;
 
@@ -55,25 +55,35 @@ pub enum MergeDryRun {
     Conflict { paths: Vec<String>, details: String },
 }
 
-pub fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeError> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
+/// Runs git in `dir` to its end. Every git this crate starts goes through here, and so
+/// through cf-process; git is never left waiting for someone to type.
+fn git(dir: &Path, args: &[&str]) -> std::io::Result<Finished> {
+    Program::new("git")
+        .args(args.iter().copied())
+        .cwd(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if out.status.success() {
+        .output()
+}
+
+fn said(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim().to_owned()
+}
+
+pub fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeError> {
+    let out = git(dir, args)?;
+    if out.success() {
         Ok(out.stdout)
     } else {
         Err(WorktreeError::Git {
             cmd: format!("git {}", args.join(" ")),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            stderr: said(&out.stderr),
         })
     }
 }
 
 pub fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let bytes = run_git(dir, args)?;
-    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    Ok(said(&bytes))
 }
 
 pub fn rev_parse_head(dir: &Path) -> Result<String, WorktreeError> {
@@ -94,12 +104,10 @@ pub fn current_branch(dir: &Path) -> Result<String, WorktreeError> {
 }
 
 pub fn is_tracked(dir: &Path, rel_path: &str) -> bool {
-    let out = Command::new("git")
-        .args(["ls-files", "--error-unmatch", "--", rel_path])
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-    matches!(out, Ok(o) if o.status.success())
+    matches!(
+        git(dir, &["ls-files", "--error-unmatch", "--", rel_path]),
+        Ok(out) if out.success()
+    )
 }
 
 pub fn status_porcelain_z(
@@ -133,14 +141,12 @@ pub fn merge_tree_dry_run(
     base_oid: &str,
     branch_oid: &str,
 ) -> Result<MergeDryRun, WorktreeError> {
-    let out = Command::new("git")
-        .args(["merge-tree", "--write-tree", "--name-only", base_oid, branch_oid])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+    let out = git(
+        repo_dir,
+        &["merge-tree", "--write-tree", "--name-only", base_oid, branch_oid],
+    )?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    match out.status.code() {
+    match out.code {
         Some(0) => {
             let tree_oid = stdout.lines().next().unwrap_or_default().trim().to_owned();
             Ok(MergeDryRun::Clean { tree_oid })
@@ -162,7 +168,7 @@ pub fn merge_tree_dry_run(
         }
         _ => Err(WorktreeError::Git {
             cmd: format!("git merge-tree --write-tree {base_oid} {branch_oid}"),
-            stderr,
+            stderr: said(&out.stderr),
         }),
     }
 }
@@ -216,12 +222,13 @@ pub fn diff_name_status(
 }
 
 pub fn is_ancestor(repo_dir: &Path, ancestor_ref: &str, descendant_ref: &str) -> bool {
-    let out = Command::new("git")
-        .args(["merge-base", "--is-ancestor", ancestor_ref, descendant_ref])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-    matches!(out, Ok(o) if o.status.success())
+    matches!(
+        git(
+            repo_dir,
+            &["merge-base", "--is-ancestor", ancestor_ref, descendant_ref],
+        ),
+        Ok(out) if out.success()
+    )
 }
 
 pub fn stage_individual_paths(dir: &Path, paths: &[String]) -> Result<(), WorktreeError> {
@@ -229,53 +236,40 @@ pub fn stage_individual_paths(dir: &Path, paths: &[String]) -> Result<(), Worktr
         return Ok(());
     }
     // Never invoke `git add -A`: tracked `.gitignore` negations can leak carried secrets.
-    let mut cmd = Command::new("git");
-    cmd.arg("add").arg("--");
-    for p in paths {
-        cmd.arg(p);
-    }
-    let out = cmd
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if out.status.success() {
+    let mut args: Vec<&str> = vec!["add", "--"];
+    args.extend(paths.iter().map(String::as_str));
+    let out = git(dir, &args)?;
+    if out.success() {
         Ok(())
     } else {
         Err(WorktreeError::Git {
             cmd: "git add -- <paths>".to_owned(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            stderr: said(&out.stderr),
         })
     }
 }
 
+/// The name a commit is made under when the person's git has none set.
+const FALLBACK_IDENTITY: [&str; 4] = [
+    "-c",
+    "user.name=ConsensFlow 4",
+    "-c",
+    "user.email=consensflow4@local",
+];
+
 pub fn commit_staged(dir: &Path, message: &str) -> Result<(), WorktreeError> {
-    let first = Command::new("git")
-        .args(["commit", "-m", message])
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if first.status.success() {
+    if git(dir, &["commit", "-m", message])?.success() {
         return Ok(());
     }
-    let retry = Command::new("git")
-        .args([
-            "-c",
-            "user.name=ConsensFlow 4",
-            "-c",
-            "user.email=consensflow4@local",
-            "commit",
-            "-m",
-            message,
-        ])
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if retry.status.success() {
+    let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
+    args.extend(["commit", "-m", message]);
+    let retry = git(dir, &args)?;
+    if retry.success() {
         Ok(())
     } else {
         Err(WorktreeError::Git {
             cmd: "git commit".to_owned(),
-            stderr: String::from_utf8_lossy(&retry.stderr).trim().to_owned(),
+            stderr: said(&retry.stderr),
         })
     }
 }
@@ -285,35 +279,18 @@ pub fn merge_branch_no_ff(
     branch: &str,
     message: &str,
 ) -> Result<String, WorktreeError> {
-    let first = Command::new("git")
-        .args(["merge", "--no-ff", "-m", message, branch])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if first.status.success() {
+    if git(repo_dir, &["merge", "--no-ff", "-m", message, branch])?.success() {
         return rev_parse_head(repo_dir);
     }
-    let retry = Command::new("git")
-        .args([
-            "-c",
-            "user.name=ConsensFlow 4",
-            "-c",
-            "user.email=consensflow4@local",
-            "merge",
-            "--no-ff",
-            "-m",
-            message,
-            branch,
-        ])
-        .current_dir(repo_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if retry.status.success() {
+    let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
+    args.extend(["merge", "--no-ff", "-m", message, branch]);
+    let retry = git(repo_dir, &args)?;
+    if retry.success() {
         rev_parse_head(repo_dir)
     } else {
         Err(WorktreeError::Git {
             cmd: format!("git merge --no-ff {branch}"),
-            stderr: String::from_utf8_lossy(&retry.stderr).trim().to_owned(),
+            stderr: said(&retry.stderr),
         })
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "cf-base"
+description = "What every ConsensFlow 4 crate shares: the environment as the process found it, and the clock."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

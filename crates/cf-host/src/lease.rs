@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
 
+use cf_base::time::{Clock, SystemClock};
 use cf_proto::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};
 use thiserror::Error;
 use tokio::sync::{broadcast, oneshot};
@@ -39,6 +39,7 @@ struct Inner {
 pub struct DesktopLeaseManager {
     inner: Mutex<Inner>,
     events: broadcast::Sender<DesktopLeaseSnapshot>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for DesktopLeaseManager {
@@ -48,11 +49,18 @@ impl Default for DesktopLeaseManager {
 }
 
 impl DesktopLeaseManager {
+    /// A lease manager on the system's clock.
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+
+    /// A lease manager on a clock of the caller's: a test hands it one it moves by hand.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         let (events, _) = broadcast::channel(64);
         Self {
             inner: Mutex::new(Inner::default()),
             events,
+            clock,
         }
     }
 
@@ -64,7 +72,7 @@ impl DesktopLeaseManager {
         let Ok(mut guard) = self.inner.lock() else {
             return DesktopLeaseSnapshot::default();
         };
-        reap_expired(&mut guard, now_ms());
+        reap_expired(&mut guard, self.clock.now_ms());
         make_snapshot(&guard)
     }
 
@@ -77,7 +85,7 @@ impl DesktopLeaseManager {
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_TTL_MS).clamp(100, 300_000);
         let rx_opt = {
             let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
-            let now = now_ms();
+            let now = self.clock.now_ms();
             reap_expired(&mut guard, now);
             if guard.active.is_none() {
                 let lease_id = Uuid::new_v4().to_string();
@@ -125,7 +133,7 @@ impl DesktopLeaseManager {
         ttl_ms: Option<u64>,
     ) -> Result<DesktopLeaseSnapshot, LeaseError> {
         let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
-        let now = now_ms();
+        let now = self.clock.now_ms();
         let reaped = reap_expired(&mut guard, now);
         let renewed = match guard.active.as_mut() {
             Some(active) if active.holder.lease_id == lease_id => {
@@ -156,7 +164,7 @@ impl DesktopLeaseManager {
             return Err(LeaseError::UnknownLease(lease_id.to_owned()));
         }
         guard.active = None;
-        promote_next(&mut guard, now_ms());
+        promote_next(&mut guard, self.clock.now_ms());
         let snap = make_snapshot(&guard);
         let _ = self.events.send(snap.clone());
         Ok(snap)
@@ -179,7 +187,7 @@ impl DesktopLeaseManager {
         let Ok(mut guard) = self.inner.lock() else {
             return None;
         };
-        if reap_expired(&mut guard, now_ms()) {
+        if reap_expired(&mut guard, self.clock.now_ms()) {
             let snap = make_snapshot(&guard);
             let _ = self.events.send(snap.clone());
             Some(snap)
@@ -231,16 +239,11 @@ fn make_snapshot(inner: &Inner) -> DesktopLeaseSnapshot {
     }
 }
 
-fn now_ms() -> u64 {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
-    u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::time::Duration;
+
+    use cf_base::time::ManualClock;
 
     use super::*;
 
@@ -295,19 +298,20 @@ mod tests {
 
     #[tokio::test]
     async fn renew_keeps_a_lease_past_its_first_expiry_and_an_unknown_id_is_refused() {
-        let mgr = DesktopLeaseManager::new();
+        let clock = Arc::new(ManualClock::at(1_000_000));
+        let mgr = DesktopLeaseManager::with_clock(clock.clone());
         let (lease, granted) = mgr
             .acquire("T-1".into(), "claude".into(), Some(600))
             .await
             .unwrap();
-        let first_expiry = granted.holder.unwrap().expires_at_ms;
+        assert_eq!(granted.holder.unwrap().expires_at_ms, 1_000_600);
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        clock.advance(400);
         let renewed = mgr.renew(&lease, None).unwrap();
-        assert!(renewed.holder.as_ref().unwrap().expires_at_ms > first_expiry);
+        assert_eq!(renewed.holder.as_ref().unwrap().expires_at_ms, 1_001_000);
 
         // 800 ms after the grant: the first 600 ms have passed, the renewal holds it.
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        clock.advance(400);
         assert_eq!(
             mgr.snapshot().holder.map(|h| h.lease_id),
             Some(lease.clone()),
@@ -319,7 +323,7 @@ mod tests {
         ));
 
         // Not renewed again: it runs out, and renewing it then does not bring it back.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        clock.advance(700);
         assert!(mgr.snapshot().holder.is_none());
         assert!(matches!(
             mgr.renew(&lease, None),

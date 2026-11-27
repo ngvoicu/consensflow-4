@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/cf-base",
+    "crates/cf-process",
     "crates/cf-proto",
     "crates/cf-panes",
     "crates/cf-worktrees",
@@ -14,6 +16,8 @@ rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
+cf-base = { path = "crates/cf-base" }
+cf-process = { path = "crates/cf-process" }
 cf-proto = { path = "crates/cf-proto" }
 cf-panes = { path = "crates/cf-panes" }
 cf-worktrees = { path = "crates/cf-worktrees" }

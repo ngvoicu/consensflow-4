@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Component, Path};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
+
+use cf_base::env::Env;
+use cf_process::Program;
 
 use crate::git::{self, WorktreeError};
 
@@ -109,11 +111,62 @@ pub fn copy_carried_paths(
         carried.push(rel.clone());
     }
 
-    if !carried.is_empty() {
-        write_worktree_excludes(worktree_dir, &carried)?;
-    }
-
     Ok(carried)
+}
+
+/// Writes one task copy's ignore file: the person's own global ignore lines, then the carried
+/// paths. The file sits beside the copy, outside the project and outside the copy's own files;
+/// nothing is written into the project's `.git`. Git reads it only when a program is started
+/// with [`pane_git_env`](crate::WorktreeManager::pane_git_env).
+pub fn write_copy_excludes(
+    excludes_path: &Path,
+    global_excludes: Option<&Path>,
+    carried_paths: &[String],
+) -> Result<(), WorktreeError> {
+    let mut text = global_excludes
+        .and_then(|own| fs::read_to_string(own).ok())
+        .unwrap_or_default();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for rel in carried_paths {
+        text.push('/');
+        text.push_str(rel);
+        text.push('\n');
+    }
+    if let Some(parent) = excludes_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(excludes_path, text)?;
+    Ok(())
+}
+
+/// The person's own global git ignore file, where git itself looks for it in `project_dir`:
+/// `core.excludesFile` when it is set, otherwise git's default place when a file is there.
+/// A copy's ignore file replaces this one for git started in the copy, so its lines are
+/// repeated there.
+pub fn users_global_excludes(env: &Env, project_dir: &Path) -> Option<PathBuf> {
+    let mut ask = Program::new("git")
+        .args(["config", "--type=path", "--get", "core.excludesFile"])
+        .cwd(project_dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // Git answers for the environment it was handed down, not for one it finds by itself.
+    for name in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"] {
+        if let Some(value) = env.os(name) {
+            ask = ask.env(name, value);
+        }
+    }
+    if let Ok(answer) = ask.output() {
+        let named = String::from_utf8_lossy(&answer.stdout).trim().to_owned();
+        if answer.success() && !named.is_empty() {
+            return Some(PathBuf::from(named));
+        }
+    }
+    let default = match env.path("XDG_CONFIG_HOME") {
+        Some(config) => config.join("git").join("ignore"),
+        None => env.user_home()?.join(".config").join("git").join("ignore"),
+    };
+    default.is_file().then_some(default)
 }
 
 pub fn remove_carried_paths(
@@ -169,12 +222,12 @@ fn clone_or_copy(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
     #[cfg(target_os = "macos")]
     {
         // Prefer instant APFS copy-on-write clone; fall back cleanly if cross-volume or non-APFS.
-        let status = Command::new("/bin/cp")
-            .args(["-cR"])
+        let cloned = Program::new("/bin/cp")
+            .arg("-cR")
             .arg(src)
             .arg(dst)
-            .status();
-        if matches!(status, Ok(s) if s.success()) {
+            .output();
+        if matches!(cloned, Ok(done) if done.success()) {
             return Ok(());
         }
     }
@@ -197,30 +250,61 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
     Ok(())
 }
 
-fn write_worktree_excludes(
-    worktree_dir: &Path,
-    carried_paths: &[String],
-) -> Result<(), WorktreeError> {
-    let exclude_rel = git::run_git_text(worktree_dir, &["rev-parse", "--git-path", "info/exclude"])?;
-    let exclude_path = if Path::new(&exclude_rel).is_absolute() {
-        Path::new(&exclude_rel).to_path_buf()
-    } else {
-        worktree_dir.join(exclude_rel)
-    };
-    if let Some(parent) = exclude_path.parent() {
-        fs::create_dir_all(parent)?;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_persons_global_ignore_file_is_found_where_git_itself_looks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project = tmp.path().join("project");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        git::run_git(&project, &["init", "-q", "-b", "main"]).unwrap();
+
+        // A global git config of the test's own, so the machine's is never asked.
+        let global_config = tmp.path().join("global.gitconfig");
+        fs::write(&global_config, "").unwrap();
+        let env = Env::from_pairs([
+            ("HOME", home.clone().into_os_string()),
+            ("GIT_CONFIG_GLOBAL", global_config.clone().into_os_string()),
+            ("GIT_CONFIG_NOSYSTEM", "1".into()),
+        ]);
+
+        // Nothing named and no file in git's default place: there is none.
+        assert_eq!(users_global_excludes(&env, &project), None);
+
+        // A file in git's default place is the one.
+        let default = home.join(".config").join("git").join("ignore");
+        fs::create_dir_all(default.parent().unwrap()).unwrap();
+        fs::write(&default, ".DS_Store\n").unwrap();
+        assert_eq!(users_global_excludes(&env, &project), Some(default));
+
+        // A file the person's config names wins, with `~` read as their home folder.
+        fs::write(&global_config, "[core]\n\texcludesFile = ~/my.ignore\n").unwrap();
+        assert_eq!(
+            users_global_excludes(&env, &project),
+            Some(home.join("my.ignore"))
+        );
     }
-    let mut existing = fs::read_to_string(&exclude_path).unwrap_or_default();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
+
+    #[test]
+    fn a_copys_ignore_file_repeats_the_persons_lines_then_names_the_carried_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("own.ignore");
+        fs::write(&own, ".DS_Store").unwrap();
+        let written = tmp.path().join("copies").join("demo").join("T-1.excludes");
+
+        write_copy_excludes(&written, Some(&own), &[".env.local".into(), ".pi".into()]).unwrap();
+        assert_eq!(
+            fs::read_to_string(&written).unwrap(),
+            ".DS_Store\n/.env.local\n/.pi\n"
+        );
+
+        // A global file that is named but not there adds nothing and is no error.
+        write_copy_excludes(&written, Some(&tmp.path().join("gone")), &["CLAUDE.md".into()])
+            .unwrap();
+        assert_eq!(fs::read_to_string(&written).unwrap(), "/CLAUDE.md\n");
     }
-    for rel in carried_paths {
-        let pattern = format!("/{rel}");
-        if !existing.lines().any(|l| l == pattern) {
-            existing.push_str(&pattern);
-            existing.push('\n');
-        }
-    }
-    fs::write(exclude_path, existing)?;
-    Ok(())
 }

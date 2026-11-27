@@ -1,0 +1,172 @@
+//! The one place a ConsensFlow 4 program starts another process: a program run to its end
+//! ([`Program`]), and the lock every start takes, a window's program in its terminal
+//! included ([`while_starting`]).
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
+
+/// Held while a process is being started, and by nothing else. macOS makes a pipe and marks
+/// it close-on-exec in two steps; a process started on another thread between the two would
+/// inherit the pipe and hold it open, so one start waits for another.
+static STARTING: Mutex<()> = Mutex::new(());
+
+/// Runs `start`, which starts one process, while no other process is being started.
+pub fn while_starting<T>(start: impl FnOnce() -> T) -> T {
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    start()
+}
+
+/// A program to run to its end: what to run, where, and what to add to its environment.
+#[derive(Debug, Clone)]
+pub struct Program {
+    program: OsString,
+    args: Vec<OsString>,
+    cwd: Option<PathBuf>,
+    env: Vec<(OsString, OsString)>,
+}
+
+/// How a program ended and what it wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    /// Its exit code; `None` when a signal ended it.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl Finished {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+impl Program {
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<A: Into<OsString>>(mut self, args: impl IntoIterator<Item = A>) -> Self {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn cwd(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(dir.into());
+        self
+    }
+
+    /// Adds one variable to the environment the program inherits.
+    pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((name.into(), value.into()));
+        self
+    }
+
+    /// Runs the program to its end, with nothing to read on its input, and returns how it
+    /// ended and what it wrote. An error means it could not be started or waited for.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the single place a process is started"
+    )]
+    pub fn output(&self) -> std::io::Result<Finished> {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        let child = while_starting(|| command.spawn())?;
+        let out = child.wait_with_output()?;
+        Ok(Finished {
+            code: out.status.code(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_run_to_its_end_with_its_code_and_both_streams() {
+        let done = Program::new("/bin/sh")
+            .args(["-c", "printf out; printf err >&2; exit 3"])
+            .output()
+            .unwrap();
+        assert_eq!(done.code, Some(3));
+        assert!(!done.success());
+        assert_eq!(done.stdout, b"out");
+        assert_eq!(done.stderr, b"err");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn it_runs_where_it_is_told_with_what_was_added_to_its_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let done = Program::new("/bin/sh")
+            .args(["-c", "pwd -P; printf '%s' \"$CF_PROCESS_TEST\"; cat"])
+            .cwd(tmp.path())
+            .env("CF_PROCESS_TEST", "handed down")
+            .output()
+            .unwrap();
+        assert!(done.success());
+        let text = String::from_utf8(done.stdout).unwrap();
+        let here = std::fs::canonicalize(tmp.path()).unwrap();
+        assert_eq!(text, format!("{}\nhanded down", here.display()));
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_an_error_not_an_ending() {
+        let missing = Program::new("/nonexistent/cf-process-test-program").output();
+        assert!(missing.is_err());
+    }
+
+    #[test]
+    fn one_start_waits_for_another() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let inside = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let inside = Arc::clone(&inside);
+                let most = Arc::clone(&most);
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        while_starting(|| {
+                            let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                            most.fetch_max(now, Ordering::SeqCst);
+                            std::thread::yield_now();
+                            inside.fetch_sub(1, Ordering::SeqCst);
+                        });
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+}

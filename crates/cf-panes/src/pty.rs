@@ -123,10 +123,6 @@ impl PaneHandle {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let pair = pty_system
-            .openpty(size)
-            .map_err(|e| PaneError::OpenPty(e.to_string()))?;
-
         let mut cmd = CommandBuilder::new(&config.program);
         cmd.args(&config.args);
         cmd.cwd(&config.cwd);
@@ -144,10 +140,18 @@ impl PaneHandle {
             cmd.env(k, v);
         }
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| PaneError::Spawn(e.to_string()))?;
+        // The terminal is opened and its program started under cf-process's lock, like every
+        // other process start.
+        let (pair, mut child) = cf_process::while_starting(|| {
+            let pair = pty_system
+                .openpty(size)
+                .map_err(|e| PaneError::OpenPty(e.to_string()))?;
+            let child = pair
+                .slave
+                .spawn_command(cmd)
+                .map_err(|e| PaneError::Spawn(e.to_string()))?;
+            Ok::<_, PaneError>((pair, child))
+        })?;
         drop(pair.slave);
 
         let killer = child.clone_killer();

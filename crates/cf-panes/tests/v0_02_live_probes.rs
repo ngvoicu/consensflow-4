@@ -26,8 +26,9 @@ struct LiveProbeResult {
 }
 
 fn which(bin: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    let env = cf_base::env::Env::from_process();
+    let path = env.os("PATH")?;
+    for dir in std::env::split_paths(path) {
         let cand = dir.join(bin);
         if cand.is_file() {
             return Some(cand.to_string_lossy().to_string());
@@ -188,10 +189,10 @@ async fn v0_02_live_real_turns_all_six() {
     let tmp = tempfile::tempdir().unwrap();
     let scratch_work = tmp.path().join("scratch_repo");
     std::fs::create_dir_all(&scratch_work).unwrap();
-    let _ = std::process::Command::new("git")
+    let _ = cf_process::Program::new("git")
         .args(["init", "-q"])
-        .current_dir(&scratch_work)
-        .status();
+        .cwd(&scratch_work)
+        .output();
 
     let trusted_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

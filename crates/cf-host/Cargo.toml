@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+cf-base.workspace = true
 cf-panes.workspace = true
 cf-proto.workspace = true
 serde.workspace = true

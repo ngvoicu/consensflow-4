@@ -1,3 +1,18 @@
+# Three single places, held by clippy. The environment is read once, in main, and handed down
+# as cf_base::env::Env; a process is started only through cf-process; and the time of day is
+# read in one place, cf_base::time::SystemClock. The one item that makes each call says so
+# where it allows it; nothing is exempt for a whole crate.
+disallowed-methods = [
+  { path = "std::env::var", reason = "read the environment once, in main: cf_base::env::Env" },
+  { path = "std::env::var_os", reason = "read the environment once, in main: cf_base::env::Env" },
+  { path = "std::env::vars", reason = "read the environment once, in main: cf_base::env::Env" },
+  { path = "std::env::vars_os", reason = "read the environment once, in main: cf_base::env::Env" },
+  { path = "std::process::Command::new", reason = "a process starts only through cf-process" },
+  { path = "tokio::process::Command::new", reason = "a process starts only through cf-process", allow-invalid = true },
+  { path = "std::time::SystemTime::now", reason = "the time of day is read in one place: cf_base::time::SystemClock" },
+]
+
+# Tests may unwrap, expect and print: a failure there is the test's answer.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true

@@ -9,13 +9,46 @@ use crate::git::{self, MergeDryRun, WorktreeError};
 
 pub struct WorktreeManager {
     copies_root: PathBuf,
+    global_excludes: Option<PathBuf>,
+}
+
+/// Where a copy's ignore file sits: beside the copy, outside the project and outside the
+/// copy's own files.
+fn excludes_path(copy_path: &str) -> PathBuf {
+    PathBuf::from(format!("{copy_path}.excludes"))
 }
 
 impl WorktreeManager {
     pub fn new(copies_root: impl Into<PathBuf>) -> Self {
         Self {
             copies_root: copies_root.into(),
+            global_excludes: None,
         }
+    }
+
+    /// Names the person's own global git ignore file (see
+    /// [`users_global_excludes`](crate::carry::users_global_excludes)), whose lines every
+    /// copy's ignore file repeats.
+    pub fn with_global_excludes(mut self, global_excludes: Option<PathBuf>) -> Self {
+        self.global_excludes = global_excludes;
+        self
+    }
+
+    /// What a program started in this copy adds to its environment so that git there leaves
+    /// the carried files alone. Nothing is written into the project for it, so git started
+    /// without these variables still sees the carried files as untracked.
+    pub fn pane_git_env(&self, record: &WorktreeRecord) -> Vec<(String, String)> {
+        if record.carried_paths.is_empty() {
+            return Vec::new();
+        }
+        vec![
+            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+            ("GIT_CONFIG_KEY_0".to_owned(), "core.excludesFile".to_owned()),
+            (
+                "GIT_CONFIG_VALUE_0".to_owned(),
+                excludes_path(&record.path).to_string_lossy().into_owned(),
+            ),
+        ]
     }
 
     pub fn copies_root(&self) -> &Path {
@@ -56,6 +89,13 @@ impl WorktreeManager {
         )?;
 
         let carried_paths = carry::copy_carried_paths(project_dir, &copy_path, &carry_candidates)?;
+        if !carried_paths.is_empty() {
+            carry::write_copy_excludes(
+                &excludes_path(&copy_str),
+                self.global_excludes.as_deref(),
+                &carried_paths,
+            )?;
+        }
 
         Ok(WorktreeRecord {
             task_id: tid,
@@ -83,7 +123,21 @@ impl WorktreeManager {
             )?;
         }
         let carry_candidates = carry::discover_carry_paths(project_dir)?;
-        carry::copy_carried_paths(project_dir, copy_path, &carry_candidates)
+        let carried_now = carry::copy_carried_paths(project_dir, copy_path, &carry_candidates)?;
+        let mut all_carried = record.carried_paths.clone();
+        for rel in &carried_now {
+            if !all_carried.contains(rel) {
+                all_carried.push(rel.clone());
+            }
+        }
+        if !all_carried.is_empty() {
+            carry::write_copy_excludes(
+                &excludes_path(&record.path),
+                self.global_excludes.as_deref(),
+                &all_carried,
+            )?;
+        }
+        Ok(carried_now)
     }
 
     pub fn diff_worktree(&self, record: &WorktreeRecord) -> Result<WorktreeDiff, WorktreeError> {
@@ -247,6 +301,7 @@ impl WorktreeManager {
 
         carry::remove_carried_paths(copy_path, &record.carried_paths)?;
         git::run_git(project_dir, &["worktree", "remove", &record.path])?;
+        let _ = fs::remove_file(excludes_path(&record.path));
         let _ = git::run_git(project_dir, &["branch", "-d", &record.branch]);
         Ok(RemoveOutcome::Removed)
     }
@@ -274,6 +329,7 @@ fn sanitize_segment(raw: &str) -> Result<String, WorktreeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::StatusEntry;
 
     fn init_repo(dir: &Path) {
         git::run_git(dir, &["init", "-b", "main"]).unwrap();
@@ -323,6 +379,98 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_copy_leaves_the_projects_own_git_ignoring_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let copies = tmp.path().join("copies");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".worktreeinclude".into()]).unwrap();
+        git::commit_staged(&repo, "worktreeinclude").unwrap();
+
+        // The person's own untracked files in the project folder.
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+        fs::write(repo.join("CLAUDE.md"), "# notes\n").unwrap();
+        let shared_exclude = repo.join(".git").join("info").join("exclude");
+        let exclude_before = fs::read_to_string(&shared_exclude).unwrap_or_default();
+
+        let mgr = WorktreeManager::new(&copies);
+        let rec = mgr.create_copy(&repo, "demo", "T-9", None).unwrap();
+        assert!(rec.carried_paths.contains(&".env.local".to_owned()));
+        assert!(rec.carried_paths.contains(&"CLAUDE.md".to_owned()));
+
+        assert_eq!(
+            fs::read_to_string(&shared_exclude).unwrap_or_default(),
+            exclude_before,
+            "creating a copy changed the project's shared .git/info/exclude"
+        );
+        let still_untracked: Vec<String> = git::status_porcelain_z(&repo, false)
+            .unwrap()
+            .into_iter()
+            .filter(StatusEntry::is_untracked)
+            .map(|e| e.path)
+            .collect();
+        assert!(
+            still_untracked.contains(&".env.local".to_owned())
+                && still_untracked.contains(&"CLAUDE.md".to_owned()),
+            "git in the project folder stopped showing the person's own untracked files: {still_untracked:?}"
+        );
+    }
+
+    #[test]
+    fn a_program_started_with_the_copys_git_environment_leaves_carried_files_alone() {
+        use cf_process::Program;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let copies = tmp.path().join("copies");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".worktreeinclude".into()]).unwrap();
+        git::commit_staged(&repo, "worktreeinclude").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+
+        // The person's own global ignore file: its lines must keep working inside the copy.
+        let own_ignores = tmp.path().join("own-global-ignore");
+        fs::write(&own_ignores, ".DS_Store\n").unwrap();
+
+        let mgr = WorktreeManager::new(&copies).with_global_excludes(Some(own_ignores));
+        let rec = mgr.create_copy(&repo, "demo", "T-8", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("feature.txt"), "work\n").unwrap();
+        fs::write(copy.join(".DS_Store"), "junk").unwrap();
+
+        // The ignore file is beside the copy: not in it, and not in the project.
+        let ignore_file = PathBuf::from(format!("{}.excludes", rec.path));
+        assert!(ignore_file.is_file());
+        assert!(!ignore_file.starts_with(copy) && !ignore_file.starts_with(&repo));
+
+        let would_stage = |env: &[(String, String)]| -> String {
+            let mut add = Program::new("git").args(["add", "-A", "-n"]).cwd(copy);
+            for (name, value) in env {
+                add = add.env(name, value);
+            }
+            String::from_utf8(add.output().unwrap().stdout).unwrap()
+        };
+        let in_a_pane = would_stage(&mgr.pane_git_env(&rec));
+        assert!(in_a_pane.contains("feature.txt"), "{in_a_pane:?}");
+        assert!(!in_a_pane.contains(".env.local"), "{in_a_pane:?}");
+        assert!(!in_a_pane.contains(".DS_Store"), "{in_a_pane:?}");
+
+        // Accepting and removing the copy takes its ignore file with it.
+        fs::remove_file(copy.join(".DS_Store")).unwrap();
+        assert!(matches!(
+            mgr.accept_copy(&repo, &rec, "feature").unwrap(),
+            AcceptOutcome::Merged { .. }
+        ));
+        assert!(!git::is_tracked(&repo, ".env.local"));
+        assert_eq!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed);
+        assert!(!ignore_file.exists());
+    }
+
+    #[test]
     fn carried_secrets_never_committed_even_with_tracked_gitignore_negation() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -363,6 +511,47 @@ mod tests {
         assert!(!git::is_tracked(&repo, ".env.local"));
         assert!(git::is_tracked(&repo, "feature.txt"));
         assert_eq!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed);
+    }
+
+    #[test]
+    fn accept_refuses_a_branch_on_which_the_worker_committed_a_carried_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let copies = tmp.path().join("copies");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        // A tracked `.gitignore` that un-ignores the secret beats every ignore file, so the
+        // worker's own `git add -A` takes the carried file with it.
+        fs::write(repo.join(".gitignore"), "!.env.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "gitignore negation").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+
+        let mgr = WorktreeManager::new(&copies);
+        let rec = mgr.create_copy(&repo, "demo", "T-7", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("feature.txt"), "work\n").unwrap();
+        git::run_git(copy, &["add", "-A"]).unwrap();
+        git::commit_staged(copy, "the worker's own commit").unwrap();
+        assert!(git::is_tracked(copy, ".env.local"));
+
+        // The same file still sits untracked in the project folder, so the merge is refused
+        // and the secret does not reach the project's branch.
+        match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
+            AcceptOutcome::BlockedByMainFiles { paths, .. } => {
+                assert_eq!(paths, vec![".env.local".to_owned()]);
+            }
+            other => panic!("expected BlockedByMainFiles, got {other:?}"),
+        }
+        assert!(!git::is_tracked(&repo, ".env.local"));
+        assert!(!git::is_tracked(&repo, "feature.txt"));
+        assert_eq!(
+            fs::read_to_string(repo.join(".env.local")).unwrap(),
+            "SECRET_TOKEN=12345\n"
+        );
     }
 
     #[test]

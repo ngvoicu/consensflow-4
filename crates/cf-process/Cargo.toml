@@ -1,0 +1,15 @@
+[package]
+name = "cf-process"
+description = "The one place a ConsensFlow 4 program starts another process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
