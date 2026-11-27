@@ -8,33 +8,98 @@ use serde_json::{json, Value};
 
 const PROTOCOL: &str = "2025-06-18";
 
-fn tools() -> Value {
+/// The tools a seat is offered: the ones its role may use, and no others.
+fn tools(chief: bool) -> Value {
     let text = |what: &str| json!({ "type": "string", "description": what });
-    json!([
-        {
-            "name": "inbox_read",
-            "description": "Read what is new for you on the ConsensFlow board. Reading a task starts it.",
-            "inputSchema": { "type": "object", "properties": {} }
+    let nothing = json!({ "type": "object", "properties": {} });
+    let inbox = json!({
+        "name": "inbox_read",
+        "description": "Read what is new for you on the ConsensFlow board.",
+        "inputSchema": nothing
+    });
+    let ask = json!({
+        "name": "ask",
+        "description": if chief { "Ask the person a question." } else { "Ask the Chief a question when you are blocked." },
+        "inputSchema": {
+            "type": "object",
+            "properties": { "question": text("Your question") },
+            "required": ["question"]
+        }
+    });
+    let say = json!({
+        "name": "say",
+        "description": if chief {
+            "Write to a seat by its name, or to the person as \"you\"."
+        } else {
+            "Write to the Chief by its seat name, or to the person as \"you\"."
         },
+        "inputSchema": {
+            "type": "object",
+            "properties": { "to": text("A seat's name, or \"you\""), "body": text("The text") },
+            "required": ["to", "body"]
+        }
+    });
+    if !chief {
+        return json!([
+            inbox,
+            {
+                "name": "task_finish",
+                "description": "Report the result of the task you hold, in one line.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "result": text("The result, in one line") },
+                    "required": ["result"]
+                }
+            },
+            ask,
+            say
+        ]);
+    }
+    let task = |name: &str, what: &str| {
+        json!({
+            "name": name,
+            "description": what,
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task_id": text("The task (T-<n>)") },
+                "required": ["task_id"]
+            }
+        })
+    };
+    json!([
+        inbox,
+        { "name": "board_show", "description": "See the seats, their live status, and the tasks.", "inputSchema": nothing },
         {
-            "name": "task_finish",
-            "description": "Report the result of the task you hold, in one line.",
+            "name": "task_new",
+            "description": "Write a task and, with `to`, give it to a worker. The worker gets its own copy of the project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "result": text("The result, in one line"),
-                    "task_id": text("The task (T-<n>); leave out for the task you hold")
+                    "title": text("A short title"),
+                    "brief": text("What to do, complete enough to be done alone"),
+                    "to": text("The worker's seat name")
                 },
-                "required": ["result"]
+                "required": ["title", "brief"]
             }
         },
         {
-            "name": "ask",
-            "description": "Ask a question when you are blocked. A worker's goes to the Chief; the Chief's goes to the person.",
+            "name": "task_assign",
+            "description": "Give a task that is in the backlog to a worker.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "question": text("Your question") },
-                "required": ["question"]
+                "properties": { "task_id": text("The task (T-<n>)"), "seat": text("The worker's seat name") },
+                "required": ["task_id", "seat"]
+            }
+        },
+        task("task_diff", "See what a task changed."),
+        task("task_accept", "Merge a done task into the project."),
+        {
+            "name": "task_rework",
+            "description": "Send a done task back to its worker with what to change.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task_id": text("The task (T-<n>)"), "note": text("What to change") },
+                "required": ["task_id", "note"]
             }
         },
         {
@@ -42,31 +107,22 @@ fn tools() -> Value {
             "description": "Answer a question that was put to you.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "message_id": text("The question (m-<n>)"),
-                    "body": text("Your answer")
-                },
+                "properties": { "message_id": text("The question (m-<n>)"), "body": text("Your answer") },
                 "required": ["message_id", "body"]
             }
         },
-        {
-            "name": "say",
-            "description": "Write to a seat by its name, or to the person as \"you\".",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "to": text("A seat's name, or \"you\""), "body": text("The text") },
-                "required": ["to", "body"]
-            }
-        },
-        {
-            "name": "board_show",
-            "description": "See the seats, their live status, and the tasks.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }
+        ask,
+        say
     ])
 }
 
-fn call_for(name: &str, arguments: &Value) -> Result<BoardCall, String> {
+fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, String> {
+    let offered = tools(chief)
+        .as_array()
+        .is_some_and(|list| list.iter().any(|tool| tool["name"] == name));
+    if !offered {
+        return Err(format!("the board has no tool named {name} for this seat"));
+    }
     let need = |key: &str| {
         arguments
             .get(key)
@@ -75,33 +131,53 @@ fn call_for(name: &str, arguments: &Value) -> Result<BoardCall, String> {
             .ok_or_else(|| format!("{name} needs {key}"))
     };
     let may = |key: &str| arguments.get(key).and_then(Value::as_str).map(str::to_owned);
-    match name {
-        "inbox_read" => Ok(BoardCall::Inbox),
-        "task_finish" => Ok(BoardCall::TaskFinish {
-            task_id: may("task_id"),
+    Ok(match name {
+        "inbox_read" => BoardCall::Inbox,
+        "board_show" => BoardCall::Show,
+        "task_finish" => BoardCall::TaskFinish {
+            task_id: None,
             result: need("result")?,
-        }),
-        "ask" => Ok(BoardCall::Ask {
+        },
+        "ask" => BoardCall::Ask {
             question: need("question")?,
-        }),
-        "answer" => Ok(BoardCall::Answer {
+        },
+        "answer" => BoardCall::Answer {
             message_id: need("message_id")?,
             body: need("body")?,
-        }),
-        "say" => Ok(BoardCall::Say {
+        },
+        "say" => BoardCall::Say {
             to: need("to")?,
             body: need("body")?,
-        }),
-        "board_show" => Ok(BoardCall::Show),
-        other => Err(format!("the board has no tool named {other}")),
-    }
+        },
+        "task_new" => BoardCall::TaskNew {
+            title: need("title")?,
+            brief: need("brief")?,
+            assignee: may("to"),
+        },
+        "task_assign" => BoardCall::TaskAssign {
+            task_id: need("task_id")?,
+            seat: need("seat")?,
+        },
+        "task_diff" => BoardCall::TaskDiff {
+            task_id: need("task_id")?,
+        },
+        "task_accept" => BoardCall::TaskAccept {
+            task_id: need("task_id")?,
+        },
+        "task_rework" => BoardCall::TaskRework {
+            task_id: need("task_id")?,
+            note: need("note")?,
+        },
+        other => return Err(format!("the board has no tool named {other} for this seat")),
+    })
 }
 
-/// Serves until stdin ends. `board` makes one call and gives back its reply as text, or why
-/// it was refused.
+/// Serves until stdin ends. `chief` says whose tools are offered. `board` makes one call and
+/// gives back its reply as text, or why it was refused.
 pub fn serve(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
+    chief: bool,
     board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
 ) -> u8 {
     let mut line = String::new();
@@ -127,11 +203,11 @@ pub fn serve(
                 "serverInfo": { "name": "cf-board", "version": env!("CARGO_PKG_VERSION") }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": tools(chief) })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-                let (text, failed) = match call_for(name, &arguments).and_then(&mut *board) {
+                let (text, failed) = match call_for(chief, name, &arguments).and_then(&mut *board) {
                     Ok(text) => (text, false),
                     Err(why) => (why, true),
                 };
@@ -154,9 +230,17 @@ mod tests {
     use super::*;
 
     fn talk(lines: &[Value], board: &mut dyn FnMut(BoardCall) -> Result<String, String>) -> Vec<Value> {
+        talk_as(false, lines, board)
+    }
+
+    fn talk_as(
+        chief: bool,
+        lines: &[Value],
+        board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
+    ) -> Vec<Value> {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut out = Vec::new();
-        assert_eq!(serve(&mut input.as_bytes(), &mut out, board), 0);
+        assert_eq!(serve(&mut input.as_bytes(), &mut out, chief, board), 0);
         String::from_utf8(out)
             .unwrap()
             .lines()
@@ -189,7 +273,7 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["inbox_read", "task_finish", "ask", "answer", "say", "board_show"]);
+        assert_eq!(names, ["inbox_read", "task_finish", "ask", "say"]);
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
         assert_eq!(
@@ -217,5 +301,52 @@ mod tests {
         assert_eq!(answers[1]["result"]["content"][0]["text"], "ask needs question");
         assert_eq!(answers[2]["result"]["isError"], true);
         assert_eq!(answers[3]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn each_role_is_offered_its_own_tools_and_no_others() {
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+        let finish = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"x"}}});
+        let accept = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_accept","arguments":{"task_id":"T-1"}}});
+        let names = |answer: &Value| -> Vec<String> {
+            answer["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let mut seen = Vec::new();
+        let chief = talk_as(true, &[list.clone(), finish.clone(), accept.clone()], &mut |call| {
+            seen.push(call);
+            Ok("done".to_owned())
+        });
+        assert_eq!(
+            names(&chief[0]),
+            [
+                "inbox_read", "board_show", "task_new", "task_assign", "task_diff", "task_accept",
+                "task_rework", "answer", "ask", "say"
+            ]
+        );
+        // The Chief holds no task: it is not offered a way to finish one.
+        assert_eq!(chief[1]["result"]["isError"], true);
+        assert_eq!(chief[2]["result"]["isError"], false);
+        assert_eq!(
+            seen,
+            vec![BoardCall::TaskAccept {
+                task_id: "T-1".to_owned()
+            }]
+        );
+
+        // A worker is not offered the Chief's tools; the board would refuse them anyway.
+        let mut asked = 0;
+        let worker = talk_as(false, &[list, accept], &mut |_| {
+            asked += 1;
+            Ok("done".to_owned())
+        });
+        assert!(!names(&worker[0]).contains(&"task_accept".to_owned()));
+        assert_eq!(worker[1]["result"]["isError"], true);
+        assert_eq!(asked, 0);
     }
 }

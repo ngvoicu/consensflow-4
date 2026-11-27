@@ -148,7 +148,7 @@ pub fn run(
     };
     match invocation.command {
         Command::Help => 0,
-        Command::Mcp => mcp::serve(input, out, &mut |call| {
+        Command::Mcp => mcp::serve(input, out, env.text("CF4_ROLE") == Some("chief"), &mut |call| {
             runtime.block_on(line.call(call)).map(|reply| render::reply(&reply))
         }),
         Command::HostStop => match runtime.block_on(line.client.request(HostRequest::Shutdown)) {

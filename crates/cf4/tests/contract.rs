@@ -31,6 +31,12 @@ turn() {
   report done
 }
 stty -echo 2>/dev/null
+echo started >> "$steps.starts"
+if [ -n "$STANDIN_DIES" ]; then
+  # A harness that ends as soon as it starts: not installed properly, or not signed in.
+  echo 'standin: cannot start'
+  exit 1
+fi
 if [ -n "$STANDIN_SILENT" ]; then
   # A startup screen that reports nothing, like a trust or update chooser.
   printf 'Do you trust this folder? [y/N] '
@@ -54,9 +60,19 @@ enum Door {
     File,
 }
 
+/// How the stand-in behaves when it is started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Start {
+    Normal,
+    /// Shows a question and reports nothing.
+    Silent,
+    /// Ends at once.
+    Dies,
+}
+
 struct Scripted {
     door: Door,
-    silent: bool,
+    start: Start,
 }
 
 impl Harness for Scripted {
@@ -72,8 +88,10 @@ impl Harness for Scripted {
         let program = seat.launch_dir.join("standin.sh");
         let door_file = seat.launch_dir.join("door.txt");
         let mut env = seat.agent_env.to_vec();
-        if self.silent {
-            env.push(("STANDIN_SILENT".to_owned(), "1".to_owned()));
+        match self.start {
+            Start::Normal => {}
+            Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
+            Start::Dies => env.push(("STANDIN_DIES".to_owned(), "1".to_owned())),
         }
         let door = match self.door {
             Door::TypedLine => DeliveryDoor::TypedLine { enter_after_ms: 50 },
@@ -196,7 +214,7 @@ impl Scene {
     fn new(door: Door) -> Self {
         Self::with(Scripted {
             door,
-            silent: false,
+            start: Start::Normal,
         })
     }
 
@@ -310,8 +328,8 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
         "chief",
         &[
             "cf4 inbox && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
-            // The worker's turn ends a moment after it reports; a real Chief looks first.
-            "cf4 inbox && sleep 0.5 && cf4 task accept T-1",
+            // Accepts the moment it is told, while the worker's turn is still ending.
+            "cf4 inbox && cf4 task accept T-1",
         ],
     );
     let seen = scene.o("worker-inbox.txt");
@@ -319,7 +337,7 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
         "w1",
         "worker",
         &[&format!(
-            "cf4 inbox > {seen} && pwd > {} && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'",
+            "cf4 inbox > {seen} && pwd > {} && echo hi > hello.txt && cf4 task finish 'hello.txt says hi' && sleep 1.5",
             scene.o("worker-cwd.txt")
         )],
     );
@@ -524,7 +542,7 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
 fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a_new_host() {
     let mut scene = Scene::with(Scripted {
         door: Door::TypedLine,
-        silent: true,
+        start: Start::Silent,
     });
     scene.seat(
         "w1",
@@ -553,7 +571,7 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
         &scene.root,
         Scripted {
             door: Door::TypedLine,
-            silent: false,
+            start: Start::Normal,
         },
     );
     scene.wait_task("T-1", TaskState::Done);
@@ -639,4 +657,86 @@ fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_merged() {
     let written = std::fs::read_to_string(scene.project.join("hello.txt")).unwrap();
     assert_eq!(written.trim(), "hi");
     assert!(!scene.board().seats[0].running);
+}
+
+#[test]
+fn looking_at_the_board_changes_nothing_and_announces_nothing() {
+    let scene = Scene::new(Door::File);
+    scene.seat("w1", "worker", &[]);
+    scene.cf4(&["task", "new", "Not given to anybody yet"]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let announced = runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "a window")
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        // Whatever the setting-up above announced has been sent by now.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        while events.try_recv().is_ok() {}
+        for call in [
+            cf_proto::BoardCall::Show,
+            cf_proto::BoardCall::TaskShow {
+                task_id: "T-1".to_owned(),
+            },
+            cf_proto::BoardCall::ProjectList,
+        ] {
+            let request = HostRequest::Board {
+                seat: None,
+                project: Some(scene.project.to_string_lossy().into_owned()),
+                call,
+            };
+            assert!(matches!(
+                client.request(request).await.unwrap(),
+                HostResponse::Board { .. }
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut announced = 0;
+        while events.try_recv().is_ok() {
+            announced += 1;
+        }
+        announced
+    });
+    // A window that shows the board again each time it is told of a change would otherwise
+    // never stop asking.
+    assert_eq!(announced, 0);
+}
+
+#[test]
+fn a_harness_that_ends_at_start_is_tried_twice_and_again_only_when_the_person_acts() {
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Dies,
+    });
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let starts = || {
+        std::fs::read_to_string(scene.root.join("w1.steps.starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    wait(15, "the board to stop trying", || {
+        scene.board().seats[0].held.as_deref()
+            == Some("its harness ended at start 2 times in a row")
+    });
+    assert_eq!(starts(), 2);
+
+    // Looking at the board, however often, does not start it again.
+    for _ in 0..6 {
+        scene.cf4(&["board"]);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(starts(), 2);
+    // What it showed before it ended can still be read.
+    assert!(scene.cf4(&["screen", "w1"]).contains("standin: cannot start"));
+
+    // The person does something about it and writes to the seat: it is tried again, twice.
+    scene.cf4(&["say", "w1", "Try again."]);
+    wait(15, "the second round of tries", || starts() == 4);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(starts(), 4);
 }

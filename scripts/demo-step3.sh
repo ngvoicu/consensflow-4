@@ -52,9 +52,9 @@ until "$CF4" board | grep -q 'T-1  finished' || [ "$tries" -ge 150 ]; do
     sleep 2
     tries=$((tries + 1))
 done
-# One more moment for the Chief to write to you.
+# The Chief's turn ends a moment after it accepts.
 tries=0
-until "$CF4" board | grep -q '^For you' || [ "$tries" -ge 20 ]; do
+while "$CF4" board | grep -q '^  chief .* working' && [ "$tries" -lt 30 ]; do
     sleep 2
     tries=$((tries + 1))
 done
@@ -66,10 +66,10 @@ echo "The project's history:"
 git log --oneline
 echo "hello.txt: $(cat hello.txt 2>/dev/null || echo '(not there)')"
 echo
-echo "Messages for you:"
+echo "Messages for you on the board:"
 "$CF4" inbox
 echo
-echo "The Chief's terminal at the end:"
+echo "The Chief's terminal at the end (its answer to you is here):"
 "$CF4" screen chief | grep -v '^[[:space:]]*$' | tail -25
 echo
 echo "The scratch folder is $DEMO"

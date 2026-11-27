@@ -31,6 +31,20 @@ use crate::registry::PaneRegistry;
 const POINTER_GRACE: Duration = Duration::from_secs(10);
 /// How many times in a row a seat's harness may end at start before the board stops trying.
 const START_TRIES: u32 = 2;
+/// How long an accept waits for the seat's turn to end. A seat reports its task from inside
+/// its turn, so whoever accepts at once arrives a moment before that turn is over.
+const ACCEPT_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether a call only looks. A call that only looks changes nothing and announces nothing.
+fn only_looks(call: &BoardCall) -> bool {
+    matches!(
+        call,
+        BoardCall::Show
+            | BoardCall::ProjectList
+            | BoardCall::TaskShow { .. }
+            | BoardCall::TaskDiff { .. }
+    )
+}
 
 /// What the host needs to run a board.
 pub struct BoardConfig {
@@ -176,8 +190,9 @@ impl BoardRuntime {
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
         let caller = self.board.caller(pass)?;
-        if caller == Caller::Person {
-            // The person is here: a harness that ended at start is tried again.
+        let looks = only_looks(&call);
+        if caller == Caller::Person && !looks {
+            // The person did something: a harness that ended at start is tried again.
             for slot in self.slots().values_mut() {
                 slot.failed_starts = 0;
                 slot.start_error = None;
@@ -214,7 +229,9 @@ impl BoardRuntime {
                 let named = project.map(resolved);
                 let project = self.board.project_for(&caller, named.as_deref())?;
                 let reply = self.in_project(&caller, &project, other)?;
-                self.touched(&project);
+                if !looks {
+                    self.touched(&project);
+                }
                 Ok(reply)
             }
         }
@@ -372,15 +389,22 @@ impl BoardRuntime {
         let (task, copy) = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
         if let Some(seat_id) = task.assignee {
-            let working = self
-                .slots()
-                .get(&seat_id)
-                .and_then(|slot| slot.live.as_ref())
-                .is_some_and(|live| live.state == Some(ProgramState::Working));
-            if working {
-                return Err(refused(format!(
-                    "the seat that holds {label} is still working; accept it when its turn has ended"
-                )));
+            // The copy is merged only once the seat has stopped writing into it.
+            let working = || {
+                self.slots()
+                    .get(&seat_id)
+                    .and_then(|slot| slot.live.as_ref())
+                    .is_some_and(|live| live.state == Some(ProgramState::Working))
+            };
+            let give_up = Instant::now() + ACCEPT_WAIT;
+            while working() {
+                if Instant::now() >= give_up {
+                    return Err(refused(format!(
+                        "the seat that holds {label} is still working; accept it when its turn \
+                         has ended"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         }
         let worktrees = self.worktrees(project);
@@ -607,9 +631,15 @@ impl BoardRuntime {
             path.push(":");
             path.push(rest);
         }
+        let role = if seat.role == SeatRole::Chief {
+            "chief"
+        } else {
+            "worker"
+        };
         let mut agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
             ("CF4_SEAT".to_owned(), seat.pass.clone()),
+            ("CF4_ROLE".to_owned(), role.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
         ];
         agent_env.extend(place.git_env);
@@ -620,6 +650,7 @@ impl BoardRuntime {
             env: vec![
                 ("CF4_SOCKET".to_owned(), socket),
                 ("CF4_SEAT".to_owned(), seat.pass.clone()),
+                ("CF4_ROLE".to_owned(), role.to_owned()),
             ],
         };
         let spec = harness.launch(&SeatLaunch {

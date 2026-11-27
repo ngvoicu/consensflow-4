@@ -525,9 +525,13 @@ impl Board {
             None => self.ledger.open_task_of(seat.id)?,
         };
         let Some(task) = task.filter(|task| task.assignee == Some(seat.id)) else {
-            return Err(BoardError::NotFound(
-                "this seat holds no such task".to_owned(),
-            ));
+            return Err(BoardError::NotFound(if seat.role == SeatRole::Chief {
+                "the Chief holds no task to finish. To tell the person something, run: cf4 say \
+                 you \"<text>\""
+                    .to_owned()
+            } else {
+                "this seat holds no such task".to_owned()
+            }));
         };
         match task.state {
             TaskState::Queued | TaskState::Working | TaskState::Waiting => {}
