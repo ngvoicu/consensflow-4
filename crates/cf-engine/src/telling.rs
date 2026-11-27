@@ -162,6 +162,11 @@ impl Telling {
         self.not_started = false;
     }
 
+    /// Whether the harness has reported idle, or the end of a turn, since it started.
+    pub fn idle_seen(&self) -> bool {
+        self.idle_seen
+    }
+
     pub fn is_working(&self) -> bool {
         self.state == Some(ProgramState::Working)
     }

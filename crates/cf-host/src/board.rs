@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{
-    may_point, text, turn_ended, Board, BoardError, Caller, Hold, PaneFacts, UnsentInput,
-};
+use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Unread, Way};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
@@ -29,14 +27,12 @@ use uuid::Uuid;
 
 use crate::registry::PaneRegistry;
 
-/// How long after a pane was told before it may be told again without having started a turn.
-/// A door that is a command of the harness's own says how long that harness may take.
-const POINTER_GRACE: Duration = Duration::from_secs(10);
-/// How long a harness has to start a turn after a line was typed into it. All six report
-/// work within a second or two; one that has not by now did not take the Enter.
-const TYPED_GRACE: Duration = Duration::from_secs(4);
-/// How many times Enter is pressed again for a typed line that started no turn.
-const ENTER_TRIES: u32 = 3;
+/// How long a harness's own command for handing a message in is waited for. One that hangs
+/// must not hold up the telling of anyone else.
+const COMMAND_LIMIT: Duration = Duration::from_secs(5);
+/// How often the board looks at what there is to tell. An Enter follows its line by this
+/// much at the latest.
+const TICK: Duration = Duration::from_millis(100);
 /// How many times in a row a seat's harness may end at start before the board stops trying.
 const START_TRIES: u32 = 2;
 /// How long an accept waits for the seat's turn to end. A seat reports its task from inside
@@ -70,22 +66,29 @@ pub struct BoardConfig {
 struct LivePane {
     pane_id: String,
     door: DeliveryDoor,
-    settle_ms: u64,
-    idle_seen: bool,
-    state: Option<ProgramState>,
-    changed_at: Instant,
-    unsent: UnsentInput,
-    /// When the pane was last told, until it starts a turn, and how long it has to start one.
-    told_at: Option<Instant>,
-    told_grace: Duration,
-    /// Whether it was told by a typed line: the line is in its prompt until a turn starts.
-    told_typed: bool,
-    /// How many times Enter was pressed again for that line.
-    enter_tries: u32,
-    /// What the harness calls the agent's session, once a call of the agent's has said.
-    session: Option<String>,
+    /// Everything that decides when and how this pane is told: `cf_engine::telling`.
+    telling: Telling,
+    /// The harness's own command is being run for this pane; nothing else is done meanwhile.
+    command_running: bool,
     /// Whether the agent has been given the seat's role text.
     briefed: bool,
+}
+
+fn way_of(door: &DeliveryDoor) -> Way {
+    match door {
+        DeliveryDoor::TypedLine { enter_after_ms } => Way::Typed {
+            enter_after_ms: *enter_after_ms,
+        },
+        DeliveryDoor::File { .. } => Way::File,
+        DeliveryDoor::Command {
+            enter_after_ms,
+            taken_within_ms,
+            ..
+        } => Way::Command {
+            enter_after_ms: *enter_after_ms,
+            taken_within_ms: *taken_within_ms,
+        },
+    }
 }
 
 #[derive(Default)]
@@ -108,6 +111,8 @@ pub struct BoardRuntime {
     /// in between: two at once would both pass the check.
     turn: Mutex<()>,
     wake: Notify,
+    /// What the telling of panes counts its time from.
+    began: Instant,
     changed: broadcast::Sender<String>,
     rt: tokio::runtime::Handle,
 }
@@ -159,6 +164,7 @@ impl BoardRuntime {
             seats: Mutex::new(HashMap::new()),
             turn: Mutex::new(()),
             wake: Notify::new(),
+            began: Instant::now(),
             changed,
             rt,
         }))
@@ -171,6 +177,10 @@ impl BoardRuntime {
     fn touched(&self, project: &Project) {
         let _ = self.changed.send(project.slug.clone());
         self.wake.notify_one();
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<i64, SeatSlot>> {
@@ -195,7 +205,7 @@ impl BoardRuntime {
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+                _ = tokio::time::sleep(TICK) => {}
             }
             let me = Arc::clone(&self);
             let _ = tokio::task::spawn_blocking(move || me.deliver()).await;
@@ -231,7 +241,7 @@ impl BoardRuntime {
                 .get_mut(&seat.id)
                 .and_then(|slot| slot.live.as_mut())
             {
-                live.session = Some(session.to_owned());
+                live.telling.session(session);
             }
         }
         if caller == Caller::Person && !looks {
@@ -404,10 +414,13 @@ impl BoardRuntime {
                         .slots()
                         .get_mut(&seat.id)
                         .and_then(|slot| slot.live.as_mut())
-                        .filter(|live| !live.briefed)
-                        .map(|live| {
-                            live.briefed = true;
-                            text::role_brief(seat.role == SeatRole::Chief).to_owned()
+                        .and_then(|live| {
+                            // The agent's own read is the receipt of what its pane was told.
+                            live.telling.read();
+                            (!live.briefed).then(|| {
+                                live.briefed = true;
+                                text::role_brief(seat.role == SeatRole::Chief).to_owned()
+                            })
                         }),
                     Caller::Person => None,
                 };
@@ -473,7 +486,7 @@ impl BoardRuntime {
         self.slots()
             .get(&seat_id)
             .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| live.state == Some(ProgramState::Working))
+            .is_some_and(|live| live.telling.is_working())
     }
 
     fn accept(
@@ -533,7 +546,7 @@ impl BoardRuntime {
             .filter_map(|slot| slot.live.as_mut())
             .find(|live| live.pane_id == pane_id)
         {
-            live.unsent.feed(bytes);
+            live.telling.keys(self.now_ms(), bytes);
         }
         drop(slots);
         self.wake.notify_one();
@@ -550,164 +563,154 @@ impl BoardRuntime {
         }
     }
 
-    fn facts(&self, seat_id: i64) -> Option<(PaneFacts, bool)> {
-        let slots = self.slots();
-        let live = slots.get(&seat_id)?.live.as_ref()?;
-        let told = live
-            .told_at
-            .is_some_and(|at| at.elapsed() < live.told_grace);
-        let door_full = match &live.door {
-            DeliveryDoor::File { path } => path.exists(),
-            DeliveryDoor::TypedLine { .. } | DeliveryDoor::Command { .. } => false,
-        };
-        Some((
-            PaneFacts {
-                alive: true,
-                idle_since_launch: live.idle_seen,
-                state: live.state,
-                unchanged_for_ms: u64::try_from(live.changed_at.elapsed().as_millis())
-                    .unwrap_or(u64::MAX),
-                settle_ms: live.settle_ms,
-                unsent_input: live.unsent.pending(),
-            },
-            told || door_full,
-        ))
+    /// What a seat has not read, as the telling of its pane needs it.
+    fn unread(&self, seat_id: i64) -> Unread {
+        let (owed_upto, newest) = self
+            .board
+            .ledger()
+            .unread_marks(seat_id)
+            .unwrap_or((None, None));
+        Unread { owed_upto, newest }
     }
 
-    /// One pass: every seat that has something unread its pane was not told about is told,
-    /// started, or left held.
+    /// One pass: every seat that has something unread is started, told, or left as it is.
+    /// What to do is the telling's to say; this only does it.
     fn deliver(self: &Arc<Self>) {
-        let Ok(owed) = self.board.ledger().seats_owed_a_pointer() else {
+        let Ok(seats) = self.board.ledger().seats_with_unread() else {
             return;
         };
-        for seat_id in owed {
-            let Ok(Some(seat)) = self.board.ledger().seat(seat_id) else {
-                continue;
-            };
-            match self.facts(seat_id) {
-                None => self.start_pane(&seat),
-                Some((facts, already_told)) => {
-                    if !already_told && may_point(&facts).is_ok() {
-                        self.point(seat_id);
-                    }
+        for seat_id in seats {
+            let has_pane = self
+                .slots()
+                .get(&seat_id)
+                .is_some_and(|slot| slot.live.is_some());
+            if has_pane {
+                self.step(seat_id);
+            } else if self.unread(seat_id).owed_upto.is_some() {
+                if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
+                    self.start_pane(&seat);
                 }
-            }
-        }
-        self.press_enter_again();
-    }
-
-    /// A line was typed into a pane and no turn started: the harness took the text and not
-    /// the Enter. Enter is pressed again, a few times at most, and only into a pane that may
-    /// be told. The line itself is never typed a second time.
-    fn press_enter_again(&self) {
-        let waiting: Vec<i64> = self
-            .slots()
-            .iter()
-            .filter(|(_, slot)| {
-                slot.live.as_ref().is_some_and(|live| {
-                    live.told_typed
-                        && live.enter_tries < ENTER_TRIES
-                        && live.told_at.is_some_and(|at| at.elapsed() >= live.told_grace)
-                })
-            })
-            .map(|(seat_id, _)| *seat_id)
-            .collect();
-        for seat_id in waiting {
-            let unread = self
-                .board
-                .ledger()
-                .unread_for_seat(seat_id)
-                .is_ok_and(|unread| !unread.is_empty());
-            let may = self
-                .facts(seat_id)
-                .is_some_and(|(facts, _)| may_point(&facts).is_ok());
-            if unread && may {
-                self.point(seat_id);
-                self.announce(seat_id);
             }
         }
     }
 
-    fn point(&self, seat_id: i64) {
-        let Some((pane_id, door, session, in_prompt)) = self
-            .slots()
-            .get(&seat_id)
-            .and_then(|slot| slot.live.as_ref())
-            .map(|live| {
-                (
-                    live.pane_id.clone(),
-                    live.door.clone(),
-                    live.session.clone(),
-                    // Typed, and no turn has started since: the line is still in its prompt.
-                    live.told_typed && live.told_at.is_some(),
-                )
-            })
-        else {
+    /// Asks the seat's telling what to do now, and does it. Asking and writing happen in one
+    /// go, with the seat's state held: no report of the harness's comes in between.
+    fn step(self: &Arc<Self>, seat_id: i64) {
+        let unread = self.unread(seat_id);
+        let now = self.now_ms();
+        let mut slots = self.slots();
+        let Some(live) = slots.get_mut(&seat_id).and_then(|slot| slot.live.as_mut()) else {
             return;
         };
-        let was_typed = std::cell::Cell::new(false);
-        let typed = |enter_after_ms: u64| {
-            let Some(pane) = self.panes.get(&pane_id) else {
-                return false;
-            };
-            was_typed.set(true);
-            if in_prompt {
-                return pane.write_input(b"\r").is_ok();
-            }
-            pane.write_input(text::POINTER.as_bytes()).is_ok() && {
-                std::thread::sleep(Duration::from_millis(enter_after_ms));
-                pane.write_input(b"\r").is_ok()
-            }
-        };
-        let mut grace = POINTER_GRACE;
-        let sent = match &door {
-            DeliveryDoor::TypedLine { enter_after_ms } => typed(*enter_after_ms),
-            DeliveryDoor::Command {
-                program,
-                args,
-                enter_after_ms,
-                taken_within_ms,
-            } => match session {
-                // The harness's own command hands it in; nothing is typed.
-                Some(session) => {
-                    grace = Duration::from_millis(*taken_within_ms);
-                    let filled = args.iter().map(|arg| {
-                        arg.replace("{session}", &session)
-                            .replace("{line}", text::POINTER)
-                    });
-                    find_program(&self.cfg.env, program)
-                        .and_then(|program| {
-                            cf_process::Program::new(program).args(filled).output().ok()
-                        })
-                        .is_some_and(|ended| ended.success())
+        if live.command_running {
+            return;
+        }
+        let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
+        let step = live.telling.next(now, unread, door_full);
+        let told = match step {
+            Step::Nothing => return,
+            Step::TypeLine { upto } => {
+                let typed = self
+                    .panes
+                    .get(&live.pane_id)
+                    .is_some_and(|pane| pane.write_input(text::POINTER.as_bytes()).is_ok());
+                if !typed {
+                    return;
                 }
-                None => typed(*enter_after_ms),
-            },
-            DeliveryDoor::File { path } => {
+                live.telling.line_typed(now, upto, unread);
+                Some(upto)
+            }
+            Step::PressEnter => {
+                if self
+                    .panes
+                    .get(&live.pane_id)
+                    .is_some_and(|pane| pane.write_input(b"\r").is_ok())
+                {
+                    live.telling.enter_pressed(now);
+                }
+                None
+            }
+            Step::HandIn { upto } => {
+                let DeliveryDoor::File { path } = &live.door else {
+                    return;
+                };
                 // Whole or not at all: the extension never reads half a line.
                 let mut partial = path.clone().into_os_string();
                 partial.push(".partial");
-                std::fs::write(&partial, text::POINTER).is_ok()
-                    && std::fs::rename(&partial, path).is_ok()
+                let written = std::fs::write(&partial, text::POINTER).is_ok()
+                    && std::fs::rename(&partial, path).is_ok();
+                if !written {
+                    return;
+                }
+                live.telling.handed_in(now, upto, unread);
+                Some(upto)
+            }
+            Step::Run { session, upto } => {
+                let DeliveryDoor::Command { program, args, .. } = &live.door else {
+                    return;
+                };
+                let filled: Vec<String> = args
+                    .iter()
+                    .map(|arg| {
+                        arg.replace("{session}", &session)
+                            .replace("{line}", text::POINTER)
+                    })
+                    .collect();
+                let program = find_program(&self.cfg.env, program);
+                live.command_running = true;
+                let pane_id = live.pane_id.clone();
+                drop(slots);
+                // Run on a thread of its own, with a limit: a command that hangs holds up
+                // this seat alone, and not for long.
+                let me = Arc::clone(self);
+                let _ = std::thread::Builder::new()
+                    .name("cf-door-command".to_owned())
+                    .spawn(move || {
+                        let ended_well = program.is_some_and(|program| {
+                            cf_process::Program::new(program)
+                                .args(filled)
+                                .ended_within(COMMAND_LIMIT)
+                                .is_ok_and(|code| code == Some(0))
+                        });
+                        me.command_ended(seat_id, &pane_id, ended_well, upto, unread);
+                    });
+                return;
             }
         };
-        if !sent {
-            return;
+        drop(slots);
+        if let Some(upto) = told {
+            // Told of what there was when the telling began. A message that arrived since
+            // is newer than `upto`, and is still owed one.
+            let at = cf_base::time::Clock::now_ms(&SystemClock);
+            let _ = self.board.ledger().mark_pointed_upto(seat_id, upto, at);
         }
-        if let Some(live) = self
-            .slots()
-            .get_mut(&seat_id)
-            .and_then(|slot| slot.live.as_mut())
+        self.announce(seat_id);
+    }
+
+    fn command_ended(&self, seat_id: i64, pane_id: &str, ended_well: bool, upto: i64, unread: Unread) {
         {
-            live.told_at = Some(Instant::now());
-            live.told_typed = was_typed.get();
-            live.told_grace = if live.told_typed { TYPED_GRACE } else { grace };
-            if in_prompt {
-                live.enter_tries += 1;
+            let mut slots = self.slots();
+            let Some(live) = slots
+                .get_mut(&seat_id)
+                .and_then(|slot| slot.live.as_mut())
+                .filter(|live| live.pane_id == pane_id)
+            else {
+                return;
+            };
+            live.command_running = false;
+            if ended_well {
+                live.telling.handed_in(self.now_ms(), upto, unread);
+            } else {
+                live.telling.failed();
             }
         }
-        let now = cf_base::time::Clock::now_ms(&SystemClock);
-        let _ = self.board.ledger().mark_pointed(seat_id, now);
+        if ended_well {
+            let at = cf_base::time::Clock::now_ms(&SystemClock);
+            let _ = self.board.ledger().mark_pointed_upto(seat_id, upto, at);
+        }
+        self.wake.notify_one();
+        self.announce(seat_id);
     }
 
     /// Where a seat's pane runs: the Chief in the project's folder, a worker in its task's
@@ -776,7 +779,11 @@ impl BoardRuntime {
                 drop(slots);
                 self.rt.spawn(Arc::clone(self).watch(seat.id, pane));
             }
-            Err(why) => slot.start_error = Some(why),
+            Err(why) => {
+                // Counted like a harness that ended at start: not tried over and over.
+                slot.failed_starts += 1;
+                slot.start_error = Some(why);
+            }
         }
     }
 
@@ -861,17 +868,9 @@ impl BoardRuntime {
         Ok((
             LivePane {
                 pane_id,
+                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.now_ms()),
                 door: spec.door,
-                settle_ms: spec.status.settle_ms,
-                idle_seen: false,
-                state: None,
-                changed_at: Instant::now(),
-                unsent: UnsentInput::default(),
-                told_at: None,
-                told_grace: POINTER_GRACE,
-                told_typed: false,
-                enter_tries: 0,
-                session: None,
+                command_running: false,
                 briefed: spec.briefed,
             },
             pane,
@@ -885,22 +884,21 @@ impl BoardRuntime {
         // What was reported before this began to listen.
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
-            self.reported(seat_id, &pane_id, root.state);
+            self.reported(seat_id, &pane_id, Some(root.state));
         }
         let mut alive = now.alive;
         while alive {
             match events.recv().await {
-                Ok(PaneEvent::StatusChanged {
-                    root: Some(root), ..
-                }) => self.reported(seat_id, &pane_id, root.state),
+                // With no root report, the harness has taken its report back.
+                Ok(PaneEvent::StatusChanged { root, .. }) => {
+                    self.reported(seat_id, &pane_id, root.map(|root| root.state));
+                }
                 Ok(PaneEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     alive = false;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let now = pane.snapshot();
-                    if let Some(root) = now.root_status {
-                        self.reported(seat_id, &pane_id, root.state);
-                    }
+                    self.reported(seat_id, &pane_id, now.root_status.map(|root| root.state));
                     alive = now.alive;
                 }
                 Ok(_) => {}
@@ -909,9 +907,8 @@ impl BoardRuntime {
         self.pane_ended(seat_id, &pane_id);
     }
 
-    fn reported(&self, seat_id: i64, pane_id: &str, state: ProgramState) {
-        let ended;
-        {
+    fn reported(&self, seat_id: i64, pane_id: &str, state: Option<ProgramState>) {
+        let ended = {
             let mut slots = self.slots();
             let Some(live) = slots
                 .get_mut(&seat_id)
@@ -920,26 +917,13 @@ impl BoardRuntime {
             else {
                 return;
             };
-            let before = live.state;
-            if before != Some(state) {
-                live.state = Some(state);
-                live.changed_at = Instant::now();
-            }
-            ended = turn_ended(before, state);
-            match state {
-                ProgramState::Idle | ProgramState::Done => live.idle_seen = true,
-                ProgramState::Working => {
-                    live.told_at = None;
-                    live.told_typed = false;
-                    live.enter_tries = 0;
-                }
-                ProgramState::Blocked | ProgramState::Error => {}
-            }
-        }
+            live.telling.status(self.now_ms(), state)
+        };
         if ended {
             // A turn that ended with the task unfinished is nudged, once, by the board's rule.
             let _ = self.board.turn_ended(seat_id);
         }
+        self.wake.notify_one();
         self.announce(seat_id);
     }
 
@@ -953,7 +937,7 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
-            slot.failed_starts = if live.idle_seen {
+            slot.failed_starts = if live.telling.idle_seen() {
                 0
             } else {
                 slot.failed_starts + 1
@@ -983,7 +967,7 @@ impl BoardRuntime {
     fn seat_view(&self, seat: &Seat) -> Result<SeatView, BoardError> {
         let ledger = self.board.ledger();
         let unread = ledger.unread_for_seat(seat.id)?;
-        let owed = unread.iter().any(|m| m.pointed_at_ms.is_none());
+        let marks = self.unread(seat.id);
         let (pane_id, start_error) = {
             let slots = self.slots();
             let slot = slots.get(&seat.id);
@@ -1004,26 +988,21 @@ impl BoardRuntime {
             .filter(|snapshot| snapshot.alive);
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
-        let not_taken = self.slots().get(&seat.id).is_some_and(|slot| {
-            slot.live.as_ref().is_some_and(|live| {
-                live.told_typed && live.told_at.is_some() && live.enter_tries >= ENTER_TRIES
-            })
-        });
-        let held = if !owed {
-            // Told, and Enter pressed again as often as the board does: nothing started.
-            (not_taken && !unread.is_empty()).then(|| {
-                format!(
-                    "it was told and has not started; see: cf4 screen {}",
-                    seat.name
-                )
-            })
-        } else if let Some(why) = start_error {
-            Some(why)
+        let held = if unread.is_empty() {
+            None
         } else {
-            match self.facts(seat.id) {
-                None => Some(Hold::NoPane.reason().to_owned()),
-                Some((_, true)) => None,
-                Some((facts, false)) => may_point(&facts).err().map(|h| h.reason().to_owned()),
+            let from_pane = self
+                .slots()
+                .get(&seat.id)
+                .and_then(|slot| slot.live.as_ref())
+                .map(|live| live.telling.held(self.now_ms(), marks));
+            match from_pane {
+                // Where looking at its terminal is what helps, the board says how.
+                Some(Some(why @ (Hold::Silent | Hold::ToldNotStarted | Hold::ToldNotRead))) => {
+                    Some(format!("{}; see: cf4 screen {}", why.reason(), seat.name))
+                }
+                Some(why) => why.map(|why| why.reason().to_owned()),
+                None => Some(start_error.unwrap_or_else(|| Hold::NoPane.reason().to_owned())),
             }
         };
         Ok(SeatView {

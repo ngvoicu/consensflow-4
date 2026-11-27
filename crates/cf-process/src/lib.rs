@@ -102,6 +102,41 @@ impl Program {
             stderr: out.stderr,
         })
     }
+
+    /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
+    /// one still running then is ended, and `None` is returned. What it wrote is not kept.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the single place a process is started"
+    )]
+    pub fn ended_within(&self, limit: std::time::Duration) -> std::io::Result<Option<i32>> {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        let mut child = while_starting(|| command.spawn())?;
+        let give_up = std::time::Instant::now() + limit;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                // A program a signal ended has no code: it did not end well.
+                return Ok(Some(status.code().unwrap_or(-1)));
+            }
+            if std::time::Instant::now() >= give_up {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -119,6 +154,19 @@ mod tests {
         assert!(!done.success());
         assert_eq!(done.stdout, b"out");
         assert_eq!(done.stderr, b"err");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_does_not_end_in_time_is_ended_and_said_not_to_have_finished() {
+        use std::time::{Duration, Instant};
+        let quick = Program::new("/bin/sh").args(["-c", "exit 4"]);
+        assert_eq!(quick.ended_within(Duration::from_secs(5)).unwrap(), Some(4));
+
+        let began = Instant::now();
+        let stuck = Program::new("/bin/sh").args(["-c", "sleep 30"]);
+        assert_eq!(stuck.ended_within(Duration::from_millis(200)).unwrap(), None);
+        assert!(began.elapsed() < Duration::from_secs(5), "it was waited for to its end");
     }
 
     #[cfg(unix)]

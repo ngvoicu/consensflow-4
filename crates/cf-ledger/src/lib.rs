@@ -837,6 +837,46 @@ impl Ledger {
         )
     }
 
+    /// Every seat that has something it has not read, told of it or not.
+    pub fn seats_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT DISTINCT to_seat FROM messages
+             WHERE to_seat IS NOT NULL AND read_at_ms IS NULL
+             ORDER BY to_seat",
+            [],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
+    /// Of what a seat has not read: the newest message no pane was told of, and the newest
+    /// message at all.
+    pub fn unread_marks(&self, seat_id: i64) -> Result<(Option<i64>, Option<i64>), LedgerError> {
+        Ok(self
+            .one(
+                "SELECT max(CASE WHEN pointed_at_ms IS NULL THEN id END), max(id)
+                 FROM messages WHERE to_seat = ?1 AND read_at_ms IS NULL",
+                [seat_id],
+                |row| Ok(Ok((row.get(0)?, row.get(1)?))),
+            )?
+            .unwrap_or((None, None)))
+    }
+
+    /// Records that a seat's pane was told of its unread messages up to `upto`. A message
+    /// that arrived after the telling began is newer than that, and is still owed one.
+    pub fn mark_pointed_upto(
+        &self,
+        seat_id: i64,
+        upto: i64,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE messages SET pointed_at_ms = ?3
+             WHERE to_seat = ?1 AND id <= ?2 AND read_at_ms IS NULL AND pointed_at_ms IS NULL",
+            params![seat_id, upto, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
     /// Records that a seat's pane was told there is something to read.
     pub fn mark_pointed(&self, seat_id: i64, now_ms: u64) -> Result<(), LedgerError> {
         self.conn()?.execute(
