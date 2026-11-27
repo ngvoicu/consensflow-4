@@ -459,39 +459,34 @@ esac
         ];
 
         let pane = PaneHandle::spawn(cfg).unwrap();
-        let mut rx = pane.subscribe();
-        let mut saw_working = false;
-        let mut saw_idle = false;
-        let mut exited = false;
-
-        let deadline = tokio::time::sleep(Duration::from_secs(5));
-        tokio::pin!(deadline);
-        while !exited {
-            tokio::select! {
-                _ = &mut deadline => break,
-                evt = rx.recv() => {
-                    match evt {
-                        Ok(PaneEvent::StatusChanged { root: Some(r), .. }) => {
-                            if r.state == ProgramState::Working { saw_working = true; }
-                            if r.state == ProgramState::Idle { saw_idle = true; }
-                        }
-                        Ok(PaneEvent::Exited { .. }) => exited = true,
-                        _ => {}
-                    }
-                }
-            }
-        }
+        let exited = ended_within(&pane, Duration::from_secs(5)).await;
 
         let replay = pane.replay_since(None);
         let text = String::from_utf8_lossy(&replay.bytes);
         assert!(exited, "child did not exit; output={text:?}");
         assert!(text.contains("PROBE_ORDER_OK"), "unexpected output: {text:?}");
-        assert!(saw_working, "expected working OSC 7501 event");
-        assert!(saw_idle, "expected idle OSC 7501 event");
+        // Both reports went by, in their order, and the last one is what the pane holds.
+        let working = text.find("7501;state=working").expect("the working report");
+        let idle = text.find("7501;state=idle").expect("the idle report");
+        assert!(working < idle, "{text:?}");
         let snap = pane.snapshot();
         assert_eq!(snap.osc7501_queries_seen, 1);
         assert_eq!(snap.da1_queries_seen, 1);
         assert_eq!(snap.root_status.unwrap().state, ProgramState::Idle);
+    }
+
+    /// Whether the pane's program ended within the time. The pane itself is asked, not its
+    /// events: a short program can end before anyone has begun to listen, and an event that
+    /// was sent to nobody is never seen.
+    async fn ended_within(pane: &PaneHandle, limit: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while pane.snapshot().alive {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
     }
 
     /// Whether a process is still there.
@@ -606,20 +601,7 @@ esac
         let pane = PaneHandle::spawn(cfg).unwrap();
         // A window is attached, and it answers nothing (hidden, throttled or fallen behind).
         pane.inc_attached();
-        let mut rx = pane.subscribe();
-        let mut exited = false;
-        let deadline = tokio::time::sleep(Duration::from_secs(5));
-        tokio::pin!(deadline);
-        while !exited {
-            tokio::select! {
-                _ = &mut deadline => break,
-                evt = rx.recv() => {
-                    if let Ok(PaneEvent::Exited { .. }) = evt {
-                        exited = true;
-                    }
-                }
-            }
-        }
+        let exited = ended_within(&pane, Duration::from_secs(5)).await;
 
         let replay = pane.replay_since(None);
         let text = String::from_utf8_lossy(&replay.bytes);
