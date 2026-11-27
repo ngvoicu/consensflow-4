@@ -21,6 +21,7 @@ pub enum LeaseError {
 
 struct ActiveLease {
     holder: DesktopLeaseHolder,
+    ttl_ms: u64,
 }
 
 struct QueuedRequest {
@@ -88,6 +89,7 @@ impl DesktopLeaseManager {
                         acquired_at_ms: now,
                         expires_at_ms: now.saturating_add(ttl),
                     },
+                    ttl_ms: ttl,
                 });
                 let snap = make_snapshot(&guard);
                 let _ = self.events.send(snap.clone());
@@ -112,6 +114,36 @@ impl DesktopLeaseManager {
             return Err(LeaseError::Revoked);
         };
         rx.await.map_err(|_| LeaseError::Revoked)?
+    }
+
+    /// Extends the lease its holder still has, by `ttl_ms` or by the time it was granted for,
+    /// counted from now. A lease that has expired or was revoked is not brought back: its id
+    /// is unknown.
+    pub fn renew(
+        &self,
+        lease_id: &str,
+        ttl_ms: Option<u64>,
+    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+        let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
+        let now = now_ms();
+        let reaped = reap_expired(&mut guard, now);
+        let renewed = match guard.active.as_mut() {
+            Some(active) if active.holder.lease_id == lease_id => {
+                let ttl = ttl_ms.unwrap_or(active.ttl_ms).clamp(100, 300_000);
+                active.ttl_ms = ttl;
+                active.holder.expires_at_ms = now.saturating_add(ttl);
+                true
+            }
+            _ => false,
+        };
+        if renewed || reaped {
+            let _ = self.events.send(make_snapshot(&guard));
+        }
+        if renewed {
+            Ok(make_snapshot(&guard))
+        } else {
+            Err(LeaseError::UnknownLease(lease_id.to_owned()))
+        }
     }
 
     pub fn release(&self, lease_id: &str) -> Result<DesktopLeaseSnapshot, LeaseError> {
@@ -182,6 +214,7 @@ fn promote_next(inner: &mut Inner, now: u64) {
                 acquired_at_ms: now,
                 expires_at_ms: now.saturating_add(next.ttl_ms),
             },
+            ttl_ms: next.ttl_ms,
         });
         let snap = make_snapshot(inner);
         if next.tx.send(Ok((lease_id, snap))).is_ok() {
@@ -258,5 +291,39 @@ mod tests {
         assert!(cleared.holder.is_none());
         assert!(cleared.queue.is_empty());
         assert!(matches!(waiter.await.unwrap(), Err(LeaseError::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn renew_keeps_a_lease_past_its_first_expiry_and_an_unknown_id_is_refused() {
+        let mgr = DesktopLeaseManager::new();
+        let (lease, granted) = mgr
+            .acquire("T-1".into(), "claude".into(), Some(600))
+            .await
+            .unwrap();
+        let first_expiry = granted.holder.unwrap().expires_at_ms;
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let renewed = mgr.renew(&lease, None).unwrap();
+        assert!(renewed.holder.as_ref().unwrap().expires_at_ms > first_expiry);
+
+        // 800 ms after the grant: the first 600 ms have passed, the renewal holds it.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            mgr.snapshot().holder.map(|h| h.lease_id),
+            Some(lease.clone()),
+            "a renewed lease must still be held after its first expiry"
+        );
+        assert!(matches!(
+            mgr.renew("not-a-lease", None),
+            Err(LeaseError::UnknownLease(_))
+        ));
+
+        // Not renewed again: it runs out, and renewing it then does not bring it back.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(mgr.snapshot().holder.is_none());
+        assert!(matches!(
+            mgr.renew(&lease, None),
+            Err(LeaseError::UnknownLease(_))
+        ));
     }
 }

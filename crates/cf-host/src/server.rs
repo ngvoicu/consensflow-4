@@ -5,13 +5,13 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use cf_panes::{PaneConfig, PaneEvent};
+use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::lease::DesktopLeaseManager;
 use crate::registry::PaneRegistry;
@@ -20,6 +20,13 @@ use crate::registry::PaneRegistry;
 pub enum ServerError {
     #[error("failed to bind unix socket {path}: {source}")]
     Bind {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("a host is already running on {path}")]
+    AlreadyRunning { path: PathBuf },
+    #[error("cannot tell whether a host is running on {path}: {source}")]
+    LockUnknown {
         path: PathBuf,
         source: std::io::Error,
     },
@@ -72,10 +79,41 @@ impl HostServer {
         Arc::clone(&self.panes)
     }
 
+    /// Takes the one-host-per-socket lock, held for as long as the returned file lives.
+    /// A lock another host holds means that host is alive; a lock that cannot be asked about
+    /// is not taken to mean the host is gone.
+    fn take_instance_lock(&self) -> Result<std::fs::File, ServerError> {
+        let mut lock_path = self.socket_path.clone().into_os_string();
+        lock_path.push(".lock");
+        let unknown = |source: std::io::Error| ServerError::LockUnknown {
+            path: self.socket_path.clone(),
+            source,
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&lock_path).map_err(unknown)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(ServerError::AlreadyRunning {
+                path: self.socket_path.clone(),
+            }),
+            Err(std::fs::TryLockError::Error(source)) => Err(unknown(source)),
+        }
+    }
+
     pub async fn run(&self) -> Result<(), ServerError> {
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // One host per socket. While this host holds the lock, a socket file already on disk
+        // was left by a host that is gone, so it may be replaced; without the lock it is not
+        // touched.
+        let _instance_lock = self.take_instance_lock()?;
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -134,6 +172,88 @@ impl HostServer {
     }
 }
 
+/// Sends one attached client a pane's live events. The pane never waits for a client: one that
+/// falls behind the live channel is brought up to date from the pane's scrollback and its
+/// status as it stands, and then follows the live events again.
+async fn forward_pane(
+    mut rx: broadcast::Receiver<PaneEvent>,
+    pane: Option<Arc<PaneHandle>>,
+    out: mpsc::Sender<WireFrame>,
+    mut sent_seq: u64,
+) {
+    let mut exit_sent = false;
+    loop {
+        let events = match rx.recv().await {
+            Ok(PaneEvent::Output {
+                pane_id,
+                seq,
+                bytes,
+            }) => {
+                if seq <= sent_seq {
+                    continue;
+                }
+                sent_seq = seq;
+                vec![HostEvent::PaneOutput {
+                    pane_id,
+                    seq,
+                    data_base64: STANDARD.encode(bytes),
+                }]
+            }
+            Ok(PaneEvent::StatusChanged {
+                pane_id,
+                root,
+                subs,
+            }) => vec![HostEvent::PaneStatus {
+                pane_id,
+                root_status: root,
+                sub_statuses: subs,
+            }],
+            Ok(PaneEvent::Exited { pane_id, exit_code }) => {
+                if exit_sent {
+                    continue;
+                }
+                exit_sent = true;
+                vec![HostEvent::PaneExited { pane_id, exit_code }]
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let Some(pane) = pane.as_ref() else {
+                    break;
+                };
+                let missed = pane.replay_since(Some(sent_seq));
+                let now = pane.snapshot();
+                sent_seq = missed.seq;
+                let mut events = vec![
+                    HostEvent::PaneResync {
+                        pane_id: now.pane_id.clone(),
+                        seq: missed.seq,
+                        data_base64: STANDARD.encode(&missed.bytes),
+                        truncated: missed.truncated,
+                    },
+                    HostEvent::PaneStatus {
+                        pane_id: now.pane_id.clone(),
+                        root_status: now.root_status,
+                        sub_statuses: now.sub_statuses,
+                    },
+                ];
+                if !now.alive && !exit_sent {
+                    exit_sent = true;
+                    events.push(HostEvent::PaneExited {
+                        pane_id: now.pane_id,
+                        exit_code: now.exit_code,
+                    });
+                }
+                events
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        };
+        for ev in events {
+            if out.send(WireFrame::Event { ev }).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 async fn handle_client(
     stream: UnixStream,
     panes: Arc<PaneRegistry>,
@@ -157,8 +277,15 @@ async fn handle_client(
 
     let mut lease_rx = leases.subscribe();
     let lease_out = out_tx.clone();
+    let lease_now = Arc::clone(&leases);
     let lease_task = tokio::spawn(async move {
-        while let Ok(snapshot) = lease_rx.recv().await {
+        loop {
+            let snapshot = match lease_rx.recv().await {
+                Ok(snapshot) => snapshot,
+                // A client that fell behind gets the lease as it stands now.
+                Err(broadcast::error::RecvError::Lagged(_)) => lease_now.snapshot(),
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
             if lease_out
                 .send(WireFrame::Event {
                     ev: HostEvent::DesktopLeaseChanged { snapshot },
@@ -230,45 +357,14 @@ async fn handle_client(
             },
             HostRequest::PaneAttach { pane_id, since_seq } => {
                 match panes.attach(&pane_id, since_seq) {
-                    Some((pane, replay, mut rx)) => {
+                    Some((pane, replay, rx)) => {
                         attached.insert(pane_id.clone());
-                        let fwd_tx = out_tx.clone();
-                        let replay_seq = replay.seq;
-                        forwarders.push(tokio::spawn(async move {
-                            while let Ok(evt) = rx.recv().await {
-                                let host_ev = match evt {
-                                    PaneEvent::Output {
-                                        pane_id,
-                                        seq,
-                                        bytes,
-                                    } => {
-                                        if seq <= replay_seq {
-                                            continue;
-                                        }
-                                        HostEvent::PaneOutput {
-                                            pane_id,
-                                            seq,
-                                            data_base64: STANDARD.encode(bytes),
-                                        }
-                                    }
-                                    PaneEvent::StatusChanged {
-                                        pane_id,
-                                        root,
-                                        subs,
-                                    } => HostEvent::PaneStatus {
-                                        pane_id,
-                                        root_status: root,
-                                        sub_statuses: subs,
-                                    },
-                                    PaneEvent::Exited { pane_id, exit_code } => {
-                                        HostEvent::PaneExited { pane_id, exit_code }
-                                    }
-                                };
-                                if fwd_tx.send(WireFrame::Event { ev: host_ev }).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }));
+                        forwarders.push(tokio::spawn(forward_pane(
+                            rx,
+                            panes.get(&pane_id),
+                            out_tx.clone(),
+                            replay.seq,
+                        )));
                         HostResponse::PaneAttached {
                             pane,
                             replay_base64: STANDARD.encode(replay.bytes),
@@ -358,6 +454,15 @@ async fn handle_client(
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
                 continue;
+            }
+            HostRequest::DesktopLeaseRenew { lease_id, ttl_ms } => {
+                match leases.renew(&lease_id, ttl_ms) {
+                    Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
+                    Err(e) => HostResponse::Error {
+                        code: "lease-renew-failed".to_owned(),
+                        message: e.to_string(),
+                    },
+                }
             }
             HostRequest::DesktopLeaseRelease { lease_id } => match leases.release(&lease_id) {
                 Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },

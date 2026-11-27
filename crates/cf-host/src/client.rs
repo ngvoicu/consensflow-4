@@ -324,4 +324,158 @@ mod tests {
         let _ = shutdown.send(true);
         let _ = srv_task.await;
     }
+
+    async fn connect_when_ready(sock: &Path, name: &str) -> (HostClient, HostResponse) {
+        for _ in 0..200 {
+            if let Ok(pair) = HostClient::connect(sock, name).await {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no host came up on {}", sock.display());
+    }
+
+    #[tokio::test]
+    async fn a_second_host_is_refused_while_the_first_lives_and_a_stale_socket_is_reclaimed() {
+        use crate::server::ServerError;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+
+        // What a host that died leaves behind: a socket file nothing listens on.
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+
+        let first = Arc::new(HostServer::new(&sock));
+        let first_shutdown = first.shutdown_handle();
+        let first_task = {
+            let srv = Arc::clone(&first);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let (client, _) = connect_when_ready(&sock, "first-client").await;
+
+        // A second host on the same socket must refuse, and must not take the socket away.
+        let second = HostServer::new(&sock);
+        let refused = tokio::time::timeout(Duration::from_secs(2), second.run())
+            .await
+            .expect("the second host must refuse to start, not serve");
+        assert!(
+            matches!(refused, Err(ServerError::AlreadyRunning { .. })),
+            "expected AlreadyRunning, got {refused:?}"
+        );
+        assert!(matches!(
+            client.request(HostRequest::Ping).await.unwrap(),
+            HostResponse::Pong
+        ));
+        let (late_client, _) = HostClient::connect(&sock, "late-client").await.unwrap();
+        assert!(matches!(
+            late_client.request(HostRequest::Ping).await.unwrap(),
+            HostResponse::Pong
+        ));
+
+        let _ = first_shutdown.send(true);
+        let _ = first_task.await;
+    }
+
+    #[tokio::test]
+    async fn a_client_that_falls_behind_is_resynced_and_the_pane_runs_to_its_end() {
+        use tokio::io::AsyncReadExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("lag.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let (setup, _) = connect_when_ready(&sock, "setup").await;
+
+        // Far more output than the live channel holds, then a marker at the very end.
+        let pane_id = match setup
+            .request(HostRequest::PaneSpawn {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "sleep 0.5; head -c 16000000 /dev/zero | tr '\\0' x; echo; echo END_OF_FLOOD"
+                        .into(),
+                ],
+                cwd: tmp.path().to_string_lossy().to_string(),
+                env: vec![],
+                cols: 120,
+                rows: 40,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::PaneSpawned { pane_id } => pane_id,
+            other => panic!("expected PaneSpawned, got {other:?}"),
+        };
+
+        // A raw client, so the test decides when it reads: it attaches, then stops reading
+        // while the pane floods.
+        let mut raw = UnixStream::connect(&sock).await.unwrap();
+        let attach = WireFrame::Request {
+            id: 1,
+            req: HostRequest::PaneAttach {
+                pane_id: pane_id.clone(),
+                since_seq: None,
+            },
+        };
+        let mut line = serde_json::to_string(&attach).unwrap();
+        line.push('\n');
+        raw.write_all(line.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(3000)).await;
+
+        // Now it reads again. It must be brought up to date and see the end of the output.
+        let mut seen_tail = String::new();
+        let mut resyncs = 0u32;
+        let mut pending = Vec::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        'read: while tokio::time::Instant::now() < deadline {
+            let n = match tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => break,
+            };
+            pending.extend_from_slice(&buf[..n]);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let frame_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let Ok(frame) = serde_json::from_slice::<WireFrame>(&frame_bytes) else {
+                    continue;
+                };
+                let data = match frame {
+                    WireFrame::Event {
+                        ev: HostEvent::PaneOutput { data_base64, .. },
+                    } => data_base64,
+                    WireFrame::Event {
+                        ev: HostEvent::PaneResync { data_base64, .. },
+                    } => {
+                        resyncs += 1;
+                        data_base64
+                    }
+                    _ => continue,
+                };
+                let bytes = STANDARD.decode(data).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                let mut last: Vec<char> = seen_tail.chars().rev().take(96).collect();
+                last.reverse();
+                let mut newest: Vec<char> = text.chars().rev().take(96).collect();
+                newest.reverse();
+                last.extend(newest);
+                seen_tail = last.into_iter().collect();
+                if seen_tail.contains("END_OF_FLOOD") {
+                    break 'read;
+                }
+            }
+        }
+        assert!(
+            seen_tail.contains("END_OF_FLOOD"),
+            "a client that fell behind never saw the end of the pane's output (resyncs={resyncs})"
+        );
+        assert!(resyncs > 0, "the client fell behind, so it must have been resynced");
+
+        let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
 }

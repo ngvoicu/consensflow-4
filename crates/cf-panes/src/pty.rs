@@ -12,6 +12,13 @@ use uuid::Uuid;
 use crate::ring::{ReplayChunk, ScrollbackRing, DEFAULT_RING_CAPACITY};
 use crate::terminal_queries::{ProgramStatusTable, QueryScanner};
 
+/// Whether the host answers the terminal's queries (DA1, cursor position, colours) while a
+/// window is attached. `true`: the host answers every query itself, so a window that is hidden,
+/// throttled or behind can never leave the program waiting; the window must then answer none.
+/// `false`: the host answers only while no window is attached and leaves the rest to the window.
+/// The OSC 7501 probe is answered by the host either way.
+const HOST_ANSWERS_WHILE_ATTACHED: bool = true;
+
 #[derive(Debug, Error)]
 pub enum PaneError {
     #[error("failed to allocate PTY: {0}")]
@@ -188,7 +195,8 @@ impl PaneHandle {
                             let chunk = &buf[..n];
                             let scan = scanner.feed(chunk);
 
-                            let detached = reader_attached.load(Ordering::Acquire) == 0;
+                            let detached = HOST_ANSWERS_WHILE_ATTACHED
+                                || reader_attached.load(Ordering::Acquire) == 0;
                             let replies = if detached {
                                 &scan.ordered_replies_detached
                             } else {
@@ -445,5 +453,54 @@ esac
         assert_eq!(snap.osc7501_queries_seen, 1);
         assert_eq!(snap.da1_queries_seen, 1);
         assert_eq!(snap.root_status.unwrap().state, ProgramState::Idle);
+    }
+
+    #[tokio::test]
+    async fn answers_da1_and_cursor_queries_while_a_window_is_attached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().to_string());
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"
+stty -echo raw
+sleep 0.4
+printf '\033[c'
+da1=$(dd bs=1 count=7 2>/dev/null || true)
+printf '\033[6n'
+pos=$(dd bs=1 count=6 2>/dev/null || true)
+case "$da1$pos" in
+  *"[?62;c"*"[1;1R"*) printf 'ATTACHED_QUERIES_OK\n' ;;
+  *) printf 'ATTACHED_QUERIES_BAD\n' ;;
+esac
+"#
+            .to_owned(),
+        ];
+
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        // A window is attached, and it answers nothing (hidden, throttled or fallen behind).
+        pane.inc_attached();
+        let mut rx = pane.subscribe();
+        let mut exited = false;
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        while !exited {
+            tokio::select! {
+                _ = &mut deadline => break,
+                evt = rx.recv() => {
+                    if let Ok(PaneEvent::Exited { .. }) = evt {
+                        exited = true;
+                    }
+                }
+            }
+        }
+
+        let replay = pane.replay_since(None);
+        let text = String::from_utf8_lossy(&replay.bytes);
+        pane.kill();
+        assert!(
+            exited,
+            "the program is still waiting for a terminal reply nobody sent; output={text:?}"
+        );
+        assert!(text.contains("ATTACHED_QUERIES_OK"), "unexpected output: {text:?}");
     }
 }

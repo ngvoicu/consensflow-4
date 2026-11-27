@@ -65,6 +65,12 @@ pub enum HostRequest {
         #[ts(type = "number | null")]
         ttl_ms: Option<u64>,
     },
+    /// Extends a held lease from now, by `ttl_ms` or by the time it was granted for.
+    DesktopLeaseRenew {
+        lease_id: String,
+        #[ts(type = "number | null")]
+        ttl_ms: Option<u64>,
+    },
     DesktopLeaseRelease {
         lease_id: String,
     },
@@ -126,6 +132,16 @@ pub enum HostEvent {
     PaneExited {
         pane_id: String,
         exit_code: Option<i32>,
+    },
+    /// Sent to a client that fell behind the pane's live output. `data_base64` is everything
+    /// after the last byte that client was sent; when `truncated`, some output in between is
+    /// gone from the scrollback, so the client resets its terminal before writing this.
+    PaneResync {
+        pane_id: String,
+        #[ts(type = "number")]
+        seq: u64,
+        data_base64: String,
+        truncated: bool,
     },
     DesktopLeaseChanged {
         snapshot: DesktopLeaseSnapshot,
