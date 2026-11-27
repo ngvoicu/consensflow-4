@@ -13,7 +13,7 @@ Run on 2026-11-27 on macOS 27.0.1 with Pi 1.6.0. Tags: **[live]** seen in these 
 
 ## The run [live]
 
-`scripts/demo-step3.sh`, both seats on `openai/gpt-5.6-luna`, `--no-session --thinking low` as the person's own arguments. Run three times; the last run:
+`scripts/demo-step3.sh`, both seats on `openai/gpt-5.6-luna`, `--no-session --thinking low` as the person's own arguments. Run four times; the third run:
 
 ```
 The project's history:
@@ -36,7 +36,7 @@ The Chief's terminal at the end:
 
 - The line "Read your board inbox with cf4 inbox." went in through Pi's own door; no key was typed into either terminal.
 - Both seats used the board's MCP tools (`cf-board/inbox_read`, `task_finish`, `task_diff`, `task_accept`); in the first run the Chief used the `cf4` command for the same steps.
-- The Chief told the person the outcome in its own terminal in two runs, and with a board message in one.
+- The Chief told the person the outcome in its own terminal in three runs, and with a board message in one.
 - The person's own Pi extensions stayed loaded beside the door (`cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access`).
 - Afterwards: no Pi process left, the copy gone, Pi's saved trust decisions and session folders unchanged in number.
 - In the second run the Chief was offered a worker's tool (`task_finish`), called it, and was refused. Each seat's MCP server now offers its own role's tools only.
@@ -84,7 +84,7 @@ The accept rule is a rule between agents, not a lock: a call that shows no seat'
 
 ## Cost
 
-Twelve real turns on `openai/gpt-5.6-luna` through the owner's ChatGPT login: the worker alone once, the demo three times (the Chief twice and the worker once each time), the live test once, and the worker in the project with its own Pi files once. Pi counted them against the plan, about one cent at list price. One more start was refused before any token was used (the wrong model name). Pi names the login's provider `openai`; that it is the route the 13 November study calls clear for a person is [inf], not checked. The demo's Chief-and-worker runs went beyond the step-2 go-ahead for small live tests; they ran in scratch folders under `/tmp`.
+Fifteen real turns on `openai/gpt-5.6-luna` through the owner's ChatGPT login: the worker alone once, the demo four times (the Chief twice and the worker once each time), the live test once, and the worker in the project with its own Pi files once. Pi counted them against the plan, between one and two cents at list price. One more start was refused before any token was used (the wrong model name). Pi names the login's provider `openai`; that it is the route the 13 November study calls clear for a person is [inf], not checked. The demo's Chief-and-worker runs went beyond the step-2 go-ahead for small live tests; they ran in scratch folders under `/tmp`.
 
 ## Files
 
