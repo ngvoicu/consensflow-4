@@ -503,13 +503,15 @@ esac
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
         let cfg = PaneConfig::new("/usr/bin/env", dir.to_string_lossy());
         let pane = PaneHandle::spawn(cfg).unwrap();
+        // What the program printed is read a moment after it ends, not at the same instant.
+        let mut printed = String::new();
         for _ in 0..100 {
-            if !pane.snapshot().alive {
+            printed = String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
+            if !pane.snapshot().alive && printed.contains("PWD=") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let printed = String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
         let pwd: Vec<&str> = printed
             .lines()
             .filter_map(|line| line.trim_end().strip_prefix("PWD="))
