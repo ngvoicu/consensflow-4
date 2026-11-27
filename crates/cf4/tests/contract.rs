@@ -293,9 +293,10 @@ impl Drop for Scene {
         let quiet = |args: &[&str]| {
             let _ = Program::new("git").args(args.iter().copied()).cwd(&repo).output();
         };
+        // Only what this scene made: its two worktrees by their own paths, and the two
+        // branches it checked were not there before it began.
         quiet(&["worktree", "remove", "--force", &copy.to_string_lossy()]);
         quiet(&["worktree", "remove", "--force", &self.project.to_string_lossy()]);
-        quiet(&["worktree", "prune"]);
         quiet(&["branch", "-D", "cf4/T-1"]);
         quiet(&["branch", "-D", &branch]);
     }
@@ -338,6 +339,16 @@ impl Scene {
             }
             Some(repo) => {
                 let branch = format!("cf4-live-{}", std::process::id());
+                // The scene makes these two branches in the borrowed repository and deletes
+                // them at its end. One that is there already is somebody's, and is left alone.
+                for name in ["cf4/T-1", branch.as_str()] {
+                    let there = Program::new("git")
+                        .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{name}")])
+                        .cwd(repo)
+                        .output()
+                        .is_ok_and(|done| done.success());
+                    assert!(!there, "{} already has a branch {name}; this test would use and delete it", repo.display());
+                }
                 let at = project.to_string_lossy().into_owned();
                 git(repo, &["worktree", "add", "-q", "-b", &branch, &at, "HEAD"]);
                 borrowed = Some((repo.to_path_buf(), branch));

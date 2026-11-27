@@ -37,6 +37,14 @@ echo "Building..."
 (cd "$ROOT" && cargo build -q)
 
 if [ "$HARNESS" = claude ]; then
+    # This run makes two branches in this repository and deletes them at its end. One that
+    # is there already is yours, and is left alone.
+    for name in cf4/T-1 "$BRANCH"; do
+        if git -C "$ROOT" rev-parse -q --verify "refs/heads/$name" >/dev/null; then
+            echo "This repository already has a branch $name; the demo would use and delete it." >&2
+            exit 2
+        fi
+    done
     git -C "$ROOT" worktree add -q -b "$BRANCH" "$DEMO/project" HEAD
     cd "$DEMO/project"
 else
@@ -61,7 +69,6 @@ finish() {
         cd "$ROOT"
         git worktree remove --force "$DEMO/home/copies/project/T-1" 2>/dev/null || true
         git worktree remove --force "$DEMO/project" 2>/dev/null || true
-        git worktree prune
         git branch -q -D cf4/T-1 2>/dev/null || true
         git branch -q -D "$BRANCH" 2>/dev/null || true
     fi
