@@ -130,6 +130,10 @@ impl PaneHandle {
         let mut cmd = CommandBuilder::new(&config.program);
         cmd.args(&config.args);
         cmd.cwd(&config.cwd);
+        // As a shell would: the program is told the folder it is started in. Left as the
+        // host's own, PWD names wherever the host was started, and a program that goes by it
+        // (`agy` does) takes that for its folder.
+        cmd.env("PWD", &config.cwd);
         cmd.env("TERM", "xterm-256color");
         // Strip inherited ConsensFlow 3 env vars so v4 panes never leak into a v3 board.
         for v3_key in [
@@ -489,6 +493,29 @@ esac
             .args(["-0", pid])
             .output()
             .is_ok_and(|done| done.success())
+    }
+
+    #[tokio::test]
+    async fn a_pane_is_told_its_own_folder_and_not_the_one_its_host_was_started_in() {
+        // `agy` takes PWD for the folder it is in, and compares the folder it was told to
+        // trust with that. The host's own PWD names wherever the host was started.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let cfg = PaneConfig::new("/usr/bin/env", dir.to_string_lossy());
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        for _ in 0..100 {
+            if !pane.snapshot().alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let printed = String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
+        let pwd: Vec<&str> = printed
+            .lines()
+            .filter_map(|line| line.trim_end().strip_prefix("PWD="))
+            .collect();
+        // Only this one variable is shown when it fails: the rest is the runner's own.
+        assert_eq!(pwd, [dir.to_string_lossy()]);
     }
 
     #[tokio::test]

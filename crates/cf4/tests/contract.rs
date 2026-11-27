@@ -1069,7 +1069,7 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
     briefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     briefed.wait_task("T-1", TaskState::Done);
     let first = briefed.out("first.txt");
-    assert!(first.starts_with("m-1 · task from you · T-1"), "{first}");
+    assert!(first.starts_with("m-1 · task from the person · T-1"), "{first}");
 }
 
 #[test]

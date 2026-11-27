@@ -60,6 +60,10 @@ pub fn nudge_body(task: &str) -> String {
     )
 }
 
+/// Said to an agent under a note the person wrote to it.
+pub const FROM_THE_PERSON: &str = "The person you work for wrote this to you. Do what it asks \
+of you now. To tell the person something, run: cf4 say you \"<text>\".";
+
 /// What an agent can do about a message it has just read, when there is something to do.
 pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str) -> Option<String> {
     match (kind, task) {

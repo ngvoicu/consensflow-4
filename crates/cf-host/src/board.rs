@@ -794,7 +794,7 @@ impl BoardRuntime {
 
         let mut config = PaneConfig::new(
             program.to_string_lossy().into_owned(),
-            place.cwd.to_string_lossy().into_owned(),
+            cwd.to_string_lossy().into_owned(),
         );
         config.args = spec.args;
         config.env = spec.env;

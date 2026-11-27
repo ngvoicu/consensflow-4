@@ -114,7 +114,14 @@ pub fn board(view: &BoardView) -> String {
 }
 
 fn message(message: &MessageView) -> String {
-    let mut out = format!("{} · {} from {}", message.id, kind_word(message.kind), message.from);
+    // To the agent that reads it, "you" is the agent: the person is named.
+    let to_agent = message.to != PERSON;
+    let from = if to_agent && message.from == PERSON {
+        "the person"
+    } else {
+        message.from.as_str()
+    };
+    let mut out = format!("{} · {} from {from}", message.id, kind_word(message.kind));
     if let Some(task) = &message.task_id {
         let _ = write!(out, " · {task}");
     }
@@ -123,9 +130,11 @@ fn message(message: &MessageView) -> String {
     }
     let _ = write!(out, "\n{}\n", message.body);
     // What to do next is said to an agent; the person knows their own commands.
-    if message.to != PERSON {
+    if to_agent {
         if let Some(next) = guidance(message.kind, message.task_id.as_deref(), &message.id) {
             let _ = write!(out, "\n{next}\n");
+        } else if message.from == PERSON && message.kind == MessageKind::Note {
+            let _ = write!(out, "\n{}\n", cf_engine::text::FROM_THE_PERSON);
         }
     } else if message.kind == MessageKind::Question {
         let _ = write!(out, "\nAnswer with: cf4 answer {} \"<your answer>\"\n", message.id);
@@ -301,6 +310,32 @@ mod tests {
             brief: Some("You are a worker.\n".to_owned()),
         });
         assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
+    }
+
+    #[test]
+    fn what_the_person_wrote_to_an_agent_is_not_shown_to_it_as_from_you() {
+        // To the agent that reads it, "you" is the agent. A small model took a message
+        // "from you" for its own and did nothing with it.
+        let mut asked = note(MessageKind::Note, "chief", None);
+        asked.from = PERSON.to_owned();
+        asked.body = "Please add a hello file.".to_owned();
+        let text = reply(&BoardReply::Inbox {
+            messages: vec![asked.clone()],
+            brief: None,
+        });
+        assert!(text.starts_with("m-4 · note from the person\nPlease add a hello file.\n"), "{text}");
+        assert!(text.contains("The person you work for wrote this to you. Do what it asks"), "{text}");
+        assert!(text.contains("cf4 say you"), "{text}");
+
+        // The person reading their own board is still "you".
+        asked.from = "chief".to_owned();
+        asked.to = PERSON.to_owned();
+        let own = reply(&BoardReply::Inbox {
+            messages: vec![asked],
+            brief: None,
+        });
+        assert!(own.starts_with("m-4 · note from chief\n"), "{own}");
+        assert!(!own.contains("The person you work for"), "{own}");
     }
 
     #[test]
