@@ -234,11 +234,13 @@ impl WorktreeManager {
         let expected_head = git::rev_parse_head(project_dir)?;
         let copy_head = git::rev_parse_head(copy_path)?;
 
-        // 2b. Refuse a branch whose own commits hold a carried path. Those files were lent to
-        // the copy; they are private to the person and belong in no commit, whether or not
-        // they still sit in the project folder.
+        // 2b. Refuse work whose commits hold a carried path. Those files were lent to the
+        // copy; they are private to the person and belong in no commit, whether or not they
+        // still sit in the project folder. Every commit is looked at, not only the last tree:
+        // a commit that added one and a later commit that took it out again still bring it
+        // into the project's history.
         let committed: Vec<String> =
-            git::diff_tree_paths(copy_path, &record.base_commit, &copy_head)?
+            git::paths_in_commits(copy_path, &record.base_commit, &copy_head)?
                 .into_iter()
                 .filter(|path| carry::is_carried(path, &record.carried_paths))
                 .collect();
@@ -293,9 +295,17 @@ impl WorktreeManager {
             });
         }
 
-        // 6. Execute real merge via git itself.
+        // 6. Execute real merge via git itself, of the very commit that was checked. The
+        // task's branch is not asked: a worker may have left it for another branch or for no
+        // branch, and then the branch's name no longer means the work.
         let merge_msg = format!("Merge {} ({}: {task_title})", record.branch, record.task_id);
-        let merged_commit = git::merge_branch_no_ff(project_dir, &record.branch, &merge_msg)?;
+        let merged_commit = git::merge_commit_no_ff(project_dir, &copy_head, &merge_msg)?;
+        if !git::is_ancestor(project_dir, &copy_head, "HEAD") {
+            return Err(WorktreeError::Git {
+                cmd: format!("git merge --no-ff {copy_head}"),
+                stderr: "the merge ended and the work is not in the project".to_owned(),
+            });
+        }
         Ok(AcceptOutcome::Merged {
             merged_commit,
             committed_leftovers,
@@ -312,11 +322,14 @@ impl WorktreeManager {
             return Ok(RemoveOutcome::Removed);
         }
 
-        if !git::is_ancestor(project_dir, &record.branch, "HEAD") {
+        // What the copy has checked out now, on whatever branch or none: a commit made after
+        // the merge, or on a branch of the worker's own, lives in this copy alone.
+        let copy_head = git::rev_parse_head(copy_path)?;
+        if !git::is_ancestor(project_dir, &copy_head, "HEAD") {
             return Ok(RemoveOutcome::Kept {
                 explanation: format!(
-                    "branch {} is not yet merged into the project branch",
-                    record.branch
+                    "its last commit ({}) is not in the project's branch",
+                    copy_head.chars().take(10).collect::<String>()
                 ),
                 blocking_paths: Vec::new(),
             });
@@ -334,6 +347,16 @@ impl WorktreeManager {
                     "worktree has uncommitted changes or non-carried ignored files; kept for safety"
                         .to_owned(),
                 blocking_paths: dirty_or_ignored,
+            });
+        }
+
+        // A lent harness file that is new or changed in the copy exists nowhere else.
+        let changed = carry::changed_since_lent(project_dir, copy_path, &record.carried_paths)?;
+        if !changed.is_empty() {
+            return Ok(RemoveOutcome::Kept {
+                explanation: "files lent to the copy are new or changed there; kept for safety"
+                    .to_owned(),
+                blocking_paths: changed,
             });
         }
 
@@ -757,5 +780,153 @@ mod tests {
             other => panic!("expected Kept, got {other:?}"),
         }
         assert!(Path::new(&rec.path).join("report.artifact").is_file());
+    }
+
+    /// What the worker's own git does in a copy: its own name on its commits.
+    fn worker_git(copy: &Path, args: &[&str]) {
+        let mut all = vec!["-c", "user.name=Worker", "-c", "user.email=worker@example.com"];
+        all.extend(args);
+        git::run_git(copy, &all).unwrap();
+    }
+
+    #[test]
+    fn accept_merges_the_commit_it_checked_when_the_worker_left_the_tasks_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-20", None).unwrap();
+        let copy = Path::new(&rec.path);
+
+        // The worker made a branch of its own and committed there. The task's branch has
+        // nothing new on it.
+        worker_git(copy, &["switch", "-q", "-c", "feature"]);
+        fs::write(copy.join("work.txt"), "the work\n").unwrap();
+        worker_git(copy, &["add", "work.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "the work"]);
+        assert!(mgr.diff_worktree(&rec).unwrap().patch.contains("the work"));
+
+        // What the diff showed is what is merged.
+        assert!(matches!(
+            mgr.accept_copy(&repo, &rec, "work").unwrap(),
+            AcceptOutcome::Merged { .. }
+        ));
+        assert_eq!(
+            git::run_git_text(&repo, &["show", "HEAD:work.txt"]).unwrap(),
+            "the work"
+        );
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
+    }
+
+    #[test]
+    fn a_copy_whose_last_commit_is_not_in_the_project_is_never_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-21", None).unwrap();
+        let copy = Path::new(&rec.path);
+
+        // A detached head: the commit belongs to no branch at all.
+        worker_git(copy, &["checkout", "-q", "--detach"]);
+        fs::write(copy.join("work.txt"), "the work\n").unwrap();
+        worker_git(copy, &["add", "work.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "the work"]);
+        assert!(matches!(
+            mgr.accept_copy(&repo, &rec, "work").unwrap(),
+            AcceptOutcome::Merged { .. }
+        ));
+        assert_eq!(
+            git::run_git_text(&repo, &["show", "HEAD:work.txt"]).unwrap(),
+            "the work"
+        );
+
+        // The worker goes on after the merge. Only this copy holds that commit: removing the
+        // copy would lose it.
+        fs::write(copy.join("late.txt"), "after the merge\n").unwrap();
+        worker_git(copy, &["add", "late.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "late work"]);
+        match mgr.remove_copy(&repo, &rec).unwrap() {
+            RemoveOutcome::Kept { explanation, .. } => {
+                assert!(explanation.contains("not in the project"), "{explanation}");
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
+        assert!(copy.join("late.txt").is_file());
+    }
+
+    #[test]
+    fn accept_refuses_a_carried_file_that_one_commit_added_and_a_later_one_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "!.env.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "gitignore negation").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-22", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("feature.txt"), "work\n").unwrap();
+        worker_git(copy, &["add", "-A"]);
+        worker_git(copy, &["commit", "-q", "-m", "everything, the secret too"]);
+        // The worker notices and takes it out again. The last tree no longer has it; the
+        // commit before still does, and a merge would bring that commit into the project.
+        worker_git(copy, &["rm", "-q", "--cached", ".env.local"]);
+        worker_git(copy, &["commit", "-q", "-m", "take the secret out"]);
+        assert!(!git::is_tracked(copy, ".env.local"));
+
+        let head = git::rev_parse_head(&repo).unwrap();
+        match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
+            AcceptOutcome::CarriedPathsCommitted { paths, .. } => {
+                assert_eq!(paths, vec![".env.local".to_owned()]);
+            }
+            other => panic!("expected CarriedPathsCommitted, got {other:?}"),
+        }
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), head);
+    }
+
+    #[test]
+    fn removal_keeps_a_copy_whose_lent_folder_holds_something_new_or_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // A harness folder of the person's own, in no commit: lent to the copy whole.
+        fs::create_dir_all(repo.join(".pi")).unwrap();
+        fs::write(repo.join(".pi/settings.json"), "{}\n").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-23", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert!(copy.join(".pi/settings.json").is_file());
+        fs::write(copy.join("code.txt"), "done\n").unwrap();
+        assert!(matches!(
+            mgr.accept_copy(&repo, &rec, "code").unwrap(),
+            AcceptOutcome::Merged { .. }
+        ));
+
+        // Untouched, the lent folder goes with the copy.
+        // Something new in it, or something changed, exists nowhere else.
+        fs::write(copy.join(".pi/notes.md"), "what I learned\n").unwrap();
+        fs::write(copy.join(".pi/settings.json"), "{\"changed\":true}\n").unwrap();
+        match mgr.remove_copy(&repo, &rec).unwrap() {
+            RemoveOutcome::Kept { blocking_paths, .. } => {
+                assert_eq!(blocking_paths, [".pi/notes.md", ".pi/settings.json"]);
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
+        assert!(copy.join(".pi/notes.md").is_file());
+
+        // Put back as it was lent, it is removed.
+        fs::remove_file(copy.join(".pi/notes.md")).unwrap();
+        fs::write(copy.join(".pi/settings.json"), "{}\n").unwrap();
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
     }
 }

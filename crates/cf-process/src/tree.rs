@@ -87,6 +87,35 @@ fn members(all: &[Listed], root: u32, me: u32) -> Vec<Listed> {
         .collect()
 }
 
+/// The tree to end for a pane whose program was `root`, started at `started`. A process with
+/// that number and another start time is someone else's: the pane's program has ended and the
+/// system has given its number away. Nothing is the pane's to end then.
+fn tree_of(all: &[Listed], root: u32, started: &str, me: u32) -> Vec<Listed> {
+    if !all.iter().any(|p| p.pid == root && p.started == started) {
+        return Vec::new();
+    }
+    members(all, root, me)
+}
+
+/// When the process `pid` started, as the system prints it, for [`end`] to know it by later.
+#[cfg(unix)]
+pub fn started_at(pid: u32) -> Option<String> {
+    let done = Program::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let started = String::from_utf8_lossy(&done.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!started.is_empty()).then_some(started)
+}
+
+#[cfg(not(unix))]
+pub fn started_at(_pid: u32) -> Option<String> {
+    None
+}
+
 #[cfg(unix)]
 fn signal(name: &str, pids: &[u32]) {
     if pids.is_empty() {
@@ -100,14 +129,15 @@ fn signal(name: &str, pids: &[u32]) {
 
 /// Asks every process under `root` to end, `root` included, and ends without asking whichever
 /// is still there after a moment. Returns at once; the handle is done when the tree is gone.
-/// `root` must be a process this program started.
+/// `root` must be a process this program started, and `started` what [`started_at`] said of it
+/// then: a number that has since passed to another process is left alone.
 #[cfg(unix)]
-pub fn end(root: u32) -> Option<JoinHandle<()>> {
+pub fn end(root: u32, started: &str) -> Option<JoinHandle<()>> {
     let me = std::process::id();
     if root <= 1 || root == me {
         return None;
     }
-    let tree = members(&listed(), root, me);
+    let tree = tree_of(&listed(), root, started, me);
     if tree.is_empty() {
         return None;
     }
@@ -129,7 +159,7 @@ pub fn end(root: u32) -> Option<JoinHandle<()>> {
 
 /// Ending a tree on Windows is done with a Job Object, which this crate does not have yet.
 #[cfg(not(unix))]
-pub fn end(_root: u32) -> Option<JoinHandle<()>> {
+pub fn end(_root: u32, _started: &str) -> Option<JoinHandle<()>> {
     None
 }
 
@@ -182,5 +212,17 @@ mod tests {
         assert!(members(&all(), 999, 100).is_empty());
         // The program that asks is never a member, even when it sits inside the tree.
         assert_eq!(pids(&members(&all(), 100, 300)), [100, 200, 201, 202, 203]);
+    }
+
+    #[test]
+    fn a_pid_that_has_passed_to_another_program_is_not_the_panes_tree() {
+        // The pane's program was 200, started at 10:00:01, and is still that process.
+        assert_eq!(
+            pids(&tree_of(&all(), 200, "Fri Nov 27 10:00:01 2026", 100)),
+            [200, 201, 202, 203]
+        );
+        // The pane's program ended long ago and the system gave its number to something
+        // else, which has children of its own. None of that is the pane's to end.
+        assert!(tree_of(&all(), 200, "Thu Nov 26 08:00:00 2026", 100).is_empty());
     }
 }

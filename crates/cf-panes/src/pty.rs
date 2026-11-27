@@ -111,6 +111,9 @@ pub struct PaneHandle {
     killer: Arc<Mutex<Option<Box<dyn portable_pty::ChildKiller + Send + Sync>>>>,
     /// The program's process, for ending everything it started when the pane is closed.
     child_pid: Option<u32>,
+    /// When that program started: with its number it names one process, so a number the
+    /// system has since given away is never signalled.
+    child_started: Option<String>,
     /// Done when everything the program started is gone.
     tree_end: Mutex<Option<thread::JoinHandle<()>>>,
     attached_clients: Arc<AtomicUsize>,
@@ -279,6 +282,7 @@ impl PaneHandle {
             master: Arc::new(Mutex::new(pair.master)),
             writer,
             killer: Arc::new(Mutex::new(Some(killer))),
+            child_started: child_pid.and_then(cf_process::tree::started_at),
             child_pid,
             tree_end: Mutex::new(None),
             attached_clients,
@@ -398,7 +402,10 @@ impl PaneHandle {
         }
         // The tree is read while the program still lives; once it is gone, what it started
         // can no longer be found under it.
-        let ending = self.child_pid.and_then(cf_process::tree::end);
+        let ending = match (self.child_pid, &self.child_started) {
+            (Some(pid), Some(started)) => cf_process::tree::end(pid, started),
+            _ => None,
+        };
         if let Ok(mut slot) = self.tree_end.lock() {
             *slot = ending;
         }

@@ -722,7 +722,10 @@ fn a_task_that_conflicts_with_the_project_is_not_merged_and_changes_nothing() {
     git(&scene.project, &["commit", "-q", "-m", "the project's own shared.txt"]);
     let head = git(&scene.project, &["rev-parse", "HEAD"]);
 
-    let refused = scene.cf4(&["task", "accept", "T-1"]);
+    // A refusal is a failure to whoever ran the command: a script must not go on as if the
+    // work were in.
+    let (ok, said, refused) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok, "{said}");
     assert!(refused.contains("T-1 was not merged: it conflicts with the project in shared.txt"), "{refused}");
     assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(&scene.project, &["status", "--porcelain"]), "");
@@ -1125,4 +1128,76 @@ fn a_typed_line_whose_enter_was_not_taken_gets_its_enter_again_and_not_the_line(
     // The board's line once, then Enter alone: the line is not typed on top of itself.
     let lines = std::fs::read_to_string(scene.root.join("w1.steps.lines")).unwrap();
     assert_eq!(lines, "[Read your board inbox with cf4 inbox.]\n[]\n");
+}
+
+#[test]
+fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        // The work, and something left running that answers a request to end by writing one
+        // more file, a moment later, as a program saving its state on the way out does.
+        &["cf4 inbox > /dev/null; echo hi > hello.txt; \
+           (trap 'sleep 0.3; echo saved > late.txt' TERM; trap '' HUP; while :; do sleep 0.05; done) > /dev/null 2>&1 & \
+           cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+    // The copy was looked at only once everything in it had ended. What was written on the
+    // way out is still there, and the copy is kept for it.
+    let copy = scene.root.join("copies/demo/T-1");
+    assert_eq!(std::fs::read_to_string(copy.join("late.txt")).unwrap_or_default(), "saved\n");
+    assert!(merged.contains("Its copy was kept"), "{merged}");
+    assert!(merged.contains("late.txt"), "{merged}");
+}
+
+#[test]
+fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
+    let scene = Scene::new(Door::TypedLine);
+    // The project lets a secret file through its own ignore rules and names it to be lent.
+    // The file itself does not exist yet when the task is given.
+    std::fs::write(scene.project.join(".gitignore"), "!.env.local\n").unwrap();
+    std::fs::write(scene.project.join(".worktreeinclude"), ".env.local\n").unwrap();
+    git(&scene.project, &["add", ".gitignore", ".worktreeinclude"]);
+    git(&scene.project, &["commit", "-q", "-m", "ignore rules"]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && kill -9 $PPID",
+            // What a careless worker does: everything in the folder goes into its commit.
+            "cf4 inbox > /dev/null; echo work > feature.txt; git add -A; \
+             git -c user.name=W -c user.email=w@example.com commit -q -m everything; \
+             cf4 task finish done",
+        ],
+    );
+    scene.cf4(&["task", "new", "A feature", "--brief", "Write feature.txt.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the worker's harness to be gone", || {
+        scene.board().seats.iter().any(|seat| seat.name == "w1" && !seat.running)
+    });
+
+    // The copy's folder is gone, and the person has made the secret file since.
+    let copy = scene.root.join("copies/demo/T-1");
+    git(&scene.project, &["worktree", "remove", "--force", &copy.to_string_lossy()]);
+    std::fs::write(scene.project.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+
+    // The next message starts the worker again: its copy is made again, and the secret is
+    // lent to it this time.
+    scene.cf4(&["say", "w1", "Go on."]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(copy.join(".env.local").is_file());
+
+    // The worker committed it, and the person has since taken the file out of the project,
+    // so nothing there stands in the merge's way. The board still knows it was only lent.
+    std::fs::remove_file(scene.project.join(".env.local")).unwrap();
+    let (ok, said, refused) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok, "{said}");
+    assert!(refused.contains("only lent to the copy: .env.local"), "{refused}");
+    assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
 }

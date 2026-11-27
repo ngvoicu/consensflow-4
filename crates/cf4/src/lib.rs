@@ -82,6 +82,17 @@ impl Line {
     }
 }
 
+/// Whether a reply says the board did not do what was asked: an accept that merged nothing.
+/// It is a failure to whoever asked, so that no script and no agent goes on as if the work
+/// were in the project.
+fn not_done(reply: &BoardReply) -> bool {
+    matches!(
+        reply,
+        BoardReply::Accept { outcome, .. }
+            if !matches!(outcome, cf_proto::AcceptOutcome::Merged { .. })
+    )
+}
+
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
     invocation
         .socket
@@ -183,9 +194,13 @@ pub fn run(
                     .map(|_| cf_engine::text::role_brief(chief)),
             };
             mcp::serve_as(input, out, &served, &mut |call, session| {
-                runtime
-                    .block_on(line.call_from(call, session))
-                    .map(|reply| render::reply(&reply))
+                let reply = runtime.block_on(line.call_from(call, session))?;
+                let text = render::reply(&reply);
+                if not_done(&reply) {
+                    Err(text)
+                } else {
+                    Ok(text)
+                }
             })
         }
         Command::HostStop => match runtime.block_on(line.client.request(HostRequest::Shutdown)) {
@@ -209,6 +224,10 @@ pub fn run(
             }
         },
         Command::Call(ref call) => match runtime.block_on(line.call(call.clone())) {
+            Ok(reply) if not_done(&reply) => {
+                let _ = write!(err, "{}", show(&reply));
+                1
+            }
             Ok(reply) => {
                 let _ = write!(out, "{}", show(&reply));
                 0

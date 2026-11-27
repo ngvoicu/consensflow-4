@@ -300,22 +300,56 @@ pub fn commit_staged(dir: &Path, message: &str) -> Result<(), WorktreeError> {
     }
 }
 
-pub fn merge_branch_no_ff(
+/// Every path that any commit after `base`, up to `head`, added, changed or removed. A file
+/// that one commit added and a later one removed is in no tree at either end, and is named
+/// here: the commit that added it is still part of the history.
+pub fn paths_in_commits(
     repo_dir: &Path,
-    branch: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<String>, WorktreeError> {
+    let range = format!("{base}..{head}");
+    let raw = run_git(
+        repo_dir,
+        &["log", "-m", "--pretty=format:", "--name-only", "-z", &range],
+    )?;
+    let mut paths: Vec<String> = raw
+        .split(|&b| b == 0 || b == b'\n')
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Merges one commit, named by its id, into what `repo_dir` has checked out. The commit that
+/// was checked is the commit that is merged: a branch's name can come to mean another commit
+/// between the check and the merge.
+///
+/// Git's `--no-overwrite-ignore` is not passed: it stops a fast-forward only. A real merge
+/// writes over an ignored file all the same (seen on git 2.56.1), so the check made just
+/// before this call is the guard for such a file.
+pub fn merge_commit_no_ff(
+    repo_dir: &Path,
+    commit: &str,
     message: &str,
 ) -> Result<String, WorktreeError> {
-    if git(repo_dir, &["merge", "--no-ff", "-m", message, branch])?.success() {
+    let merge = ["merge", "--no-ff", "-m", message, commit];
+    if git(repo_dir, &merge)?.success() {
         return rev_parse_head(repo_dir);
     }
+    // Nothing is left half merged before the second try, or after it fails.
+    let _ = git(repo_dir, &["merge", "--abort"]);
     let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
-    args.extend(["merge", "--no-ff", "-m", message, branch]);
+    args.extend(merge);
     let retry = git(repo_dir, &args)?;
     if retry.success() {
         rev_parse_head(repo_dir)
     } else {
+        let _ = git(repo_dir, &["merge", "--abort"]);
         Err(WorktreeError::Git {
-            cmd: format!("git merge --no-ff {branch}"),
+            cmd: format!("git merge --no-ff {commit}"),
             stderr: said(&retry.stderr),
         })
     }

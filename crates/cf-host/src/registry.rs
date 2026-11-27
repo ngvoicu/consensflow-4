@@ -74,6 +74,24 @@ impl PaneRegistry {
         }
     }
 
+    /// Closes a pane and comes back only when everything its program started is gone: for
+    /// whoever is about to remove the folder those programs worked in.
+    pub fn kill_and_wait(&self, pane_id: &str) -> bool {
+        let removed = self
+            .panes
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(pane_id));
+        match removed {
+            Some(pane) => {
+                pane.kill();
+                pane.wait_ended();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn kill_all(&self) {
         let all: Vec<Arc<PaneHandle>> = self
             .panes

@@ -148,8 +148,14 @@ fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView
             let short: String = merged_commit.chars().take(10).collect();
             let mut out = format!("{} is merged into the project ({short}).", task.id);
             match copy {
-                Some(RemoveOutcome::Kept { explanation, .. }) => {
+                Some(RemoveOutcome::Kept {
+                    explanation,
+                    blocking_paths,
+                }) => {
                     let _ = write!(out, " Its copy was kept: {explanation}");
+                    if !blocking_paths.is_empty() {
+                        let _ = write!(out, " ({})", blocking_paths.join(", "));
+                    }
                 }
                 Some(RemoveOutcome::Removed) | None => out.push_str(" Its copy is removed."),
             }
@@ -159,18 +165,22 @@ fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView
         AcceptOutcome::Conflict {
             conflicting_paths, ..
         } => format!(
-            "{id} was not merged: it conflicts with the project in {paths}. Nothing was changed. \
+            "{id} was not merged: it conflicts with the project in {paths}. Nothing in the \
+             project was changed. \
              Send it back with: cf4 task rework {id} \"<what to change>\"\n",
             id = task.id,
             paths = conflicting_paths.join(", ")
         ),
         AcceptOutcome::BlockedByMainFiles { message, .. }
         | AcceptOutcome::CarriedPathsCommitted { message, .. } => {
-            format!("{} was not merged: {message}. Nothing was changed.\n", task.id)
+            format!(
+                "{} was not merged: {message}. Nothing in the project was changed.\n",
+                task.id
+            )
         }
         AcceptOutcome::HeadMoved { .. } => format!(
-            "{} was not merged: the project changed while it was being merged. Nothing was \
-             changed; try again.\n",
+            "{} was not merged: the project changed while it was being merged. Nothing in the \
+             project was changed; try again.\n",
             task.id
         ),
     }

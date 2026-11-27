@@ -460,7 +460,9 @@ impl BoardRuntime {
                 task: self.board.task_view(&task)?,
             });
         }
-        // The work is in the project: the seat's pane lived in the copy, and both go.
+        // The work is in the project: the seat's pane lived in the copy, and both go. The
+        // copy is looked at only once everything the pane started has ended: a program on
+        // its way out may still write there, and what it writes must be seen, not lost.
         if let Some(seat_id) = task.assignee {
             self.end_pane(seat_id);
         }
@@ -495,13 +497,14 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
+    /// Ends a seat's pane and comes back only when everything it started is gone.
     fn end_pane(&self, seat_id: i64) {
         let live = self
             .slots()
             .get_mut(&seat_id)
             .and_then(|slot| slot.live.take());
         if let Some(live) = live {
-            self.panes.kill(&live.pane_id);
+            self.panes.kill_and_wait(&live.pane_id);
         }
     }
 
@@ -680,15 +683,28 @@ impl BoardRuntime {
             .open_task_of(seat.id)
             .map_err(|e| e.to_string())?
             .ok_or("it holds no task")?;
-        let copy = ledger
+        let mut copy = ledger
             .copy_of(task.id)
             .map_err(|e| e.to_string())?
             .ok_or("its task has no copy")?;
         let worktrees = self.worktrees(project);
         if !Path::new(&copy.path).exists() {
-            worktrees
+            let lent_now = worktrees
                 .recreate_copy(Path::new(&project.dir), &copy)
                 .map_err(|e| format!("its copy could not be made again: {e}"))?;
+            // What was lent this time is written down with what was lent before: accept and
+            // the diff leave lent files out only if the board knows which they are.
+            let before = copy.carried_paths.len();
+            for path in lent_now {
+                if !copy.carried_paths.contains(&path) {
+                    copy.carried_paths.push(path);
+                }
+            }
+            if copy.carried_paths.len() != before {
+                ledger
+                    .copy_put(task.id, &copy)
+                    .map_err(|e| format!("its copy could not be written down: {e}"))?;
+            }
         }
         Ok(Place {
             cwd: PathBuf::from(&copy.path),

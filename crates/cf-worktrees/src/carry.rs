@@ -219,6 +219,56 @@ pub fn users_global_excludes(env: &Env, project_dir: &Path) -> Option<PathBuf> {
     default.is_file().then_some(default)
 }
 
+/// What in a copy's lent harness files is new, or is no longer as the project has it. Those
+/// exist nowhere else, and would go with the copy.
+///
+/// Only the harness's own files are looked at (rules, settings, notes: what an agent or the
+/// person writes by hand). What the person listed in `.worktreeinclude` (dependency and build
+/// folders, environment files) is lent to be used and changed, and goes with the copy.
+pub fn changed_since_lent(
+    project_dir: &Path,
+    worktree_dir: &Path,
+    carried_paths: &[String],
+) -> Result<Vec<String>, WorktreeError> {
+    let harness_paths: Vec<String> = DEFAULT_HARNESS_PATHS.iter().map(|&p| p.to_owned()).collect();
+    let mut changed = Vec::new();
+    for rel in carried_paths {
+        let norm = normalize_rel(rel)?;
+        if is_carried(&norm, &harness_paths) {
+            collect_changed(project_dir, worktree_dir, Path::new(&norm), &mut changed)?;
+        }
+    }
+    changed.sort();
+    changed.dedup();
+    Ok(changed)
+}
+
+fn collect_changed(
+    project_dir: &Path,
+    worktree_dir: &Path,
+    rel: &Path,
+    changed: &mut Vec<String>,
+) -> Result<(), WorktreeError> {
+    let in_copy = worktree_dir.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&in_copy) else {
+        // Gone from the copy: nothing there to lose.
+        return Ok(());
+    };
+    if meta.is_dir() {
+        for entry in fs::read_dir(&in_copy)? {
+            collect_changed(project_dir, worktree_dir, &rel.join(entry?.file_name()), changed)?;
+        }
+        return Ok(());
+    }
+    let lent = project_dir.join(rel);
+    let same = fs::metadata(&lent).is_ok_and(|orig| orig.len() == meta.len())
+        && fs::read(&lent).is_ok_and(|orig| fs::read(&in_copy).is_ok_and(|now| now == orig));
+    if !same {
+        changed.push(rel.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(())
+}
+
 pub fn remove_carried_paths(
     worktree_dir: &Path,
     carried_paths: &[String],
