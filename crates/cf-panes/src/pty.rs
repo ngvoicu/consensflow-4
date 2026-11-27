@@ -295,6 +295,11 @@ impl PaneHandle {
         &self.pane_id
     }
 
+    /// The pane's own program, as the system knows it: its number and when it started.
+    pub fn program(&self) -> Option<(u32, String)> {
+        Some((self.child_pid?, self.child_started.clone()?))
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<PaneEvent> {
         self.events.subscribe()
     }

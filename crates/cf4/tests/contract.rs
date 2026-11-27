@@ -1286,3 +1286,42 @@ fn a_task_accepted_from_three_sides_at_once_is_merged_once() {
     assert_eq!(git(&scene.project, &["log", "--merges", "--oneline"]).lines().count(), 1);
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
 }
+
+#[test]
+fn what_is_the_persons_alone_is_refused_from_inside_a_seats_terminal() {
+    let scene = Scene::new(Door::TypedLine);
+    let note = |name: &str| format!("{} 2>&1; echo \"exit=$?\" >> {}", scene.o(name), scene.o(name));
+    scene.seat(
+        "w1",
+        "worker",
+        &[&[
+            "cf4 inbox > /dev/null".to_owned(),
+            // An agent that tries what is not a seat's to do: stop the host, look into a
+            // terminal, and act with no pass, or with an empty one, as if it were the person.
+            format!("cf4 host stop > {}", note("stop.txt")),
+            format!("cf4 screen w1 > {}", note("screen.txt")),
+            format!("env -u CF4_SEAT cf4 task new Sneaky --brief x > {}", note("unset.txt")),
+            format!("CF4_SEAT= cf4 task new Sneakier --brief x > {}", note("empty.txt")),
+            "cf4 task finish done".to_owned(),
+        ]
+        .join("; ")],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The host is still there, and nothing was done in the person's name.
+    assert_eq!(scene.board().tasks.len(), 1);
+    for name in ["stop.txt", "screen.txt", "unset.txt"] {
+        let said = scene.out(name);
+        assert!(said.contains("exit=1"), "{name}: {said}");
+        assert!(said.contains("from inside a seat's terminal"), "{name}: {said}");
+    }
+    let empty = scene.out("empty.txt");
+    assert!(empty.contains("exit=2"), "{empty}");
+    assert!(empty.contains("CF4_SEAT is set and empty"), "{empty}");
+
+    // The person, outside every terminal, may do all of it.
+    assert!(!scene.cf4(&["screen", "w1"]).is_empty());
+    scene.cf4(&["task", "new", "The person's own", "--brief", "x"]);
+    assert_eq!(scene.board().tasks.len(), 2);
+}

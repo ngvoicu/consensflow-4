@@ -14,9 +14,9 @@ const FLAGS: &[Flag] = &[
         why: "the board's MCP server, beside the person's own",
     },
     Flag {
-        flag: "--allowedTools mcp__cf-board,Bash(cf4 *)",
-        why: "the board's own tools and its cf4 command run without a question each time; \
-              everything else asks as the person has set it",
+        flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
+        why: "the board's own tools, and the cf4 commands a seat has, run without a question \
+              each time; everything else asks as the person has set it",
     },
     Flag {
         flag: "--append-system-prompt <the seat's role text>",
@@ -28,6 +28,9 @@ const FLAGS: &[Flag] = &[
         why: "only when the seat names a model",
     },
 ];
+
+/// The `cf4` commands a seat's agent runs, as Claude Code's allow rules name them.
+const SEAT_COMMANDS: &[&str] = &["inbox", "task *", "ask *", "answer *", "say *", "board"];
 
 pub struct Claude;
 
@@ -43,7 +46,12 @@ impl Harness for Claude {
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         let mut files = Vec::new();
-        let mut allowed = vec!["Bash(cf4 *)".to_owned()];
+        // The commands a seat has, one by one: `cf4 *` would also name what is the person's
+        // alone, such as stopping the host.
+        let mut allowed: Vec<String> = SEAT_COMMANDS
+            .iter()
+            .map(|command| format!("Bash(cf4 {command})"))
+            .collect();
         if let Some(mcp) = seat.mcp {
             let env: serde_json::Map<String, serde_json::Value> = mcp
                 .env
@@ -131,7 +139,8 @@ mod tests {
                 "--mcp-config",
                 "/launch/w1/mcp.json",
                 "--allowedTools",
-                "mcp__cf-board,Bash(cf4 *)",
+                "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),\
+                 Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
                 "You are a worker.",
                 "--model",
@@ -162,7 +171,13 @@ mod tests {
         assert_eq!(in_copy.args, in_project.args);
         assert_eq!(
             in_copy.args,
-            ["--allowedTools", "Bash(cf4 *)", "--append-system-prompt", "You are a worker."]
+            [
+                "--allowedTools",
+                "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),\
+                 Bash(cf4 say *),Bash(cf4 board)",
+                "--append-system-prompt",
+                "You are a worker."
+            ]
         );
         assert!(in_copy.files.is_empty());
         assert_eq!(in_copy.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });

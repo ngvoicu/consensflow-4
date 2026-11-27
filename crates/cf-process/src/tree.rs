@@ -97,6 +97,28 @@ fn tree_of(all: &[Listed], root: u32, started: &str, me: u32) -> Vec<Listed> {
     members(all, root, me)
 }
 
+/// Whether `pid` is inside one of the trees whose programs are `roots`, each given with when
+/// it started.
+fn under(all: &[Listed], pid: u32, roots: &[(u32, String)], me: u32) -> bool {
+    roots.iter().any(|(root, started)| {
+        tree_of(all, *root, started, me)
+            .iter()
+            .any(|member| member.pid == pid)
+    })
+}
+
+/// Whether the process `pid` was started, however far down, by one of `roots`: programs this
+/// one started, each with what [`started_at`] said of it.
+#[cfg(unix)]
+pub fn is_under(pid: u32, roots: &[(u32, String)]) -> bool {
+    under(&listed(), pid, roots, std::process::id())
+}
+
+#[cfg(not(unix))]
+pub fn is_under(_pid: u32, _roots: &[(u32, String)]) -> bool {
+    false
+}
+
 /// When the process `pid` started, as the system prints it, for [`end`] to know it by later.
 #[cfg(unix)]
 pub fn started_at(pid: u32) -> Option<String> {
@@ -212,6 +234,25 @@ mod tests {
         assert!(members(&all(), 999, 100).is_empty());
         // The program that asks is never a member, even when it sits inside the tree.
         assert_eq!(pids(&members(&all(), 100, 300)), [100, 200, 201, 202, 203]);
+    }
+
+    #[test]
+    fn a_process_is_known_to_be_inside_a_tree_or_outside_all_of_them() {
+        let panes = [
+            (200, "Fri Nov 27 10:00:01 2026".to_owned()),
+            (300, "Fri Nov 27 10:00:05 2026".to_owned()),
+        ];
+        // A command an agent ran, three levels down, and one whose own parent has ended.
+        assert!(under(&all(), 202, &panes, 100));
+        assert!(under(&all(), 203, &panes, 100));
+        assert!(under(&all(), 301, &panes, 100));
+        // The host itself, and a process that is under none of them.
+        assert!(!under(&all(), 100, &panes, 100));
+        assert!(!under(&all(), 1, &panes, 100));
+        assert!(!under(&all(), 999, &panes, 100));
+        // A pane whose program has ended, its number since given away, holds nobody.
+        let gone = [(200, "Thu Nov 26 08:00:00 2026".to_owned())];
+        assert!(!under(&all(), 201, &gone, 100));
     }
 
     #[test]

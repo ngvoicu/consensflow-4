@@ -205,6 +205,29 @@ impl HostServer {
     }
 }
 
+/// Whether a request is the person's alone: a board call that shows no seat's pass, anything
+/// done to a terminal, and stopping the host or another's use of the desktop.
+fn persons_alone(req: &HostRequest) -> bool {
+    match req {
+        HostRequest::Board { seat, .. } => seat.is_none(),
+        HostRequest::Hello { .. }
+        | HostRequest::Ping
+        | HostRequest::DesktopLeaseAcquire { .. }
+        | HostRequest::DesktopLeaseRenew { .. }
+        | HostRequest::DesktopLeaseRelease { .. }
+        | HostRequest::DesktopLeaseStatus => false,
+        HostRequest::PaneSpawn { .. }
+        | HostRequest::PaneList
+        | HostRequest::PaneAttach { .. }
+        | HostRequest::PaneDetach { .. }
+        | HostRequest::PaneInput { .. }
+        | HostRequest::PaneResize { .. }
+        | HostRequest::PaneKill { .. }
+        | HostRequest::DesktopLeaseForceStop
+        | HostRequest::Shutdown => true,
+    }
+}
+
 /// Sends one attached client a pane's live events. The pane never waits for a client: one that
 /// falls behind the live channel is brought up to date from the pane's scrollback and its
 /// status as it stands, and then follows the live events again.
@@ -294,6 +317,14 @@ async fn handle_client(
     board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
 ) {
+    // Who is on the other end, as the system says: an agent's commands are started under a
+    // pane's program, the person's are not.
+    let peer = stream
+        .peer_cred()
+        .ok()
+        .and_then(|cred| cred.pid())
+        .and_then(|pid| u32::try_from(pid).ok());
+    let mut from_a_pane: Option<bool> = None;
     let (read_half, mut write_half) = stream.into_split();
     let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(256);
 
@@ -363,6 +394,46 @@ async fn handle_client(
         let Ok(WireFrame::Request { id, req }) = serde_json::from_str::<WireFrame>(trimmed) else {
             continue;
         };
+
+        // What only the person may ask is refused when it comes from inside a seat's
+        // terminal: there, no pass means the agent lost its pass, not that it is the person.
+        if persons_alone(&req) {
+            let inside = match from_a_pane {
+                Some(known) => known,
+                None => {
+                    let programs = panes.programs();
+                    let found = match peer {
+                        Some(pid) if !programs.is_empty() => {
+                            tokio::task::spawn_blocking(move || {
+                                cf_process::tree::is_under(pid, &programs)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        }
+                        _ => false,
+                    };
+                    // A caller found inside stays inside; one found outside is asked again,
+                    // since a pane may have started since.
+                    if found {
+                        from_a_pane = Some(true);
+                    }
+                    found
+                }
+            };
+            if inside {
+                let res = HostResponse::Error {
+                    code: "not-allowed".to_owned(),
+                    message: "this was asked from inside a seat's terminal with no seat's pass \
+                              (CF4_SEAT); only the person may ask it, from outside the seats' \
+                              terminals"
+                        .to_owned(),
+                };
+                if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
 
         let response = match req {
             HostRequest::Hello {

@@ -123,6 +123,15 @@ pub fn run(
         let _ = write!(out, "{}", args::USAGE);
         return 0;
     }
+    if env.os("CF4_SEAT").is_some_and(|pass| pass.is_empty()) {
+        // An empty pass is no pass, and no pass is the person. An agent whose pass was
+        // emptied on the way (a subshell, a script) must not become the person by it.
+        let _ = writeln!(
+            err,
+            "cf4: CF4_SEAT is set and empty; the board cannot tell which seat this is"
+        );
+        return 2;
+    }
     let socket = match socket_of(&invocation, env) {
         Ok(socket) => socket,
         Err(why) => {
@@ -204,6 +213,10 @@ pub fn run(
             })
         }
         Command::HostStop => match runtime.block_on(line.client.request(HostRequest::Shutdown)) {
+            Ok(HostResponse::Error { message, .. }) => {
+                let _ = writeln!(err, "cf4: {message}");
+                1
+            }
             Ok(_) => {
                 let _ = writeln!(out, "The host is ending, with every terminal it ran.");
                 0
