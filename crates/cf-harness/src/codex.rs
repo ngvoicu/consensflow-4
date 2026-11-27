@@ -16,8 +16,8 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c check_for_update_on_startup=false",
-        why: "Codex's \"Update available\" chooser reports no status, and its default answer \
-              updates Codex; it is not shown for this launch",
+        why: "Codex's own setting for not looking for an update as it starts. Its \"Update \
+              available\" chooser reports no status, and its default answer updates Codex",
     },
     Flag {
         flag: "-c projects={\"<the copy>\"={trust_level=\"trusted\"}}",
