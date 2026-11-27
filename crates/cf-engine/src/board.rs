@@ -274,6 +274,18 @@ impl Board {
         to: &str,
         body: &str,
     ) -> Result<Message, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.say_as_one(caller, project, to, body))
+    }
+
+    fn say_as_one(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        to: &str,
+        body: &str,
+    ) -> Result<Message, BoardError> {
         let to = self.party_named(project, to)?;
         if let Caller::Seat(seat) = caller {
             let to_chief = match to {
@@ -308,6 +320,12 @@ impl Board {
 
     /// What the caller has not read, now read. Reading a task is what starts it.
     pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.inbox_as_one(caller, project))
+    }
+
+    fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         let now = self.now();
         let messages = match caller {
             Caller::Person => self.ledger.unread_for_person(project.id)?,
@@ -339,6 +357,12 @@ impl Board {
 
     /// A question from a seat: a worker's goes to the Chief, the Chief's to the person.
     pub fn ask(&self, caller: &Caller, question: &str) -> Result<Message, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.ask_as_one(caller, question))
+    }
+
+    fn ask_as_one(&self, caller: &Caller, question: &str) -> Result<Message, BoardError> {
         let Caller::Seat(seat) = caller else {
             return refused("ask is for a seat; to write to a seat, use: cf4 say <seat> <text>");
         };
@@ -372,6 +396,18 @@ impl Board {
 
     /// The answer to a question, from whoever it was put to (or from the person).
     pub fn answer(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        body: &str,
+    ) -> Result<Message, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.answer_as_one(caller, project, message_id, body))
+    }
+
+    fn answer_as_one(
         &self,
         caller: &Caller,
         project: &Project,
@@ -481,6 +517,18 @@ impl Board {
         seat: &Seat,
         copy: &WorktreeRecord,
     ) -> Result<Task, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.assigned_as_one(caller, task, seat, copy))
+    }
+
+    fn assigned_as_one(
+        &self,
+        caller: &Caller,
+        task: &Task,
+        seat: &Seat,
+        copy: &WorktreeRecord,
+    ) -> Result<Task, BoardError> {
         let now = self.now();
         self.ledger.copy_put(task.id, copy)?;
         self.ledger.task_set_assignee(task.id, Some(seat.id), now)?;
@@ -509,6 +557,17 @@ impl Board {
     /// A seat reports its task's result. The result goes to the Chief, or to the person when
     /// the project has no Chief.
     pub fn task_finish(
+        &self,
+        caller: &Caller,
+        task_id: Option<i64>,
+        result: &str,
+    ) -> Result<Task, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.task_finish_as_one(caller, task_id, result))
+    }
+
+    fn task_finish_as_one(
         &self,
         caller: &Caller,
         task_id: Option<i64>,
@@ -577,6 +636,12 @@ impl Board {
     ) -> Result<(Task, WorktreeRecord), BoardError> {
         self.lead(caller, project, "accept a task")?;
         let task = self.task_in(project, task_id)?;
+        if task.state == TaskState::Finished {
+            return refused(format!(
+                "{} is finished: it was accepted and merged before",
+                task_label(task.id)
+            ));
+        }
         if task.state != TaskState::Done {
             return refused(format!(
                 "{} is not reported as done; only a done task is accepted",
@@ -591,6 +656,12 @@ impl Board {
 
     /// Records that a task's work was merged. `copy_removed` says whether its copy is gone.
     pub fn accepted(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.accepted_as_one(task_id, copy_removed))
+    }
+
+    fn accepted_as_one(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
         self.ledger
             .task_set_state(task_id, TaskState::Finished, self.now())?;
         if copy_removed {
@@ -601,6 +672,18 @@ impl Board {
 
     /// Sends a done task back to its seat with what to change.
     pub fn rework(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        note: &str,
+    ) -> Result<Task, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.rework_as_one(caller, project, task_id, note))
+    }
+
+    fn rework_as_one(
         &self,
         caller: &Caller,
         project: &Project,
@@ -642,6 +725,12 @@ impl Board {
     /// A seat's turn ended. A worker whose task is being worked on, and who has nothing left
     /// to read, is told once that the task is not finished. Says whether it was told.
     pub fn turn_ended(&self, seat_id: i64) -> Result<bool, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.turn_ended_as_one(seat_id))
+    }
+
+    fn turn_ended_as_one(&self, seat_id: i64) -> Result<bool, BoardError> {
         let Some(seat) = self.ledger.seat(seat_id)? else {
             return Ok(false);
         };

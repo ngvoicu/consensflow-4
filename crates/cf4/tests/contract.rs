@@ -1201,3 +1201,88 @@ fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
     assert!(refused.contains("only lent to the copy: .env.local"), "{refused}");
     assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
 }
+
+/// Runs the same `cf4` call from several threads at one moment, as the person. Gives back how
+/// each ended and what it said.
+fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {
+    let start = Arc::new(std::sync::Barrier::new(calls.len()));
+    let threads: Vec<_> = calls
+        .into_iter()
+        .map(|args| {
+            let start = Arc::clone(&start);
+            let (project, socket) = (scene.project.clone(), scene.host.socket.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+                    .args(args)
+                    .cwd(&project)
+                    .env("CF4_SOCKET", &socket)
+                    .output()
+                    .unwrap();
+                let ok = done.success();
+                let said = [done.stdout, done.stderr].concat();
+                (ok, String::from_utf8_lossy(&said).into_owned())
+            })
+        })
+        .collect();
+    threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+}
+
+#[test]
+fn calls_made_at_the_same_moment_give_a_worker_one_task_and_leave_none_behind() {
+    // An agent's harness makes tool calls side by side; so can two people's hands.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let calls = (1..=4)
+        .map(|n| {
+            ["task", "new", &format!("Job {n}"), "--brief", "Do it.", "--to", "w1"]
+                .map(str::to_owned)
+                .to_vec()
+        })
+        .collect();
+    let ended = at_once(&scene, calls);
+
+    let given: Vec<&(bool, String)> = ended.iter().filter(|(ok, _)| *ok).collect();
+    assert_eq!(given.len(), 1, "{ended:?}");
+    for (ok, said) in &ended {
+        if !ok {
+            assert!(said.contains("w1 still holds"), "{said}");
+        }
+    }
+    // One task, held by the worker. A call that was refused wrote nothing: no task waits in
+    // the backlog to be made a second time by whoever tries again.
+    let board = scene.board();
+    assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
+    assert_eq!(board.tasks[0].assignee.as_deref(), Some("w1"));
+    let copies = std::fs::read_dir(scene.root.join("copies/demo"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
+        .count();
+    assert_eq!(copies, 1, "one copy, and nothing of the calls that were refused");
+    assert_eq!(git(&scene.project, &["branch", "--list", "cf4/*"]).lines().count(), 1);
+}
+
+#[test]
+fn a_task_accepted_from_three_sides_at_once_is_merged_once() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    let accept = ["task", "accept", "T-1"].map(str::to_owned).to_vec();
+    let ended = at_once(&scene, vec![accept.clone(), accept.clone(), accept]);
+    let merged: Vec<&(bool, String)> = ended.iter().filter(|(ok, _)| *ok).collect();
+    assert_eq!(merged.len(), 1, "{ended:?}");
+    assert!(merged[0].1.contains("T-1 is merged into the project"), "{ended:?}");
+    for (ok, said) in &ended {
+        if !ok {
+            assert!(said.contains("T-1 is finished"), "{said}");
+        }
+    }
+    assert_eq!(git(&scene.project, &["log", "--merges", "--oneline"]).lines().count(), 1);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+}

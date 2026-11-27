@@ -104,6 +104,9 @@ pub struct BoardRuntime {
     panes: Arc<PaneRegistry>,
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
     seats: Mutex<HashMap<i64, SeatSlot>>,
+    /// Held by the one call that is changing the board. A change checks, then acts, with git
+    /// in between: two at once would both pass the check.
+    turn: Mutex<()>,
     wake: Notify,
     changed: broadcast::Sender<String>,
     rt: tokio::runtime::Handle,
@@ -154,6 +157,7 @@ impl BoardRuntime {
             panes,
             harnesses,
             seats: Mutex::new(HashMap::new()),
+            turn: Mutex::new(()),
             wake: Notify::new(),
             changed,
             rt,
@@ -209,6 +213,17 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let caller = self.board.caller(pass)?;
         let looks = only_looks(&call);
+        if let BoardCall::TaskAccept { task_id } = &call {
+            // The seat's turn is waited for before the board's own turn is taken: a seat
+            // that is finishing its turn makes board calls of its own.
+            self.wait_for_the_seat_to_rest(task_id)?;
+        }
+        // One change at a time. A call that only looks waits for nobody.
+        let _turn = (!looks).then(|| {
+            self.turn
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         if let (Caller::Seat(seat), Some(session)) = (&caller, session) {
             // The agent's own call says what its harness calls its session.
             if let Some(live) = self
@@ -329,13 +344,15 @@ impl BoardRuntime {
                 title,
                 brief,
                 assignee,
-            } => {
-                let new = board.task_new(caller, project, &title, &brief)?;
-                match assignee {
-                    Some(seat) => task(self.assign(caller, project, new.id, &seat)?),
-                    None => task(new),
-                }
-            }
+            } => match assignee {
+                // Written and given as one change: a task that could not be given is not
+                // left behind for the next try to make a second time.
+                Some(seat) => task(board.ledger().atomic(|| {
+                    let new = board.task_new(caller, project, &title, &brief)?;
+                    self.assign(caller, project, new.id, &seat)
+                })?),
+                None => task(board.task_new(caller, project, &title, &brief)?),
+            },
             BoardCall::TaskAssign { task_id, seat } => {
                 task(self.assign(caller, project, Self::task_id(&task_id)?, &seat)?)
             }
@@ -415,11 +432,48 @@ impl BoardRuntime {
     ) -> Result<cf_ledger::Task, BoardError> {
         let (task, seat) = self.board.may_assign(caller, project, task_id, seat)?;
         let label = cf_proto::board::task_label(task.id);
-        let copy = self
-            .worktrees(project)
+        let worktrees = self.worktrees(project);
+        let copy = worktrees
             .create_copy(Path::new(&project.dir), &project.slug, &label, None)
             .map_err(|e| refused(format!("the copy for {label} could not be made: {e}")))?;
-        self.board.assigned(caller, &task, &seat, &copy)
+        self.board
+            .assigned(caller, &task, &seat, &copy)
+            .inspect_err(|_| {
+                // The copy was made for a task that was then not given: it goes again, so
+                // that its branch does not stand in the way of the next try.
+                worktrees.discard_new_copy(Path::new(&project.dir), &copy);
+            })
+    }
+
+    /// Waits, for a while, until the seat that holds a task has ended its turn. A seat
+    /// reports its task from inside its turn, so whoever accepts at once arrives a moment
+    /// before that turn is over.
+    fn wait_for_the_seat_to_rest(&self, task_id: &str) -> Result<(), BoardError> {
+        let Some(seat_id) = Self::task_id(task_id)
+            .ok()
+            .and_then(|id| self.board.ledger().task(id).ok().flatten())
+            .and_then(|task| task.assignee)
+        else {
+            return Ok(());
+        };
+        let give_up = Instant::now() + ACCEPT_WAIT;
+        while self.is_working(seat_id) {
+            if Instant::now() >= give_up {
+                return Err(refused(format!(
+                    "the seat that holds {task_id} is still working; accept it when its turn \
+                     has ended"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    fn is_working(&self, seat_id: i64) -> bool {
+        self.slots()
+            .get(&seat_id)
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| live.state == Some(ProgramState::Working))
     }
 
     fn accept(
@@ -430,24 +484,12 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let (task, copy) = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
-        if let Some(seat_id) = task.assignee {
-            // The copy is merged only once the seat has stopped writing into it.
-            let working = || {
-                self.slots()
-                    .get(&seat_id)
-                    .and_then(|slot| slot.live.as_ref())
-                    .is_some_and(|live| live.state == Some(ProgramState::Working))
-            };
-            let give_up = Instant::now() + ACCEPT_WAIT;
-            while working() {
-                if Instant::now() >= give_up {
-                    return Err(refused(format!(
-                        "the seat that holds {label} is still working; accept it when its turn \
-                         has ended"
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+        // The seat rested before this call took the board's turn. If it has begun another
+        // turn since, it is writing into the copy again.
+        if task.assignee.is_some_and(|seat_id| self.is_working(seat_id)) {
+            return Err(refused(format!(
+                "the seat that holds {label} is working again; accept it when its turn has ended"
+            )));
         }
         let worktrees = self.worktrees(project);
         let outcome = worktrees

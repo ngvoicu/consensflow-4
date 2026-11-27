@@ -1,15 +1,26 @@
 //! The board's durable store: one SQLite file holding projects, seats, tasks, each task's
 //! copy, and messages. It keeps what is so; the rules about what may happen are `cf-engine`'s.
 
+use std::cell::Cell;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
 
 use cf_proto::{MessageKind, SeatRole, TaskState, WorktreeRecord};
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// What a store of an earlier layout needs to become the next one, by the layout it has.
+const UPGRADES: &[(i64, &str)] = &[(1, ONE_OPEN_TASK)];
+
+/// A worker holds one task at a time. The board's rules say so before they write; the store
+/// says so too, for the call that got past the rules.
+const ONE_OPEN_TASK: &str = "
+CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
+    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished');
+";
 
 const SCHEMA: &str = "
 CREATE TABLE projects (
@@ -66,6 +77,8 @@ CREATE TABLE messages (
     read_at_ms    INTEGER
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
+CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
+    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished');
 ";
 
 #[derive(Debug, Error)]
@@ -163,7 +176,43 @@ pub struct NewMessage<'a> {
 }
 
 pub struct Ledger {
-    conn: Mutex<Connection>,
+    /// One connection, held by one thread at a time. The thread that holds it may take it
+    /// again: a change made of several writes holds it from its first write to its last, and
+    /// everyone else, readers too, waits and then sees all of the change or none of it.
+    held: ReentrantMutex<Held>,
+}
+
+struct Held {
+    conn: Connection,
+    /// Whether the holding thread is inside [`Ledger::atomic`].
+    in_change: Cell<bool>,
+}
+
+/// The connection, for as long as this is kept.
+struct Conn<'a>(ReentrantMutexGuard<'a, Held>);
+
+impl std::ops::Deref for Conn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0.conn
+    }
+}
+
+/// A change that has begun. Undone when it is dropped without having been kept: by an error,
+/// or by a panic on the way.
+struct Begun<'a> {
+    held: &'a Held,
+    kept: bool,
+}
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        self.held.in_change.set(false);
+        if !self.kept {
+            let _ = self.held.conn.execute_batch("ROLLBACK");
+        }
+    }
 }
 
 fn role_text(role: SeatRole) -> &'static str {
@@ -354,20 +403,61 @@ impl Ledger {
                 ))?;
             }
             SCHEMA_VERSION => {}
-            newer => {
+            newer if newer > SCHEMA_VERSION => {
                 return Err(LedgerError::Newer {
                     found: newer,
                     known: SCHEMA_VERSION,
                 })
             }
+            older => {
+                // Each step in its turn, all of them or none.
+                let steps: String = UPGRADES
+                    .iter()
+                    .filter(|(from, _)| *from >= older)
+                    .map(|(_, sql)| *sql)
+                    .collect();
+                conn.execute_batch(&format!(
+                    "BEGIN; {steps} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
+                ))?;
+            }
         }
         Ok(Self {
-            conn: Mutex::new(conn),
+            held: ReentrantMutex::new(Held {
+                conn,
+                in_change: Cell::new(false),
+            }),
         })
     }
 
-    fn conn(&self) -> Result<MutexGuard<'_, Connection>, LedgerError> {
-        self.conn.lock().map_err(|_| LedgerError::Poisoned)
+    fn conn(&self) -> Result<Conn<'_>, LedgerError> {
+        Ok(Conn(self.held.lock()))
+    }
+
+    /// Makes one change of several writes: all of what `change` writes is kept, or, when it
+    /// ends in an error, none of it. Nobody else reads or writes the store until it is over.
+    /// A change begun inside another is part of it.
+    pub fn atomic<T, E: From<LedgerError>>(
+        &self,
+        change: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let held = self.held.lock();
+        if held.in_change.get() {
+            return change();
+        }
+        held.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(LedgerError::from)?;
+        held.in_change.set(true);
+        let mut begun = Begun {
+            held: &held,
+            kept: false,
+        };
+        let done = change();
+        if done.is_ok() {
+            held.conn.execute_batch("COMMIT").map_err(LedgerError::from)?;
+            begun.kept = true;
+        }
+        done
     }
 
     fn one<T>(
@@ -901,6 +991,93 @@ mod tests {
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].from, Party::Board);
         assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_of_several_writes_is_kept_whole_or_not_at_all() {
+        let ledger = Ledger::in_memory().unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+
+        // The second write is made, and then the change fails: neither is kept.
+        let failed: Result<(), LedgerError> = ledger.atomic(|| {
+            let task = ledger.task_add(project.id, "One", "", 2)?;
+            ledger.task_set_result(task.id, "half done", 3)?;
+            assert_eq!(ledger.tasks(project.id)?.len(), 1, "seen from inside the change");
+            Err(LedgerError::Unknown("it went wrong".to_owned()))
+        });
+        assert!(failed.is_err());
+        assert!(ledger.tasks(project.id).unwrap().is_empty());
+
+        // A change that ends well is kept, and so is one made inside it.
+        let made: Result<Task, LedgerError> = ledger.atomic(|| {
+            let task = ledger.task_add(project.id, "Two", "", 4)?;
+            ledger.atomic(|| ledger.task_set_result(task.id, "done", 5))?;
+            Ok(task)
+        });
+        let made = made.unwrap();
+        let kept = ledger.task(made.id).unwrap().unwrap();
+        assert_eq!(kept.result.as_deref(), Some("done"));
+
+        // An inner change that fails takes the whole change with it.
+        let failed: Result<(), LedgerError> = ledger.atomic(|| {
+            ledger.task_add(project.id, "Three", "", 6)?;
+            ledger.atomic(|| Err(LedgerError::Unknown("inside".to_owned())))
+        });
+        assert!(failed.is_err());
+        assert_eq!(ledger.tasks(project.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_store_itself_refuses_a_worker_a_second_open_task() {
+        let ledger = Ledger::in_memory().unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let worker = ledger
+            .seat_add(&NewSeat {
+                project_id: project.id,
+                name: "w1",
+                role: SeatRole::Worker,
+                harness: "pi",
+                model: None,
+                args: &[],
+                pass: "pass-w1",
+            }, 1)
+            .unwrap();
+        let first = ledger.task_add(project.id, "One", "", 2).unwrap();
+        let second = ledger.task_add(project.id, "Two", "", 2).unwrap();
+        ledger.task_set_assignee(first.id, Some(worker.id), 3).unwrap();
+        ledger.task_set_state(first.id, TaskState::Queued, 3).unwrap();
+
+        ledger.task_set_assignee(second.id, Some(worker.id), 4).unwrap();
+        assert!(ledger.task_set_state(second.id, TaskState::Queued, 4).is_err());
+
+        // Once the first is finished, the worker is free for the next.
+        ledger.task_set_state(first.id, TaskState::Finished, 5).unwrap();
+        ledger.task_set_state(second.id, TaskState::Queued, 6).unwrap();
+    }
+
+    #[test]
+    fn a_store_of_the_first_layout_is_brought_up_to_this_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        drop(Ledger::open(&path).unwrap());
+        // As the first layout left it: no rule in the store about a worker's open tasks.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DROP INDEX one_open_task_a_seat; PRAGMA user_version = 1;")
+            .unwrap();
+        drop(old);
+
+        drop(Ledger::open(&path).unwrap());
+        let now = Connection::open(&path).unwrap();
+        let version: i64 = now.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let rules: i64 = now
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'one_open_task_a_seat'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rules, 1);
     }
 
     #[test]

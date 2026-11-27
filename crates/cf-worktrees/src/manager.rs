@@ -312,6 +312,15 @@ impl WorktreeManager {
         })
     }
 
+    /// Takes away a copy that was just made and never given to anyone: its folder, the two
+    /// files beside it and its branch. Nobody has worked in it, so nothing is asked.
+    pub fn discard_new_copy(&self, project_dir: &Path, record: &WorktreeRecord) {
+        let _ = git::run_git(project_dir, &["worktree", "remove", "--force", &record.path]);
+        let _ = fs::remove_file(excludes_path(&record.path));
+        let _ = fs::remove_file(git_config_path(&record.path));
+        let _ = git::run_git(project_dir, &["branch", "-D", &record.branch]);
+    }
+
     pub fn remove_copy(
         &self,
         project_dir: &Path,
