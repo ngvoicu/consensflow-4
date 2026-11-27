@@ -90,3 +90,13 @@ Fifteen real turns on `openai/gpt-5.6-luna` through the owner's ChatGPT login: t
 
 - `scripts/demo-step3.sh`: the run above.
 - `crates/cf-ledger`, `crates/cf-engine`, `crates/cf-harness`, `crates/cf4`, `crates/cf-host/src/board.rs`: what was built.
+
+## Corrections, after two independent checks (2026-11-27)
+
+Two models that did not write this work read the code at `bed37cd`. Three statements above say more than the code does:
+
+- **"Accept refuses a branch whose commits hold a private file."** The check compares the copy's first and last trees. A private file that one commit added and a later commit removed passes, and its content enters the project's history with the merge.
+- **"Closing a pane ends every process its program started."** A process whose group leader has already ended is not found. And a pane that ended by itself is signalled again when the seat's next pane starts, by a process id that may by then belong to something else.
+- **Accept merges the task's branch by its name,** while every check ran on the copy's own head. A worker that switched branches or detached its head has work that is checked, reported merged, and not merged; the copy is then removed.
+
+Each is fixed, from a failing test, in step 4b (`CF4-18` in the spec).

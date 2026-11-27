@@ -135,3 +135,17 @@ Each was written test first; the lost Enter, the pane's folder and "from you" we
 ## Cost
 
 About sixty small turns on the owner's logins: Muse Code about 25 (the lost Enter took many runs to find), `agy` 9, Codex 8, Devin 6 (the free SWE 2.1 model), Claude Code 5 (Haiku), Pi 5. All in scratch folders. No process was left running.
+
+## Corrections, after two independent checks (2026-11-27)
+
+Two models that did not write this work read the code at `bed37cd`. They ran the ordinary tests (136 pass) and no harness.
+
+- **"Enter alone, three times at most."** Not always: a new message for the seat sends it through the ordinary path again, which presses Enter without counting.
+- **The normal-asking-mode runs of Devin, Muse Code and `agy`** in the table were made by hand with a scratch script. Nothing in the repository repeats them: every live test and the demo pass a never-ask argument.
+- **`--allowedTools mcp__cf-board,Bash(cf4 *)`** allows more than the board's own tools: `cf4 host stop` is a `cf4` command, and the host stops for any caller.
+- **Not claimed above, and found:** a call with an empty pass is taken as the person; board calls run side by side with no lock, so two calls can both pass a check; a pointer that was told and never read is not followed up for a door that is not a typed line; a seat started again in the middle of a task is not told its task.
+- **Three "adds, never replaces" claims were never run:** Pi's `--append-system-prompt` beside a person's own `APPEND_SYSTEM.md`, Claude Code's `--allowedTools` beside a person's own allow list, and the board's server beside servers of the person's own on Claude Code and Codex.
+
+The live Claude Code test and `scripts/demo-step4.sh claude` force-delete the branch `cf4/T-1` in this repository when they end, whether or not they made it. Neither is to be run until that is fixed.
+
+Each is fixed or run, from a failing test where there is code to fix, in step 4b (`CF4-18` in the spec).
