@@ -431,10 +431,12 @@ impl WorktreeManager {
                 // here. With no such line, git stopped for a reason of its own (a signature
                 // it wants, a hook of the project's), which is passed on as git said it.
                 let in_way: Vec<String> = match &stopped {
+                    // The name is what stands after the tab, all of it: a name may begin
+                    // or end with a space.
                     WorktreeError::Git { stderr, .. } => stderr
-                        .lines()
+                        .split('\n')
                         .filter_map(|line| line.strip_prefix('\t'))
-                        .map(|path| path.trim().to_owned())
+                        .map(|path| path.strip_suffix('\r').unwrap_or(path).to_owned())
                         .filter(|path| !path.is_empty())
                         .collect(),
                     _ => Vec::new(),
@@ -2218,6 +2220,33 @@ mod tests {
             fs::read_to_string(kept_elsewhere.join("settings.local.json")).unwrap(),
             "{}\n"
         );
+    }
+
+    #[test]
+    fn a_file_git_will_not_write_over_is_named_as_it_is_named() {
+        // A name that begins with a space: `date` pads a day of the month that way. The
+        // person changed the file and did not commit it; the work changes it too.
+        let dated = " 2 December report.txt";
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(dated), "one\n").unwrap();
+        git::stage_individual_paths(&repo, &[dated.into()]).unwrap();
+        git::commit_staged(&repo, "a report").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-99", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join(dated), "the work's\n").unwrap();
+        fs::write(repo.join("meanwhile.txt"), "x\n").unwrap();
+        git::stage_individual_paths(&repo, &["meanwhile.txt".into()]).unwrap();
+        git::commit_staged(&repo, "meanwhile").unwrap();
+        fs::write(repo.join(dated), "the person's\n").unwrap();
+
+        match mgr.accept_copy(&repo, &rec, "a report").unwrap() {
+            AcceptOutcome::BlockedByMainFiles { paths, .. } => assert_eq!(paths, [dated]),
+            other => panic!("expected the person's change to be in the way, got {other:?}"),
+        }
     }
 
     #[test]

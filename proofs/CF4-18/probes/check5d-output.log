@@ -1,0 +1,30 @@
+===== review-probes.log
+
+running 5 tests
+test exterior_original ... external old record: Removed, note="saved outside", mode=550
+ok
+test interior_alias_with_required_input ... relative alias destination in copy=true, source present=true, copied input exists=false, recorded=[], restart=Ok(())
+ok
+test names_in_native_refusal ... native stderr "error: Your local changes to the following files would be overwritten by merge:\n\t spaced.txt\n\tback\\slash\n\tbraces [x]\n\tline\nbreak.txt\n\tquote\"here\n\trésumé.txt\n\ttab\tinside.txt\n\ttrailing \n\ttwo\n\tlines\nPlease commit your changes or stash them before you merge.\nAborting\n"
+requested=["résumé.txt", " spaced.txt", "trailing ", "line\nbreak.txt", "tab\tinside.txt", "braces [x]", "quote\"here", "back\\slash", "two\n\tlines"], accept=Ok(BlockedByMainFiles { paths: ["spaced.txt", "back\\slash", "braces [x]", "line", "quote\"here", "résumé.txt", "tab\tinside.txt", "trailing", "two", "lines"], message: "git would not write over files of yours in the project: spaced.txt, back\\slash, braces [x], line, quote\"here, résumé.txt, tab\tinside.txt, trailing, two, lines" })
+ok
+test nonfile_indented_refusal ... hook refusal=Ok(BlockedByMainFiles { paths: ["Retry after the release"], message: "git would not write over files of yours in the project: Retry after the release" })
+ok
+test refusal_with_two_different_edits ... ordinary overlap same-staged: first=BlockedByMainFiles { paths: ["draft.txt"], message: "git would not write over files of yours in the project: draft.txt" }; after resolving draft.txt ALONE=Merged { merged_commit: "ff1417edaad1d6c47637a2207ca61897016c9fc7", committed_leftovers: false }
+ordinary overlap absent: first=BlockedByMainFiles { paths: ["draft.txt"], message: "git would not write over files of yours in the project: draft.txt" }; after resolving draft.txt ALONE=Merged { merged_commit: "0463aa9d2dab1881cbf232bbc4823305a93ac296", committed_leftovers: false }
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.75s
+
+
+===== review-other-git.log
+
+running 2 tests
+test readonly_parent_refusal ... read-only directory: old HEAD retained=true, result=Err(Git { cmd: "git merge --ff-only a34b7b9e862c5f590d2d89a2adb6cc34e4e6b420", stderr: "error: unable to unlink old 'manual/chapter': Permission denied" }), file=Ok("one")
+ok
+test standard_date_generated_report ... date-generated filename=" 2 December report.txt", trimmed path exists=false, accept=BlockedByMainFiles { paths: ["2 December report.txt"], message: "git would not write over files of yours in the project: 2 December report.txt" }
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.40s
+
+
