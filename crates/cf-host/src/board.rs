@@ -1071,7 +1071,8 @@ impl BoardRuntime {
             Err(why) => {
                 // Counted like a harness that ended at start: not tried over and over.
                 slot.failed_starts += 1;
-                slot.start_error = Some(why);
+                // On one line, whatever git or the system wrote: a seat is shown on one.
+                slot.start_error = Some(why.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }
     }

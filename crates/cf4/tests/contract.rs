@@ -1913,6 +1913,8 @@ fn a_seat_that_cannot_be_started_says_why_and_the_start_is_a_failure() {
     let now = seat_shown(&scene, "w1");
     assert!(!now.running && !now.stopped, "{now:?}");
     assert!(now.held.is_some(), "the board shows no reason: {now:?}");
+    // The reason is one line, whatever git wrote: the board shows a seat on one line.
+    assert!(!now.held.as_deref().unwrap_or_default().contains('\n'), "{now:?}");
     assert!(scene.cf4(&["board"]).contains("held: "), "{}", scene.cf4(&["board"]));
 
     // Put back, it starts, and goes on.
