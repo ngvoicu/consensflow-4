@@ -3438,6 +3438,104 @@ mod tests {
         }
     }
 
+    /// A copy whose task branch says "# mine" in README.md, with a branch `other` beside it
+    /// that says "# theirs" there and then adds a file: anything brought over from `other`
+    /// stops at README.md. Nothing when this git cannot make a repository in `format`.
+    fn a_copy_with_two_sides(
+        tmp: &Path,
+        format: &str,
+    ) -> Option<(PathBuf, WorktreeManager, WorktreeRecord)> {
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git::run_git(&repo, &["init", "-q", "-b", "main", &format!("--ref-format={format}")]).ok()?;
+        fs::write(repo.join("README.md"), "# demo\n").unwrap();
+        fs::write(repo.join("app.txt"), "line1\nline2\n").unwrap();
+        git::stage_individual_paths(&repo, &["README.md".into(), "app.txt".into()]).unwrap();
+        git::commit_staged(&repo, "initial").unwrap();
+        let mgr = WorktreeManager::new(tmp.join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-100", None).unwrap();
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["branch", "-q", "other"]);
+        fs::write(copy.join("README.md"), "# mine\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "mine"]);
+        worker_git(copy, &["switch", "-q", "other"]);
+        fs::write(copy.join("README.md"), "# theirs\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "theirs"]);
+        fs::write(copy.join("more.txt"), "more\n").unwrap();
+        worker_git(copy, &["add", "more.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "more of theirs"]);
+        worker_git(copy, &["switch", "-q", "cf4/T-100"]);
+        Some((repo, mgr, rec))
+    }
+
+    /// Runs a git command of the worker's that may stop half way.
+    fn worker_tries(copy: &Path, args: &[&str]) {
+        let mut all = vec!["-c", "user.name=Worker", "-c", "user.email=worker@example.com"];
+        all.extend(args);
+        let _ = git::run_git(copy, &all);
+    }
+
+    /// The worker settles the stop at README.md for its own side.
+    fn settled_for_its_own_side(copy: &Path) {
+        worker_git(copy, &["checkout", "--ours", "README.md"]);
+        worker_git(copy, &["add", "README.md"]);
+    }
+
+    #[test]
+    fn whatever_git_keeps_for_a_copy_beyond_a_quiet_checkout_keeps_the_copy() {
+        // The careful look does not go by a list of the things git can be in the middle of:
+        // it keeps a copy when git's own folder for it, or git's refs for it, hold anything
+        // a quiet checkout does not, and says what. Each of these was found by the reviewer
+        // as something a list had missed.
+        let kept_for = |mgr: &WorktreeManager, repo: &Path, rec: &WorktreeRecord, what: &str| {
+            let (why, _, anyway_removes) = kept(mgr.remove_kept_copy(repo, rec).unwrap());
+            assert!(why.contains(what), "expected {what:?} in: {why}");
+            assert!(anyway_removes);
+            assert!(Path::new(&rec.path).exists());
+            why
+        };
+
+        // Patches being applied: git keeps them where it keeps one kind of rebase, and it
+        // is not a rebase.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_two_sides(tmp.path(), "files").unwrap();
+        let copy = Path::new(&rec.path);
+        let patch = git::run_git(copy, &["format-patch", "-1", "other~1", "--stdout"]).unwrap();
+        fs::write(tmp.path().join("theirs.patch"), patch).unwrap();
+        worker_tries(copy, &["am", &tmp.path().join("theirs.patch").to_string_lossy()]);
+        let why = kept_for(&mgr, &repo, &rec, "git am");
+        assert!(!why.contains("a rebase"), "{why}");
+
+        // Several commits picked without committing: the first stopped and was settled.
+        // Nothing shows as changed; git still holds the list of what is to be picked.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_two_sides(tmp.path(), "files").unwrap();
+        let copy = Path::new(&rec.path);
+        worker_tries(copy, &["cherry-pick", "--no-commit", "other~1", "other"]);
+        settled_for_its_own_side(copy);
+        kept_for(&mgr, &repo, &rec, "cherry-pick");
+
+        // Notes merged, stopped: git has the worker write the outcome in its own folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_two_sides(tmp.path(), "files").unwrap();
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["notes", "add", "-m", "mine", "HEAD"]);
+        worker_git(copy, &["notes", "--ref=theirs", "add", "-m", "theirs", "HEAD"]);
+        worker_tries(copy, &["notes", "merge", "theirs"]);
+        kept_for(&mgr, &repo, &rec, "notes");
+
+        // A squash merge with a draft set aside, in a repository that keeps its refs in
+        // tables: no file says a merge is under way, and the draft is a ref of git's.
+        let tmp = tempfile::tempdir().unwrap();
+        if let Some((repo, mgr, rec)) = a_copy_with_two_sides(tmp.path(), "reftable") {
+            let copy = Path::new(&rec.path);
+            fs::write(copy.join("app.txt"), "the worker's draft\n").unwrap();
+            worker_tries(copy, &["merge", "--squash", "--autostash", "other"]);
+            settled_for_its_own_side(copy);
+            kept_for(&mgr, &repo, &rec, "set aside");
+        }
+    }
+
     #[test]
     fn a_folder_put_where_the_copy_was_is_not_taken_for_the_copy() {
         let tmp = tempfile::tempdir().unwrap();

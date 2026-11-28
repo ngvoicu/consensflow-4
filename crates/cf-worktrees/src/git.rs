@@ -538,52 +538,145 @@ pub fn worktree_named(
     Ok(back.parent().map(Path::to_path_buf))
 }
 
-/// What git itself is in the middle of in a checkout: a merge, a rebase, a cherry-pick, a
-/// revert, a bisect, or refs that are the checkout's alone. Git keeps these in its own folder
-/// for the checkout, with whatever it set aside for them (the changes `--autostash` put by,
-/// the commits a rebase has yet to replay), and none of it shows as a changed file. Empty
-/// when there is nothing.
+/// What git's own folder for a quiet checkout holds: one where nothing is under way. Seen
+/// after commits, a stash and its pop, an amend, a reset, a switch, a merge that went through
+/// and a fetch, with refs kept as files and as tables (git 2.56).
+const QUIET: &[&str] = &[
+    "HEAD",
+    "ORIG_HEAD",
+    "FETCH_HEAD",
+    "COMMIT_EDITMSG",
+    "TAG_EDITMSG",
+    "EDIT_DESCRIPTION",
+    "index",
+    "gitdir",
+    "commondir",
+    "logs",
+    "refs",
+    "reftable",
+    "locked",
+    "config.worktree",
+    "info",
+    ".DS_Store",
+];
+
+/// What git keeps for a checkout beyond what a quiet one has, in words: what git itself is
+/// in the middle of there. Git holds that in its own folder for the checkout and in refs
+/// that are the checkout's alone, with whatever it set aside (the changes `--autostash` put
+/// by, the commits a rebase has yet to replay, a list of commits still to be picked, notes
+/// being merged), and none of it shows as a changed file. Empty when there is nothing.
+///
+/// It does not go by a list of the things git can be in the middle of: such a list misses
+/// some. Whatever is there and is not what a quiet checkout has counts, and what is not
+/// known by name is named as it is.
 pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError> {
-    const KEPT_BY_GIT: &[(&str, &str)] = &[
-        ("MERGE_HEAD", "a merge"),
-        ("MERGE_AUTOSTASH", "changes set aside for a merge"),
-        ("rebase-merge", "a rebase"),
-        ("rebase-apply", "a rebase"),
-        ("CHERRY_PICK_HEAD", "a cherry-pick"),
-        ("REVERT_HEAD", "a revert"),
-        ("BISECT_LOG", "a bisect"),
-    ];
-    let mut asked = vec!["rev-parse"];
-    for (name, _) in KEPT_BY_GIT {
-        asked.extend(["--git-path", name]);
-    }
-    let said = run_git_text(checkout_dir, &asked)?;
+    let own = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"])?;
+    let own = Path::new(own.trim());
     let mut found: Vec<String> = Vec::new();
-    for ((_, what), path) in KEPT_BY_GIT.iter().zip(said.lines()) {
-        let path = Path::new(path.trim());
-        let there = if path.is_absolute() {
-            path.try_exists()?
-        } else {
-            checkout_dir.join(path).try_exists()?
-        };
-        if there && !found.iter().any(|known| known == what) {
-            found.push((*what).to_owned());
+    let mut note = |what: String| {
+        if !found.contains(&what) {
+            found.push(what);
+        }
+    };
+
+    // What is in git's folder for the checkout.
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(own)? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    for name in names {
+        let quiet = QUIET.contains(&name.as_str())
+            || name.starts_with("fsmonitor")
+            || name.starts_with("sharedindex.");
+        if !quiet {
+            note(in_words(&name, own));
         }
     }
-    let its_own = run_git_text(
+
+    // Git's refs for the checkout, wherever git keeps them: its own refs outside `refs/`
+    // (what a merge set aside is one, and with refs kept in tables it is no file), and the
+    // refs under the three names that are a checkout's alone.
+    let alone = |name: &str| {
+        ["refs/bisect/", "refs/worktree/", "refs/rewritten/"]
+            .iter()
+            .any(|under| name.starts_with(under))
+    };
+    match run_git_text(
         checkout_dir,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "refs/bisect",
-            "refs/worktree",
-            "refs/rewritten",
-        ],
-    )?;
-    if its_own.lines().any(|name| !name.trim().is_empty()) {
-        found.push("refs that are this copy's alone".to_owned());
+        &["for-each-ref", "--include-root-refs", "--format=%(refname)"],
+    ) {
+        Ok(listed) => {
+            for name in listed.lines().map(str::trim) {
+                let its_own = !name.is_empty() && !name.starts_with("refs/");
+                if (its_own && !QUIET.contains(&name)) || alone(name) {
+                    note(in_words(name, own));
+                }
+            }
+        }
+        // A git from before it could list those: they are asked for one by one.
+        Err(_) => {
+            for name in [
+                "MERGE_HEAD",
+                "MERGE_AUTOSTASH",
+                "AUTO_MERGE",
+                "CHERRY_PICK_HEAD",
+                "REVERT_HEAD",
+                "REBASE_HEAD",
+                "BISECT_HEAD",
+                "BISECT_EXPECTED_REV",
+            ] {
+                if run_git_text(checkout_dir, &["rev-parse", "--verify", "--quiet", name]).is_ok() {
+                    note(in_words(name, own));
+                }
+            }
+            let listed = run_git_text(
+                checkout_dir,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/bisect",
+                    "refs/worktree",
+                    "refs/rewritten",
+                ],
+            )?;
+            for name in listed.lines().map(str::trim).filter(|name| !name.is_empty()) {
+                note(in_words(name, own));
+            }
+        }
     }
     Ok(found)
+}
+
+/// One thing git keeps for a checkout, said as what git is in the middle of; by its own name
+/// when it is not one of these.
+fn in_words(name: &str, own: &Path) -> String {
+    let words = match name {
+        "MERGE_AUTOSTASH" => "changes set aside for a merge",
+        "MERGE_HEAD" | "MERGE_MSG" | "MERGE_MODE" | "MERGE_RR" | "SQUASH_MSG" | "AUTO_MERGE" => {
+            "a merge"
+        }
+        "rebase-merge" | "REBASE_HEAD" => "a rebase",
+        // Git keeps patches being applied where it keeps one kind of rebase.
+        "rebase-apply" if own.join("rebase-apply").join("applying").exists() => {
+            "patches being applied (git am)"
+        }
+        "rebase-apply" => "a rebase",
+        "CHERRY_PICK_HEAD" => "a cherry-pick",
+        "REVERT_HEAD" => "a revert",
+        "sequencer" => "commits still to be cherry-picked or reverted",
+        "BISECT_LOG" | "BISECT_HEAD" | "BISECT_EXPECTED_REV" | "BISECT_START" | "BISECT_TERMS"
+        | "BISECT_NAMES" | "BISECT_ANCESTORS_OK" | "BISECT_FIRST_PARENT" | "BISECT_RUN" => {
+            "a bisect"
+        }
+        bisect if bisect.starts_with("refs/bisect/") => "a bisect",
+        notes if notes.starts_with("NOTES_MERGE_") => "a merge of notes",
+        alone if alone.starts_with("refs/worktree/") || alone.starts_with("refs/rewritten/") => {
+            "refs that are this copy's alone"
+        }
+        other => return format!("`{other}`, which git keeps for this copy alone"),
+    };
+    words.to_owned()
 }
 
 /// Whether the repository that answers at this folder has this commit.

@@ -1,0 +1,29 @@
+   Compiling cf4 v4.0.0-alpha.1 (/private/tmp/cf4-review-T27.CiyD9O/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
+     Running tests/review_t27.rs (target/debug/deps/review_t27-3f6f0d515e3e37a8)
+
+running 3 tests
+test review_autostash ... autostash: accept=T-1 is merged into the project (d1b318b870). Its copy was kept: git has unfinished work in it (a merge, changes set aside for a merge), and may hold changes for it that are nowhere else; finish it there or give it up
+ plain=T-1's copy is kept: git has unfinished work in it (a merge, changes set aside for a merge), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+
+ok
+test review_mail_patch ... mail patch: git status=On branch cf4/T-1
+You are in the middle of an am session.
+  (fix conflicts and then run "git am --continue")
+  (use "git am --skip" to skip this patch)
+  (use "git am --abort" to restore the original branch)
+
+nothing to commit, working tree clean
+ accept=T-1 is merged into the project (39ded6ef10). Its copy was kept: git has unfinished work in it (a rebase), and may hold changes for it that are nowhere else; finish it there or give it up
+ plain=T-1's copy is kept: git has unfinished work in it (a rebase), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+
+ok
+test review_notes_merge ... notes merge: accept=T-1 is merged into the project (8767873d4a). Its copy was kept: worktree has uncommitted changes or non-carried ignored files; kept for safety (build.tmp)
+ plain succeeded=true reply=T-1's copy is removed. Its branch is left: cf4/T-1 is left as it is; when you no longer want it: git branch -d cf4/T-1.
+ draft still there=false resolved blob in object store=false row=false
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 6.68s
+
