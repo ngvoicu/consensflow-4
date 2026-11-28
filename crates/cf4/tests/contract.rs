@@ -3,7 +3,8 @@
 //! place of the agent. No model is called.
 //!
 //! The stand-in reports its status the way all six harnesses do, and each time it is told it
-//! has something to read it runs the next line of its steps file. It comes with every door:
+//! has something to read it runs the next line of its steps file. It writes down every line
+//! typed into it and everything a door handed it, whole, so a test can say what reached it. It comes with every door:
 //! a typed line, a file handed in without a key being typed, and a command of its own that
 //! hands a message in once the board knows its session.
 
@@ -71,7 +72,10 @@ if [ -n "$STANDIN_BLIPS" ]; then
 fi
 if [ -n "$STANDIN_DOOR" ]; then
   while :; do
-    if [ -f "$STANDIN_DOOR" ]; then rm -f "$STANDIN_DOOR"; turn door; fi
+    if [ -f "$STANDIN_DOOR" ]; then
+      # What was handed in is written down whole, one entry for each time.
+      printf '[%s]\n' "$(cat "$STANDIN_DOOR")" >> "$steps.handed"; rm -f "$STANDIN_DOOR"; turn door
+    fi
     sleep 0.05
   done
 elif [ -n "$STANDIN_QUEUE" ]; then
@@ -79,7 +83,8 @@ elif [ -n "$STANDIN_QUEUE" ]; then
   (
     while :; do
       if [ -f "$STANDIN_QUEUE" ]; then
-        cat "$STANDIN_QUEUE" > "$steps.line"; rm -f "$STANDIN_QUEUE"; turn door
+        cat "$STANDIN_QUEUE" > "$steps.line"
+        printf '[%s]\n' "$(cat "$STANDIN_QUEUE")" >> "$steps.handed"; rm -f "$STANDIN_QUEUE"; turn door
       fi
       sleep 0.05
     done
@@ -519,6 +524,25 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     let task = &board.tasks[0];
     assert_eq!(task.result.as_deref(), Some("hello.txt says hi"));
     assert!(task.copy.is_none());
+
+    // Everything that went into each terminal, in full: the board's one line each time, by
+    // the way this harness takes it, and nothing else. A typed line is one line and not two
+    // on top of each other; a door's file holds the line and no more.
+    let read = |name: &str| std::fs::read_to_string(scene.root.join(name)).unwrap_or_default();
+    let one_line = "[Read your board inbox with cf4 inbox.]\n";
+    for (seat, times) in [("chief", 2), ("w1", 1)] {
+        let (typed, handed) = (read(&format!("{seat}.steps.lines")), read(&format!("{seat}.steps.handed")));
+        match door {
+            Door::TypedLine => {
+                assert_eq!(typed, one_line.repeat(times), "{seat}");
+                assert_eq!(handed, "", "{seat}");
+            }
+            Door::File | Door::Command => {
+                assert_eq!(handed, one_line.repeat(times), "{seat}");
+                assert_eq!(typed, "", "{seat}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1052,6 +1076,12 @@ fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_sess
     assert_eq!(read("chief.steps.how"), "typed\ndoor\n");
     assert_eq!(read("chief.steps.line"), "Read your board inbox with cf4 inbox.");
     assert_eq!(read("w1.steps.how"), "typed\n");
+    // Each of them once, whole: the line typed, then the line handed in, and nothing more.
+    let one_line = "[Read your board inbox with cf4 inbox.]\n";
+    assert_eq!(read("chief.steps.lines"), one_line);
+    assert_eq!(read("chief.steps.handed"), one_line);
+    assert_eq!(read("w1.steps.lines"), one_line);
+    assert_eq!(read("w1.steps.handed"), "");
 }
 
 #[test]
@@ -1543,9 +1573,14 @@ fn what_a_seats_terminal_left_running_when_it_ended_is_still_inside_it() {
         "w1",
         "worker",
         &[&format!(
+            // The job says when it is set up, and only then is the harness ended: it is not
+            // asked to end before it can ignore that. It waits until the harness is gone.
             "cf4 inbox > /dev/null; \
-             (trap '' TERM HUP; sleep 0.4; env -u CF4_SEAT cf4 task new Left --brief x > {o} 2>&1; \
-             echo \"exit=$?\" >> {o}) < /dev/null > /dev/null 2>&1 & kill -9 $PPID",
+             (trap '' TERM HUP; touch {ready}; while kill -0 $PPID 2>/dev/null; do sleep 0.05; done; \
+             env -u CF4_SEAT cf4 task new Left --brief x > {o} 2>&1; \
+             echo \"exit=$?\" >> {o}) < /dev/null > /dev/null 2>&1 & \
+             while [ ! -e {ready} ]; do sleep 0.02; done; kill -9 $PPID",
+            ready = scene.o("ready"),
             o = scene.o("left.txt")
         )],
     );
@@ -1555,4 +1590,31 @@ fn what_a_seats_terminal_left_running_when_it_ended_is_still_inside_it() {
     assert!(said.contains("exit=1"), "{said}");
     assert!(said.contains("from inside a seat's terminal"), "{said}");
     assert_eq!(scene.board().tasks.len(), 1);
+}
+
+#[test]
+fn a_harness_that_keeps_ending_before_it_reads_is_not_started_for_ever() {
+    // It starts well and reports idle; told it has something to read, it runs a turn and is
+    // gone, with nothing read. Each start may be a paid turn of a model.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["kill -9 $PPID", "kill -9 $PPID", "kill -9 $PPID", "kill -9 $PPID"]);
+    let starts = || {
+        std::fs::read_to_string(scene.root.join("w1.steps.starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    wait(15, "the board to stop trying", || {
+        seat_shown(&scene, "w1")
+            .held
+            .is_some_and(|why| why.contains("2 times in a row without reading"))
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(starts(), 2);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+
+    // The person does something about it: it is tried again.
+    scene.cf4(&["say", "w1", "Try again."]);
+    wait(15, "another try", || starts() >= 3);
 }

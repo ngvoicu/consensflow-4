@@ -132,35 +132,47 @@ pub trait Harness: Send + Sync {
 mod tests {
     use super::*;
 
-    /// What a launch adds, each named the way a list of flags names it: an option by itself,
-    /// a `-c` setting with its key, a variable with `=`. What the host hands every harness
-    /// alike (`agent_env`) is the host's, and is not counted when it is passed on unchanged.
+    /// What a launch adds, each in full: an option with its value, a `-c` setting whole, a
+    /// variable with its value. What the host hands every harness alike (`agent_env`) is the
+    /// host's, and is not counted when it is passed on unchanged.
     fn added(spec: &LaunchSpec, agent_env: &[(String, String)]) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut args = spec.args.iter();
+        let mut all = Vec::new();
+        let mut args = spec.args.iter().peekable();
         while let Some(arg) = args.next() {
-            if arg == "-c" {
-                let setting = args.next().map(String::as_str).unwrap_or_default();
-                names.push(format!("-c {}", setting.split('=').next().unwrap_or_default()));
-            } else if arg.starts_with('-') {
-                names.push(arg.clone());
+            if !arg.starts_with('-') {
+                continue;
+            }
+            match args.peek() {
+                Some(value) if !value.starts_with('-') => {
+                    all.push(format!("{arg} {value}"));
+                    args.next();
+                }
+                _ => all.push(arg.clone()),
             }
         }
         for pair in &spec.env {
             if !agent_env.contains(pair) {
-                names.push(format!("{}=", pair.0));
+                all.push(format!("{}={}", pair.0, pair.1));
             }
         }
-        names
+        all
     }
 
-    /// Whether a list names this addition. An entry stands for it up to where its own part
-    /// begins: `--model <model>` for `--model`, `-c a.b.<NAME>=…` for every `-c a.b.X`.
-    fn listed(flags: &[Flag], name: &str) -> bool {
-        flags.iter().any(|flag| {
-            let head = flag.flag.split(['<', '{']).next().unwrap_or_default().trim_end();
-            !head.is_empty() && (head.starts_with(name) || name.starts_with(head))
-        })
+    /// Whether a list's entry stands for an addition. An entry written out in full stands
+    /// for exactly that, value and all. One with a part of its own (`<…>`, `{…}`) stands for
+    /// whatever begins as it does: `--model <model>` for `--model m`.
+    fn stands_for(entry: &str, addition: &str) -> bool {
+        match entry.find(['<', '{']) {
+            None => entry == addition,
+            Some(at) => {
+                let head = entry[..at].trim_end();
+                !head.is_empty() && addition.starts_with(head)
+            }
+        }
+    }
+
+    fn listed(flags: &[Flag], addition: &str) -> bool {
+        flags.iter().any(|flag| stands_for(flag.flag, addition))
     }
 
     #[test]
@@ -191,27 +203,51 @@ mod tests {
                 mcp: Some(&mcp),
                 role_brief: "You are a worker.",
             });
-            for name in added(&spec, &agent_env) {
+            let additions = added(&spec, &agent_env);
+            for addition in &additions {
                 assert!(
-                    listed(harness.flags(), &name),
-                    "{} adds {name} and does not list it",
+                    listed(harness.flags(), addition),
+                    "{} adds `{addition}` and does not list it so",
                     harness.id()
                 );
             }
             for flag in harness.flags() {
                 assert!(!flag.why.is_empty(), "{}: {} has no reason", harness.id(), flag.flag);
+                // Nothing is listed that the fullest launch does not add.
+                assert!(
+                    additions.iter().any(|addition| stands_for(flag.flag, addition)),
+                    "{} lists `{}` and its fullest launch does not add it: {additions:#?}",
+                    harness.id(),
+                    flag.flag
+                );
             }
         }
     }
 
     #[test]
-    fn a_flag_that_is_not_listed_is_found() {
-        let flags = [Flag {
-            flag: "--model <model>",
-            why: "only when the seat names a model",
-        }];
-        assert!(listed(&flags, "--model"));
+    fn a_flag_that_is_not_listed_or_is_listed_with_another_value_is_found() {
+        let flags = [
+            Flag {
+                flag: "--model <model>",
+                why: "only when the seat names a model",
+            },
+            Flag {
+                flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox)",
+                why: "the board's own",
+            },
+            Flag {
+                flag: "-c check=false",
+                why: "one setting",
+            },
+        ];
+        assert!(listed(&flags, "--model m"));
+        assert!(listed(&flags, "--allowedTools mcp__cf-board,Bash(cf4 inbox)"));
+        assert!(listed(&flags, "-c check=false"));
+        // Not listed at all.
         assert!(!listed(&flags, "--yolo"));
-        assert!(!listed(&flags, "SECRET="));
+        assert!(!listed(&flags, "SECRET=1"));
+        // Listed, with another value: one more command allowed, a setting turned round.
+        assert!(!listed(&flags, "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 *)"));
+        assert!(!listed(&flags, "-c check=true"));
     }
 }

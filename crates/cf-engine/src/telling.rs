@@ -17,8 +17,10 @@ pub const DOOR_GRACE_MS: u64 = 10_000;
 /// How long a harness has to start a turn after Enter. All six report work within a second
 /// or two; one that has not by now did not take the Enter.
 pub const TYPED_GRACE_MS: u64 = 4_000;
-/// How many times Enter is pressed again for a typed line that started no turn.
-pub const ENTER_AGAIN: u32 = 3;
+/// How many times Enter is pressed again for a typed line that started no turn. Once covers
+/// a harness that took the line and not its Enter. More would go into whatever is on the
+/// screen when no turn started, which is exactly when that is not known.
+pub const ENTER_AGAIN: u32 = 1;
 /// How long after the person's last key in a pane the board keeps its hands off it. A
 /// screen the person has opened there (a model list, a session list) reports nothing.
 pub const PERSON_QUIET_MS: u64 = 10_000;
@@ -467,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_pressed_again_three_times_at_most_whatever_arrives_meanwhile() {
+    fn enter_is_pressed_again_only_as_often_as_the_board_does_whatever_arrives_meanwhile() {
         let mut t = idle(TYPED);
         t.next(1000, Some(1), false);
         t.line_typed(1000, 1);

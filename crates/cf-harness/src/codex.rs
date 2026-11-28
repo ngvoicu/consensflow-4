@@ -42,9 +42,10 @@ const FLAGS: &[Flag] = &[
         why: "only when the seat names a model",
     },
     Flag {
-        flag: "CF4_SESSION_FROM=CODEX_THREAD_ID",
-        why: "tells the cf4 command which variable names Codex's thread, so the board can \
-              hand later messages in with codex queue",
+        flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
+        why: "one of those settings: tells the cf4 command which variable names Codex's \
+              thread, so the board can hand later messages in with codex queue. The board's \
+              MCP server is told the same in its own environment",
     },
 ];
 

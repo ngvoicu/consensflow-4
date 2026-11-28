@@ -34,7 +34,9 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(5);
 /// How often the board looks at what there is to tell. An Enter follows its line by this
 /// much at the latest.
 const TICK: Duration = Duration::from_millis(100);
-/// How many times in a row a seat's harness may end at start before the board stops trying.
+/// How many times in a row a seat's harness may end with nothing read before the board
+/// stops starting it: at start, or after a turn in which it did not read. Each start may be
+/// a paid turn of a model.
 const START_TRIES: u32 = 2;
 /// How long an accept waits for the seat's turn to end. A seat reports its task from inside
 /// its turn, so whoever accepts at once arrives a moment before that turn is over.
@@ -73,9 +75,10 @@ struct LivePane {
     command_running: bool,
     /// Whether the agent has been given the seat's role text.
     briefed: bool,
-    /// Whether the agent in this pane knows the task its seat holds: it read it here, or
-    /// was told it as it stands.
-    knows_its_task: bool,
+    /// Whether the agent has read its inbox in this pane. With its first read it is told
+    /// the task its seat holds, as it stands; and a pane that ends with nothing read did not
+    /// do what it was started for.
+    has_read: bool,
 }
 
 /// The programs of the seats' terminals: what a seat's own commands are started under. One
@@ -494,7 +497,7 @@ impl BoardRuntime {
                             .slots()
                             .get_mut(&seat.id)
                             .and_then(|slot| slot.live.as_mut())
-                            .is_some_and(|live| !std::mem::replace(&mut live.knows_its_task, true));
+                            .is_some_and(|live| !std::mem::replace(&mut live.has_read, true));
                         if new_here {
                             board.standing_task(seat, &read)?
                         } else {
@@ -1013,7 +1016,7 @@ impl BoardRuntime {
                 door: spec.door,
                 command_running: false,
                 briefed: spec.briefed,
-                knows_its_task: false,
+                has_read: false,
             },
             pane,
         ))
@@ -1084,15 +1087,19 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
-            slot.failed_starts = if live.telling.idle_seen() {
+            // A pane is started for a seat that has something to read. One that ended with
+            // nothing read is counted, whether it got as far as idle or not.
+            slot.failed_starts = if live.has_read {
                 0
             } else {
                 slot.failed_starts + 1
             };
             if slot.failed_starts >= START_TRIES {
-                slot.start_error = Some(format!(
-                    "its harness ended at start {START_TRIES} times in a row"
-                ));
+                slot.start_error = Some(if live.telling.idle_seen() {
+                    format!("its harness ended {START_TRIES} times in a row without reading")
+                } else {
+                    format!("its harness ended at start {START_TRIES} times in a row")
+                });
             }
             slot.ended_pane = Some(live.pane_id);
         }
@@ -1154,7 +1161,13 @@ impl BoardRuntime {
                     Some(format!("{}; see: cf4 screen {}", why.reason(), seat.name))
                 }
                 Some(why) => why.map(|why| why.reason().to_owned()),
-                None => Some(start_error.unwrap_or_else(|| Hold::NoPane.reason().to_owned())),
+                None => Some(match start_error {
+                    Some(why) if why.contains("without reading") => {
+                        format!("{why}; see: cf4 screen {}", seat.name)
+                    }
+                    Some(why) => why,
+                    None => Hold::NoPane.reason().to_owned(),
+                }),
             }
         };
         Ok(SeatView {
