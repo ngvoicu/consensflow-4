@@ -1280,6 +1280,139 @@ fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
     );
 }
 
+/// What a real harness's prompt makes of a line feed, which the window sends for
+/// Shift+Enter: a new line in what is being written, and nothing sent. A Chief is started in
+/// a scratch project with nothing to read; no key goes in before its harness has said it is
+/// idle; "first", the key, "second" are typed as three keys, and the screen is read. No turn
+/// is asked for. `trust` gives the harness's own arguments that let it work in a folder it
+/// has not seen, for this one launch.
+///
+/// `CF4_NEWLINE_KEY` tries another key instead. As seen on 2026-11-29: a line feed is a new
+/// line in all six; `ESC` Enter (Alt+Enter) is one in five and sends the draft in Pi; Pi
+/// also takes Shift+Enter as a key-reporting terminal sends it.
+fn a_new_line_in_the_prompt(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    trust: &dyn Fn(&Path) -> Vec<String>,
+) {
+    let id = harness.id();
+    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let trusted = trust(&scene.project);
+    let mut add = vec!["seat", "add", "chief", "--role", "chief", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    add.extend(trusted.iter().map(String::as_str));
+    scene.cf4(&add);
+    scene.cf4(&["seat", "start", "chief"]);
+    let state = |scene: &Scene| seat_shown(scene, "chief").status.map(|status| status.state);
+    wait(120, "the harness to say that it is idle", || {
+        matches!(
+            state(&scene),
+            Some(cf_proto::ProgramState::Idle | cf_proto::ProgramState::Done)
+        )
+    });
+    std::thread::sleep(Duration::from_millis(2000));
+    // Which key is tried: the window's, unless `CF4_NEWLINE_KEY` names another.
+    let tried = Env::from_process().text("CF4_NEWLINE_KEY").map(str::to_owned);
+    let new_line: &[u8] = match tried.as_deref() {
+        None | Some("line-feed") => b"\n",
+        Some("esc-enter") => b"\x1b\r",
+        Some("shift-enter-reported") => b"\x1b[13;2u",
+        Some(other) => panic!("CF4_NEWLINE_KEY={other}: esc-enter, line-feed or shift-enter-reported"),
+    };
+    for key in [&b"first"[..], new_line, b"second"] {
+        type_into(&scene, "chief", key);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    let screen = scene.cf4(&["screen", "chief"]);
+    let after = state(&scene);
+    let _ = writeln!(std::io::stdout(), "--- {id} reports {after:?}; its screen:\n{screen}---");
+    assert!(
+        after != Some(cf_proto::ProgramState::Working),
+        "{id} began a turn: the key sent what was written\n{screen}"
+    );
+    let lines: Vec<&str> = screen.lines().collect();
+    let first = lines
+        .iter()
+        .position(|line| line.contains("first") && !line.contains("second"));
+    assert!(
+        first.is_some_and(|at| lines.get(at + 1).is_some_and(|line| line.contains("second"))),
+        "{id} did not take the key for a new line in its prompt:\n{screen}"
+    );
+}
+
+#[test]
+#[ignore = "starts real Codex on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    a_new_line_in_the_prompt(
+        None,
+        Arc::new(cf_harness::Codex),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write"],
+        &|project| {
+            vec![
+                "-c".to_owned(),
+                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
+            ]
+        },
+    );
+}
+
+#[test]
+#[ignore = "starts real Claude Code on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_claude() {
+    // As the other Claude Code test: the project is a worktree of this repository, which
+    // its owner has trusted in Claude Code.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    a_new_line_in_the_prompt(Some(&repo), Arc::new(cf_harness::Claude), Some(&model), &[], &|_| Vec::new());
+}
+
+#[test]
+#[ignore = "starts real Pi on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session"], &|_| Vec::new());
+}
+
+#[test]
+#[ignore = "starts real Devin on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Devin), Some(&model), &[], &|_| {
+        vec!["--respect-workspace-trust".to_owned(), "false".to_owned()]
+    });
+}
+
+#[test]
+#[ignore = "starts real Muse Code on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Muse), model.as_deref(), &[], &|_| {
+        vec!["--trust-workspace".to_owned()]
+    });
+}
+
+#[test]
+#[ignore = "starts real agy on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Agy), Some(&model), &[], &|project| {
+        vec![
+            "--settings".to_owned(),
+            format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+        ]
+    });
+}
+
 /// Codex with its door's command passed through a script that notes each use.
 struct CodexNoted {
     note: PathBuf,

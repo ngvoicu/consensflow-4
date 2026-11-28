@@ -5,7 +5,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { Button, Chip, Dot } from "./parts";
-import { seatLine, seatNow, stoppedOrStartedBut } from "./words";
+import { notRunningWords, seatLine, seatNow, stoppedOrStartedBut } from "./words";
 
 /** The Chief's terminal, and beside it the terminal of the member that is being looked at. */
 export function Dock({
@@ -138,10 +138,8 @@ function SeatTerminal({
           <TerminalPane bridge={bridge} paneId={seat.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted">
-            <div>{seat.stopped ? "You stopped it." : "Its terminal is not running."}</div>
-            <div className="text-xs">
-              {seat.stopped ? "It is not started for a message until you start it." : "It is started when there is something for it to read."}
-            </div>
+            <div>{notRunningWords(seat)[0]}</div>
+            <div className="max-w-md px-4 text-center text-xs">{notRunningWords(seat)[1]}</div>
             <Button kind="brand" onClick={() => void stopOrStart("seatStart")}>
               Start it
             </Button>

@@ -91,7 +91,9 @@ describe("what a terminal sends by itself", () => {
   it("sends Shift+Enter as a new line in what is being written, and leaves every other key alone", () => {
     const key = (over: Partial<Parameters<typeof sentInstead>[0]>) =>
       sentInstead({ type: "keydown", key: "Enter", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...over });
-    expect(key({ shiftKey: true })).toBe("\x1b\r");
+    // A line feed, what a terminal sends for Ctrl+J: all six harnesses take it for a new
+    // line in the prompt. `ESC` Enter (Alt+Enter) would send the draft in Pi.
+    expect(key({ shiftKey: true })).toBe("\n");
     // Plain Enter sends; so do the other combinations, as xterm.js has them.
     expect(key({})).toBeNull();
     expect(key({ shiftKey: true, ctrlKey: true })).toBeNull();

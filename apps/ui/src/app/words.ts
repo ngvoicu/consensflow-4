@@ -56,6 +56,19 @@ export function copyGoneAs(task: string, outcome: Exclude<RemoveOutcome, { reaso
 }
 
 /**
+ * The two lines under a seat whose terminal is not running: what it is, and what it waits
+ * for. The board's own reason, when it gives one, is what it waits for: a seat whose
+ * terminal is gone in the middle of its task, or could not be started, is not started "when
+ * there is something for it to read".
+ */
+export function notRunningWords(seat: SeatView): [string, string] {
+  if (seat.stopped) {
+    return ["You stopped it.", "It is not started for a message until you start it."];
+  }
+  return ["Its terminal is not running.", seat.held ?? "It is started when there is something for it to read."];
+}
+
+/**
  * What is to be said beside "done" after a seat was stopped or started: a start that
  * failed, a stop that could not end everything. Nothing when it went as asked.
  */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SeatView } from "../bindings/SeatView";
-import { acceptedAs, COLUMNS, copyGoneAs, seatNow, stoppedOrStartedBut } from "./words";
+import { acceptedAs, COLUMNS, copyGoneAs, notRunningWords, seatNow, stoppedOrStartedBut } from "./words";
 
 const seat = (over: Partial<SeatView>): SeatView => ({
   name: "w1",
@@ -37,6 +37,16 @@ describe("what the window says of a copy and of a seat it was asked to change", 
       "Its branch is left: cf4/T-1 holds commits.",
     ]);
     expect(acceptedAs("T-1", merged, { reason: "notThere", branch_left: null })[1]).toBe("Its copy was no longer there.");
+  });
+
+  it("says under a terminal that is not running what it waits for, and not that something will come when nothing will", () => {
+    const off = (over: Partial<SeatView>) => notRunningWords(seat({ running: false, paneId: null, ...over }));
+    expect(off({})).toEqual(["Its terminal is not running.", "It is started when there is something for it to read."]);
+    expect(off({ stopped: true })).toEqual(["You stopped it.", "It is not started for a message until you start it."]);
+    // The board's own reason comes first: nothing waits to be read, so nothing would start it.
+    const gone = "its terminal is gone while T-1 is under way; start it again with: cf4 seat start w1";
+    expect(off({ held: gone })).toEqual(["Its terminal is not running.", gone]);
+    expect(off({ held: "no such folder" })).toEqual(["Its terminal is not running.", "no such folder"]);
   });
 
   it("says when a start failed, and when a stop could not end everything", () => {

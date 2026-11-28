@@ -416,23 +416,32 @@ pub fn worktree_name(checkout_dir: &Path) -> Option<String> {
 /// Where the checkout git knows by this name is now, its folder being there or not; nothing
 /// when git has no checkout of that name. Read from what git keeps for each checkout: the
 /// way back to the checkout's own `.git` (gitrepository-layout, `worktrees/<id>/gitdir`).
-pub fn worktree_named(repo_dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+///
+/// An error when git could not be asked (the repository's folder is away, or cannot be
+/// read): that is not the same as git having no such checkout, and nothing may be concluded
+/// from it.
+pub fn worktree_named(
+    repo_dir: &Path,
+    name: &str,
+) -> Result<Option<std::path::PathBuf>, WorktreeError> {
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
-        return None;
+        return Err(WorktreeError::InvalidPath(format!(
+            "{name:?} is not a name git gives a checkout"
+        )));
     }
     let common = run_git_text(
         repo_dir,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .ok()?;
-    let back = std::fs::read_to_string(
-        Path::new(common.trim())
-            .join("worktrees")
-            .join(name)
-            .join("gitdir"),
-    )
-    .ok()?;
-    Path::new(back.trim()).parent().map(Path::to_path_buf)
+    )?;
+    let kept = Path::new(common.trim())
+        .join("worktrees")
+        .join(name)
+        .join("gitdir");
+    match std::fs::read_to_string(&kept) {
+        Ok(back) => Ok(Path::new(back.trim()).parent().map(Path::to_path_buf)),
+        Err(none) if none.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(why) => Err(why.into()),
+    }
 }
 
 /// Whether the repository has a branch of this name.

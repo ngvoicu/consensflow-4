@@ -20,9 +20,11 @@ export const FOCUS_LOST = "\x1b[O";
 
 /**
  * What a key is sent as, when that is not what xterm.js would send; `null` for every key it
- * is left to. One key: Shift+Enter. xterm.js sends it as plain Enter, which sends the line;
- * every one of the six harnesses takes `ESC` then Enter for "a new line in what I am
- * writing", and so does the board when it reads the person's keys.
+ * is left to. One key: Shift+Enter. xterm.js sends it as plain Enter, which sends the line.
+ * It goes as a line feed instead, which is what a terminal sends for Ctrl+J: each of the six
+ * harnesses takes that for a new line in what is being written and sends nothing (seen in
+ * each: `live_newline_<harness>`), and the board reads it as one. `ESC` then Enter, what a
+ * terminal sends for Alt+Enter, is a new line in five of them and sends the draft in Pi.
  */
 export function sentInstead(key: { type: string; key: string; shiftKey: boolean; ctrlKey: boolean; altKey: boolean; metaKey: boolean }): string | null {
   const shiftEnterAlone = key.key === "Enter" && key.shiftKey && !key.ctrlKey && !key.altKey && !key.metaKey;
@@ -30,7 +32,7 @@ export function sentInstead(key: { type: string; key: string; shiftKey: boolean;
 }
 
 /** A new line in what is being written, not the end of it. */
-export const NEW_LINE_IN_THE_DRAFT = "\x1b\r";
+export const NEW_LINE_IN_THE_DRAFT = "\n";
 
 /** A terminal as far as this file needs it: xterm.js, in a window or without one. */
 export interface WithCore {

@@ -563,8 +563,20 @@ impl WorktreeManager {
     /// Where a task's copy is, as git has it. The copy is the checkout git made for it,
     /// known by git's own name for it; not whatever stands at its folder, and not whatever
     /// has its branch checked out.
-    fn whereabouts(project_dir: &Path, record: &WorktreeRecord) -> Whereabouts {
+    ///
+    /// An error when git cannot be asked: the project's folder away, a repository that
+    /// cannot be read. Nothing is concluded from that. "Git has no such checkout" is said
+    /// only when git answered.
+    fn whereabouts(
+        project_dir: &Path,
+        record: &WorktreeRecord,
+    ) -> Result<Whereabouts, WorktreeError> {
         let copy_path = Path::new(&record.path);
+        // Asked first, and its answer needed: what git has registered for this project.
+        let registered = git::worktrees_registered(project_dir)?;
+        let at_the_folder = registered
+            .iter()
+            .any(|made| git::same_place(Path::new(&made.at), copy_path));
         // For a copy made before names were kept: the name the folder itself gives.
         let name = record
             .git_name
@@ -573,13 +585,13 @@ impl WorktreeManager {
         let Some(name) = name else {
             // No name to go by. Git may still list a checkout at the folder, the folder
             // being gone: that is the copy, deleted by hand.
-            return if !copy_path.exists() && git::worktree_registered(project_dir, copy_path) {
+            return Ok(if !copy_path.exists() && at_the_folder {
                 Whereabouts::Here
             } else {
                 Whereabouts::Gone
-            };
+            });
         };
-        match git::worktree_named(project_dir, &name) {
+        Ok(match git::worktree_named(project_dir, &name)? {
             Some(at) if git::same_place(&at, copy_path) => {
                 // The folder, when it is there, says itself which checkout it is: a folder
                 // somebody put in the copy's place is not the copy.
@@ -591,7 +603,7 @@ impl WorktreeManager {
             }
             Some(at) => Whereabouts::Moved(at),
             None => Whereabouts::Gone,
-        }
+        })
     }
 
     /// What is said of a copy that is not a checkout at its folder; nothing when it is there
@@ -603,7 +615,7 @@ impl WorktreeManager {
         record: &WorktreeRecord,
     ) -> Result<Option<RemoveOutcome>, WorktreeError> {
         let copy_path = Path::new(&record.path);
-        Ok(match Self::whereabouts(project_dir, record) {
+        Ok(match Self::whereabouts(project_dir, record)? {
             Whereabouts::Here if copy_path.exists() => None,
             Whereabouts::Here => {
                 // Its folder was deleted by hand, and git lists it still. Git is told; only
@@ -2710,6 +2722,39 @@ mod tests {
         assert!(!copy.exists());
         assert!(own.join("feature.txt").exists());
         assert!(git::branch_exists(&repo, "cf4/T-100"));
+    }
+
+    #[test]
+    fn a_copy_is_not_judged_when_git_cannot_be_asked() {
+        // The project's folder is away (renamed, or on a disk that is not there). Git cannot
+        // be asked what it has, and that is not the same as git having nothing: the copy is
+        // neither called "not a checkout" nor forgotten.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+        let copy = Path::new(&rec.path);
+        merged(&mgr, &repo, &rec);
+        let away = tmp.path().join("repo-away");
+        fs::rename(&repo, &away).unwrap();
+
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            assert!(asked.is_err(), "judged without git: {asked:?}");
+        }
+        assert!(copy.join("kept.tmp").exists());
+
+        // The same when the copy's folder is away as well: nothing is known, nothing is said
+        // to be gone.
+        let copy_away = tmp.path().join("copy-away");
+        fs::rename(copy, &copy_away).unwrap();
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            assert!(asked.is_err(), "judged without git: {asked:?}");
+        }
+
+        // Both back where they were, the copy is judged as before.
+        fs::rename(&copy_away, copy).unwrap();
+        fs::rename(&away, &repo).unwrap();
+        let (_, files, anyway_removes) = kept(mgr.remove_copy(&repo, &rec).unwrap());
+        assert_eq!(files, ["kept.tmp"]);
+        assert!(anyway_removes);
     }
 
     #[test]

@@ -334,6 +334,9 @@ mod tests {
 
     #[test]
     fn a_new_line_inside_the_draft_does_not_send_it() {
+        // A line feed, which is what the window sends for Shift+Enter.
+        assert!(after(&[b"line one", b"\n", b"line two"]));
+        assert!(!after(&[b"line one", b"\n", b"line two", b"\r"]));
         // Alt+Enter, and Shift+Enter as a key-reporting terminal sends it.
         assert!(after(&[b"line one", b"\x1b\r", b"line two"]));
         assert!(after(&[b"line one", b"\x1b[13;2u"]));
