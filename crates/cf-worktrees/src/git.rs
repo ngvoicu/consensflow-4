@@ -539,6 +539,14 @@ pub fn worktree_named(
     Ok(back.parent().map(Path::to_path_buf))
 }
 
+/// Whether the repository that answers at this folder has this commit.
+pub fn has_commit(repo_dir: &Path, commit: &str) -> bool {
+    matches!(
+        git(repo_dir, &["cat-file", "-e", &format!("{commit}^{{commit}}")]),
+        Ok(out) if out.success()
+    )
+}
+
 /// The commit the branch of exactly this name points at; nothing when there is no such
 /// branch. A tag or anything else of the same name is not asked about.
 pub fn branch_tip(repo_dir: &Path, branch: &str) -> Option<String> {

@@ -263,8 +263,8 @@ pub fn reply(reply: &BoardReply) -> String {
                 branch_deleted,
                 branch_left,
             } => format!(
-                "{}'s copy is no longer there: its checkout was already gone, and the board \
-                 no longer lists it.{}{}\n",
+                "{}'s copy is no longer there: nothing is at its folder and git has no \
+                 checkout at it. The board no longer lists it.{}{}\n",
                 task.id,
                 branch_deleted_words(branch_deleted.as_deref()),
                 branch_left_words(branch_left.as_deref())
@@ -507,7 +507,7 @@ mod tests {
         });
         assert!(gone.contains("no longer there") && !gone.contains("is removed"), "{gone}");
         // What was done is said: the branch that was still there is deleted.
-        assert!(!gone.contains("nothing was removed"), "{gone}");
+        assert!(!gone.to_lowercase().contains("nothing was removed"), "{gone}");
         assert!(gone.contains("Its branch cf4/T-1, which holds nothing the project lacks, is deleted."), "{gone}");
         let kept = |anyway_removes| {
             removal(RemoveOutcome::Kept {

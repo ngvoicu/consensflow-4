@@ -56,7 +56,7 @@ export function copyGoneAs(task: string, outcome: Exclude<RemoveOutcome, { reaso
       return [`${task}'s copy is removed.`, ...branchLeft(outcome.branch_left)];
     case "notThere":
       return [
-        `${task}'s copy is no longer there: its checkout was already gone, and the board no longer lists it.`,
+        `${task}'s copy is no longer there: nothing is at its folder and git has no checkout at it. The board no longer lists it.`,
         ...branchDeleted(outcome.branch_deleted),
         ...branchLeft(outcome.branch_left),
       ];

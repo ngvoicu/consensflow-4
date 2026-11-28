@@ -28,7 +28,7 @@ describe("what the window says of a copy and of a seat it was asked to change", 
     expect(gone).toContain("no longer there");
     expect(gone).not.toContain("is removed");
     // What was done is said: the branch that was still there is deleted.
-    expect(gone).not.toContain("nothing was removed");
+    expect(gone.toLowerCase()).not.toContain("nothing was removed");
     expect(gone).toContain("Its branch cf4/T-1, which holds nothing the project lacks, is deleted.");
   });
 

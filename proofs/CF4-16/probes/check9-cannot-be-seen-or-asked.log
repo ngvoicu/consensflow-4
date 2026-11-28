@@ -1,0 +1,24 @@
+   Compiling cf-worktrees v4.0.0-alpha.1 (/private/tmp/cf4-review-T24.YyqZc6/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+     Running unittests src/lib.rs (target/debug/deps/cf_worktrees-d40753f90a0f76f6)
+
+running 4 tests
+test manager::tests::review_access_and_empty_record ... DENIED parent: both errored, index and kept.tmp preserved
+DENIED copy: both errored, index and kept.tmp preserved
+DENIED gitfile: both errored, index and kept.tmp preserved
+DENIED back-pointer: both errored, index and kept.tmp preserved
+EMPTY BACK-POINTER: errored with folder present and away
+ok
+test manager::tests::review_deinitialized_submodule_and_away_copy ... WRONG REPOSITORY: NotThere { branch_deleted: Some("cf4/T-100"), branch_left: None }, copy_is_gone=true, real_registration=true kept_file=true outer_branch_after=""
+ok
+test manager::tests::review_file_shapes ... copy pointer empty: native names checkout=false answer=Ok(Kept { explanation: "what is at /var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpYsHzka/copies/demo/T-100 is not a checkout git has for this task any more, and the board does not delete a folder it cannot tell is the copy. Remove the folder yourself, then ask again", blocking_paths: [], anyway_removes: false })
+copy pointer symlink: native names checkout=true answer=Ok(Kept { explanation: "what is at /var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpfZQ2tU/copies/demo/T-100 is not a checkout git has for this task any more, and the board does not delete a folder it cannot tell is the copy. Remove the folder yourself, then ask again", blocking_paths: [], anyway_removes: false })
+admin pointer truncated: native names checkout=true answer=Ok(Kept { explanation: "it was moved: git has it at /tmp now, and nothing there is touched. Move it back with: git worktree move '/tmp' '/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcmrZJm/copies/demo/T-100'; or remove it there yourself with: git worktree remove '/tmp'; then ask again", blocking_paths: [], anyway_removes: false })
+admin pointer root with copy away: native names checkout=false answer=Ok(NotThere { branch_deleted: None, branch_left: Some("cf4/T-100 could not be deleted (cannot delete branch 'cf4/T-100' used by worktree at '/')") })
+ok
+test manager::tests::review_final_listing ... PARTIAL LIST: listed=Ok([Checkout { at: "/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpQCa7NE/repo", branch: Some("main") }]) final_confirmation=Ok(()) real_index=true
+FAILED LIST: final_confirmation=Err(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" }))
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 69 filtered out; finished in 6.29s
+

@@ -576,6 +576,18 @@ impl WorktreeManager {
         let copy_path = Path::new(&record.path);
         // Asked first, and its answer needed: what git has registered for this project.
         let registered = git::worktrees_registered(project_dir)?;
+        // Git answers at the project's folder for whatever repository that folder is in. The
+        // copy's own repository has the commit the copy was made from; one that does not is
+        // another (a project that lost its own `.git` is answered for by the one around
+        // it), and nothing it says is about this copy.
+        if !git::has_commit(project_dir, &record.base_commit) {
+            return Err(WorktreeError::Git {
+                cmd: format!("git -C {} cat-file -e {}", project_dir.display(), record.base_commit),
+                stderr: "the repository that answers at the project's folder does not have the \
+                         commit this copy was made from: it is not the copy's repository"
+                    .to_owned(),
+            });
+        }
         let at_the_folder = registered
             .iter()
             .any(|made| git::same_place(Path::new(&made.at), copy_path));
@@ -729,15 +741,18 @@ impl WorktreeManager {
                     "nothing is at {path}, and this copy was made before the board kept \
                      git's name for copies: it cannot tell whether the copy was removed or \
                      moved. Git has {others} now. If none of that is this task's copy, the \
-                     board lets go of it on your word",
+                     board lets go of it, and removes nothing, with: cf4 copy remove {task} \
+                     --anyway",
                     path = record.path,
+                    task = record.task_id,
                     others = if others.is_empty() {
                         "no other checkout of the project".to_owned()
                     } else {
                         format!("these checkouts of the project: {}", others.join(", "))
                     },
                 ),
-                true,
+                // Nothing would be removed, so removing is not what is offered.
+                false,
             ),
         })
     }
@@ -2917,7 +2932,10 @@ mod tests {
             let (why, _, anyway_removes) = kept(mgr.remove_copy(&repo, &rec).unwrap());
             assert!(why.contains("cannot tell") && why.contains("elsewhere"), "{why}");
             assert!(!why.contains("it was moved"), "a guess was given for an answer: {why}");
-            assert!(anyway_removes, "the person can say it is gone");
+            // Nothing would be removed on the person's word, so removing is not what is
+            // offered: the answer itself names how to have the board let go of it.
+            assert!(!anyway_removes);
+            assert!(why.contains("cf4 copy remove T-100 --anyway"), "{why}");
 
             match mgr.remove_copy_anyway(&repo, &rec).unwrap() {
                 RemoveOutcome::NotThere {
@@ -3198,6 +3216,16 @@ mod tests {
             assert!(asked.is_err(), "judged by a repository that is not the copy's: {asked:?}");
         }
         assert!(copy.join("kept.tmp").exists());
+
+        // The same with the copy's folder away, so that the copy cannot say which repository
+        // it belongs to: the outer one does not have the commit the copy was made from, and
+        // is not asked. It has a branch of the task's name of its own, merged; that stays.
+        git::run_git(&outer, &["branch", "cf4/T-100"]).unwrap();
+        fs::rename(copy, tmp.path().join("copy-away")).unwrap();
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            assert!(asked.is_err(), "judged by a repository that is not the copy's: {asked:?}");
+        }
+        assert!(git::branch_exists(&outer, "cf4/T-100"));
     }
 
     #[test]

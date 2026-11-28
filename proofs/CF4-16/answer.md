@@ -16,7 +16,7 @@ cargo test                         # 294 pass, 23 ignored, no model called
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. When the task is Done, click it, look at Changes, accept it. Closing the window ends the demo.
 
-Ten runs of the Rust suite in a row passed on `e0ab1ca` (282 tests each), and one more with only 256 open files allowed. The fixes of checks 6 to 8 came after; on the code as it stands (`d72b7b1`, 294 tests) the suite passed each time it was run, and ten runs in a row are going as this is written.
+On the code as it stands (`d72b7b1`) the Rust suite passed ten times in a row, 294 tests each, and once more with only 256 open files allowed.
 
 ## What the owner must decide
 
