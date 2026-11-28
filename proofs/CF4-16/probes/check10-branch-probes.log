@@ -1,0 +1,24 @@
+   Compiling cf-worktrees v4.0.0-alpha.1 (/private/tmp/cf4-review-T25.lySb1I/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.37s
+     Running unittests src/lib.rs (target/debug/deps/cf_worktrees-d40753f90a0f76f6)
+
+running 6 tests
+test manager::tests::review_bisect ... BISECT: git's own deletion=Err(Git { cmd: "git branch -D cf4/T-100", stderr: "error: cannot delete branch 'cf4/T-100' used by worktree at '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpeXcpux/review-copy' for bisect" }), careful=Ok(Removed { branch_left: None }), reset=Err(Git { cmd: "git bisect reset", stderr: "fatal: invalid reference: cf4/T-100\nerror: could not check out original HEAD 'cf4/T-100'. Try 'git bisect reset <commit>'." }), task branch=None
+ok
+test manager::tests::review_case_spelling ... CASE: project on "cf4/t-100", before="refs/heads/cf4/T-100" result=Ok(Removed { branch_left: None }), remaining="", project HEAD=Err(Git { cmd: "git rev-parse HEAD", stderr: "fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'" })
+ok
+test manager::tests::review_compare_and_delete ... STALE TIP err=true new tip preserved=true
+ok
+test manager::tests::review_detached_and_default_paths ... DETACHED: Err(DetachedHead), copy alive=true
+NAMED: Ok(Kept { explanation: "worktree has uncommitted changes or non-carried ignored files; kept for safety", blocking_paths: ["kept.tmp"], anyway_removes: true })
+ok
+test manager::tests::review_symlink_parent ... PATH: specified=/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/current/../copies/demo/T-100 physical=/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100 same_place=false careful=Ok(Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/current/../copies/demo/T-100'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100'; then ask again", blocking_paths: [], anyway_removes: false }) forced=Ok(Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/current/../copies/demo/T-100'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcZ2EvP/volume/copies/demo/T-100'; then ask again", blocking_paths: [], anyway_removes: false })
+ok
+test manager::tests::review_unavailable_link_target ... OFFLINE LINK: Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/copies/demo/T-100'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100'; then ask again", blocking_paths: [], anyway_removes: false }
+advised git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/copies/demo/T-100': exit status: 128 fatal: validation failed, cannot move working tree: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100/.git' does not exist
+advised git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100': exit status: 0 
+after return staged=Err(Git { cmd: "git show :draft", stderr: "fatal: gitfile does not point to a valid repository: /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpHSahoB/volume/demo/T-100/.git" }) workfile=Ok("working copy")
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 71 filtered out; finished in 5.48s
+

@@ -496,7 +496,7 @@ impl BoardRuntime {
                 let outcome = if anyway {
                     worktrees.remove_copy_anyway(project_dir, &copy)
                 } else {
-                    worktrees.remove_copy(project_dir, &copy)
+                    worktrees.remove_kept_copy(project_dir, &copy)
                 }
                 .map_err(|e| {
                     refused(format!(

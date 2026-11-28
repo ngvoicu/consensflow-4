@@ -1713,12 +1713,14 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     assert!(copy.exists());
     assert!(scene.board().tasks[0].copy.is_some());
 
-    // On their word, having been shown what is in it, it goes: folder, branch and record.
+    // On their word, having been shown what is in it, it goes: folder and record. The
+    // task's branch is left, and the answer names the command for it.
     let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
     assert!(gone.contains("T-1's copy is removed"), "{gone}");
+    assert!(gone.contains("Its branch is left: ") && gone.contains("git branch -d cf4/T-1"), "{gone}");
     assert!(!copy.exists());
     assert!(scene.board().tasks[0].copy.is_none());
-    assert_eq!(git(&scene.project, &["branch", "--list", "cf4/T-1"]), "");
+    assert!(git(&scene.project, &["branch", "--list", "cf4/T-1"]).contains("cf4/T-1"));
     // What was merged is untouched.
     assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
 
