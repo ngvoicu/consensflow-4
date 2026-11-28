@@ -394,6 +394,7 @@ mod tests {
                 copy: None,
             }],
             unread_for_you: 2,
+            change: 0,
         });
         assert!(text.contains("  chief  chief  pi  not running\n"), "{text}");
         assert!(

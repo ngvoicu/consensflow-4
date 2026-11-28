@@ -412,6 +412,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_host_on_the_same_home_is_refused_whatever_socket_it_is_given() {
+        use crate::server::ServerError;
+        use crate::BoardConfig;
+
+        // Two hosts on one board store would each start terminals for the same seats.
+        let tmp = tempfile::tempdir().unwrap();
+        let config = || BoardConfig {
+            ledger_path: tmp.path().join("home/board.sqlite3"),
+            copies_root: tmp.path().join("home/copies"),
+            launches_root: tmp.path().join("home/launches"),
+            cf4: "/usr/bin/true".into(),
+            env: cf_base::env::Env::from_pairs([("HOME", tmp.path().join("home").into_os_string())]),
+            harnesses: Vec::new(),
+        };
+        let first_sock = tmp.path().join("first.sock");
+        let first = Arc::new(HostServer::new(&first_sock).with_board(config()));
+        let stop_first = first.shutdown_handle();
+        let first_task = {
+            let server = Arc::clone(&first);
+            tokio::spawn(async move { server.run().await })
+        };
+        let _ = connect_when_ready(&first_sock, "the person").await;
+
+        let second_sock = tmp.path().join("second.sock");
+        let second = HostServer::new(&second_sock).with_board(config());
+        let refused = tokio::time::timeout(Duration::from_secs(5), second.run()).await;
+        match refused {
+            Ok(Err(ServerError::HomeInUse { store })) => {
+                assert_eq!(store, tmp.path().join("home/board.sqlite3"));
+            }
+            Ok(other) => panic!("expected the second host to be refused for the home, got {other:?}"),
+            Err(_) => panic!("a second host started on a home that has one"),
+        }
+        // It took nothing: no socket of its own is left behind.
+        assert!(!second_sock.exists());
+
+        // With the first gone, another host on that home starts.
+        let _ = stop_first.send(true);
+        assert!(first_task.await.unwrap().is_ok());
+        let third = Arc::new(HostServer::new(&second_sock).with_board(config()));
+        let stop_third = third.shutdown_handle();
+        let third_task = {
+            let server = Arc::clone(&third);
+            tokio::spawn(async move { server.run().await })
+        };
+        let _ = connect_when_ready(&second_sock, "the person").await;
+        let _ = stop_third.send(true);
+        assert!(third_task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pane_is_sent_once_to_a_client_however_often_it_attaches_and_not_after_it_detaches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("once.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let (client, _) = connect_when_ready(&sock, "the window").await;
+        // Says a word each time a line is typed into it.
+        let pane_id = match client
+            .request(HostRequest::PaneSpawn {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "stty -echo; for word in ONE TWO THREE; do read line; echo $word; done; sleep 5"
+                        .into(),
+                ],
+                cwd: tmp.path().to_string_lossy().to_string(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::PaneSpawned { pane_id } => pane_id,
+            other => panic!("expected PaneSpawned, got {other:?}"),
+        };
+        let attach = || HostRequest::PaneAttach {
+            pane_id: pane_id.clone(),
+            since_seq: None,
+        };
+        let enter = || HostRequest::PaneInput {
+            pane_id: pane_id.clone(),
+            data_base64: STANDARD.encode(b"\n"),
+        };
+        // What the client is sent of the pane's output within a moment: each piece's number.
+        async fn pieces(events: &mut broadcast::Receiver<HostEvent>, wait_ms: u64) -> Vec<u64> {
+            let mut seen = Vec::new();
+            let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            while let Ok(Ok(event)) = tokio::time::timeout_at(until, events.recv()).await {
+                if let HostEvent::PaneOutput { seq, .. } = event {
+                    seen.push(seq);
+                }
+            }
+            seen
+        }
+
+        // The window shows the pane, and shows it again (a second view of the same pane).
+        let mut events = client.subscribe();
+        assert!(matches!(client.request(attach()).await.unwrap(), HostResponse::PaneAttached { .. }));
+        assert!(matches!(client.request(attach()).await.unwrap(), HostResponse::PaneAttached { .. }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = pieces(&mut events, 50).await;
+        client.request(enter()).await.unwrap();
+        let once = pieces(&mut events, 600).await;
+        assert!(!once.is_empty(), "nothing of the pane's output was sent");
+        let mut distinct = once.clone();
+        distinct.dedup();
+        assert_eq!(once, distinct, "a piece of output was sent twice");
+
+        // It stops showing the pane: nothing more of it is sent.
+        assert_eq!(
+            client.request(HostRequest::PaneDetach { pane_id: pane_id.clone() }).await.unwrap(),
+            HostResponse::Ok
+        );
+        client.request(enter()).await.unwrap();
+        assert_eq!(pieces(&mut events, 600).await, Vec::<u64>::new(), "sent after it detached");
+
+        // Shown again, the history holds what was missed, and what comes next is sent once.
+        let HostResponse::PaneAttached { replay_base64, .. } = client.request(attach()).await.unwrap() else {
+            panic!("expected PaneAttached");
+        };
+        let history = String::from_utf8_lossy(&STANDARD.decode(replay_base64).unwrap()).into_owned();
+        assert!(history.contains("ONE") && history.contains("TWO"), "{history:?}");
+        client.request(enter()).await.unwrap();
+        let again = pieces(&mut events, 600).await;
+        assert_eq!(again.len(), 1, "{again:?}");
+
+        let _ = shutdown.send(true);
+        assert!(srv_task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
     async fn a_client_that_falls_behind_is_resynced_and_the_pane_runs_to_its_end() {
         use tokio::io::AsyncReadExt;
 

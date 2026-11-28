@@ -162,8 +162,13 @@ pub enum HostEvent {
     DesktopLeaseChanged {
         snapshot: DesktopLeaseSnapshot,
     },
-    /// Something on a project's board changed; a client that shows the board asks for it again.
+    /// Something on a project's board changed; a client that shows the board asks for it
+    /// again. `change` counts up with every change for as long as the host runs, and a board
+    /// says which number it is as of: a client that has a board as of this number or a later
+    /// one need not ask. A client that fell behind is sent the latest number for every board.
     BoardChanged {
         project: String,
+        #[ts(type = "number")]
+        change: u64,
     },
 }

@@ -150,7 +150,9 @@ pub struct BoardRuntime {
     wake: Notify,
     /// What the telling of panes counts its time from.
     began: Instant,
-    changed: broadcast::Sender<String>,
+    changed: broadcast::Sender<(String, u64)>,
+    /// How many changes of any board have been announced since the host began.
+    changes: std::sync::atomic::AtomicU64,
     rt: tokio::runtime::Handle,
 }
 
@@ -202,16 +204,30 @@ impl BoardRuntime {
             wake: Notify::new(),
             began: Instant::now(),
             changed,
+            changes: std::sync::atomic::AtomicU64::new(0),
             rt,
         }))
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    /// Each change of a board as it happens: which board, and the change's number.
+    pub fn subscribe(&self) -> broadcast::Receiver<(String, u64)> {
         self.changed.subscribe()
     }
 
+    /// Every board with the number of the last change announced: what a client that fell
+    /// behind is sent, so that it asks again for whichever board it shows.
+    pub fn all_changed(&self) -> Vec<(String, u64)> {
+        let now = self.changes.load(std::sync::atomic::Ordering::SeqCst);
+        self.board
+            .ledger()
+            .projects()
+            .map(|projects| projects.into_iter().map(|project| (project.slug, now)).collect())
+            .unwrap_or_default()
+    }
+
     fn touched(&self, project: &Project) {
-        let _ = self.changed.send(project.slug.clone());
+        let number = self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let _ = self.changed.send((project.slug.clone(), number));
         self.wake.notify_one();
     }
 
@@ -1229,6 +1245,9 @@ impl BoardRuntime {
     }
 
     fn view(&self, project: &Project) -> Result<BoardView, BoardError> {
+        // Read before the board is: the board may then be newer than its number says, which
+        // costs one more asking, and never older.
+        let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
         let ledger = self.board.ledger();
         let mut seats = Vec::new();
         for seat in ledger.seats(project.id)? {
@@ -1244,6 +1263,7 @@ impl BoardRuntime {
             tasks,
             unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len())
                 .unwrap_or(u32::MAX),
+            change,
         })
     }
 }

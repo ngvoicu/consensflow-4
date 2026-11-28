@@ -119,6 +119,11 @@ pub struct BoardView {
     pub tasks: Vec<TaskView>,
     /// Messages for the person that the person has not read.
     pub unread_for_you: u32,
+    /// The number of the last change this board is as of. Changes are announced with their
+    /// numbers, which count up for as long as the host runs: a board as of an older number
+    /// than one announced since is out of date.
+    #[ts(type = "number")]
+    pub change: u64,
 }
 
 /// One call on the board. Who may make it is the board's rule, not the caller's claim.

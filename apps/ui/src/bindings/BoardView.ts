@@ -7,4 +7,10 @@ export type BoardView = { project: ProjectView, seats: Array<SeatView>, tasks: A
 /**
  * Messages for the person that the person has not read.
  */
-unreadForYou: number, };
+unreadForYou: number, 
+/**
+ * The number of the last change this board is as of. Changes are announced with their
+ * numbers, which count up for as long as the host runs: a board as of an older number
+ * than one announced since is out of date.
+ */
+change: number, };

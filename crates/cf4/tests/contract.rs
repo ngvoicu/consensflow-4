@@ -707,6 +707,43 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
 }
 
 #[test]
+fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
+    // A window keeps the board it shows up to date by these: each says which board and
+    // carries a number, and the board as asked for says which number it is as of. A board
+    // as of an older number than the last one announced is out of date.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let before = scene.board().change;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (client, _) = runtime.block_on(async {
+        HostClient::connect(&scene.host.socket, "the person's window").await.unwrap()
+    });
+    let mut events = client.subscribe();
+
+    scene.cf4(&["task", "new", "One"]);
+    scene.cf4(&["task", "new", "Two"]);
+    let after = scene.board();
+    assert!(after.change > before, "{} then {}", before, after.change);
+
+    let mut announced = Vec::new();
+    runtime.block_on(async {
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Ok(event)) = tokio::time::timeout_at(until, events.recv()).await {
+            if let cf_proto::HostEvent::BoardChanged { project, change } = event {
+                assert_eq!(project, after.project.slug);
+                announced.push(change);
+            }
+        }
+    });
+    assert!(announced.len() >= 2, "{announced:?}");
+    assert!(announced.windows(2).all(|pair| pair[0] < pair[1]), "{announced:?}");
+    assert!(announced.iter().all(|change| *change > before), "{announced:?}");
+    // Asked for after the last announcement, the board is as of that number or a later one.
+    let last = *announced.last().unwrap();
+    assert!(scene.board().change >= last);
+}
+
+#[test]
 fn what_the_terminal_reports_by_itself_is_not_the_persons_typing() {
     // A harness asks its terminal to say when the window gets and loses focus and where
     // the pointer is. The window passes those on. They are not keys of the person's: a

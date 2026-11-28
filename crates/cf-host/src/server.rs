@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,8 @@ pub enum ServerError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("a host is already running on this home, at another socket (its board is {store})")]
+    HomeInUse { store: PathBuf },
     #[error("the board could not be opened: {0}")]
     Board(String),
     #[error("socket I/O error: {0}")]
@@ -117,6 +119,44 @@ impl HostServer {
         }
     }
 
+    /// The lock on the board's store, held for as long as this host runs. Asked for again
+    /// for a moment when found held, like the socket's: a host that has just ended can
+    /// leave it held a little longer.
+    async fn take_home_lock(&self, store: &Path) -> Result<std::fs::File, ServerError> {
+        if let Some(parent) = store.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut lock_path = store.to_path_buf().into_os_string();
+        lock_path.push(".lock");
+        let give_up = tokio::time::Instant::now() + LOCK_PATIENCE;
+        loop {
+            let mut options = std::fs::OpenOptions::new();
+            options.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let unknown = |source: std::io::Error| ServerError::LockUnknown {
+                path: store.to_path_buf(),
+                source,
+            };
+            let file = options.open(&lock_path).map_err(unknown)?;
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if tokio::time::Instant::now() >= give_up {
+                        return Err(ServerError::HomeInUse {
+                            store: store.to_path_buf(),
+                        });
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(std::fs::TryLockError::Error(source)) => return Err(unknown(source)),
+            }
+        }
+    }
+
     fn try_instance_lock(&self) -> Result<std::fs::File, ServerError> {
         let mut lock_path = self.socket_path.clone().into_os_string();
         lock_path.push(".lock");
@@ -152,6 +192,18 @@ impl HostServer {
         // was left by a host that is gone, so it may be replaced; without the lock it is not
         // touched.
         let _instance_lock = self.take_instance_lock().await?;
+        // One host per home, whatever socket it is given: two hosts on one board store
+        // would each start terminals for the same seats. The store's own lock is taken
+        // before anything of this host's is made.
+        let store = self
+            .board
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|config| config.ledger_path.clone()));
+        let _home_lock = match store {
+            Some(store) => Some(self.take_home_lock(&store).await?),
+            None => None,
+        };
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -391,24 +443,31 @@ async fn handle_client(
     // Each client is told when a board changes; what changed, it asks for.
     let board_task = board.as_ref().map(|board| {
         let mut changes = board.subscribe();
+        let board = Arc::clone(board);
         let out = out_tx.clone();
         tokio::spawn(async move {
             loop {
-                let project = match changes.recv().await {
-                    Ok(project) => project,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                let changed = match changes.recv().await {
+                    Ok(one) => vec![one],
+                    // A client that fell behind missed changes it will never be told of one
+                    // by one: it is told the latest number for every board instead.
+                    Err(broadcast::error::RecvError::Lagged(_)) => board.all_changed(),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                let ev = HostEvent::BoardChanged { project };
-                if out.send(WireFrame::Event { ev }).await.is_err() {
-                    break;
+                for (project, change) in changed {
+                    let ev = HostEvent::BoardChanged { project, change };
+                    if out.send(WireFrame::Event { ev }).await.is_err() {
+                        return;
+                    }
                 }
             }
         })
     });
 
-    let mut attached: HashSet<String> = HashSet::new();
-    let mut forwarders = Vec::new();
+    // The panes this client is shown, each with the one task that sends it that pane's
+    // output. Shown a second time, a pane is sent from its history on by a new task and the
+    // old one is ended; no longer shown, it is sent no more.
+    let mut attached: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut lines = BufReader::new(read_half).lines();
 
     while let Ok(Some(line)) = lines.next_line().await {
@@ -523,13 +582,17 @@ async fn handle_client(
             HostRequest::PaneAttach { pane_id, since_seq } => {
                 match panes.attach(&pane_id, since_seq) {
                     Some((pane, replay, rx)) => {
-                        attached.insert(pane_id.clone());
-                        forwarders.push(tokio::spawn(forward_pane(
+                        let forwarder = tokio::spawn(forward_pane(
                             rx,
                             panes.get(&pane_id),
                             out_tx.clone(),
                             replay.seq,
-                        )));
+                        ));
+                        if let Some(before) = attached.insert(pane_id.clone(), forwarder) {
+                            // Counted once as a client of the pane, however often it asks.
+                            before.abort();
+                            panes.detach(&pane_id);
+                        }
                         HostResponse::PaneAttached {
                             pane,
                             replay_base64: STANDARD.encode(replay.bytes),
@@ -543,7 +606,8 @@ async fn handle_client(
                 }
             }
             HostRequest::PaneDetach { pane_id } => {
-                if attached.remove(&pane_id) {
+                if let Some(forwarder) = attached.remove(&pane_id) {
+                    forwarder.abort();
                     panes.detach(&pane_id);
                 }
                 HostResponse::Ok
@@ -598,7 +662,8 @@ async fn handle_client(
                 },
             },
             HostRequest::PaneKill { pane_id } => {
-                attached.remove(&pane_id);
+                // A client that is shown the pane is still told of its end: the task that
+                // sends it the pane's output is left to say so.
                 if panes.kill(&pane_id) {
                     HostResponse::Ok
                 } else {
@@ -711,11 +776,9 @@ async fn handle_client(
         }
     }
 
-    for pane_id in attached {
+    for (pane_id, forwarder) in attached {
+        forwarder.abort();
         panes.detach(&pane_id);
-    }
-    for task in forwarders {
-        task.abort();
     }
     lease_task.abort();
     if let Some(task) = board_task {
