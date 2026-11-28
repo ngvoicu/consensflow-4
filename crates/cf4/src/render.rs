@@ -144,6 +144,11 @@ fn message(message: &MessageView) -> String {
     out
 }
 
+/// The task's branch, when it is still there after its copy went, and why.
+fn branch_left_words(branch_left: Option<&str>) -> String {
+    branch_left.map_or_else(String::new, |why| format!(" Its branch is left: {why}."))
+}
+
 fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView) -> String {
     match outcome {
         AcceptOutcome::Merged { merged_commit, .. } => {
@@ -153,13 +158,22 @@ fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView
                 Some(RemoveOutcome::Kept {
                     explanation,
                     blocking_paths,
+                    ..
                 }) => {
                     let _ = write!(out, " Its copy was kept: {explanation}");
                     if !blocking_paths.is_empty() {
                         let _ = write!(out, " ({})", blocking_paths.join(", "));
                     }
                 }
-                Some(RemoveOutcome::Removed) | None => out.push_str(" Its copy is removed."),
+                Some(RemoveOutcome::Removed { branch_left }) => {
+                    out.push_str(" Its copy is removed.");
+                    out.push_str(&branch_left_words(branch_left.as_deref()));
+                }
+                Some(RemoveOutcome::NotThere { branch_left }) => {
+                    out.push_str(" Its copy was no longer there.");
+                    out.push_str(&branch_left_words(branch_left.as_deref()));
+                }
+                None => out.push_str(" Its copy is removed."),
             }
             out.push('\n');
             out
@@ -214,24 +228,45 @@ pub fn reply(reply: &BoardReply) -> String {
             format!("Project {} ({}) is at {}\n", project.name, project.slug, project.dir)
         }
         BoardReply::Seat { seat } => format!("Seat {} ({}) is on the board.\n", seat.name, seat.harness),
-        BoardReply::SeatStopped { seat } => format!(
+        BoardReply::SeatStopped {
+            seat,
+            all_ended: true,
+        } => format!(
             "{name} is stopped: its terminal is ended, and it is not started again until you \
              run: cf4 seat start {name}\n",
             name = seat.name
         ),
+        BoardReply::SeatStopped { seat, .. } => format!(
+            "{name} is stopped, and is not started again until you run: cf4 seat start {name}\n\
+             Not everything its terminal started is seen to be gone: something could not be \
+             ended, or the board could not tell.\n",
+            name = seat.name
+        ),
         BoardReply::CopyRemoved { outcome, task } => match outcome {
-            RemoveOutcome::Removed => format!("{}'s copy is removed.\n", task.id),
+            RemoveOutcome::Removed { branch_left } => format!(
+                "{}'s copy is removed.{}\n",
+                task.id,
+                branch_left_words(branch_left.as_deref())
+            ),
+            RemoveOutcome::NotThere { branch_left } => format!(
+                "{}'s copy is no longer there: nothing was removed, and the board no longer \
+                 lists it.{}\n",
+                task.id,
+                branch_left_words(branch_left.as_deref())
+            ),
             RemoveOutcome::Kept {
                 explanation,
                 blocking_paths,
+                anyway_removes,
             } => {
                 let mut out = format!("{}'s copy is kept: {explanation}", task.id);
                 if !blocking_paths.is_empty() {
                     let _ = write!(out, " ({})", blocking_paths.join(", "));
                 }
                 out.push_str(".\n");
-                // A program working in it is not overridden by the person's word.
-                if !explanation.contains("program") {
+                // Said only where the person's word would remove it: never for a program
+                // working in it, and never in answer to that word itself.
+                if *anyway_removes {
                     let _ = writeln!(
                         out,
                         "To remove it all the same, with what it holds: cf4 copy remove {} --anyway",
@@ -241,10 +276,14 @@ pub fn reply(reply: &BoardReply) -> String {
                 out
             }
         },
-        BoardReply::SeatStarted { seat } if seat.running => {
+        BoardReply::SeatStarted {
+            seat,
+            failed: Some(why),
+        } => format!("{} could not be started: {why}\n", seat.name),
+        BoardReply::SeatStarted { seat, .. } if seat.running => {
             format!("{} is started.\n", seat.name)
         }
-        BoardReply::SeatStarted { seat } => format!(
+        BoardReply::SeatStarted { seat, .. } => format!(
             "{} is started: its terminal comes up when it has something to read.\n",
             seat.name
         ),
@@ -394,6 +433,71 @@ mod tests {
         });
         assert!(own.starts_with("m-4 · note from chief\n"), "{own}");
         assert!(!own.contains("The person you work for"), "{own}");
+    }
+
+    #[test]
+    fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
+        let seat = |running: bool| SeatView {
+            stopped: false,
+            name: "w1".to_owned(),
+            role: SeatRole::Worker,
+            harness: "pi".to_owned(),
+            model: None,
+            args: Vec::new(),
+            pane_id: None,
+            running,
+            status: None,
+            unread: 0,
+            held: None,
+        };
+        // A stop that could not end everything does not say the terminal is ended.
+        let stopped = |all_ended| reply(&BoardReply::SeatStopped { seat: seat(false), all_ended });
+        assert!(stopped(true).contains("its terminal is ended"));
+        assert!(!stopped(false).contains("its terminal is ended"), "{}", stopped(false));
+        assert!(stopped(false).contains("Not everything its terminal started is seen to be gone"));
+
+        // A start that failed is not "started".
+        let started = |running, failed: Option<&str>| {
+            reply(&BoardReply::SeatStarted {
+                seat: seat(running),
+                failed: failed.map(str::to_owned),
+            })
+        };
+        assert_eq!(started(true, None), "w1 is started.\n");
+        assert_eq!(started(false, Some("no such folder")), "w1 could not be started: no such folder\n");
+        assert!(started(false, None).contains("comes up when it has something to read"));
+
+        // A copy: removed, with its branch left; not there; kept, with the way on only where
+        // the person's word would remove it.
+        let task = TaskView {
+            id: "T-1".to_owned(),
+            title: "Say hi".to_owned(),
+            brief: String::new(),
+            state: TaskState::Finished,
+            assignee: None,
+            result: None,
+            copy: None,
+        };
+        let removal = |outcome| reply(&BoardReply::CopyRemoved { outcome, task: task.clone() });
+        assert_eq!(removal(RemoveOutcome::Removed { branch_left: None }), "T-1's copy is removed.\n");
+        assert_eq!(
+            removal(RemoveOutcome::Removed {
+                branch_left: Some("cf4/T-1 holds commits".to_owned())
+            }),
+            "T-1's copy is removed. Its branch is left: cf4/T-1 holds commits.\n"
+        );
+        let gone = removal(RemoveOutcome::NotThere { branch_left: None });
+        assert!(gone.contains("no longer there") && !gone.contains("is removed"), "{gone}");
+        let kept = |anyway_removes| {
+            removal(RemoveOutcome::Kept {
+                explanation: "it holds a file".to_owned(),
+                blocking_paths: vec!["a.tmp".to_owned()],
+                anyway_removes,
+            })
+        };
+        assert!(kept(true).contains("cf4 copy remove T-1 --anyway"));
+        assert!(!kept(false).contains("--anyway"), "{}", kept(false));
+        assert!(kept(false).contains("T-1's copy is kept: it holds a file (a.tmp)."));
     }
 
     #[test]

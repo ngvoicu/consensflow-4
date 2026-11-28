@@ -102,6 +102,17 @@ pub fn nudge_body(task: &str) -> String {
     )
 }
 
+/// Written to a worker whose terminal is started again in the middle of its task with
+/// nothing to read: a new terminal that is told nothing would sit there. The task as it
+/// stands is told with the first read (`standing_task`).
+pub fn started_again_body(task: &str) -> String {
+    format!(
+        "Your terminal was started again while {task} was under way. Go on with it now. When \
+         the work is done, run: cf4 task finish \"<the result in one line>\". If you are \
+         blocked, run: cf4 ask \"<your question>\"."
+    )
+}
+
 /// Said to an agent under a note the person wrote to it.
 pub const FROM_THE_PERSON: &str = "The person you work for wrote this to you. Do what it asks \
 of you now. To tell the person something, run: cf4 say you \"<text>\".";

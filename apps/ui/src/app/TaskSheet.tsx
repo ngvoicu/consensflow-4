@@ -6,7 +6,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Changes } from "./Changes";
 import { Button, Chip, Label, Problem, Sheet } from "./parts";
-import { acceptedAs } from "./words";
+import { acceptedAs, copyGoneAs } from "./words";
 
 /** One task: what was asked, what came back, what it changed, and what the person may do. */
 export function TaskSheet({
@@ -39,7 +39,7 @@ export function TaskSheet({
         setKept(reply.outcome);
       } else {
         setKept(null);
-        setSaid([`${task.id}'s copy is removed.`]);
+        setSaid(copyGoneAs(task.id, reply.outcome));
       }
     });
   const workers = board.seats.filter((seat) => seat.role === "worker");
@@ -174,7 +174,9 @@ export function TaskSheet({
                 <Button disabled={busy} onClick={() => void removeCopy(false)}>
                   {kept ? "Look again" : "Remove it if nothing would be lost"}
                 </Button>
-                {kept && !kept.explanation.includes("program") ? (
+                {/* Offered only where the person's word would remove it: not for a program
+                    working in it, a copy that was moved, or in answer to that word itself. */}
+                {kept?.anyway_removes ? (
                   <Button kind="danger" disabled={busy} onClick={() => void removeCopy(true)} title="The copy goes with everything named above">
                     Remove it with what it holds
                   </Button>

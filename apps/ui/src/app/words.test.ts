@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SeatView } from "../bindings/SeatView";
-import { acceptedAs, COLUMNS, seatNow } from "./words";
+import { acceptedAs, COLUMNS, copyGoneAs, seatNow, stoppedOrStartedBut } from "./words";
 
 const seat = (over: Partial<SeatView>): SeatView => ({
   name: "w1",
@@ -15,6 +15,41 @@ const seat = (over: Partial<SeatView>): SeatView => ({
   held: null,
   stopped: false,
   ...over,
+});
+
+describe("what the window says of a copy and of a seat it was asked to change", () => {
+  it("says a copy is removed only when it was, and names a branch that is left", () => {
+    expect(copyGoneAs("T-1", { reason: "removed", branch_left: null })).toEqual(["T-1's copy is removed."]);
+    expect(copyGoneAs("T-1", { reason: "removed", branch_left: "cf4/T-1 holds commits" })).toEqual([
+      "T-1's copy is removed.",
+      "Its branch is left: cf4/T-1 holds commits.",
+    ]);
+    const gone = copyGoneAs("T-1", { reason: "notThere", branch_left: null }).join(" ");
+    expect(gone).toContain("no longer there");
+    expect(gone).not.toContain("is removed");
+  });
+
+  it("says after an accept what became of the copy, each of the three ways", () => {
+    const merged = { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false } as const;
+    expect(acceptedAs("T-1", merged, { reason: "removed", branch_left: "cf4/T-1 holds commits" })).toEqual([
+      "T-1 is merged into the project (0123456789).",
+      "Its copy is removed.",
+      "Its branch is left: cf4/T-1 holds commits.",
+    ]);
+    expect(acceptedAs("T-1", merged, { reason: "notThere", branch_left: null })[1]).toBe("Its copy was no longer there.");
+  });
+
+  it("says when a start failed, and when a stop could not end everything", () => {
+    const shown = seat({ running: false });
+    expect(stoppedOrStartedBut({ reply: "seatStarted", seat: shown, failed: "no such folder" })).toBe(
+      "it could not be started: no such folder",
+    );
+    expect(stoppedOrStartedBut({ reply: "seatStarted", seat: seat({}), failed: null })).toBeNull();
+    expect(stoppedOrStartedBut({ reply: "seatStopped", seat: shown, all_ended: true })).toBeNull();
+    expect(stoppedOrStartedBut({ reply: "seatStopped", seat: shown, all_ended: false })).toBe(
+      "it is stopped, but not everything its terminal started is seen to be gone",
+    );
+  });
 });
 
 describe("the window's words", () => {
@@ -36,13 +71,13 @@ describe("the window's words", () => {
 
   it("says what accepting came to, the copy that was kept and why included", () => {
     expect(
-      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false }, { reason: "removed" }),
+      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false }, { reason: "removed", branch_left: null }),
     ).toEqual(["T-1 is merged into the project (0123456789).", "Its copy is removed."]);
     expect(
       acceptedAs(
         "T-1",
         { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true },
-        { reason: "kept", explanation: "a program is still working in it (process 7)", blocking_paths: ["build/out"] },
+        { reason: "kept", explanation: "a program is still working in it (process 7)", blocking_paths: ["build/out"], anyway_removes: true },
       ),
     ).toEqual([
       "T-1 is merged into the project (0123456789).",

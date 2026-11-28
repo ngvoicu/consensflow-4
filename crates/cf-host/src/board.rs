@@ -436,8 +436,9 @@ impl BoardRuntime {
                 let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
                 board.ledger().seat_set_stopped(seat.id, true)?;
                 // Its terminal is ended, with everything it started. That is the person's
-                // doing, and does not count as a harness that ended by itself.
-                let _ = self.end_pane(seat.id);
+                // doing, and does not count as a harness that ended by itself. Whether all
+                // of it is seen to be gone is part of the answer.
+                let all_ended = self.end_pane(seat.id);
                 if let Some(slot) = self.slots().get_mut(&seat.id) {
                     slot.failed_starts = 0;
                     slot.start_error = None;
@@ -446,6 +447,7 @@ impl BoardRuntime {
                 let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
                 Ok(BoardReply::SeatStopped {
                     seat: self.seat_view(&seat)?,
+                    all_ended,
                 })
             }
             BoardCall::SeatStart { name } => {
@@ -461,12 +463,29 @@ impl BoardRuntime {
                 // is started when it is given one.
                 let has_place = seat.role == SeatRole::Chief
                     || board.ledger().open_task_of(seat.id)?.is_some();
+                let mut failed = None;
                 if !has_pane && has_place {
+                    // A worker in the middle of its task with nothing to read would sit in
+                    // its new terminal and be told nothing: a terminal is told only of what
+                    // is unread. It is written one line, and reads its task with it.
+                    board.started_again(seat.id)?;
                     self.start_pane(&seat);
+                    // What came of it is the answer: a start that failed is not "started".
+                    failed = self
+                        .slots()
+                        .get(&seat.id)
+                        .filter(|slot| slot.live.is_none())
+                        .map(|slot| {
+                            slot.start_error
+                                .clone()
+                                .unwrap_or_else(|| "its terminal did not come up".to_owned())
+                        });
                 }
                 self.touched(project);
+                self.wake.notify_one();
                 Ok(BoardReply::SeatStarted {
                     seat: self.seat_view(&seat)?,
+                    failed,
                 })
             }
             BoardCall::CopyRemove { task_id, anyway } => {
@@ -485,7 +504,7 @@ impl BoardRuntime {
                         cf_proto::board::task_label(task.id)
                     ))
                 })?;
-                let task = if matches!(outcome, cf_proto::RemoveOutcome::Removed) {
+                let task = if outcome.copy_is_gone() {
                     let task = board.copy_removed(task.id)?;
                     self.touched(project);
                     task
@@ -711,6 +730,7 @@ impl BoardRuntime {
                 .unwrap_or_else(|e| cf_proto::RemoveOutcome::Kept {
                     explanation: e.to_string(),
                     blocking_paths: Vec::new(),
+                    anyway_removes: true,
                 })
         } else {
             cf_proto::RemoveOutcome::Kept {
@@ -718,9 +738,10 @@ impl BoardRuntime {
                               board could not tell"
                     .to_owned(),
                 blocking_paths: Vec::new(),
+                anyway_removes: false,
             }
         };
-        let gone = matches!(removed, cf_proto::RemoveOutcome::Removed);
+        let gone = removed.copy_is_gone();
         let finished = self.board.accepted(task.id, gone)?;
         Ok(BoardReply::Accept {
             outcome,
@@ -1270,7 +1291,23 @@ impl BoardRuntime {
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
         let held = if unread.is_empty() {
-            None
+            // Nothing waits to be read, so nothing would start a terminal for it. A seat
+            // that needs one all the same says so: the last start failed, or its terminal
+            // is gone in the middle of its task. The person starts it.
+            if running || seat.stopped {
+                None
+            } else if let Some(why) = start_error {
+                Some(why)
+            } else {
+                self.board.under_way_with_nothing_to_read(seat)?.map(|task| {
+                    format!(
+                        "its terminal is gone while {} is under way; start it again with: \
+                         cf4 seat start {}",
+                        cf_proto::board::task_label(task.id),
+                        seat.name
+                    )
+                })
+            }
         } else if seat.stopped {
             Some(format!("you stopped it; start it again with: cf4 seat start {}", seat.name))
         } else {

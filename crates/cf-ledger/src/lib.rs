@@ -10,10 +10,21 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
-const UPGRADES: &[(i64, &str)] = &[(1, ONE_OPEN_TASK), (2, NO_TOLD_MARKS), (3, SEAT_STOPPED)];
+const UPGRADES: &[(i64, &str)] = &[
+    (1, ONE_OPEN_TASK),
+    (2, NO_TOLD_MARKS),
+    (3, SEAT_STOPPED),
+    (4, COPY_NAME),
+];
+
+/// Git's own name for a task's copy, by which the copy is found when it was moved. A copy
+/// made before this has none, and is looked for at its folder.
+const COPY_NAME: &str = "
+ALTER TABLE task_copies ADD COLUMN git_name TEXT;
+";
 
 /// A seat the person stopped stays stopped when the host is started again: its terminal is
 /// not started for a message until the person starts it.
@@ -73,7 +84,8 @@ CREATE TABLE task_copies (
     branch                TEXT NOT NULL,
     base_commit           TEXT NOT NULL,
     carried_paths         TEXT NOT NULL,
-    uncopied_main_changes TEXT NOT NULL
+    uncopied_main_changes TEXT NOT NULL,
+    git_name              TEXT
 );
 CREATE TABLE messages (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -738,15 +750,17 @@ impl Ledger {
     pub fn copy_put(&self, task_id: i64, record: &WorktreeRecord) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "INSERT OR REPLACE INTO task_copies
-                 (task_id, path, branch, base_commit, carried_paths, uncopied_main_changes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                 (task_id, path, branch, base_commit, carried_paths, uncopied_main_changes,
+                  git_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 task_id,
                 record.path,
                 record.branch,
                 record.base_commit,
                 list_text(&record.carried_paths),
-                list_text(&record.uncopied_main_changes)
+                list_text(&record.uncopied_main_changes),
+                record.git_name
             ],
         )?;
         Ok(())
@@ -754,13 +768,14 @@ impl Ledger {
 
     pub fn copy_of(&self, task_id: i64) -> Result<Option<WorktreeRecord>, LedgerError> {
         self.one(
-            "SELECT path, branch, base_commit, carried_paths, uncopied_main_changes
+            "SELECT path, branch, base_commit, carried_paths, uncopied_main_changes, git_name
              FROM task_copies WHERE task_id = ?1",
             [task_id],
             |row| {
                 let carried: String = row.get(3)?;
                 let uncopied: String = row.get(4)?;
                 let (path, branch, base_commit) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                let git_name: Option<String> = row.get(5)?;
                 Ok((|| {
                     Ok(WorktreeRecord {
                         task_id: cf_proto::board::task_label(task_id),
@@ -769,6 +784,7 @@ impl Ledger {
                         base_commit,
                         carried_paths: list(&carried)?,
                         uncopied_main_changes: list(&uncopied)?,
+                        git_name,
                     })
                 })())
             },
@@ -932,6 +948,7 @@ mod tests {
             base_commit: "abc".to_owned(),
             carried_paths: vec![".env".to_owned()],
             uncopied_main_changes: Vec::new(),
+            git_name: Some("T-1".to_owned()),
         };
         {
             let ledger = Ledger::open(&path).unwrap();
@@ -1092,6 +1109,7 @@ mod tests {
             "DROP INDEX one_open_task_a_seat;
              ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
              ALTER TABLE seats DROP COLUMN stopped;
+             ALTER TABLE task_copies DROP COLUMN git_name;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1133,6 +1151,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
              ALTER TABLE seats DROP COLUMN stopped;
+             ALTER TABLE task_copies DROP COLUMN git_name;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1158,7 +1177,11 @@ mod tests {
         assert!(!worker.stopped);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE seats DROP COLUMN stopped; PRAGMA user_version = 3;")
+        old.execute_batch(
+            "ALTER TABLE seats DROP COLUMN stopped;
+             ALTER TABLE task_copies DROP COLUMN git_name;
+             PRAGMA user_version = 3;",
+        )
             .unwrap();
         drop(old);
 
@@ -1173,6 +1196,43 @@ mod tests {
         assert!(ledger.seat(worker.id).unwrap().unwrap().stopped);
         ledger.seat_set_stopped(worker.id, false).unwrap();
         assert!(!ledger.seat(worker.id).unwrap().unwrap().stopped);
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_fourth_layout_gets_copies_whose_name_in_git_is_not_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
+        let record = WorktreeRecord {
+            task_id: cf_proto::board::task_label(task.id),
+            path: "/copies/demo/T-1".to_owned(),
+            branch: "cf4/T-1".to_owned(),
+            base_commit: "abc".to_owned(),
+            carried_paths: Vec::new(),
+            uncopied_main_changes: Vec::new(),
+            git_name: Some("T-11".to_owned()),
+        };
+        ledger.copy_put(task.id, &record).unwrap();
+        assert_eq!(ledger.copy_of(task.id).unwrap(), Some(record.clone()));
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE task_copies DROP COLUMN git_name; PRAGMA user_version = 4;")
+            .unwrap();
+        drop(old);
+
+        // It opens, the copy is there as before, and git's name for it is not known.
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(
+            ledger.copy_of(task.id).unwrap(),
+            Some(WorktreeRecord { git_name: None, ..record })
+        );
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

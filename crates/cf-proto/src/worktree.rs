@@ -11,6 +11,11 @@ pub struct WorktreeRecord {
     pub base_commit: String,
     pub carried_paths: Vec<String>,
     pub uncopied_main_changes: Vec<String>,
+    /// Git's own name for the copy's checkout. It stays the same when the checkout is moved,
+    /// so the copy is found by it and not taken for whatever stands at its folder. Not known
+    /// for a copy made before names were kept.
+    #[serde(default)]
+    pub git_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -76,9 +81,27 @@ pub enum AcceptOutcome {
 #[serde(tag = "reason", rename_all = "camelCase")]
 #[ts(export)]
 pub enum RemoveOutcome {
-    Removed,
+    /// The copy's folder and git's checkout of it are gone, seen after the removing.
+    Removed {
+        /// Why the task's branch is still there, when it is: it is deleted only when
+        /// nothing in it would be lost, or when it is what the copy had checked out and the
+        /// person said to remove the copy with what it holds.
+        branch_left: Option<String>,
+    },
+    /// There was no copy to remove: git has no such checkout any more and nothing is at its
+    /// folder. The board no longer lists it.
+    NotThere { branch_left: Option<String> },
     Kept {
         explanation: String,
         blocking_paths: Vec<String>,
+        /// Whether the person's word (`cf4 copy remove <T-n> --anyway`) would remove it.
+        anyway_removes: bool,
     },
+}
+
+impl RemoveOutcome {
+    /// Whether the board still has a copy to list.
+    pub fn copy_is_gone(&self) -> bool {
+        !matches!(self, Self::Kept { .. })
+    }
 }

@@ -768,7 +768,9 @@ async fn handle_client(
                     })
                     .await;
                     let res = match done {
-                        Ok(Ok(reply)) => HostResponse::Board { reply },
+                        Ok(Ok(reply)) => HostResponse::Board {
+                            reply: Box::new(reply),
+                        },
                         Ok(Err(e)) => HostResponse::Error {
                             code: e.code().to_owned(),
                             message: e.to_string(),

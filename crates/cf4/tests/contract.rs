@@ -1572,7 +1572,8 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
 
     // The person asks for the kept copy to be removed. The same look gives the same answer:
     // it is kept, with the reason, the file, and how to remove it all the same.
-    let kept = scene.cf4(&["copy", "remove", "T-1"]);
+    let (ok, _, kept) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+    assert!(!ok, "a copy that was to be removed and is kept is a failure to whoever asked");
     assert!(kept.contains("T-1's copy is kept"), "{kept}");
     assert!(kept.contains("late.txt"), "{kept}");
     assert!(kept.contains("cf4 copy remove T-1 --anyway"), "{kept}");
@@ -1592,6 +1593,199 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     let (ok, _, why) = scene.cf4_raw(&["copy", "remove", "T-1"]);
     assert!(!ok);
     assert!(why.contains("T-1 has no copy"), "{why}");
+}
+
+/// A project that ignores `*.tmp`, and a worker that commits its work, leaves the task's
+/// branch as `leave` says, and leaves a build file behind: the task is accepted, and its
+/// copy kept for the file.
+fn a_kept_copy_whose_worker_left_its_branch(leave: &str) -> (Scene, PathBuf) {
+    let scene = Scene::new(Door::TypedLine);
+    std::fs::write(scene.project.join(".gitignore"), "*.tmp\n").unwrap();
+    git(&scene.project, &["add", ".gitignore"]);
+    git(&scene.project, &["commit", "-q", "-m", "ignore build files"]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; echo hi > hello.txt; git add hello.txt; \
+             git -c user.name=W -c user.email=w@example.com commit -q -m hi; {leave}; \
+             echo build > kept.tmp; cf4 task finish 'hello.txt says hi'"
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert!(merged.contains("Its copy was kept") && merged.contains("kept.tmp"), "{merged}");
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+    let copy = scene.root.join("copies/demo/T-1");
+    (scene, copy)
+}
+
+#[test]
+fn a_kept_copy_goes_on_the_persons_word_whatever_its_worker_had_checked_out() {
+    for leave in ["git switch -q -c topic", "git switch -q --detach"] {
+        let (scene, copy) = a_kept_copy_whose_worker_left_its_branch(leave);
+        // Asked to remove it, the board keeps it, says how to remove it all the same, and
+        // the command fails.
+        let (ok, _, kept) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+        assert!(!ok);
+        assert!(kept.contains("T-1's copy is kept") && kept.contains("kept.tmp"), "{kept}");
+        assert!(kept.contains("cf4 copy remove T-1 --anyway"), "{kept}");
+
+        // On the person's word it goes: it is not sent back to the same command.
+        let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
+        assert!(gone.contains("T-1's copy is removed"), "after `{leave}`: {gone}");
+        assert!(!copy.exists());
+        assert!(scene.board().tasks[0].copy.is_none());
+        assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+    }
+}
+
+#[test]
+fn a_copy_that_was_moved_is_not_said_to_be_removed_and_stays_on_the_board() {
+    let (scene, copy) = a_kept_copy_whose_worker_left_its_branch("git switch -q --detach");
+    let elsewhere = scene.root.join("elsewhere");
+    git(
+        &scene.project,
+        &["worktree", "move", &copy.to_string_lossy(), &elsewhere.to_string_lossy()],
+    );
+
+    // Asked either way: nothing is removed, the answer says where it is, the command fails,
+    // and it does not send the person back to the command that just answered.
+    for asked in [&["copy", "remove", "T-1"][..], &["copy", "remove", "T-1", "--anyway"][..]] {
+        let (ok, _, said) = scene.cf4_raw(asked);
+        assert!(!ok, "{asked:?}");
+        assert!(said.contains("T-1's copy is kept: it was moved"), "{said}");
+        assert!(said.contains("elsewhere"), "{said}");
+        assert!(!said.contains("cf4 copy remove T-1 --anyway"), "{said}");
+    }
+    assert_eq!(std::fs::read_to_string(elsewhere.join("kept.tmp")).unwrap(), "build\n");
+    assert!(scene.board().tasks[0].copy.is_some(), "the board forgot a copy that is still there");
+
+    // The person removes it where it is. Asked again, the board says there is none, and
+    // lists it no longer.
+    git(&scene.project, &["worktree", "remove", "--force", &elsewhere.to_string_lossy()]);
+    let said = scene.cf4(&["copy", "remove", "T-1"]);
+    assert!(said.contains("T-1's copy is no longer there"), "{said}");
+    assert!(scene.board().tasks[0].copy.is_none());
+}
+
+/// A worker that has read its task, been nudged once and read that, and now rests with the
+/// task under way and nothing to read. Its third turn reads and finishes.
+fn a_worker_resting_in_the_middle_of_its_task() -> Scene {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            &format!("cf4 inbox > {} && cf4 task finish done", scene.o("after-start.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && seat_shown(&scene, "w1")
+                .status
+                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    scene
+}
+
+#[test]
+fn a_worker_stopped_in_the_middle_of_its_task_goes_on_when_it_is_started_again() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    assert_eq!(seat_shown(&scene, "w1").unread, 0);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+
+    // Started again, its new terminal is not left to sit: it is told to read, is told the
+    // task as it stands with that, and finishes it.
+    let said = scene.cf4(&["seat", "start", "w1"]);
+    assert_eq!(said, "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+    let after = scene.out("after-start.txt");
+    assert!(after.contains("You hold T-1: Say hi"), "{after}");
+    assert!(after.contains("Write hi."), "{after}");
+    assert!(after.contains("Your terminal was started again"), "{after}");
+
+    // Asked again while it runs, it is written nothing: it was not stopped.
+    let said = scene.cf4(&["seat", "start", "w1"]);
+    assert_eq!(said, "w1 is started.\n");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(seat_shown(&scene, "w1").unread, 0);
+}
+
+#[test]
+fn a_worker_whose_terminal_is_gone_in_the_middle_of_its_task_says_so_and_goes_on_when_started() {
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // The worker reads its task, and its harness is then gone in the middle of it.
+            "cf4 inbox > /dev/null && kill -9 $PPID",
+            &format!("cf4 inbox > {} && cf4 task finish done", scene.o("after.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
+
+    // Nothing waits to be read, so nothing would start it: the board says what it is
+    // waiting for, and how to go on.
+    let why = "its terminal is gone while T-1 is under way; start it again with: cf4 seat start w1";
+    let now = seat_shown(&scene, "w1");
+    assert_eq!((now.unread, now.held.as_deref()), (0, Some(why)));
+    assert!(scene.cf4(&["board"]).contains(why), "{}", scene.cf4(&["board"]));
+
+    // The same when the host is started again on the same store.
+    scene.host.stop();
+    scene.host = Host::start(
+        &scene.root,
+        Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = seat_shown(&scene, "w1");
+    assert!(!now.running, "{now:?}");
+    assert_eq!(now.held.as_deref(), Some(why));
+
+    // Started by the person, it is told to go on, and finishes.
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("after.txt").contains("You hold T-1: Say hi"), "{}", scene.out("after.txt"));
+}
+
+#[test]
+fn a_seat_that_cannot_be_started_says_why_and_the_start_is_a_failure() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    // Its copy is not where the board left it.
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+
+    let (ok, out, why) = scene.cf4_raw(&["seat", "start", "w1"]);
+    assert!(!ok, "a start that failed was reported as done: {out}");
+    assert!(why.contains("w1 could not be started: "), "{why}");
+    let now = seat_shown(&scene, "w1");
+    assert!(!now.running && !now.stopped, "{now:?}");
+    assert!(now.held.is_some(), "the board shows no reason: {now:?}");
+    assert!(scene.cf4(&["board"]).contains("held: "), "{}", scene.cf4(&["board"]));
+
+    // Put back, it starts, and goes on.
+    std::fs::rename(&away, &copy).unwrap();
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
 }
 
 #[test]

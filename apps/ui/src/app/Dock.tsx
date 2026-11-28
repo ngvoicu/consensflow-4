@@ -5,7 +5,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { Button, Chip, Dot } from "./parts";
-import { seatLine, seatNow } from "./words";
+import { seatLine, seatNow, stoppedOrStartedBut } from "./words";
 
 /** The Chief's terminal, and beside it the terminal of the member that is being looked at. */
 export function Dock({
@@ -89,9 +89,9 @@ function SeatTerminal({
     setStopping(false);
     setProblem(null);
     const answer = await ask(bridge, project, { call, name: seat.name });
-    if (!answer.ok) {
-      setProblem(answer.why);
-    }
+    // What came of it, when it is not simply done: a start that failed, a stop that could
+    // not end everything.
+    setProblem(answer.ok ? stoppedOrStartedBut(answer.reply) : answer.why);
     onChanged();
   };
   return (

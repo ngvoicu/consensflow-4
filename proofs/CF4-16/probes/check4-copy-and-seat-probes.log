@@ -1,0 +1,36 @@
+   Compiling cf4 v4.0.0-alpha.1 (/private/tmp/cf4-review-T18.kCM59G/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.95s
+     Running tests/review_t18.rs (/tmp/cf4-review-T18.kCM59G/target/debug/deps/review_t18-1cd374adf398f555)
+
+running 7 tests
+test review_branches ... OFFBRANCH git switch -q -c topic default=(true, "T-1's copy is kept: worktree has uncommitted changes or non-carried ignored files; kept for safety (kept.tmp).\nTo remove it all the same, with what it holds: cf4 copy remove T-1 --anyway\n", "") force=(true, "T-1's copy is kept: git has no checkout on this task's branch at that folder; see `git worktree list`.\nTo remove it all the same, with what it holds: cf4 copy remove T-1 --anyway\n", "") row=true file=true
+STOPPED CLEANUP T-1's copy is removed.
+ SeatView { name: "w1", role: Worker, harness: "scripted", model: None, args: ["/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpVhAuxc/w1.steps"], pane_id: None, running: false, status: None, unread: 0, held: None, stopped: true }
+OFFBRANCH git switch -q --detach default=(true, "T-1's copy is kept: worktree has uncommitted changes or non-carried ignored files; kept for safety (kept.tmp).\nTo remove it all the same, with what it holds: cf4 copy remove T-1 --anyway\n", "") force=(true, "T-1's copy is kept: git has no checkout on this task's branch at that folder; see `git worktree list`.\nTo remove it all the same, with what it holds: cf4 copy remove T-1 --anyway\n", "") row=true file=true
+STOPPED CLEANUP T-1's copy is removed.
+ SeatView { name: "w1", role: Worker, harness: "scripted", model: None, args: ["/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpFddeCf/w1.steps"], pane_id: None, running: false, status: None, unread: 0, held: None, stopped: true }
+ok
+test review_moved ... MOVED (true, "T-1's copy is removed.\n", "") retained=true registered=true row=false
+ok
+test review_restart_no_unread ... FAILED START (true, "w1 is started: its terminal comes up when it has something to read.\n", "") seat=SeatView { name: "w1", role: Worker, harness: "scripted", model: None, args: ["/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpeR1Xfu/w1.steps"], pane_id: None, running: false, status: None, unread: 0, held: None, stopped: false } task=Some(Working)
+ok
+test review_resuming_work ... RESUME (true, "w1 is started.\n", "") running=true unread=0 held=None task=Some(Working) total_turns=1 restarted_task=false draft=true
+AFTER MESSAGE You hold T-1: Work. Your harness was started again, so this is the task as it stands.
+
+Go on with it in this folder; what you had done is still here. When the work is done, run: cf4 task finish "<the result in one line>". If you are blocked, run: cf4 ask "<your question>".
+---
+m-2 · note from the person
+Continue.
+
+The person you work for wrote this to you. Do what it asks of you now. To tell the person something, run: cf4 say you "<text>".
+
+ok
+test review_reused_folder ... REUSED FOLDER (false, "", "cf4: T-1's copy could not be removed: git command failed (git worktree remove --force /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp6QqMYu/copies/demo/T-1): fatal: validation failed, cannot remove working tree: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp6QqMYu/copies/demo/T-1/.git' does not exist\n") unrelated=true original=true row=true
+ok
+test review_stop_while_starting ... STOP DURING START waited=true running=false stopped=true task=Some(Queued)
+ok
+test review_two_more_outcomes ... REF CLEANUP (false, "", "cf4: T-1's copy could not be removed: git command failed (git branch -D cf4/T-1): error: could not delete reference refs/heads/cf4/T-1: cannot lock ref 'refs/heads/cf4/T-1': Unable to create '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpZ3okL9/demo/.git/refs/heads/cf4/T-1.lock': Permission denied\n") folder=false row=true branch=cf4/T-1
+ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 39 filtered out; finished in 15.01s
+

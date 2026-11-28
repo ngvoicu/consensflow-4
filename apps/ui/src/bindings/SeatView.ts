@@ -21,7 +21,9 @@ status: Osc7501Record | null,
  */
 unread: number, 
 /**
- * Why a message for this seat is being held back, when one is.
+ * Why this seat is not getting on, when it is not: a message for it that is held
+ * back, a terminal that could not be started, or a terminal that is gone in the middle
+ * of its task with nothing waiting that would start one.
  */
 held: string | null, 
 /**

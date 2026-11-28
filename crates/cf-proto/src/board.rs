@@ -76,7 +76,9 @@ pub struct SeatView {
     pub status: Option<Osc7501Record>,
     /// Messages this seat has not read.
     pub unread: u32,
-    /// Why a message for this seat is being held back, when one is.
+    /// Why this seat is not getting on, when it is not: a message for it that is held
+    /// back, a terminal that could not be started, or a terminal that is gone in the middle
+    /// of its task with nothing waiting that would start one.
     pub held: Option<String>,
     /// The person stopped it: its terminal is not started until they start it again.
     pub stopped: bool,
@@ -219,9 +221,15 @@ pub enum BoardReply {
     },
     SeatStopped {
         seat: SeatView,
+        /// Whether everything its terminal started is seen to be gone. When not, something
+        /// could not be ended, or the board could not tell.
+        all_ended: bool,
     },
+    /// The seat is no longer stopped. Its terminal is up when `seat.running`; when it could
+    /// not be started, `failed` says why, and that is a failure to whoever asked.
     SeatStarted {
         seat: SeatView,
+        failed: Option<String>,
     },
     /// What became of a kept copy the person asked to have removed.
     CopyRemoved {

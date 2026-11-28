@@ -131,7 +131,8 @@ pub enum HostResponse {
         snapshot: DesktopLeaseSnapshot,
     },
     Board {
-        reply: BoardReply,
+        // In a box: a board's answer is several times the size of any other.
+        reply: Box<BoardReply>,
     },
     Ok,
     Error {

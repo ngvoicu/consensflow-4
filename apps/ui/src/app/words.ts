@@ -1,6 +1,7 @@
 // The window's words for what the board says. Nothing here decides anything.
 
 import type { AcceptOutcome } from "../bindings/AcceptOutcome";
+import type { BoardReply } from "../bindings/BoardReply";
 import type { RemoveOutcome } from "../bindings/RemoveOutcome";
 import type { SeatView } from "../bindings/SeatView";
 import type { TaskState } from "../bindings/TaskState";
@@ -41,13 +42,42 @@ export function seatNow(seat: SeatView): { text: string; tone: Tone } {
   }
 }
 
+/** The task's branch, when it is still there after its copy went, and why. */
+const branchLeft = (why: string | null): string[] => (why ? [`Its branch is left: ${why}.`] : []);
+
+/** What asking for a task's copy to be removed came to, when the copy is no longer listed. */
+export function copyGoneAs(task: string, outcome: Exclude<RemoveOutcome, { reason: "kept" }>): string[] {
+  switch (outcome.reason) {
+    case "removed":
+      return [`${task}'s copy is removed.`, ...branchLeft(outcome.branch_left)];
+    case "notThere":
+      return [`${task}'s copy is no longer there: nothing was removed, and the board no longer lists it.`, ...branchLeft(outcome.branch_left)];
+  }
+}
+
+/**
+ * What is to be said beside "done" after a seat was stopped or started: a start that
+ * failed, a stop that could not end everything. Nothing when it went as asked.
+ */
+export function stoppedOrStartedBut(reply: BoardReply): string | null {
+  if (reply.reply === "seatStarted" && reply.failed !== null) {
+    return `it could not be started: ${reply.failed}`;
+  }
+  if (reply.reply === "seatStopped" && !reply.all_ended) {
+    return "it is stopped, but not everything its terminal started is seen to be gone";
+  }
+  return null;
+}
+
 /** What accepting a task came to, said to the person. */
 export function acceptedAs(task: string, outcome: AcceptOutcome, copy: RemoveOutcome | null): string[] {
   switch (outcome.status) {
     case "merged": {
       const lines = [`${task} is merged into the project (${outcome.merged_commit.slice(0, 10)}).`];
       if (copy?.reason === "removed") {
-        lines.push("Its copy is removed.");
+        lines.push("Its copy is removed.", ...branchLeft(copy.branch_left));
+      } else if (copy?.reason === "notThere") {
+        lines.push("Its copy was no longer there.", ...branchLeft(copy.branch_left));
       } else if (copy?.reason === "kept") {
         lines.push(`Its copy is kept: ${copy.explanation}.`);
         lines.push(...copy.blocking_paths.map((path) => `  ${path}`));

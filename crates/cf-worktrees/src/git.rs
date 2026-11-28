@@ -401,6 +401,40 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
     a == b || resolved(a) == resolved(b)
 }
 
+/// Git's own name for a linked checkout: the name of its folder under the repository's
+/// `worktrees`. Git gives it when the checkout is made and keeps it when the checkout is
+/// moved. Nothing for a folder that is no linked checkout.
+pub fn worktree_name(checkout_dir: &Path) -> Option<String> {
+    let said = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"]).ok()?;
+    let own = Path::new(said.trim());
+    let linked = own.parent()?.file_name()? == "worktrees";
+    linked
+        .then(|| own.file_name()?.to_str().map(str::to_owned))
+        .flatten()
+}
+
+/// Where the checkout git knows by this name is now, its folder being there or not; nothing
+/// when git has no checkout of that name. Read from what git keeps for each checkout: the
+/// way back to the checkout's own `.git` (gitrepository-layout, `worktrees/<id>/gitdir`).
+pub fn worktree_named(repo_dir: &Path, name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return None;
+    }
+    let common = run_git_text(
+        repo_dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let back = std::fs::read_to_string(
+        Path::new(common.trim())
+            .join("worktrees")
+            .join(name)
+            .join("gitdir"),
+    )
+    .ok()?;
+    Path::new(back.trim()).parent().map(Path::to_path_buf)
+}
+
 /// Whether the repository has a branch of this name.
 pub fn branch_exists(repo_dir: &Path, branch: &str) -> bool {
     let name = format!("refs/heads/{branch}");

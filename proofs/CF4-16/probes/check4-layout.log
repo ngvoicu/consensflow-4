@@ -1,0 +1,9 @@
+older-target real-layout.sqlite 0 opened 
+target real-layout.sqlite 0 opened 
+older-target real-layout.sqlite 1  the board's store was written by a newer ConsensFlow (layout 4; this one reads 3)
+downgrade refused with layout intact (4, True, False)
+older-target late-upgrade-error.sqlite 0 opened 
+target late-upgrade-error.sqlite 1  the board's store failed: duplicate column name: stopped
+late upgrade failure left prior step rolled back (2, True, True)
+target late-upgrade-error.sqlite 0 opened 
+repaired retry (4, True, False)

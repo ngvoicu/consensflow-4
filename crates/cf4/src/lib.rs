@@ -77,7 +77,7 @@ impl Line {
             session: session.or_else(|| self.session.clone()),
         };
         match self.client.request(request).await {
-            Ok(HostResponse::Board { reply }) => Ok(reply),
+            Ok(HostResponse::Board { reply }) => Ok(*reply),
             Ok(HostResponse::Error { message, .. }) => Err(message),
             Ok(other) => Err(format!("the host answered something else: {other:?}")),
             Err(e) => Err(format!("the host did not answer: {e}")),
@@ -85,15 +85,19 @@ impl Line {
     }
 }
 
-/// Whether a reply says the board did not do what was asked: an accept that merged nothing.
-/// It is a failure to whoever asked, so that no script and no agent goes on as if the work
-/// were in the project.
+/// Whether a reply says the board did not do what was asked: an accept that merged nothing,
+/// a copy that was to be removed and is kept, a seat whose terminal could not be started.
+/// It is a failure to whoever asked, so that no script and no agent goes on as if it were
+/// done.
 fn not_done(reply: &BoardReply) -> bool {
-    matches!(
-        reply,
-        BoardReply::Accept { outcome, .. }
-            if !matches!(outcome, cf_proto::AcceptOutcome::Merged { .. })
-    )
+    match reply {
+        BoardReply::Accept { outcome, .. } => {
+            !matches!(outcome, cf_proto::AcceptOutcome::Merged { .. })
+        }
+        BoardReply::CopyRemoved { outcome, .. } => !outcome.copy_is_gone(),
+        BoardReply::SeatStarted { failed, .. } => failed.is_some(),
+        _ => false,
+    }
 }
 
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {

@@ -821,6 +821,54 @@ impl Board {
             .atomic(|| self.turn_ended_as_one(seat_id))
     }
 
+    /// A worker's terminal is being started while its task is under way and nothing waits
+    /// to be read: the worker is written one line, so that the new terminal is told to read
+    /// and, with that, is told the task as it stands. Without it the terminal would sit
+    /// idle: a terminal is told only of what is unread. Says whether a line was written.
+    pub fn started_again(&self, seat_id: i64) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(seat) = self.ledger.seat(seat_id)? else {
+                return Ok(false);
+            };
+            if seat.role != SeatRole::Worker {
+                return Ok(false);
+            }
+            let Some(task) = self.ledger.open_task_of(seat.id)? else {
+                return Ok(false);
+            };
+            if task.state != TaskState::Working
+                || !self.ledger.unread_for_seat(seat.id)?.is_empty()
+            {
+                return Ok(false);
+            }
+            self.ledger.message_add(
+                &NewMessage {
+                    project_id: seat.project_id,
+                    to: Party::Seat(seat.id),
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Nudge,
+                    body: &text::started_again_body(&task_label(task.id)),
+                    reply_to: None,
+                },
+                self.now(),
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// The task a worker holds that is under way, when the worker has nothing to read: a
+    /// worker in that state with no terminal is waiting for the person to start it.
+    pub fn under_way_with_nothing_to_read(&self, seat: &Seat) -> Result<Option<Task>, BoardError> {
+        if seat.role != SeatRole::Worker || !self.ledger.unread_for_seat(seat.id)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .ledger
+            .open_task_of(seat.id)?
+            .filter(|task| task.state == TaskState::Working))
+    }
+
     fn turn_ended_as_one(&self, seat_id: i64) -> Result<bool, BoardError> {
         let Some(seat) = self.ledger.seat(seat_id)? else {
             return Ok(false);
@@ -952,6 +1000,7 @@ mod tests {
             base_commit: "abc".to_owned(),
             carried_paths: Vec::new(),
             uncopied_main_changes: Vec::new(),
+            git_name: None,
         }
     }
 
@@ -1080,6 +1129,28 @@ mod tests {
             .board
             .may_assign(&demo.chief, &demo.project, second.id, "chief");
         assert!(matches!(to_chief, Err(BoardError::Refused(_))));
+    }
+
+    #[test]
+    fn a_worker_started_again_in_the_middle_of_its_task_is_written_one_line_and_only_then() {
+        let demo = demo();
+        let task = given(&demo);
+        let worker_id = seat_of(&demo.worker).id;
+        // The task itself still waits to be read: that is what a new terminal is told of.
+        assert!(!demo.board.started_again(worker_id).unwrap());
+        // Read, the task is under way and nothing waits: a line is written, once.
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert!(demo.board.started_again(worker_id).unwrap());
+        assert!(!demo.board.started_again(worker_id).unwrap(), "a second line beside an unread one");
+        let line = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(line.len(), 1);
+        assert_eq!((line[0].kind, line[0].from), (MessageKind::Nudge, Party::Board));
+        assert_eq!(line[0].task_id, Some(task.id));
+        assert!(line[0].body.contains("started again while T-1 was under way"), "{}", line[0].body);
+        // A task that is reported is not under way; nor is a Chief ever written the line.
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        assert!(!demo.board.started_again(worker_id).unwrap());
+        assert!(!demo.board.started_again(seat_of(&demo.chief).id).unwrap());
     }
 
     #[test]
