@@ -16,7 +16,9 @@ cargo test -p cf4 --test contract -- --ignored --nocapture live_pi    # one real
 
 On the last code (`5f2211c`) the suite passed ten times in a row, and once more with only 256 open files allowed.
 
-## What the owner must decide
+## What the owner decided
+
+Yes to all three, on 2026-11-28: the step is closed.
 
 1. **Accept makes the merge commit itself.** That is what lets git, and not a check of mine, refuse to write over a file of yours. The cost: a project's own `pre-merge-commit` hook does not run for that commit, and `commit.gpgsign` does not sign it. `post-merge` still runs. With `merge.verifySignatures` on, git refuses the unsigned merge and accept says so in git's words.
 2. **Codex's `-c check_for_update_on_startup=false`.** It switches something of Codex's off for the launch, which your rule forbids. Without it, Codex's "Update available" chooser can hold a seat at start: it reports no status, and its default answer updates Codex. ConsensFlow 3 passes the same setting.
