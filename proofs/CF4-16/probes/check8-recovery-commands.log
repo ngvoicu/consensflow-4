@@ -1,0 +1,23 @@
+   Compiling cf-worktrees v4.0.0-alpha.1 (/private/tmp/cf4-review-T23.RP6Joh/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.05s
+     Running tests/review_t23.rs (target/debug/deps/review_t23-cf1873a220b2745a)
+
+running 1 test
+RECOVERY folder absent: its folder is not at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUK7lKf/copies/demo/T-1, and git still has the checkout, with whatever was staged in it. If the folder was moved, tell git where it is with: git worktree repair <where it is now>; if it was deleted, tell git with: git worktree remove --force '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUK7lKf/copies/demo/T-1'; then ask again
+  remove: exit status: 0  registration_left=false
+RECOVERY folder and parent absent: its folder is not at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpZq2z1X/copies/demo/T-1, and git still has the checkout, with whatever was staged in it. If the folder was moved, tell git where it is with: git worktree repair <where it is now>; if it was deleted, tell git with: git worktree remove --force '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpZq2z1X/copies/demo/T-1'; then ask again
+  remove: exit status: 0  registration_left=false
+RECOVERY locked missing checkout: its folder is not at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUfM4VP/copies/demo/T-1, and git still has the checkout, with whatever was staged in it. If the folder was moved, tell git where it is with: git worktree repair <where it is now>; if it was deleted, tell git with: git worktree remove --force '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUfM4VP/copies/demo/T-1'; then ask again
+  remove: exit status: 128 fatal: cannot remove a locked working tree;
+use 'remove -f -f' to override or unlock first registration_left=true
+RECOVERY legacy points at main: it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqyAouh/project now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqyAouh/project' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqyAouh/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqyAouh/project'; then ask again
+  move-back: exit status: 128 fatal: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqyAouh/project' is a main working tree
+  remove: exit status: 128 fatal: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqyAouh/project' is a main working tree registration_left=false
+RECOVERY relative missing parent: it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpDd04y4/project/.git/worktrees/T-1/../../../../copies/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpDd04y4/project/.git/worktrees/T-1/../../../../copies/demo/T-1' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpDd04y4/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpDd04y4/project/.git/worktrees/T-1/../../../../copies/demo/T-1'; then ask again
+  move-back: exit status: 128 fatal: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpDd04y4/project/.git/worktrees/T-1/../../../../copies/demo/T-1' is not a working tree
+  remove: exit status: 128 fatal: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpDd04y4/project/.git/worktrees/T-1/../../../../copies/demo/T-1' is not a working tree registration_left=true
+RECOVERY empty registration: it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcTO8Qe/project/.git/worktrees now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcTO8Qe/project/.git/worktrees' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcTO8Qe/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpcTO8Qe/project/.git/worktrees'; then ask again
+test review_printed_recovery ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 4.75s
+

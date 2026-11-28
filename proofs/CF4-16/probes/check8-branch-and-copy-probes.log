@@ -1,0 +1,32 @@
+   Compiling libc v0.2.191
+   Compiling syn v3.0.10
+   Compiling errno v0.3.15
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling thiserror-impl v2.0.21
+   Compiling serde_derive v1.0.229
+   Compiling cf-process v4.0.0-alpha.1 (/private/tmp/cf4-review-T23.RP6Joh/crates/cf-process)
+   Compiling tempfile v3.27.0
+   Compiling thiserror v2.0.21
+   Compiling ts-rs v12.0.1
+   Compiling serde v1.0.229
+   Compiling cf-proto v4.0.0-alpha.1 (/private/tmp/cf4-review-T23.RP6Joh/crates/cf-proto)
+   Compiling cf-worktrees v4.0.0-alpha.1 (/private/tmp/cf4-review-T23.RP6Joh/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.92s
+     Running tests/review_t23.rs (target/debug/deps/review_t23-cf1873a220b2745a)
+
+running 4 tests
+test review_branch_tip ... BRANCH ambiguous tag: NotThere { branch_deleted: Some("cf4/T-1"), branch_left: None }, refs containing task-only commit=""
+BRANCH detached project: NotThere { branch_deleted: Some("cf4/T-1"), branch_left: None }, refs containing task-only commit=""
+BRANCH normal upstream: NotThere { branch_deleted: None, branch_left: Some("cf4/T-1 holds commits that are not in the project's branch; to delete it all the same: git branch -D cf4/T-1") }, refs containing task-only commit="refs/heads/cf4/T-1"
+ok
+test review_legacy ... LEGACY main on task branch: project=/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project actual copy=/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/saved copy safe=Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project'; then ask again", blocking_paths: [], anyway_removes: false } force=Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/project'; then ask again", blocking_paths: [], anyway_removes: false }
+LEGACY forget: safe=Kept { explanation: "nothing is at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmp0Rj5uW/copies/demo/T-1, and this copy was made before the board kept git's name for copies: it cannot tell whether the copy was removed or moved. Git has no other checkout of the project now. If none of that is this task's copy, the board lets go of it on your word", blocking_paths: [], anyway_removes: true } force=NotThere { branch_deleted: Some("cf4/T-1"), branch_left: None } branch_after="" excludes_before=false excludes_after=false
+ok
+test review_quoted_way_back ... QUOTED exit=exit status: 0 restored=true
+ok
+test review_relative_parent_away ... RELATIVE parent away: careful=Ok(Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/project/.git/worktrees/T-1/../../../../copies/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/project/.git/worktrees/T-1/../../../../copies/demo/T-1' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/project/.git/worktrees/T-1/../../../../copies/demo/T-1'; then ask again", blocking_paths: [], anyway_removes: false }), force=Ok(Kept { explanation: "it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/project/.git/worktrees/T-1/../../../../copies/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/project/.git/worktrees/T-1/../../../../copies/demo/T-1' '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpRcpISL/project/.git/worktrees/T-1/../../../../copies/demo/T-1'; then ask again", blocking_paths: [], anyway_removes: false })
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.23s
+

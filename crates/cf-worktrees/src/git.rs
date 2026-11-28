@@ -390,15 +390,42 @@ pub fn worktrees_registered(repo_dir: &Path) -> Result<Vec<Checkout>, WorktreeEr
 /// Whether two names are one folder: the folder itself when it is there, else the folder it
 /// would be in and its own name. Git writes the resolved name down.
 pub fn same_place(a: &Path, b: &Path) -> bool {
-    let resolved = |path: &Path| {
-        std::fs::canonicalize(path).unwrap_or_else(|_| {
-            match (path.parent().map(std::fs::canonicalize), path.file_name()) {
-                (Some(Ok(parent)), Some(name)) => parent.join(name),
-                _ => path.to_path_buf(),
-            }
-        })
-    };
     a == b || resolved(a) == resolved(b)
+}
+
+/// A name for a folder that two spellings of it share, the folder being there or not: `.`
+/// and `..` taken out as written, then the nearest folder above it that is there resolved,
+/// and the rest as written. Git writes a way back to a checkout as a whole path or as the
+/// way from its own folder, and a folder that is away (a disk that is not there) cannot be
+/// resolved at all.
+fn resolved(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut plain = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !plain.pop() {
+                    plain.push("..");
+                }
+            }
+            other => plain.push(other),
+        }
+    }
+    let mut below = Vec::new();
+    let mut at = plain.as_path();
+    loop {
+        if let Ok(there) = std::fs::canonicalize(at) {
+            return below.iter().rev().fold(there, |whole, name| whole.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                below.push(name.to_owned());
+                at = parent;
+            }
+            _ => return plain,
+        }
+    }
 }
 
 /// What a linked checkout's folder says of itself: git's own name for the checkout (the name
@@ -510,6 +537,30 @@ pub fn worktree_named(
         own.join(back)
     };
     Ok(back.parent().map(Path::to_path_buf))
+}
+
+/// The commit the branch of exactly this name points at; nothing when there is no such
+/// branch. A tag or anything else of the same name is not asked about.
+pub fn branch_tip(repo_dir: &Path, branch: &str) -> Option<String> {
+    run_git_text(
+        repo_dir,
+        &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+    )
+    .ok()
+    .map(|tip| tip.trim().to_owned())
+    .filter(|tip| !tip.is_empty())
+}
+
+/// Deletes the branch of exactly this name if it still points at `tip`: what was judged is
+/// what is deleted, and a commit made since is not.
+pub fn delete_branch_at(repo_dir: &Path, branch: &str, tip: &str) -> Result<(), WorktreeError> {
+    run_git(
+        repo_dir,
+        &["update-ref", "-d", &format!("refs/heads/{branch}"), tip],
+    )?;
+    // What the branch was set to follow goes with it, as with `git branch -d`.
+    let _ = git(repo_dir, &["config", "--remove-section", &format!("branch.{branch}")]);
+    Ok(())
 }
 
 /// Whether the repository has a branch of this name.
