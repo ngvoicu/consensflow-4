@@ -204,6 +204,8 @@ impl WorktreeManager {
             .into_iter()
             .filter(|rel| {
                 !record.carried_paths.contains(rel)
+                    // What lies beyond a link in the copy is not in the copy.
+                    && !carry::passes_through_link(copy_path, rel)
                     && fs::symlink_metadata(copy_path.join(rel)).is_err()
             })
             .collect();
@@ -422,22 +424,21 @@ impl WorktreeManager {
                         actual,
                     });
                 }
-                // What of the person's is in the way now is looked for in the project, not
-                // read out of git's words: a file in no commit where the merge would write,
-                // or a change of theirs, not committed, to a file the merge changes. With
-                // neither there, git stopped for a reason of its own (a signature it wants,
-                // a hook of the project's), which is passed on as git said it.
-                let in_way: Vec<String> = git::status_porcelain_z(project_dir, true)?
-                    .into_iter()
-                    .filter(|e| {
-                        if e.is_untracked() || e.is_ignored() {
-                            in_the_way(&e.path)
-                        } else {
-                            merge_touched.contains(e.path.trim_end_matches('/'))
-                        }
-                    })
-                    .map(|e| e.path)
-                    .collect();
+                // Git names the files it will not write over, each on a line of its own
+                // that begins with a tab, whatever language the words around them are in.
+                // Those are the files in the way, and no others: which change of the
+                // person's stops a step forward is git's rule, and is not worked out again
+                // here. With no such line, git stopped for a reason of its own (a signature
+                // it wants, a hook of the project's), which is passed on as git said it.
+                let in_way: Vec<String> = match &stopped {
+                    WorktreeError::Git { stderr, .. } => stderr
+                        .lines()
+                        .filter_map(|line| line.strip_prefix('\t'))
+                        .map(|path| path.trim().to_owned())
+                        .filter(|path| !path.is_empty())
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 if in_way.is_empty() {
                     return Err(stopped);
                 }
@@ -2142,6 +2143,117 @@ mod tests {
             fs::read_to_string(repo.join("app.txt")).unwrap(),
             "the person's line\nline1\nline2\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_lent_or_taken_away_through_a_link() {
+        use std::os::unix::fs::symlink;
+        // The project has a link, in its commits, to a folder of the person's elsewhere, and
+        // lends a folder that lies beyond the link. In a copy the same link leads to the
+        // same place: lending through it would write into the person's own folder, and
+        // taking the copy away would delete it there.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let elsewhere = tmp.path().join("the-persons-inputs");
+        fs::create_dir_all(elsewhere.join("readonly")).unwrap();
+        fs::write(elsewhere.join("readonly/data"), "the only copy\n").unwrap();
+        symlink(&elsewhere, repo.join("assets")).unwrap();
+        fs::write(repo.join(".worktreeinclude"), "assets/readonly\n").unwrap();
+        git::stage_individual_paths(&repo, &["assets".into(), ".worktreeinclude".into()]).unwrap();
+        git::commit_staged(&repo, "a link to inputs").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-96", None).unwrap();
+        assert!(rec.carried_paths.is_empty(), "{:?}", rec.carried_paths);
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("readonly/data")).unwrap(),
+            "the only copy\n"
+        );
+
+        // A record that names such a path all the same (written down before this rule):
+        // taking the copy away does not go through the link either.
+        let rec = mgr.create_copy(&repo, "demo", "T-97", None).unwrap();
+        let rec = WorktreeRecord {
+            carried_paths: vec!["assets/readonly".into()],
+            ..rec
+        };
+        let _ = mgr.remove_copy(&repo, &rec);
+        assert_eq!(
+            fs::read_to_string(elsewhere.join("readonly/data")).unwrap(),
+            "the only copy\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_project_reaches_through_a_link_of_its_own_is_still_lent_into_a_real_folder() {
+        use std::os::unix::fs::symlink;
+        // The person keeps their harness settings elsewhere and has a link to them in the
+        // project, in no commit. A copy has no such link: the file is lent into a folder of
+        // the copy's own, and goes with the copy; the person's file is as it was.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let kept_elsewhere = tmp.path().join("dotfiles/claude");
+        fs::create_dir_all(&kept_elsewhere).unwrap();
+        fs::write(kept_elsewhere.join("settings.local.json"), "{}\n").unwrap();
+        symlink(&kept_elsewhere, repo.join(".claude")).unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-98", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert_eq!(rec.carried_paths, [".claude/settings.local.json"]);
+        assert!(fs::symlink_metadata(copy.join(".claude")).unwrap().is_dir());
+        assert_eq!(
+            fs::read_to_string(copy.join(".claude/settings.local.json")).unwrap(),
+            "{}\n"
+        );
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
+        assert_eq!(
+            fs::read_to_string(kept_elsewhere.join("settings.local.json")).unwrap(),
+            "{}\n"
+        );
+    }
+
+    #[test]
+    fn only_what_git_itself_will_not_write_over_is_named() {
+        // The work changes two files. The person has changed one of them and not committed
+        // it; of the other they have already staged the very version the work brings. Git
+        // stops for the first alone, and that is the one accept names.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join("draft.txt"), "one\n").unwrap();
+        fs::write(repo.join("shared.txt"), "one\n").unwrap();
+        git::stage_individual_paths(&repo, &["draft.txt".into(), "shared.txt".into()]).unwrap();
+        git::commit_staged(&repo, "two files").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-95", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("draft.txt"), "the work's\n").unwrap();
+        fs::write(copy.join("shared.txt"), "the work's\n").unwrap();
+        fs::write(repo.join("meanwhile.txt"), "x\n").unwrap();
+        git::stage_individual_paths(&repo, &["meanwhile.txt".into()]).unwrap();
+        git::commit_staged(&repo, "meanwhile").unwrap();
+        fs::write(repo.join("draft.txt"), "the person's\n").unwrap();
+        fs::write(repo.join("shared.txt"), "the work's\n").unwrap();
+        git::run_git(&repo, &["add", "shared.txt"]).unwrap();
+
+        match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
+            AcceptOutcome::BlockedByMainFiles { paths, .. } => assert_eq!(paths, ["draft.txt"]),
+            other => panic!("expected the person's change to be in the way, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(repo.join("draft.txt")).unwrap(), "the person's\n");
+        // With that one change put aside, the work goes in.
+        fs::write(repo.join("draft.txt"), "one\n").unwrap();
+        let outcome = mgr.accept_copy(&repo, &rec, "feature").unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
     }
 
     #[cfg(unix)]

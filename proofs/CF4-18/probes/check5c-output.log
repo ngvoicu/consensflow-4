@@ -1,0 +1,39 @@
+===== review-probes.log
+
+running 7 tests
+test checkout_with_unborn_task_branch ... unborn HEAD after=Ok("4caeb355ee528d45bb14ddceb53fb980527acc51") retry=Err(InvalidPath("the project already has a branch named cf4/T-1; rename or delete it first"))
+unborn checkout: before="worktree /private/tmp/cf4-review-T12.5a958J/probe-tmp/.tmp2VVN7a/project\nHEAD 4caeb355ee528d45bb14ddceb53fb980527acc51\nbranch refs/heads/main\n\nworktree /private/tmp/cf4-review-T12.5a958J/probe-tmp/.tmp2VVN7a/existing-checkout\nHEAD 0000000000000000000000000000000000000000\nbranch refs/heads/cf4/T-1", create=Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T12.5a958J/probe-tmp/.tmp2VVN7a/copies/demo/T-1 4caeb355ee528d45bb14ddceb53fb980527acc51", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: 'cf4/T-1' is already used by worktree at '/private/tmp/cf4-review-T12.5a958J/probe-tmp/.tmp2VVN7a/existing-checkout'" }), folder=true, staged=Ok("staged version"), file=Ok("edited after staging")
+ok
+test locale_of_checkout_hook ... hook counts é: accept=Merged { merged_commit: "23211a0e5fbff9528c11feef91d20a88284447c8", committed_leftovers: true } produced 1, same hook with caller locale produced 1, exit=exit status: 0
+ok
+test mode_changed_only_in_project ... only project folder mode changed; removal=Kept { explanation: "files lent to the copy are not as the project has them now, changed in the copy or in the project since; kept for safety", blocking_paths: ["local/shared"] }
+ok
+test mode_changes_and_untouched_read_only_loan ... folder permissions original=777, delivered=777, changed to=Some(1023), result=Ok(Kept { explanation: "files lent to the copy are not as the project has them now, changed in the copy or in the project since; kept for safety", blocking_paths: ["local/shared"] })
+folder permissions original=550, delivered=550, changed to=None, result=Ok(Removed)
+folder permissions original=770, delivered=770, changed to=Some(448), result=Ok(Kept { explanation: "files lent to the copy are not as the project has them now, changed in the copy or in the project since; kept for safety", blocking_paths: ["local/shared"] })
+folder permissions original=750, delivered=750, changed to=None, result=Ok(Removed)
+ok
+test normal_expiry_while_feature_branch_still_exists ... standard reflog expiry: feature tip in HEAD log before=true, after=false, feature branch still points to it=true, plan=["sample"], accept=CarriedPathsCommitted { paths: ["sample"], message: "its commits hold files under names that are only lent to the copy: sample" }
+ok
+test refusal_with_two_different_edits ... ordinary overlap same-staged: first=BlockedByMainFiles { paths: ["draft.txt", "shared.txt"], message: "git would not write over files of yours in the project: draft.txt, shared.txt" }; after resolving draft.txt ALONE=Merged { merged_commit: "9080087c75f50585c2db4180e8574aa7bc9863aa", committed_leftovers: false }
+ordinary overlap absent: first=BlockedByMainFiles { paths: ["draft.txt", "shared.txt"], message: "git would not write over files of yours in the project: draft.txt, shared.txt" }; after resolving draft.txt ALONE=Merged { merged_commit: "024631cb06e31c02be6793caad944eb2991fa753", committed_leftovers: false }
+ok
+test two_creators_same_target ... two creators 0: results=[Ok(()), Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T12.5a958J/probe-tmp/.tmpum8ywG/copies/demo/T-1 5ca4d5553c2096ec7232a3fe17b0e59a0dddcca0", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: cannot lock ref 'refs/heads/cf4/T-1': reference already exists" })], after checkout=false branch=false
+two creators 1: results=[Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T12.5a958J/probe-tmp/.tmpiSRtMR/copies/demo/T-1 5ca4d5553c2096ec7232a3fe17b0e59a0dddcca0", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: cannot lock ref 'refs/heads/cf4/T-1': reference already exists" }), Ok(())], after checkout=false branch=false
+two creators 2: results=[Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T12.5a958J/probe-tmp/.tmpQGPMiJ/copies/demo/T-1 5ca4d5553c2096ec7232a3fe17b0e59a0dddcca0", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: cannot lock ref 'refs/heads/cf4/T-1': reference already exists" }), Ok(())], after checkout=false branch=false
+two creators 3: results=[Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T12.5a958J/probe-tmp/.tmpOXKt84/copies/demo/T-1 d0c302a8f7d73e34255a79a1735898c9f937a5f6", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: cannot lock ref 'refs/heads/cf4/T-1': reference already exists" }), Ok(())], after checkout=false branch=false
+ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.10s
+
+
+===== review-link.log
+registered loan=["assets/readonly"], actual path="/private/tmp/cf4-review-T12.5a958J/probe-tmp/.tmpS3kvKD/copies/demo/inputs/readonly", inside copy=false, before mode=550
+removal=Removed, external empty folder exists=false, mode via open directory=750, source mode=550
+
+===== review-scans.log
+pass 0: [Some([]), Some([]), Some([])]
+pass 1: [Some([]), Some([]), Some([])]
+pass 2: [Some([]), Some([]), Some([])]
+pass 3: [Some([]), Some([]), Some([])]
+

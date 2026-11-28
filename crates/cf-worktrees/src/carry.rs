@@ -59,6 +59,23 @@ pub fn is_carried(rel_path: &str, carried_paths: &[String]) -> bool {
     })
 }
 
+/// Whether the way to `rel` under `root` leads through a link: any folder on the way, not
+/// `rel` itself. In a copy, what lies beyond a link is somewhere else, and is not the
+/// board's to write into, to compare or to take away: a link in the project's commits to a
+/// folder of the person's leads to that same folder from every copy. Reading through a link
+/// in the project is another matter: what the person reaches there is theirs to lend.
+pub fn passes_through_link(root: &Path, rel: &str) -> bool {
+    let parts: Vec<&str> = rel.split('/').filter(|part| !part.is_empty()).collect();
+    let mut at = root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        at.push(part);
+        if fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn discover_carry_paths(project_dir: &Path) -> Result<Vec<String>, WorktreeError> {
     let mut candidates: BTreeSet<String> = BTreeSet::new();
 
@@ -98,6 +115,10 @@ pub fn copy_carried_paths(
     let mut carried = Vec::new();
 
     for rel in paths {
+        // Nothing is written through a link in the copy.
+        if passes_through_link(worktree_dir, rel) {
+            continue;
+        }
         let src = project_dir.join(rel);
         let dst = worktree_dir.join(rel);
         let Ok(lent) = fs::symlink_metadata(&src) else {
@@ -271,6 +292,10 @@ pub fn changed_since_lent(
     let mut changed = Vec::new();
     for rel in carried_paths {
         let norm = normalize_rel(rel)?;
+        // What lies beyond a link is not in the copy, and does not go with it.
+        if passes_through_link(worktree_dir, &norm) {
+            continue;
+        }
         collect_changed(project_dir, worktree_dir, Path::new(&norm), &mut changed)?;
     }
     changed.sort();
@@ -346,6 +371,10 @@ pub fn remove_carried_paths(
 ) -> Result<(), WorktreeError> {
     for rel in carried_paths {
         let norm = normalize_rel(rel)?;
+        // Nothing is taken away through a link: what lies beyond one is somewhere else.
+        if passes_through_link(worktree_dir, &norm) {
+            continue;
+        }
         let target = worktree_dir.join(&norm);
         // The thing itself, never what a link points to: a link that leads nowhere is there.
         let Ok(there) = fs::symlink_metadata(&target) else {

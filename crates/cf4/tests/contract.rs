@@ -897,11 +897,14 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
 /// notes each report that follows with its time.
 ///
 /// ```sh
-/// cargo test -p cf4 --test contract -- --ignored --nocapture live_claude_a_question
+/// cargo test -p cf4 --test contract -- --ignored --nocapture live_timing_claude
 /// ```
+///
+/// Its name is not matched by `live_claude`: the two Claude Code tests borrow this
+/// repository and cannot run at once.
 #[test]
 #[ignore = "real Claude Code turns on the owner's login; run by name"]
-fn live_claude_a_question_is_no_longer_reported_once_it_is_answered() {
+fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
     use base64::Engine as _;
     use cf_proto::ProgramState;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
