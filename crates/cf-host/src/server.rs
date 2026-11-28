@@ -469,8 +469,18 @@ async fn handle_client(
     // old one is ended; no longer shown, it is sent no more.
     let mut attached: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut lines = BufReader::new(read_half).lines();
+    // A host that is stopping lets go of its clients: each is sent what is already on its
+    // way and then finds the connection closed, which is how it learns the host is gone.
+    let mut stopping = shutdown_tx.subscribe();
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => line,
+                _ => break,
+            },
+            _ = stopping.wait_for(|stop| *stop) => break,
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;

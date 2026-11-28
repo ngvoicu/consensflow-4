@@ -1,0 +1,188 @@
+//! The ConsensFlow 4 window's shell: one connection to the host, handed to the window's pages
+//! as they ask for it. No rule of the board's lives here: the pages ask the host, through
+//! this, exactly what `cf4` asks.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cf_base::env::Env;
+use cf_host::HostClient;
+use cf_proto::{HostEvent, HostRequest, HostResponse};
+use serde::Serialize;
+use tauri::ipc::Channel;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::Mutex;
+
+/// What the shell tells the pages without being asked.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum FromHost {
+    /// Something the host said by itself, in the order it said it.
+    Event { event: HostEvent },
+    /// Some of what the host said was missed here: whatever the pages show is asked for
+    /// again.
+    Behind,
+    /// The host is gone. Nothing more comes until the pages ask to be connected again.
+    Gone,
+}
+
+/// Where the host is, and the one connection to it.
+struct Shell {
+    socket: PathBuf,
+    /// The host's own program, to start one when none answers; `None` when not known.
+    host_program: Option<PathBuf>,
+    client: Mutex<Option<Arc<HostClient>>>,
+}
+
+/// What the pages are told of the shell itself, for a page that says why nothing is shown.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellFacts {
+    socket: String,
+    can_start_host: bool,
+}
+
+#[tauri::command]
+fn shell_facts(shell: tauri::State<'_, Shell>) -> ShellFacts {
+    ShellFacts {
+        socket: shell.socket.to_string_lossy().into_owned(),
+        can_start_host: shell.host_program.is_some(),
+    }
+}
+
+/// Starts the host as a program of its own, which goes on when the window is closed.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the host is started to outlive this program, not run to its end"
+)]
+fn start_host(program: &PathBuf, socket: &PathBuf) -> Result<(), String> {
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("--socket")
+        .arg(socket)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        // A group of its own: what ends this window's group does not end the host.
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
+}
+
+/// Connects to the host, starting one when none answers and this shell knows its program,
+/// and sends everything the host says from then on into `events`. Answers with the host's
+/// greeting.
+#[tauri::command]
+async fn host_connect(
+    shell: tauri::State<'_, Shell>,
+    events: Channel<FromHost>,
+) -> Result<HostResponse, String> {
+    let connect = || HostClient::connect(&shell.socket, "the window");
+    let (client, hello) = match connect().await {
+        Ok(pair) => pair,
+        Err(first) => {
+            let Some(program) = &shell.host_program else {
+                return Err(format!(
+                    "no host answers on {} ({first}), and this window does not know where \
+                     the host's program is",
+                    shell.socket.display()
+                ));
+            };
+            start_host(program, &shell.socket)?;
+            let mut tries = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match connect().await {
+                    Ok(pair) => break pair,
+                    Err(why) if tries >= 50 => {
+                        return Err(format!(
+                            "the host was started and does not answer on {}: {why}",
+                            shell.socket.display()
+                        ));
+                    }
+                    Err(_) => tries += 1,
+                }
+            }
+        }
+    };
+    let client = Arc::new(client);
+    let mut said = client.subscribe();
+    *shell.client.lock().await = Some(Arc::clone(&client));
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let next = tokio::select! {
+                got = said.recv() => match got {
+                    Ok(event) => FromHost::Event { event },
+                    Err(RecvError::Lagged(_)) => FromHost::Behind,
+                    Err(RecvError::Closed) => FromHost::Gone,
+                },
+                () = client.closed() => FromHost::Gone,
+            };
+            let gone = matches!(next, FromHost::Gone);
+            // A page that no longer listens ends this as well.
+            if events.send(next).is_err() || gone {
+                break;
+            }
+        }
+    });
+    Ok(hello)
+}
+
+/// One request to the host, and its answer.
+#[tauri::command]
+async fn host_request(
+    shell: tauri::State<'_, Shell>,
+    request: HostRequest,
+) -> Result<HostResponse, String> {
+    let client = shell.client.lock().await.clone();
+    let Some(client) = client else {
+        return Err("this window is not connected to the host".to_owned());
+    };
+    client.request(request).await.map_err(|why| why.to_string())
+}
+
+fn main() -> ExitCode {
+    // The one read of the environment.
+    let env = Env::from_process();
+    let Some(socket) = env
+        .path("CF4_SOCKET")
+        .or_else(|| env.cf_home().map(|home| home.join("host.sock")))
+    else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "consensflow4: no home folder is known (HOME or CONSENSFLOW4_HOME)"
+        );
+        return ExitCode::FAILURE;
+    };
+    // The host's program: named, or the one beside this program.
+    let host_program = env.path("CF4_HOST_BIN").or_else(|| {
+        let beside = std::env::current_exe().ok()?.parent()?.join("cf-host");
+        beside.is_file().then_some(beside)
+    });
+    let shell = Shell {
+        socket,
+        host_program,
+        client: Mutex::new(None),
+    };
+    let ran = tauri::Builder::default()
+        .manage(shell)
+        .invoke_handler(tauri::generate_handler![shell_facts, host_connect, host_request])
+        .run(tauri::generate_context!());
+    match ran {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            let _ = writeln!(std::io::stderr(), "consensflow4: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}

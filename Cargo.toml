@@ -12,6 +12,9 @@ members = [
     "crates/cf-host",
     "crates/cf4",
 ]
+# The window's shell is a workspace of its own (apps/desktop): it is built with the UI's
+# pages inside it, and nothing here needs them.
+exclude = ["apps/desktop"]
 
 [workspace.package]
 version = "4.0.0-alpha.1"

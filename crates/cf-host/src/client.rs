@@ -26,6 +26,8 @@ pub struct HostClient {
     out_tx: mpsc::Sender<WireFrame>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>>,
     events: broadcast::Sender<HostEvent>,
+    /// Set once the host's end of the connection is gone.
+    gone: tokio::sync::watch::Receiver<bool>,
 }
 
 impl HostClient {
@@ -39,6 +41,7 @@ impl HostClient {
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
+        let (gone_tx, gone) = tokio::sync::watch::channel(false);
 
         tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
@@ -76,6 +79,9 @@ impl HostClient {
                     WireFrame::Request { .. } => {}
                 }
             }
+            // Whoever waits for an answer is refused, and whoever asks whether the host is
+            // still there is told.
+            let _ = gone_tx.send(true);
             if let Ok(mut map) = pending_reader.lock() {
                 map.clear();
             }
@@ -86,6 +92,7 @@ impl HostClient {
             out_tx,
             pending,
             events,
+            gone,
         };
         let hello = client
             .request(HostRequest::Hello {
@@ -100,7 +107,17 @@ impl HostClient {
         self.events.subscribe()
     }
 
+    /// Comes back when the host is gone from the other end, and at once when it already is.
+    pub async fn closed(&self) {
+        let mut gone = self.gone.clone();
+        // An error here means the reader itself is gone, which is the same answer.
+        let _ = gone.wait_for(|gone| *gone).await;
+    }
+
     pub async fn request(&self, req: HostRequest) -> Result<HostResponse, ClientError> {
+        if *self.gone.borrow() {
+            return Err(ClientError::Closed);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending.lock() {
@@ -409,6 +426,29 @@ mod tests {
         let _ = shutdown.send(true);
         assert!(task.await.unwrap().is_ok());
         letting_go.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_client_is_told_when_its_host_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("gone.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let (client, _) = connect_when_ready(&sock, "the window").await;
+        // While the host lives, nothing says it is gone.
+        assert!(tokio::time::timeout(Duration::from_millis(200), client.closed()).await.is_err());
+        let _ = shutdown.send(true);
+        assert!(srv_task.await.unwrap().is_ok());
+        tokio::time::timeout(Duration::from_secs(5), client.closed())
+            .await
+            .expect("the client was never told its host is gone");
+        // Asked again later, it says so at once; and a request is refused, not left waiting.
+        tokio::time::timeout(Duration::from_secs(1), client.closed()).await.unwrap();
+        assert!(matches!(client.request(HostRequest::Ping).await, Err(ClientError::Closed)));
     }
 
     #[tokio::test]
