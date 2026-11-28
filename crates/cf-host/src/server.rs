@@ -145,6 +145,9 @@ impl HostServer {
         if let Some(parent) = self.socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Each terminal and each client holds files open; the host is not held to the few a
+        // program started from the desktop is given.
+        cf_process::raise_open_files();
         // One host per socket. While this host holds the lock, a socket file already on disk
         // was left by a host that is gone, so it may be replaced; without the lock it is not
         // touched.

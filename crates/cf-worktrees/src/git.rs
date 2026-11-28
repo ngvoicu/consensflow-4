@@ -376,18 +376,26 @@ pub fn commit_merge(
 ///
 /// The options the person has set for merges into `branch` (`branch.<name>.mergeOptions`)
 /// are for merges they make: with `--squash` among them git ends well and moves nothing. They
-/// are set aside for this one step, and the step is done only when the checkout is on
-/// `commit` afterwards.
+/// are set aside for this one step, and the step is done only when the checkout holds
+/// `commit` afterwards. It may be past it: a hook of the project's own that runs after a
+/// merge can make a commit of its own on top.
 pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), WorktreeError> {
+    // One more setting for this one command, beside whatever git was handed already. It is
+    // named through a variable, so that no character of a branch's name is taken for part of
+    // the setting: git splits what stands before the variable's name at the last `=`.
+    let no_options = format!("--config-env=branch.{branch}.mergeOptions=CF4_NO_MERGE_OPTIONS");
     let out = Program::new("git")
-        .args(["merge", "--ff-only", "--no-squash", "--no-overwrite-ignore", commit])
+        .args([
+            no_options.as_str(),
+            "merge",
+            "--ff-only",
+            "--no-squash",
+            "--no-overwrite-ignore",
+            commit,
+        ])
         .cwd(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        // Handed over as git's own variables, so that no character of a branch's name is
-        // taken for part of the setting.
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", format!("branch.{branch}.mergeOptions"))
-        .env("GIT_CONFIG_VALUE_0", "")
+        .env("CF4_NO_MERGE_OPTIONS", "")
         .output()?;
     if !out.success() {
         return Err(WorktreeError::Git {
@@ -395,8 +403,7 @@ pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), Work
             stderr: said(&out.stderr),
         });
     }
-    let now = rev_parse_head(repo_dir)?;
-    if now == commit {
+    if is_ancestor(repo_dir, commit, "HEAD") {
         Ok(())
     } else {
         Err(WorktreeError::NotMerged(format!(
@@ -404,4 +411,23 @@ pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), Work
             commit.chars().take(10).collect::<String>()
         )))
     }
+}
+
+/// Whether git has a checkout registered at `path`, the folder being there or not: one that
+/// was moved or deleted by hand is registered still, with whatever was staged in it.
+pub fn worktree_registered(repo_dir: &Path, path: &Path) -> bool {
+    // Two spellings of one folder are one: git writes the resolved name down.
+    let resolved = |path: &Path| match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
+    };
+    let wanted = resolved(path);
+    let Ok(listed) = run_git(repo_dir, &["worktree", "list", "--porcelain", "-z"]) else {
+        return false;
+    };
+    listed
+        .split(|&b| b == 0)
+        .filter_map(|entry| entry.strip_prefix(b"worktree "))
+        .map(|at| Path::new(&String::from_utf8_lossy(at).into_owned()).to_path_buf())
+        .any(|at| at == path || resolved(&at) == wanted)
 }

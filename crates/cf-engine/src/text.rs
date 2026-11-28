@@ -14,7 +14,7 @@ pub fn role_brief(chief: bool) -> &'static str {
         "You are the Chief of this project on a ConsensFlow board. The person works through you. \
 Workers do the work, each in its own copy of the project, one task at a time.
 
-- When you are told there is something to read, run: cf4 inbox
+- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on.
 - To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
 - To see the seats and the tasks: cf4 board
 - When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\"
@@ -25,9 +25,10 @@ Workers do the work, each in its own copy of the project, one task at a time.
 "
     } else {
         "You are a worker on a ConsensFlow board. You work in this folder, which is your own copy \
-of the project. Your Chief gives you one task at a time.
+of the project. Your Chief gives you one task at a time. Nobody reads what you write in this \
+terminal: the board's commands are how you answer.
 
-- When you are told there is something to read, run: cf4 inbox
+- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on, not to report.
 - Do the task here. Whether you commit or not, your changes are taken from this folder when the task is accepted.
 - When the work is done: cf4 task finish \"<the result in one line>\"
 - If you are blocked: cf4 ask \"<your question>\"
@@ -95,8 +96,9 @@ pub fn standing_task(
 
 pub fn nudge_body(task: &str) -> String {
     format!(
-        "Your turn ended and {task} is not finished. When the work is done, run: cf4 task finish \
-         \"<the result in one line>\". If you are blocked, run: cf4 ask \"<your question>\"."
+        "Your turn ended and {task} is not finished. Reading it was not the work: do it now, in \
+         this folder. When the work is done, run: cf4 task finish \"<the result in one line>\". \
+         If you are blocked, run: cf4 ask \"<your question>\"."
     )
 }
 
@@ -108,9 +110,9 @@ of you now. To tell the person something, run: cf4 say you \"<text>\".";
 pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str) -> Option<String> {
     match (kind, task) {
         (MessageKind::Task, Some(task)) => Some(format!(
-            "Work in this folder; it is your own copy of the project. When the work is done, \
-             run: cf4 task finish \"<the result in one line>\". If you are blocked, run: cf4 ask \
-             \"<your question>\". ({task})"
+            "This is yours to do now: reading it is not the work. Work in this folder; it is \
+             your own copy of the project. When the work is done, run: cf4 task finish \"<the \
+             result in one line>\". If you are blocked, run: cf4 ask \"<your question>\". ({task})"
         )),
         (MessageKind::Result, Some(task)) => Some(format!(
             "See the changes with: cf4 task diff {task}. Then run: cf4 task accept {task}, or \

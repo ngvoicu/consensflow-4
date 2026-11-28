@@ -1618,3 +1618,52 @@ fn a_harness_that_keeps_ending_before_it_reads_is_not_started_for_ever() {
     scene.cf4(&["say", "w1", "Try again."]);
     wait(15, "another try", || starts() >= 3);
 }
+
+#[test]
+fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_seats_and_ends_with_its_terminal() {
+    // The worker's shell has job control, which puts a background job in a group of its own.
+    // The harness then ends by itself. Nothing but its session ties the job to the seat: no
+    // parent, no terminal, another group. It is still inside the seat's terminal for the
+    // board, it is ended with it, and it does not write into the copy after the copy is gone.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; echo hi > hello.txt; set -m; \
+             sh -c 'trap \"\" HUP TERM; echo $$ > {pid}; \
+             while kill -0 $1 2>/dev/null; do sleep 0.02; done; \
+             env -u CF4_SEAT cf4 task new Left --brief x > {o} 2>&1; echo \"exit=$?\" >> {o}; \
+             sleep 2; echo final > late.txt' job $PPID < /dev/null > /dev/null 2>&1 & \
+             while [ ! -s {pid} ]; do sleep 0.02; done; \
+             cf4 task finish 'hello.txt says hi'; kill -9 $PPID",
+            pid = scene.o("job.pid"),
+            o = scene.o("left.txt")
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // With no pass, it is not the person.
+    wait(10, "the job that was left to have asked", || scene.out("left.txt").contains("exit="));
+    let said = scene.out("left.txt");
+    assert!(said.contains("exit=1"), "{said}");
+    assert!(said.contains("from inside a seat's terminal"), "{said}");
+    assert_eq!(scene.board().tasks.len(), 1);
+
+    // It is ended with the terminal it was left by, though it ignores being asked.
+    let pid = scene.out("job.pid").trim().to_owned();
+    let running = || {
+        Program::new("kill")
+            .args(["-0", &pid])
+            .output()
+            .is_ok_and(|done| done.success())
+    };
+    wait(10, "the job that was left to be ended", || !running());
+
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert!(merged.contains("Its copy is removed"), "{merged}");
+    assert!(!scene.root.join("copies/demo/T-1").exists());
+}
+

@@ -76,20 +76,16 @@ impl PaneRegistry {
 
     /// Closes a pane and comes back only when everything its program started has ended: for
     /// whoever is about to remove the folder those programs worked in. Says whether all of
-    /// it is gone; `false` when something is still running or that cannot be told.
-    pub fn kill_and_wait(&self, pane_id: &str) -> bool {
+    /// it is gone, `false` when something is still running or that cannot be told; `None`
+    /// when no such pane is held here, which says nothing about what it started.
+    pub fn kill_and_wait(&self, pane_id: &str) -> Option<bool> {
         let removed = self
             .panes
             .lock()
             .ok()
-            .and_then(|mut guard| guard.remove(pane_id));
-        match removed {
-            Some(pane) => {
-                pane.kill();
-                pane.wait_ended()
-            }
-            None => true,
-        }
+            .and_then(|mut guard| guard.remove(pane_id))?;
+        removed.kill();
+        Some(removed.wait_ended())
     }
 
     pub fn kill_all(&self) {

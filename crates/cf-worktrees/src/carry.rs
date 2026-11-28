@@ -100,18 +100,57 @@ pub fn copy_carried_paths(
     for rel in paths {
         let src = project_dir.join(rel);
         let dst = worktree_dir.join(rel);
-        if !src.exists() || dst.exists() {
+        let Ok(lent) = fs::symlink_metadata(&src) else {
             continue;
+        };
+        match fs::symlink_metadata(&dst) {
+            Err(_) => {
+                measure_tree(&src, &mut total_bytes, &mut total_entries)?;
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                clone_or_copy(&src, &dst)?;
+                carried.push(rel.clone());
+            }
+            // A folder that is there already may be half of what was lent: a copying that
+            // failed part of the way. What it lacks is copied; nothing in it is written over.
+            Ok(there) if there.is_dir() && lent.is_dir() => {
+                if fill_missing(&src, &dst, &mut total_bytes, &mut total_entries)? {
+                    carried.push(rel.clone());
+                }
+            }
+            Ok(_) => {}
         }
-        measure_tree(&src, &mut total_bytes, &mut total_entries)?;
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        clone_or_copy(&src, &dst)?;
-        carried.push(rel.clone());
     }
 
     Ok(carried)
+}
+
+/// Copies into `dst` whatever `src` holds and `dst` does not, however far down. Says whether
+/// anything was copied.
+fn fill_missing(
+    src: &Path,
+    dst: &Path,
+    total_bytes: &mut u64,
+    total_entries: &mut usize,
+) -> Result<bool, WorktreeError> {
+    let mut copied = false;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), dst.join(entry.file_name()));
+        match fs::symlink_metadata(&to) {
+            Err(_) => {
+                measure_tree(&from, total_bytes, total_entries)?;
+                clone_or_copy(&from, &to)?;
+                copied = true;
+            }
+            Ok(there) if there.is_dir() && fs::symlink_metadata(&from)?.is_dir() => {
+                copied |= fill_missing(&from, &to, total_bytes, total_entries)?;
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(copied)
 }
 
 /// Writes one task copy's ignore file: the person's own global ignore lines, then the carried
@@ -246,23 +285,49 @@ fn collect_changed(
     changed: &mut Vec<String>,
 ) -> Result<(), WorktreeError> {
     let in_copy = worktree_dir.join(rel);
-    let Ok(meta) = fs::symlink_metadata(&in_copy) else {
+    // The file itself is looked at, never what a link points to.
+    let Ok(now) = fs::symlink_metadata(&in_copy) else {
         // Gone from the copy: nothing there to lose.
         return Ok(());
     };
-    if meta.is_dir() {
+    if now.is_dir() {
         for entry in fs::read_dir(&in_copy)? {
             collect_changed(project_dir, worktree_dir, &rel.join(entry?.file_name()), changed)?;
         }
         return Ok(());
     }
     let lent = project_dir.join(rel);
-    let same = fs::metadata(&lent).is_ok_and(|orig| orig.len() == meta.len())
-        && fs::read(&lent).is_ok_and(|orig| fs::read(&in_copy).is_ok_and(|now| now == orig));
+    let same = fs::symlink_metadata(&lent).is_ok_and(|orig| {
+        if orig.file_type().is_symlink() || now.file_type().is_symlink() {
+            // A link is what it points to by name, not the bytes found there.
+            orig.file_type().is_symlink()
+                && now.file_type().is_symlink()
+                && fs::read_link(&lent).ok() == fs::read_link(&in_copy).ok()
+        } else {
+            orig.is_file()
+                && now.is_file()
+                && orig.len() == now.len()
+                && same_mode(&orig, &now)
+                && fs::read(&lent).is_ok_and(|orig| fs::read(&in_copy).is_ok_and(|now| now == orig))
+        }
+    });
     if !same {
         changed.push(rel.to_string_lossy().replace('\\', "/"));
     }
     Ok(())
+}
+
+/// Whether two files may be read, written and run by the same people: making a script
+/// runnable is a change like any other.
+#[cfg(unix)]
+fn same_mode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    a.permissions().mode() & 0o777 == b.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn same_mode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.permissions().readonly() == b.permissions().readonly()
 }
 
 pub fn remove_carried_paths(

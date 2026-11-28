@@ -175,6 +175,10 @@ impl PaneHandle {
 
         let killer = child.clone_killer();
         let child_pid = child.process_id();
+        // What the program is, written down before anything here can collect it: a program
+        // that ends at once (a launcher that starts the real one and is done) is still
+        // known, and so is what it started.
+        let program = child_pid.and_then(cf_process::tree::known_session_leader);
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -290,7 +294,7 @@ impl PaneHandle {
             master: Arc::new(Mutex::new(pair.master)),
             writer,
             killer: Arc::new(Mutex::new(Some(killer))),
-            child: child_pid.and_then(cf_process::tree::known),
+            child: program,
             tree_end: Mutex::new(TreeEnd::NotAsked),
             attached_clients,
             closed,
@@ -411,12 +415,18 @@ impl PaneHandle {
     /// pane whose program has ended by itself is closed the same way: what that program left
     /// running is ended.
     pub fn kill(&self) {
+        // Held from the first look to the answer being in its place: whoever closes the pane
+        // a moment later, and then waits for its end, waits here and is told the same.
+        let mut slot = self
+            .tree_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
         // The tree is read while the program still lives; once it is gone, only what it left
         // in its own group can still be found.
-        let ending = match self.child.as_ref() {
+        *slot = match self.child.as_ref() {
             Some(program) => match cf_process::tree::end(program) {
                 cf_process::tree::Ending::Nothing => TreeEnd::Ended(true),
                 cf_process::tree::Ending::Under(done) => TreeEnd::Ending(done),
@@ -426,9 +436,7 @@ impl PaneHandle {
             // for under it.
             None => TreeEnd::Ended(false),
         };
-        if let Ok(mut slot) = self.tree_end.lock() {
-            *slot = ending;
-        }
+        drop(slot);
         // The program's number is its own only until it has been waited for: after that the
         // system may give the number to another program, which is not this pane's to signal.
         let still_ours = self.state.lock().is_ok_and(|state| state.alive);
@@ -445,9 +453,10 @@ impl PaneHandle {
     /// is. `false` when something is still running, when that cannot be told, and for a pane
     /// that was not closed.
     pub fn wait_ended(&self) -> bool {
-        let Ok(mut slot) = self.tree_end.lock() else {
-            return false;
-        };
+        let mut slot = self
+            .tree_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Whoever else asks meanwhile waits here, and is given the same answer.
         let ended = match std::mem::replace(&mut *slot, TreeEnd::Ended(false)) {
             TreeEnd::NotAsked => {
@@ -716,6 +725,120 @@ while [ ! -s left.pid ]; do sleep 0.05; done"#
         }
         assert!(!still, "what the program left running outlived its pane");
         assert!(ended);
+    }
+
+    #[tokio::test]
+    async fn a_job_in_a_group_of_its_own_left_by_a_program_that_ended_is_ended_with_its_pane() {
+        // A shell with job control puts its background job in a group of its own while the
+        // shell still runs, and then ends normally. The job would save a file a moment
+        // later. Closing the pane ends it, and the wait says so only once it is gone.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"set -m
+sh -c 'trap "" HUP; echo $$ > job.pid; sleep 1.7; echo final > saved' </dev/null >/dev/null 2>&1 &
+while [ ! -s job.pid ]; do sleep 0.02; done
+"#
+            .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        assert!(ended_within(&pane, Duration::from_secs(5)).await);
+        let pid = std::fs::read_to_string(tmp.path().join("job.pid")).unwrap().trim().to_owned();
+        assert!(alive(&pid), "the job was not left running");
+
+        pane.kill();
+        let ended = tokio::task::spawn_blocking(move || pane.wait_ended()).await.unwrap();
+        let still = alive(&pid);
+        if still {
+            let _ = cf_process::Program::new("kill").args(["-KILL", &pid]).output();
+        }
+        assert!(!still, "the job outlived the pane that was said to have ended");
+        assert!(ended);
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert!(!tmp.path().join("saved").exists(), "it saved after the wait was over");
+    }
+
+    #[tokio::test]
+    async fn a_program_that_ends_at_once_is_written_down_before_it_can_be_gone() {
+        // A launcher that starts the real program and ends at once: by the time anyone
+        // looks, it has ended and been collected. What it was is written down before that
+        // can happen, and what it started is found and ended by it.
+        for _ in 0..10 {
+            // A program that is over almost before it began.
+            let tmp = tempfile::tempdir().unwrap();
+            let pane = PaneHandle::spawn(PaneConfig::new("/usr/bin/true", tmp.path().to_string_lossy()))
+                .unwrap();
+            let program = pane.program().expect("the pane's program was not written down");
+            assert_eq!(program.session, program.pid);
+            assert_eq!(program.group, program.pid);
+            assert!(!program.started.is_empty());
+        }
+        for _ in 0..3 {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
+            cfg.args = vec![
+                "-c".to_owned(),
+                r#"set -m; sh -c 'trap "" HUP; echo $$ > job.pid; exec sleep 30' </dev/null >/dev/null 2>&1 &"#
+                    .to_owned(),
+            ];
+            let pane = PaneHandle::spawn(cfg).unwrap();
+            assert!(pane.program().is_some());
+            assert!(ended_within(&pane, Duration::from_secs(5)).await);
+            let mut pid = String::new();
+            for _ in 0..100 {
+                pid = std::fs::read_to_string(tmp.path().join("job.pid"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                if !pid.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(alive(&pid), "the real program was not left running");
+
+            pane.kill();
+            let ended = tokio::task::spawn_blocking(move || pane.wait_ended()).await.unwrap();
+            let still = alive(&pid);
+            if still {
+                let _ = cf_process::Program::new("kill").args(["-KILL", &pid]).output();
+            }
+            assert!(!still, "what the launcher started outlived its pane");
+            assert!(ended);
+        }
+    }
+
+    #[tokio::test]
+    async fn two_who_close_a_pane_at_once_are_both_told_the_same_of_its_end() {
+        // Accept ends a seat's pane while the host is still ending what that pane left: both
+        // close it and wait. Whoever comes second is not told "nobody asked" for a pane the
+        // first is in the middle of closing.
+        for _ in 0..5 {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
+            cfg.args = vec!["-c".to_owned(), "sleep 300".to_owned()];
+            let pane = std::sync::Arc::new(PaneHandle::spawn(cfg).unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let first = {
+                let pane = std::sync::Arc::clone(&pane);
+                tokio::task::spawn_blocking(move || {
+                    pane.kill();
+                    pane.wait_ended()
+                })
+            };
+            let second = {
+                let pane = std::sync::Arc::clone(&pane);
+                tokio::task::spawn_blocking(move || {
+                    // A moment later: the first is reading the system's list of processes.
+                    std::thread::sleep(Duration::from_millis(15));
+                    pane.kill();
+                    pane.wait_ended()
+                })
+            };
+            assert!(first.await.unwrap());
+            assert!(second.await.unwrap(), "the second was told the pane's end is not known");
+        }
     }
 
     #[tokio::test]

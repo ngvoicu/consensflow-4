@@ -17,10 +17,12 @@ pub const DOOR_GRACE_MS: u64 = 10_000;
 /// How long a harness has to start a turn after Enter. All six report work within a second
 /// or two; one that has not by now did not take the Enter.
 pub const TYPED_GRACE_MS: u64 = 4_000;
-/// How many times Enter is pressed again for a typed line that started no turn. Once covers
-/// a harness that took the line and not its Enter. More would go into whatever is on the
-/// screen when no turn started, which is exactly when that is not known.
-pub const ENTER_AGAIN: u32 = 1;
+/// How many times Enter is pressed again for a typed line that started no turn. Muse Code
+/// now and then takes a line and not its Enter; with three, no live run has ended with the
+/// seat told and not started. Each is pressed only into a pane that may be told at that
+/// moment. Fewer would be safer where the screen is not what the board takes it for, and
+/// would leave a seat held more often, with no way out of that hold from the command line.
+pub const ENTER_AGAIN: u32 = 3;
 /// How long after the person's last key in a pane the board keeps its hands off it. A
 /// screen the person has opened there (a model list, a session list) reports nothing.
 pub const PERSON_QUIET_MS: u64 = 10_000;
@@ -108,6 +110,9 @@ pub struct Telling {
     screen_open: bool,
     /// The door's file has lain there longer than a harness takes to pick it up.
     door_stuck: bool,
+    /// The harness's own command was stopped at its limit: whether it handed the line in is
+    /// not known.
+    unsure: bool,
 }
 
 impl Telling {
@@ -129,6 +134,7 @@ impl Telling {
             person_entered: false,
             screen_open: false,
             door_stuck: false,
+            unsure: false,
         }
     }
 
@@ -149,14 +155,14 @@ impl Telling {
                 // nobody pressed Enter on was not sent: the harness started this turn by
                 // itself (a background task that ended, a hook, Codex's moment of work as it
                 // starts), and the line is in the prompt still, owed its Enter.
-                let line_stays = !self.person_entered
-                    && matches!(self.told, Some(Told { how: How::LineInPrompt, .. }));
-                if !line_stays {
+                if !self.line_waits_for_enter() {
                     self.told = None;
                 }
                 self.not_started = false;
                 self.door_stuck = false;
-                self.draft = UnsentInput::default();
+                self.unsure = false;
+                // What the person typed and did not send is in the prompt still, by the same
+                // reasoning: only Enter sends, and their own Enter ends the draft by itself.
             }
             Some(ProgramState::Blocked | ProgramState::Error) | None => {}
         }
@@ -196,10 +202,20 @@ impl Telling {
 
     /// The agent read its inbox: the receipt.
     pub fn read(&mut self) {
-        self.told = None;
+        // A line nobody pressed Enter on is in the prompt still, whoever read meanwhile: it
+        // is owed its Enter, and is not forgotten for another line to be typed on top of it.
+        if !self.line_waits_for_enter() {
+            self.told = None;
+        }
         self.told_again = 0;
         self.not_started = false;
         self.door_stuck = false;
+    }
+
+    /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
+    /// or by the person.
+    fn line_waits_for_enter(&self) -> bool {
+        !self.person_entered && matches!(self.told, Some(Told { how: How::LineInPrompt, .. }))
     }
 
     /// Whether the harness has reported idle, or the end of a turn, since it started.
@@ -289,7 +305,12 @@ impl Telling {
                     if since < grace_ms {
                         return Step::Nothing;
                     }
-                    // Handed in, and no turn started: this telling is over, unread.
+                    // Handed in, and no turn started: this telling is over, unread. A command
+                    // that was stopped at its limit and started no turn did not hand it in:
+                    // it is not run again for this session.
+                    if std::mem::take(&mut self.unsure) {
+                        self.command_failed = true;
+                    }
                     self.told = None;
                 }
             }
@@ -370,6 +391,14 @@ impl Telling {
             Way::Typed { .. } | Way::File => DOOR_GRACE_MS,
         };
         self.began(now_ms, upto, How::Door { grace_ms });
+    }
+
+    /// The harness's own command was stopped at its limit. It may have handed the line in
+    /// before that, so the line is not typed on top; a turn that does not follow is what
+    /// says it did not, and from then on the line is typed.
+    pub fn handed_in_unsure(&mut self, now_ms: u64, upto: i64) {
+        self.handed_in(now_ms, upto);
+        self.unsure = true;
     }
 
     /// The harness's own command did not end well: from now on the line is typed.
@@ -529,16 +558,54 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_is_forgotten_when_a_turn_starts() {
+    fn a_draft_stays_a_draft_through_a_turn_nobody_pressed_enter_for() {
         let mut t = idle(TYPED);
         t.keys(100, b"half a thought");
         assert_eq!(t.next(60_000, Some(1), false), Step::Nothing);
         assert_eq!(t.held(60_000, Some(1)), Some(Hold::UnsentInput));
-        // The harness starts a turn by itself (a queued message, a hook): the prompt went
-        // with it. The draft the board remembers is no longer there.
+        // The harness starts a turn by itself (a background task that ended, a hook). Nobody
+        // pressed Enter: what the person typed is in the prompt still, and the board's line
+        // with its Enter would send it.
         t.status(60_100, Some(Working));
         t.status(70_000, Some(Done));
-        assert_eq!(t.next(71_000, Some(1), false), Step::TypeLine { upto: 1 });
+        assert_eq!(t.next(71_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(71_000, Some(1)), Some(Hold::UnsentInput));
+        // The person sends it: that is the end of the draft.
+        t.keys(80_000, b"\r");
+        t.status(80_100, Some(Working));
+        t.status(85_000, Some(Done));
+        assert_eq!(t.next(80_000 + PERSON_QUIET_MS, Some(1), false), Step::TypeLine { upto: 1 });
+    }
+
+    #[test]
+    fn the_persons_text_behind_the_boards_line_is_never_sent_by_the_board() {
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1000, 1);
+        // The person types behind the line: the Enter is held.
+        t.keys(1100, b"delete the old");
+        assert_eq!(t.next(1400, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(1400, Some(1)), Some(Hold::UnsentInput));
+        // A turn the harness starts by itself: line and draft both stay in the prompt.
+        t.status(2000, Some(Working));
+        t.status(6000, Some(Done));
+        let later = 1100 + PERSON_QUIET_MS + 1;
+        assert_eq!(t.next(later, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput));
+    }
+
+    #[test]
+    fn a_read_in_a_turn_nobody_pressed_enter_for_does_not_put_a_second_line_on_top() {
+        // The line stays in the prompt through a turn the harness started by itself, and the
+        // agent reads its inbox in that turn. The line is in the prompt still: what the next
+        // message needs is its Enter, not a second line.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1000, 1);
+        t.status(1100, Some(Working));
+        t.read();
+        t.status(3000, Some(Done));
+        assert_eq!(t.next(4000, Some(2), false), Step::PressEnter);
     }
 
     #[test]
@@ -765,6 +832,40 @@ mod tests {
         t.failed();
         assert_eq!(t.next(26_100, Some(3), false), Step::TypeLine { upto: 3 });
         assert_eq!(t.next(26_200, Some(3), false), Step::TypeLine { upto: 3 });
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_waited_for_once_and_not_run_for_every_message() {
+        let way = Way::Command {
+            enter_after_ms: 300,
+            taken_within_ms: 30_000,
+        };
+        let mut t = idle(way);
+        t.session("thread-1");
+        assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
+        // Stopped at its limit: it may have handed the line in, so nothing is typed on top.
+        t.handed_in_unsure(6000, 1);
+        assert_eq!(t.next(35_999, Some(1), false), Step::Nothing);
+        // No turn followed: it did not. The line is typed, and so is the next message's.
+        assert_eq!(t.next(36_000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(36_000, 1);
+        t.next(36_300, Some(1), false);
+        t.enter_pressed(36_300);
+        t.status(36_400, Some(Working));
+        t.read();
+        t.status(40_000, Some(Done));
+        assert_eq!(t.next(100_000, Some(2), false), Step::TypeLine { upto: 2 });
+
+        // One that was stopped at its limit and did start a turn had handed it in: the
+        // command is used again.
+        let mut t = idle(way);
+        t.session("thread-1");
+        assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
+        t.handed_in_unsure(6000, 1);
+        t.status(7000, Some(Working));
+        t.read();
+        t.status(9000, Some(Done));
+        assert!(matches!(t.next(20_000, Some(2), false), Step::Run { .. }));
     }
 
     #[test]

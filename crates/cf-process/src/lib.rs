@@ -139,6 +139,31 @@ impl Program {
     }
 }
 
+/// Lets this program hold as many files open at once as the system allows it. A program
+/// started from the desktop is given 256 on macOS, which a host with many terminals and
+/// clients can use up; past that it can start no program and read no list of processes.
+#[cfg(unix)]
+pub fn raise_open_files() {
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    // More than this macOS gives no one program, whatever the limit says.
+    const MOST: u64 = 10_240;
+    let now = getrlimit(Resource::Nofile);
+    let wanted = now.maximum.map_or(MOST, |most| most.min(MOST));
+    if now.current.is_none_or(|current| current >= wanted) {
+        return;
+    }
+    let _ = setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(wanted),
+            maximum: now.maximum,
+        },
+    );
+}
+
+#[cfg(not(unix))]
+pub fn raise_open_files() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +243,15 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limit_on_open_files_is_raised_as_far_as_the_system_allows() {
+        use rustix::process::{getrlimit, Resource};
+        raise_open_files();
+        let now = getrlimit(Resource::Nofile);
+        let allowed = now.maximum.map_or(10_240, |most| most.min(10_240));
+        assert!(now.current.is_none_or(|current| current >= allowed), "{now:?}");
     }
 }

@@ -6,14 +6,17 @@
 //! while its root is still alive, every member is asked to end, and whichever is still there
 //! after a moment is ended without being asked.
 //!
-//! A process is the tree's by who started it, by the terminal it is on, and by its process
-//! group. Only the group outlasts the root: once the pane's program has ended, what it left
-//! behind has the system's first process for a parent and no terminal, and is still in the
-//! group the program led. The system gives a group's number to no new process while anyone
-//! is in the group.
+//! A process is the tree's by who started it, by the terminal it is on, by its process
+//! group, and by its session. A pane's program leads a session of its own, and the system
+//! keeps every process it starts in that session, however far down, whatever group a shell's
+//! job control puts it in, and after whoever started it has ended. So what a program left
+//! behind when it ended is still found: it has the system's first process for a parent and no
+//! terminal, and is in the session still. The system gives a session's or a group's number to
+//! no new process while anyone is in it.
 //!
-//! What cannot be found: a process that left its group by itself (a daemon) after whoever
-//! started it had ended. The system keeps no trace of where such a one came from.
+//! What cannot be found: a process that started a session of its own (a daemon) when nobody
+//! in the tree could be seen to have started it. The system keeps no trace of where such a
+//! one came from.
 
 use std::collections::HashSet;
 use std::thread::JoinHandle;
@@ -34,6 +37,8 @@ struct Listed {
     pid: u32,
     parent: u32,
     group: u32,
+    /// The session it is in, when the system said: the number of the process that began it.
+    session: Option<u32>,
     /// The terminal it is attached to, as the system names it; `None` when it has none.
     tty: Option<String>,
     /// When it started, as the system prints it. With the pid it names one process, so a pid
@@ -74,6 +79,7 @@ fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
                 pid,
                 parent,
                 group,
+                session: None,
                 tty,
                 started,
             })
@@ -91,7 +97,25 @@ fn listed() -> Option<Vec<Listed>> {
         .ok()?;
     let all = parse(&String::from_utf8_lossy(&done.stdout));
     // A list with nobody in it is a list that could not be read.
-    (done.success() && !all.is_empty()).then_some(all)
+    (done.success() && !all.is_empty()).then(|| with_sessions(all))
+}
+
+/// The session a process is in, as the system says now; `None` when it has ended since.
+#[cfg(unix)]
+fn session_of(pid: u32) -> Option<u32> {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
+    let session = rustix::process::getsid(Some(pid)).ok()?;
+    u32::try_from(session.as_raw_nonzero().get()).ok()
+}
+
+/// The listing with each process's session. The listing program does not print it here, so
+/// the system is asked for each.
+#[cfg(unix)]
+fn with_sessions(mut all: Vec<Listed>) -> Vec<Listed> {
+    for p in &mut all {
+        p.session = session_of(p.pid);
+    }
+    all
 }
 
 /// Every process, with who started it and when: enough to follow a process up to whoever
@@ -103,7 +127,7 @@ fn listed_quickly() -> Option<Vec<Listed>> {
         .output()
         .ok()?;
     let all = parse_as(&String::from_utf8_lossy(&done.stdout), false);
-    (done.success() && !all.is_empty()).then_some(all)
+    (done.success() && !all.is_empty()).then(|| with_sessions(all))
 }
 
 /// The terminal one process is attached to.
@@ -117,8 +141,9 @@ fn terminal_of(pid: u32) -> Option<String> {
 }
 
 /// A program this one started, as the system knows it: its number, when it started, the
-/// terminal it was given and the process group it was in. Number and start time together name
-/// one process, so a number the system has since given away is never taken for it.
+/// terminal it was given, and the process group and session it was in. Number and start time
+/// together name one process, so a number the system has since given away is never taken
+/// for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub pid: u32,
@@ -126,11 +151,15 @@ pub struct Root {
     pub tty: Option<String>,
     /// A pane's program leads a group of its own: this is then its own number.
     pub group: u32,
+    /// A pane's program leads a session of its own: this is then its own number. `0` when
+    /// the system did not say.
+    pub session: u32,
 }
 
-/// A process group, and who led it when it was written down.
+/// A process group or a session, and who led it when it was written down. Its number is
+/// the number of the process that began it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Group {
+struct Led {
     id: u32,
     leader_started: String,
 }
@@ -140,34 +169,105 @@ fn alive(all: &[Listed], root: &Root) -> bool {
     all.iter().any(|p| p.pid == root.pid && p.started == root.started)
 }
 
-/// Whether a group is still the one that was written down. The system gives a group's number
-/// to no new process while the group has members, so the number is another group's only when
-/// a process has it now that is not the leader of then.
-fn same_group_still(all: &[Listed], group: &Group) -> bool {
+/// Whether a group or a session is still the one that was written down. The system gives its
+/// number to no new process while it has members, so the number is another's only when a
+/// process has it now that is not the leader of then.
+fn same_still(all: &[Listed], led: &Led) -> bool {
     all.iter()
-        .find(|p| p.pid == group.id)
-        .is_none_or(|p| p.started == group.leader_started)
+        .find(|p| p.pid == led.id)
+        .is_none_or(|p| p.started == led.leader_started)
 }
 
 /// The group `root` led, when it led one.
-fn own_group(root: &Root) -> Option<Group> {
-    (root.group == root.pid).then(|| Group {
+fn own_group(root: &Root) -> Option<Led> {
+    (root.group == root.pid).then(|| Led {
         id: root.group,
+        leader_started: root.started.clone(),
+    })
+}
+
+/// The session `root` led, when it led one.
+fn own_session(root: &Root) -> Option<Led> {
+    (root.session == root.pid).then(|| Led {
+        id: root.session,
         leader_started: root.started.clone(),
     })
 }
 
 /// The groups led by one of `members`. A group that a member is merely in is not among them:
 /// it may hold processes that are nobody's here.
-fn led_by(members: &[Listed]) -> Vec<Group> {
+fn groups_led_by(members: &[Listed]) -> Vec<Led> {
     members
         .iter()
         .filter(|p| p.group == p.pid)
-        .map(|p| Group {
+        .map(|p| Led {
             id: p.pid,
             leader_started: p.started.clone(),
         })
         .collect()
+}
+
+/// The sessions led by one of `members`: a member that began a session of its own, seen
+/// while it could still be told whose it was.
+fn sessions_led_by(members: &[Listed]) -> Vec<Led> {
+    members
+        .iter()
+        .filter(|p| p.session == Some(p.pid))
+        .map(|p| Led {
+            id: p.pid,
+            leader_started: p.started.clone(),
+        })
+        .collect()
+}
+
+/// What was written down of a tree while its members could be seen: the groups and the
+/// sessions they led. These outlast the members themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Marks {
+    groups: Vec<Led>,
+    sessions: Vec<Led>,
+}
+
+impl Marks {
+    fn of(all: &[Listed], root: &Root, tree: &[Listed]) -> Self {
+        let mut marks = Self::default();
+        marks.add(tree);
+        for (own, into) in [
+            (own_group(root), &mut marks.groups),
+            (own_session(root), &mut marks.sessions),
+        ] {
+            if let Some(own) = own.filter(|own| same_still(all, own)) {
+                if !into.contains(&own) {
+                    into.push(own);
+                }
+            }
+        }
+        marks
+    }
+
+    fn add(&mut self, members: &[Listed]) {
+        for group in groups_led_by(members) {
+            if !self.groups.contains(&group) {
+                self.groups.push(group);
+            }
+        }
+        for session in sessions_led_by(members) {
+            if !self.sessions.contains(&session) {
+                self.sessions.push(session);
+            }
+        }
+    }
+
+    /// Whether a process is in one of the groups or sessions, each still the one it was.
+    fn hold(&self, all: &[Listed], p: &Listed) -> bool {
+        self.groups
+            .iter()
+            .any(|group| p.group == group.id && same_still(all, group))
+            || self
+                .sessions
+                .iter()
+                .any(|session| p.session == Some(session.id) && same_still(all, session))
+    }
 }
 
 /// `found`, with everything its members started and every process in a group one of them
@@ -199,10 +299,10 @@ fn with_what_they_started(all: &[Listed], mut found: HashSet<u32>, me: u32) -> V
 }
 
 /// The processes that are `root`'s, `root` included while it runs: every process on the
-/// terminal it was given, every process in the group it led, and whatever those started. A
-/// pane's program has a terminal and a group of its own, so what was started there and then
-/// lost whoever started it is still found; and what it left behind when it ended is found by
-/// the group alone.
+/// terminal it was given, every process in the session and in the group it led, and whatever
+/// those started. A pane's program has a terminal, a session and a group of its own, so what
+/// was started there and then lost whoever started it is still found; and what it left
+/// behind when it ended is found by the session.
 ///
 /// A process that has `root`'s number and another start time is someone else's: the system
 /// has given the number away. Nothing is `root`'s by that number then.
@@ -222,28 +322,28 @@ fn tree_of(all: &[Listed], root: &Root, me: u32) -> Vec<Listed> {
             }
         }
     }
-    if let Some(group) = own_group(root).filter(|group| same_group_still(all, group)) {
-        for p in all {
-            if p.pid > 1 && p.pid != me && p.group == group.id {
-                found.insert(p.pid);
-            }
+    let own = Marks {
+        groups: own_group(root).into_iter().collect(),
+        sessions: own_session(root).into_iter().collect(),
+    };
+    for p in all {
+        if p.pid > 1 && p.pid != me && own.hold(all, p) {
+            found.insert(p.pid);
         }
     }
     with_what_they_started(all, found, me)
 }
 
 /// What is left of a tree that was asked to end: the processes written down then that are
-/// still there, whoever is in a group that one of them led, and whatever those have started
-/// since.
-fn left_of(now: &[Listed], known: &[Listed], groups: &[Group], me: u32) -> Vec<Listed> {
+/// still there, whoever is in a group or a session that one of them led, and whatever those
+/// have started since.
+fn left_of(now: &[Listed], known: &[Listed], marks: &Marks, me: u32) -> Vec<Listed> {
     let found: HashSet<u32> = now
         .iter()
         .filter(|p| p.pid > 1 && p.pid != me)
         .filter(|p| {
             known.iter().any(|was| was.pid == p.pid && was.started == p.started)
-                || groups
-                    .iter()
-                    .any(|group| p.group == group.id && same_group_still(now, group))
+                || marks.hold(now, p)
         })
         .map(|p| p.pid)
         .collect();
@@ -328,12 +428,25 @@ pub fn known(pid: u32) -> Option<Root> {
         started,
         tty,
         group,
+        session: session_of(pid).unwrap_or(0),
     })
 }
 
 #[cfg(not(unix))]
 pub fn known(_pid: u32) -> Option<Root> {
     None
+}
+
+/// As [`known`], for a program this one has just started as the leader of a session of its
+/// own, as a terminal's program is. Its session and its group are its own number by that,
+/// whether or not it can still be asked: one that has ended and is not yet collected still
+/// has its number and its start time, and no longer says what session it was in.
+pub fn known_session_leader(pid: u32) -> Option<Root> {
+    known(pid).map(|root| Root {
+        group: pid,
+        session: pid,
+        ..root
+    })
 }
 
 #[cfg(unix)]
@@ -347,6 +460,70 @@ fn signal(name: &str, all: &[Listed], chosen: &[Listed], me: u32) {
         return;
     }
     let _ = Program::new("kill").arg(format!("-{name}")).args(pids).output();
+}
+
+/// The processes whose working folder is `dir` or inside it, this program left out. `None`
+/// when that cannot be told. This asks nothing about who started them: it is for whoever is
+/// about to remove the folder, as a look of its own beside everything known about trees.
+#[cfg(unix)]
+pub fn working_in(dir: &std::path::Path) -> Option<Vec<u32>> {
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        // No such folder: nobody works in it.
+        return Some(Vec::new());
+    };
+    let me = std::process::id();
+    let proc_dir = std::path::Path::new("/proc");
+    if proc_dir.join("self/cwd").exists() {
+        // Linux says it for each process by itself.
+        let found = std::fs::read_dir(proc_dir)
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                let cwd = std::fs::read_link(entry.path().join("cwd")).ok()?;
+                (pid != me && cwd.starts_with(&dir)).then_some(pid)
+            })
+            .collect();
+        return Some(found);
+    }
+    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"]
+        .into_iter()
+        .find(|at| std::path::Path::new(at).is_file())
+        .unwrap_or("lsof");
+    let done = Program::new(lsof).args(["-a", "-d", "cwd", "-Fpn"]).output().ok()?;
+    let listing = String::from_utf8_lossy(&done.stdout);
+    // It ends badly when one process could not be read and still lists the others; a list
+    // with nobody in it is a list that could not be made.
+    let found = working_folders(&listing);
+    if found.is_empty() {
+        return None;
+    }
+    Some(
+        found
+            .into_iter()
+            .filter(|(pid, cwd)| *pid != me && std::path::Path::new(cwd).starts_with(&dir))
+            .map(|(pid, _)| pid)
+            .collect(),
+    )
+}
+
+#[cfg(not(unix))]
+pub fn working_in(_dir: &std::path::Path) -> Option<Vec<u32>> {
+    None
+}
+
+/// Reads `lsof -Fpn`: a line `p<number>` for each process, then `n<its working folder>`.
+fn working_folders(listing: &str) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    let mut pid = None;
+    for line in listing.lines() {
+        if let Some(number) = line.strip_prefix('p') {
+            pid = number.parse::<u32>().ok();
+        } else if let (Some(folder), Some(of)) = (line.strip_prefix('n'), pid) {
+            found.push((of, folder.to_owned()));
+        }
+    }
+    found
 }
 
 /// A tree that was asked to end.
@@ -379,14 +556,9 @@ pub fn end(root: &Root) -> Ending {
     if tree.is_empty() {
         return Ending::Nothing;
     }
-    // The groups are written down now, while their leaders can be seen: a process started
-    // by one that is on its way out is in its group still, and has no other mark of it.
-    let mut groups = led_by(&tree);
-    if let Some(own) = own_group(root).filter(|own| same_group_still(&all, own)) {
-        if !groups.contains(&own) {
-            groups.push(own);
-        }
-    }
+    // The groups and sessions are written down now, while their leaders can be seen: a
+    // process started by one that is on its way out is in them still, and has no other mark.
+    let mut marks = Marks::of(&all, root, &tree);
     signal("TERM", &all, &tree, me);
     std::thread::Builder::new()
         .name("cf-tree-end".to_owned())
@@ -399,15 +571,11 @@ pub fn end(root: &Root) -> Ending {
                 let Some(now) = listed() else {
                     return false;
                 };
-                let left = left_of(&now, &known, &groups, me);
+                let left = left_of(&now, &known, &marks, me);
                 if left.is_empty() {
                     return true;
                 }
-                for group in led_by(&left) {
-                    if !groups.contains(&group) {
-                        groups.push(group);
-                    }
-                }
+                marks.add(&left);
                 if asked.elapsed() >= GRACE {
                     if passes == KILL_PASSES {
                         return false;
@@ -459,6 +627,7 @@ mod tests {
             started: started.to_owned(),
             tty: Some(tty.to_owned()),
             group: pid,
+            session: pid,
         }
     }
 
@@ -486,6 +655,7 @@ mod tests {
                 pid: 200,
                 parent: 100,
                 group: 200,
+                session: None,
                 tty: Some("ttys001".to_owned()),
                 started: "Fri Nov 27 10:00:01 2026".to_owned()
             }
@@ -601,8 +771,8 @@ mod tests {
         // The tree of pane 300 was asked to end: 300 and 301, with the group 300 leads.
         let before = all();
         let known = tree_of(&before, &pane_300(), 100);
-        let groups = led_by(&known);
-        assert_eq!(groups.len(), 1);
+        let marks = Marks::of(&before, &pane_300(), &known);
+        assert_eq!(marks.groups.len(), 1);
         // Both have ended. On its way out 300 started 350, which saves something: it has no
         // parent left and no terminal, and is in the group still.
         let now = parse(
@@ -612,14 +782,14 @@ mod tests {
   360     1   360 ??      S   Fri Nov 27 10:30:02 2026
 ",
         );
-        assert_eq!(pids(&left_of(&now, &known, &groups, 100)), [350, 351]);
+        assert_eq!(pids(&left_of(&now, &known, &marks, 100)), [350, 351]);
         // With those gone too, nothing is left.
         let later = parse(
             "  100     1   100 ??      S   Fri Nov 27 10:00:00 2026
   360     1   360 ??      S   Fri Nov 27 10:30:02 2026
 ",
         );
-        assert!(left_of(&later, &known, &groups, 100).is_empty());
+        assert!(left_of(&later, &known, &marks, 100).is_empty());
         // A group's number that has passed to a new leader is a new group: not the tree's.
         let passed_on = parse(
             "  100     1   100 ??      S   Fri Nov 27 10:00:00 2026
@@ -627,7 +797,74 @@ mod tests {
   370   300   300 ttys004 S   Sat Nov 28 08:00:01 2026
 ",
         );
-        assert!(left_of(&passed_on, &known, &groups, 100).is_empty());
+        assert!(left_of(&passed_on, &known, &marks, 100).is_empty());
+    }
+
+    /// The listing with some processes' sessions said, as the system says them.
+    fn in_sessions(mut all: Vec<Listed>, sessions: &[(u32, u32)]) -> Vec<Listed> {
+        for p in &mut all {
+            p.session = sessions.iter().find(|(pid, _)| *pid == p.pid).map(|(_, session)| *session);
+        }
+        all
+    }
+
+    #[test]
+    fn a_job_a_shell_put_in_a_group_of_its_own_is_the_panes_by_its_session() {
+        // The pane's program 300 ran a shell with job control, which put its background job
+        // 380 in a group of its own. Then 300 ended by itself. The job has the system's first
+        // process for a parent, no terminal and its own group; it is in 300's session still.
+        let after = in_sessions(
+            parse(
+                "    1     0     1 ??      S   Fri Nov 27 09:00:00 2026
+  100     1   100 ??      S   Fri Nov 27 10:00:00 2026
+  380     1   380 ??      S   Fri Nov 27 10:20:00 2026
+  381   380   380 ??      S   Fri Nov 27 10:20:01 2026
+  402     1   402 ??      S   Fri Nov 27 10:00:09 2026
+",
+            ),
+            &[(1, 1), (100, 100), (380, 300), (381, 300), (402, 402)],
+        );
+        assert_eq!(pids(&tree_of(&after, &pane_300(), 100)), [380, 381]);
+        assert!(under(&after, 380, None, &[pane_300()], 100));
+        // One in a session of its own is not the pane's.
+        assert!(!under(&after, 402, None, &[pane_300()], 100));
+        // And it is still there for whoever waits for the tree to be gone.
+        let marks = Marks::of(&after, &pane_300(), &[]);
+        assert_eq!(pids(&left_of(&after, &[], &marks, 100)), [380, 381]);
+
+        // The number 300 has since passed to a new program that began a session of its own
+        // under it: nobody in that session is the pane's.
+        let reused = in_sessions(
+            parse(
+                "  100     1   100 ??      S   Fri Nov 27 10:00:00 2026
+  300     1   300 ttys005 S   Sat Nov 28 08:00:00 2026
+  302   300   302 ttys005 S   Sat Nov 28 08:00:01 2026
+",
+            ),
+            &[(100, 100), (300, 300), (302, 300)],
+        );
+        assert!(tree_of(&reused, &pane_300(), 100).is_empty());
+        assert!(!under(&reused, 302, None, &[pane_300()], 100));
+    }
+
+    #[test]
+    fn a_member_that_began_a_session_of_its_own_is_followed_by_that_session() {
+        // 301, started by the pane's program, began a session of its own while it could
+        // still be seen to be the pane's. Asked to end, it starts 390 and ends: 390 has no
+        // parent left, and is in 301's session.
+        let before = in_sessions(all(), &[(300, 300), (301, 301)]);
+        let known = tree_of(&before, &pane_300(), 100);
+        assert_eq!(pids(&known), [300, 301]);
+        let marks = Marks::of(&before, &pane_300(), &known);
+        let now = in_sessions(
+            parse(
+                "  100     1   100 ??      S   Fri Nov 27 10:00:00 2026
+  390     1   390 ??      S   Fri Nov 27 10:30:00 2026
+",
+            ),
+            &[(100, 100), (390, 301)],
+        );
+        assert_eq!(pids(&left_of(&now, &known, &marks, 100)), [390]);
     }
 
     #[test]
@@ -643,5 +880,54 @@ mod tests {
         // Its own children and strangers may be.
         assert!(may_signal(&all, 202, 201));
         assert!(may_signal(&all, 301, 201));
+    }
+
+    #[test]
+    fn a_list_of_working_folders_is_read_process_by_process() {
+        let listing = "p250\nfcwd\nn/Users/me/project\np410\nfcwd\nn/\np7\nfcwd\nn/copies/demo/T-1/sub dir\n";
+        assert_eq!(
+            working_folders(listing),
+            [
+                (250, "/Users/me/project".to_owned()),
+                (410, "/".to_owned()),
+                (7, "/copies/demo/T-1/sub dir".to_owned())
+            ]
+        );
+        assert!(working_folders("").is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_working_in_a_folder_is_found_whoever_started_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inside = tmp.path().join("deep");
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(working_in(tmp.path()), Some(Vec::new()));
+        // A folder that is not there has nobody in it.
+        assert_eq!(working_in(&tmp.path().join("gone")), Some(Vec::new()));
+
+        // Started in a group of its own and left to itself, as a shell's background job is.
+        let pid_file = tmp.path().join("pid");
+        let done = Program::new("/bin/sh")
+            .args([
+                "-c",
+                "set -m; sh -c 'trap \"\" HUP; cd deep; echo $$ > ../pid; exec sleep 30' </dev/null >/dev/null 2>&1 &",
+            ])
+            .cwd(tmp.path())
+            .output()
+            .unwrap();
+        assert!(done.success());
+        let mut pid = String::new();
+        for _ in 0..100 {
+            pid = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().to_owned();
+            if !pid.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid: u32 = pid.parse().unwrap();
+        let found = working_in(tmp.path());
+        let _ = Program::new("kill").args(["-KILL", &pid.to_string()]).output();
+        assert_eq!(found, Some(vec![pid]));
     }
 }

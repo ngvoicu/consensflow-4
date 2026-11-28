@@ -8,6 +8,9 @@ license.workspace = true
 
 [dependencies]
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
 

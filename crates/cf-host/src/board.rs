@@ -87,9 +87,26 @@ struct LivePane {
 /// terminal" is never answered from a list that a starting or an ending terminal is not in.
 #[derive(Default)]
 struct SeatPrograms {
-    known: Vec<(String, cf_process::tree::Root)>,
-    /// Terminals whose program the system could not name when it was started.
-    unknown: Vec<String>,
+    known: Vec<SeatProgram>,
+    /// Terminals whose program the system could not name when it was started, each with
+    /// its seat.
+    unknown: Vec<(i64, String)>,
+}
+
+struct SeatProgram {
+    seat_id: i64,
+    pane_id: String,
+    program: cf_process::tree::Root,
+}
+
+/// Ends everything a program started, the program included, and says whether all of it is
+/// seen to be gone.
+fn end_program(program: &cf_process::tree::Root) -> bool {
+    match cf_process::tree::end(program) {
+        cf_process::tree::Ending::Nothing => true,
+        cf_process::tree::Ending::Under(done) => done.join().unwrap_or(false),
+        cf_process::tree::Ending::Unknown => false,
+    }
 }
 
 fn way_of(door: &DeliveryDoor) -> Way {
@@ -212,9 +229,9 @@ impl BoardRuntime {
         let mut programs = self.programs();
         programs
             .unknown
-            .retain(|pane_id| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive));
+            .retain(|(_, pane_id)| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive));
         (
-            programs.known.iter().map(|(_, program)| program.clone()).collect(),
+            programs.known.iter().map(|known| known.program.clone()).collect(),
             !programs.unknown.is_empty(),
         )
     }
@@ -222,8 +239,8 @@ impl BoardRuntime {
     /// Everything a seat's terminal started is seen to be gone: its program holds nobody.
     fn forget_program(&self, pane_id: &str) {
         let mut programs = self.programs();
-        programs.known.retain(|(id, _)| id != pane_id);
-        programs.unknown.retain(|id| id != pane_id);
+        programs.known.retain(|known| known.pane_id != pane_id);
+        programs.unknown.retain(|(_, id)| id != pane_id);
     }
 
     fn now_ms(&self) -> u64 {
@@ -648,26 +665,49 @@ impl BoardRuntime {
     }
 
     /// Ends a seat's pane and comes back only when everything it started has ended; so too
-    /// for what the seat's last pane left running, when that one ended by itself. Says
-    /// whether all of it is seen to be gone.
+    /// for whatever any earlier pane of the seat left running. Says whether all of it is
+    /// seen to be gone.
     fn end_pane(&self, seat_id: i64) -> bool {
-        let (live, last) = match self.slots().get_mut(&seat_id) {
-            Some(slot) => (
-                slot.live.take().map(|live| live.pane_id),
-                slot.ended_pane.clone(),
-            ),
-            None => (None, None),
-        };
+        let live = self
+            .slots()
+            .get_mut(&seat_id)
+            .and_then(|slot| slot.live.take())
+            .map(|live| live.pane_id);
         let mut gone = true;
+        let mut done_with = None;
         if let Some(pane_id) = live {
-            if self.panes.kill_and_wait(&pane_id) {
+            match self.panes.kill_and_wait(&pane_id) {
+                Some(true) => self.forget_program(&pane_id),
+                Some(false) => {
+                    gone = false;
+                    done_with = Some(pane_id);
+                }
+                // No longer held as a pane: its program is ended below, by what the system
+                // knows of it.
+                None => {}
+            }
+        }
+        // Every program a terminal of this seat was started with and that is not yet seen
+        // to be gone, pane or no pane: the last one's when it ended by itself, and any
+        // before it that left something the board could not end then.
+        let programs: Vec<(String, cf_process::tree::Root)> = self
+            .programs()
+            .known
+            .iter()
+            .filter(|known| known.seat_id == seat_id && Some(&known.pane_id) != done_with.as_ref())
+            .map(|known| (known.pane_id.clone(), known.program.clone()))
+            .collect();
+        for (pane_id, program) in programs {
+            if end_program(&program) {
                 self.forget_program(&pane_id);
             } else {
                 gone = false;
             }
         }
-        if let Some(pane) = last.as_deref().and_then(|pane_id| self.panes.get(pane_id)) {
-            gone &= self.end_leftovers(&pane);
+        // A terminal whose program the system could not name: nothing can be looked for
+        // under it, so nothing is known to be gone.
+        if self.programs().unknown.iter().any(|(seat, _)| *seat == seat_id) {
+            gone = false;
         }
         gone
     }
@@ -838,10 +878,10 @@ impl BoardRuntime {
                 return;
             };
             live.command_running = false;
-            if ended_well == Some(false) {
-                live.telling.failed();
-            } else {
-                live.telling.handed_in(self.now_ms(), upto);
+            match ended_well {
+                Some(true) => live.telling.handed_in(self.now_ms(), upto),
+                Some(false) => live.telling.failed(),
+                None => live.telling.handed_in_unsure(self.now_ms(), upto),
             }
         }
         self.wake.notify_one();
@@ -1005,8 +1045,12 @@ impl BoardRuntime {
         let pane_id = self.panes.spawn(config).map_err(|e| e.to_string())?;
         let pane = self.panes.get(&pane_id).ok_or("its pane ended at once")?;
         match pane.program() {
-            Some(program) => programs.known.push((pane_id.clone(), program)),
-            None => programs.unknown.push(pane_id.clone()),
+            Some(program) => programs.known.push(SeatProgram {
+                seat_id: seat.id,
+                pane_id: pane_id.clone(),
+                program,
+            }),
+            None => programs.unknown.push((seat.id, pane_id.clone())),
         }
         drop(programs);
         Ok((
