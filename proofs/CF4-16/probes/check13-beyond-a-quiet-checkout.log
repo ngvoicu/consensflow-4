@@ -1,0 +1,25 @@
+   Compiling cf4 v4.0.0-alpha.1 (/private/tmp/cf4-review-T28.NbAAm3/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.36s
+     Running tests/review_t28.rs (target/debug/deps/review_t28-8b2ba0cec10dd00c)
+
+running 3 tests
+test review_fetched_tip ... FETCH T-1's copy is removed. Its branch is left: cf4/T-1 is left as it is; when you no longer want it: git branch -d cf4/T-1.
+ fetched=46b94b1fde405bc511590a073701504ca8b8d12c upstream=c8d0e00253f977d35fba0fc430f8897895188f8a project FETCH_HEAD missing=true unreachable=true
+ok
+test review_finished_git_operations ... FINISHED control: records=[] board=T-1 is merged into the project (94b00886fc). Its copy is removed.
+ folder=false
+FINISHED rerere: records=[("MERGE_RR", 0)] board=T-1 is merged into the project (aa52da3bda). Its copy was kept: git has unfinished work in it (a merge), and may hold changes for it that are nowhere else; finish it there or give it up
+ folder=true
+FINISHED clean-rebase: records=[("AUTO_MERGE", 41)] board=T-1 is merged into the project (53e06b47e7). Its copy was kept: git has unfinished work in it (a merge), and may hold changes for it that are nowhere else; finish it there or give it up
+ folder=true
+FINISHED resolved-rebase: records=[("REBASE_HEAD", 41)] board=T-1 is merged into the project (50d0cb1d91). Its copy was kept: git has unfinished work in it (a rebase), and may hold changes for it that are nowhere else; finish it there or give it up
+ folder=true
+ok
+test review_quiet_editor_drafts ... EDITOR reply=T-1's copy is removed. Its branch is left: cf4/T-1 is left as it is; when you no longer want it: git branch -d cf4/T-1.
+ signing=fatal: either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured
+fatal: either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured
+ copy remains=false saved tag message remains=false saved commit message remains=false
+ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 11.41s
+

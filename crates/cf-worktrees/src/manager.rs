@@ -3537,6 +3537,61 @@ mod tests {
     }
 
     #[test]
+    fn what_finished_work_leaves_in_gits_folder_does_not_keep_a_copy() {
+        // Git leaves things behind when nothing is under way: with `rerere` on, an ordinary
+        // commit leaves an empty `MERGE_RR`; a rebase that went through leaves `AUTO_MERGE`;
+        // one that stopped and was carried on leaves `REBASE_HEAD`. None of it is unfinished
+        // work, and none of it keeps a copy or is called a merge or a rebase.
+        let finished: [(&str, &[&[&str]]); 3] = [
+            ("with rerere on, a commit", &[]),
+            ("a rebase that went through", &[&["rebase", "aside"]]),
+            (
+                "a rebase that stopped and was carried on",
+                &[&["rebase", "other"], &["checkout", "--theirs", "README.md"], &["add", "README.md"], &["-c", "core.editor=true", "rebase", "--continue"]],
+            ),
+        ];
+        for (what, commands) in finished {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = a_copy_with_two_sides(tmp.path(), "files").unwrap();
+            let copy = Path::new(&rec.path);
+            if commands.is_empty() {
+                git::run_git(&repo, &["config", "rerere.enabled", "true"]).unwrap();
+                fs::write(copy.join("work.txt"), "work\n").unwrap();
+                worker_git(copy, &["add", "work.txt"]);
+                worker_git(copy, &["commit", "-q", "-m", "work"]);
+            } else {
+                // A branch beside the task's that touches another file: nothing to settle.
+                worker_git(copy, &["branch", "-q", "aside", &rec.base_commit]);
+                worker_git(copy, &["switch", "-q", "aside"]);
+                fs::write(copy.join("aside.txt"), "aside\n").unwrap();
+                worker_git(copy, &["add", "aside.txt"]);
+                worker_git(copy, &["commit", "-q", "-m", "aside"]);
+                worker_git(copy, &["switch", "-q", "cf4/T-100"]);
+                for command in commands {
+                    worker_tries(copy, command);
+                }
+            }
+            assert!(git::status_porcelain_z(copy, true).unwrap().is_empty(), "{what}");
+            assert_eq!(git::unfinished_work(copy).unwrap(), Vec::<String>::new(), "{what}");
+            merged(&mgr, &repo, &rec);
+            assert!(
+                matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed { .. }),
+                "{what}: the copy was kept"
+            );
+        }
+
+        // What git leaves when a tag could not be made is different: the message the worker
+        // wrote for it, which is in no tag. Git takes that file away when the tag is made.
+        let tmp = tempfile::tempdir().unwrap();
+        let (_repo, _mgr, rec) = a_copy_with_two_sides(tmp.path(), "files").unwrap();
+        let copy = Path::new(&rec.path);
+        let own = git::run_git_text(copy, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        fs::write(Path::new(own.trim()).join("TAG_EDITMSG"), "release notes\n").unwrap();
+        let held = git::unfinished_work(copy).unwrap();
+        assert!(held.iter().any(|what| what.contains("tag")), "{held:?}");
+    }
+
+    #[test]
     fn a_folder_put_where_the_copy_was_is_not_taken_for_the_copy() {
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());

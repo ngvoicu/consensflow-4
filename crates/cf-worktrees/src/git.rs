@@ -541,13 +541,23 @@ pub fn worktree_named(
 /// What git's own folder for a quiet checkout holds: one where nothing is under way. Seen
 /// after commits, a stash and its pop, an amend, a reset, a switch, a merge that went through
 /// and a fetch, with refs kept as files and as tables (git 2.56).
+///
+/// Three of these are what finished work leaves behind, and none says anything is under way
+/// (a merge or a rebase that is has `MERGE_HEAD`, `rebase-merge` or `rebase-apply` beside
+/// it): `MERGE_RR`, which every commit leaves, empty, where `rerere` is on; `AUTO_MERGE`,
+/// left by a rebase that went through; `REBASE_HEAD`, left by one that stopped and was
+/// carried on.
+///
+/// Not here, though they look alike: `TAG_EDITMSG`, which git takes away when the tag is
+/// made, so that what is left is the message of a tag that was not.
 const QUIET: &[&str] = &[
     "HEAD",
     "ORIG_HEAD",
     "FETCH_HEAD",
     "COMMIT_EDITMSG",
-    "TAG_EDITMSG",
-    "EDIT_DESCRIPTION",
+    "MERGE_RR",
+    "AUTO_MERGE",
+    "REBASE_HEAD",
     "index",
     "gitdir",
     "commondir",
@@ -619,10 +629,8 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
             for name in [
                 "MERGE_HEAD",
                 "MERGE_AUTOSTASH",
-                "AUTO_MERGE",
                 "CHERRY_PICK_HEAD",
                 "REVERT_HEAD",
-                "REBASE_HEAD",
                 "BISECT_HEAD",
                 "BISECT_EXPECTED_REV",
             ] {
@@ -653,10 +661,10 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
 fn in_words(name: &str, own: &Path) -> String {
     let words = match name {
         "MERGE_AUTOSTASH" => "changes set aside for a merge",
-        "MERGE_HEAD" | "MERGE_MSG" | "MERGE_MODE" | "MERGE_RR" | "SQUASH_MSG" | "AUTO_MERGE" => {
-            "a merge"
-        }
-        "rebase-merge" | "REBASE_HEAD" => "a rebase",
+        "MERGE_HEAD" | "MERGE_MSG" | "MERGE_MODE" | "SQUASH_MSG" => "a merge",
+        "rebase-merge" => "a rebase",
+        "TAG_EDITMSG" => "the message of a tag that was not made",
+        "EDIT_DESCRIPTION" => "a branch's description that was not saved",
         // Git keeps patches being applied where it keeps one kind of rebase.
         "rebase-apply" if own.join("rebase-apply").join("applying").exists() => {
             "patches being applied (git am)"

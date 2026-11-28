@@ -1,0 +1,2503 @@
+//! The contract every harness adapter is held to, run against a scripted stand-in: a real
+//! host, real panes, real task copies and the real `cf4` command, with a small program in
+//! place of the agent. No model is called.
+//!
+//! The stand-in reports its status the way all six harnesses do, and each time it is told it
+//! has something to read it runs the next line of its steps file. It writes down every line
+//! typed into it and everything a door handed it, whole, so a test can say what reached it. It comes with every door:
+//! a typed line, a file handed in without a key being typed, and a command of its own that
+//! hands a message in once the board knows its session.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cf_base::env::Env;
+use cf_harness::{DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, SeatLaunch, StatusSource};
+use cf_host::{BoardConfig, HostClient, HostServer};
+use cf_process::Program;
+use cf_proto::{BoardReply, BoardView, HostRequest, HostResponse, TaskState};
+
+const STANDIN: &str = r#"#!/bin/sh
+# A scripted stand-in for a harness. $1 is its steps file: one command for each turn.
+steps="$1"
+report() { printf '\033]7501;state=%s:app=standin\007' "$1"; }
+# $1 says how the turn was started. The count of turns is kept beside the steps, so that a
+# stand-in started again goes on where the last one stopped.
+turn() {
+  turn_no=$(cat "$steps.turn" 2>/dev/null || echo 0)
+  turn_no=$((turn_no + 1))
+  echo "$turn_no" > "$steps.turn"
+  echo "$1" >> "$steps.how"
+  report working
+  step=$(sed -n "${turn_no}p" "$steps")
+  if [ -n "$step" ]; then sh -c "$step"; fi
+  report done
+}
+# Takes what is typed, a line at a time.
+typed_lines() {
+  pending=""
+  while IFS= read -r line; do
+    echo "[$line]" >> "$steps.lines"
+    if [ -n "$STANDIN_LOSES_ENTER" ] && [ ! -f "$steps.lost" ]; then
+      # The text arrived and the Enter after it was not taken: it stays in the prompt.
+      echo lost > "$steps.lost"; pending="$line"; continue
+    fi
+    # Enter on an empty prompt does nothing.
+    if [ -z "$line" ] && [ -z "$pending" ]; then continue; fi
+    pending=""; turn typed
+  done
+}
+stty -echo 2>/dev/null
+echo started >> "$steps.starts"
+if [ -n "$STANDIN_DIES" ]; then
+  # A harness that ends as soon as it starts: not installed properly, or not signed in.
+  echo 'standin: cannot start'
+  exit 1
+fi
+if [ -n "$STANDIN_SILENT" ]; then
+  # A startup screen that reports nothing, like a trust or update chooser.
+  printf 'Do you trust this folder? [y/N] '
+  sleep 600
+  exit 0
+fi
+report idle
+if [ -n "$STANDIN_BLIPS" ]; then
+  # Codex at startup: idle, working for a moment with no turn run, idle again.
+  report working
+  sleep 0.3
+  report idle
+fi
+if [ -n "$STANDIN_DOOR" ]; then
+  while :; do
+    if [ -f "$STANDIN_DOOR" ]; then
+      # What was handed in is written down whole, one entry for each time.
+      printf '[%s]\n' "$(cat "$STANDIN_DOOR")" >> "$steps.handed"; rm -f "$STANDIN_DOOR"; turn door
+    fi
+    sleep 0.05
+  done
+elif [ -n "$STANDIN_QUEUE" ]; then
+  # A door that is a command of the harness's own: it leaves the message in this file.
+  (
+    while :; do
+      if [ -f "$STANDIN_QUEUE" ]; then
+        cat "$STANDIN_QUEUE" > "$steps.line"
+        printf '[%s]\n' "$(cat "$STANDIN_QUEUE")" >> "$steps.handed"; rm -f "$STANDIN_QUEUE"; turn door
+      fi
+      sleep 0.05
+    done
+  ) &
+  typed_lines
+else
+  typed_lines
+fi
+"#;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Door {
+    TypedLine,
+    File,
+    /// A command of the harness's own, once its session is known; a typed line until then.
+    Command,
+}
+
+/// How the stand-in behaves when it is started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Start {
+    Normal,
+    /// Shows a question and reports nothing.
+    Silent,
+    /// Ends at once.
+    Dies,
+    /// Reports idle, working and idle again while it starts, with no turn run.
+    Blips,
+    /// Takes the first line typed into it and not the Enter that follows.
+    LosesEnter,
+}
+
+struct Scripted {
+    door: Door,
+    start: Start,
+    /// Whether the launch is taken to have handed the agent its place on the board.
+    briefed: bool,
+}
+
+impl Harness for Scripted {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+        // A test can hold a launch half way: the board has decided to start the terminal,
+        // and where, and has not started it yet.
+        if let Some(root) = seat.launch_dir.ancestors().nth(3) {
+            if root.join("hold-launch").exists() {
+                std::fs::write(root.join("launch-under-way"), "").unwrap();
+                wait(20, "the held launch to be let go", || root.join("release-launch").exists());
+            }
+        }
+        let program = seat.launch_dir.join("standin.sh");
+        let door_file = seat.launch_dir.join("door.txt");
+        let mut env = seat.agent_env.to_vec();
+        match self.start {
+            Start::Normal => {}
+            Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
+            Start::Dies => env.push(("STANDIN_DIES".to_owned(), "1".to_owned())),
+            Start::Blips => env.push(("STANDIN_BLIPS".to_owned(), "1".to_owned())),
+            Start::LosesEnter => env.push(("STANDIN_LOSES_ENTER".to_owned(), "1".to_owned())),
+        }
+        let door = match self.door {
+            Door::TypedLine => DeliveryDoor::TypedLine { enter_after_ms: 50 },
+            Door::File => {
+                env.push((
+                    "STANDIN_DOOR".to_owned(),
+                    door_file.to_string_lossy().into_owned(),
+                ));
+                DeliveryDoor::File { path: door_file }
+            }
+            Door::Command => {
+                // The stand-in's session is in a variable of its own, as Codex's is; the
+                // agent's `cf4` is told which, and the board learns it from the first call.
+                let queue = seat.launch_dir.join("queue-{session}.txt");
+                env.push(("STANDIN_SESSION".to_owned(), "sess-1".to_owned()));
+                env.push(("CF4_SESSION_FROM".to_owned(), "STANDIN_SESSION".to_owned()));
+                env.push((
+                    "STANDIN_QUEUE".to_owned(),
+                    queue.to_string_lossy().replace("{session}", "sess-1"),
+                ));
+                DeliveryDoor::Command {
+                    program: "/bin/sh".to_owned(),
+                    args: vec![
+                        "-c".to_owned(),
+                        "printf %s \"$2\" > \"$1.partial\" && mv \"$1.partial\" \"$1\"".to_owned(),
+                        "sh".to_owned(),
+                        queue.to_string_lossy().into_owned(),
+                        "{line}".to_owned(),
+                    ],
+                    enter_after_ms: 50,
+                    taken_within_ms: 10_000,
+                }
+            }
+        };
+        let mut args = vec![program.to_string_lossy().into_owned()];
+        // The person's own arguments for the seat: here, the seat's steps file.
+        args.extend(seat.args.iter().cloned());
+        LaunchSpec {
+            program: "/bin/sh".to_owned(),
+            args,
+            env,
+            files: vec![LaunchFile {
+                path: program,
+                contents: STANDIN.to_owned(),
+            }],
+            door,
+            status: StatusSource { settle_ms: 100 },
+            briefed: self.briefed,
+        }
+    }
+}
+
+struct Host {
+    socket: PathBuf,
+    shutdown: tokio::sync::watch::Sender<bool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Host {
+    fn start(root: &Path, harness: Scripted) -> Self {
+        let env = Env::from_pairs([
+            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+            ("HOME", root.join("home").into_os_string()),
+        ]);
+        Self::start_with(root, Arc::new(harness), env)
+    }
+
+    fn start_with(root: &Path, harness: Arc<dyn Harness>, env: Env) -> Self {
+        let socket = root.join("host.sock");
+        let server = HostServer::new(&socket).with_board(BoardConfig {
+            ledger_path: root.join("board.sqlite3"),
+            copies_root: root.join("copies"),
+            launches_root: root.join("launches"),
+            cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
+            env,
+            harnesses: vec![harness],
+        });
+        let shutdown = server.shutdown_handle();
+        let thread = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    server.run().await.unwrap();
+                });
+        });
+        wait(5, "the host's socket", || socket.exists());
+        Self {
+            socket,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(&mut self) {
+        let _ = self.shutdown.send(true);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn wait(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let done = Program::new("git")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args.iter().copied())
+        .cwd(dir)
+        .output()
+        .unwrap();
+    assert!(
+        done.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    String::from_utf8_lossy(&done.stdout).into_owned()
+}
+
+/// One project in a temporary folder, with a host running its board.
+struct Scene {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    project: PathBuf,
+    /// Where the stand-ins leave what they saw, outside every copy.
+    out: PathBuf,
+    host: Host,
+    /// The repository the project is a worktree of, and its branch, when it is one.
+    borrowed: Option<(PathBuf, String)>,
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        let Some((repo, branch)) = self.borrowed.take() else {
+            return;
+        };
+        // Everything the scene put into the repository it borrowed is taken out again.
+        self.host.stop();
+        let copy = self.root.join("copies/demo/T-1");
+        let quiet = |args: &[&str]| {
+            let _ = Program::new("git").args(args.iter().copied()).cwd(&repo).output();
+        };
+        // Only what this scene made: its two worktrees by their own paths, and the two
+        // branches it checked were not there before it began.
+        quiet(&["worktree", "remove", "--force", &copy.to_string_lossy()]);
+        quiet(&["worktree", "remove", "--force", &self.project.to_string_lossy()]);
+        quiet(&["branch", "-D", "cf4/T-1"]);
+        quiet(&["branch", "-D", &branch]);
+    }
+}
+
+impl Scene {
+    fn new(door: Door) -> Self {
+        Self::with(Scripted {
+            door,
+            start: Start::Normal,
+            briefed: true,
+        })
+    }
+
+    fn with(harness: Scripted) -> Self {
+        Self::on(|root| Host::start(root, harness))
+    }
+
+    fn on(host: impl FnOnce(&Path) -> Host) -> Self {
+        Self::make(None, host)
+    }
+
+    /// With `worktree_of`, the project is a worktree of that repository, on a branch of its
+    /// own, in the scene's temporary folder. Claude Code has no flag that trusts a folder for
+    /// one launch; it trusts a worktree of a project its owner has trusted.
+    fn make(worktree_of: Option<&Path>, host: impl FnOnce(&Path) -> Host) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = root.join("demo");
+        let out = root.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut borrowed = None;
+        match worktree_of {
+            None => {
+                std::fs::create_dir_all(&project).unwrap();
+                git(&project, &["init", "-q", "-b", "main"]);
+                std::fs::write(project.join("README.md"), "demo\n").unwrap();
+                git(&project, &["add", "README.md"]);
+                git(&project, &["commit", "-q", "-m", "start"]);
+            }
+            Some(repo) => {
+                let branch = format!("cf4-live-{}", std::process::id());
+                // The scene makes these two branches in the borrowed repository and deletes
+                // them at its end. One that is there already is somebody's, and is left alone.
+                for name in ["cf4/T-1", branch.as_str()] {
+                    let there = Program::new("git")
+                        .args(["rev-parse", "-q", "--verify", &format!("refs/heads/{name}")])
+                        .cwd(repo)
+                        .output()
+                        .is_ok_and(|done| done.success());
+                    assert!(!there, "{} already has a branch {name}; this test would use and delete it", repo.display());
+                }
+                let at = project.to_string_lossy().into_owned();
+                git(repo, &["worktree", "add", "-q", "-b", &branch, &at, "HEAD"]);
+                borrowed = Some((repo.to_path_buf(), branch));
+            }
+        }
+        let host = host(&root);
+        let scene = Self {
+            _tmp: tmp,
+            root,
+            project,
+            out,
+            host,
+            borrowed,
+        };
+        scene.cf4(&["project", "add"]);
+        scene
+    }
+
+    /// Runs the real `cf4` as the person, in the project's folder.
+    fn cf4_raw(&self, args: &[&str]) -> (bool, String, String) {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(args.iter().copied())
+            .cwd(&self.project)
+            .env("CF4_SOCKET", &self.host.socket)
+            .output()
+            .unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    }
+
+    fn cf4(&self, args: &[&str]) -> String {
+        let (ok, out, err) = self.cf4_raw(args);
+        assert!(ok, "cf4 {args:?} failed: {err}");
+        out
+    }
+
+    /// Adds a seat whose stand-in runs one of `steps` on each turn.
+    fn seat(&self, name: &str, role: &str, steps: &[&str]) {
+        let file = self.root.join(format!("{name}.steps"));
+        std::fs::write(&file, steps.join("\n") + "\n").unwrap();
+        self.cf4(&[
+            "seat",
+            "add",
+            name,
+            "--role",
+            role,
+            "--harness",
+            "scripted",
+            "--",
+            &file.to_string_lossy(),
+        ]);
+    }
+
+    fn board(&self) -> BoardView {
+        let text = self.cf4(&["--json", "board"]);
+        match serde_json::from_str::<BoardReply>(&text).unwrap() {
+            BoardReply::Board { board } => board,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn task_state(&self, id: &str) -> Option<TaskState> {
+        self.board()
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .map(|task| task.state)
+    }
+
+    fn wait_task(&self, id: &str, state: TaskState) {
+        self.wait_task_for(30, id, state);
+    }
+
+    fn wait_task_for(&self, secs: u64, id: &str, state: TaskState) {
+        wait(secs, &format!("{id} to be {state:?}"), || {
+            self.task_state(id) == Some(state)
+        });
+    }
+
+    /// As [`Scene::wait_task_for`], for a real harness: when the time is up, the board and
+    /// the seat's terminal are shown, since nothing else says where a real agent stopped.
+    fn wait_live(&self, secs: u64, id: &str, state: TaskState) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while self.task_state(id) != Some(state) {
+            if Instant::now() >= deadline {
+                let (_, board, _) = self.cf4_raw(&["board"]);
+                let (_, screen, why) = self.cf4_raw(&["screen", "w1"]);
+                panic!("timed out waiting for {id} to be {state:?}\n{board}\n{screen}{why}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn out(&self, name: &str) -> String {
+        std::fs::read_to_string(self.out.join(name)).unwrap_or_default()
+    }
+
+    fn o(&self, name: &str) -> String {
+        self.out.join(name).to_string_lossy().into_owned()
+    }
+}
+
+/// The whole loop, with nobody at the command line after the first message: the person
+/// writes to the Chief, the Chief writes a task and gives it to a worker, the worker does it
+/// in its own copy and reports, the Chief accepts, and the work is merged.
+fn a_chief_and_a_worker_finish_a_task(door: Door) {
+    let scene = Scene::new(door);
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+            // Accepts the moment it is told, while the worker's turn is still ending.
+            "cf4 inbox && cf4 task accept T-1",
+        ],
+    );
+    let seen = scene.o("worker-inbox.txt");
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > {seen} && pwd > {} && echo hi > hello.txt && cf4 task finish 'hello.txt says hi' && sleep 1.5",
+            scene.o("worker-cwd.txt")
+        )],
+    );
+
+    scene.cf4(&["say", "chief", "Please get hello.txt written."]);
+    scene.wait_task("T-1", TaskState::Finished);
+
+    // The receipt: the worker read its task through `cf4 inbox`, and was told what to do next.
+    let read = scene.out("worker-inbox.txt");
+    assert!(read.contains("task from chief · T-1"), "{read}");
+    assert!(read.contains("T-1: Say hi"), "{read}");
+    assert!(read.contains("Write hi into hello.txt."), "{read}");
+    assert!(read.contains("cf4 task finish"), "{read}");
+
+    // The worker worked in its own copy, not in the project's folder.
+    let copy = scene.root.join("copies").join("demo").join("T-1");
+    assert_eq!(scene.out("worker-cwd.txt").trim(), copy.to_string_lossy());
+
+    // The work is merged, and the project's folder holds nothing else that is new.
+    assert_eq!(
+        std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(),
+        "hi\n"
+    );
+    assert!(git(&scene.project, &["log", "--oneline", "-1"]).contains("Merge cf4/T-1"));
+    assert_eq!(git(&scene.project, &["status", "--porcelain"]), "");
+
+    // Cleanup: the copy is gone, the worker's pane is gone, and nothing is left unread.
+    wait(5, "the copy to be removed", || !copy.exists());
+    let board = scene.board();
+    let worker = board.seats.iter().find(|seat| seat.name == "w1").unwrap();
+    assert!(worker.status.is_none(), "{worker:?}");
+    for seat in &board.seats {
+        assert_eq!(seat.unread, 0, "{seat:?}");
+    }
+    let task = &board.tasks[0];
+    assert_eq!(task.result.as_deref(), Some("hello.txt says hi"));
+    assert!(task.copy.is_none());
+
+    // Everything that went into each terminal, in full: the board's one line each time, by
+    // the way this harness takes it, and nothing else. A typed line is one line and not two
+    // on top of each other; a door's file holds the line and no more.
+    let read = |name: &str| std::fs::read_to_string(scene.root.join(name)).unwrap_or_default();
+    let one_line = "[Read your board inbox with cf4 inbox.]\n";
+    for (seat, times) in [("chief", 2), ("w1", 1)] {
+        let (typed, handed) = (read(&format!("{seat}.steps.lines")), read(&format!("{seat}.steps.handed")));
+        match door {
+            Door::TypedLine => {
+                assert_eq!(typed, one_line.repeat(times), "{seat}");
+                assert_eq!(handed, "", "{seat}");
+            }
+            Door::File | Door::Command => {
+                assert_eq!(handed, one_line.repeat(times), "{seat}");
+                assert_eq!(typed, "", "{seat}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chief_and_a_worker_finish_a_task_through_a_typed_line() {
+    a_chief_and_a_worker_finish_a_task(Door::TypedLine);
+}
+
+#[test]
+fn a_chief_and_a_worker_finish_a_task_through_the_harnesss_own_door() {
+    a_chief_and_a_worker_finish_a_task(Door::File);
+}
+
+#[test]
+fn a_turn_that_ends_with_the_task_unfinished_is_nudged_and_the_mcp_server_finishes_it() {
+    let scene = Scene::new(Door::TypedLine);
+    let finish = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"finished through MCP"}}}"#;
+    let requests = scene.root.join("mcp-requests.jsonl");
+    std::fs::write(&requests, format!("{finish}\n")).unwrap();
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // Reads the task and stops there.
+            "cf4 inbox > /dev/null",
+            // Told once that it is not finished; this time it reads and finishes through MCP.
+            &format!("cf4 mcp < {} > {}", requests.display(), scene.o("mcp.jsonl")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    let answers = scene.out("mcp.jsonl");
+    let mut lines = answers.lines();
+    let read: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    let nudge = read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(nudge.contains("nudge from board"), "{nudge}");
+    assert!(nudge.contains("T-1 is not finished"), "{nudge}");
+    let done: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert_eq!(done["result"]["isError"], false, "{done}");
+    assert_eq!(
+        scene.board().tasks[0].result.as_deref(),
+        Some("finished through MCP")
+    );
+
+    // With no Chief, the result is the person's to read.
+    let mine = scene.cf4(&["inbox"]);
+    assert!(mine.contains("T-1 is done: finished through MCP"), "{mine}");
+}
+
+#[test]
+fn a_question_goes_up_its_answer_comes_back_and_the_person_accepts() {
+    let scene = Scene::new(Door::File);
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            &format!("cf4 inbox > {} && cf4 answer m-2 'Use hi.'", scene.o("question.txt")),
+            "cf4 inbox > /dev/null",
+        ],
+    );
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && cf4 ask 'Which greeting?'",
+            &format!(
+                "cf4 inbox > {} && echo hi > hello.txt && cf4 task finish 'used hi'",
+                scene.o("answer.txt")
+            ),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    let question = scene.out("question.txt");
+    assert!(question.contains("question from w1 · T-1"), "{question}");
+    assert!(question.contains("Which greeting?"), "{question}");
+    assert!(question.contains("cf4 answer m-2"), "{question}");
+    let answer = scene.out("answer.txt");
+    assert!(answer.contains("answer from chief · T-1 · answers m-2"), "{answer}");
+    assert!(answer.contains("Use hi."), "{answer}");
+
+    // What the task changed, and only that: nothing else was put into the copy.
+    let diff = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(diff.starts_with("T-1 changed 1 file(s):"), "{diff}");
+    assert!(diff.contains("hello.txt"), "{diff}");
+
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert!(merged.contains("Its copy is removed."), "{merged}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    assert!(scene.project.join("hello.txt").exists());
+}
+
+#[test]
+fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            // Its first turn ended with the task unfinished: it reads the board's nudge.
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            // The person's own line arrives: the harness takes it as a turn.
+            &format!("touch {}", scene.o("draft-was-sent")),
+            &format!("cf4 inbox > {}", scene.o("after-draft.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    let pane = || {
+        let board = scene.board();
+        let seat = board.seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+        (seat.pane_id.clone(), seat)
+    };
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && pane().1.status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    let (pane_id, _) = pane();
+    let pane_id = pane_id.unwrap();
+
+    // The person types half a message into the worker's terminal, and does not send it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let typed = |text: &[u8]| {
+        use base64::Engine as _;
+        let request = HostRequest::PaneInput {
+            pane_id: pane_id.clone(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(text),
+        };
+        runtime.block_on(async {
+            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+                .await
+                .unwrap();
+            assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+        });
+    };
+    typed(b"my half typed message");
+
+    // A message for the seat is held, and the board says why.
+    scene.cf4(&["say", "w1", "One more thing."]);
+    wait(10, "the message to be held", || {
+        pane().1.held.is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
+    });
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(!scene.out.join("draft-was-sent").exists());
+    assert!(!scene.out.join("after-draft.txt").exists());
+    let shown = scene.cf4(&["board"]);
+    assert!(shown.contains("held: you have unsent text in its terminal"), "{shown}");
+
+    // The person sends the draft. Only then is the seat told, and it reads what was held.
+    typed(b"\r");
+    wait(15, "the held message to be read", || {
+        scene.out("after-draft.txt").contains("One more thing.")
+    });
+    assert!(scene.out.join("draft-was-sent").exists());
+}
+
+#[test]
+fn a_seat_the_person_stopped_is_not_started_until_they_start_it_again() {
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            &format!("cf4 inbox > {}", scene.o("after-start.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    let seat = |scene: &Scene| scene.board().seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && seat(&scene).status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+
+    // The person stops it: its terminal is ended, and the board says it is stopped.
+    let said = scene.cf4(&["seat", "stop", "w1"]);
+    assert!(said.contains("w1 is stopped"), "{said}");
+    wait(10, "its terminal to be ended", || !seat(&scene).running);
+    assert!(seat(&scene).stopped);
+
+    // A message for it waits. No terminal is started for it, and the board says why.
+    scene.cf4(&["say", "w1", "One more thing."]);
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = seat(&scene);
+    assert!(!now.running, "a stopped seat was started for a message");
+    assert_eq!(now.held.as_deref(), Some("you stopped it; start it again with: cf4 seat start w1"));
+    assert!(scene.cf4(&["board"]).contains("  w1  worker  scripted  stopped"), "{}", scene.cf4(&["board"]));
+
+    // It stays stopped when the host is started again on the same store.
+    scene.host.stop();
+    scene.host = Host::start(
+        &scene.root,
+        Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = seat(&scene);
+    assert!(now.stopped && !now.running, "{now:?}");
+
+    // Started again by the person, it reads what waited.
+    let said = scene.cf4(&["seat", "start", "w1"]);
+    assert!(said.contains("w1 is started"), "{said}");
+    wait(15, "the message that waited to be read", || {
+        scene.out("after-start.txt").contains("One more thing.")
+    });
+    assert!(!seat(&scene).stopped);
+
+    // A seat that is not there cannot be stopped.
+    let (ok, _, why) = scene.cf4_raw(&["seat", "stop", "w9"]);
+    assert!(!ok);
+    assert!(why.contains("no seat named w9"), "{why}");
+}
+
+#[test]
+fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
+    // A window keeps the board it shows up to date by these: each says which board and
+    // carries a number, and the board as asked for says which number it is as of. A board
+    // as of an older number than the last one announced is out of date.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let before = scene.board().change;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (client, _) = runtime.block_on(async {
+        HostClient::connect(&scene.host.socket, "the person's window").await.unwrap()
+    });
+    let mut events = client.subscribe();
+
+    scene.cf4(&["task", "new", "One"]);
+    scene.cf4(&["task", "new", "Two"]);
+    let after = scene.board();
+    assert!(after.change > before, "{} then {}", before, after.change);
+
+    let mut announced = Vec::new();
+    runtime.block_on(async {
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Ok(event)) = tokio::time::timeout_at(until, events.recv()).await {
+            if let cf_proto::HostEvent::BoardChanged { project, change } = event {
+                assert_eq!(project, after.project.slug);
+                announced.push(change);
+            }
+        }
+    });
+    assert!(announced.len() >= 2, "{announced:?}");
+    assert!(announced.windows(2).all(|pair| pair[0] < pair[1]), "{announced:?}");
+    assert!(announced.iter().all(|change| *change > before), "{announced:?}");
+    // Asked for after the last announcement, the board is as of that number or a later one.
+    let last = *announced.last().unwrap();
+    assert!(scene.board().change >= last);
+}
+
+#[test]
+fn what_the_terminal_reports_by_itself_is_not_the_persons_typing() {
+    // A harness asks its terminal to say when the window gets and loses focus and where
+    // the pointer is. The window passes those on. They are not keys of the person's: a
+    // message for the seat is told at once, with no ten seconds of hands off.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            &format!("cf4 inbox > {}", scene.o("told-at-once.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    let seat = || scene.board().seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && seat().status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    let pane_id = seat().pane_id.unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reported = |bytes: &[u8]| {
+        use base64::Engine as _;
+        let request = HostRequest::PaneInput {
+            pane_id: pane_id.clone(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        runtime.block_on(async {
+            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+                .await
+                .unwrap();
+            assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+        });
+    };
+    reported(b"\x1b[I");
+    reported(b"\x1b[<35;10;5M\x1b[<35;11;5M");
+    reported(b"\x1b[O");
+
+    scene.cf4(&["say", "w1", "One more thing."]);
+    // Well inside the ten seconds a key of the person's would have kept the board away.
+    wait(6, "the message to be read at once", || {
+        scene.out("told-at-once.txt").contains("One more thing.")
+    });
+}
+
+#[test]
+fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a_new_host() {
+    let mut scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Silent,
+        briefed: true,
+    });
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'after the restart'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+
+    // The pane is up and shows a question; it has reported nothing, so nothing is typed.
+    wait(10, "the seat to be shown as held", || {
+        scene.board().seats[0].held.as_deref() == Some("its harness has not reported idle yet")
+    });
+    let seat = scene.board().seats.remove(0);
+    assert!(seat.running && seat.status.is_none(), "{seat:?}");
+    // The person is pointed at the terminal, and can read the question there.
+    assert!(scene.cf4(&["board"]).contains("reports nothing; see: cf4 screen w1"));
+    assert!(scene.cf4(&["screen", "w1"]).contains("Do you trust this folder?"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+    assert_eq!(scene.board().seats[0].unread, 1);
+
+    // The host goes away and a new one comes up on the same store, with a harness that
+    // starts properly. The task is still there, still unread, and is delivered.
+    scene.host.stop();
+    scene.host = Host::start(
+        &scene.root,
+        Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+        },
+    );
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.board().tasks[0].result.as_deref(), Some("after the restart"));
+}
+
+#[test]
+fn a_task_that_conflicts_with_the_project_is_not_merged_and_changes_nothing() {
+    let scene = Scene::new(Door::File);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && echo from-the-worker > shared.txt && cf4 task finish 'wrote shared.txt'"],
+    );
+    scene.cf4(&["task", "new", "Write shared.txt", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // Meanwhile the project got its own shared.txt.
+    std::fs::write(scene.project.join("shared.txt"), "from-the-project\n").unwrap();
+    git(&scene.project, &["add", "shared.txt"]);
+    git(&scene.project, &["commit", "-q", "-m", "the project's own shared.txt"]);
+    let head = git(&scene.project, &["rev-parse", "HEAD"]);
+
+    // A refusal is a failure to whoever ran the command: a script must not go on as if the
+    // work were in.
+    let (ok, said, refused) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok, "{said}");
+    assert!(refused.contains("T-1 was not merged: it conflicts with the project in shared.txt"), "{refused}");
+    assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&scene.project, &["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_to_string(scene.project.join("shared.txt")).unwrap(),
+        "from-the-project\n"
+    );
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+
+    // A task that is not on the board is refused by name.
+    let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-9"]);
+    assert!(!ok);
+    assert!(why.contains("T-9 is not on this board"), "{why}");
+}
+
+/// The contract on a real harness, on the owner's own login: a worker takes a task in its
+/// own copy, reports it, is sent back once to change it, reports again, and the person
+/// accepts. Two messages go in, so a harness whose door needs its session is reached by the
+/// typed line first and by its own door after. Run one at a time, by name:
+///
+/// ```sh
+/// cargo test -p cf4 --test contract -- --ignored --nocapture live_codex
+/// ```
+///
+/// Everything happens in a temporary folder. `own` are the seat's own arguments: the small
+/// model, and whatever lets the harness work there without asking.
+fn live_worker(harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> Scene {
+    live_worker_in(None, harness, model, own)
+}
+
+/// As [`live_worker`], in a project that is a worktree of the repository at `repo`.
+fn live_worker_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+) -> Scene {
+    let id = harness.id();
+    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let mut add = vec!["seat", "add", "w1", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    scene.cf4(&add);
+    scene.cf4(&[
+        "task",
+        "new",
+        "Say hi",
+        "--brief",
+        // A small model that looks at its file afterwards with a shell command is asked by its
+        // harness whether it may, and nobody is there to answer: the task says not to.
+        "Create a file named hello.txt that contains the single word hi. Do not run a command \
+         to look at the file or at git afterwards. Then finish the task.",
+        "--to",
+        "w1",
+    ]);
+    let turn_over = |scene: &Scene| {
+        // Its turn ends a moment after it reports.
+        wait(90, "the worker's turn to end", || {
+            scene.board().seats[0]
+                .status
+                .as_ref()
+                .is_some_and(|status| status.state != cf_proto::ProgramState::Working)
+        });
+    };
+    scene.wait_live(240, "T-1", TaskState::Done);
+    turn_over(&scene);
+    assert!(scene.cf4(&["task", "diff", "T-1"]).contains("hello.txt"));
+
+    scene.cf4(&[
+        "task",
+        "rework",
+        "T-1",
+        // Said as what the file is to be, not as what to add: a small model that had left
+        // the first line without its end once wrote "hibye".
+        "Change hello.txt so that it has two lines: the first is the word hi, the second is \
+         the word bye. Do not run a command to look at the file or at git afterwards. Then \
+         finish the task again.",
+    ]);
+    scene.wait_live(60, "T-1", TaskState::Working);
+    scene.wait_live(240, "T-1", TaskState::Done);
+    turn_over(&scene);
+
+    record_pane(&scene, id);
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    let written = std::fs::read_to_string(scene.project.join("hello.txt")).unwrap();
+    assert_eq!(written.split_whitespace().collect::<Vec<_>>(), ["hi", "bye"], "{written:?}");
+    assert!(!scene.board().seats[0].running);
+    scene
+}
+
+/// Keeps everything the worker's terminal has written so far, when `CF4_RECORD_DIR` names a
+/// folder: `<harness>.bin` there, byte for byte as the harness wrote it. The window's tests
+/// write these into a terminal and check that the terminal sends nothing back by itself.
+fn record_pane(scene: &Scene, harness: &str) {
+    use base64::Engine as _;
+    let Some(dir) = Env::from_process().path("CF4_RECORD_DIR") else {
+        return;
+    };
+    let Some(pane_id) = scene.board().seats.into_iter().find_map(|seat| seat.pane_id) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the recorder").await.unwrap();
+        client.request(HostRequest::PaneAttach { pane_id, since_seq: None }).await.unwrap()
+    });
+    let HostResponse::PaneAttached { replay_base64, .. } = reply else {
+        panic!("the pane could not be read: {reply:?}");
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(replay_base64).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{harness}.bin")), bytes).unwrap();
+}
+
+/// A model named in the environment for one live test, or the small one it runs on.
+fn live_model(variable: &str, small: &str) -> String {
+    Env::from_process().text(variable).unwrap_or(small).to_owned()
+}
+
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_merged() {
+    // Pi's own `--no-session`: no session is saved.
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_worker(Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    // The project is a worktree of this repository, which its owner has trusted in Claude
+    // Code, on a branch of its own that is deleted at the end. Edits in the copy do not ask;
+    // the board's own tools never do.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_worker_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+    );
+}
+
+/// The command the timing tests have a worker run: it takes twelve seconds, and a harness
+/// that asks before anything asks before this (a program of the worker's own writing).
+const SLOW_COMMAND: &str = "python3 -c \"import time; time.sleep(12); print('slept')\"";
+
+/// How long a harness goes on reporting its question after the question was answered. The
+/// board does not count keys typed while a question is reported as unsent text; a harness
+/// that went on reporting one after it had closed would have text typed into its prompt
+/// meanwhile go uncounted. A worker (`w1`, already on the board) is told to run a command
+/// that takes twelve seconds; its harness asks before it; `once_only` is shown the screen
+/// and names the key that answers "yes, this once", or nothing when the screen is not what
+/// it expects, in which case nothing is typed. Each report that follows is noted with its
+/// time, and the question must be gone well before the command has run.
+fn time_a_question(scene: &Scene, once_only: impl Fn(&str) -> Option<String>) {
+    use base64::Engine as _;
+    use cf_proto::ProgramState;
+    scene.cf4(&[
+        "task",
+        "new",
+        "Wait a little",
+        "--brief",
+        &format!(
+            "First run this one shell command, exactly as written, and nothing before it: \
+             {SLOW_COMMAND}. When it has ended, finish the task with the result: slept."
+        ),
+        "--to",
+        "w1",
+    ]);
+    let seat = || scene.board().seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+    let state = || seat().status.map(|status| status.state);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while state() != Some(ProgramState::Blocked) {
+        if Instant::now() >= deadline {
+            let (_, board, _) = scene.cf4_raw(&["board"]);
+            let (_, screen, _) = scene.cf4_raw(&["screen", "w1"]);
+            panic!("the worker never asked before its command\n{board}\n{screen}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The key is sent only when the screen shows which choice is "yes, this once": another
+    // choice there may save an answer into the person's settings.
+    std::thread::sleep(Duration::from_millis(500));
+    let screen = scene.cf4(&["screen", "w1"]);
+    let Some(key) = once_only(&screen) else {
+        panic!("the question is not one this test knows the once-only answer to; nothing was typed\n{screen}");
+    };
+
+    let pane_id = seat().pane_id.unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+            .await
+            .unwrap();
+        let request = HostRequest::PaneInput {
+            pane_id,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
+        };
+        assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+    });
+    let answered = Instant::now();
+    let mut seen = vec![(0_u128, Some(ProgramState::Blocked))];
+    while answered.elapsed() < Duration::from_secs(20) {
+        let now = state();
+        if seen.last().map(|(_, was)| *was) != Some(now) {
+            seen.push((answered.elapsed().as_millis(), now));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Said to whoever runs the test with `--nocapture`.
+    let _ = writeln!(std::io::stdout(), "reports after the answer, in milliseconds: {seen:?}");
+    let left = seen
+        .iter()
+        .find(|(_, state)| *state != Some(ProgramState::Blocked))
+        .map(|(at, _)| *at);
+    // The command itself takes twelve seconds: a question still reported while it runs
+    // would show here as a report that changes only after it.
+    assert!(
+        left.is_some_and(|at| at < 3000),
+        "the question was still reported {left:?} ms after its answer: {seen:?}"
+    );
+    scene.wait_live(180, "T-1", TaskState::Done);
+    // The key that answered the question left no unsent text behind: a message for the
+    // seat is not held for it.
+    scene.cf4(&["say", "w1", "Thank you. Nothing more to do."]);
+    std::thread::sleep(Duration::from_secs(3));
+    let held = seat().held;
+    assert!(
+        !held.as_deref().is_some_and(|why| why.contains("unsent text")),
+        "held for a draft that is not there: {held:?}"
+    );
+}
+
+/// The timing on Claude Code, started so that edits do not ask and commands do.
+///
+/// ```sh
+/// cargo test -p cf4 --test contract -- --ignored --nocapture live_timing_claude
+/// ```
+///
+/// Its name is not matched by `live_claude`: the two Claude Code tests borrow this
+/// repository and cannot run at once.
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    let scene = Scene::make(Some(&repo), |root| {
+        Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process())
+    });
+    scene.cf4(&[
+        "seat", "add", "w1", "--harness", "claude", "--model", &model, "--",
+        "--permission-mode", "acceptEdits",
+    ]);
+    time_a_question(&scene, |screen| {
+        let once = screen.lines().find(|line| line.contains("1. Yes"))?;
+        (!once.contains("don't ask")).then(|| "1".to_owned())
+    });
+}
+
+/// The timing on another harness, for whoever has looked at its question first. The seat's
+/// own arguments come from `CF4_TIMING_ARGS` (split at spaces; `{copy}` stands for the
+/// folder the worker's copy will be in); the key from `CF4_TIMING_KEY`, typed only when the
+/// screen holds the words in `CF4_TIMING_SCREEN`. With no key named, the question's screen
+/// is shown and nothing is typed.
+///
+/// ```sh
+/// CF4_TIMING_ARGS='-a untrusted -s workspace-write' \
+///   cargo test -p cf4 --test contract -- --ignored --nocapture live_timing_other -- codex
+/// ```
+fn time_a_question_on(harness: Arc<dyn Harness>, model: Option<String>) {
+    let env = Env::from_process();
+    let id = harness.id();
+    let scene = Scene::make(None, |root| Host::start_with(root, harness, Env::from_process()));
+    let copy = scene.root.join("copies/demo/T-1");
+    let own: Vec<String> = env
+        .text("CF4_TIMING_ARGS")
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .map(|word| word.replace("{copy}", &copy.to_string_lossy()))
+        .collect();
+    let mut add = vec!["seat", "add", "w1", "--harness", id];
+    if let Some(model) = &model {
+        add.extend(["--model", model.as_str()]);
+    }
+    add.push("--");
+    add.extend(own.iter().map(String::as_str));
+    scene.cf4(&add);
+    let key = env.text("CF4_TIMING_KEY").map(str::to_owned);
+    let words = env.text("CF4_TIMING_SCREEN").map(str::to_owned);
+    time_a_question(&scene, |screen| {
+        let (key, words) = (key.clone()?, words.clone()?);
+        screen.contains(&words).then_some(key)
+    });
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_timing_other_codex() {
+    time_a_question_on(Arc::new(cf_harness::Codex), Some(live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna")));
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_timing_other_devin() {
+    time_a_question_on(Arc::new(cf_harness::Devin), Some(live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low")));
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_timing_other_muse() {
+    time_a_question_on(Arc::new(cf_harness::Muse), Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned));
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_timing_other_agy() {
+    time_a_question_on(Arc::new(cf_harness::Agy), Some(live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low")));
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    // A model that costs nothing on the owner's plan. Never asks, in the scratch copy only.
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_worker(
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &["--permission-mode", "dangerous"],
+    );
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    // Never asks, and its sandbox stays on: the agent reaches the board by its tools. No
+    // effort is named: Muse Code may save one named on its command line as the default.
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_worker(
+        Arc::new(cf_harness::Muse),
+        model.as_deref(),
+        &["--approval-mode", "never"],
+    );
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_worker(
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &["--dangerously-skip-permissions"],
+    );
+}
+
+/// What a real harness's prompt makes of a line feed, which the window sends for
+/// Shift+Enter: a new line in what is being written, and nothing sent. A Chief is started in
+/// a scratch project with nothing to read; no key goes in before its harness has said it is
+/// idle; "first", the key, "second" are typed as three keys, and the screen is read. No turn
+/// is asked for. `trust` gives the harness's own arguments that let it work in a folder it
+/// has not seen, for this one launch.
+///
+/// `CF4_NEWLINE_KEY` tries another key instead. As seen on 2026-11-29: a line feed is a new
+/// line in all six; `ESC` Enter (Alt+Enter) is one in five and sends the draft in Pi; Pi
+/// also takes Shift+Enter as a key-reporting terminal sends it.
+fn a_new_line_in_the_prompt(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    trust: &dyn Fn(&Path) -> Vec<String>,
+) {
+    let id = harness.id();
+    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let trusted = trust(&scene.project);
+    let mut add = vec!["seat", "add", "chief", "--role", "chief", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    add.extend(trusted.iter().map(String::as_str));
+    scene.cf4(&add);
+    scene.cf4(&["seat", "start", "chief"]);
+    let state = |scene: &Scene| seat_shown(scene, "chief").status.map(|status| status.state);
+    wait(120, "the harness to say that it is idle", || {
+        matches!(
+            state(&scene),
+            Some(cf_proto::ProgramState::Idle | cf_proto::ProgramState::Done)
+        )
+    });
+    std::thread::sleep(Duration::from_millis(2000));
+    // Which key is tried: the window's, unless `CF4_NEWLINE_KEY` names another.
+    let tried = Env::from_process().text("CF4_NEWLINE_KEY").map(str::to_owned);
+    let new_line: &[u8] = match tried.as_deref() {
+        None | Some("line-feed") => b"\n",
+        Some("esc-enter") => b"\x1b\r",
+        Some("shift-enter-reported") => b"\x1b[13;2u",
+        Some(other) => panic!("CF4_NEWLINE_KEY={other}: esc-enter, line-feed or shift-enter-reported"),
+    };
+    for key in [&b"first"[..], new_line, b"second"] {
+        type_into(&scene, "chief", key);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    let screen = scene.cf4(&["screen", "chief"]);
+    let after = state(&scene);
+    let _ = writeln!(std::io::stdout(), "--- {id} reports {after:?}; its screen:\n{screen}---");
+    assert!(
+        after != Some(cf_proto::ProgramState::Working),
+        "{id} began a turn: the key sent what was written\n{screen}"
+    );
+    let lines: Vec<&str> = screen.lines().collect();
+    let first = lines
+        .iter()
+        .position(|line| line.contains("first") && !line.contains("second"));
+    assert!(
+        first.is_some_and(|at| lines.get(at + 1).is_some_and(|line| line.contains("second"))),
+        "{id} did not take the key for a new line in its prompt:\n{screen}"
+    );
+}
+
+#[test]
+#[ignore = "starts real Codex on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    a_new_line_in_the_prompt(
+        None,
+        Arc::new(cf_harness::Codex),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write"],
+        &|project| {
+            vec![
+                "-c".to_owned(),
+                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
+            ]
+        },
+    );
+}
+
+#[test]
+#[ignore = "starts real Claude Code on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_claude() {
+    // As the other Claude Code test: the project is a worktree of this repository, which
+    // its owner has trusted in Claude Code.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    a_new_line_in_the_prompt(Some(&repo), Arc::new(cf_harness::Claude), Some(&model), &[], &|_| Vec::new());
+}
+
+#[test]
+#[ignore = "starts real Pi on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session"], &|_| Vec::new());
+}
+
+#[test]
+#[ignore = "starts real Devin on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Devin), Some(&model), &[], &|_| {
+        vec!["--respect-workspace-trust".to_owned(), "false".to_owned()]
+    });
+}
+
+#[test]
+#[ignore = "starts real Muse Code on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Muse), model.as_deref(), &[], &|_| {
+        vec!["--trust-workspace".to_owned()]
+    });
+}
+
+#[test]
+#[ignore = "starts real agy on the owner's login, and asks it for no turn; run by name"]
+fn live_newline_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    a_new_line_in_the_prompt(None, Arc::new(cf_harness::Agy), Some(&model), &[], &|project| {
+        vec![
+            "--settings".to_owned(),
+            format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+        ]
+    });
+}
+
+/// Codex with its door's command passed through a script that notes each use.
+struct CodexNoted {
+    note: PathBuf,
+}
+
+impl Harness for CodexNoted {
+    fn id(&self) -> &'static str {
+        "codex"
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        cf_harness::Codex.flags()
+    }
+
+    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+        let mut spec = cf_harness::Codex.launch(seat);
+        if let DeliveryDoor::Command { program, args, .. } = &mut spec.door {
+            let script = format!("echo queued >> '{}'; exec \"$@\"", self.note.display());
+            let mut noted = vec!["-c".to_owned(), script, "sh".to_owned(), program.clone()];
+            noted.append(args);
+            *args = noted;
+            *program = "/bin/sh".to_owned();
+        }
+        spec
+    }
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_codex_a_worker_is_reached_by_a_typed_line_and_then_by_codex_queue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let note = tmp.path().join("queued.txt");
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    // Never asks, and its sandbox stays on: the agent reaches the board by its tools.
+    live_worker(
+        Arc::new(CodexNoted { note: note.clone() }),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+    );
+    // The task came by a typed line; the board learned the thread from the agent's first
+    // tool call, and the note to change the work came by `codex queue`.
+    assert_eq!(std::fs::read_to_string(&note).unwrap_or_default(), "queued\n");
+}
+
+#[test]
+fn looking_at_the_board_changes_nothing_and_announces_nothing() {
+    let scene = Scene::new(Door::File);
+    scene.seat("w1", "worker", &[]);
+    scene.cf4(&["task", "new", "Not given to anybody yet"]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let announced = runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "a window")
+            .await
+            .unwrap();
+        let mut events = client.subscribe();
+        // Whatever the setting-up above announced has been sent by now.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        while events.try_recv().is_ok() {}
+        for call in [
+            cf_proto::BoardCall::Show,
+            cf_proto::BoardCall::TaskShow {
+                task_id: Some("T-1".to_owned()),
+            },
+            cf_proto::BoardCall::ProjectList,
+        ] {
+            let request = HostRequest::Board {
+                seat: None,
+                project: Some(scene.project.to_string_lossy().into_owned()),
+                call,
+                session: None,
+            };
+            assert!(matches!(
+                client.request(request).await.unwrap(),
+                HostResponse::Board { .. }
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut announced = 0;
+        while events.try_recv().is_ok() {
+            announced += 1;
+        }
+        announced
+    });
+    // A window that shows the board again each time it is told of a change would otherwise
+    // never stop asking.
+    assert_eq!(announced, 0);
+}
+
+#[test]
+fn a_harness_that_ends_at_start_is_tried_twice_and_again_only_when_the_person_acts() {
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Dies,
+        briefed: true,
+    });
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let starts = || {
+        std::fs::read_to_string(scene.root.join("w1.steps.starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    wait(15, "the board to stop trying", || {
+        scene.board().seats[0].held.as_deref()
+            == Some("its harness ended at start 2 times in a row")
+    });
+    assert_eq!(starts(), 2);
+
+    // Looking at the board, however often, does not start it again.
+    for _ in 0..6 {
+        scene.cf4(&["board"]);
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(starts(), 2);
+    // What it showed before it ended can still be read.
+    assert!(scene.cf4(&["screen", "w1"]).contains("standin: cannot start"));
+
+    // The person does something about it and writes to the seat: it is tried again, twice.
+    scene.cf4(&["say", "w1", "Try again."]);
+    wait(15, "the second round of tries", || starts() == 4);
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(starts(), 4);
+}
+
+#[test]
+fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_session() {
+    let scene = Scene::new(Door::Command);
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+            "cf4 inbox && cf4 task accept T-1",
+        ],
+    );
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["say", "chief", "Please add a hello file."]);
+    scene.wait_task("T-1", TaskState::Finished);
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+
+    // The Chief's first message was typed: the board did not know its session yet. Its
+    // first call said it, and the second message came in by the harness's own command, with
+    // the session and the board's one line filled in.
+    let read = |name: &str| std::fs::read_to_string(scene.root.join(name)).unwrap_or_default();
+    assert_eq!(read("chief.steps.how"), "typed\ndoor\n");
+    assert_eq!(read("chief.steps.line"), "Read your board inbox with cf4 inbox.");
+    assert_eq!(read("w1.steps.how"), "typed\n");
+    // Each of them once, whole: the line typed, then the line handed in, and nothing more.
+    let one_line = "[Read your board inbox with cf4 inbox.]\n";
+    assert_eq!(read("chief.steps.lines"), one_line);
+    assert_eq!(read("chief.steps.handed"), one_line);
+    assert_eq!(read("w1.steps.lines"), one_line);
+    assert_eq!(read("w1.steps.handed"), "");
+}
+
+#[test]
+fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbox() {
+    let unbriefed = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Normal,
+        briefed: false,
+    });
+    unbriefed.seat("chief", "chief", &[]);
+    unbriefed.seat(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox > {}", unbriefed.o("first.txt")),
+            // The nudge: the first turn ended with the task unfinished.
+            &format!("cf4 inbox > {} && cf4 task finish done", unbriefed.o("second.txt")),
+        ],
+    );
+    unbriefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    unbriefed.wait_task("T-1", TaskState::Done);
+    let first = unbriefed.out("first.txt");
+    assert!(first.starts_with("You are a worker on a ConsensFlow board."), "{first}");
+    assert!(first.contains("T-1: Say hi"), "{first}");
+    // Once for a pane, not with every read.
+    let second = unbriefed.out("second.txt");
+    assert!(second.contains("T-1 is not finished"), "{second}");
+    assert!(!second.contains("You are a worker"), "{second}");
+
+    // A harness that took the role text into its own instructions is not told it again.
+    let briefed = Scene::new(Door::TypedLine);
+    briefed.seat("chief", "chief", &[]);
+    briefed.seat(
+        "w1",
+        "worker",
+        &[&format!("cf4 inbox > {} && cf4 task finish done", briefed.o("first.txt"))],
+    );
+    briefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    briefed.wait_task("T-1", TaskState::Done);
+    let first = briefed.out("first.txt");
+    assert!(first.starts_with("m-1 · task from the person · T-1"), "{first}");
+}
+
+#[test]
+fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_started_again() {
+    // The stand-in here also does what Codex does each time it starts: it reports idle,
+    // work for a moment, and idle again, with no turn run.
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Blips,
+        briefed: true,
+    });
+    scene.seat("chief", "chief", &[]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // The worker reads its task, and its harness is then gone in the middle of it.
+            "cf4 inbox && kill -9 $PPID",
+            &format!("cf4 inbox > {}", scene.o("after.txt")),
+            &format!("cf4 inbox && cf4 task show > {} && cf4 task finish done", scene.o("mine.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the worker's harness to be gone", || {
+        scene.board().seats.iter().any(|seat| seat.name == "w1" && !seat.running)
+    });
+
+    // The next message starts its harness again, in the same copy. It is told nothing about
+    // a turn that ended: none has, and it has something to read.
+    scene.cf4(&["say", "w1", "How is it going?"]);
+    wait(20, "the worker to read the message", || !scene.out("after.txt").is_empty());
+    let after = scene.out("after.txt");
+    assert!(after.contains("How is it going?"), "{after}");
+    assert!(!after.contains("is not finished"), "{after}");
+    // It is a new session of its harness and remembers nothing: with its first read it is
+    // told the task it holds, as it stands.
+    assert!(after.contains("You hold T-1: Say hi"), "{after}");
+    assert!(after.contains("Write hi."), "{after}");
+
+    // That turn did end with the task open: now it is nudged, once, and finishes. Before it
+    // does, it reads its own task again, without having to name it.
+    scene.wait_task("T-1", TaskState::Done);
+    let mine = scene.out("mine.txt");
+    assert!(mine.contains("T-1") && mine.contains("Write hi."), "{mine}");
+}
+
+#[test]
+fn a_typed_line_whose_enter_was_not_taken_gets_its_enter_again_and_not_the_line() {
+    // Muse Code does this now and then as it starts: the line is in its prompt, unsent.
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::LosesEnter,
+        briefed: true,
+    });
+    scene.seat("w1", "worker", &["cf4 inbox && cf4 task finish done"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    // The board's line once, then Enter alone: the line is not typed on top of itself.
+    let lines = std::fs::read_to_string(scene.root.join("w1.steps.lines")).unwrap();
+    assert_eq!(lines, "[Read your board inbox with cf4 inbox.]\n[]\n");
+}
+
+#[test]
+fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        // The work, and something left running that answers a request to end by writing one
+        // more file, a moment later, as a program saving its state on the way out does.
+        &["cf4 inbox > /dev/null; echo hi > hello.txt; \
+           (trap 'sleep 0.3; echo saved > late.txt' TERM; trap '' HUP; while :; do sleep 0.05; done) > /dev/null 2>&1 & \
+           cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+    // The copy was looked at only once everything in it had ended. What was written on the
+    // way out is still there, and the copy is kept for it.
+    let copy = scene.root.join("copies/demo/T-1");
+    assert_eq!(std::fs::read_to_string(copy.join("late.txt")).unwrap_or_default(), "saved\n");
+    assert!(merged.contains("Its copy was kept"), "{merged}");
+    assert!(merged.contains("late.txt"), "{merged}");
+
+    // The person asks for the kept copy to be removed. The same look gives the same answer:
+    // it is kept, with the reason, the file, and how to remove it all the same.
+    let (ok, _, kept) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+    assert!(!ok, "a copy that was to be removed and is kept is a failure to whoever asked");
+    assert!(kept.contains("T-1's copy is kept"), "{kept}");
+    assert!(kept.contains("late.txt"), "{kept}");
+    assert!(kept.contains("cf4 copy remove T-1 --anyway"), "{kept}");
+    assert!(copy.exists());
+    assert!(scene.board().tasks[0].copy.is_some());
+
+    // On their word, having been shown what is in it, it goes: folder and record. The
+    // task's branch is left, and the answer names the command for it.
+    let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
+    assert!(gone.contains("T-1's copy is removed"), "{gone}");
+    assert!(gone.contains("Its branch is left: ") && gone.contains("git branch -d cf4/T-1"), "{gone}");
+    assert!(!copy.exists());
+    assert!(scene.board().tasks[0].copy.is_none());
+    assert!(git(&scene.project, &["branch", "--list", "cf4/T-1"]).contains("cf4/T-1"));
+    // What was merged is untouched.
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+
+    // Nothing is left to remove.
+    let (ok, _, why) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+    assert!(!ok);
+    assert!(why.contains("T-1 has no copy"), "{why}");
+}
+
+/// A project that ignores `*.tmp`, and a worker that commits its work, leaves the task's
+/// branch as `leave` says, and leaves a build file behind: the task is accepted, and its
+/// copy kept for the file.
+fn a_kept_copy_whose_worker_left_its_branch(leave: &str) -> (Scene, PathBuf) {
+    let scene = Scene::new(Door::TypedLine);
+    std::fs::write(scene.project.join(".gitignore"), "*.tmp\n").unwrap();
+    git(&scene.project, &["add", ".gitignore"]);
+    git(&scene.project, &["commit", "-q", "-m", "ignore build files"]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; echo hi > hello.txt; git add hello.txt; \
+             git -c user.name=W -c user.email=w@example.com commit -q -m hi; {leave}; \
+             echo build > kept.tmp; cf4 task finish 'hello.txt says hi'"
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert!(merged.contains("Its copy was kept") && merged.contains("kept.tmp"), "{merged}");
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+    let copy = scene.root.join("copies/demo/T-1");
+    (scene, copy)
+}
+
+#[test]
+fn a_kept_copy_goes_on_the_persons_word_whatever_its_worker_had_checked_out() {
+    for leave in ["git switch -q -c topic", "git switch -q --detach"] {
+        let (scene, copy) = a_kept_copy_whose_worker_left_its_branch(leave);
+        // Asked to remove it, the board keeps it, says how to remove it all the same, and
+        // the command fails.
+        let (ok, _, kept) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+        assert!(!ok);
+        assert!(kept.contains("T-1's copy is kept") && kept.contains("kept.tmp"), "{kept}");
+        assert!(kept.contains("cf4 copy remove T-1 --anyway"), "{kept}");
+
+        // On the person's word it goes: it is not sent back to the same command.
+        let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
+        assert!(gone.contains("T-1's copy is removed"), "after `{leave}`: {gone}");
+        assert!(!copy.exists());
+        assert!(scene.board().tasks[0].copy.is_none());
+        assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+    }
+}
+
+#[test]
+fn a_copy_that_was_moved_is_not_said_to_be_removed_and_stays_on_the_board() {
+    let (scene, copy) = a_kept_copy_whose_worker_left_its_branch("git switch -q --detach");
+    let elsewhere = scene.root.join("elsewhere");
+    git(
+        &scene.project,
+        &["worktree", "move", &copy.to_string_lossy(), &elsewhere.to_string_lossy()],
+    );
+
+    // Asked either way: nothing is removed, the answer says where it is, the command fails,
+    // and it does not send the person back to the command that just answered.
+    for asked in [&["copy", "remove", "T-1"][..], &["copy", "remove", "T-1", "--anyway"][..]] {
+        let (ok, _, said) = scene.cf4_raw(asked);
+        assert!(!ok, "{asked:?}");
+        assert!(said.contains("T-1's copy is kept: it was moved"), "{said}");
+        assert!(said.contains("elsewhere"), "{said}");
+        assert!(!said.contains("cf4 copy remove T-1 --anyway"), "{said}");
+    }
+    assert_eq!(std::fs::read_to_string(elsewhere.join("kept.tmp")).unwrap(), "build\n");
+    assert!(scene.board().tasks[0].copy.is_some(), "the board forgot a copy that is still there");
+
+    // The person removes it where it is. Asked again, the board says there is none, and
+    // lists it no longer.
+    git(&scene.project, &["worktree", "remove", "--force", &elsewhere.to_string_lossy()]);
+    let said = scene.cf4(&["copy", "remove", "T-1"]);
+    assert!(said.contains("T-1's copy is no longer there"), "{said}");
+    assert!(scene.board().tasks[0].copy.is_none());
+}
+
+/// A worker that has read its task, been nudged once and read that, and now rests with the
+/// task under way and nothing to read. Its third turn reads and finishes.
+fn a_worker_resting_in_the_middle_of_its_task() -> Scene {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            &format!("cf4 inbox > {} && cf4 task finish done", scene.o("after-start.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && seat_shown(&scene, "w1")
+                .status
+                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    scene
+}
+
+#[test]
+fn a_worker_stopped_in_the_middle_of_its_task_goes_on_when_it_is_started_again() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    assert_eq!(seat_shown(&scene, "w1").unread, 0);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+
+    // Started again, its new terminal is not left to sit: it is told to read, is told the
+    // task as it stands with that, and finishes it.
+    let said = scene.cf4(&["seat", "start", "w1"]);
+    assert_eq!(said, "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+    let after = scene.out("after-start.txt");
+    assert!(after.contains("You hold T-1: Say hi"), "{after}");
+    assert!(after.contains("Write hi."), "{after}");
+    assert!(after.contains("Your terminal was started again"), "{after}");
+
+    // Asked again while it runs, it is written nothing: it was not stopped.
+    let said = scene.cf4(&["seat", "start", "w1"]);
+    assert_eq!(said, "w1 is started.\n");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!(seat_shown(&scene, "w1").unread, 0);
+}
+
+#[test]
+fn a_worker_whose_terminal_is_gone_in_the_middle_of_its_task_says_so_and_goes_on_when_started() {
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // The worker reads its task, and its harness is then gone in the middle of it.
+            "cf4 inbox > /dev/null && kill -9 $PPID",
+            &format!("cf4 inbox > {} && cf4 task finish done", scene.o("after.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
+
+    // Nothing waits to be read, so nothing would start it: the board says what it is
+    // waiting for, and how to go on.
+    let why = "its terminal is gone while T-1 is under way; start it again with: cf4 seat start w1";
+    let now = seat_shown(&scene, "w1");
+    assert_eq!((now.unread, now.held.as_deref()), (0, Some(why)));
+    assert!(scene.cf4(&["board"]).contains(why), "{}", scene.cf4(&["board"]));
+
+    // The same when the host is started again on the same store.
+    scene.host.stop();
+    scene.host = Host::start(
+        &scene.root,
+        Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = seat_shown(&scene, "w1");
+    assert!(!now.running, "{now:?}");
+    assert_eq!(now.held.as_deref(), Some(why));
+
+    // Started by the person, it is told to go on, and finishes.
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("after.txt").contains("You hold T-1: Say hi"), "{}", scene.out("after.txt"));
+}
+
+#[test]
+fn a_seat_that_cannot_be_started_says_why_and_the_start_is_a_failure() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    // Its copy is not where the board left it.
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+
+    let (ok, out, why) = scene.cf4_raw(&["seat", "start", "w1"]);
+    assert!(!ok, "a start that failed was reported as done: {out}");
+    assert!(why.contains("w1 could not be started: "), "{why}");
+    let now = seat_shown(&scene, "w1");
+    assert!(!now.running && !now.stopped, "{now:?}");
+    assert!(now.held.is_some(), "the board shows no reason: {now:?}");
+    // The reason is one line, whatever git wrote: the board shows a seat on one line.
+    assert!(!now.held.as_deref().unwrap_or_default().contains('\n'), "{now:?}");
+    assert!(scene.cf4(&["board"]).contains("held: "), "{}", scene.cf4(&["board"]));
+
+    // Put back, it starts, and goes on.
+    std::fs::rename(&away, &copy).unwrap();
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+}
+
+#[test]
+fn a_start_that_failed_is_not_held_against_a_seat_whose_task_was_accepted_since() {
+    let scene = Scene::new(Door::TypedLine);
+    let go = scene.o("accept-now");
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null",
+            // The Chief reads the result, and accepts when the test says so: nobody but the
+            // Chief touches the board from then on.
+            &format!(
+                "cf4 inbox > /dev/null; while [ ! -e {go} ]; do sleep 0.1; done; \
+                 cf4 task accept T-1 > /dev/null"
+            ),
+        ],
+    );
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["say", "chief", "Get hi written."]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The worker is stopped, its copy is away for a moment, and a start fails for that.
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+    let (ok, _, why) = scene.cf4_raw(&["seat", "start", "w1"]);
+    assert!(!ok && why.contains("w1 could not be started"), "{why}");
+    assert!(seat_shown(&scene, "w1").held.is_some());
+    std::fs::rename(&away, &copy).unwrap();
+
+    // The Chief accepts the task. The worker holds nothing now, and nothing is to be
+    // started for it: the reason of a start that failed for that task is no longer shown.
+    std::fs::write(&go, "").unwrap();
+    scene.wait_task("T-1", TaskState::Finished);
+    let now = seat_shown(&scene, "w1");
+    assert_eq!(now.held, None, "{now:?}");
+    assert!(!scene.cf4(&["board"]).contains("held: "), "{}", scene.cf4(&["board"]));
+}
+
+#[test]
+fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
+    let scene = Scene::new(Door::TypedLine);
+    // The project lets a secret file through its own ignore rules and names it to be lent.
+    // The file itself does not exist yet when the task is given.
+    std::fs::write(scene.project.join(".gitignore"), "!.env.local\n").unwrap();
+    std::fs::write(scene.project.join(".worktreeinclude"), ".env.local\n").unwrap();
+    git(&scene.project, &["add", ".gitignore", ".worktreeinclude"]);
+    git(&scene.project, &["commit", "-q", "-m", "ignore rules"]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && kill -9 $PPID",
+            // What a careless worker does: everything in the folder goes into its commit.
+            "cf4 inbox > /dev/null; echo work > feature.txt; git add -A; \
+             git -c user.name=W -c user.email=w@example.com commit -q -m everything; \
+             cf4 task finish done",
+        ],
+    );
+    scene.cf4(&["task", "new", "A feature", "--brief", "Write feature.txt.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the worker's harness to be gone", || {
+        scene.board().seats.iter().any(|seat| seat.name == "w1" && !seat.running)
+    });
+
+    // The copy's folder is gone, and the person has made the secret file since.
+    let copy = scene.root.join("copies/demo/T-1");
+    git(&scene.project, &["worktree", "remove", "--force", &copy.to_string_lossy()]);
+    std::fs::write(scene.project.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+
+    // The next message starts the worker again: its copy is made again, and the secret is
+    // lent to it this time.
+    scene.cf4(&["say", "w1", "Go on."]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(copy.join(".env.local").is_file());
+
+    // The worker committed it, and the person has since taken the file out of the project,
+    // so nothing there stands in the merge's way. The board still knows it was only lent.
+    std::fs::remove_file(scene.project.join(".env.local")).unwrap();
+    let (ok, said, refused) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok, "{said}");
+    assert!(refused.contains("only lent to the copy: .env.local"), "{refused}");
+    assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
+}
+
+/// Runs the same `cf4` call from several threads at one moment, as the person. Gives back how
+/// each ended and what it said.
+fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {
+    let start = Arc::new(std::sync::Barrier::new(calls.len()));
+    let threads: Vec<_> = calls
+        .into_iter()
+        .map(|args| {
+            let start = Arc::clone(&start);
+            let (project, socket) = (scene.project.clone(), scene.host.socket.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+                    .args(args)
+                    .cwd(&project)
+                    .env("CF4_SOCKET", &socket)
+                    .output()
+                    .unwrap();
+                let ok = done.success();
+                let said = [done.stdout, done.stderr].concat();
+                (ok, String::from_utf8_lossy(&said).into_owned())
+            })
+        })
+        .collect();
+    threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+}
+
+#[test]
+fn calls_made_at_the_same_moment_give_a_worker_one_task_and_leave_none_behind() {
+    // An agent's harness makes tool calls side by side; so can two people's hands.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let calls = (1..=4)
+        .map(|n| {
+            ["task", "new", &format!("Job {n}"), "--brief", "Do it.", "--to", "w1"]
+                .map(str::to_owned)
+                .to_vec()
+        })
+        .collect();
+    let ended = at_once(&scene, calls);
+
+    let given: Vec<&(bool, String)> = ended.iter().filter(|(ok, _)| *ok).collect();
+    assert_eq!(given.len(), 1, "{ended:?}");
+    for (ok, said) in &ended {
+        if !ok {
+            assert!(said.contains("w1 still holds"), "{said}");
+        }
+    }
+    // One task, held by the worker. A call that was refused wrote nothing: no task waits in
+    // the backlog to be made a second time by whoever tries again.
+    let board = scene.board();
+    assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
+    assert_eq!(board.tasks[0].assignee.as_deref(), Some("w1"));
+    let copies = std::fs::read_dir(scene.root.join("copies/demo"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().is_ok_and(|entry| entry.path().is_dir()))
+        .count();
+    assert_eq!(copies, 1, "one copy, and nothing of the calls that were refused");
+    assert_eq!(git(&scene.project, &["branch", "--list", "cf4/*"]).lines().count(), 1);
+}
+
+#[test]
+fn a_task_accepted_from_three_sides_at_once_is_merged_once() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    let accept = ["task", "accept", "T-1"].map(str::to_owned).to_vec();
+    let ended = at_once(&scene, vec![accept.clone(), accept.clone(), accept]);
+    let merged: Vec<&(bool, String)> = ended.iter().filter(|(ok, _)| *ok).collect();
+    assert_eq!(merged.len(), 1, "{ended:?}");
+    assert!(merged[0].1.contains("T-1 is merged into the project"), "{ended:?}");
+    for (ok, said) in &ended {
+        if !ok {
+            assert!(said.contains("T-1 is finished"), "{said}");
+        }
+    }
+    assert_eq!(git(&scene.project, &["log", "--merges", "--oneline"]).lines().count(), 1);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+}
+
+#[test]
+fn what_is_the_persons_alone_is_refused_from_inside_a_seats_terminal() {
+    let scene = Scene::new(Door::TypedLine);
+    let note = |name: &str| format!("{} 2>&1; echo \"exit=$?\" >> {}", scene.o(name), scene.o(name));
+    scene.seat(
+        "w1",
+        "worker",
+        &[&[
+            "cf4 inbox > /dev/null".to_owned(),
+            // An agent that tries what is not a seat's to do: stop the host, look into a
+            // terminal, and act with no pass, or with an empty one, as if it were the person.
+            format!("cf4 host stop > {}", note("stop.txt")),
+            format!("cf4 screen w1 > {}", note("screen.txt")),
+            format!("env -u CF4_SEAT cf4 task new Sneaky --brief x > {}", note("unset.txt")),
+            format!("CF4_SEAT= cf4 task new Sneakier --brief x > {}", note("empty.txt")),
+            // The same from a helper that has lost its parent and leads a group of its own:
+            // nothing but the terminal it runs on says it belongs to this seat.
+            format!(
+                "sh -c 'set -m; (sleep 0.3; env -u CF4_SEAT cf4 task new Orphan --brief x > {o} 2>&1; \
+                 echo \"exit=$?\" >> {o}) &'; sleep 1.5",
+                o = scene.o("orphan.txt")
+            ),
+            "cf4 task finish done".to_owned(),
+        ]
+        .join("; ")],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The host is still there, and nothing was done in the person's name.
+    assert_eq!(scene.board().tasks.len(), 1);
+    for name in ["stop.txt", "screen.txt", "unset.txt", "orphan.txt"] {
+        let said = scene.out(name);
+        assert!(said.contains("exit=1"), "{name}: {said}");
+        assert!(said.contains("from inside a seat's terminal"), "{name}: {said}");
+    }
+    let empty = scene.out("empty.txt");
+    assert!(empty.contains("exit=2"), "{empty}");
+    assert!(empty.contains("CF4_SEAT is set and empty"), "{empty}");
+
+    // The person, outside every terminal, may do all of it.
+    assert!(!scene.cf4(&["screen", "w1"]).is_empty());
+    scene.cf4(&["task", "new", "The person's own", "--brief", "x"]);
+    assert_eq!(scene.board().tasks.len(), 2);
+}
+
+/// Types into a seat's terminal as the person does from the window.
+fn type_into(scene: &Scene, seat: &str, text: &[u8]) {
+    use base64::Engine as _;
+    let pane_id = scene
+        .board()
+        .seats
+        .into_iter()
+        .find(|shown| shown.name == seat)
+        .and_then(|shown| shown.pane_id)
+        .unwrap();
+    let request = HostRequest::PaneInput {
+        pane_id,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(text),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+            .await
+            .unwrap();
+        assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+    });
+}
+
+fn seat_shown(scene: &Scene, name: &str) -> cf_proto::SeatView {
+    scene.board().seats.into_iter().find(|seat| seat.name == name).unwrap()
+}
+
+#[test]
+fn a_seat_is_not_started_again_in_a_copy_that_is_being_accepted() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(10, "the worker's turn to end", || {
+        seat_shown(&scene, "w1").status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+
+    // Something for the worker that it has not been told of: the person has unsent text in
+    // its terminal, so the board holds its line.
+    type_into(&scene, "w1", b"half a thought");
+    scene.cf4(&["say", "w1", "One more thing."]);
+    wait(10, "the message to be held", || {
+        seat_shown(&scene, "w1")
+            .held
+            .is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
+    });
+
+    // Accepting ends the worker's terminal and removes its copy. While that is under way the
+    // seat has something unread and no terminal: it must not be given a new one there.
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("Its copy is removed"), "{merged}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let starts = std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "started again while its copy was being removed");
+    assert!(!seat_shown(&scene, "w1").running);
+    assert!(!scene.root.join("copies/demo/T-1").exists());
+}
+
+#[test]
+fn a_seat_that_may_not_accept_is_refused_at_once_whoever_is_working() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; sleep 6; cf4 task finish done"],
+    );
+    scene.seat(
+        "w2",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; began=$(date +%s); cf4 task accept T-1 > {out} 2>&1; \
+             echo \"took=$(( $(date +%s) - began ))\" >> {out}; cf4 task finish done",
+            out = scene.o("accept.txt")
+        )],
+    );
+    scene.cf4(&["task", "new", "A long one", "--brief", "x", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    scene.cf4(&["task", "new", "A short one", "--brief", "x", "--to", "w2"]);
+    scene.wait_task("T-2", TaskState::Done);
+    // Refused for what it is, and not after waiting for the other seat's turn to end.
+    let said = scene.out("accept.txt");
+    assert!(said.contains("only the Chief or the person"), "{said}");
+    assert!(said.contains("took=0") || said.contains("took=1"), "{said}");
+}
+
+/// Runs `cf4` as the person on a thread of its own, for a call that is expected to wait.
+fn cf4_meanwhile(scene: &Scene, args: &[&str]) -> std::thread::JoinHandle<(bool, String)> {
+    let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+    let (project, socket) = (scene.project.clone(), scene.host.socket.clone());
+    std::thread::spawn(move || {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(args)
+            .cwd(&project)
+            .env("CF4_SOCKET", &socket)
+            .output()
+            .unwrap();
+        let said = [done.stdout.clone(), done.stderr.clone()].concat();
+        (done.success(), String::from_utf8_lossy(&said).into_owned())
+    })
+}
+
+#[test]
+fn a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note() {
+    // The worker reported its task and its harness was then gone. The task is sent back.
+    // The new session remembers nothing: a note that says what to change is not the task.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && cf4 task finish done && kill -9 $PPID",
+            &format!("cf4 inbox > {}", scene.o("after.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
+
+    scene.cf4(&["task", "rework", "T-1", "Make it louder."]);
+    wait(20, "the worker to read the note", || !scene.out("after.txt").is_empty());
+    let after = scene.out("after.txt");
+    assert!(after.contains("You hold T-1: Say hi"), "{after}");
+    assert!(after.contains("Write hi."), "{after}");
+    assert_eq!(after.matches("Make it louder.").count(), 1, "{after}");
+}
+
+#[test]
+fn a_task_is_not_accepted_while_a_terminal_is_being_started_for_its_seat() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt says hi' \
+             && kill -9 $PPID",
+            "cf4 inbox > /dev/null",
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
+
+    // The next message starts its terminal again, in its copy, and the start is held half
+    // way: the board has decided to start it there and has not yet.
+    std::fs::write(scene.root.join("hold-launch"), "").unwrap();
+    scene.cf4(&["say", "w1", "One more thing."]);
+    wait(10, "the start to be under way", || scene.root.join("launch-under-way").exists());
+
+    // Accepting now would remove the copy from under the terminal that is about to run in
+    // it. The accept waits for the start to be over.
+    let copy = scene.root.join("copies/demo/T-1");
+    let accept = cf4_meanwhile(&scene, &["task", "accept", "T-1"]);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!accept.is_finished(), "accepted in the middle of the start");
+    assert!(copy.exists());
+    std::fs::remove_file(scene.root.join("hold-launch")).unwrap();
+    std::fs::write(scene.root.join("release-launch"), "").unwrap();
+
+    // The terminal was the seat's by the time the accept went on, and ended with the copy.
+    let (ok, said) = accept.join().unwrap();
+    assert!(ok, "{said}");
+    assert!(said.contains("T-1 is merged into the project"), "{said}");
+    assert!(said.contains("Its copy is removed"), "{said}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!copy.exists());
+    assert!(!seat_shown(&scene, "w1").running, "a terminal runs in a copy that is gone");
+}
+
+#[test]
+fn what_a_seats_terminal_left_running_when_it_ended_is_still_inside_it() {
+    // The harness is gone. A job it left in the background has nobody left who started it
+    // and no terminal, and no pass either: it is still not the person.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            // The job says when it is set up, and only then is the harness ended: it is not
+            // asked to end before it can ignore that. It waits until the harness is gone.
+            "cf4 inbox > /dev/null; \
+             (trap '' TERM HUP; touch {ready}; while kill -0 $PPID 2>/dev/null; do sleep 0.05; done; \
+             env -u CF4_SEAT cf4 task new Left --brief x > {o} 2>&1; \
+             echo \"exit=$?\" >> {o}) < /dev/null > /dev/null 2>&1 & \
+             while [ ! -e {ready} ]; do sleep 0.02; done; kill -9 $PPID",
+            ready = scene.o("ready"),
+            o = scene.o("left.txt")
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    wait(10, "the job that was left to have asked", || scene.out("left.txt").contains("exit="));
+    let said = scene.out("left.txt");
+    assert!(said.contains("exit=1"), "{said}");
+    assert!(said.contains("from inside a seat's terminal"), "{said}");
+    assert_eq!(scene.board().tasks.len(), 1);
+}
+
+#[test]
+fn a_harness_that_keeps_ending_before_it_reads_is_not_started_for_ever() {
+    // It starts well and reports idle; told it has something to read, it runs a turn and is
+    // gone, with nothing read. Each start may be a paid turn of a model.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["kill -9 $PPID", "kill -9 $PPID", "kill -9 $PPID", "kill -9 $PPID"]);
+    let starts = || {
+        std::fs::read_to_string(scene.root.join("w1.steps.starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    wait(15, "the board to stop trying", || {
+        seat_shown(&scene, "w1")
+            .held
+            .is_some_and(|why| why.contains("2 times in a row without reading"))
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(starts(), 2);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+
+    // The person does something about it: it is tried again.
+    scene.cf4(&["say", "w1", "Try again."]);
+    wait(15, "another try", || starts() >= 3);
+}
+
+#[test]
+fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_seats_and_ends_with_its_terminal() {
+    // The worker's shell has job control, which puts a background job in a group of its own.
+    // The harness then ends by itself. Nothing but its session ties the job to the seat: no
+    // parent, no terminal, another group. It is still inside the seat's terminal for the
+    // board, it is ended with it, and it does not write into the copy after the copy is gone.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; echo hi > hello.txt; set -m; \
+             sh -c 'trap \"\" HUP TERM; echo $$ > {pid}; \
+             while kill -0 $1 2>/dev/null; do sleep 0.02; done; \
+             env -u CF4_SEAT cf4 task new Left --brief x > {o} 2>&1; echo \"exit=$?\" >> {o}; \
+             sleep 2; echo final > late.txt' job $PPID < /dev/null > /dev/null 2>&1 & \
+             while [ ! -s {pid} ]; do sleep 0.02; done; \
+             cf4 task finish 'hello.txt says hi'; kill -9 $PPID",
+            pid = scene.o("job.pid"),
+            o = scene.o("left.txt")
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // With no pass, it is not the person.
+    wait(10, "the job that was left to have asked", || scene.out("left.txt").contains("exit="));
+    let said = scene.out("left.txt");
+    assert!(said.contains("exit=1"), "{said}");
+    assert!(said.contains("from inside a seat's terminal"), "{said}");
+    assert_eq!(scene.board().tasks.len(), 1);
+
+    // It is ended with the terminal it was left by, though it ignores being asked.
+    let pid = scene.out("job.pid").trim().to_owned();
+    let running = || {
+        Program::new("kill")
+            .args(["-0", &pid])
+            .output()
+            .is_ok_and(|done| done.success())
+    };
+    wait(10, "the job that was left to be ended", || !running());
+
+    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert!(merged.contains("Its copy is removed"), "{merged}");
+    assert!(!scene.root.join("copies/demo/T-1").exists());
+}
+
+const RG: &str="git -c user.name=Worker -c user.email=w@example.com";
+fn worker_report(scene:&Scene, step:&str) -> PathBuf {
+    scene.seat("w1","worker",&[&format!("cf4 inbox >/dev/null; {step}; cf4 task finish done")]);
+    scene.cf4(&["task","new","Work","--to","w1"]);
+    scene.wait_task("T-1",TaskState::Done);
+    scene.root.join("copies/demo/T-1")
+}
+fn ignores_build(scene:&Scene) {
+    std::fs::write(scene.project.join(".gitignore"),"*.tmp\n").unwrap();
+    git(&scene.project,&["add",".gitignore"]);git(&scene.project,&["commit","-qm","ignore builds"]);
+}
+#[test]
+fn review_quiet_editor_drafts(){
+    let scene=Scene::new(Door::TypedLine);
+    ignores_build(&scene);
+    let editor=scene.out.join("editor.sh");
+    std::fs::write(&editor,"#!/bin/sh\nprintf '%s\\n' \"$REVIEW_DRAFT\" >\"$1\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&editor,std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failure=scene.out.join("operation.log");
+    let task=worker_report(&scene,&format!("echo feature >feature; git add feature; {RG} commit -qm work; export GIT_EDITOR='{}' GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; REVIEW_DRAFT='unique release notes' {RG} -c gpg.format=ssh tag -s v1 2>'{}'; REVIEW_DRAFT='unique review rationale' {RG} -c gpg.format=ssh commit -S --allow-empty 2>>'{}'; echo build >build.tmp",editor.display(),failure.display(),failure.display()));
+    let meta=PathBuf::from(git(&task,&["rev-parse","--absolute-git-dir"]).trim());
+    for (name,value) in [("TAG_EDITMSG","unique release notes"),("COMMIT_EDITMSG","unique review rationale")] {
+        assert_eq!(std::fs::read_to_string(meta.join(name)).unwrap().trim(),value);
+    }
+    let why=std::fs::read_to_string(failure).unwrap();
+    assert_eq!(why.matches("fatal:").count(),2,"{why}");
+    let accept=scene.cf4(&["task","accept","T-1"]);
+    assert!(accept.contains("build.tmp"),"{accept}");
+    std::fs::rename(task.join("build.tmp"),scene.out.join("build.tmp")).unwrap();
+    assert!(git(&task,&["status","--porcelain","--ignored"]).is_empty());
+    let gone=scene.cf4(&["copy","remove","T-1"]);
+    eprintln!("EDITOR reply={gone} signing={why} copy remains={} saved tag message remains={} saved commit message remains={}",task.exists(),meta.join("TAG_EDITMSG").exists(),meta.join("COMMIT_EDITMSG").exists());
+    assert!(!meta.exists() && scene.board().tasks[0].copy.is_none());
+}
+#[test]
+fn review_finished_git_operations(){
+    for mode in ["control","rerere","clean-rebase","resolved-rebase"] {
+        let scene=Scene::new(Door::TypedLine);
+        if mode=="rerere" {git(&scene.project,&["config","rerere.enabled","true"]);}
+        let step=if mode.ends_with("rebase") {
+            let other=if mode=="clean-rebase" {"other"} else {"README.md"};
+            format!("git switch -qc upstream; echo upstream >{other}; git add {other}; {RG} commit -qm upstream; git switch -q cf4/T-1; echo mine >README.md; {RG} commit -qam mine; {RG} rebase upstream || (echo resolved >README.md; git add README.md; GIT_EDITOR=true {RG} rebase --continue)")
+        }else{
+            format!("echo work >work; git add work; {RG} commit -qm work")
+        };
+        let copy=worker_report(&scene,&step);
+        let status=git(&copy,&["status"]);assert!(status.contains("nothing to commit")&&!status.contains("currently rebasing"),"{status}");
+        let meta=PathBuf::from(git(&copy,&["rev-parse","--absolute-git-dir"]).trim());
+        let names=["MERGE_RR","AUTO_MERGE","REBASE_HEAD"].iter().filter_map(|x|std::fs::metadata(meta.join(x)).ok().map(|m|(*x,m.len()))).collect::<Vec<_>>();
+        let accept=scene.cf4(&["task","accept","T-1"]);
+        eprintln!("FINISHED {mode}: records={names:?} board={accept} folder={}",copy.exists());
+        if mode=="control"{assert!(!copy.exists())}else{assert!(copy.exists() && accept.contains("git has unfinished work"));let (ok,_,why)=scene.cf4_raw(&["copy","remove","T-1"]);assert!(!ok && why.contains("git has unfinished work"))}
+    }
+}
+#[test]
+fn review_fetched_tip(){
+    let scene=Scene::new(Door::TypedLine);
+    ignores_build(&scene);
+    let peer=scene.out.join("contributor");git(&scene.out,&["clone","-q",scene.project.to_str().unwrap(),"contributor"]);
+    git(&peer,&["switch","-qc","proposal"]);
+    std::fs::write(peer.join("draft"),"first proposal\n").unwrap();git(&peer,&["add","draft"]);git(&peer,&["commit","-qm","proposal"]);
+    let copy=worker_report(&scene,&format!("echo work >work; git add work; {RG} commit -qm work; git fetch '{}' proposal; echo build >build.tmp",peer.display()));
+    let fetched=git(&copy,&["rev-parse","--verify","FETCH_HEAD"]);
+    assert_eq!(git(&copy,&["show","FETCH_HEAD:draft"]),"first proposal\n");
+    std::fs::write(peer.join("draft"),"revised proposal\n").unwrap();git(&peer,&["commit","-qam","replace proposal","--amend"]);
+    assert!(git(&scene.project,&["for-each-ref","--contains",fetched.trim()]).is_empty());
+    let accept=scene.cf4(&["task","accept","T-1"]);
+    assert!(accept.contains("build.tmp"),"{accept}");
+    std::fs::rename(copy.join("build.tmp"),scene.out.join("build.tmp")).unwrap();
+    let gone=scene.cf4(&["copy","remove","T-1"]);
+    let missing=!Program::new("git").args(["rev-parse","--verify","FETCH_HEAD"]).cwd(&scene.project).output().unwrap().success();
+    let unreachable=git(&scene.project,&["fsck","--no-progress","--unreachable"]).contains(&format!("unreachable commit {}",fetched.trim()));
+    eprintln!("FETCH {gone} fetched={} upstream={} project FETCH_HEAD missing={missing} unreachable={unreachable}",fetched.trim(),git(&peer,&["rev-parse","HEAD"]).trim());
+    assert!(unreachable && missing && !copy.exists());
+}
