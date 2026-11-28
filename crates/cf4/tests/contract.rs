@@ -707,6 +707,68 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
 }
 
 #[test]
+fn a_seat_the_person_stopped_is_not_started_until_they_start_it_again() {
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            &format!("cf4 inbox > {}", scene.o("after-start.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    let seat = |scene: &Scene| scene.board().seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && seat(&scene).status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+
+    // The person stops it: its terminal is ended, and the board says it is stopped.
+    let said = scene.cf4(&["seat", "stop", "w1"]);
+    assert!(said.contains("w1 is stopped"), "{said}");
+    wait(10, "its terminal to be ended", || !seat(&scene).running);
+    assert!(seat(&scene).stopped);
+
+    // A message for it waits. No terminal is started for it, and the board says why.
+    scene.cf4(&["say", "w1", "One more thing."]);
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = seat(&scene);
+    assert!(!now.running, "a stopped seat was started for a message");
+    assert_eq!(now.held.as_deref(), Some("you stopped it; start it again with: cf4 seat start w1"));
+    assert!(scene.cf4(&["board"]).contains("  w1  worker  scripted  stopped"), "{}", scene.cf4(&["board"]));
+
+    // It stays stopped when the host is started again on the same store.
+    scene.host.stop();
+    scene.host = Host::start(
+        &scene.root,
+        Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+        },
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    let now = seat(&scene);
+    assert!(now.stopped && !now.running, "{now:?}");
+
+    // Started again by the person, it reads what waited.
+    let said = scene.cf4(&["seat", "start", "w1"]);
+    assert!(said.contains("w1 is started"), "{said}");
+    wait(15, "the message that waited to be read", || {
+        scene.out("after-start.txt").contains("One more thing.")
+    });
+    assert!(!seat(&scene).stopped);
+
+    // A seat that is not there cannot be stopped.
+    let (ok, _, why) = scene.cf4_raw(&["seat", "stop", "w9"]);
+    assert!(!ok);
+    assert!(why.contains("no seat named w9"), "{why}");
+}
+
+#[test]
 fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
     // A window keeps the board it shows up to date by these: each says which board and
     // carries a number, and the board as asked for says which number it is as of. A board

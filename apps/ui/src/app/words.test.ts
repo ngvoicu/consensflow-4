@@ -13,6 +13,7 @@ const seat = (over: Partial<SeatView>): SeatView => ({
   status: null,
   unread: 0,
   held: null,
+  stopped: false,
   ...over,
 });
 
@@ -23,6 +24,7 @@ describe("the window's words", () => {
 
   it("says what a seat is doing from what its harness reports, and nothing it does not", () => {
     expect(seatNow(seat({ running: false })).text).toBe("not running");
+    expect(seatNow(seat({ running: false, stopped: true })).text).toBe("stopped by you");
     expect(seatNow(seat({})).text).toBe("reports nothing");
     expect(seatNow(seat({ status: { state: "working", msg: "Reading board inbox" } })).text).toBe("working: Reading board inbox");
     expect(seatNow(seat({ status: { state: "blocked", kind: "permission", msg: "approve Bash: ls" } }))).toEqual({

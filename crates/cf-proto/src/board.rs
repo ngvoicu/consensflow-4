@@ -78,6 +78,8 @@ pub struct SeatView {
     pub unread: u32,
     /// Why a message for this seat is being held back, when one is.
     pub held: Option<String>,
+    /// The person stopped it: its terminal is not started until they start it again.
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -143,6 +145,16 @@ pub enum BoardCall {
         model: Option<String>,
         args: Vec<String>,
     },
+    /// Ends a seat's terminal and keeps it from being started for a message, until
+    /// `SeatStart`. The person's alone.
+    SeatStop {
+        name: String,
+    },
+    /// Lets a stopped seat be started again, and starts its terminal now when it has
+    /// somewhere to work: the Chief always, a worker that holds a task. The person's alone.
+    SeatStart {
+        name: String,
+    },
     Show,
     Say {
         to: String,
@@ -196,6 +208,12 @@ pub enum BoardReply {
         project: ProjectView,
     },
     Seat {
+        seat: SeatView,
+    },
+    SeatStopped {
+        seat: SeatView,
+    },
+    SeatStarted {
         seat: SeatView,
     },
     Board {

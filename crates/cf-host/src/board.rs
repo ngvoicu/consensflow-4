@@ -432,6 +432,43 @@ impl BoardRuntime {
                     seat: self.seat_view(&seat)?,
                 })
             }
+            BoardCall::SeatStop { name } => {
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
+                board.ledger().seat_set_stopped(seat.id, true)?;
+                // Its terminal is ended, with everything it started. That is the person's
+                // doing, and does not count as a harness that ended by itself.
+                let _ = self.end_pane(seat.id);
+                if let Some(slot) = self.slots().get_mut(&seat.id) {
+                    slot.failed_starts = 0;
+                    slot.start_error = None;
+                }
+                self.touched(project);
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
+                Ok(BoardReply::SeatStopped {
+                    seat: self.seat_view(&seat)?,
+                })
+            }
+            BoardCall::SeatStart { name } => {
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "start a seat")?;
+                board.ledger().seat_set_stopped(seat.id, false)?;
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "start a seat")?;
+                let has_pane = self
+                    .slots()
+                    .get(&seat.id)
+                    .is_some_and(|slot| slot.live.is_some());
+                // Started now when it has somewhere to work: the Chief in the project's
+                // folder, a worker in the copy of the task it holds. A worker with no task
+                // is started when it is given one.
+                let has_place = seat.role == SeatRole::Chief
+                    || board.ledger().open_task_of(seat.id)?.is_some();
+                if !has_pane && has_place {
+                    self.start_pane(&seat);
+                }
+                self.touched(project);
+                Ok(BoardReply::SeatStarted {
+                    seat: self.seat_view(&seat)?,
+                })
+            }
             BoardCall::Show => Ok(BoardReply::Board {
                 board: self.view(project)?,
             }),
@@ -782,7 +819,10 @@ impl BoardRuntime {
             return;
         }
         if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
-            self.start_pane(&seat);
+            // A seat the person stopped is theirs to start again.
+            if !seat.stopped {
+                self.start_pane(&seat);
+            }
         }
     }
 
@@ -1203,6 +1243,8 @@ impl BoardRuntime {
         let status = live.and_then(|snapshot| snapshot.root_status);
         let held = if unread.is_empty() {
             None
+        } else if seat.stopped {
+            Some(format!("you stopped it; start it again with: cf4 seat start {}", seat.name))
         } else {
             let from_pane = self
                 .slots()
@@ -1241,6 +1283,7 @@ impl BoardRuntime {
             status,
             unread: u32::try_from(unread.len()).unwrap_or(u32::MAX),
             held,
+            stopped: seat.stopped,
         })
     }
 

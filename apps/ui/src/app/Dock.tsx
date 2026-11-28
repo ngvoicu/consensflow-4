@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { SeatView } from "../bindings/SeatView";
+import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { Button, Chip, Dot } from "./parts";
@@ -13,13 +14,16 @@ export function Dock({
   since,
   shown,
   onShow,
+  onChanged,
 }: {
   bridge: Bridge;
   board: BoardView;
   since: number;
   shown: string | null;
   onShow: (seat: string) => void;
+  onChanged: () => void;
 }) {
+  const project = board.project.slug;
   const chief = board.seats.find((seat) => seat.role === "chief");
   const members = board.seats.filter((seat) => seat.role !== "chief");
   const member = members.find((seat) => seat.name === shown) ?? members.find((seat) => seat.running) ?? members[0];
@@ -27,7 +31,7 @@ export function Dock({
     <div className="flex min-h-0 min-w-0 flex-1 gap-2 p-2">
       {chief ? (
         <div className="flex min-w-0 flex-[1.4] flex-col">
-          <SeatTerminal bridge={bridge} seat={chief} since={since} canType title="Chief of Staff" />
+          <SeatTerminal bridge={bridge} project={project} seat={chief} since={since} canType title="Chief of Staff" onChanged={onChanged} />
         </div>
       ) : null}
       {member ? (
@@ -47,7 +51,7 @@ export function Dock({
               ))}
             </div>
           ) : null}
-          <SeatTerminal key={member.name} bridge={bridge} seat={member} since={since} canType={false} title={`@${member.name}`} />
+          <SeatTerminal key={member.name} bridge={bridge} project={project} seat={member} since={since} canType={false} title={`@${member.name}`} onChanged={onChanged} />
         </div>
       ) : null}
       {!chief && !member ? <div className="m-auto text-sm text-muted">This project has no seats yet.</div> : null}
@@ -56,12 +60,40 @@ export function Dock({
 }
 
 /** One seat's terminal with its heading: who it is, what it reports, what holds it. */
-function SeatTerminal({ bridge, seat, since, canType, title }: { bridge: Bridge; seat: SeatView; since: number; canType: boolean; title: string }) {
+function SeatTerminal({
+  bridge,
+  project,
+  seat,
+  since,
+  canType,
+  title,
+  onChanged,
+}: {
+  bridge: Bridge;
+  project: string;
+  seat: SeatView;
+  since: number;
+  canType: boolean;
+  title: string;
+  onChanged: () => void;
+}) {
   // A member's terminal is looked at, not typed into, until the person opens it for typing:
   // to answer a question it shows, or to press a key where a line would not start.
   const [typing, setTyping] = useState(canType);
   const [notSent, setNotSent] = useState<string | null>(null);
+  // Stopping ends the terminal and whatever it is doing: asked twice.
+  const [stopping, setStopping] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
   const now = seatNow(seat);
+  const stopOrStart = async (call: "seatStop" | "seatStart") => {
+    setStopping(false);
+    setProblem(null);
+    const answer = await ask(bridge, project, { call, name: seat.name });
+    if (!answer.ok) {
+      setProblem(answer.why);
+    }
+    onChanged();
+  };
   return (
     <section className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-canvas ${typing && !canType ? "border-warn/50" : "border-line"}`}>
       <header className="flex items-center gap-2 border-b border-line bg-raised px-3 py-2">
@@ -77,6 +109,20 @@ function SeatTerminal({ bridge, seat, since, canType, title }: { bridge: Bridge;
               {typing ? "typing: on" : "read only"}
             </Button>
           )}
+          {seat.running ? (
+            stopping ? (
+              <>
+                <Button kind="danger" onClick={() => void stopOrStart("seatStop")} title="Its terminal is ended, with whatever it is doing now">
+                  Yes, stop it
+                </Button>
+                <Button onClick={() => setStopping(false)}>No</Button>
+              </>
+            ) : (
+              <Button onClick={() => setStopping(true)} title="End its terminal; it is not started again until you start it">
+                Stop
+              </Button>
+            )
+          ) : null}
         </span>
       </header>
       <div className="flex items-center gap-2 border-b border-line px-3 py-1 font-mono text-xs text-muted">
@@ -85,14 +131,20 @@ function SeatTerminal({ bridge, seat, since, canType, title }: { bridge: Bridge;
         </span>
         {seat.held ? <span className="truncate text-warn">· held: {seat.held}</span> : null}
         {notSent ? <span className="truncate text-bad">· {notSent}</span> : null}
+        {problem ? <span className="truncate text-bad">· {problem}</span> : null}
       </div>
       <div className="min-h-0 flex-1">
         {seat.paneId ? (
           <TerminalPane bridge={bridge} paneId={seat.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
         ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-1 text-sm text-muted">
-            <div>Its terminal is not running.</div>
-            <div className="text-xs">It is started when there is something for it to read.</div>
+          <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted">
+            <div>{seat.stopped ? "You stopped it." : "Its terminal is not running."}</div>
+            <div className="text-xs">
+              {seat.stopped ? "It is not started for a message until you start it." : "It is started when there is something for it to read."}
+            </div>
+            <Button kind="brand" onClick={() => void stopOrStart("seatStart")}>
+              Start it
+            </Button>
           </div>
         )}
       </div>

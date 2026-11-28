@@ -20,7 +20,7 @@ export type Tone = "good" | "warn" | "bad" | "brand" | "quiet";
 /** What a seat is doing now, in a few words, and how loud to say it. */
 export function seatNow(seat: SeatView): { text: string; tone: Tone } {
   if (!seat.running) {
-    return { text: "not running", tone: "quiet" };
+    return { text: seat.stopped ? "stopped by you" : "not running", tone: "quiet" };
   }
   const status = seat.status;
   if (!status) {

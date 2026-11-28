@@ -104,7 +104,7 @@ export function App({ link, note }: { link: Link; note?: string }) {
                   {dockOpen ? <TaskList board={board} onOpen={(one) => setOpenTask(one.id)} /> : <Columns board={board} onOpen={(one) => setOpenTask(one.id)} />}
                 </div>
               ) : null}
-              {dockOpen ? <Dock bridge={link} board={board} since={since ?? 0} shown={shownSeat} onShow={setShownSeat} /> : null}
+              {dockOpen ? <Dock bridge={link} board={board} since={since ?? 0} shown={shownSeat} onShow={setShownSeat} onChanged={refresh} /> : null}
             </>
           )}
         </div>

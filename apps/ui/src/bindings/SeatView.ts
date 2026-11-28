@@ -23,4 +23,8 @@ unread: number,
 /**
  * Why a message for this seat is being held back, when one is.
  */
-held: string | null, };
+held: string | null, 
+/**
+ * The person stopped it: its terminal is not started until they start it again.
+ */
+stopped: boolean, };

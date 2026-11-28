@@ -10,10 +10,16 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
-const UPGRADES: &[(i64, &str)] = &[(1, ONE_OPEN_TASK), (2, NO_TOLD_MARKS)];
+const UPGRADES: &[(i64, &str)] = &[(1, ONE_OPEN_TASK), (2, NO_TOLD_MARKS), (3, SEAT_STOPPED)];
+
+/// A seat the person stopped stays stopped when the host is started again: its terminal is
+/// not started for a message until the person starts it.
+const SEAT_STOPPED: &str = "
+ALTER TABLE seats ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;
+";
 
 /// What a seat's terminal was told is known to that terminal's own telling, in the host, and
 /// ends with the terminal. The store keeps what was sent and what was read.
@@ -46,6 +52,7 @@ CREATE TABLE seats (
     args          TEXT NOT NULL,
     pass          TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
+    stopped       INTEGER NOT NULL DEFAULT 0,
     UNIQUE (project_id, name)
 );
 CREATE TABLE tasks (
@@ -117,6 +124,8 @@ pub struct Seat {
     pub args: Vec<String>,
     /// What this seat's pane is handed at launch, and shows to make a call as this seat.
     pub pass: String,
+    /// The person stopped it: its terminal is not started until they start it again.
+    pub stopped: bool,
 }
 
 /// A seat as it is first written down.
@@ -296,7 +305,7 @@ fn list_text(items: &[String]) -> String {
 }
 
 const PROJECT_COLS: &str = "id, slug, name, dir";
-const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass";
+const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms";
@@ -318,6 +327,7 @@ fn seat_row(row: &Row<'_>) -> Raw<Seat> {
     let args: String = row.get(6)?;
     let (id, project_id, name) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let (harness, model, pass) = (row.get(4)?, row.get(5)?, row.get(7)?);
+    let stopped: i64 = row.get(8)?;
     Ok((|| {
         Ok(Seat {
             id,
@@ -328,6 +338,7 @@ fn seat_row(row: &Row<'_>) -> Raw<Seat> {
             model,
             args: list(&args)?,
             pass,
+            stopped: stopped != 0,
         })
     })())
 }
@@ -559,7 +570,17 @@ impl Ledger {
             model: seat.model.map(str::to_owned),
             args: seat.args.to_vec(),
             pass: seat.pass.to_owned(),
+            stopped: false,
         })
+    }
+
+    /// Writes down that the person stopped a seat, or started it again.
+    pub fn seat_set_stopped(&self, id: i64, stopped: bool) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE seats SET stopped = ?2 WHERE id = ?1",
+            params![id, i64::from(stopped)],
+        )?;
+        Ok(())
     }
 
     pub fn seat(&self, id: i64) -> Result<Option<Seat>, LedgerError> {
@@ -1064,12 +1085,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         drop(Ledger::open(&path).unwrap());
-        // As the first layout left it: no rule in the store about a worker's open tasks, and
-        // a mark on each message for what a terminal was told.
+        // As the first layout left it: no rule in the store about a worker's open tasks, a
+        // mark on each message for what a terminal was told, and no seat that is stopped.
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "DROP INDEX one_open_task_a_seat;
              ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
+             ALTER TABLE seats DROP COLUMN stopped;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1109,7 +1131,9 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         assert_eq!(told_marks(&old), 0, "a new store has none");
         old.execute_batch(
-            "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER; PRAGMA user_version = 2;",
+            "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
+             ALTER TABLE seats DROP COLUMN stopped;
+             PRAGMA user_version = 2;",
         )
         .unwrap();
         drop(old);
@@ -1122,6 +1146,38 @@ mod tests {
         let version: i64 = now.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(told_marks(&now), 0);
+    }
+
+    #[test]
+    fn a_store_of_the_third_layout_gets_seats_none_of_which_is_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let worker = ledger.seat_add(&seat(project.id, "w1", SeatRole::Worker, "pass-w1"), 1).unwrap();
+        assert!(!worker.stopped);
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE seats DROP COLUMN stopped; PRAGMA user_version = 3;")
+            .unwrap();
+        drop(old);
+
+        // It opens, the seat is there as before, and it is not stopped.
+        let ledger = Ledger::open(&path).unwrap();
+        let read = ledger.seat(worker.id).unwrap().unwrap();
+        assert_eq!((read.name.as_str(), read.stopped), ("w1", false));
+        // Stopped by the person, it stays so for whoever opens the store next.
+        ledger.seat_set_stopped(worker.id, true).unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&path).unwrap();
+        assert!(ledger.seat(worker.id).unwrap().unwrap().stopped);
+        ledger.seat_set_stopped(worker.id, false).unwrap();
+        assert!(!ledger.seat(worker.id).unwrap().unwrap().stopped);
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

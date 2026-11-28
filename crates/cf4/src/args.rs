@@ -31,6 +31,8 @@ You only, from a terminal of your own
   cf4 project list
   cf4 seat add <name> --harness <harness> [--role chief|worker] [--model <model>]
                [-- <your own arguments for the harness>]
+  cf4 seat stop <name>                end a seat's terminal; it is not started again by itself
+  cf4 seat start <name>               let it be started again, and start it now if it has work
 
 Anywhere
   --project <name|folder>             which project (default: the folder you are in)
@@ -162,6 +164,12 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 args: tail.to_vec(),
             })
         }
+        ["seat", "stop"] => Command::Call(BoardCall::SeatStop {
+            name: one(&words, 2, "the seat's name")?.to_owned(),
+        }),
+        ["seat", "start"] => Command::Call(BoardCall::SeatStart {
+            name: one(&words, 2, "the seat's name")?.to_owned(),
+        }),
         ["task", "new"] => {
             let brief = option(&mut words, "--brief")?.unwrap_or_default();
             let assignee = option(&mut words, "--to")?;

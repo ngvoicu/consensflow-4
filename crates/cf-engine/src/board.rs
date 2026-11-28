@@ -174,6 +174,22 @@ impl Board {
         }
     }
 
+    /// The seat the person asks to stop or to start again, and whether they may: it is
+    /// theirs alone to do, and the seat must be on this board.
+    pub fn seat_to_stop_or_start(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        doing: &str,
+    ) -> Result<Seat, BoardError> {
+        Self::person_only(caller, doing)?;
+        match self.ledger.seat_by_name(project.id, name)? {
+            Some(seat) => Ok(seat),
+            None => refused(format!("no seat named {name} is on this board")),
+        }
+    }
+
     fn task_in(&self, project: &Project, task_id: i64) -> Result<Task, BoardError> {
         self.ledger
             .task(task_id)?
@@ -1192,6 +1208,26 @@ mod tests {
         }
         assert!(matches!(add("boss", SeatRole::Chief), Err(BoardError::Refused(_))));
         assert_eq!(add("w-2", SeatRole::Worker).unwrap(), "w-2");
+    }
+
+    #[test]
+    fn only_the_person_stops_a_seat_or_starts_it_again() {
+        let demo = demo();
+        let you = Caller::Person;
+        // The person may, for a seat that is on the board.
+        let seat = demo.board.seat_to_stop_or_start(&you, &demo.project, "w1", "stop a seat").unwrap();
+        assert_eq!(seat.name, "w1");
+        assert!(matches!(
+            demo.board.seat_to_stop_or_start(&you, &demo.project, "w9", "stop a seat"),
+            Err(BoardError::Refused(_))
+        ));
+        // A seat may not: neither another seat, nor itself.
+        for doing in ["stop a seat", "start a seat"] {
+            assert!(matches!(
+                demo.board.seat_to_stop_or_start(&demo.worker, &demo.project, "w1", doing),
+                Err(BoardError::NotAllowed(_))
+            ));
+        }
     }
 
     #[test]

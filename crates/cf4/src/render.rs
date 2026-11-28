@@ -35,6 +35,8 @@ fn seat_status(seat: &SeatView) -> String {
     let Some(status) = &seat.status else {
         return if seat.running {
             format!("reports nothing; see: cf4 screen {}", seat.name)
+        } else if seat.stopped {
+            "stopped".to_owned()
         } else {
             "not running".to_owned()
         };
@@ -212,6 +214,18 @@ pub fn reply(reply: &BoardReply) -> String {
             format!("Project {} ({}) is at {}\n", project.name, project.slug, project.dir)
         }
         BoardReply::Seat { seat } => format!("Seat {} ({}) is on the board.\n", seat.name, seat.harness),
+        BoardReply::SeatStopped { seat } => format!(
+            "{name} is stopped: its terminal is ended, and it is not started again until you \
+             run: cf4 seat start {name}\n",
+            name = seat.name
+        ),
+        BoardReply::SeatStarted { seat } if seat.running => {
+            format!("{} is started.\n", seat.name)
+        }
+        BoardReply::SeatStarted { seat } => format!(
+            "{} is started: its terminal comes up when it has something to read.\n",
+            seat.name
+        ),
         BoardReply::Board { board: view } => board(view),
         BoardReply::Task { task } => {
             let mut out = task_line(task);
@@ -363,6 +377,7 @@ mod tests {
     #[test]
     fn the_board_shows_each_seats_status_what_it_holds_and_why_it_is_held() {
         let seat = |name: &str, role, held: Option<&str>| SeatView {
+            stopped: false,
             name: name.to_owned(),
             role,
             harness: "pi".to_owned(),
