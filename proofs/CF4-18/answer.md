@@ -1,6 +1,6 @@
 # CF4-18 — Make the board hold
 
-**Two other models checked the board five times, then looked at the fixes alone until nothing was left that ordinary use reaches. Every finding that could lose work, report something that did not happen, or leave a seat stuck with no reason shown is fixed, each from a test that failed first. Delivery ended "ready, nothing blocks". Accept and copies ended with one point open, a file's name reported without its leading space; that is fixed, and it is the one change here that nobody but me has looked at.**
+**Two other models checked the board five times, then looked at the fixes alone: once for delivery, three times for accept and copies. Every finding that could lose work, report something that did not happen, or leave a seat stuck with no reason shown is fixed, each from a test that failed first. Two small changes made after the last looks have been read by nobody but me: a paste cut in two by a question (delivery; its reviewer has it now, T-14) and a file's name given as git gives it (accept). Three things on the list at the end need no setting up; they are named in decision 3.**
 
 Run on 2026-11-28 on macOS 27.0, git 2.56.1. Checked by GPT-6.2 Astra (Codex) and Claude Opus 5.5 (Claude Code); written by Claude Fable 5.2.
 
@@ -20,7 +20,12 @@ On the last code (`36b26e7`) the suite passed ten times in a row, and once more 
 
 1. **Accept makes the merge commit itself.** That is what lets git, and not a check of mine, refuse to write over a file of yours. The cost: a project's own `pre-merge-commit` hook does not run for that commit, and `commit.gpgsign` does not sign it. `post-merge` still runs. With `merge.verifySignatures` on, git refuses the unsigned merge and accept says so in git's words.
 2. **Codex's `-c check_for_update_on_startup=false`.** It switches something of Codex's off for the launch, which your rule forbids. Without it, Codex's "Update available" chooser can hold a seat at start: it reports no status, and its default answer updates Codex. ConsensFlow 3 passes the same setting.
-3. **Whether this step is closed.** I recommend yes. The fifth check was to be the last; it found two more ways to lose a save and one false "unsent text", so by the step's own rule the same two looked at the fixes alone: once for delivery, four times for accept and copies. Each look found less, and the last found one thing (a file's name without its leading space). What is left is on the list at the end of this page. Nearly all of it needs someone to set it up. Two things do not, and are worth your eye before the window: a harness other than Claude Code that might keep reporting a question after it is answered (not timed yet), and the board comparing lent files with what the project has now instead of with what it lent.
+3. **Whether this step is closed.** I recommend yes, once T-14 is back with nothing over the bar. The fifth check was to be the last; it found two more ways to lose a save and one false "unsent text", so by the step's own rule the same two looked at the fixes alone: once for delivery, three times for accept and copies. Each look found less; the last found one thing, a file's name without its leading space. What you should know before saying yes:
+   - **Two changes nobody but me has read.** The paste fix in delivery went in after its reviewer had said "ready"; that reviewer is reading it now (T-14). The file-name fix in accept is one line, made as its reviewer described.
+   - **Three things on the list that need no setting up:**
+     - a harness other than Claude Code that kept reporting a question after it was answered would let the board send text you typed meanwhile. Claude Code does not (timed); the other five are not timed yet;
+     - a lent file you change in the project while a task is out keeps that task's copy, because the board compares with the project as it is now, not with what it lent;
+     - a path lent through a link inside the project's own files (`current -> v1`, with `current/input.json` lent) does not reach the copy, and nothing says so.
 
 ## What you will notice
 
@@ -82,7 +87,7 @@ Smaller ones, each with a test:
 | 3 | GPT-6.2 Astra; Claude Opus 5.5 | everything since, in two parts | Not ready: four reproductions, two made by my fixes; delivery "ready with notes", one blocker |
 | 4 | the same two | the fixes for check 3 | Not ready: four reproductions and one blocker in delivery, three of them made by my fixes |
 | 5 | the same two | the fixes for check 4 | Not ready: two losses on ordinary paths and one false "unsent text", the last made by my fix; five smaller ones |
-| 5, looked at again | the same two | the fixes for check 5 only | Delivery: ready with notes, nothing blocks. Accept and copies: not ready, three constructed cases in my newest fixes; the save lost during removal now survives in 30 of 30 tries |
+| 5, looked at again | the same two | the fixes for check 5 only | Delivery: ready with notes, nothing blocks (at `5e30474`; one change since, T-14). Accept and copies: not ready, three constructed cases in my newest fixes; the save lost during removal now survives in 30 of 30 tries |
 | The last three | GPT-6.2 Astra | the fixes for those three only | The three are fixed. One more over the bar: accept named a file that was not in the way. The rest "belong on the owner's list" |
 | The last two | GPT-6.2 Astra | that fix, and nothing through a link | Both hold for the cases found. One more: accept dropped a space at the start of a file's name. The rest "belong on the owner's list" |
 
@@ -97,7 +102,7 @@ From the third check on I fixed by cause and held the step to one bar: **a findi
 - With 256 open files allowed, the suite failed in two runs out of two for one reviewer: the host could not read the list of processes. The host now raises its limit.
 - A save that landed while a copy was being removed was lost in 3 of 30 tries; see the table.
 - The two live tests on Claude Code, started by one filter, ran at once and collided over the repository they both borrow. The second has a name the usual filter does not match.
-- The demo on Claude Code waited five minutes when its small model chose a step Claude Code asks before. It now stops after ten seconds and shows the question.
+- The demo on Claude Code waited five minutes when its small model chose a step Claude Code asks before. It is written to stop after ten seconds and show the question; that has not been seen to fire yet.
 
 All are fixed.
 
@@ -146,7 +151,7 @@ Each live test is one small real task on your login, in a scratch folder: a work
 | Demo on Codex | to the end | to the end | to the end | to the end |
 | Demo on Claude Code | to the end | **failed** | to the end | to the end |
 
-- **The two failures are one thing, and not the board's.** The small model chose a shell command (to look at its file; to write it), Claude Code asks before one in the mode these runs use, and nobody is at that terminal. The board showed the seat as `blocked: approve Bash: …` both times, and nothing was left behind in the repository. The test's task and the demo's request now say to do without a shell command. The demo also stops after ten seconds of a waiting seat and shows its question, where it used to wait five minutes.
+- **The two failures are one thing, and not the board's.** The small model chose a shell command (to look at its file; to write it), Claude Code asks before one in the mode these runs use, and nobody is at that terminal. The board showed the seat as `blocked: approve Bash: …` both times, and nothing was left behind in the repository. The test's task and the demo's request now say to do without a shell command. The demo is also written to stop after ten seconds of a waiting seat and show its question, where it used to wait five minutes; no run since has had a waiting seat, so that part has not been seen to fire.
 - **How long Claude Code reports a question after its answer:** 25 ms and 37 ms in two runs, with the approved command running for 12 s (`live_timing_claude`). Afterwards a message for the seat was not held for unsent text. In the mode used here Claude Code runs `sleep 12` unasked and asks before `python3 -c …`.
 - **Settings files:** none of the six harnesses' settings files changed during any of these runs. `~/.claude.json` did each time; Claude Code rewrites it in every session, this one included, and I did not open it.
 - The code after `73fd9e7` differs by one line, the file name given as git gives it. It is not on the path of these runs, and they were not repeated for it.
@@ -163,6 +168,6 @@ Both said "not ready". Their reproductions and output are in `proofs/CF4-18/prob
 
 **The last look.** The same reviewer then looked at those three fixes only (`check5c-*`): all three hold. It found one more thing that ordinary use reaches: when git refused the merge step, accept named every changed file the merge touches, and one of them was not in the way. Accept now names what git names. From the cases the reviewer put on the list I took one further, since it ends in the board writing outside a copy: a lent path that lies beyond a link. In a copy, nothing is lent or removed through a link now.
 
-**And once more** (`check5d-*`), for those two changes: both hold for the cases found, and accept had dropped the space at the start of a file's name (`date` pads a day of the month that way). It gives the name as git gives it now. That one-line change has had no second look.
+**And once more** (`check5d-*`), for those two changes: both hold for the cases found, and accept had dropped the space at the start of a file's name (`date` pads a day of the month that way). It gives the name as git gives it now. That one-line change has had no second look, and neither has the paste fix in delivery, which its reviewer is reading now (T-14).
 
 **Not fixed, and why.** The reviewer holds that a helper in a session of its own, once seen by a closing terminal, should also be refused as a caller. It is the first known limit above: nothing ties such a process to its seat before the closing begins, and an agent that wants to pass for you has simpler ways, since it runs as you. A lent file the worker deleted coming back at the next start is how lending works now; it is under "What you will notice".
