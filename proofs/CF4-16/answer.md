@@ -1,60 +1,104 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. The code that decides what it types into a terminal was checked twice by another model, which ended on "ready: nothing blocks". The code around it, and the two new controls, are with the two reviewers now (T-18, T-19).**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in eight looks and found sixteen faults over the bar. All sixteen are fixed. The typing path and the terminals were looked at again and passed, and so were Stop and Start. Removing a kept copy has been looked at three times, each time finding rarer cases; its last two rounds of fixes are with the reviewer now (T-24, T-25) and are not yet confirmed.**
 
-Run on 2026-11-28 and 29 on macOS 27.0. Typing path checked by Claude Opus 5.5 (Claude Code); written by Claude Fable 5.2.
+Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
-Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** the reviewer's own test, kept in `proofs/CF4-16/probes/`; **[inf]** my inference.
+Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** the reviewer's own test or log, kept in `proofs/CF4-16/probes/`; **[inf]** my inference.
 
 ## Run it
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 266 pass, 17 ignored, no model called
-(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 53 pass
+cargo test                         # 294 pass, 23 ignored, no model called
+(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 61 pass, 2 need a built host
 ```
 
-The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. When the task is Done, click it, look at Changes, accept it. Closing the window ends the demo. `window-codex.png` beside this page is that window, on the code as it stands [live].
+The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. When the task is Done, click it, look at Changes, accept it. Closing the window ends the demo.
 
-On the code as it stands (`6d5f1fd`) the Rust suite passed ten times in a row, and once more with only 256 open files allowed.
+Ten runs of the Rust suite in a row passed on `e0ab1ca` (282 tests each), and one more with only 256 open files allowed. The fixes of checks 6 to 8 came after; on the code as it stands (`d72b7b1`, 294 tests) the suite passed each time it was run, and ten runs in a row are going as this is written.
 
 ## What the owner must decide
 
 1. **The arrangement.** Projects on the left; the board as one narrow list beside the terminals, and as a column for each state when the terminals are hidden; the Chief's terminal large, one member's beside it. Keep it?
 2. **A member's terminal is read only until you switch typing on for it.** The Chief's always takes your keys. Keep that rule?
-3. **Whether this step is closed,** once T-18 and T-19 are back with nothing over the bar, and with what is under "Not done" moved on. Before you say yes, three things ordinary use will meet:
+3. **Whether this step is closed,** once T-24 and T-25 are back with nothing over the bar, and with what is under "Not done" moved on. Before you say yes, four things ordinary use will meet:
+   - **A worker whose terminal is gone in the middle of its task waits for you.** That is so after you stop it, after its harness ends by itself, and after the host is started again. The seat says so; Start brings it up and tells it to carry on. The board does not start it by itself, and I would leave it so: a harness that keeps ending would be started over and over on your account.
    - **The up arrow.** Press it in the Chief's prompt to bring an earlier line back, leave it unsent, and the board holds the Chief's messages as "unsent text" until you press Enter there. That is on purpose: the board cannot see the line that came back. Enter on an empty prompt as the way out was tried in none of the six.
-   - **A store opened by this build is not opened by an older host.** Its layout is one number on (a seat can be stopped).
+   - **A store opened by this build is not opened by an older host,** and a window and a host of different builds refuse each other at hello, with the reason.
    - **The window started from Finder would find no harness.** There is no app bundle yet; the packaging step has it.
 
 ## What is in the window
 
-- **Board:** the staff, each with what its harness reports, how many messages it has not read, and why a message for it is held; tasks by state.
+- **Board:** the staff, each with what its harness reports, how many messages it has not read, and why it is not getting on; tasks by state.
 - **Terminals:** real ones, the host's own panes. Nothing is drawn from what a terminal shows.
-- **A task's sheet:** brief, result, the changes in its copy, assign, accept with what it came to, send back. For a finished task whose copy was kept: where it is, why, the files, and both ways to remove it.
+- **A task's sheet:** brief, result, the changes in its copy, assign, accept with what it came to, send back. For a finished task whose copy was kept: where it is, why, the files, and the ways to remove it that would work.
 - **For you:** what was written to you, with a field to answer a question. **New task.**
-- **A seat:** Stop (asked twice) and Start.
+- **A seat:** Stop (asked twice) and Start, each with what came of it.
 - **Only what the board has today.** No control for tiers, specs, history or switching the Chief, which the mockups show and the board does not have.
 
 ## What was seen working
 
-Two ways of looking, and the table says which. **The app** is the real window, opened by the demo script and captured. **The pages** are the same pages in a test browser (Chromium), reaching a real host through the dev server: everything clicked and typed below was done there, since nothing can press a key in the app's own view from outside. The app's view is Safari's engine, not Chromium's.
+Two ways of looking, and the table says which. **The app** is the real window, opened by the demo script and captured. **The pages** are the same pages in a test browser (Chromium), reaching a real host through the dev server: everything clicked and typed below was done there, since nothing can press a key in the app's own view from outside. The app's view is Safari's engine, not Chromium's. The last column is the commit it was seen on; the fixes of the checks came after `6d5f1fd`.
 
-| What | How |
-|---|---|
-| The app opens on a live Chief and worker on Codex, both terminals drawn right, the task Done, Stop on each seat | the app; `window-codex.png` [live] |
-| With no host running, the app starts one, and it runs on after the window is closed | the app, then `cf4` against that host [live] |
-| Accept merged the task and removed its copy; a task's real changes are shown | the pages; checked on disk [live] |
-| Stop ends a seat's terminal and the board says "stopped"; "Start it" brings it back | the pages, then `cf4 board`; `window-seat-stopped.png` [live] |
-| An accepted task whose copy holds a leftover build file: the copy is kept, with the reason and the file. "Remove it if nothing would be lost" keeps it and says why; "Remove it with what it holds" removes folder, branch and record, and the merged work is untouched | the pages; checked on disk; `window-kept-copy.png` [live] |
-| "hi" typed into the Chief's terminal and not sent held its message, with the reason; deleted, the message went through | the pages, typed into a real Codex terminal [live] |
-| The window opened on a terminal, with no key pressed, counts as no typing: a message sent at once was not held for it | the pages, watching `cf4 board` second by second [live] |
-| Shift+Enter made a new line in Codex's prompt and sent nothing | the pages [live] |
-| A host given only the `PATH` a program gets from Finder says of a Codex seat: "held: codex is not installed" | `cf-host` run that way [live] |
-| A clean copy of the repository builds and passes its tests with no Node and no built pages | `git archive`, Node taken off `PATH`: 266 pass |
-| The built window fetches nothing from the network | its files are two fonts, one script, one style sheet; the only addresses in them are names of XML formats and links in error texts |
+| What | How | Seen on |
+|---|---|---|
+| The app opens on a live Chief and worker on Codex, both terminals drawn right, the task Done, Stop on each seat; closing it ends the demo's host | the app; `window-codex.png` [live] | `d72b7b1` |
+| With no host running, the app starts one, and it runs on after the window is closed | the app, then `cf4` against that host [live] | `6d5f1fd` |
+| Accept merged a task and removed its copy; a task's real changes are shown | the pages; checked on disk [live] | `da742fe` or before |
+| "hi" typed into the Chief's terminal and not sent held its message, with the reason; deleted, the message went through | the pages, typed into a real Codex terminal [live] | `da742fe` or before |
+| The window opened on a terminal, with no key pressed, counts as no typing: a message sent at once was not held for it | the pages, watching `cf4 board` second by second [live] | `6d5f1fd` |
+| Stop in the middle of a task ends the seat's terminal with the command it was running, and the board says "stopped" | the pages; then `cf4 board` and the process list [live] | `f0a4432` |
+| Start with the worker's copy moved away fails, and the window shows the reason, in the staff list and under the terminal | the pages; `window-start-failed.png` [live] | `f0a4432` |
+| Start with the copy back: the worker is told to read, reads the board's line and its task as it stands, goes on and finishes | the pages; then `cf4 screen w1` [live] | `f0a4432` |
+| A copy whose worker left the task's branch: accept merges it and keeps the copy for a build file; "Remove it if nothing would be lost" keeps it, with the reason and the file | the pages; `window-kept-copy.png` [live] | `f0a4432` |
+| That copy moved with git to a folder with a space in its name: "Look again" says where it is and offers no removal; the command it prints, pasted as it is, moves it back | the pages; `window-moved-copy.png` [live] | `f0a4432` |
+| "Remove it with what it holds" removes folder, checkout, record and the task's branch; the worker's own branch stays; the merged work is untouched | the pages; checked on disk [live] | `f0a4432` |
+| Shift+Enter makes a new line in the Chief's prompt and sends nothing | the pages, Codex [live] | `f0a4432` |
+| A line feed is a new line in the prompt of each of the six harnesses and sends nothing; `ESC` Enter is one in five and sends the draft in Pi | `live_newline_<harness>`: each harness started with nothing to read, three keys typed, its screen read [live] | `d84affe` |
+| A window's session against a host of the build before is refused with "expected protocol 1, got 2" | the session's real-host test, run against the older host program | `e0ab1ca` |
+| A host given only the `PATH` a program gets from Finder says of a Codex seat: "held: codex is not installed" | `cf-host` run that way [live] | `6d5f1fd` |
+| A clean copy of the repository builds and passes its tests with no Node and no built pages | `git archive`, Node taken off `PATH`: 266 pass then | `da742fe` |
+| The built window fetches nothing from the network | its files are two fonts, one script, one style sheet; the only addresses in them are names of XML formats and links in error texts | `d72b7b1` |
 
-Only Codex was opened in the window. The other five harnesses' terminals are the same host panes the six live tests of step 4b use.
+Only Codex was opened in the window. The other five harnesses' terminals are the same host panes the six live tests of step 4b use. No harness settings file changed during the live runs; `~/.claude.json`, which Claude Code rewrites as it runs (this session included), has a newer time.
+
+## What the checks found, and what was done
+
+Sixteen faults over the bar. The six of checks 1, 3 and 4 were fixed from tests that failed first, and so were the false reason on a seat and all of checks 7 and 8. The other four of check 6 failed in the reviewer's own runs [probe]; my tests for them were written with their fix.
+
+| Found by | Fault | What it does now |
+|---|---|---|
+| check 1 | **A paste into a long-running terminal could be sent by the board.** A terminal's history loses its beginning, and with it the harness's request for pastes in brackets | The host keeps the modes set in what the history has lost, and gives them first. A line end inside anything longer than a key is pasted text [test] |
+| check 3 | **A terminal shown afresh stopped showing its pane,** while keys still went into it. The window shows every terminal afresh when it fell behind; the old terminal's ending reached the host after the new one began, and ended the new one | Each showing has a number, counted over the whole host, and an ending ends only the showing it names. The window's own session code was run against a real host: it failed before, and passes [test] |
+| check 4 | **Removing a kept copy "anyway" went in a circle** when the worker had left the task's branch | The copy is the checkout git made for it, known by git's own name for it, on any branch or none [test] [live] |
+| check 4 | **The board could say "removed" of a copy that was still there** (moved with git), **or go on listing one that was gone** | "Removed" is said only once folder and checkout are seen to be gone. A moved copy is kept, with where it is, and stays on the board. A branch that stays is said, with the reason [test] [live] |
+| check 4 | **A worker stopped in the middle of its task and started again sat idle,** with no reason shown | Start writes it one line, so its new terminal is told to read and gets the task as it stands. The same state without a Stop shows on the seat [test] [live] |
+| check 4 | **A start that failed was reported as "started"** | The answer carries the reason, `cf4 seat start` fails, and the seat shows it [test] [live] |
+| check 6 | **A copy's folder moved with the file manager:** the board told git to let go of the checkout, and what was staged only there was gone | Git is never told to let go of a checkout whose folder is away. The copy is kept, and the answer names the two things you can tell git [test] |
+| check 6 | **A copy from before names were kept, moved with git, was forgotten** | Found by the task's branch when something has it checked out; otherwise the board says it cannot tell, lists what git has, and lets go only on your word [test] |
+| check 6 | **Git set to write its links relative** (`worktree.useRelativePaths`): an untouched copy was called moved at the first accept | Git's way back is read as git writes it [test] |
+| check 6 | **"Nothing was removed", while the task's branch was deleted** | The answer says the checkout was already gone and what became of the branch [test] |
+| check 6 | **A reason for a start that failed stayed on a seat** after its task was accepted | Cleared when the seat's task is accepted; shown only for a seat that has somewhere to be started [test] |
+| check 7 | **A copy that could not be seen or read** (permissions) was "not there" or "not a checkout", with advice to delete it | An error: the board says it cannot tell, and touches nothing [test] |
+| check 7 | **Another repository answered at the project's folder** (a submodule taken out of use): the copy was "not a checkout" | The repository that answers must be the one the copy says it belongs to [test] |
+| check 8 | **The task's branch could be deleted with work that was nowhere else:** "are its commits in the project" was asked by a name a tag could also have, against whatever the project had checked out | The branch by its exact name, against the project's own branch by name; a project on no branch is not judged against; what is deleted is the branch as it was judged; a branch checked out anywhere is never deleted [test] |
+| check 8 | **A copy with no name on record was taken for whatever had the task's branch checked out,** which could be the project itself; both commands the answer printed then failed | Nothing is guessed. The board says it cannot tell; on your word it lets go of its own row and of nothing else [test] |
+| check 8 | **With git's links relative and the folder of all copies away,** the copy was "moved" from one spelling of a missing place to another | Two spellings of one place are one place, the place being there or not [test] |
+
+Two more, found here and not by a reviewer:
+
+- **With the project's folder away, a real copy was called "not a checkout"** with advice to delete its folder. The second model that advises me pointed at it; the test failed; now an error [test].
+- **Shift+Enter sent the draft in Pi.** I had sent it as `ESC` then Enter, having seen that work in Codex only. Tried in each harness, Pi sends on it. A line feed is a new line in all six and sends nothing, so the window sends that [live].
+
+Smaller things done with them:
+
+- The way on to `--anyway` is offered only where it would remove the copy, in `cf4` and in the window; it was decided by a word in the answer's text [test] [live].
+- The task's branch goes with its commits only when it is what the copy had checked out, which is what you were shown; otherwise only when its commits are in the project's branch, judged by the board and not by what the branch follows [test].
+- A copy that is kept makes `cf4 copy remove` fail. The commands the answer prints can be pasted whatever a folder is called [test] [live].
+- A window and a host of different builds say so at hello; before, the window would have waited for ever with a blank terminal [test].
+- Under a terminal that is not running, the window says the board's own reason when there is one [test] [live].
+- Stop says when not everything its terminal started is seen to be gone. I found no way to make that happen; only the wording is tested [inf].
 
 ## What the window types, and why it took care
 
@@ -64,40 +108,59 @@ The board takes every byte the window sends into a terminal for your own typing:
 |---|---|---|
 | **A terminal answers its program's questions by itself** | Each time a terminal was shown, it would have "typed" answers to the old questions in its history, as you. Seen with all six harnesses' recorded output [test] | One place decides what leaves a terminal: your keys, your pastes, your mouse. Every answer is dropped; the host answers [test] |
 | **A harness asks its terminal to report focus and the pointer** | Moving the pointer over a terminal, or clicking another window, would have held that seat for ten seconds each time [test] | Focus, the pointer moving and the wheel are passed on and not counted as you. A click is counted: it can pick from a list [test] |
-| **A terminal's history loses its beginning** | Every harness asks once, at its start, for pastes in brackets. Shown a long-running terminal, the window would not have known, would have sent a pasted block as it was, and the board would have sent it on [probe] | The host keeps the modes that were set in what the history has lost, and gives them first [test] |
+| **A terminal's history loses its beginning** | Check 1's fault, above [probe] | The host keeps the modes that were set in what the history has lost, and gives them first [test] |
 | **A line end was read as Enter wherever it stood** | The same pasted block, whatever the window believed | Enter is a key, and a key is one write. A line end inside anything longer is pasted text [test] |
 | **The up arrow brings an earlier line back** | The board could not see that line, and could have typed behind it and sent it [inf] | After an up arrow there may be a draft, until Enter [test] |
+| **Shift+Enter is plain Enter to this terminal** | A new line meant for the draft would have sent it | It is sent as a line feed, one piece of your input. Each of the six harnesses takes that for a new line in its prompt and sends nothing (`live_newline_<harness>`) [live], and the board reads it as one [test] |
 
 ## What the host gained for it
 
 Each from a test that failed first.
 
-- One sending of a terminal's output for each client that shows it, ended when it stops showing it.
+- One sending of a terminal's output for each client that shows it, with a number, ended by that number.
 - One host for each home, whatever socket it is given.
 - Each change of a board announced with a number that counts up, so a window that fell behind knows.
 - A client is told when its host is gone.
 - **`cf4 seat stop <name>` and `cf4 seat start <name>`.** A stopped seat is not started for a message, says so, and stays stopped across a host restart.
-- **`cf4 copy remove <T-n> [--anyway]`.** The same look as at accept, with the reason and the files; with `--anyway` the copy goes with what it holds, but never while a program works in it.
+- **`cf4 copy remove <T-n> [--anyway]`.** The same look as at accept, with the reason and the files; with `--anyway` the copy goes with what it holds, but never while a program works in it, never a copy that was moved, and never when the board cannot tell.
+- **The store's layout is 5:** a seat can be stopped (4), and a copy is known by git's name for it (5). The protocol number is 2.
 
 ## The checks
 
 | Check | By | On | Verdict |
 |---|---|---|---|
-| 1 | Claude Opus 5.5 | what a terminal in the window sends and shows (`personsInput.ts`, `paneSession.ts`, the host's reading of keys) | Not ready: a paste after a history that lost its beginning would be sent by the board |
-| 2 | the same | the fix, and three smaller changes | Ready: nothing blocks. Three notes, below |
-| 3 | the same | the window's own code around that, the shell, and the host's side | not in yet (T-19) |
-| 4 | GPT-6.2 Astra | removing a kept copy, stopping a seat, the store's new layout | not in yet (T-18) |
+| 1 (T-16) | Claude Opus 5.5 | what a terminal in the window sends and shows (`personsInput.ts`, `paneSession.ts`, the host's reading of keys) | Not ready: a paste after a history that lost its beginning would be sent by the board |
+| 2 (T-17) | the same | the fix, and three smaller changes | Ready: nothing blocks. Three notes, below |
+| 3 (T-19) | the same | the window's own code around that, the shell, and the host's side | Not ready: a terminal shown afresh stops showing its pane [probe] |
+| 4 (T-18) | GPT-6.2 Astra | removing a kept copy, stopping a seat, the store's new layout | Not ready: four findings over the bar [probe]. The layout's upgrade and downgrade passed |
+| 5 (T-20) | Claude Opus 5.5 | the fix of check 3 | Ready: nothing blocks. Three notes, all three done |
+| 6 (T-21) | GPT-6.2 Astra | the fixes of check 4 | Not ready. The circle and the idle restart are fixed; five more found, in the table above [probe] |
+| 7 (T-22) | the same | "git could not be asked" is an error | Not ready: two more ways of not being able to look [probe] |
+| 8 (T-23) | the same | the fixes of check 6 | Not ready. Five of the seven confirmed, among them the folder moved by hand and the false reason on a seat; three more found [probe] |
+| 9 (T-24) | the same | the fixes of check 7 | not in yet |
+| 10 (T-25) | the same | the fixes of check 8 | not in yet |
+
+Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; then a tag of the branch's name and a project with no branch checked out. Nothing has been found twice. The rule the code now follows is one: what the board cannot tell, it says, and it touches nothing; and it deletes a branch only when it has itself seen that nothing in it would be lost.
 
 ## Not done
 
 - **How long a harness reports a question after its answer** is timed for Claude Code only (25 to 37 ms). Codex in this version asks only when its model wants out of its sandbox, which took more than a command to bring about; the test for it takes any harness's arguments and key (`live_timing_other_<harness>`).
 - **Started from Finder:** there is no app bundle yet, so the app itself could not be started that way. A host given Finder's bare `PATH` does not find the harnesses (see the table). It belongs with packaging.
-- **Removing a kept copy whose worker left the task's branch:** `--anyway` looks for the checkout on the task's branch at the copy's folder, finds none, and keeps the copy with a pointer to `git worktree list`. The copies reviewer is asked what it should go by (T-18).
+- **Left on the owner's list by the copies reviewer:**
+  - somebody removes the board's copy and makes a checkout of their own at the copy's folder; git gives it the same name, and `--anyway` would remove it. A mark of the board's own in git's folder for the checkout would tell them apart; the board writes nothing there today;
+  - a project's folder that has lost its own `.git`, with the copy's folder away as well: there is nothing to compare the answering repository with.
+- **Alt+Enter in Pi sends the draft** (Pi's own rule), and the board counts it as a new line: it then holds Pi's messages as "unsent text" until the next Enter there. It errs on the side of holding.
+- **The reason shown for a start that failed is git's own sentence,** and says nothing of what to do.
 - **A terminal shown for the first time at another size** than it was started at keeps its old drawing until the harness draws again.
 - **From check 2:**
   - a history cut inside the very sequence that asks for bracketed paste gives nothing first, until the terminal writes again (about 1 in 100, once in a terminal's life, and the line-end rule covers the board meanwhile);
   - a block pasted behind the board's own waiting line counts as the Enter for that line, and the line may be typed twice later;
   - the way out of the hold after an up arrow, Enter on an empty prompt, was tried in none of the six.
+- **From check 3:**
+  - Shift+Enter inside a harness's own question now sends a line feed where it sent Enter. What a question makes of that was tried in none of the six;
+  - while text is being composed (an input method), Shift+Enter's new line goes out before the composed text;
+  - a member's terminal that is only looked at is still told the size of its box, which changes the harness's size for anyone else showing it;
+  - the shell keeps one connection for every page. A second window would get the first one's terminals wrong; there is one window today.
 - **The screens themselves have no tests,** only the logic under them. I looked at them and clicked through them in a test browser, and looked at the app.
 - **Nothing was typed or clicked in the app's own view,** only looked at. Keys, pastes and clicks were tried in Chromium; the app uses Safari's engine.
 - **Not in the window:** adding a project or a seat, and `cf4 say` (the Chief's terminal is where you talk to it).
