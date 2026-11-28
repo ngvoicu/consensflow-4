@@ -564,9 +564,11 @@ impl WorktreeManager {
     /// known by git's own name for it; not whatever stands at its folder, and not whatever
     /// has its branch checked out.
     ///
-    /// An error when git cannot be asked: the project's folder away, a repository that
-    /// cannot be read. Nothing is concluded from that. "Git has no such checkout" is said
-    /// only when git answered, and only of a copy whose name is known.
+    /// An error whenever it cannot be told: the project's folder away, a copy that cannot
+    /// be seen or read, a repository that is not the copy's answering at the project's
+    /// folder, a record of git's that does not say where the checkout is. Nothing is
+    /// concluded from any of that. "Git has no such checkout" is said only when git
+    /// answered, for the copy's own repository, about a copy whose name is known.
     fn whereabouts(
         project_dir: &Path,
         record: &WorktreeRecord,
@@ -577,16 +579,40 @@ impl WorktreeManager {
         let at_the_folder = registered
             .iter()
             .any(|made| git::same_place(Path::new(&made.at), copy_path));
-        let there = copy_path.exists();
+        // "Cannot be seen" is an error, not "is not there".
+        let there = copy_path.try_exists()?;
+        // What the folder says of itself, when it is there and is a linked checkout.
+        let own = if there {
+            git::linked_checkout(copy_path)?
+        } else {
+            None
+        };
+        if let Some(own) = &own {
+            // Git answers at the project's folder for whatever repository that folder is
+            // in. It must be the one the copy belongs to: a project that has lost its own
+            // `.git` is answered for by the repository around it.
+            let asked = git::common_dir(project_dir)?;
+            if !git::same_place(&asked, &own.common_dir) {
+                return Err(WorktreeError::Git {
+                    cmd: format!("git -C {} worktree list", project_dir.display()),
+                    stderr: format!(
+                        "git answers there for the repository at {}, and the copy belongs to \
+                         the one at {}",
+                        asked.display(),
+                        own.common_dir.display()
+                    ),
+                });
+            }
+        }
         // For a copy made before names were kept: the name the folder itself gives.
         let name = record
             .git_name
             .clone()
-            .or_else(|| git::worktree_name(copy_path));
+            .or_else(|| own.as_ref().map(|own| own.name.clone()));
         let Some(name) = name else {
             // No name on record, and the folder gives none: it is away, or is no checkout.
             return Ok(if there {
-                Whereabouts::Gone
+                Whereabouts::NotTheCopy
             } else if at_the_folder {
                 Whereabouts::FolderAway
             } else if let Some(on_its_branch) = registered
@@ -609,15 +635,16 @@ impl WorktreeManager {
             Some(at) if git::same_place(&at, copy_path) => {
                 if !there {
                     Whereabouts::FolderAway
-                } else if git::worktree_name(copy_path).as_deref() == Some(&name) {
+                } else if own.is_some_and(|own| own.name == name) {
                     Whereabouts::Here
                 } else {
                     // The folder says itself which checkout it is: a folder somebody put in
                     // the copy's place is not the copy.
-                    Whereabouts::Gone
+                    Whereabouts::NotTheCopy
                 }
             }
             Some(at) => Whereabouts::Moved(at),
+            None if there => Whereabouts::NotTheCopy,
             None => Whereabouts::Gone,
         })
     }
@@ -633,7 +660,6 @@ impl WorktreeManager {
         record: &WorktreeRecord,
         the_persons_word: bool,
     ) -> Result<Option<RemoveOutcome>, WorktreeError> {
-        let copy_path = Path::new(&record.path);
         let kept = |explanation: String, anyway_removes: bool| {
             Some(RemoveOutcome::Kept {
                 explanation,
@@ -675,7 +701,7 @@ impl WorktreeManager {
                 ),
                 false,
             ),
-            Whereabouts::Gone if copy_path.exists() => kept(
+            Whereabouts::NotTheCopy => kept(
                 format!(
                     "what is at {} is not a checkout git has for this task any more, and the \
                      board does not delete a folder it cannot tell is the copy. Remove the \
@@ -708,7 +734,11 @@ impl WorktreeManager {
     /// to be gone, folder and checkout.
     fn seen_gone(project_dir: &Path, record: &WorktreeRecord) -> Result<(), WorktreeError> {
         let copy_path = Path::new(&record.path);
-        if copy_path.exists() || git::worktree_registered(project_dir, copy_path) {
+        // Looked at, not assumed: a look that fails is an error, not "gone".
+        let still_listed = git::worktrees_registered(project_dir)?
+            .iter()
+            .any(|made| git::same_place(Path::new(&made.at), copy_path));
+        if copy_path.try_exists()? || still_listed {
             return Err(WorktreeError::Git {
                 cmd: format!("git worktree remove {}", record.path),
                 stderr: "git ended well, and the copy is still there".to_owned(),
@@ -870,7 +900,10 @@ enum Whereabouts {
     FolderAway,
     /// Git has it somewhere else: it was moved.
     Moved(PathBuf),
-    /// Git has no such checkout.
+    /// Something is at the copy's folder, and it is not the copy: not a linked checkout, or
+    /// another one.
+    NotTheCopy,
+    /// Git has no such checkout, and nothing is at the copy's folder.
     Gone,
     /// A copy with no name on record, and nothing at its folder: removed or moved, and
     /// nothing says which. With it, the checkouts git has besides the project's own.
@@ -2988,6 +3021,85 @@ mod tests {
         let (_, files, anyway_removes) = kept(mgr.remove_copy(&repo, &rec).unwrap());
         assert_eq!(files, ["kept.tmp"]);
         assert!(anyway_removes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_cannot_be_looked_into_is_not_judged() {
+        use std::os::unix::fs::PermissionsExt;
+        // The project can be read; the copy cannot (permissions, an access list). "Cannot be
+        // seen" is not "is not there", and "cannot be read" is not "is not a checkout".
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+        let copy = Path::new(&rec.path);
+        merged(&mgr, &repo, &rec);
+        let closed = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // The folder the copy is in may not be searched.
+        let parent = copy.parent().unwrap();
+        closed(parent, 0o000);
+        let asked = [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)];
+        closed(parent, 0o755);
+        for asked in asked {
+            assert!(asked.is_err(), "judged a copy that could not be seen: {asked:?}");
+        }
+        assert!(git::worktree_registered(&repo, copy), "git was told to let go of it");
+
+        // The copy's own word on which checkout it is may not be read.
+        closed(&copy.join(".git"), 0o000);
+        let asked = [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)];
+        closed(&copy.join(".git"), 0o644);
+        for asked in asked {
+            assert!(asked.is_err(), "judged a copy that could not be read: {asked:?}");
+        }
+        assert!(copy.join("kept.tmp").exists());
+
+        // Readable again, it is judged as before.
+        let (_, files, _) = kept(mgr.remove_copy(&repo, &rec).unwrap());
+        assert_eq!(files, ["kept.tmp"]);
+    }
+
+    #[test]
+    fn a_copy_is_not_judged_by_another_repository_that_answers_at_the_projects_folder() {
+        // The project's folder sits inside another repository and has lost its own `.git`
+        // (a submodule that was taken out of use). Git, asked there, answers for the outer
+        // repository, which knows nothing of the copy.
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        fs::create_dir_all(&outer).unwrap();
+        init_repo(&outer);
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(&outer);
+        let copy = Path::new(&rec.path);
+        merged(&mgr, &repo, &rec);
+        fs::rename(repo.join(".git"), repo.join(".git-away")).unwrap();
+
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            assert!(asked.is_err(), "judged by a repository that is not the copy's: {asked:?}");
+        }
+        assert!(copy.join("kept.tmp").exists());
+    }
+
+    #[test]
+    fn a_copy_whose_record_in_git_is_incomplete_is_not_judged() {
+        // Git's folder for the checkout is there, with its index; the file that says where
+        // the checkout is has gone. That is not "git has no such checkout".
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+        let copy = Path::new(&rec.path);
+        merged(&mgr, &repo, &rec);
+        fs::remove_file(repo.join(".git/worktrees/T-100/gitdir")).unwrap();
+
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            assert!(asked.is_err(), "judged from an incomplete record: {asked:?}");
+        }
+        let away = tmp.path().join("copy-away");
+        fs::rename(copy, &away).unwrap();
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            assert!(asked.is_err(), "judged from an incomplete record: {asked:?}");
+        }
+        assert!(repo.join(".git/worktrees/T-100/index").exists());
     }
 
     #[test]

@@ -401,16 +401,65 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
     a == b || resolved(a) == resolved(b)
 }
 
-/// Git's own name for a linked checkout: the name of its folder under the repository's
-/// `worktrees`. Git gives it when the checkout is made and keeps it when the checkout is
-/// moved. Nothing for a folder that is no linked checkout.
+/// What a linked checkout's folder says of itself: git's own name for the checkout (the name
+/// of git's folder for it under the repository's `worktrees`, given when the checkout is
+/// made and kept when it is moved), and the repository it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Linked {
+    pub name: String,
+    pub common_dir: std::path::PathBuf,
+}
+
+/// Reads what a folder says of itself, from its own `.git` file. Nothing when the folder is
+/// no linked checkout: it has no `.git`, or is a repository of its own. An error when that
+/// cannot be read: "cannot be read" is not "is not a checkout".
+pub fn linked_checkout(checkout_dir: &Path) -> Result<Option<Linked>, WorktreeError> {
+    let dot_git = checkout_dir.join(".git");
+    let kind = match std::fs::symlink_metadata(&dot_git) {
+        Ok(kind) => kind,
+        Err(none) if none.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(why) => return Err(why.into()),
+    };
+    if !kind.is_file() {
+        return Ok(None);
+    }
+    let said = std::fs::read_to_string(&dot_git)?;
+    let Some(way) = said.trim().strip_prefix("gitdir:") else {
+        return Ok(None);
+    };
+    let own = Path::new(way.trim());
+    let own = if own.is_absolute() {
+        own.to_path_buf()
+    } else {
+        checkout_dir.join(own)
+    };
+    let name = own.file_name().and_then(|name| name.to_str());
+    let worktrees = own.parent();
+    let common = worktrees.and_then(Path::parent);
+    Ok(match (name, worktrees.and_then(Path::file_name), common) {
+        (Some(name), Some(under), Some(common)) if under == "worktrees" => Some(Linked {
+            name: name.to_owned(),
+            common_dir: common.to_path_buf(),
+        }),
+        _ => None,
+    })
+}
+
+/// Git's own name for a checkout that was just made; nothing when it cannot be told.
 pub fn worktree_name(checkout_dir: &Path) -> Option<String> {
-    let said = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"]).ok()?;
-    let own = Path::new(said.trim());
-    let linked = own.parent()?.file_name()? == "worktrees";
-    linked
-        .then(|| own.file_name()?.to_str().map(str::to_owned))
+    linked_checkout(checkout_dir)
+        .ok()
         .flatten()
+        .map(|linked| linked.name)
+}
+
+/// The repository that answers at a folder: where git keeps what all its checkouts share.
+pub fn common_dir(repo_dir: &Path) -> Result<std::path::PathBuf, WorktreeError> {
+    let said = run_git_text(
+        repo_dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    Ok(std::path::PathBuf::from(said.trim()))
 }
 
 /// Where the checkout git knows by this name is now, its folder being there or not; nothing
@@ -418,8 +467,9 @@ pub fn worktree_name(checkout_dir: &Path) -> Option<String> {
 /// way back to the checkout's own `.git` (gitrepository-layout, `worktrees/<id>/gitdir`).
 ///
 /// An error when git could not be asked (the repository's folder is away, or cannot be
-/// read): that is not the same as git having no such checkout, and nothing may be concluded
-/// from it.
+/// read), or when git's folder for the checkout is there and does not say where the
+/// checkout is: neither is the same as git having no such checkout, and nothing may be
+/// concluded from them.
 pub fn worktree_named(
     repo_dir: &Path,
     name: &str,
@@ -429,29 +479,37 @@ pub fn worktree_named(
             "{name:?} is not a name git gives a checkout"
         )));
     }
-    let common = run_git_text(
-        repo_dir,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let kept = Path::new(common.trim())
-        .join("worktrees")
-        .join(name)
-        .join("gitdir");
-    match std::fs::read_to_string(&kept) {
-        Ok(back) => {
-            // The whole path, or (`worktree.useRelativePaths`) the way from git's own
-            // folder for the checkout.
-            let back = Path::new(back.trim());
-            let back = if back.is_absolute() {
-                back.to_path_buf()
+    let own = common_dir(repo_dir)?.join("worktrees").join(name);
+    let kept = own.join("gitdir");
+    let incomplete = || WorktreeError::Git {
+        cmd: format!("reading {}", kept.display()),
+        stderr: "git's record of the checkout is there and does not say where the checkout is"
+            .to_owned(),
+    };
+    let back = match std::fs::read_to_string(&kept) {
+        Ok(back) => back,
+        Err(none) if none.kind() == std::io::ErrorKind::NotFound => {
+            // No such name at all, or a record with its way back missing.
+            return if own.try_exists()? {
+                Err(incomplete())
             } else {
-                kept.parent().map_or_else(|| back.to_path_buf(), |own| own.join(back))
+                Ok(None)
             };
-            Ok(back.parent().map(Path::to_path_buf))
         }
-        Err(none) if none.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(why) => Err(why.into()),
+        Err(why) => return Err(why.into()),
+    };
+    // The whole path, or (`worktree.useRelativePaths`) the way from git's own folder for the
+    // checkout.
+    let back = Path::new(back.trim());
+    if back.as_os_str().is_empty() {
+        return Err(incomplete());
     }
+    let back = if back.is_absolute() {
+        back.to_path_buf()
+    } else {
+        own.join(back)
+    };
+    Ok(back.parent().map(Path::to_path_buf))
 }
 
 /// Whether the repository has a branch of this name.
