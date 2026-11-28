@@ -10,6 +10,9 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Plugin } from "vite";
 
+// The host's protocol as these pages speak it (cf-proto, PROTOCOL_VERSION).
+const PROTOCOL = 2;
+
 // A frame on the host's socket: one line of JSON, with the request, the answer or the event
 // laid flat beside what kind of frame it is.
 type Frame = { frame: "request" | "response" | "event"; id?: number } & Record<string, unknown>;
@@ -38,7 +41,15 @@ class HostSocket {
       });
       socket.once("connect", () => {
         this.socket = socket;
-        void this.request({ op: "hello", protocol_version: 1, client_name: "the dev bridge" }).then(() => ready());
+        void this.request({ op: "hello", protocol_version: PROTOCOL, client_name: "the dev bridge" }).then((answer) => {
+          const said = answer as { kind?: string; message?: string };
+          // A host of another protocol says so here, and that is the reason to show.
+          if (said.kind === "error") {
+            refused(new Error(said.message ?? "the host refused the hello"));
+          } else {
+            ready();
+          }
+        });
       });
       socket.on("data", (chunk: string) => {
         this.buffered += chunk;
@@ -93,7 +104,7 @@ class HostSocket {
     this.socket?.destroy();
     this.socket = null;
     await this.open();
-    return { kind: "hello", protocol_version: 1, host_version: "through the dev bridge", host_pid: 0 };
+    return { kind: "hello", protocol_version: PROTOCOL, host_version: "through the dev bridge", host_pid: 0 };
   }
 
   onEvent(listener: (event: unknown) => void): () => void {

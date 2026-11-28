@@ -188,6 +188,24 @@ describe("a pane shown afresh", () => {
     expect(host.listening()).toBe(0);
   });
 
+  it("is not left deaf by the answer to an asking that went before it", async () => {
+    // Shown, ended before the history came, and shown again: the first asking's answer, an
+    // error, arrives while the second waits. It is not the second's to act on.
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const first = session.attach();
+    await session.detach();
+    const second = session.attach();
+    await settle();
+    host.answer({ kind: "error", code: "refused", message: "not now" }, "paneAttach");
+    await first.catch(() => undefined);
+    host.answer(attachedWith("history", 5, 2), "paneAttach");
+    await second;
+    host.say(output(6, "six"));
+    expect(screen.log).toEqual(["history", "six"]);
+  });
+
   it("shows nothing more once its ending has begun", async () => {
     const { host, screen, session } = await attached();
     session.typed(text("a"));

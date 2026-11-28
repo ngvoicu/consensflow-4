@@ -5,7 +5,11 @@ use crate::board::{BoardCall, BoardReply};
 use crate::lease::DesktopLeaseSnapshot;
 use crate::osc7501::Osc7501Record;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+// Raised whenever an answer gains something a client must have: a client from before would
+// wait for ever for an answer it cannot read, and at hello it is told the reason instead.
+// 2: a showing of a pane has a number; the outcomes of removing a copy and of starting and
+// stopping a seat.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

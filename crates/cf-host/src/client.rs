@@ -162,7 +162,23 @@ mod tests {
         // Client A spawns a long-lived interactive shell that emits lines continuously
         // and echoes back anything typed to stdin.
         let (client_a, hello_a) = HostClient::connect(&sock, "client-a").await.unwrap();
-        assert!(matches!(hello_a, HostResponse::Hello { protocol_version: 1, .. }));
+        assert!(matches!(
+            hello_a,
+            HostResponse::Hello { protocol_version: PROTOCOL_VERSION, .. }
+        ));
+        // A client from before the answers changed says the older number, and is told so:
+        // it would wait for ever for an answer it cannot read.
+        let older = client_a
+            .request(HostRequest::Hello {
+                protocol_version: 1,
+                client_name: "a window from before".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(&older, HostResponse::Error { message, .. } if message == "expected protocol 2, got 1"),
+            "{older:?}"
+        );
 
         let pane_id = match client_a
             .request(HostRequest::PaneSpawn {

@@ -1,7 +1,9 @@
 // The window's own session code against a real host, with a shell for a pane: no harness
 // and no model. It runs only when it is told where a built host is:
 //
-//   cargo build -p cf-host && CF4_HOST_BIN=$PWD/target/debug/cf-host pnpm -C apps/ui test againstAHost
+//   cargo build -p cf-host -p cf4 && CF4_HOST_BIN=$PWD/target/debug/cf-host pnpm -C apps/ui test againstAHost
+//
+// (The host wants `cf4` beside it, so both are built.)
 //
 // The other tests of a session speak to a stand-in that keeps the host's rules as this
 // package understands them. This one is there for the rules themselves.
@@ -56,7 +58,8 @@ class Connection implements Bridge {
       one.once("error", refused);
     });
     const connection = new Connection(socket);
-    await connection.request({ op: "hello", protocol_version: 1, client_name: "the window's tests" });
+    const hello = await connection.request({ op: "hello", protocol_version: 2, client_name: "the window's tests" });
+    if (hello.kind !== "hello") throw new Error(`the host refused the hello: ${JSON.stringify(hello)}`);
     connection.wire = [];
     return connection;
   }
@@ -109,9 +112,17 @@ describe.skipIf(HOST_BIN === "")("a session of the window's, against a real host
     socket = join(dir, "host.sock");
     host = spawn(HOST_BIN, ["--socket", socket], {
       env: { ...process.env, CONSENSFLOW4_HOME: join(dir, "home") },
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
     });
-    expect(await until(() => existsSync(socket), 10_000)).toBe(true);
+    // A host that will not start says why, and that is what the test fails with.
+    let said = "";
+    let ended: number | null = null;
+    host.stderr?.on("data", (chunk: Buffer) => (said += chunk.toString()));
+    host.once("exit", (code) => (ended = code ?? -1));
+    const up = await until(() => existsSync(socket) || ended !== null, 10_000);
+    if (!up || !existsSync(socket)) {
+      throw new Error(`the host at ${HOST_BIN} did not start: ${said.trim() || "it said nothing"}`);
+    }
   });
 
   afterAll(() => {

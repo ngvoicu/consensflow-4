@@ -99,8 +99,11 @@ export class PaneSession {
       throw error;
     }
     if (reply.kind !== "paneAttached") {
-      this.stopListening?.();
-      this.stopListening = null;
+      // Only when this asking is still the one that counts: a later one listens by now.
+      if (asking === this.askings) {
+        this.stopListening?.();
+        this.stopListening = null;
+      }
       throw new Error(reply.kind === "error" ? reply.message : `the host answered ${reply.kind}`);
     }
     if (this.ending !== null || asking !== this.askings) {
