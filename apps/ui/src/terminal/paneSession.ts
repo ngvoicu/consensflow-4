@@ -65,6 +65,10 @@ export class PaneSession {
   async attach(): Promise<PaneSummary> {
     // Listening begins before the question is asked: what the pane writes while the
     // history is on its way must not be lost, and may arrive before the history does.
+    // Shown afresh: nothing of an earlier showing counts.
+    this.shownUpTo = null;
+    this.early = [];
+    this.stopListening?.();
     this.stopListening = this.bridge.onEvent((event) => this.heard(event));
     let reply;
     try {

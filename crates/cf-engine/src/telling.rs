@@ -636,7 +636,8 @@ mod tests {
         // settings) and looks away. The screen it opened reports nothing, and a line typed
         // there, with its Enter, would pick whatever the list offers.
         let mut t = idle(TYPED);
-        t.keys(5000, b"/resume\r");
+        t.keys(5000, b"/resume");
+        t.keys(5000, b"\r");
         let later = 5000 + PERSON_QUIET_MS;
         assert_eq!(t.next(later, Some(1), false), Step::Nothing);
         assert_eq!(t.held(later, Some(1)), Some(Hold::ScreenOpen));
@@ -655,14 +656,16 @@ mod tests {
 
         // A command that starts a turn has opened no screen: the turn says so.
         let mut t = idle(TYPED);
-        t.keys(5000, b"/compact\r");
+        t.keys(5000, b"/compact");
+        t.keys(5000, b"\r");
         t.status(5100, Some(Working));
         t.status(9000, Some(Done));
         assert_eq!(t.next(5000 + PERSON_QUIET_MS, Some(1), false), Step::TypeLine { upto: 1 });
 
         // An ordinary message is not a command, whatever is inside it.
         let mut t = idle(TYPED);
-        t.keys(5000, b"see src/main.rs\r");
+        t.keys(5000, b"see src/main.rs");
+        t.keys(5000, b"\r");
         assert_eq!(t.next(5000 + PERSON_QUIET_MS, Some(1), false), Step::TypeLine { upto: 1 });
     }
 
@@ -1021,6 +1024,17 @@ mod tests {
                 String::from_utf8_lossy(reply)
             );
         }
+    }
+
+    #[test]
+    fn a_block_pasted_without_brackets_is_a_draft_and_is_never_sent_by_the_board() {
+        // A terminal that had not learnt the harness wants pastes in brackets sends a pasted
+        // block as it is, its lines ended by line ends. Those are not Enter.
+        let mut t = idle(TYPED);
+        t.keys(1000, b"error: build failed\rat src/main.rs:12\r");
+        let later = 1000 + PERSON_QUIET_MS + 1;
+        assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput));
+        assert_eq!(t.next(later, Some(1), false), Step::Nothing, "the board would send the paste");
     }
 
     #[test]

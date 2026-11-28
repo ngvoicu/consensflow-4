@@ -1,3 +1,4 @@
+pub mod modes;
 pub mod pty;
 pub mod ring;
 pub mod terminal_queries;
