@@ -10,6 +10,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1131,7 +1132,8 @@ fn time_a_question(scene: &Scene, once_only: impl Fn(&str) -> Option<String>) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    println!("reports after the answer, in milliseconds: {seen:?}");
+    // Said to whoever runs the test with `--nocapture`.
+    let _ = writeln!(std::io::stdout(), "reports after the answer, in milliseconds: {seen:?}");
     let left = seen
         .iter()
         .find(|(_, state)| *state != Some(ProgramState::Blocked))
