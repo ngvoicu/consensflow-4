@@ -469,6 +469,34 @@ impl BoardRuntime {
                     seat: self.seat_view(&seat)?,
                 })
             }
+            BoardCall::CopyRemove { task_id, anyway } => {
+                let (task, copy) =
+                    board.may_remove_copy(caller, project, Self::task_id(&task_id)?)?;
+                let worktrees = self.worktrees(project);
+                let project_dir = Path::new(&project.dir);
+                let outcome = if anyway {
+                    worktrees.remove_copy_anyway(project_dir, &copy)
+                } else {
+                    worktrees.remove_copy(project_dir, &copy)
+                }
+                .map_err(|e| {
+                    refused(format!(
+                        "{}'s copy could not be removed: {e}",
+                        cf_proto::board::task_label(task.id)
+                    ))
+                })?;
+                let task = if matches!(outcome, cf_proto::RemoveOutcome::Removed) {
+                    let task = board.copy_removed(task.id)?;
+                    self.touched(project);
+                    task
+                } else {
+                    task
+                };
+                Ok(BoardReply::CopyRemoved {
+                    outcome,
+                    task: board.task_view(&task)?,
+                })
+            }
             BoardCall::Show => Ok(BoardReply::Board {
                 board: self.view(project)?,
             }),

@@ -31,6 +31,7 @@ You only, from a terminal of your own
   cf4 project list
   cf4 seat add <name> --harness <harness> [--role chief|worker] [--model <model>]
                [-- <your own arguments for the harness>]
+  cf4 copy remove <T-n> [--anyway]    remove the copy the board kept when a task was accepted
   cf4 seat stop <name>                end a seat's terminal; it is not started again by itself
   cf4 seat start <name>               let it be started again, and start it now if it has work
 
@@ -170,6 +171,13 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["seat", "start"] => Command::Call(BoardCall::SeatStart {
             name: one(&words, 2, "the seat's name")?.to_owned(),
         }),
+        ["copy", "remove"] => {
+            let anyway = switch(&mut words, "--anyway");
+            Command::Call(BoardCall::CopyRemove {
+                task_id: one(&words, 2, "the task, as T-<n>")?.to_owned(),
+                anyway,
+            })
+        }
         ["task", "new"] => {
             let brief = option(&mut words, "--brief")?.unwrap_or_default();
             let assignee = option(&mut words, "--to")?;

@@ -156,6 +156,13 @@ pub enum BoardCall {
         name: String,
     },
     Show,
+    /// Removes the copy the board kept when a task was accepted. Without `anyway` the same
+    /// look is taken as at accept, and the answer says why it is kept; with it the copy goes
+    /// whatever it holds, but never while a program works in it. The person's alone.
+    CopyRemove {
+        task_id: String,
+        anyway: bool,
+    },
     Say {
         to: String,
         body: String,
@@ -215,6 +222,11 @@ pub enum BoardReply {
     },
     SeatStarted {
         seat: SeatView,
+    },
+    /// What became of a kept copy the person asked to have removed.
+    CopyRemoved {
+        outcome: RemoveOutcome,
+        task: TaskView,
     },
     Board {
         board: BoardView,

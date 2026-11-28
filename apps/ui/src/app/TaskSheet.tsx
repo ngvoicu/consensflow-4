@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
+import type { RemoveOutcome } from "../bindings/RemoveOutcome";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
@@ -27,6 +28,20 @@ export function TaskSheet({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
+  // What the board said when asked to remove this task's kept copy.
+  const [kept, setKept] = useState<Extract<RemoveOutcome, { reason: "kept" }> | null>(null);
+  const removeCopy = (anyway: boolean) =>
+    run({ call: "copyRemove", task_id: task.id, anyway }, (reply) => {
+      if (reply.reply !== "copyRemoved") {
+        return;
+      }
+      if (reply.outcome.reason === "kept") {
+        setKept(reply.outcome);
+      } else {
+        setKept(null);
+        setSaid([`${task.id}'s copy is removed.`]);
+      }
+    });
   const workers = board.seats.filter((seat) => seat.role === "worker");
   const [seat, setSeat] = useState(workers[0]?.name ?? "");
 
@@ -133,6 +148,37 @@ export function TaskSheet({
                 <Button disabled={busy || note.trim() === ""} onClick={() => void run({ call: "taskRework", task_id: task.id, note: note.trim() }, () => setNote(""))}>
                   Send it back
                 </Button>
+              </div>
+            </section>
+          ) : null}
+
+          {task.state === "finished" && task.copy ? (
+            <section className="flex flex-col gap-2 rounded-md border border-warn/40 bg-warn/5 p-3">
+              <div className="text-sm text-soft">
+                Its copy was kept when it was accepted: something in it exists nowhere else.
+                <div className="mt-1 font-mono text-xs text-muted">{task.copy.path}</div>
+              </div>
+              {kept ? (
+                <div className="text-sm text-warn">
+                  Kept: {kept.explanation}.
+                  {kept.blocking_paths.length > 0 ? (
+                    <ul className="mt-1 font-mono text-xs text-soft">
+                      {kept.blocking_paths.map((path) => (
+                        <li key={path}>{path}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              ) : null}
+              <div className="flex items-center gap-2">
+                <Button disabled={busy} onClick={() => void removeCopy(false)}>
+                  {kept ? "Look again" : "Remove it if nothing would be lost"}
+                </Button>
+                {kept && !kept.explanation.includes("program") ? (
+                  <Button kind="danger" disabled={busy} onClick={() => void removeCopy(true)} title="The copy goes with everything named above">
+                    Remove it with what it holds
+                  </Button>
+                ) : null}
               </div>
             </section>
           ) : null}

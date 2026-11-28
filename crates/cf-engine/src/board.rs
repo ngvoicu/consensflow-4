@@ -670,6 +670,35 @@ impl Board {
         Ok((task, copy))
     }
 
+    /// The kept copy the person asks to have removed, and whether they may: theirs alone to
+    /// ask, and only for a task that is finished. A task that is not accepted yet still
+    /// needs its copy.
+    pub fn may_remove_copy(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+    ) -> Result<(Task, WorktreeRecord), BoardError> {
+        Self::person_only(caller, "remove a task's copy")?;
+        let task = self.task_in(project, task_id)?;
+        if task.state != TaskState::Finished {
+            return refused(format!(
+                "{} is not finished: its copy holds work that is not in the project yet",
+                task_label(task.id)
+            ));
+        }
+        let copy = self.ledger.copy_of(task.id)?.ok_or_else(|| {
+            BoardError::NotFound(format!("{} has no copy left to remove", task_label(task.id)))
+        })?;
+        Ok((task, copy))
+    }
+
+    /// Records that a finished task's kept copy is gone.
+    pub fn copy_removed(&self, task_id: i64) -> Result<Task, BoardError> {
+        self.ledger.copy_remove(task_id)?;
+        self.reread(task_id)
+    }
+
     /// Records that a task's work was merged. `copy_removed` says whether its copy is gone.
     pub fn accepted(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.

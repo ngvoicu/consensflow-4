@@ -1494,6 +1494,29 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     assert_eq!(std::fs::read_to_string(copy.join("late.txt")).unwrap_or_default(), "saved\n");
     assert!(merged.contains("Its copy was kept"), "{merged}");
     assert!(merged.contains("late.txt"), "{merged}");
+
+    // The person asks for the kept copy to be removed. The same look gives the same answer:
+    // it is kept, with the reason, the file, and how to remove it all the same.
+    let kept = scene.cf4(&["copy", "remove", "T-1"]);
+    assert!(kept.contains("T-1's copy is kept"), "{kept}");
+    assert!(kept.contains("late.txt"), "{kept}");
+    assert!(kept.contains("cf4 copy remove T-1 --anyway"), "{kept}");
+    assert!(copy.exists());
+    assert!(scene.board().tasks[0].copy.is_some());
+
+    // On their word, having been shown what is in it, it goes: folder, branch and record.
+    let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
+    assert!(gone.contains("T-1's copy is removed"), "{gone}");
+    assert!(!copy.exists());
+    assert!(scene.board().tasks[0].copy.is_none());
+    assert_eq!(git(&scene.project, &["branch", "--list", "cf4/T-1"]), "");
+    // What was merged is untouched.
+    assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
+
+    // Nothing is left to remove.
+    let (ok, _, why) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+    assert!(!ok);
+    assert!(why.contains("T-1 has no copy"), "{why}");
 }
 
 #[test]

@@ -8,7 +8,7 @@ import type { SeatView } from "./SeatView";
 import type { TaskView } from "./TaskView";
 import type { WorktreeDiff } from "./WorktreeDiff";
 
-export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "seat", seat: SeatView, } | { "reply": "seatStopped", seat: SeatView, } | { "reply": "seatStarted", seat: SeatView, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "inbox", messages: Array<MessageView>, 
+export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "seat", seat: SeatView, } | { "reply": "seatStopped", seat: SeatView, } | { "reply": "seatStarted", seat: SeatView, } | { "reply": "copyRemoved", outcome: RemoveOutcome, task: TaskView, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "inbox", messages: Array<MessageView>, 
 /**
  * The seat's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.

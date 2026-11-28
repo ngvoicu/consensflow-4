@@ -532,6 +532,74 @@ impl WorktreeManager {
         self.discard_leftovers(project_dir, record);
     }
 
+    /// Why a copy is kept when a program has its working folder inside it, or when that
+    /// cannot be told; nothing when nobody works in it.
+    fn kept_for_whoever_works_in(copy_path: &Path) -> Option<RemoveOutcome> {
+        match cf_process::tree::working_in(copy_path) {
+            Some(nobody) if nobody.is_empty() => None,
+            Some(pids) => {
+                let named: Vec<String> = pids.iter().map(u32::to_string).collect();
+                Some(RemoveOutcome::Kept {
+                    explanation: format!(
+                        "a program is still working in it (process {})",
+                        named.join(", ")
+                    ),
+                    blocking_paths: Vec::new(),
+                })
+            }
+            None => Some(RemoveOutcome::Kept {
+                explanation: "it could not be told whether a program is still working in it"
+                    .to_owned(),
+                blocking_paths: Vec::new(),
+            }),
+        }
+    }
+
+    /// Takes a copy away on the person's word, whatever it holds that exists nowhere else:
+    /// work that is in no commit of the project's, files of the worker's own, lent files it
+    /// changed. They were shown the reason and the files first ([`remove_copy`]). One thing
+    /// their word does not cover: a program that works in the copy does not have its folder
+    /// taken from under it.
+    ///
+    /// [`remove_copy`]: Self::remove_copy
+    pub fn remove_copy_anyway(
+        &self,
+        project_dir: &Path,
+        record: &WorktreeRecord,
+    ) -> Result<RemoveOutcome, WorktreeError> {
+        let copy_path = Path::new(&record.path);
+        if copy_path.exists() {
+            if let Some(kept) = Self::kept_for_whoever_works_in(copy_path) {
+                return Ok(kept);
+            }
+            // Only the copy itself: what git has on the copy's branch at the copy's folder.
+            let ours = git::worktrees_registered(project_dir)?.into_iter().find(|made| {
+                made.branch.as_deref() == Some(record.branch.as_str())
+                    && git::same_place(Path::new(&made.at), copy_path)
+            });
+            match ours {
+                Some(ours) => {
+                    let _ = carry::remove_carried_paths(copy_path, &record.carried_paths);
+                    git::run_git(project_dir, &["worktree", "remove", "--force", &ours.at])?;
+                }
+                None => {
+                    return Ok(RemoveOutcome::Kept {
+                        explanation: "git has no checkout on this task's branch at that folder; \
+                                      see `git worktree list`"
+                            .to_owned(),
+                        blocking_paths: Vec::new(),
+                    });
+                }
+            }
+        }
+        let _ = fs::remove_file(excludes_path(&record.path));
+        let _ = fs::remove_file(git_config_path(&record.path));
+        if git::branch_exists(project_dir, &record.branch) {
+            git::run_git(project_dir, &["branch", "-D", &record.branch])?;
+        }
+        Ok(RemoveOutcome::Removed)
+    }
+
     pub fn remove_copy(
         &self,
         project_dir: &Path,
@@ -549,25 +617,8 @@ impl WorktreeManager {
         // and what they wrote is seen by everything that is looked at below. Looked at the
         // other way round, a save that lands after the files were compared and before its
         // program is gone would go with the copy.
-        match cf_process::tree::working_in(copy_path) {
-            Some(nobody) if nobody.is_empty() => {}
-            Some(pids) => {
-                let named: Vec<String> = pids.iter().map(u32::to_string).collect();
-                return Ok(RemoveOutcome::Kept {
-                    explanation: format!(
-                        "a program is still working in it (process {})",
-                        named.join(", ")
-                    ),
-                    blocking_paths: Vec::new(),
-                });
-            }
-            None => {
-                return Ok(RemoveOutcome::Kept {
-                    explanation: "it could not be told whether a program is still working in it"
-                        .to_owned(),
-                    blocking_paths: Vec::new(),
-                });
-            }
+        if let Some(kept) = Self::kept_for_whoever_works_in(copy_path) {
+            return Ok(kept);
         }
 
         // What the copy has checked out now, on whatever branch or none: a commit made after
@@ -2283,6 +2334,69 @@ mod tests {
         fs::write(repo.join("draft.txt"), "one\n").unwrap();
         let outcome = mgr.accept_copy(&repo, &rec, "feature").unwrap();
         assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_is_taken_away_on_the_persons_word_but_never_from_under_a_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-100", None).unwrap();
+        let copy = Path::new(&rec.path);
+        // Work that is in no commit of the project's, and a file in no commit at all.
+        fs::write(copy.join("feature.txt"), "done\n").unwrap();
+        worker_git(copy, &["add", "feature.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "work"]);
+        fs::write(copy.join("notes.txt"), "the worker's notes\n").unwrap();
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Kept { .. }));
+
+        // A program works in it: not even the person's word takes the folder from under it.
+        let pid_file = tmp.path().join("pid");
+        let started = cf_process::Program::new("/bin/sh")
+            .args([
+                "-c".to_owned(),
+                format!(
+                    "set -m; sh -c 'trap \"\" HUP; echo $$ > {}; exec sleep 30' </dev/null >/dev/null 2>&1 &",
+                    pid_file.display()
+                ),
+            ])
+            .cwd(copy)
+            .output()
+            .unwrap();
+        assert!(started.success());
+        let mut pid = String::new();
+        for _ in 0..100 {
+            pid = fs::read_to_string(&pid_file).unwrap_or_default().trim().to_owned();
+            if !pid.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let kept = mgr.remove_copy_anyway(&repo, &rec).unwrap();
+        let _ = cf_process::Program::new("kill").args(["-KILL", &pid]).output();
+        match kept {
+            RemoveOutcome::Kept { explanation, .. } => {
+                assert_eq!(explanation, format!("a program is still working in it (process {pid})"));
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
+        assert!(copy.join("notes.txt").exists());
+        for _ in 0..100 {
+            if cf_process::tree::working_in(copy) == Some(Vec::new()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // With nobody in it, it goes on their word: folder, the files beside it, the branch.
+        assert!(matches!(mgr.remove_copy_anyway(&repo, &rec).unwrap(), RemoveOutcome::Removed));
+        assert!(!copy.exists());
+        assert!(!git::branch_exists(&repo, "cf4/T-100"));
+        // Asked again, there is nothing to do.
+        assert!(matches!(mgr.remove_copy_anyway(&repo, &rec).unwrap(), RemoveOutcome::Removed));
     }
 
     #[cfg(unix)]

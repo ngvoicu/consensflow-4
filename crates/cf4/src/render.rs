@@ -219,6 +219,28 @@ pub fn reply(reply: &BoardReply) -> String {
              run: cf4 seat start {name}\n",
             name = seat.name
         ),
+        BoardReply::CopyRemoved { outcome, task } => match outcome {
+            RemoveOutcome::Removed => format!("{}'s copy is removed.\n", task.id),
+            RemoveOutcome::Kept {
+                explanation,
+                blocking_paths,
+            } => {
+                let mut out = format!("{}'s copy is kept: {explanation}", task.id);
+                if !blocking_paths.is_empty() {
+                    let _ = write!(out, " ({})", blocking_paths.join(", "));
+                }
+                out.push_str(".\n");
+                // A program working in it is not overridden by the person's word.
+                if !explanation.contains("program") {
+                    let _ = writeln!(
+                        out,
+                        "To remove it all the same, with what it holds: cf4 copy remove {} --anyway",
+                        task.id
+                    );
+                }
+                out
+            }
+        },
         BoardReply::SeatStarted { seat } if seat.running => {
             format!("{} is started.\n", seat.name)
         }
