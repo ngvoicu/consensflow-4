@@ -55,14 +55,42 @@ pub fn rework_body(task: &str, note: &str) -> String {
 }
 
 /// What a worker is told of the task it holds when its harness was started again in the
-/// middle of it. `latest` is the last thing it was told to do about the task.
-pub fn standing_task(task: &str, title: &str, latest: &str) -> String {
-    format!(
-        "You hold {task}: {title}. Your harness was started again, so this is what you were \
-         last told about it:\n\n{latest}\n\nGo on with it in this folder; what you had done \
-         is still here. When the work is done, run: cf4 task finish \"<the result in one \
-         line>\". If you are blocked, run: cf4 ask \"<your question>\"."
-    )
+/// middle of it: the task as it was given, what it was told to change since (`sent_back`),
+/// and, when it has reported the work, what it reported.
+pub fn standing_task(
+    task: &str,
+    title: &str,
+    brief: &str,
+    sent_back: &[&str],
+    reported: Option<&str>,
+) -> String {
+    let mut text = format!(
+        "You hold {task}: {title}. Your harness was started again, so this is the task as it \
+         stands."
+    );
+    if !brief.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(brief);
+    }
+    if !sent_back.is_empty() {
+        text.push_str("\n\nSince it was given to you, you were told:");
+        for note in sent_back {
+            text.push_str("\n- ");
+            text.push_str(note);
+        }
+    }
+    match reported {
+        Some(result) => text.push_str(&format!(
+            "\n\nYou reported it done: {result}\nIt has not been accepted yet. What you did is \
+             in this folder. Do the work again only if a message here asks for it."
+        )),
+        None => text.push_str(
+            "\n\nGo on with it in this folder; what you had done is still here. When the work \
+             is done, run: cf4 task finish \"<the result in one line>\". If you are blocked, \
+             run: cf4 ask \"<your question>\".",
+        ),
+    }
+    text
 }
 
 pub fn nudge_body(task: &str) -> String {

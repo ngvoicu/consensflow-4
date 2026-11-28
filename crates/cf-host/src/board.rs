@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Unread, Way};
+use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Way};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::parse_label;
 use cf_proto::{
-    AcceptOutcome, BoardCall, BoardReply, BoardView, MessageKind, ProgramState, SeatRole,
+    AcceptOutcome, BoardCall, BoardReply, BoardView, ProgramState, SeatRole,
     SeatView,
 };
 use cf_worktrees::{carry, WorktreeManager};
@@ -78,31 +78,15 @@ struct LivePane {
     knows_its_task: bool,
 }
 
-/// A seat whose task is being accepted, for as long as this is kept: whatever way the accept
-/// ends, the seat is free again after it.
-struct Retiring<'a> {
-    runtime: &'a BoardRuntime,
-    seat_id: Option<i64>,
-}
-
-impl<'a> Retiring<'a> {
-    fn begin(runtime: &'a BoardRuntime, seat_id: Option<i64>) -> Self {
-        if let Some(seat_id) = seat_id {
-            runtime.slots().entry(seat_id).or_default().retiring = true;
-        }
-        Self { runtime, seat_id }
-    }
-}
-
-impl Drop for Retiring<'_> {
-    fn drop(&mut self) {
-        if let Some(seat_id) = self.seat_id {
-            if let Some(slot) = self.runtime.slots().get_mut(&seat_id) {
-                slot.retiring = false;
-            }
-        }
-        self.runtime.wake.notify_one();
-    }
+/// The programs of the seats' terminals: what a seat's own commands are started under. One
+/// is written down in the same moment its program is started, and stays until everything
+/// that program started is seen to be gone. So whoever asks "is this caller inside a seat's
+/// terminal" is never answered from a list that a starting or an ending terminal is not in.
+#[derive(Default)]
+struct SeatPrograms {
+    known: Vec<(String, cf_process::tree::Root)>,
+    /// Terminals whose program the system could not name when it was started.
+    unknown: Vec<String>,
 }
 
 fn way_of(door: &DeliveryDoor) -> Way {
@@ -129,9 +113,6 @@ struct SeatSlot {
     ended_pane: Option<String>,
     failed_starts: u32,
     start_error: Option<String>,
-    /// The seat's task is being accepted: its terminal is ending and its copy is going. It
-    /// is given no new terminal until that is over.
-    retiring: bool,
 }
 
 pub struct BoardRuntime {
@@ -141,8 +122,10 @@ pub struct BoardRuntime {
     panes: Arc<PaneRegistry>,
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
     seats: Mutex<HashMap<i64, SeatSlot>>,
+    programs: Mutex<SeatPrograms>,
     /// Held by the one call that is changing the board. A change checks, then acts, with git
-    /// in between: two at once would both pass the check.
+    /// in between: two at once would both pass the check. Starting a seat's terminal is such
+    /// a change too: it is never under way while a task is being accepted.
     turn: Mutex<()>,
     wake: Notify,
     /// What the telling of panes counts its time from.
@@ -180,8 +163,6 @@ impl BoardRuntime {
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let ledger = Ledger::open(&cfg.ledger_path)?;
-        // No pane outlives its host, so nothing unread has been told to a pane that still runs.
-        ledger.forget_pointers(None)?;
         let board = Board::new(ledger, Arc::new(SystemClock));
         let harnesses = cfg
             .harnesses
@@ -196,6 +177,7 @@ impl BoardRuntime {
             panes,
             harnesses,
             seats: Mutex::new(HashMap::new()),
+            programs: Mutex::new(SeatPrograms::default()),
             turn: Mutex::new(()),
             wake: Notify::new(),
             began: Instant::now(),
@@ -213,19 +195,32 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
-    /// The program of every seat's terminal that runs: what a seat's own commands are
-    /// started under. A terminal that is not a seat's is not among them.
-    pub fn seat_programs(&self) -> Vec<cf_process::tree::Root> {
-        let pane_ids: Vec<String> = self
-            .slots()
-            .values()
-            .filter_map(|slot| slot.live.as_ref().map(|live| live.pane_id.clone()))
-            .collect();
-        pane_ids
-            .iter()
-            .filter_map(|pane_id| self.panes.get(pane_id))
-            .filter_map(|pane| pane.program())
-            .collect()
+    fn programs(&self) -> std::sync::MutexGuard<'_, SeatPrograms> {
+        self.programs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The program of every seat's terminal that may still have something running under it,
+    /// and whether there is a seat's terminal whose program is not known: with one of those
+    /// running, a caller that is under none of the known programs may still be an agent's.
+    /// A terminal that is not a seat's is not among them.
+    pub fn seat_programs(&self) -> (Vec<cf_process::tree::Root>, bool) {
+        let mut programs = self.programs();
+        programs
+            .unknown
+            .retain(|pane_id| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive));
+        (
+            programs.known.iter().map(|(_, program)| program.clone()).collect(),
+            !programs.unknown.is_empty(),
+        )
+    }
+
+    /// Everything a seat's terminal started is seen to be gone: its program holds nobody.
+    fn forget_program(&self, pane_id: &str) {
+        let mut programs = self.programs();
+        programs.known.retain(|(id, _)| id != pane_id);
+        programs.unknown.retain(|id| id != pane_id);
     }
 
     fn now_ms(&self) -> u64 {
@@ -491,18 +486,19 @@ impl BoardRuntime {
                     Caller::Person => None,
                 };
                 // A pane that was not there when its seat's task was read is told the task
-                // as it stands, once: a harness started again remembers nothing of it.
+                // as it stands, once, beside what it reads now: a harness started again
+                // remembers nothing of it.
                 let standing = match caller {
                     Caller::Seat(seat) => {
-                        let reads_it_now = read.iter().any(|m| m.kind == MessageKind::Task);
-                        let told = self
+                        let new_here = self
                             .slots()
                             .get_mut(&seat.id)
                             .and_then(|slot| slot.live.as_mut())
-                            .map(|live| std::mem::replace(&mut live.knows_its_task, true));
-                        match told {
-                            Some(false) if !reads_it_now => board.standing_task(seat)?,
-                            _ => None,
+                            .is_some_and(|live| !std::mem::replace(&mut live.knows_its_task, true));
+                        if new_here {
+                            board.standing_task(seat, &read)?
+                        } else {
+                            None
                         }
                     }
                     Caller::Person => None,
@@ -604,22 +600,27 @@ impl BoardRuntime {
         }
         // The work is in the project: the seat's pane lived in the copy, and both go. The
         // copy is looked at only once everything the pane started has ended: a program on
-        // its way out may still write there, and what it writes must be seen, not lost.
-        // Until all of that is over the seat is given no new terminal: it would be started
-        // in the copy that is about to go.
-        let retiring = Retiring::begin(self, task.assignee);
-        if let Some(seat_id) = task.assignee {
-            self.end_pane(seat_id);
-        }
-        let removed = worktrees
-            .remove_copy(Path::new(&project.dir), &copy)
-            .unwrap_or_else(|e| cf_proto::RemoveOutcome::Kept {
-                explanation: e.to_string(),
+        // its way out may still write there, and what it writes must be seen, not lost. No
+        // new terminal is started for the seat meanwhile: that is a change of the board, and
+        // this call holds the board's turn.
+        let ended = task.assignee.is_none_or(|seat_id| self.end_pane(seat_id));
+        let removed = if ended {
+            worktrees
+                .remove_copy(Path::new(&project.dir), &copy)
+                .unwrap_or_else(|e| cf_proto::RemoveOutcome::Kept {
+                    explanation: e.to_string(),
+                    blocking_paths: Vec::new(),
+                })
+        } else {
+            cf_proto::RemoveOutcome::Kept {
+                explanation: "something its terminal started is still running there, or the \
+                              board could not tell"
+                    .to_owned(),
                 blocking_paths: Vec::new(),
-            });
+            }
+        };
         let gone = matches!(removed, cf_proto::RemoveOutcome::Removed);
         let finished = self.board.accepted(task.id, gone)?;
-        drop(retiring);
         Ok(BoardReply::Accept {
             outcome,
             copy: Some(removed),
@@ -643,25 +644,44 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
-    /// Ends a seat's pane and comes back only when everything it started is gone.
-    fn end_pane(&self, seat_id: i64) {
-        let live = self
-            .slots()
-            .get_mut(&seat_id)
-            .and_then(|slot| slot.live.take());
-        if let Some(live) = live {
-            self.panes.kill_and_wait(&live.pane_id);
+    /// Ends a seat's pane and comes back only when everything it started has ended; so too
+    /// for what the seat's last pane left running, when that one ended by itself. Says
+    /// whether all of it is seen to be gone.
+    fn end_pane(&self, seat_id: i64) -> bool {
+        let (live, last) = match self.slots().get_mut(&seat_id) {
+            Some(slot) => (
+                slot.live.take().map(|live| live.pane_id),
+                slot.ended_pane.clone(),
+            ),
+            None => (None, None),
+        };
+        let mut gone = true;
+        if let Some(pane_id) = live {
+            if self.panes.kill_and_wait(&pane_id) {
+                self.forget_program(&pane_id);
+            } else {
+                gone = false;
+            }
         }
+        if let Some(pane) = last.as_deref().and_then(|pane_id| self.panes.get(pane_id)) {
+            gone &= self.end_leftovers(&pane);
+        }
+        gone
     }
 
-    /// What a seat has not read, as the telling of its pane needs it.
-    fn unread(&self, seat_id: i64) -> Unread {
-        let (owed_upto, newest) = self
-            .board
-            .ledger()
-            .unread_marks(seat_id)
-            .unwrap_or((None, None));
-        Unread { owed_upto, newest }
+    /// Ends whatever a pane's program left running, and says whether all of it is gone.
+    fn end_leftovers(&self, pane: &PaneHandle) -> bool {
+        pane.kill();
+        let gone = pane.wait_ended();
+        if gone {
+            self.forget_program(pane.pane_id());
+        }
+        gone
+    }
+
+    /// The newest message a seat has not read.
+    fn newest_unread(&self, seat_id: i64) -> Option<i64> {
+        self.board.ledger().newest_unread(seat_id).ok().flatten()
     }
 
     /// One pass: every seat that has something unread is started, told, or left as it is.
@@ -671,27 +691,47 @@ impl BoardRuntime {
             return;
         };
         for seat_id in seats {
-            let (has_pane, retiring) = self
+            let has_pane = self
                 .slots()
                 .get(&seat_id)
-                .map_or((false, false), |slot| (slot.live.is_some(), slot.retiring));
-            if retiring {
-                continue;
-            }
+                .is_some_and(|slot| slot.live.is_some());
             if has_pane {
                 self.step(seat_id);
-            } else if self.unread(seat_id).owed_upto.is_some() {
-                if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
-                    self.start_pane(&seat);
-                }
+            } else {
+                self.start_for(seat_id);
             }
         }
     }
 
+    /// Starts a terminal for a seat that has something to read and none running. This is a
+    /// change of the board, made with the board's turn held from the look to the terminal
+    /// being the seat's: a task is never accepted, and its copy never removed, in between.
+    fn start_for(self: &Arc<Self>, seat_id: i64) {
+        // Not waited for: whoever holds the turn may be accepting this seat's task, and the
+        // next pass comes in a moment.
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        // Looked at again, now that nothing else changes.
+        let has_pane = self
+            .slots()
+            .get(&seat_id)
+            .is_some_and(|slot| slot.live.is_some());
+        if has_pane || self.newest_unread(seat_id).is_none() {
+            return;
+        }
+        if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
+            self.start_pane(&seat);
+        }
+    }
+
     /// Asks the seat's telling what to do now, and does it. Asking and writing happen in one
-    /// go, with the seat's state held: no report of the harness's comes in between.
+    /// go, with the seat's state held: no report of the harness's comes in between. What the
+    /// pane was told is kept by its telling and nowhere else.
     fn step(self: &Arc<Self>, seat_id: i64) {
-        let unread = self.unread(seat_id);
+        let newest = self.newest_unread(seat_id);
         let now = self.now_ms();
         let mut slots = self.slots();
         let Some(live) = slots.get_mut(&seat_id).and_then(|slot| slot.live.as_mut()) else {
@@ -701,8 +741,7 @@ impl BoardRuntime {
             return;
         }
         let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
-        let step = live.telling.next(now, unread, door_full);
-        let told = match step {
+        match live.telling.next(now, newest, door_full) {
             Step::Nothing => return,
             Step::TypeLine { upto } => {
                 let typed = self
@@ -712,18 +751,17 @@ impl BoardRuntime {
                 if !typed {
                     return;
                 }
-                live.telling.line_typed(now, upto, unread);
-                Some(upto)
+                live.telling.line_typed(now, upto);
             }
             Step::PressEnter => {
-                if self
+                let pressed = self
                     .panes
                     .get(&live.pane_id)
-                    .is_some_and(|pane| pane.write_input(b"\r").is_ok())
-                {
-                    live.telling.enter_pressed(now);
+                    .is_some_and(|pane| pane.write_input(b"\r").is_ok());
+                if !pressed {
+                    return;
                 }
-                None
+                live.telling.enter_pressed(now);
             }
             Step::HandIn { upto } => {
                 let DeliveryDoor::File { path } = &live.door else {
@@ -737,8 +775,7 @@ impl BoardRuntime {
                 if !written {
                     return;
                 }
-                live.telling.handed_in(now, upto, unread);
-                Some(upto)
+                live.telling.handed_in(now, upto);
             }
             Step::Run { session, upto } => {
                 let DeliveryDoor::Command { program, args, .. } = &live.door else {
@@ -752,37 +789,42 @@ impl BoardRuntime {
                     })
                     .collect();
                 let program = find_program(&self.cfg.env, program);
-                live.command_running = true;
                 let pane_id = live.pane_id.clone();
-                drop(slots);
                 // Run on a thread of its own, with a limit: a command that hangs holds up
                 // this seat alone, and not for long.
                 let me = Arc::clone(self);
-                let _ = std::thread::Builder::new()
+                let started = std::thread::Builder::new()
                     .name("cf-door-command".to_owned())
                     .spawn(move || {
-                        let ended_well = program.is_some_and(|program| {
-                            cf_process::Program::new(program)
+                        // `None`: it did not end in time, and whether it handed the line in
+                        // is not known.
+                        let ended_well = match program {
+                            None => Some(false),
+                            Some(program) => match cf_process::Program::new(program)
                                 .args(filled)
                                 .ended_within(COMMAND_LIMIT)
-                                .is_ok_and(|code| code == Some(0))
-                        });
-                        me.command_ended(seat_id, &pane_id, ended_well, upto, unread);
+                            {
+                                Ok(Some(code)) => Some(code == 0),
+                                Ok(None) => None,
+                                Err(_) => Some(false),
+                            },
+                        };
+                        me.command_ended(seat_id, &pane_id, ended_well, upto);
                     });
-                return;
+                match started {
+                    Ok(_) => live.command_running = true,
+                    Err(_) => live.telling.failed(),
+                }
             }
-        };
-        drop(slots);
-        if let Some(upto) = told {
-            // Told of what there was when the telling began. A message that arrived since
-            // is newer than `upto`, and is still owed one.
-            let at = cf_base::time::Clock::now_ms(&SystemClock);
-            let _ = self.board.ledger().mark_pointed_upto(seat_id, upto, at);
         }
+        drop(slots);
         self.announce(seat_id);
     }
 
-    fn command_ended(&self, seat_id: i64, pane_id: &str, ended_well: bool, upto: i64, unread: Unread) {
+    /// The harness's own command for handing a line in is over. `ended_well` is `None` when
+    /// it was stopped at its limit: it may have handed the line in before that, so the line
+    /// is not typed on top; a turn that does not follow is what says it was not.
+    fn command_ended(&self, seat_id: i64, pane_id: &str, ended_well: Option<bool>, upto: i64) {
         {
             let mut slots = self.slots();
             let Some(live) = slots
@@ -793,15 +835,11 @@ impl BoardRuntime {
                 return;
             };
             live.command_running = false;
-            if ended_well {
-                live.telling.handed_in(self.now_ms(), upto, unread);
-            } else {
+            if ended_well == Some(false) {
                 live.telling.failed();
+            } else {
+                live.telling.handed_in(self.now_ms(), upto);
             }
-        }
-        if ended_well {
-            let at = cf_base::time::Clock::now_ms(&SystemClock);
-            let _ = self.board.ledger().mark_pointed_upto(seat_id, upto, at);
         }
         self.wake.notify_one();
         self.announce(seat_id);
@@ -827,24 +865,25 @@ impl BoardRuntime {
             .map_err(|e| e.to_string())?
             .ok_or("its task has no copy")?;
         let worktrees = self.worktrees(project);
-        let made_again = if Path::new(&copy.path).exists() {
-            Ok(())
-        } else {
-            worktrees
-                .recreate_copy(Path::new(&project.dir), &copy)
-                .map(|_| ())
-        };
-        // What the copy holds of the project's lent files is written down, whatever became of
-        // making it again: accept and the diff leave lent files out only if the board knows
-        // which they are, and a lending that failed half way has still lent something.
-        let lent = worktrees.lent_now(Path::new(&project.dir), &copy);
-        if lent != copy.carried_paths {
-            copy.carried_paths = lent;
+        let project_dir = Path::new(&project.dir);
+        worktrees
+            .remake_folder(project_dir, &copy)
+            .map_err(|e| format!("its copy could not be made again: {e}"))?;
+        // What the project lends and this copy does not hold is written down first and copied
+        // afterwards: accept and the diff leave lent files out only if the board knows which
+        // they are, and a lending that fails half way has still lent something.
+        let more = worktrees
+            .to_lend(project_dir, &copy)
+            .map_err(|e| format!("what the project lends could not be read: {e}"))?;
+        if !more.is_empty() {
+            copy.carried_paths.extend(more);
             ledger
                 .copy_put(task.id, &copy)
                 .map_err(|e| format!("its copy could not be written down: {e}"))?;
         }
-        made_again.map_err(|e| format!("its copy could not be made again: {e}"))?;
+        worktrees
+            .lend(project_dir, &copy)
+            .map_err(|e| format!("its copy could not be lent the project's files: {e}"))?;
         Ok(Place {
             cwd: PathBuf::from(&copy.path),
             in_copy: true,
@@ -957,8 +996,16 @@ impl BoardRuntime {
         );
         config.args = spec.args;
         config.env = spec.env;
+        // The program is written down as a seat's in the same moment it is started: nobody
+        // who asks whose a caller is gets an answer while it is half done.
+        let mut programs = self.programs();
         let pane_id = self.panes.spawn(config).map_err(|e| e.to_string())?;
         let pane = self.panes.get(&pane_id).ok_or("its pane ended at once")?;
+        match pane.program() {
+            Some(program) => programs.known.push((pane_id.clone(), program)),
+            None => programs.unknown.push(pane_id.clone()),
+        }
+        drop(programs);
         Ok((
             LivePane {
                 pane_id,
@@ -1000,10 +1047,14 @@ impl BoardRuntime {
             }
         }
         self.pane_ended(seat_id, &pane_id);
+        // A program that ended by itself may have left something running: that is ended
+        // too, so that nothing of a terminal that is gone works on in the seat's copy.
+        let me = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
     }
 
     fn reported(&self, seat_id: i64, pane_id: &str, state: Option<ProgramState>) {
-        let ended = {
+        {
             let mut slots = self.slots();
             let Some(live) = slots
                 .get_mut(&seat_id)
@@ -1012,11 +1063,12 @@ impl BoardRuntime {
             else {
                 return;
             };
-            live.telling.status(self.now_ms(), state)
-        };
-        if ended {
-            // A turn that ended with the task unfinished is nudged, once, by the board's rule.
-            let _ = self.board.turn_ended(seat_id);
+            if live.telling.status(self.now_ms(), state) {
+                // A turn that ended with the task unfinished is nudged, once, by the board's
+                // rule. Done while this pane is still known to be the seat's: a report that
+                // comes late does not count for the pane that follows it.
+                let _ = self.board.turn_ended(seat_id);
+            }
         }
         self.wake.notify_one();
         self.announce(seat_id);
@@ -1044,8 +1096,7 @@ impl BoardRuntime {
             }
             slot.ended_pane = Some(live.pane_id);
         }
-        // What that pane was told and never read must be told to the next one.
-        let _ = self.board.ledger().forget_pointers(Some(seat_id));
+        // What that pane was told went with it: the next one's telling starts with nothing.
         self.announce(seat_id);
     }
 
@@ -1062,7 +1113,7 @@ impl BoardRuntime {
     fn seat_view(&self, seat: &Seat) -> Result<SeatView, BoardError> {
         let ledger = self.board.ledger();
         let unread = ledger.unread_for_seat(seat.id)?;
-        let marks = self.unread(seat.id);
+        let newest = unread.iter().map(|m| m.id).max();
         let (pane_id, start_error) = {
             let slots = self.slots();
             let slot = slots.get(&seat.id);
@@ -1090,10 +1141,16 @@ impl BoardRuntime {
                 .slots()
                 .get(&seat.id)
                 .and_then(|slot| slot.live.as_ref())
-                .map(|live| live.telling.held(self.now_ms(), marks));
+                .map(|live| live.telling.held(self.now_ms(), newest));
             match from_pane {
                 // Where looking at its terminal is what helps, the board says how.
-                Some(Some(why @ (Hold::Silent | Hold::ToldNotStarted | Hold::ToldNotRead))) => {
+                Some(Some(
+                    why @ (Hold::Silent
+                    | Hold::ToldNotStarted
+                    | Hold::ToldNotRead
+                    | Hold::ScreenOpen
+                    | Hold::DoorNotTaken),
+                )) => {
                     Some(format!("{}; see: cf4 screen {}", why.reason(), seat.name))
                 }
                 Some(why) => why.map(|why| why.reason().to_owned()),

@@ -129,6 +129,14 @@ impl Harness for Scripted {
     }
 
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+        // A test can hold a launch half way: the board has decided to start the terminal,
+        // and where, and has not started it yet.
+        if let Some(root) = seat.launch_dir.ancestors().nth(3) {
+            if root.join("hold-launch").exists() {
+                std::fs::write(root.join("launch-under-way"), "").unwrap();
+                wait(20, "the held launch to be let go", || root.join("release-launch").exists());
+            }
+        }
         let program = seat.launch_dir.join("standin.sh");
         let door_file = seat.launch_dir.join("door.txt");
         let mut env = seat.agent_env.to_vec();
@@ -658,7 +666,7 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
     // A message for the seat is held, and the board says why.
     scene.cf4(&["say", "w1", "One more thing."]);
     wait(10, "the message to be held", || {
-        pane().1.held.as_deref() == Some("you have unsent text in its terminal")
+        pane().1.held.is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
     });
     std::thread::sleep(Duration::from_millis(1200));
     assert!(!scene.out.join("draft-was-sent").exists());
@@ -1400,7 +1408,9 @@ fn a_seat_is_not_started_again_in_a_copy_that_is_being_accepted() {
     type_into(&scene, "w1", b"half a thought");
     scene.cf4(&["say", "w1", "One more thing."]);
     wait(10, "the message to be held", || {
-        seat_shown(&scene, "w1").held.as_deref() == Some("you have unsent text in its terminal")
+        seat_shown(&scene, "w1")
+            .held
+            .is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
     });
 
     // Accepting ends the worker's terminal and removes its copy. While that is under way the
@@ -1439,4 +1449,110 @@ fn a_seat_that_may_not_accept_is_refused_at_once_whoever_is_working() {
     let said = scene.out("accept.txt");
     assert!(said.contains("only the Chief or the person"), "{said}");
     assert!(said.contains("took=0") || said.contains("took=1"), "{said}");
+}
+
+/// Runs `cf4` as the person on a thread of its own, for a call that is expected to wait.
+fn cf4_meanwhile(scene: &Scene, args: &[&str]) -> std::thread::JoinHandle<(bool, String)> {
+    let args: Vec<String> = args.iter().map(|&arg| arg.to_owned()).collect();
+    let (project, socket) = (scene.project.clone(), scene.host.socket.clone());
+    std::thread::spawn(move || {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(args)
+            .cwd(&project)
+            .env("CF4_SOCKET", &socket)
+            .output()
+            .unwrap();
+        let said = [done.stdout.clone(), done.stderr.clone()].concat();
+        (done.success(), String::from_utf8_lossy(&said).into_owned())
+    })
+}
+
+#[test]
+fn a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note() {
+    // The worker reported its task and its harness was then gone. The task is sent back.
+    // The new session remembers nothing: a note that says what to change is not the task.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && cf4 task finish done && kill -9 $PPID",
+            &format!("cf4 inbox > {}", scene.o("after.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
+
+    scene.cf4(&["task", "rework", "T-1", "Make it louder."]);
+    wait(20, "the worker to read the note", || !scene.out("after.txt").is_empty());
+    let after = scene.out("after.txt");
+    assert!(after.contains("You hold T-1: Say hi"), "{after}");
+    assert!(after.contains("Write hi."), "{after}");
+    assert_eq!(after.matches("Make it louder.").count(), 1, "{after}");
+}
+
+#[test]
+fn a_task_is_not_accepted_while_a_terminal_is_being_started_for_its_seat() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt says hi' \
+             && kill -9 $PPID",
+            "cf4 inbox > /dev/null",
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
+
+    // The next message starts its terminal again, in its copy, and the start is held half
+    // way: the board has decided to start it there and has not yet.
+    std::fs::write(scene.root.join("hold-launch"), "").unwrap();
+    scene.cf4(&["say", "w1", "One more thing."]);
+    wait(10, "the start to be under way", || scene.root.join("launch-under-way").exists());
+
+    // Accepting now would remove the copy from under the terminal that is about to run in
+    // it. The accept waits for the start to be over.
+    let copy = scene.root.join("copies/demo/T-1");
+    let accept = cf4_meanwhile(&scene, &["task", "accept", "T-1"]);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!accept.is_finished(), "accepted in the middle of the start");
+    assert!(copy.exists());
+    std::fs::remove_file(scene.root.join("hold-launch")).unwrap();
+    std::fs::write(scene.root.join("release-launch"), "").unwrap();
+
+    // The terminal was the seat's by the time the accept went on, and ended with the copy.
+    let (ok, said) = accept.join().unwrap();
+    assert!(ok, "{said}");
+    assert!(said.contains("T-1 is merged into the project"), "{said}");
+    assert!(said.contains("Its copy is removed"), "{said}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!copy.exists());
+    assert!(!seat_shown(&scene, "w1").running, "a terminal runs in a copy that is gone");
+}
+
+#[test]
+fn what_a_seats_terminal_left_running_when_it_ended_is_still_inside_it() {
+    // The harness is gone. A job it left in the background has nobody left who started it
+    // and no terminal, and no pass either: it is still not the person.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; \
+             (trap '' TERM HUP; sleep 0.4; env -u CF4_SEAT cf4 task new Left --brief x > {o} 2>&1; \
+             echo \"exit=$?\" >> {o}) < /dev/null > /dev/null 2>&1 & kill -9 $PPID",
+            o = scene.o("left.txt")
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    wait(10, "the job that was left to have asked", || scene.out("left.txt").contains("exit="));
+    let said = scene.out("left.txt");
+    assert!(said.contains("exit=1"), "{said}");
+    assert!(said.contains("from inside a seat's terminal"), "{said}");
+    assert_eq!(scene.board().tasks.len(), 1);
 }

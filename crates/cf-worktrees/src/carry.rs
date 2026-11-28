@@ -222,22 +222,17 @@ pub fn users_global_excludes(env: &Env, project_dir: &Path) -> Option<PathBuf> {
 /// What in the files lent to a copy is new there, or is no longer as the project has it.
 /// Those exist nowhere else, and would go with the copy.
 ///
-/// Looked at: the harness's own files (rules, settings, notes), and anything else that was
-/// lent and that the project's ignore rules do not cover. What git ignores in the project
-/// (dependency and build folders, environment files) is not part of the work by the
-/// project's own word: it is lent to be used and changed, and goes with the copy.
+/// Every lent path is looked at, whether git ignores it or not. Git's ignore rules say what
+/// does not belong in a commit; they do not say what may be thrown away.
 pub fn changed_since_lent(
     project_dir: &Path,
     worktree_dir: &Path,
     carried_paths: &[String],
 ) -> Result<Vec<String>, WorktreeError> {
-    let harness_paths: Vec<String> = DEFAULT_HARNESS_PATHS.iter().map(|&p| p.to_owned()).collect();
     let mut changed = Vec::new();
     for rel in carried_paths {
         let norm = normalize_rel(rel)?;
-        if is_carried(&norm, &harness_paths) || !git::is_ignored(project_dir, &norm) {
-            collect_changed(project_dir, worktree_dir, Path::new(&norm), &mut changed)?;
-        }
+        collect_changed(project_dir, worktree_dir, Path::new(&norm), &mut changed)?;
     }
     changed.sort();
     changed.dedup();

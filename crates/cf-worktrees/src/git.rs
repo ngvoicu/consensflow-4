@@ -14,6 +14,8 @@ pub enum WorktreeError {
     InvalidPath(String),
     #[error("worktree carry limit exceeded: {0}")]
     CarryLimit(String),
+    #[error("{0}")]
+    NotMerged(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -247,14 +249,6 @@ pub fn diff_name_status(
     Ok(out)
 }
 
-/// Whether the project's own ignore rules cover this path.
-pub fn is_ignored(repo_dir: &Path, rel_path: &str) -> bool {
-    matches!(
-        git(repo_dir, &["check-ignore", "-q", "--", rel_path]),
-        Ok(out) if out.success()
-    )
-}
-
 pub fn is_ancestor(repo_dir: &Path, ancestor_ref: &str, descendant_ref: &str) -> bool {
     matches!(
         git(
@@ -317,21 +311,33 @@ pub fn paths_in_commits(
     head: &str,
 ) -> Result<Vec<String>, WorktreeError> {
     let range = format!("{base}..{head}");
-    let raw = run_git(
-        repo_dir,
-        &["log", "-m", "--pretty=format:", "--name-only", "-z", &range],
-    )?;
-    // Names end with a NUL. Between two commits git puts one new line, in front of the next
-    // commit's first name; a new line anywhere else is part of a name.
-    let mut paths: Vec<String> = raw
-        .split(|&b| b == 0)
-        .map(|name| name.strip_prefix(b"\n").unwrap_or(name))
-        .filter(|name| !name.is_empty())
-        .map(|name| String::from_utf8_lossy(name).to_string())
-        .collect();
+    let commits = run_git_text(repo_dir, &["rev-list", &range])?;
+    let mut paths = Vec::new();
+    // Each commit is asked by itself: its names come back ended by a NUL each and nothing
+    // else, so a name is whatever stands between two of them, new lines and all.
+    for commit in commits.lines().filter(|line| !line.is_empty()) {
+        let raw = run_git(
+            repo_dir,
+            &["diff-tree", "-r", "-m", "--root", "--no-commit-id", "--name-only", "-z", commit],
+        )?;
+        paths.extend(
+            raw.split(|&b| b == 0)
+                .filter(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).to_string()),
+        );
+    }
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+/// Whether the repository has a branch of this name.
+pub fn branch_exists(repo_dir: &Path, branch: &str) -> bool {
+    let name = format!("refs/heads/{branch}");
+    matches!(
+        git(repo_dir, &["show-ref", "--verify", "--quiet", &name]),
+        Ok(out) if out.success()
+    )
 }
 
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the
@@ -367,18 +373,35 @@ pub fn commit_merge(
 /// itself refuses when the step would write over a file of the person's that is in no
 /// commit, ignored or not, and when the checkout has moved on since `commit` was made: for
 /// a step forward, unlike for a real merge, `--no-overwrite-ignore` is kept to.
-pub fn step_onto(repo_dir: &Path, commit: &str) -> Result<(), WorktreeError> {
-    let out = git(
-        repo_dir,
-        &["merge", "--ff-only", "--no-overwrite-ignore", commit],
-    )?;
-    if out.success() {
-        Ok(())
-    } else {
-        Err(WorktreeError::Git {
+///
+/// The options the person has set for merges into `branch` (`branch.<name>.mergeOptions`)
+/// are for merges they make: with `--squash` among them git ends well and moves nothing. They
+/// are set aside for this one step, and the step is done only when the checkout is on
+/// `commit` afterwards.
+pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), WorktreeError> {
+    let out = Program::new("git")
+        .args(["merge", "--ff-only", "--no-squash", "--no-overwrite-ignore", commit])
+        .cwd(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Handed over as git's own variables, so that no character of a branch's name is
+        // taken for part of the setting.
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("branch.{branch}.mergeOptions"))
+        .env("GIT_CONFIG_VALUE_0", "")
+        .output()?;
+    if !out.success() {
+        return Err(WorktreeError::Git {
             cmd: format!("git merge --ff-only {commit}"),
             stderr: said(&out.stderr),
-        })
+        });
+    }
+    let now = rev_parse_head(repo_dir)?;
+    if now == commit {
+        Ok(())
+    } else {
+        Err(WorktreeError::NotMerged(format!(
+            "git ended without moving the project onto the merge ({}); see `git status` there",
+            commit.chars().take(10).collect::<String>()
+        )))
     }
 }
-

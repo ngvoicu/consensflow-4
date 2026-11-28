@@ -35,6 +35,11 @@ pub enum Hold {
     UnsentInput,
     /// The person typed in the pane a moment ago.
     PersonAtIt,
+    /// The person ran a command of the harness's own there, and nothing has said since that
+    /// the screen it may have opened is closed.
+    ScreenOpen,
+    /// The message was handed to the harness's own extension, which has not taken it.
+    DoorNotTaken,
     /// Its line was typed and Enter pressed as often as the board does; no turn started.
     ToldNotStarted,
     /// It was told, and told once more, and did not read.
@@ -51,8 +56,15 @@ impl Hold {
             Hold::Working => "it is working",
             Hold::Blocked => "it waits for an answer in its terminal",
             Hold::Settling => "it has only just become idle",
-            Hold::UnsentInput => "you have unsent text in its terminal",
+            Hold::UnsentInput => {
+                "you have unsent text in its terminal; send it, or clear it and press Enter there"
+            }
             Hold::PersonAtIt => "you are typing in its terminal",
+            Hold::ScreenOpen => {
+                "you ran a command of its harness's own in its terminal, and its screen may \
+                 still be open; press Esc there"
+            }
+            Hold::DoorNotTaken => "its harness has not taken the message handed to it",
             Hold::ToldNotStarted => "it was told and has not started",
             Hold::ToldNotRead => "it was told twice and has not read",
         }

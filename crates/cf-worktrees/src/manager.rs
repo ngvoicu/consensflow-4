@@ -90,6 +90,19 @@ impl WorktreeManager {
         let tid = sanitize_segment(task_id)?;
         let branch = format!("cf4/{tid}");
         let copy_path = self.copies_root.join(&slug).join(&tid);
+        let copy_str = copy_path.to_string_lossy().to_string();
+        // A branch or a folder of this name that is there already was not made here, and is
+        // not the board's to use or to take away.
+        if git::branch_exists(project_dir, &branch) {
+            return Err(WorktreeError::InvalidPath(format!(
+                "the project already has a branch named {branch}; rename or delete it first"
+            )));
+        }
+        if copy_path.exists() {
+            return Err(WorktreeError::InvalidPath(format!(
+                "{copy_str} is there already; move or delete it first"
+            )));
+        }
         if let Some(parent) = copy_path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -106,21 +119,6 @@ impl WorktreeManager {
             .map(|e| e.path)
             .collect();
 
-        let copy_str = copy_path.to_string_lossy().to_string();
-        git::run_git(
-            project_dir,
-            &["worktree", "add", "-b", &branch, &copy_str, &base_commit],
-        )?;
-
-        // From here on the folder and the branch exist. A copy that cannot be finished is
-        // taken away again, so that it does not stand in the way of the next try.
-        let lend = || -> Result<Vec<String>, WorktreeError> {
-            let carried = carry::copy_carried_paths(project_dir, &copy_path, &carry_candidates)?;
-            if !carried.is_empty() {
-                self.write_git_files(&copy_str, &carried)?;
-            }
-            Ok(carried)
-        };
         let record = |carried_paths| WorktreeRecord {
             task_id: tid.clone(),
             path: copy_str.clone(),
@@ -129,10 +127,24 @@ impl WorktreeManager {
             carried_paths,
             uncopied_main_changes: Vec::new(),
         };
-        match lend() {
-            Ok(carried_paths) => Ok(WorktreeRecord {
+        // Neither folder nor branch was there: whatever of them is there from here on was
+        // made by this call. A copy that cannot be finished is taken away again, so that it
+        // does not stand in the way of the next try. Git may have made both and still end
+        // badly: a hook of the project's own runs after the checkout.
+        let made = git::run_git(
+            project_dir,
+            &["worktree", "add", "-b", &branch, &copy_str, &base_commit],
+        )
+        .and_then(|_| {
+            let lent = self.to_lend(project_dir, &record(Vec::new()))?;
+            let record = record(lent);
+            self.lend(project_dir, &record)?;
+            Ok(record)
+        });
+        match made {
+            Ok(record) => Ok(WorktreeRecord {
                 uncopied_main_changes,
-                ..record(carried_paths)
+                ..record
             }),
             Err(why) => {
                 self.discard_new_copy(project_dir, &record(Vec::new()));
@@ -141,54 +153,56 @@ impl WorktreeManager {
         }
     }
 
-    pub fn recreate_copy(
+    /// Makes a copy's folder again, from its branch, when the folder is gone.
+    pub fn remake_folder(
+        &self,
+        project_dir: &Path,
+        record: &WorktreeRecord,
+    ) -> Result<(), WorktreeError> {
+        let copy_path = Path::new(&record.path);
+        if copy_path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = copy_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        git::run_git(
+            project_dir,
+            &["worktree", "add", &record.path, &record.branch],
+        )?;
+        Ok(())
+    }
+
+    /// What the project lends now that is not written down for this copy and that the copy
+    /// does not hold. A file the copy holds already at such a place is the worker's own, or
+    /// part of the work, and is never taken for a lent one.
+    ///
+    /// Whoever lends writes these down first and copies afterwards ([`lend`](Self::lend)):
+    /// a file is then never in a copy, lent, without the board knowing it was.
+    pub fn to_lend(
         &self,
         project_dir: &Path,
         record: &WorktreeRecord,
     ) -> Result<Vec<String>, WorktreeError> {
         let copy_path = Path::new(&record.path);
-        if !copy_path.exists() {
-            if let Some(parent) = copy_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            git::run_git(
-                project_dir,
-                &["worktree", "add", &record.path, &record.branch],
-            )?;
-        }
-        let carry_candidates = carry::discover_carry_paths(project_dir)?;
-        let carried_now = carry::copy_carried_paths(project_dir, copy_path, &carry_candidates)?;
-        let mut all_carried = record.carried_paths.clone();
-        for rel in &carried_now {
-            if !all_carried.contains(rel) {
-                all_carried.push(rel.clone());
-            }
-        }
-        if !all_carried.is_empty() {
-            self.write_git_files(&record.path, &all_carried)?;
-        }
-        Ok(carried_now)
+        Ok(carry::discover_carry_paths(project_dir)?
+            .into_iter()
+            .filter(|rel| {
+                !record.carried_paths.contains(rel)
+                    && fs::symlink_metadata(copy_path.join(rel)).is_err()
+            })
+            .collect())
     }
 
-    /// Everything in a copy that the project lends, as the copy is now: what was written down
-    /// for it, and whatever else of the project's lent files is found in it and is in no
-    /// commit there. A lending that failed half way leaves files behind that were never
-    /// written down; this finds them, and the copy's ignore file is brought up to date.
-    pub fn lent_now(&self, project_dir: &Path, record: &WorktreeRecord) -> Vec<String> {
-        let copy_path = Path::new(&record.path);
-        let mut lent = record.carried_paths.clone();
-        for rel in carry::discover_carry_paths(project_dir).unwrap_or_default() {
-            if !lent.contains(&rel)
-                && copy_path.join(&rel).exists()
-                && !git::is_tracked(copy_path, &rel)
-            {
-                lent.push(rel);
-            }
+    /// Copies into the copy whatever is written down as lent to it and is not there, and
+    /// brings the copy's own git ignore file up to date.
+    pub fn lend(&self, project_dir: &Path, record: &WorktreeRecord) -> Result<(), WorktreeError> {
+        if record.carried_paths.is_empty() {
+            return Ok(());
         }
-        if lent != record.carried_paths {
-            let _ = self.write_git_files(&record.path, &lent);
-        }
-        lent
+        self.write_git_files(&record.path, &record.carried_paths)?;
+        carry::copy_carried_paths(project_dir, Path::new(&record.path), &record.carried_paths)?;
+        Ok(())
     }
 
     pub fn diff_worktree(&self, record: &WorktreeRecord) -> Result<WorktreeDiff, WorktreeError> {
@@ -265,7 +279,7 @@ impl WorktreeManager {
         };
 
         // 2. Verify project folder is on a named branch and record expected HEAD.
-        let _branch = git::current_branch(project_dir)?;
+        let branch = git::current_branch(project_dir)?;
         let expected_head = git::rev_parse_head(project_dir)?;
         let copy_head = git::rev_parse_head(copy_path)?;
 
@@ -344,10 +358,7 @@ impl WorktreeManager {
         // a worker may have left it for another branch or for no branch.
         if git::is_ancestor(project_dir, &copy_head, &expected_head) {
             // Nothing in the copy that the project does not have already.
-            return Ok(AcceptOutcome::Merged {
-                merged_commit: expected_head,
-                committed_leftovers,
-            });
+            return Self::merged(project_dir, &copy_head, committed_leftovers);
         }
         // It is made as a commit beside the checkout, from the tree that was checked, and the
         // checkout is then stepped onto it. Git refuses that step when it would write over
@@ -356,18 +367,41 @@ impl WorktreeManager {
         let merge_msg = format!("Merge {} ({}: {task_title})", record.branch, record.task_id);
         let merged_commit =
             git::commit_merge(project_dir, &merged_tree, &expected_head, &copy_head, &merge_msg)?;
-        if let Err(stopped) = git::step_onto(project_dir, &merged_commit) {
-            let actual = git::rev_parse_head(project_dir)?;
-            if actual != expected_head {
-                return Ok(AcceptOutcome::HeadMoved {
-                    expected: expected_head,
-                    actual,
+        match git::step_onto(project_dir, &branch, &merged_commit) {
+            Ok(()) => {}
+            Err(not_merged @ WorktreeError::NotMerged(_)) => return Err(not_merged),
+            Err(stopped) => {
+                let actual = git::rev_parse_head(project_dir)?;
+                if actual != expected_head {
+                    return Ok(AcceptOutcome::HeadMoved {
+                        expected: expected_head,
+                        actual,
+                    });
+                }
+                return Ok(AcceptOutcome::BlockedByMainFiles {
+                    message: format!(
+                        "git would not write over files of yours in the project: {stopped}"
+                    ),
+                    paths: Vec::new(),
                 });
             }
-            return Ok(AcceptOutcome::BlockedByMainFiles {
-                message: format!("git would not write over files of yours in the project: {stopped}"),
-                paths: Vec::new(),
-            });
+        }
+        Self::merged(project_dir, &copy_head, committed_leftovers)
+    }
+
+    /// The one place that says "merged": only with the work in what the project has checked
+    /// out now, whatever git said on the way.
+    fn merged(
+        project_dir: &Path,
+        copy_head: &str,
+        committed_leftovers: bool,
+    ) -> Result<AcceptOutcome, WorktreeError> {
+        let merged_commit = git::rev_parse_head(project_dir)?;
+        if !git::is_ancestor(project_dir, copy_head, &merged_commit) {
+            return Err(WorktreeError::NotMerged(format!(
+                "the work ({}) is not in what the project has checked out",
+                copy_head.chars().take(10).collect::<String>()
+            )));
         }
         Ok(AcceptOutcome::Merged {
             merged_commit,
@@ -1061,7 +1095,7 @@ mod tests {
 
         // Now the person makes a file there.
         fs::write(repo.join("build.log"), "the person's own\n").unwrap();
-        assert!(git::step_onto(&repo, &merge).is_err());
+        assert!(git::step_onto(&repo, "main", &merge).is_err());
         assert_eq!(
             fs::read_to_string(repo.join("build.log")).unwrap(),
             "the person's own\n"
@@ -1070,7 +1104,7 @@ mod tests {
 
         // With the file out of the way, the same commit goes in: two parents, as a merge has.
         fs::remove_file(repo.join("build.log")).unwrap();
-        git::step_onto(&repo, &merge).unwrap();
+        git::step_onto(&repo, "main", &merge).unwrap();
         assert_eq!(git::rev_parse_head(&repo).unwrap(), merge);
         let parents = git::run_git_text(&repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
         assert_eq!(parents.split_whitespace().count(), 3, "{parents}");
@@ -1122,67 +1156,206 @@ mod tests {
         );
     }
 
-    #[test]
-    fn what_was_lent_and_git_does_not_ignore_keeps_the_copy_what_git_ignores_goes_with_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        init_repo(&repo);
-        // Two folders the person lends to every copy. Git ignores one of them.
-        fs::write(repo.join(".gitignore"), "cache/\n").unwrap();
-        fs::write(repo.join(".worktreeinclude"), "assets\ncache\n").unwrap();
-        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
-            .unwrap();
-        git::commit_staged(&repo, "what to lend").unwrap();
-        fs::create_dir_all(repo.join("assets")).unwrap();
-        fs::write(repo.join("assets/logo.txt"), "logo\n").unwrap();
-        fs::create_dir_all(repo.join("cache")).unwrap();
-        fs::write(repo.join("cache/index"), "1\n").unwrap();
-
-        let mgr = WorktreeManager::new(tmp.path().join("copies"));
-        let rec = mgr.create_copy(&repo, "demo", "T-50", None).unwrap();
-        let copy = Path::new(&rec.path);
-        fs::write(copy.join("code.txt"), "done\n").unwrap();
-        assert!(matches!(
-            mgr.accept_copy(&repo, &rec, "code").unwrap(),
-            AcceptOutcome::Merged { .. }
-        ));
-        // The worker wrote into both.
-        fs::write(copy.join("assets/notes"), "by hand\n").unwrap();
-        fs::write(copy.join("cache/tmp"), "made by a build\n").unwrap();
-
-        match mgr.remove_copy(&repo, &rec).unwrap() {
-            RemoveOutcome::Kept { blocking_paths, .. } => {
-                assert_eq!(blocking_paths, ["assets/notes"]);
-            }
-            other => panic!("expected Kept, got {other:?}"),
-        }
-        // With the hand-written file saved elsewhere, the copy goes, and the cache with it.
-        fs::remove_file(copy.join("assets/notes")).unwrap();
-        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
-    }
-
     #[cfg(unix)]
     #[test]
-    fn a_lending_that_failed_half_way_is_still_written_down() {
+    fn what_is_lent_is_written_down_before_it_is_copied() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
         let mgr = WorktreeManager::new(tmp.path().join("copies"));
-        let rec = mgr.create_copy(&repo, "demo", "T-51", None).unwrap();
+        let mut rec = mgr.create_copy(&repo, "demo", "T-51", None).unwrap();
         assert!(rec.carried_paths.is_empty());
 
         // Since then the project has two files to lend, and the second cannot be read.
         fs::write(repo.join(".mcp.json"), "{\"secret\":1}\n").unwrap();
         fs::write(repo.join("CLAUDE.md"), "rules\n").unwrap();
         fs::set_permissions(repo.join("CLAUDE.md"), fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(mgr.recreate_copy(&repo, &rec).is_err());
-        assert!(Path::new(&rec.path).join(".mcp.json").is_file());
 
-        // The first was lent all the same, and the board must know it was.
-        assert_eq!(mgr.lent_now(&repo, &rec), [".mcp.json"]);
+        // Named first: this is what the board writes down.
+        let more = mgr.to_lend(&repo, &rec).unwrap();
+        assert_eq!(more, [".mcp.json", "CLAUDE.md"]);
+        rec.carried_paths.extend(more);
+        // Copied afterwards. It fails half way, and the first file is in the copy: lent, and
+        // written down as lent.
+        assert!(mgr.lend(&repo, &rec).is_err());
+        assert!(Path::new(&rec.path).join(".mcp.json").is_file());
+        assert!(mgr.to_lend(&repo, &rec).unwrap().is_empty());
+
+        // Put right, the next lending brings the rest.
         fs::set_permissions(repo.join("CLAUDE.md"), fs::Permissions::from_mode(0o600)).unwrap();
+        mgr.lend(&repo, &rec).unwrap();
+        assert!(Path::new(&rec.path).join("CLAUDE.md").is_file());
+    }
+
+    #[test]
+    fn a_file_the_worker_made_is_never_taken_for_a_lent_one() {
+        // The worker made a file of its own. Later the project lends a file of the same
+        // name, with other content. The worker's is still the worker's: it is not written
+        // down as lent, and it does not go with the copy.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "/local-notes\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "local-notes\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "what to lend").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-52", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert!(rec.carried_paths.is_empty());
+        fs::write(copy.join("local-notes"), "the worker's own\n").unwrap();
+        fs::write(repo.join("local-notes"), "the project's, made later\n").unwrap();
+
+        assert!(mgr.to_lend(&repo, &rec).unwrap().is_empty());
+        mgr.lend(&repo, &rec).unwrap();
+        assert!(matches!(
+            mgr.remove_copy(&repo, &rec).unwrap(),
+            RemoveOutcome::Kept { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(copy.join("local-notes")).unwrap(),
+            "the worker's own\n"
+        );
+    }
+
+    /// Whoever accepts is told "merged" only when the project's own branch holds the work.
+    fn assert_merged_for_real(repo: &Path, copy: &Path, outcome: &AcceptOutcome) {
+        let AcceptOutcome::Merged { merged_commit, .. } = outcome else {
+            panic!("expected Merged, got {outcome:?}");
+        };
+        assert_eq!(&git::rev_parse_head(repo).unwrap(), merged_commit);
+        let work = git::rev_parse_head(copy).unwrap();
+        assert!(git::is_ancestor(repo, &work, "HEAD"), "the work is not in the project");
+        assert_eq!(git::run_git_text(repo, &["status", "--porcelain"]).unwrap(), "");
+    }
+
+    #[test]
+    fn the_persons_own_merge_options_for_the_branch_do_not_change_what_accept_does() {
+        // Options the person has set for merges into their branch are for merges they make.
+        // With `--squash` git ends well and moves nothing: "merged" would be untrue.
+        for options in ["--squash", "--no-ff --no-commit", "-s ours", "--squash --no-commit"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            init_repo(&repo);
+            let mgr = WorktreeManager::new(tmp.path().join("copies"));
+            let rec = mgr.create_copy(&repo, "demo", "T-60", None).unwrap();
+            let copy = Path::new(&rec.path);
+            git::run_git(&repo, &["config", "branch.main.mergeOptions", options]).unwrap();
+            // The project has moved on too, so that a real merge is needed.
+            fs::write(repo.join("other.txt"), "theirs\n").unwrap();
+            git::stage_individual_paths(&repo, &["other.txt".into()]).unwrap();
+            git::commit_staged(&repo, "moved on").unwrap();
+            fs::write(copy.join("feature.txt"), "new\n").unwrap();
+
+            let outcome = mgr.accept_copy(&repo, &rec, "feature").unwrap();
+            assert_merged_for_real(&repo, copy, &outcome);
+            assert!(repo.join("feature.txt").is_file(), "{options}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_name_begins_with_a_new_line_is_not_taken_for_a_lent_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let base = git::rev_parse_head(&repo).unwrap();
+        fs::write(repo.join("\nlocal-only"), "ordinary work\n").unwrap();
+        worker_git(&repo, &["add", "\nlocal-only"]);
+        worker_git(&repo, &["commit", "-q", "-m", "one"]);
+        fs::write(repo.join("second"), "y\n").unwrap();
+        worker_git(&repo, &["add", "second"]);
+        worker_git(&repo, &["commit", "-q", "-m", "two"]);
+        let head = git::rev_parse_head(&repo).unwrap();
+        assert_eq!(
+            git::paths_in_commits(&repo, &base, &head).unwrap(),
+            ["\nlocal-only", "second"]
+        );
+    }
+
+    #[test]
+    fn a_lent_file_changed_in_the_copy_keeps_the_copy_whether_git_ignores_it_or_not() {
+        // What git ignores is what does not belong in commits. It is not what may be thrown
+        // away: a note changed by hand in a lent, ignored folder exists nowhere else.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "/local-notes/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "local-notes\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "what to lend").unwrap();
+        fs::create_dir_all(repo.join("local-notes")).unwrap();
+        fs::write(repo.join("local-notes/note"), "before\n").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-61", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("local-notes/note"), "an update made only here\n").unwrap();
+
+        match mgr.remove_copy(&repo, &rec).unwrap() {
+            RemoveOutcome::Kept { blocking_paths, .. } => {
+                assert_eq!(blocking_paths, ["local-notes/note"]);
+            }
+            other => panic!("expected Kept, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(copy.join("local-notes/note")).unwrap(),
+            "an update made only here\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_git_could_not_finish_making_leaves_no_folder_and_no_branch() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // A hook of the project's own that fails after git has made the folder and the branch.
+        let hooks = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        assert!(mgr.create_copy(&repo, "demo", "T-62", None).is_err());
+        assert!(!tmp.path().join("copies/demo/T-62").exists());
+        assert_eq!(git::run_git_text(&repo, &["branch", "--list", "cf4/T-62"]).unwrap(), "");
+        assert!(!git::run_git_text(&repo, &["worktree", "list"]).unwrap().contains("T-62"));
+
+        // With the hook put right, the same task gets its copy.
+        fs::remove_file(&hook).unwrap();
+        mgr.create_copy(&repo, "demo", "T-62", None).unwrap();
+    }
+
+    #[test]
+    fn a_branch_that_was_there_before_is_not_the_boards_to_take_away() {
+        // A branch with the name a copy would get, holding work of its own: making the copy
+        // is refused, and the branch is still there afterwards.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        worker_git(&repo, &["switch", "-q", "-c", "cf4/T-63"]);
+        fs::write(repo.join("kept.txt"), "work from before\n").unwrap();
+        worker_git(&repo, &["add", "kept.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "from before"]);
+        let before = git::rev_parse_head(&repo).unwrap();
+        worker_git(&repo, &["switch", "-q", "main"]);
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        assert!(mgr.create_copy(&repo, "demo", "T-63", None).is_err());
+        assert_eq!(git::rev_parse_ref(&repo, "cf4/T-63").unwrap(), before);
     }
 }

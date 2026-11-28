@@ -421,18 +421,27 @@ async fn handle_client(
         // terminal: there, no pass means the agent lost its pass, not that it is the person.
         // It is refused too when the board cannot tell where it comes from.
         if persons_alone(&req) && from_a_pane != Some(false) {
-            let seats = board
+            // Every seat's terminal that may have something running under it, from the
+            // moment its program was started until all of that is seen to be gone.
+            let (seats, a_seat_unknown) = board
                 .as_ref()
                 .map(|board| board.seat_programs())
                 .unwrap_or_default();
             let inside = match (from_a_pane, peer) {
                 (Some(known), _) => Some(known),
                 // No seat has a terminal: nothing can be inside one.
-                _ if seats.is_empty() => Some(false),
+                _ if seats.is_empty() && !a_seat_unknown => Some(false),
                 (None, Some(pid)) => {
-                    tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &seats))
-                        .await
-                        .unwrap_or(None)
+                    let found =
+                        tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &seats))
+                            .await
+                            .unwrap_or(None);
+                    match found {
+                        // Under none of the programs the board knows, with a seat's terminal
+                        // running whose program it does not know: that cannot be told.
+                        Some(false) if a_seat_unknown => None,
+                        told => told,
+                    }
                 }
                 (None, None) => None,
             };

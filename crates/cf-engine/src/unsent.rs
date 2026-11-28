@@ -23,6 +23,10 @@ pub struct UnsentInput {
     seq: Seq,
     csi: Vec<u8>,
     in_paste: bool,
+    /// Whether the draft began with a slash: a command of the harness's own.
+    slash_first: bool,
+    /// A line that began with a slash was sent, and nobody has asked since.
+    command_sent: bool,
 }
 
 impl UnsentInput {
@@ -60,28 +64,51 @@ impl UnsentInput {
             (b"200", b'~') => self.in_paste = true,
             (b"201", b'~') => self.in_paste = false,
             // Enter, as terminals that report keys as sequences send it without a modifier.
-            (b"13" | b"13;1", b'u') if !self.in_paste => self.chars = 0,
+            (b"13" | b"13;1", b'u') if !self.in_paste => self.sent(),
             _ => {}
         }
+    }
+
+    /// Enter: whatever was in the draft is sent.
+    fn sent(&mut self) {
+        if self.chars > 0 && self.slash_first {
+            self.command_sent = true;
+        }
+        self.chars = 0;
+    }
+
+    /// One more character in the draft.
+    fn typed(&mut self, byte: u8) {
+        if self.chars == 0 {
+            self.slash_first = byte == b'/';
+        }
+        self.chars += 1;
     }
 
     fn plain(&mut self, byte: u8) {
         match byte {
             0x1b => self.seq = Seq::Escape,
-            b'\r' if !self.in_paste => self.chars = 0,
+            b'\r' if !self.in_paste => self.sent(),
             0x7f | 0x08 => self.chars = self.chars.saturating_sub(1),
             // A new line pasted or typed into the draft is part of the draft.
-            b'\r' | b'\n' => self.chars += 1,
+            b'\r' | b'\n' => self.typed(byte),
             byte if byte < 0x20 => {}
             // One for each character, not for each byte of it.
             byte if byte & 0xc0 == 0x80 => {}
-            _ => self.chars += 1,
+            _ => self.typed(byte),
         }
     }
 
     /// Whether something typed has not been sent.
     pub fn pending(&self) -> bool {
         self.chars > 0
+    }
+
+    /// Whether a line that began with a slash was sent since this was last asked. Every
+    /// harness takes such a line for a command of its own, and some of those open a screen
+    /// (a list of sessions or models, its settings) that reports nothing.
+    pub fn take_command_sent(&mut self) -> bool {
+        std::mem::take(&mut self.command_sent)
     }
 }
 
@@ -129,6 +156,31 @@ mod tests {
         // Then Enter sends it all.
         assert!(!after(&[b"\x1b[200~", b"a\rb\r", b"\x1b[201~", b"\r"]));
         assert!(!after(&[b"text", b"\x1b[13u"]));
+    }
+
+    #[test]
+    fn a_line_that_began_with_a_slash_and_was_sent_is_a_command_of_the_harnesss_own() {
+        let sent = |keys: &[&[u8]]| {
+            let mut input = UnsentInput::default();
+            for key in keys {
+                input.feed(key);
+            }
+            input.take_command_sent()
+        };
+        assert!(sent(&[&b"/model"[..], &b"\r"[..]]));
+        assert!(sent(&[b"/resume\r"]));
+        // Not sent yet, an ordinary line, a slash further in, and a slash that was deleted.
+        assert!(!sent(&[b"/model"]));
+        assert!(!sent(&[b"hello\r"]));
+        assert!(!sent(&[b"see src/main.rs\r"]));
+        assert!(!sent(&[&b"/"[..], &b"\x7f"[..], &b"hello\r"[..]]));
+        // Asked once: the next line is a new one.
+        let mut input = UnsentInput::default();
+        input.feed(b"/model\r");
+        assert!(input.take_command_sent());
+        assert!(!input.take_command_sent());
+        input.feed(b"hello\r");
+        assert!(!input.take_command_sent());
     }
 
     #[test]

@@ -74,8 +74,9 @@ impl PaneRegistry {
         }
     }
 
-    /// Closes a pane and comes back only when everything its program started is gone: for
-    /// whoever is about to remove the folder those programs worked in.
+    /// Closes a pane and comes back only when everything its program started has ended: for
+    /// whoever is about to remove the folder those programs worked in. Says whether all of
+    /// it is gone; `false` when something is still running or that cannot be told.
     pub fn kill_and_wait(&self, pane_id: &str) -> bool {
         let removed = self
             .panes
@@ -85,10 +86,9 @@ impl PaneRegistry {
         match removed {
             Some(pane) => {
                 pane.kill();
-                pane.wait_ended();
-                true
+                pane.wait_ended()
             }
-            None => false,
+            None => true,
         }
     }
 
@@ -104,7 +104,7 @@ impl PaneRegistry {
         }
         // The host is about to end: nothing a pane started may outlive it.
         for pane in &all {
-            pane.wait_ended();
+            let _ = pane.wait_ended();
         }
     }
 }

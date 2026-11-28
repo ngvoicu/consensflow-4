@@ -10,10 +10,16 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
-const UPGRADES: &[(i64, &str)] = &[(1, ONE_OPEN_TASK)];
+const UPGRADES: &[(i64, &str)] = &[(1, ONE_OPEN_TASK), (2, NO_TOLD_MARKS)];
+
+/// What a seat's terminal was told is known to that terminal's own telling, in the host, and
+/// ends with the terminal. The store keeps what was sent and what was read.
+const NO_TOLD_MARKS: &str = "
+ALTER TABLE messages DROP COLUMN pointed_at_ms;
+";
 
 /// A worker holds one task at a time. The board's rules say so before they write; the store
 /// says so too, for the call that got past the rules.
@@ -73,7 +79,6 @@ CREATE TABLE messages (
     body          TEXT NOT NULL,
     reply_to      INTEGER REFERENCES messages(id),
     created_at_ms INTEGER NOT NULL,
-    pointed_at_ms INTEGER,
     read_at_ms    INTEGER
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
@@ -158,8 +163,6 @@ pub struct Message {
     pub body: String,
     pub reply_to: Option<i64>,
     pub created_at_ms: u64,
-    /// When its seat's pane was told there is something to read.
-    pub pointed_at_ms: Option<u64>,
     /// When its seat read it: the receipt.
     pub read_at_ms: Option<u64>,
 }
@@ -296,7 +299,7 @@ const PROJECT_COLS: &str = "id, slug, name, dir";
 const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass";
 const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
-                            reply_to, created_at_ms, pointed_at_ms, read_at_ms";
+                            reply_to, created_at_ms, read_at_ms";
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
@@ -352,8 +355,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let from_board: i64 = row.get(4)?;
     let kind: String = row.get(6)?;
     let created: i64 = row.get(9)?;
-    let pointed: Option<i64> = row.get(10)?;
-    let read: Option<i64> = row.get(11)?;
+    let read: Option<i64> = row.get(10)?;
     let (id, project_id, task_id, body, reply_to) =
         (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_seat, from_board != 0) {
@@ -371,7 +373,6 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
         body,
         reply_to,
         created_at_ms: from_ms(created),
-        pointed_at_ms: pointed.map(from_ms),
         read_at_ms: read.map(from_ms),
     }))
 }
@@ -799,7 +800,6 @@ impl Ledger {
             body: new.body.to_owned(),
             reply_to: new.reply_to,
             created_at_ms: now_ms,
-            pointed_at_ms: None,
             read_at_ms: None,
         })
     }
@@ -824,18 +824,14 @@ impl Ledger {
         )
     }
 
-    /// The last thing a seat was told to do about a task: the task itself, or what to change
-    /// when it was sent back.
-    pub fn last_instruction(
-        &self,
-        seat_id: i64,
-        task_id: i64,
-    ) -> Result<Option<Message>, LedgerError> {
-        self.one(
+    /// Everything a seat was told to do about a task, oldest first: the task itself, then
+    /// each note that sent it back.
+    pub fn instructions(&self, seat_id: i64, task_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
                  WHERE to_seat = ?1 AND task_id = ?2 AND kind = 'task'
-                 ORDER BY id DESC LIMIT 1"
+                 ORDER BY id"
             ),
             params![seat_id, task_id],
             message_row,
@@ -854,18 +850,7 @@ impl Ledger {
         )
     }
 
-    /// The seats that have something unread their pane was not yet told about.
-    pub fn seats_owed_a_pointer(&self) -> Result<Vec<i64>, LedgerError> {
-        self.many(
-            "SELECT DISTINCT to_seat FROM messages
-             WHERE to_seat IS NOT NULL AND read_at_ms IS NULL AND pointed_at_ms IS NULL
-             ORDER BY to_seat",
-            [],
-            |row| row.get(0).map(Ok),
-        )
-    }
-
-    /// Every seat that has something it has not read, told of it or not.
+    /// Every seat that has something it has not read.
     pub fn seats_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT DISTINCT to_seat FROM messages
@@ -876,60 +861,15 @@ impl Ledger {
         )
     }
 
-    /// Of what a seat has not read: the newest message no pane was told of, and the newest
-    /// message at all.
-    pub fn unread_marks(&self, seat_id: i64) -> Result<(Option<i64>, Option<i64>), LedgerError> {
+    /// The newest message a seat has not read; `None` when it has read everything.
+    pub fn newest_unread(&self, seat_id: i64) -> Result<Option<i64>, LedgerError> {
         Ok(self
             .one(
-                "SELECT max(CASE WHEN pointed_at_ms IS NULL THEN id END), max(id)
-                 FROM messages WHERE to_seat = ?1 AND read_at_ms IS NULL",
+                "SELECT max(id) FROM messages WHERE to_seat = ?1 AND read_at_ms IS NULL",
                 [seat_id],
-                |row| Ok(Ok((row.get(0)?, row.get(1)?))),
+                |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
             )?
-            .unwrap_or((None, None)))
-    }
-
-    /// Records that a seat's pane was told of its unread messages up to `upto`. A message
-    /// that arrived after the telling began is newer than that, and is still owed one.
-    pub fn mark_pointed_upto(
-        &self,
-        seat_id: i64,
-        upto: i64,
-        now_ms: u64,
-    ) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE messages SET pointed_at_ms = ?3
-             WHERE to_seat = ?1 AND id <= ?2 AND read_at_ms IS NULL AND pointed_at_ms IS NULL",
-            params![seat_id, upto, ms(now_ms)],
-        )?;
-        Ok(())
-    }
-
-    /// Records that a seat's pane was told there is something to read.
-    pub fn mark_pointed(&self, seat_id: i64, now_ms: u64) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE messages SET pointed_at_ms = ?2
-             WHERE to_seat = ?1 AND read_at_ms IS NULL AND pointed_at_ms IS NULL",
-            params![seat_id, ms(now_ms)],
-        )?;
-        Ok(())
-    }
-
-    /// Forgets that a seat's pane was told, for what it still has not read: the pane that was
-    /// told is gone. With no seat named, for every seat.
-    pub fn forget_pointers(&self, seat_id: Option<i64>) -> Result<(), LedgerError> {
-        let conn = self.conn()?;
-        match seat_id {
-            Some(seat) => conn.execute(
-                "UPDATE messages SET pointed_at_ms = NULL WHERE to_seat = ?1 AND read_at_ms IS NULL",
-                [seat],
-            )?,
-            None => conn.execute(
-                "UPDATE messages SET pointed_at_ms = NULL WHERE read_at_ms IS NULL",
-                [],
-            )?,
-        };
-        Ok(())
+            .flatten())
     }
 
     pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {
@@ -1000,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn a_message_is_owed_a_pointer_until_told_and_unread_until_read() {
+    fn a_message_is_unread_until_its_seat_reads_it() {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
         let chief = ledger
@@ -1023,19 +963,15 @@ mod tests {
                 5,
             )
             .unwrap();
-        assert_eq!(ledger.seats_owed_a_pointer().unwrap(), vec![worker.id]);
-
-        ledger.mark_pointed(worker.id, 6).unwrap();
-        assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+        assert_eq!(ledger.seats_with_unread().unwrap(), vec![worker.id]);
+        assert_eq!(ledger.newest_unread(worker.id).unwrap(), Some(sent.id));
+        assert_eq!(ledger.newest_unread(chief.id).unwrap(), None);
         assert_eq!(ledger.unread_for_seat(worker.id).unwrap().len(), 1);
-
-        // The pane that was told is gone: the seat is owed its pointer again.
-        ledger.forget_pointers(Some(worker.id)).unwrap();
-        assert_eq!(ledger.seats_owed_a_pointer().unwrap(), vec![worker.id]);
 
         ledger.mark_read(&[sent.id], 7).unwrap();
         assert!(ledger.unread_for_seat(worker.id).unwrap().is_empty());
-        assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+        assert!(ledger.seats_with_unread().unwrap().is_empty());
+        assert_eq!(ledger.newest_unread(worker.id).unwrap(), None);
         let read = ledger.message(sent.id).unwrap().unwrap();
         assert_eq!(read.read_at_ms, Some(7));
         assert_eq!(read.from, Party::Seat(chief.id));
@@ -1058,7 +994,7 @@ mod tests {
         let mine = ledger.unread_for_person(project.id).unwrap();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].from, Party::Board);
-        assert!(ledger.seats_owed_a_pointer().unwrap().is_empty());
+        assert!(ledger.seats_with_unread().unwrap().is_empty());
     }
 
     #[test]
@@ -1128,10 +1064,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         drop(Ledger::open(&path).unwrap());
-        // As the first layout left it: no rule in the store about a worker's open tasks.
+        // As the first layout left it: no rule in the store about a worker's open tasks, and
+        // a mark on each message for what a terminal was told.
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP INDEX one_open_task_a_seat; PRAGMA user_version = 1;")
-            .unwrap();
+        old.execute_batch(
+            "DROP INDEX one_open_task_a_seat;
+             ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
         drop(old);
 
         drop(Ledger::open(&path).unwrap());
@@ -1146,6 +1087,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rules, 1);
+        assert_eq!(told_marks(&now), 0);
+    }
+
+    /// How many columns of the messages table are the mark of what a terminal was told.
+    fn told_marks(store: &Connection) -> i64 {
+        store
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'pointed_at_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_store_of_the_second_layout_loses_its_marks_of_what_was_told() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        drop(Ledger::open(&path).unwrap());
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(told_marks(&old), 0, "a new store has none");
+        old.execute_batch(
+            "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER; PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(old);
+
+        // It opens, and what was in it is read as before.
+        let ledger = Ledger::open(&path).unwrap();
+        assert!(ledger.seats_with_unread().unwrap().is_empty());
+        drop(ledger);
+        let now = Connection::open(&path).unwrap();
+        let version: i64 = now.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(told_marks(&now), 0);
     }
 
     #[test]

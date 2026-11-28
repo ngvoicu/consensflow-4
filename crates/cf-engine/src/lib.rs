@@ -10,5 +10,5 @@ pub mod unsent;
 
 pub use board::{Board, BoardError, Caller};
 pub use delivery::{may_point, turn_ended, Hold, PaneFacts};
-pub use telling::{Step, Telling, Unread, Way};
+pub use telling::{Step, Telling, Way};
 pub use unsent::UnsentInput;

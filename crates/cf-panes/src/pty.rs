@@ -103,6 +103,15 @@ struct SharedState {
     dsr_queries_seen: u32,
 }
 
+/// What is known of the end of everything a pane's program started.
+enum TreeEnd {
+    /// The pane has not been closed.
+    NotAsked,
+    Ending(thread::JoinHandle<bool>),
+    /// Over: `true` when nothing is left, `false` when something is or that cannot be told.
+    Ended(bool),
+}
+
 pub struct PaneHandle {
     pane_id: String,
     state: Arc<Mutex<SharedState>>,
@@ -113,8 +122,8 @@ pub struct PaneHandle {
     /// The pane's own program as the system knows it: its number, when it started and its
     /// terminal. A number the system has since given away is never signalled.
     child: Option<cf_process::tree::Root>,
-    /// Done when everything the program started is gone.
-    tree_end: Mutex<Option<thread::JoinHandle<()>>>,
+    /// Whether everything the program started is gone, once the pane has been closed.
+    tree_end: Mutex<TreeEnd>,
     attached_clients: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     events: broadcast::Sender<PaneEvent>,
@@ -282,7 +291,7 @@ impl PaneHandle {
             writer,
             killer: Arc::new(Mutex::new(Some(killer))),
             child: child_pid.and_then(cf_process::tree::known),
-            tree_end: Mutex::new(None),
+            tree_end: Mutex::new(TreeEnd::NotAsked),
             attached_clients,
             closed,
             events,
@@ -398,14 +407,25 @@ impl PaneHandle {
         Ok(())
     }
 
-    /// Closes the pane: its program is ended, and so is everything that program started.
+    /// Closes the pane: its program is ended, and so is everything that program started. A
+    /// pane whose program has ended by itself is closed the same way: what that program left
+    /// running is ended.
     pub fn kill(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        // The tree is read while the program still lives; once it is gone, what it started
-        // can no longer be found under it.
-        let ending = self.child.as_ref().and_then(cf_process::tree::end);
+        // The tree is read while the program still lives; once it is gone, only what it left
+        // in its own group can still be found.
+        let ending = match self.child.as_ref() {
+            Some(program) => match cf_process::tree::end(program) {
+                cf_process::tree::Ending::Nothing => TreeEnd::Ended(true),
+                cf_process::tree::Ending::Under(done) => TreeEnd::Ending(done),
+                cf_process::tree::Ending::Unknown => TreeEnd::Ended(false),
+            },
+            // The system could not say which process the program was: nothing can be looked
+            // for under it.
+            None => TreeEnd::Ended(false),
+        };
         if let Ok(mut slot) = self.tree_end.lock() {
             *slot = ending;
         }
@@ -421,12 +441,24 @@ impl PaneHandle {
         }
     }
 
-    /// Waits until everything a closed pane's program started is gone.
-    pub fn wait_ended(&self) {
-        let ending = self.tree_end.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(ending) = ending {
-            let _ = ending.join();
-        }
+    /// Waits until everything a closed pane's program started is gone, and says whether it
+    /// is. `false` when something is still running, when that cannot be told, and for a pane
+    /// that was not closed.
+    pub fn wait_ended(&self) -> bool {
+        let Ok(mut slot) = self.tree_end.lock() else {
+            return false;
+        };
+        // Whoever else asks meanwhile waits here, and is given the same answer.
+        let ended = match std::mem::replace(&mut *slot, TreeEnd::Ended(false)) {
+            TreeEnd::NotAsked => {
+                *slot = TreeEnd::NotAsked;
+                return false;
+            }
+            TreeEnd::Ending(done) => done.join().unwrap_or(false),
+            TreeEnd::Ended(ended) => ended,
+        };
+        *slot = TreeEnd::Ended(ended);
+        ended
     }
 }
 
@@ -617,6 +649,73 @@ wait
             let _ = cf_process::Program::new("kill").args(["-KILL", pid]).output();
         }
         assert!(left.is_empty(), "still running after the pane was closed: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn what_a_program_starts_as_it_is_closed_has_ended_when_the_wait_is_over() {
+        // A program that, asked to end, starts a save in the background and ends at once.
+        // The save has nobody left who started it and no terminal; it is in the program's
+        // group. Whoever waits for the pane to end is about to remove the folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().to_string();
+        let mut cfg = PaneConfig::new("/bin/sh", dir);
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"
+trap '' HUP
+trap '( trap "" HUP; echo $$ > saving; sleep 1.5; echo final > saved ) >/dev/null 2>&1 & exit 0' TERM
+touch ready
+while :; do sleep 0.05; done
+"#
+            .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        for _ in 0..100 {
+            if tmp.path().join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(tmp.path().join("ready").exists());
+
+        pane.kill();
+        let ended = tokio::task::spawn_blocking(move || pane.wait_ended()).await.unwrap();
+        assert!(ended, "the pane's programs were not all seen to end");
+        // The save was started, and nothing is written after the wait is over.
+        assert!(tmp.path().join("saving").exists(), "the save never began");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            !tmp.path().join("saved").exists(),
+            "a program the pane started was still writing after the wait was over"
+        );
+    }
+
+    #[tokio::test]
+    async fn what_a_program_left_running_when_it_ended_by_itself_is_ended_with_its_pane() {
+        // The program has ended. A job it left in the background is still there, with nobody
+        // left who started it. Closing the pane ends it.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_string_lossy().to_string();
+        let mut cfg = PaneConfig::new("/bin/sh", dir);
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"sh -c 'trap "" HUP; echo $$ > left.pid; exec sleep 300' >/dev/null 2>&1 &
+while [ ! -s left.pid ]; do sleep 0.05; done"#
+                .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        assert!(ended_within(&pane, Duration::from_secs(5)).await);
+        let pid = std::fs::read_to_string(tmp.path().join("left.pid")).unwrap().trim().to_owned();
+        assert!(alive(&pid), "the job was not left running");
+
+        pane.kill();
+        let ended = tokio::task::spawn_blocking(move || pane.wait_ended()).await.unwrap();
+        let still = alive(&pid);
+        if still {
+            let _ = cf_process::Program::new("kill").args(["-KILL", &pid]).output();
+        }
+        assert!(!still, "what the program left running outlived its pane");
+        assert!(ended);
     }
 
     #[tokio::test]

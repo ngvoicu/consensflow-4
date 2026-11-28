@@ -722,22 +722,43 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// The task a seat holds and has already read, as it stands: for a pane that was not
-    /// there when it was read.
-    pub fn standing_task(&self, seat: &Seat) -> Result<Option<String>, BoardError> {
+    /// What a seat's new pane is told of the task the seat holds, beside what it reads now
+    /// (`read_now`): a harness that was started again remembers nothing of it. The task as
+    /// it was given, each note that sent it back and that is not among what it reads now,
+    /// and, when the work is reported, what was reported.
+    ///
+    /// Nothing when the seat holds no task, and nothing when the task itself is among what
+    /// it reads now: reading it is being told it. A note that sends a task back is not the
+    /// task.
+    pub fn standing_task(
+        &self,
+        seat: &Seat,
+        read_now: &[Message],
+    ) -> Result<Option<String>, BoardError> {
         let Some(task) = self.ledger.open_task_of(seat.id)? else {
             return Ok(None);
         };
-        // A task not read yet is in the inbox itself, and one that is reported is over.
-        if !matches!(task.state, TaskState::Working | TaskState::Waiting) {
+        let told = self.ledger.instructions(seat.id, task.id)?;
+        let reads_now = |m: &Message| read_now.iter().any(|read| read.id == m.id);
+        let Some((given, sent_back)) = told.split_first() else {
+            return Ok(None);
+        };
+        if reads_now(given) {
             return Ok(None);
         }
-        let label = task_label(task.id);
-        let latest = self
-            .ledger
-            .last_instruction(seat.id, task.id)?
-            .map_or_else(|| text::task_body(&label, &task.title, &task.brief), |m| m.body);
-        Ok(Some(text::standing_task(&label, &task.title, &latest)))
+        let earlier: Vec<&str> = sent_back
+            .iter()
+            .filter(|note| !reads_now(note))
+            .map(|note| note.body.as_str())
+            .collect();
+        let reported = (task.state == TaskState::Done).then(|| task.result.as_deref().unwrap_or(""));
+        Ok(Some(text::standing_task(
+            &task_label(task.id),
+            &task.title,
+            &task.brief,
+            &earlier,
+            reported,
+        )))
     }
 
     /// The task a seat holds, whatever its state.
@@ -1171,5 +1192,103 @@ mod tests {
         }
         assert!(matches!(add("boss", SeatRole::Chief), Err(BoardError::Refused(_))));
         assert_eq!(add("w-2", SeatRole::Worker).unwrap(), "w-2");
+    }
+
+    #[test]
+    fn a_seat_reading_its_task_for_the_first_time_is_told_nothing_beside_it() {
+        let demo = demo();
+        given(&demo);
+        let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        // The task itself is in what it reads.
+        assert_eq!(
+            demo.board.standing_task(seat_of(&demo.worker), &read).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_seat_started_again_in_the_middle_of_its_task_is_told_the_task() {
+        let demo = demo();
+        given(&demo);
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        // A new pane: its first read holds nothing, and it remembers nothing.
+        let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert!(read.is_empty());
+        let standing = demo
+            .board
+            .standing_task(seat_of(&demo.worker), &read)
+            .unwrap()
+            .unwrap();
+        assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
+        assert!(standing.contains("Write hi into hello.txt."), "{standing}");
+        assert!(standing.contains("cf4 task finish"), "{standing}");
+    }
+
+    #[test]
+    fn a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_with_the_note() {
+        let demo = demo();
+        let task = given(&demo);
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        demo.board
+            .rework(&demo.chief, &demo.project, task.id, "Make it louder.")
+            .unwrap();
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.task_finish(&demo.worker, None, "louder").unwrap();
+        // Its harness is gone. The task is sent back a second time.
+        demo.board
+            .rework(&demo.chief, &demo.project, task.id, "And add a full stop.")
+            .unwrap();
+
+        // The new pane reads the second note. A note is not the task: it is told the task
+        // as it stands, and what it was told to change before, each once.
+        let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(read.len(), 1);
+        assert!(read[0].body.contains("And add a full stop."));
+        let standing = demo
+            .board
+            .standing_task(seat_of(&demo.worker), &read)
+            .unwrap()
+            .unwrap();
+        assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
+        assert!(standing.contains("Write hi into hello.txt."), "{standing}");
+        assert!(standing.contains("Make it louder."), "{standing}");
+        assert!(
+            !standing.contains("And add a full stop."),
+            "what it reads now is not said twice:\n{standing}"
+        );
+        assert!(standing.contains("cf4 task finish"), "{standing}");
+    }
+
+    #[test]
+    fn a_seat_started_again_after_it_reported_is_told_what_it_reported() {
+        let demo = demo();
+        given(&demo);
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board
+            .task_finish(&demo.worker, None, "hello.txt says hi")
+            .unwrap();
+        // Its harness is gone, and the Chief asks it something about the work.
+        demo.board
+            .say(&demo.chief, &demo.project, "w1", "Which file did you change?")
+            .unwrap();
+        let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(read.len(), 1);
+        let standing = demo
+            .board
+            .standing_task(seat_of(&demo.worker), &read)
+            .unwrap()
+            .unwrap();
+        assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
+        assert!(standing.contains("hello.txt says hi"), "{standing}");
+        // It is not told to do the work again.
+        assert!(!standing.contains("cf4 task finish"), "{standing}");
+    }
+
+    #[test]
+    fn a_seat_that_holds_no_task_is_told_of_none() {
+        let demo = demo();
+        assert_eq!(demo.board.standing_task(seat_of(&demo.worker), &[]).unwrap(), None);
+        assert_eq!(demo.board.standing_task(seat_of(&demo.chief), &[]).unwrap(), None);
     }
 }
