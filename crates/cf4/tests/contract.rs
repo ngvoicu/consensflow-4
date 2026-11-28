@@ -1064,44 +1064,30 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
     );
 }
 
-/// How long Claude Code goes on reporting its question after the question was answered. The
+/// The command the timing tests have a worker run: it takes twelve seconds, and a harness
+/// that asks before anything asks before this (a program of the worker's own writing).
+const SLOW_COMMAND: &str = "python3 -c \"import time; time.sleep(12); print('slept')\"";
+
+/// How long a harness goes on reporting its question after the question was answered. The
 /// board does not count keys typed while a question is reported as unsent text; a harness
 /// that went on reporting one after it had closed would have text typed into its prompt
-/// meanwhile go uncounted. A worker is told to run a command that takes twelve seconds;
-/// Claude Code asks before it; the test answers "yes, once" with the question's own key and
-/// notes each report that follows with its time.
-///
-/// ```sh
-/// cargo test -p cf4 --test contract -- --ignored --nocapture live_timing_claude
-/// ```
-///
-/// Its name is not matched by `live_claude`: the two Claude Code tests borrow this
-/// repository and cannot run at once.
-#[test]
-#[ignore = "real Claude Code turns on the owner's login; run by name"]
-fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
+/// meanwhile go uncounted. A worker (`w1`, already on the board) is told to run a command
+/// that takes twelve seconds; its harness asks before it; `once_only` is shown the screen
+/// and names the key that answers "yes, this once", or nothing when the screen is not what
+/// it expects, in which case nothing is typed. Each report that follows is noted with its
+/// time, and the question must be gone well before the command has run.
+fn time_a_question(scene: &Scene, once_only: impl Fn(&str) -> Option<String>) {
     use base64::Engine as _;
     use cf_proto::ProgramState;
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let repo = std::fs::canonicalize(repo).unwrap();
-    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
-    let scene = Scene::make(Some(&repo), |root| {
-        Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process())
-    });
-    scene.cf4(&[
-        "seat", "add", "w1", "--harness", "claude", "--model", &model, "--",
-        "--permission-mode", "acceptEdits",
-    ]);
     scene.cf4(&[
         "task",
         "new",
         "Wait a little",
         "--brief",
-        // A command Claude Code asks before, in the mode it is started in here: it runs a
-        // program of the worker's own writing. `sleep 12; echo slept` it runs unasked.
-        "First run this one shell command, exactly as written, and nothing before it: \
-         python3 -c \"import time; time.sleep(12); print('slept')\". When it has ended, \
-         finish the task with the result: slept.",
+        &format!(
+            "First run this one shell command, exactly as written, and nothing before it: \
+             {SLOW_COMMAND}. When it has ended, finish the task with the result: slept."
+        ),
         "--to",
         "w1",
     ]);
@@ -1117,13 +1103,12 @@ fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
         std::thread::sleep(Duration::from_millis(100));
     }
     // The key is sent only when the screen shows which choice is "yes, this once": another
-    // choice there saves an answer into the person's settings.
+    // choice there may save an answer into the person's settings.
+    std::thread::sleep(Duration::from_millis(500));
     let screen = scene.cf4(&["screen", "w1"]);
-    let once = screen
-        .lines()
-        .find(|line| line.contains("1. Yes"))
-        .unwrap_or_else(|| panic!("no choice 1 on the question; nothing was typed\n{screen}"));
-    assert!(!once.contains("don't ask"), "choice 1 is not once-only; nothing was typed\n{screen}");
+    let Some(key) = once_only(&screen) else {
+        panic!("the question is not one this test knows the once-only answer to; nothing was typed\n{screen}");
+    };
 
     let pane_id = seat().pane_id.unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -1133,7 +1118,7 @@ fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
             .unwrap();
         let request = HostRequest::PaneInput {
             pane_id,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(b"1"),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
         };
         assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
     });
@@ -1167,6 +1152,94 @@ fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
         !held.as_deref().is_some_and(|why| why.contains("unsent text")),
         "held for a draft that is not there: {held:?}"
     );
+}
+
+/// The timing on Claude Code, started so that edits do not ask and commands do.
+///
+/// ```sh
+/// cargo test -p cf4 --test contract -- --ignored --nocapture live_timing_claude
+/// ```
+///
+/// Its name is not matched by `live_claude`: the two Claude Code tests borrow this
+/// repository and cannot run at once.
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    let scene = Scene::make(Some(&repo), |root| {
+        Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process())
+    });
+    scene.cf4(&[
+        "seat", "add", "w1", "--harness", "claude", "--model", &model, "--",
+        "--permission-mode", "acceptEdits",
+    ]);
+    time_a_question(&scene, |screen| {
+        let once = screen.lines().find(|line| line.contains("1. Yes"))?;
+        (!once.contains("don't ask")).then(|| "1".to_owned())
+    });
+}
+
+/// The timing on another harness, for whoever has looked at its question first. The seat's
+/// own arguments come from `CF4_TIMING_ARGS` (split at spaces; `{copy}` stands for the
+/// folder the worker's copy will be in); the key from `CF4_TIMING_KEY`, typed only when the
+/// screen holds the words in `CF4_TIMING_SCREEN`. With no key named, the question's screen
+/// is shown and nothing is typed.
+///
+/// ```sh
+/// CF4_TIMING_ARGS='-a untrusted -s workspace-write' \
+///   cargo test -p cf4 --test contract -- --ignored --nocapture live_timing_other -- codex
+/// ```
+fn time_a_question_on(harness: Arc<dyn Harness>, model: Option<String>) {
+    let env = Env::from_process();
+    let id = harness.id();
+    let scene = Scene::make(None, |root| Host::start_with(root, harness, Env::from_process()));
+    let copy = scene.root.join("copies/demo/T-1");
+    let own: Vec<String> = env
+        .text("CF4_TIMING_ARGS")
+        .unwrap_or_default()
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .map(|word| word.replace("{copy}", &copy.to_string_lossy()))
+        .collect();
+    let mut add = vec!["seat", "add", "w1", "--harness", id];
+    if let Some(model) = &model {
+        add.extend(["--model", model.as_str()]);
+    }
+    add.push("--");
+    add.extend(own.iter().map(String::as_str));
+    scene.cf4(&add);
+    let key = env.text("CF4_TIMING_KEY").map(str::to_owned);
+    let words = env.text("CF4_TIMING_SCREEN").map(str::to_owned);
+    time_a_question(&scene, |screen| {
+        let (key, words) = (key.clone()?, words.clone()?);
+        screen.contains(&words).then_some(key)
+    });
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_timing_other_codex() {
+    time_a_question_on(Arc::new(cf_harness::Codex), Some(live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna")));
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_timing_other_devin() {
+    time_a_question_on(Arc::new(cf_harness::Devin), Some(live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low")));
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_timing_other_muse() {
+    time_a_question_on(Arc::new(cf_harness::Muse), Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned));
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_timing_other_agy() {
+    time_a_question_on(Arc::new(cf_harness::Agy), Some(live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low")));
 }
 
 #[test]
