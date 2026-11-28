@@ -20,6 +20,11 @@ async function start(): Promise<void> {
     );
     return;
   }
+  // Everything below is for development and is left out of the window that is built.
+  if (!import.meta.env.DEV) {
+    createRoot(root).render(<p style={{ padding: 24 }}>These pages are the ConsensFlow 4 window's; they are opened by the app.</p>);
+    return;
+  }
   // In development the dev server can be asked to reach a real host (CF4_DEV_BRIDGE=1).
   const { devShell, devWord } = await import("./host/devShell");
   if (devWord() !== "") {
