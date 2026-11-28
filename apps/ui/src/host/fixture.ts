@@ -1,0 +1,106 @@
+// A stand-in for the host, for looking at the screens in a plain browser with no host and
+// no harness. Nothing here is real: the board is made up, and the terminals show what a
+// harness wrote in one recorded task. The window says so in its top bar.
+
+import type { BoardView } from "../bindings/BoardView";
+import type { HostEvent } from "../bindings/HostEvent";
+import type { HostRequest } from "../bindings/HostRequest";
+import type { HostResponse } from "../bindings/HostResponse";
+import claudeUrl from "../terminal/replays/claude.bin?url";
+import codexUrl from "../terminal/replays/codex.bin?url";
+import piUrl from "../terminal/replays/pi.bin?url";
+import { toBase64 } from "./bridge";
+import type { Link, LinkState } from "./link";
+
+const RECORDINGS: Record<string, string> = { "pane-chief": claudeUrl, "pane-w1": codexUrl, "pane-w2": piUrl };
+
+const BOARD: BoardView = {
+  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry" },
+  change: 1,
+  unreadForYou: 1,
+  seats: [
+    { name: "chief", role: "chief", harness: "claude", model: "opus", args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null },
+    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal" },
+    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null },
+    { name: "w3", role: "worker", harness: "devin", model: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null },
+  ],
+  tasks: [
+    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, copy: null },
+    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, copy: null },
+    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, copy: { taskId: "T-4", path: "/Users/demo/.consensflow4/copies/pantry/T-4", branch: "cf4/T-4", baseCommit: "0a1b2c3", carriedPaths: [], uncopiedMainChanges: [] } },
+    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", copy: { taskId: "T-5", path: "/Users/demo/.consensflow4/copies/pantry/T-5", branch: "cf4/T-5", baseCommit: "0a1b2c3", carriedPaths: [], uncopiedMainChanges: [] } },
+    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass.", copy: null },
+  ],
+};
+
+const PATCH = `diff --git a/web/src/format.ts b/web/src/format.ts
+index 3f1c2aa..9b7d410 100644
+--- a/web/src/format.ts
++++ b/web/src/format.ts
+@@ -4,7 +4,7 @@ export function quantity(q: number, unit: string) {
+   if (!Number.isFinite(q)) {
+     return "";
+   }
+-  return \`\${Math.round(q)} \${unit}\`;
++  return \`\${Number(q.toFixed(1))} \${unit}\`;
+ }
+`;
+
+class FixtureLink implements Link {
+  private listeners = new Set<(event: HostEvent) => void>();
+  private readonly connected: LinkState = { kind: "connected", hostVersion: "made up", since: 1 };
+  state(): LinkState {
+    return this.connected;
+  }
+  onState(): () => void {
+    return () => undefined;
+  }
+  onEvent(listener: (event: HostEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  async request(request: HostRequest): Promise<HostResponse> {
+    switch (request.op) {
+      case "paneAttach": {
+        const url = RECORDINGS[request.pane_id];
+        const bytes = url ? new Uint8Array(await (await fetch(url)).arrayBuffer()) : new Uint8Array();
+        return {
+          kind: "paneAttached",
+          pane: { paneId: request.pane_id, alive: true, exitCode: null, cols: 120, rows: 40, seq: 1, rootStatus: null, subStatuses: [] },
+          replay_base64: toBase64(bytes),
+          truncated: false,
+        };
+      }
+      case "board":
+        switch (request.call.call) {
+          case "projectList":
+            return { kind: "board", reply: { reply: "projects", projects: [BOARD.project, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger" }] } };
+          case "show":
+            return { kind: "board", reply: { reply: "board", board: BOARD } };
+          case "taskDiff":
+            return {
+              kind: "board",
+              reply: { reply: "diff", diff: { taskId: request.call.task_id, branch: `cf4/${request.call.task_id}`, baseCommit: "0a1b2c3", files: [{ path: "web/src/format.ts", kind: "modified" }], patch: PATCH } },
+            };
+          case "inbox":
+            return {
+              kind: "board",
+              reply: {
+                reply: "inbox",
+                brief: null,
+                standing: null,
+                messages: [{ id: "m-11", from: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: 0 }],
+              },
+            };
+          default:
+            return { kind: "error", code: "made-up", message: "this is a preview with made-up data: nothing is changed" };
+        }
+      default:
+        return { kind: "ok" };
+    }
+  }
+}
+
+export function fixtureLink(): Link {
+  return new FixtureLink();
+}

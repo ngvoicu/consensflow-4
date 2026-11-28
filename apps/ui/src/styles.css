@@ -1,0 +1,82 @@
+@import "tailwindcss";
+@import "@xterm/xterm/css/xterm.css";
+
+/* Both fonts are in the bundle: the window fetches nothing from the network. */
+@font-face {
+  font-family: "Geist";
+  src: url("../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+
+@theme {
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  --color-canvas: #09090b;
+  --color-raised: #0e0e11;
+  --color-panel: #18181b;
+  --color-line: #27272a;
+  --color-line-strong: #3f3f46;
+  --color-ink: #fafafa;
+  --color-soft: #d4d4d8;
+  --color-muted: #a1a1aa;
+  --color-brand: #a5b4fc;
+  --color-brand-deep: #1e1b4b;
+  --color-brand-line: #3730a3;
+  --color-good: #4ade80;
+  --color-warn: #fbbf24;
+  --color-bad: #f87171;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* A terminal fills the box it is given. */
+.terminal-holder .xterm {
+  height: 100%;
+  padding: 8px 4px 4px 10px;
+}
+.terminal-holder .xterm-viewport {
+  background-color: transparent !important;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-line-strong);
+  border-radius: 6px;
+  border: 2px solid var(--color-canvas);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}

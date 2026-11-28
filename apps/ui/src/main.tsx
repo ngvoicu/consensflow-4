@@ -1,11 +1,42 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { App } from "./app/App";
+import { ShellLink } from "./host/link";
+import { insideTheShell, tauriShell } from "./host/tauriShell";
+import "./styles.css";
 
-const root = document.getElementById("root");
-if (root) {
+async function start(): Promise<void> {
+  const root = document.getElementById("root");
+  if (!root) {
+    return;
+  }
+  // A terminal measures its letters when it is opened: the fonts are there first.
+  await Promise.all([document.fonts.load('13px "Geist Mono"'), document.fonts.load('14px "Geist"')]).catch(() => undefined);
+  if (insideTheShell()) {
+    createRoot(root).render(
+      <StrictMode>
+        <App link={new ShellLink(tauriShell)} />
+      </StrictMode>,
+    );
+    return;
+  }
+  // In development the dev server can be asked to reach a real host (CF4_DEV_BRIDGE=1).
+  const { devShell, devWord } = await import("./host/devShell");
+  if (devWord() !== "") {
+    createRoot(root).render(
+      <StrictMode>
+        <App link={new ShellLink(devShell(devWord()))} note="development: a real host, through the dev server" />
+      </StrictMode>,
+    );
+    return;
+  }
+  // In a plain browser there is no host to reach: the screens are shown with made-up data.
+  const { fixtureLink } = await import("./host/fixture");
   createRoot(root).render(
     <StrictMode>
-      <p>ConsensFlow 4</p>
+      <App link={fixtureLink()} note="preview: made-up board, recorded terminals" />
     </StrictMode>,
   );
 }
+
+void start();

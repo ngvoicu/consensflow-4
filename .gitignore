@@ -5,3 +5,4 @@ node_modules/
 apps/ui/dist/
 apps/desktop/target/
 apps/desktop/gen/
+.playwright-mcp/

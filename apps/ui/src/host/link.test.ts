@@ -1,0 +1,76 @@
+import { describe, expect, it } from "vitest";
+import type { HostEvent } from "../bindings/HostEvent";
+import type { HostResponse } from "../bindings/HostResponse";
+import { ShellLink, type ShellCalls } from "./link";
+
+type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
+const hello: HostResponse = { kind: "hello", protocol_version: 1, host_version: "4.0.0-alpha.1", host_pid: 7 };
+const settle = (ms = 0) => new Promise((done) => setTimeout(done, ms));
+
+function shell() {
+  let say: ((message: Message) => void) | null = null;
+  let refuse: string | null = null;
+  let connects = 0;
+  const calls: ShellCalls = {
+    async connect(onMessage) {
+      connects += 1;
+      if (refuse) throw new Error(refuse);
+      say = onMessage;
+      return hello;
+    },
+    async request() {
+      return { kind: "pong" };
+    },
+  };
+  return {
+    calls,
+    say: (message: Message) => say?.(message),
+    refuseWith: (why: string | null) => {
+      refuse = why;
+    },
+    connects: () => connects,
+  };
+}
+
+describe("the window's connection to the host", () => {
+  it("connects by itself and hands on what the host says, in order", async () => {
+    const fake = shell();
+    const link = new ShellLink(fake.calls, 10);
+    await settle();
+    expect(link.state()).toEqual({ kind: "connected", hostVersion: "4.0.0-alpha.1", since: 1 });
+    const heard: HostEvent[] = [];
+    link.onEvent((event) => heard.push(event));
+    fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 1 } });
+    fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 2 } });
+    expect(heard.map((event) => (event.event === "boardChanged" ? event.change : 0))).toEqual([1, 2]);
+  });
+
+  it("says so when it fell behind, so that everything shown is asked for again", async () => {
+    const fake = shell();
+    const link = new ShellLink(fake.calls, 10);
+    await settle();
+    let told = 0;
+    link.onState(() => (told += 1));
+    fake.say({ kind: "behind" });
+    expect(link.state()).toEqual({ kind: "connected", hostVersion: "4.0.0-alpha.1", since: 2 });
+    expect(told).toBe(1);
+  });
+
+  it("says when there is no host, and connects again when there is one", async () => {
+    const fake = shell();
+    fake.refuseWith("no host answers");
+    const link = new ShellLink(fake.calls, 10);
+    await settle();
+    expect(link.state()).toEqual({ kind: "noHost", why: "no host answers" });
+    fake.refuseWith(null);
+    await settle(40);
+    expect(link.state().kind).toBe("connected");
+
+    fake.say({ kind: "gone" });
+    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped" });
+    await settle(40);
+    const again = link.state();
+    expect(again.kind === "connected" && again.since).toBe(2);
+    expect(fake.connects()).toBeGreaterThanOrEqual(3);
+  });
+});
