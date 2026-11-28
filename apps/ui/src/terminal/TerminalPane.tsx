@@ -3,7 +3,7 @@ import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef } from "react";
 import type { Bridge } from "../host/bridge";
 import { PaneSession } from "./paneSession";
-import { sendOnlyThePersonsInput } from "./personsInput";
+import { sendOnlyThePersonsInput, sentInstead } from "./personsInput";
 
 const THEME = {
   background: "#09090b",
@@ -88,6 +88,17 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
     // into the pane as that one piece.
     const text = new TextEncoder();
     const typed = terminal.onData((data) => shown.typed(text.encode(data)));
+    // Shift+Enter is a new line in what is being written. It goes as one piece of the
+    // person's input, like any key, and xterm.js is told not to send its own for it.
+    terminal.attachCustomKeyEventHandler((event) => {
+      const instead = sentInstead(event);
+      if (instead !== null) {
+        terminal.input(instead, true);
+        return false;
+      }
+      // The key's other events (press, up) are not sent as an Enter either.
+      return !(event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey);
+    });
     const typedBytes = terminal.onBinary((data) =>
       shown.typed(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff)),
     );

@@ -98,8 +98,8 @@ function SeatTerminal({
     <section className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-canvas ${typing && !canType ? "border-warn/50" : "border-line"}`}>
       <header className="flex items-center gap-2 border-b border-line bg-raised px-3 py-2">
         <Dot tone={now.tone} pulse={seat.status?.state === "working"} />
-        <span className="font-semibold">{title}</span>
-        <span className="truncate font-mono text-xs text-muted">{seatLine(seat)}</span>
+        <span className="shrink-0 whitespace-nowrap font-semibold">{title}</span>
+        <span className="min-w-0 truncate font-mono text-xs text-muted">{seatLine(seat)}</span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {seat.unread > 0 ? <Chip tone="brand">{seat.unread} unread</Chip> : null}
           {canType ? (

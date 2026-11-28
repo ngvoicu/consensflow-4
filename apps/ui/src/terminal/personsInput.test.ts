@@ -1,6 +1,6 @@
 import { Terminal } from "@xterm/headless";
 import { describe, expect, it } from "vitest";
-import { sendOnlyThePersonsInput } from "./personsInput";
+import { sendOnlyThePersonsInput, sentInstead } from "./personsInput";
 
 /** Writes to the terminal as a program in it would, and waits until it is taken in. */
 function written(terminal: Terminal, data: string | Uint8Array): Promise<void> {
@@ -86,6 +86,19 @@ describe("what a terminal sends by itself", () => {
     quiet.input("\x1b[I", false);
     quiet.input("\x1b[O", false);
     expect(sent).toEqual(["\x1b[I", "\x1b[O"]);
+  });
+
+  it("sends Shift+Enter as a new line in what is being written, and leaves every other key alone", () => {
+    const key = (over: Partial<Parameters<typeof sentInstead>[0]>) =>
+      sentInstead({ type: "keydown", key: "Enter", shiftKey: false, ctrlKey: false, altKey: false, metaKey: false, ...over });
+    expect(key({ shiftKey: true })).toBe("\x1b\r");
+    // Plain Enter sends; so do the other combinations, as xterm.js has them.
+    expect(key({})).toBeNull();
+    expect(key({ shiftKey: true, ctrlKey: true })).toBeNull();
+    expect(key({ shiftKey: true, key: "a" })).toBeNull();
+    // Once for a key, on its way down.
+    expect(key({ shiftKey: true, type: "keyup" })).toBeNull();
+    expect(key({ shiftKey: true, type: "keypress" })).toBeNull();
   });
 
   it("refuses a terminal it cannot make sure of", () => {
