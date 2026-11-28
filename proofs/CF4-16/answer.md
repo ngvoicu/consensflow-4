@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in eight looks and found sixteen faults over the bar. All sixteen are fixed. The typing path and the terminals were looked at again and passed, and so were Stop and Start. Removing a kept copy has been looked at three times, each time finding rarer cases; its last two rounds of fixes are with the reviewer now (T-24, T-25) and are not yet confirmed.**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in eight looks and found sixteen faults over the bar. All sixteen are fixed. The typing path and the terminals were looked at again and passed, and so were Stop and Start. Removing a kept copy has been looked at four times, each time finding rarer cases; its last two rounds of fixes are with the reviewer now (T-24, T-25) and are not yet confirmed.**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
@@ -136,7 +136,7 @@ Each from a test that failed first.
 | 5 (T-20) | Claude Opus 5.5 | the fix of check 3 | Ready: nothing blocks. Three notes, all three done |
 | 6 (T-21) | GPT-6.2 Astra | the fixes of check 4 | Not ready. The circle and the idle restart are fixed; five more found, in the table above [probe] |
 | 7 (T-22) | the same | "git could not be asked" is an error | Not ready: two more ways of not being able to look [probe] |
-| 8 (T-23) | the same | the fixes of check 6 | Not ready. Five of the seven confirmed, among them the folder moved by hand and the false reason on a seat; three more found [probe] |
+| 8 (T-23) | the same | the fixes of check 6 | Not ready. Four of the seven confirmed, among them the folder moved by hand and the false reason on a seat; three found in the rest [probe] |
 | 9 (T-24) | the same | the fixes of check 7 | not in yet |
 | 10 (T-25) | the same | the fixes of check 8 | not in yet |
 
