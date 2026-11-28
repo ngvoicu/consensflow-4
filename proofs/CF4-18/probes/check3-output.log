@@ -1,0 +1,202 @@
+===== review-paths.log
+   Compiling libc v0.2.191
+   Compiling syn v3.0.10
+   Compiling errno v0.3.15
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling thiserror-impl v2.0.21
+   Compiling serde_derive v1.0.229
+   Compiling thiserror v2.0.21
+   Compiling tempfile v3.27.0
+   Compiling ts-rs v12.0.1
+   Compiling serde v1.0.229
+   Compiling cf-proto v4.0.0-alpha.1 (<snapshot>/crates/cf-proto)
+   Compiling cf-worktrees v4.0.0-alpha.1 (<snapshot>/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.34s
+     Running tests/review.rs (target/debug/deps/review-c87da5e055bea0b1)
+
+running 5 tests
+test ignored_private_edits_disappear ... ok
+test restarted_worker_owned_file_adopted_as_lent_then_lost ... ok
+test leading_newline_is_mistaken_for_lent_name ... ok
+test squash_merge_option_reports_unmerged_task_as_merged ... ok
+test rejecting_project_merge_hook_is_skipped ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+
+===== review-shutdown.log
+   Compiling errno v0.3.15
+   Compiling tokio v1.54.1
+   Compiling rustix v1.1.6
+   Compiling tempfile v3.27.0
+   Compiling cf-panes v4.0.0-alpha.1 (<snapshot>/crates/cf-panes)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.55s
+     Running tests/review_shutdown.rs (target/debug/deps/review_shutdown-e9ed7e8d6faf2db2)
+
+running 1 test
+wait_ended returned at 878.332917ms, save was present=false, save observed at 2.630873458s
+test async_save_started_by_term_handler_completes_after_wait_ended ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.72s
+
+
+===== review-watcher.log
+   Compiling cf4 v4.0.0-alpha.1 (<snapshot>/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.49s
+     Running tests/review_watcher.rs (target/debug/deps/review_watcher-95342f94765b5b28)
+
+running 1 test
+reply=T-1 is merged into the project (2de11ef532). Its copy is removed.
+starts=2 running=true copy_exists=false
+test review_restart_admitted_before_retiring ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 2.22s
+
+
+===== review-host.log
+   Compiling cf4 v4.0.0-alpha.1 (<snapshot>/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.79s
+     Running tests/review_watcher.rs (target/debug/deps/review_watcher-95342f94765b5b28)
+
+running 3 tests
+read-only checkout hook saw task; caller refused; board empty; registered copy and branch remain
+test review_reading_hook_sees_temporary_task_then_checkout_fails ... ok
+assigned transaction failed at COMMIT; task, branch, and folder all absent
+test review_assignment_commit_error_removes_copy_and_task ... ok
+reply=T-1 is merged into the project (e5936ac6f8). Its copy is removed.
+starts=2 running=true copy_exists=false
+test review_restart_admitted_before_retiring ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 2.22s
+
+
+===== review-git.log
+squash exit 0 HEAD unchanged True task in HEAD False status A  new response Updating fc494e8..500db3b
+Fast-forward
+Squash commit -- not updating HEAD
+ new | 1 +
+ 1 file changed, 1 insertion(+)
+ create mode 100644 new
+failed hook exit 1 registered True branch + cf4/T-1 copy exists True
+
+===== review-T-5-tests.log
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.06s
+     Running tests/review_telling.rs (<snapshot>/target/debug/deps/review_telling-6433099d471eda94)
+
+running 7 tests
+test told_again_is_spent_for_good_until_a_read ... ok
+test ten_seconds_after_a_slash_command_the_line_and_enter_go_into_the_list_it_opened ... ok
+test a_file_that_is_never_taken_is_shown_as_held ... FAILED
+test the_persons_hand_in_the_pane_ends_told_not_started ... FAILED
+test a_turn_the_harness_starts_by_itself_between_line_and_enter_does_not_get_a_second_line ... FAILED
+test a_draft_cleared_with_ctrl_c_or_ctrl_u_is_not_a_draft ... FAILED
+test a_door_that_types_nothing_is_not_held_by_a_draft ... FAILED
+
+failures:
+
+---- a_file_that_is_never_taken_is_shown_as_held stdout ----
+
+thread 'a_file_that_is_never_taken_is_shown_as_held' (77147056) panicked at crates/cf-engine/tests/review_telling.rs:49:5:
+a seat held ten minutes with no reason
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- the_persons_hand_in_the_pane_ends_told_not_started stdout ----
+
+thread 'the_persons_hand_in_the_pane_ends_told_not_started' (77147059) panicked at crates/cf-engine/tests/review_telling.rs:74:5:
+assertion `left != right` failed: held for good
+  left: Nothing
+ right: Nothing
+
+---- a_turn_the_harness_starts_by_itself_between_line_and_enter_does_not_get_a_second_line stdout ----
+
+thread 'a_turn_the_harness_starts_by_itself_between_line_and_enter_does_not_get_a_second_line' (77147057) panicked at crates/cf-engine/tests/review_telling.rs:37:5:
+assertion `left == right` failed
+  left: TypeLine { upto: 1 }
+ right: PressEnter
+
+---- a_draft_cleared_with_ctrl_c_or_ctrl_u_is_not_a_draft stdout ----
+
+thread 'a_draft_cleared_with_ctrl_c_or_ctrl_u_is_not_a_draft' (77147055) panicked at crates/cf-engine/tests/review_telling.rs:136:9:
+[3] left a draft
+
+---- a_door_that_types_nothing_is_not_held_by_a_draft stdout ----
+
+thread 'a_door_that_types_nothing_is_not_held_by_a_draft' (77147054) panicked at crates/cf-engine/tests/review_telling.rs:97:5:
+assertion `left == right` failed
+  left: Nothing
+ right: HandIn { upto: 1 }
+
+
+failures:
+    a_door_that_types_nothing_is_not_held_by_a_draft
+    a_draft_cleared_with_ctrl_c_or_ctrl_u_is_not_a_draft
+    a_file_that_is_never_taken_is_shown_as_held
+    a_turn_the_harness_starts_by_itself_between_line_and_enter_does_not_get_a_second_line
+    the_persons_hand_in_the_pane_ends_told_not_started
+
+test result: FAILED. 2 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p cf-engine --test review_telling`
+test telling::tests::enter_is_not_pressed_into_a_question_that_opened_after_the_line_went_in ... ok
+test telling::tests::the_board_keeps_its_hands_off_a_pane_the_person_is_typing_in ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+   Compiling cf4 v4.0.0-alpha.1 (<snapshot>/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.57s
+     Running tests/contract.rs (<snapshot>/target/debug/deps/contract-00138f9d963dc089)
+
+running 2 tests
+test review_a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note ... FAILED
+test review_a_seat_started_again_after_its_question_was_answered ... FAILED
+
+failures:
+
+---- review_a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note stdout ----
+
+thread 'review_a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note' (77149056) panicked at crates/cf4/tests/contract.rs:1459:5:
+a new session is told only what to change:
+m-3 · task from the person · T-1
+T-1 needs more work: Make it louder.
+
+Work in this folder; it is your own copy of the project. When the work is done, run: cf4 task finish "<the result in one line>". If you are blocked, run: cf4 ask "<your question>". (T-1)
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- review_a_seat_started_again_after_its_question_was_answered stdout ----
+--- what the new pane read ---
+You hold T-1: Say hi. Your harness was started again, so this is what you were last told about it:
+
+T-1: Say hi
+
+Write hi.
+
+Go on with it in this folder; what you had done is still here. When the work is done, run: cf4 task finish "<the result in one line>". If you are blocked, run: cf4 ask "<your question>".
+---
+m-3 · answer from the person · T-1 · answers m-2
+hello
+
+
+thread 'review_a_seat_started_again_after_its_question_was_answered' (77149055) panicked at crates/cf4/tests/contract.rs:1492:5:
+the answer comes without its question:
+You hold T-1: Say hi. Your harness was started again, so this is what you were last told about it:
+
+T-1: Say hi
+
+Write hi.
+
+Go on with it in this folder; what you had done is still here. When the work is done, run: cf4 task finish "<the result in one line>". If you are blocked, run: cf4 ask "<your question>".
+---
+m-3 · answer from the person · T-1 · answers m-2
+hello
+
+
+
+failures:
+    review_a_seat_started_again_after_its_question_was_answered
+    review_a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.90s
+
+error: test failed, to rerun pass `-p cf4 --test contract`

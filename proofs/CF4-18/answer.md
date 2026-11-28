@@ -4,12 +4,12 @@
 
 Run on 2026-11-28 on macOS 27.0, git 2.56.1. Checked by GPT-6.2 Astra (Codex) and Claude Opus 5.5 (Claude Code); written by Claude Fable 5.2.
 
-Tags: **[test]** a test in the suite that failed before the fix; **[live]** seen in a real pane on the owner's login; **[probe]** a reviewer's reproduction, kept in the session's scratch folder; **[inf]** my inference.
+Tags: **[test]** a test in the suite that failed before the fix; **[live]** seen in a real pane on the owner's login; **[probe]** a reviewer's reproduction against commit `3262fd5`, kept with its output in `proofs/CF4-18/probes/`; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                   # 200 pass, 12 ignored, no model called
+cargo test                                   # 201 pass, 12 ignored, no model called
 scripts/demo-step4.sh codex                  # claude | codex | pi | devin | muse | agy
 cargo test -p cf4 --test contract -- --ignored --nocapture live_pi    # one real harness, by name
 ```
@@ -26,7 +26,9 @@ The suite passed ten times in a row with nothing left running afterwards. All si
 
 - **A copy is kept more often after accept.** It goes only when nothing in it exists nowhere else. A changed file in a folder you lend, a build folder the worker made, a program still running there: each keeps the copy, and the accept says which files. There is no command yet to remove a kept copy; `git worktree remove` does it.
 - **A slash command you run in a seat's terminal holds its messages** until its harness reports something or you press Esc there. The board shows why.
-- **New reasons beside a held seat:** "its harness has not taken the message handed to it", "you ran a command of its harness's own in its terminal…", and the unsent-text reason now says the way out.
+- **A harness that ends twice in a row with nothing read is not started a third time** until you do something on the board. Before, it was started again for as long as something was unread, and each start can be a paid turn.
+- **Enter is pressed again once** for a typed line that started no turn, not three times. If that is not enough the seat shows "it was told and has not started", and a key of yours in its terminal starts it afresh.
+- **New reasons beside a held seat:** "its harness has not taken the message handed to it", "you ran a command of its harness's own in its terminal…", "its harness ended 2 times in a row without reading", and the unsent-text reason now says the way out.
 - **A board store from before is upgraded** when the host opens it (layout 3).
 
 ## What was found and fixed, by cause
@@ -49,6 +51,8 @@ Smaller ones, each with a test:
 - A file name that begins with a new line is not taken for a lent file's name.
 - A copy that git could not finish making (a failing `post-checkout` hook) leaves no folder and no branch. A branch or folder that was there before is refused and never removed.
 - A harness's own command that hangs past its limit is not followed by a typed line on top.
+- The adapters' flag lists are compared with what a launch adds by value, both ways. That found one wrong entry: Codex's list named a variable where the launch adds a setting.
+- The tests assert the whole of what reached each terminal: the board's one line each time and nothing else.
 
 ## The checks
 
@@ -65,7 +69,8 @@ From the third check on I fixed by cause, not finding by finding, and held the s
 
 - A pane test waited for an event that a fast program could send before the test listened.
 - A second host could refuse to start right after the first stopped (about one run in forty).
-- Both are fixed; neither has come back in thirty runs since.
+- A new test of mine could ask its helper to end before the helper had set itself up (one run in three under load).
+- All three are fixed. The suite has passed ten times in a row since the last of them.
 
 ## Known limits
 
