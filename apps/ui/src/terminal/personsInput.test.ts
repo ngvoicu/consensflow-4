@@ -1,0 +1,89 @@
+import { Terminal } from "@xterm/headless";
+import { describe, expect, it } from "vitest";
+import { sendOnlyThePersonsInput } from "./personsInput";
+
+/** Writes to the terminal as a program in it would, and waits until it is taken in. */
+function written(terminal: Terminal, data: string | Uint8Array): Promise<void> {
+  return new Promise((done) => terminal.write(data, done));
+}
+
+/** A terminal with everything allowed that could make it answer. */
+function terminal(): { terminal: Terminal; sent: string[] } {
+  const made = new Terminal({
+    cols: 100,
+    rows: 30,
+    allowProposedApi: true,
+    windowOptions: {
+      getWinSizePixels: true,
+      getCellSizePixels: true,
+      getWinSizeChars: true,
+      getScreenSizeChars: true,
+      getWinState: true,
+      getWinPosition: true,
+      getIconTitle: true,
+      getWinTitle: true,
+    },
+  });
+  const sent: string[] = [];
+  made.onData((data) => sent.push(data));
+  made.onBinary((data) => sent.push(data));
+  return { terminal: made, sent };
+}
+
+// Every question xterm.js answers by itself, from its own source: device attributes,
+// status and cursor position, a mode's state, window size, a setting's state.
+const QUESTIONS: Record<string, string> = {
+  "what terminal are you": "\x1b[c",
+  "what terminal are you, at more length": "\x1b[>c",
+  "are you well": "\x1b[5n",
+  "where is the cursor": "\x1b[6n",
+  "where is the cursor, the other way": "\x1b[?6n",
+  "is pasting in brackets on": "\x1b[?2004$p",
+  "is insert mode on": "\x1b[4$p",
+  "how many rows and columns": "\x1b[18t",
+  "which colours are set for text": "\x1bP$qm\x1b\\",
+  "the kitty keyboard question": "\x1b[?u",
+  "focus reports on, then a question": "\x1b[?1004h\x1b[c",
+};
+
+describe("what a terminal sends by itself", () => {
+  it("answers questions when left as it comes", async () => {
+    // So that the tests below are known to ask something: left alone, it answers.
+    const { terminal: left, sent } = terminal();
+    for (const question of Object.values(QUESTIONS)) {
+      await written(left, question);
+    }
+    expect(sent.length).toBeGreaterThan(5);
+  });
+
+  for (const [what, question] of Object.entries(QUESTIONS)) {
+    it(`sends nothing when asked: ${what}`, async () => {
+      const { terminal: quiet, sent } = terminal();
+      sendOnlyThePersonsInput(quiet);
+      await written(quiet, question);
+      expect(sent).toEqual([]);
+    });
+  }
+
+  it("still sends what the person types, each key as one piece", async () => {
+    const { terminal: quiet, sent } = terminal();
+    sendOnlyThePersonsInput(quiet);
+    await written(quiet, "\x1b[c");
+    quiet.input("y");
+    quiet.input("\x1b[A");
+    quiet.input("\x1b[200~two\rlines\r\x1b[201~");
+    expect(sent).toEqual(["y", "\x1b[A", "\x1b[200~two\rlines\r\x1b[201~"]);
+  });
+
+  it("sends nothing that is said not to be the person's", () => {
+    const { terminal: quiet, sent } = terminal();
+    sendOnlyThePersonsInput(quiet);
+    quiet.input("\x1b[I", false);
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses a terminal it cannot make sure of", () => {
+    expect(() => sendOnlyThePersonsInput({})).toThrow();
+    expect(() => sendOnlyThePersonsInput({ _core: {} })).toThrow();
+  });
+});

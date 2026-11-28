@@ -1,0 +1,265 @@
+import { describe, expect, it } from "vitest";
+import type { HostEvent } from "../bindings/HostEvent";
+import type { HostRequest } from "../bindings/HostRequest";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { PaneSummary } from "../bindings/PaneSummary";
+import { type Bridge, fromBase64, toBase64 } from "../host/bridge";
+import { MAX_INPUT_BYTES, PaneSession, type Screen } from "./paneSession";
+
+const text = (value: string) => new TextEncoder().encode(value);
+const b64 = (value: string) => toBase64(text(value));
+
+/** A host that answers when the test says so, and says what the test says. */
+class FakeHost implements Bridge {
+  asked: HostRequest[] = [];
+  private waiting: Array<{ request: HostRequest; answer: (reply: HostResponse) => void; fail: (why: Error) => void }> = [];
+  private listeners = new Set<(event: HostEvent) => void>();
+
+  request(request: HostRequest): Promise<HostResponse> {
+    this.asked.push(request);
+    return new Promise((answer, fail) => this.waiting.push({ request, answer, fail }));
+  }
+  onEvent(listener: (event: HostEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  say(event: HostEvent): void {
+    for (const listener of this.listeners) listener(event);
+  }
+  listening(): number {
+    return this.listeners.size;
+  }
+  /** Answers the oldest request that waits, or the oldest of one kind. */
+  answer(reply: HostResponse, op?: HostRequest["op"]): void {
+    const at = op ? this.waiting.findIndex((one) => one.request.op === op) : 0;
+    const one = at < 0 ? undefined : this.waiting.splice(at, 1)[0];
+    if (!one) throw new Error(`nothing waits for an answer${op ? ` to ${op}` : ""}`);
+    one.answer(reply);
+  }
+  failOldest(why: string): void {
+    const one = this.waiting.shift();
+    if (!one) throw new Error("nothing waits for an answer");
+    one.fail(new Error(why));
+  }
+  inputs(): string[] {
+    return this.asked.flatMap((request) =>
+      request.op === "paneInput" ? [new TextDecoder().decode(fromBase64(request.data_base64))] : [],
+    );
+  }
+}
+
+class Shown implements Screen {
+  log: string[] = [];
+  write(data: Uint8Array): void {
+    this.log.push(new TextDecoder().decode(data));
+  }
+  reset(): void {
+    this.log.push("<reset>");
+  }
+}
+
+const pane = (seq: number): PaneSummary => ({
+  paneId: "p1",
+  alive: true,
+  exitCode: null,
+  cols: 100,
+  rows: 30,
+  seq,
+  rootStatus: null,
+  subStatuses: [],
+});
+const attachedWith = (history: string, seq: number): HostResponse => ({
+  kind: "paneAttached",
+  pane: pane(seq),
+  replay_base64: b64(history),
+  truncated: false,
+});
+const output = (seq: number, data: string, pane_id = "p1"): HostEvent => ({
+  event: "paneOutput",
+  pane_id,
+  seq,
+  data_base64: b64(data),
+});
+/** Lets everything that is ready to run, run. */
+const settle = () => new Promise((done) => setTimeout(done, 0));
+
+async function attached(options: { readOnly?: boolean } = {}) {
+  const host = new FakeHost();
+  const screen = new Shown();
+  const notSent: string[] = [];
+  const session = new PaneSession({
+    bridge: host,
+    paneId: "p1",
+    screen,
+    readOnly: options.readOnly ?? false,
+    onNotSent: (why) => notSent.push(why),
+  });
+  const attaching = session.attach();
+  host.answer(attachedWith("history", 5));
+  await attaching;
+  return { host, screen, session, notSent };
+}
+
+describe("what a pane writes", () => {
+  it("is shown after its history, in order, each piece once, whatever arrives first", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const attaching = session.attach();
+    // The pane writes while its history is on the way; the host's words arrive first.
+    host.say(output(6, "six"));
+    host.say(output(5, "five, in the history already"));
+    host.say(output(7, "seven"));
+    host.say(output(6, "six, said twice"));
+    expect(screen.log).toEqual([]);
+    host.answer(attachedWith("history", 5));
+    await attaching;
+    expect(screen.log).toEqual(["history", "six", "seven"]);
+    host.say(output(7, "seven again"));
+    host.say(output(8, "eight"));
+    expect(screen.log).toEqual(["history", "six", "seven", "eight"]);
+  });
+
+  it("starts again from nothing when the host says some of it is gone", async () => {
+    const { host, screen } = await attached();
+    host.say({ event: "paneResync", pane_id: "p1", seq: 9, data_base64: b64("six to nine"), truncated: false });
+    host.say({ event: "paneResync", pane_id: "p1", seq: 40, data_base64: b64("what is left"), truncated: true });
+    host.say(output(41, "then on"));
+    expect(screen.log).toEqual(["history", "six to nine", "<reset>", "what is left", "then on"]);
+  });
+
+  it("is not mixed with another pane's", async () => {
+    const { host, screen } = await attached();
+    host.say(output(6, "another pane's", "p2"));
+    host.say({ event: "boardChanged", project: "demo" });
+    expect(screen.log).toEqual(["history"]);
+  });
+
+  it("is no longer listened for when the pane cannot be shown", async () => {
+    const host = new FakeHost();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen: new Shown() });
+    const attaching = session.attach();
+    host.answer({ kind: "error", code: "pane-not-found", message: "unknown pane p1" });
+    await expect(attaching).rejects.toThrow("unknown pane p1");
+    expect(host.listening()).toBe(0);
+  });
+
+  it("tells of its status and its end", async () => {
+    const host = new FakeHost();
+    const seen: string[] = [];
+    const session = new PaneSession({
+      bridge: host,
+      paneId: "p1",
+      screen: new Shown(),
+      onStatus: (root) => seen.push(root ? root.state : "none"),
+      onExited: (code) => seen.push(`ended ${code}`),
+    });
+    const attaching = session.attach();
+    host.answer(attachedWith("history", 5));
+    await attaching;
+    host.say({
+      event: "paneStatus",
+      pane_id: "p1",
+      root_status: { state: "working", kind: null, app: null, id: null, progress: null, msg: null },
+      sub_statuses: [],
+    });
+    host.say({ event: "paneExited", pane_id: "p1", exit_code: 0 });
+    expect(seen).toEqual(["none", "working", "ended 0"]);
+  });
+});
+
+describe("what the person types", () => {
+  it("goes in one piece for each key, in the order typed, however slowly the host answers", async () => {
+    const { host, session } = await attached();
+    session.typed(text("\x1b"));
+    session.typed(text("O"));
+    session.typed(text("K"));
+    session.typed(text("\x1b[200~two\rlines\r\x1b[201~"));
+    await settle();
+    // Only the first is on its way: the next waits for its answer.
+    expect(host.inputs()).toEqual(["\x1b"]);
+    host.answer({ kind: "ok" });
+    await settle();
+    expect(host.inputs()).toEqual(["\x1b", "O"]);
+    host.answer({ kind: "ok" });
+    await settle();
+    host.answer({ kind: "ok" });
+    await settle();
+    host.answer({ kind: "ok" });
+    await session.sent();
+    expect(host.inputs()).toEqual(["\x1b", "O", "K", "\x1b[200~two\rlines\r\x1b[201~"]);
+  });
+
+  it("is refused whole when it is too much at once, and never cut", async () => {
+    const { host, session, notSent } = await attached();
+    session.typed(new Uint8Array(MAX_INPUT_BYTES + 1));
+    await session.sent();
+    expect(host.inputs()).toEqual([]);
+    expect(notSent).toHaveLength(1);
+    session.typed(new Uint8Array(MAX_INPUT_BYTES).fill(97));
+    await settle();
+    expect(host.inputs()).toHaveLength(1);
+  });
+
+  it("does not go into a pane that is only looked at", async () => {
+    const { host, session } = await attached({ readOnly: true });
+    session.typed(text("y"));
+    await session.sent();
+    expect(host.inputs()).toEqual([]);
+    // Opened for typing by the person, it does.
+    session.readOnly = false;
+    session.typed(text("y"));
+    await settle();
+    expect(host.inputs()).toEqual(["y"]);
+  });
+
+  it("is given up behind a write that failed, and the person is told", async () => {
+    const { host, session, notSent } = await attached();
+    session.typed(text("a"));
+    session.typed(text("b"));
+    session.typed(text("c"));
+    await settle();
+    host.answer({ kind: "error", code: "write-failed", message: "the pane is closed" });
+    await session.sent();
+    expect(host.inputs()).toEqual(["a"]);
+    expect(notSent).toEqual(["the terminal did not take what was typed: the pane is closed"]);
+    // What is typed after that is tried afresh.
+    session.typed(text("d"));
+    await settle();
+    expect(host.inputs()).toEqual(["a", "d"]);
+  });
+
+  it("is given up when the host cannot be reached", async () => {
+    const { host, session, notSent } = await attached();
+    session.typed(text("a"));
+    session.typed(text("b"));
+    await settle();
+    host.failOldest("no host");
+    await session.sent();
+    expect(host.inputs()).toEqual(["a"]);
+    expect(notSent).toEqual(["the terminal did not take what was typed: no host"]);
+  });
+
+  it("is not sent before the pane is shown, or after the showing has ended", async () => {
+    const host = new FakeHost();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen: new Shown() });
+    session.typed(text("early"));
+    const attaching = session.attach();
+    host.answer(attachedWith("history", 5));
+    await attaching;
+    // A key pressed a moment before the terminal is closed was pressed: it goes first.
+    session.typed(text("a"));
+    const detaching = session.detach();
+    session.typed(text("late"));
+    await settle();
+    host.answer({ kind: "ok" }, "paneInput");
+    await settle();
+    host.answer({ kind: "ok" }, "paneDetach");
+    await detaching;
+    await session.sent();
+    expect(host.inputs()).toEqual(["a"]);
+    expect(host.asked.map((request) => request.op)).toEqual(["paneAttach", "paneInput", "paneDetach"]);
+    expect(host.listening()).toBe(0);
+    host.say(output(6, "after"));
+  });
+});
