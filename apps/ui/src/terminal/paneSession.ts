@@ -4,6 +4,11 @@
 // What the person types goes into the pane one piece at a time, in the order typed, each
 // piece whole: the board on the host reads a draft out of these writes, and two keys merged
 // into one write, or one paste cut into two, would be read as something else.
+//
+// The host gives each showing a number, and a showing is ended by its number. A window
+// shows a pane afresh by ending the old terminal and beginning a new one in the same
+// moment, and the old one's ending reaches the host second: it names the old showing, and
+// the new one goes on.
 
 import type { HostEvent } from "../bindings/HostEvent";
 import type { Osc7501Record } from "../bindings/Osc7501Record";
@@ -45,6 +50,12 @@ export class PaneSession {
   private early: PaneEvent[] = [];
   private stopListening: (() => void) | null = null;
   private attached = false;
+  /** The number the host gave this showing; its ending names it. */
+  private showing: number | null = null;
+  /** Counts the times this was shown: an answer to an earlier asking is not this showing's. */
+  private askings = 0;
+  /** The ending of this showing, once it has begun. */
+  private ending: Promise<void> | null = null;
   /** Whether what is typed now is still taken: not once the showing is being ended. */
   private taking = false;
   /** The writes into the pane, one behind the other. */
@@ -66,24 +77,41 @@ export class PaneSession {
     // Listening begins before the question is asked: what the pane writes while the
     // history is on its way must not be lost, and may arrive before the history does.
     // Shown afresh: nothing of an earlier showing counts.
+    // Shown again while its last showing is still being ended: that ending goes first.
+    if (this.ending !== null) {
+      await this.ending.catch(() => undefined);
+    }
     this.shownUpTo = null;
     this.early = [];
+    this.ending = null;
+    this.askings += 1;
+    const asking = this.askings;
     this.stopListening?.();
     this.stopListening = this.bridge.onEvent((event) => this.heard(event));
     let reply;
     try {
       reply = await this.bridge.request({ op: "paneAttach", pane_id: this.paneId, since_seq: null });
     } catch (error) {
-      this.stopListening();
-      this.stopListening = null;
+      if (asking === this.askings) {
+        this.stopListening?.();
+        this.stopListening = null;
+      }
       throw error;
     }
     if (reply.kind !== "paneAttached") {
-      this.stopListening();
+      this.stopListening?.();
       this.stopListening = null;
       throw new Error(reply.kind === "error" ? reply.message : `the host answered ${reply.kind}`);
     }
+    if (this.ending !== null || asking !== this.askings) {
+      // The terminal went while its history was on the way. The host has begun sending and
+      // has heard of no ending: it is told now, by this showing's number. Nothing is
+      // written on a terminal that is gone.
+      void this.bridge.request({ op: "paneDetach", pane_id: this.paneId, attach: reply.attach }).catch(() => undefined);
+      return reply.pane;
+    }
     this.attached = true;
+    this.showing = reply.attach;
     this.taking = true;
     this.screen.write(fromBase64(reply.replay_base64));
     this.shownUpTo = reply.pane.seq;
@@ -192,18 +220,27 @@ export class PaneSession {
   }
 
   /**
-   * Ends the showing. The pane itself goes on in the host. What was typed before this is
-   * still sent first: a key pressed a moment before a terminal is closed was pressed.
+   * Ends the showing. The pane itself goes on in the host. Nothing more is shown from this
+   * moment: the terminal may already be gone. What was typed before this is still sent
+   * first: a key pressed a moment before a terminal is closed was pressed. A showing whose
+   * history has not come yet is ended when it does (`attach`).
    */
-  async detach(): Promise<void> {
+  detach(): Promise<void> {
+    this.ending ??= this.end();
+    return this.ending;
+  }
+
+  private async end(): Promise<void> {
+    this.taking = false;
+    this.stopListening?.();
+    this.stopListening = null;
     if (!this.attached) {
       return;
     }
-    this.taking = false;
     await this.writes;
     this.attached = false;
-    this.stopListening?.();
-    this.stopListening = null;
-    await this.bridge.request({ op: "paneDetach", pane_id: this.paneId });
+    const showing = this.showing;
+    this.showing = null;
+    await this.bridge.request({ op: "paneDetach", pane_id: this.paneId, attach: showing });
   }
 }

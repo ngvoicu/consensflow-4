@@ -208,6 +208,7 @@ mod tests {
                 pane,
                 replay_base64,
                 truncated,
+                ..
             } => {
                 assert!(!truncated);
                 let bytes = STANDARD.decode(replay_base64).unwrap();
@@ -429,6 +430,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_showing_that_was_replaced_does_not_end_the_one_that_took_its_place() {
+        // A window shows a pane afresh (it fell behind, or the host came back): the new
+        // showing begins at once, and the old one's ending arrives a moment later. The old
+        // ending names the old showing, and the pane goes on being sent to the new one.
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("afresh.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let (client, _) = connect_when_ready(&sock, "the window").await;
+        let pane_id = match client
+            .request(HostRequest::PaneSpawn {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "stty -echo; for word in ONE TWO THREE; do read line; echo $word; done; sleep 5"
+                        .into(),
+                ],
+                cwd: tmp.path().to_string_lossy().to_string(),
+                env: vec![],
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::PaneSpawned { pane_id } => pane_id,
+            other => panic!("expected PaneSpawned, got {other:?}"),
+        };
+        let attach = || HostRequest::PaneAttach {
+            pane_id: pane_id.clone(),
+            since_seq: None,
+        };
+        let detach = |attach: Option<u64>| HostRequest::PaneDetach {
+            pane_id: pane_id.clone(),
+            attach,
+        };
+        let enter = || HostRequest::PaneInput {
+            pane_id: pane_id.clone(),
+            data_base64: STANDARD.encode(b"\n"),
+        };
+        async fn pieces(events: &mut broadcast::Receiver<HostEvent>, wait_ms: u64) -> usize {
+            let mut seen = 0;
+            let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            while let Ok(Ok(event)) = tokio::time::timeout_at(until, events.recv()).await {
+                if matches!(event, HostEvent::PaneOutput { .. }) {
+                    seen += 1;
+                }
+            }
+            seen
+        }
+        let shown = |reply: HostResponse| match reply {
+            HostResponse::PaneAttached { attach, .. } => attach,
+            other => panic!("expected PaneAttached, got {other:?}"),
+        };
+
+        let mut events = client.subscribe();
+        let old = shown(client.request(attach()).await.unwrap());
+        let new = shown(client.request(attach()).await.unwrap());
+        assert_ne!(old, new, "two showings were given one number");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = pieces(&mut events, 50).await;
+
+        // The old showing's ending arrives after the new showing began.
+        assert_eq!(client.request(detach(Some(old))).await.unwrap(), HostResponse::Ok);
+        client.request(enter()).await.unwrap();
+        assert!(pieces(&mut events, 600).await > 0, "the new showing was ended by the old one's ending");
+
+        // The new showing's own ending ends it.
+        assert_eq!(client.request(detach(Some(new))).await.unwrap(), HostResponse::Ok);
+        client.request(enter()).await.unwrap();
+        assert_eq!(pieces(&mut events, 600).await, 0, "sent after its own ending");
+
+        // An ending that names no showing ends whichever there is.
+        let _ = shown(client.request(attach()).await.unwrap());
+        assert_eq!(client.request(detach(None)).await.unwrap(), HostResponse::Ok);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = pieces(&mut events, 50).await;
+
+        // The window's connection is made anew, and the old terminal's ending arrives on
+        // the new one: no showing there has the old one's number.
+        let (again, _) = connect_when_ready(&sock, "the window, connected again").await;
+        let mut events = again.subscribe();
+        let anew = shown(again.request(attach()).await.unwrap());
+        assert!(anew != old && anew != new, "a number was given a second time");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = pieces(&mut events, 50).await;
+        assert_eq!(again.request(detach(Some(old))).await.unwrap(), HostResponse::Ok);
+        again.request(enter()).await.unwrap();
+        assert!(
+            pieces(&mut events, 600).await > 0,
+            "ended by the ending of a showing on the connection before"
+        );
+
+        let _ = shutdown.send(true);
+        assert!(srv_task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
     async fn a_client_is_told_when_its_host_is_gone() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("gone.sock");
@@ -568,7 +671,7 @@ mod tests {
 
         // It stops showing the pane: nothing more of it is sent.
         assert_eq!(
-            client.request(HostRequest::PaneDetach { pane_id: pane_id.clone() }).await.unwrap(),
+            client.request(HostRequest::PaneDetach { pane_id: pane_id.clone(), attach: None }).await.unwrap(),
             HostResponse::Ok
         );
         client.request(enter()).await.unwrap();

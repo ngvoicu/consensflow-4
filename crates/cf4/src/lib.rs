@@ -57,7 +57,10 @@ impl Line {
             Ok(other) => return Err(format!("the host answered something else: {other:?}")),
             Err(e) => return Err(format!("the host did not answer: {e}")),
         };
-        let _ = self.client.request(HostRequest::PaneDetach { pane_id }).await;
+        let _ = self
+            .client
+            .request(HostRequest::PaneDetach { pane_id, attach: None })
+            .await;
         Ok(shown)
     }
 

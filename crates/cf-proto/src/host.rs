@@ -45,8 +45,14 @@ pub enum HostRequest {
         #[ts(type = "number | null")]
         since_seq: Option<u64>,
     },
+    /// Ends a showing of a pane. `attach` is the number the showing was given
+    /// (`PaneAttached`): a showing that has since been replaced by another is not ended by
+    /// it. Without a number, whichever showing this client has of the pane is ended.
     PaneDetach {
         pane_id: String,
+        #[serde(default)]
+        #[ts(type = "number | null")]
+        attach: Option<u64>,
     },
     PaneInput {
         pane_id: String,
@@ -112,6 +118,10 @@ pub enum HostResponse {
         pane: PaneSummary,
         replay_base64: String,
         truncated: bool,
+        /// This showing's number, to end it by. A client that shows a pane again while an
+        /// earlier showing of it is still being ended has two; each ends only its own.
+        #[ts(type = "number")]
+        attach: u64,
     },
     DesktopLeaseGranted {
         lease_id: String,

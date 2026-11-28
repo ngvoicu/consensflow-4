@@ -3,4 +3,9 @@ import type { BoardReply } from "./BoardReply";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { PaneSummary } from "./PaneSummary";
 
-export type HostResponse = { "kind": "hello", protocol_version: number, host_version: string, host_pid: number, } | { "kind": "pong" } | { "kind": "paneSpawned", pane_id: string, } | { "kind": "paneList", panes: Array<PaneSummary>, } | { "kind": "paneAttached", pane: PaneSummary, replay_base64: string, truncated: boolean, } | { "kind": "desktopLeaseGranted", lease_id: string, snapshot: DesktopLeaseSnapshot, } | { "kind": "desktopLeaseStatus", snapshot: DesktopLeaseSnapshot, } | { "kind": "board", reply: BoardReply, } | { "kind": "ok" } | { "kind": "error", code: string, message: string, };
+export type HostResponse = { "kind": "hello", protocol_version: number, host_version: string, host_pid: number, } | { "kind": "pong" } | { "kind": "paneSpawned", pane_id: string, } | { "kind": "paneList", panes: Array<PaneSummary>, } | { "kind": "paneAttached", pane: PaneSummary, replay_base64: string, truncated: boolean, 
+/**
+ * This showing's number, to end it by. A client that shows a pane again while an
+ * earlier showing of it is still being ended has two; each ends only its own.
+ */
+attach: number, } | { "kind": "desktopLeaseGranted", lease_id: string, snapshot: DesktopLeaseSnapshot, } | { "kind": "desktopLeaseStatus", snapshot: DesktopLeaseSnapshot, } | { "kind": "board", reply: BoardReply, } | { "kind": "ok" } | { "kind": "error", code: string, message: string, };

@@ -69,6 +69,7 @@ class FixtureLink implements Link {
           pane: { paneId: request.pane_id, alive: true, exitCode: null, cols: 120, rows: 40, seq: 1, rootStatus: null, subStatuses: [] },
           replay_base64: toBase64(bytes),
           truncated: false,
+          attach: 1,
         };
       }
       case "board":

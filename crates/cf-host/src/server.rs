@@ -305,6 +305,11 @@ fn persons_alone(req: &HostRequest) -> bool {
     }
 }
 
+/// The showings of panes this host has given, counted over all its clients: a window whose
+/// connection is made anew may still send the ending of a showing it had on the old one,
+/// and no showing on the new one may have that number.
+static SHOWINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Sends one attached client a pane's live events. The pane never waits for a client: one that
 /// falls behind the live channel is brought up to date from the pane's scrollback and its
 /// status as it stands, and then follows the live events again.
@@ -467,7 +472,9 @@ async fn handle_client(
     // The panes this client is shown, each with the one task that sends it that pane's
     // output. Shown a second time, a pane is sent from its history on by a new task and the
     // old one is ended; no longer shown, it is sent no more.
-    let mut attached: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+    // Each showing is given a number, and is ended by it: an ending that arrives after the
+    // pane was shown afresh names the showing that is already gone, and ends nothing.
+    let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
     let mut lines = BufReader::new(read_half).lines();
     // A host that is stopping lets go of its clients: each is sent what is already on its
     // way and then finds the connection closed, which is how it learns the host is gone.
@@ -598,7 +605,10 @@ async fn handle_client(
                             out_tx.clone(),
                             replay.seq,
                         ));
-                        if let Some(before) = attached.insert(pane_id.clone(), forwarder) {
+                        let showing = SHOWINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if let Some((_, before)) =
+                            attached.insert(pane_id.clone(), (showing, forwarder))
+                        {
                             // Counted once as a client of the pane, however often it asks.
                             before.abort();
                             panes.detach(&pane_id);
@@ -607,6 +617,7 @@ async fn handle_client(
                             pane,
                             replay_base64: STANDARD.encode(replay.bytes),
                             truncated: replay.truncated,
+                            attach: showing,
                         }
                     }
                     None => HostResponse::Error {
@@ -615,10 +626,16 @@ async fn handle_client(
                     },
                 }
             }
-            HostRequest::PaneDetach { pane_id } => {
-                if let Some(forwarder) = attached.remove(&pane_id) {
-                    forwarder.abort();
-                    panes.detach(&pane_id);
+            HostRequest::PaneDetach { pane_id, attach } => {
+                // Only the showing that is named, when one is: a newer one stays.
+                let named = attached
+                    .get(&pane_id)
+                    .is_some_and(|(shown, _)| attach.is_none_or(|ending| ending == *shown));
+                if named {
+                    if let Some((_, forwarder)) = attached.remove(&pane_id) {
+                        forwarder.abort();
+                        panes.detach(&pane_id);
+                    }
                 }
                 HostResponse::Ok
             }
@@ -786,7 +803,7 @@ async fn handle_client(
         }
     }
 
-    for (pane_id, forwarder) in attached {
+    for (pane_id, (_, forwarder)) in attached {
         forwarder.abort();
         panes.detach(&pane_id);
     }

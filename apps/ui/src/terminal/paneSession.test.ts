@@ -68,12 +68,57 @@ const pane = (seq: number): PaneSummary => ({
   rootStatus: null,
   subStatuses: [],
 });
-const attachedWith = (history: string, seq: number): HostResponse => ({
+const attachedWith = (history: string, seq: number, attach = 1): HostResponse => ({
   kind: "paneAttached",
   pane: pane(seq),
   replay_base64: b64(history),
   truncated: false,
+  attach,
 });
+
+/**
+ * The host as it keeps one window: one sending for each pane the window is shown, each with
+ * its number. Showing a pane again puts a new sending in the old one's place; an ending ends
+ * the sending it names, or whichever there is when it names none. A pane's output reaches
+ * the window only while a sending is there. Requests arrive in the order they were made.
+ */
+class HostOfOneWindow implements Bridge {
+  wire: string[] = [];
+  private sendings = new Map<string, number>();
+  private showings = 0;
+  private listeners = new Set<(event: HostEvent) => void>();
+  private seq = 0;
+
+  async request(request: HostRequest): Promise<HostResponse> {
+    this.wire.push(request.op);
+    await Promise.resolve();
+    if (request.op === "paneAttach") {
+      this.showings += 1;
+      this.sendings.set(request.pane_id, this.showings);
+      return { kind: "paneAttached", pane: { ...pane(this.seq), paneId: request.pane_id }, replay_base64: b64("history "), truncated: false, attach: this.showings };
+    }
+    if (request.op === "paneDetach") {
+      const there = this.sendings.get(request.pane_id);
+      if (there !== undefined && (request.attach === null || request.attach === undefined || request.attach === there)) {
+        this.sendings.delete(request.pane_id);
+      }
+    }
+    return { kind: "ok" };
+  }
+  onEvent(listener: (event: HostEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+  /** The pane writes; the host sends it on if the window is shown the pane. */
+  writes(paneId: string, data: string): void {
+    if (!this.sendings.has(paneId)) return;
+    this.seq += data.length;
+    for (const listener of this.listeners) listener(output(this.seq, data, paneId));
+  }
+  shownTo(paneId: string): boolean {
+    return this.sendings.has(paneId);
+  }
+}
 const output = (seq: number, data: string, pane_id = "p1"): HostEvent => ({
   event: "paneOutput",
   pane_id,
@@ -99,6 +144,65 @@ async function attached(options: { readOnly?: boolean } = {}) {
   await attaching;
   return { host, screen, session, notSent };
 }
+
+describe("a pane shown afresh", () => {
+  it("goes on being shown, though the old terminal's ending arrives after the new one began", async () => {
+    // The window shows every terminal afresh when it fell behind or its host came back:
+    // the old terminal is ended and the new one begun in the same moment, and the old
+    // one's ending waits for what was typed, so it reaches the host second.
+    const host = new HostOfOneWindow();
+    const old = new PaneSession({ bridge: host, paneId: "p1", screen: new Shown() });
+    await old.attach();
+
+    const screen = new Shown();
+    const fresh = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const ending = old.detach();
+    const showing = fresh.attach();
+    await Promise.all([ending, showing]);
+
+    expect(host.wire).toEqual(["paneAttach", "paneAttach", "paneDetach"]);
+    host.writes("p1", "run rm -rf build? (y/n)");
+    expect(screen.log.join("")).toContain("run rm -rf build?");
+
+    // And its own ending ends it.
+    await fresh.detach();
+    expect(host.shownTo("p1")).toBe(false);
+  });
+
+  it("is ended at the host when its terminal went before its history came", async () => {
+    // A terminal closed while its history is on the way: the host has begun sending by
+    // the time it hears of it, and would go on for as long as the window is connected.
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const attaching = session.attach();
+    await session.detach();
+    host.say(output(6, "six"));
+    host.answer(attachedWith("history", 5, 7));
+    await attaching.catch(() => undefined);
+    await settle();
+    expect(host.asked.map((request) => request.op)).toEqual(["paneAttach", "paneDetach"]);
+    expect(host.asked[1]).toEqual({ op: "paneDetach", pane_id: "p1", attach: 7 });
+    // Nothing is written on a terminal that is gone.
+    expect(screen.log).toEqual([]);
+    expect(host.listening()).toBe(0);
+  });
+
+  it("shows nothing more once its ending has begun", async () => {
+    const { host, screen, session } = await attached();
+    session.typed(text("a"));
+    const detaching = session.detach();
+    // The key is still on its way; the terminal is already gone.
+    host.say(output(6, "six"));
+    await settle();
+    host.answer({ kind: "ok" }, "paneInput");
+    await settle();
+    host.answer({ kind: "ok" }, "paneDetach");
+    await detaching;
+    expect(screen.log).toEqual(["history"]);
+    expect(host.asked.at(-1)).toEqual({ op: "paneDetach", pane_id: "p1", attach: 1 });
+  });
+});
 
 describe("what a pane writes", () => {
   it("is shown after its history, in order, each piece once, whatever arrives first", async () => {
