@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in twelve looks and found twenty-five faults over the bar. All twenty-five are dealt with. The typing path, the terminals, and Stop and Start were looked at again and passed. Removing a kept copy was looked at seven times and came back "not ready" each time, with rarer cases each time and none twice; its last fix has not had its second look yet (T-28).**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in twelve looks and found twenty-five faults over the bar. All twenty-five are dealt with. The typing path, the terminals, and Stop and Start were looked at again and passed. Removing a kept copy was looked at eight times and came back "not ready" each time, with rarer cases each time and none twice; its last fix has not had its second look yet (T-28).**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
