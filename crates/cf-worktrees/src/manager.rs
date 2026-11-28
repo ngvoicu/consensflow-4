@@ -928,6 +928,23 @@ impl WorktreeManager {
             return Ok(kept);
         }
 
+        // What git itself is in the middle of there. It holds that in its own folder for the
+        // checkout, with whatever it set aside (the changes `--autostash` put by for a
+        // merge, the commits a rebase has yet to replay), and none of it shows as a changed
+        // file: removing the checkout lets go of it.
+        let unfinished = git::unfinished_work(copy_path)?;
+        if !unfinished.is_empty() {
+            return Ok(RemoveOutcome::Kept {
+                explanation: format!(
+                    "git has unfinished work in it ({}), and may hold changes for it that are \
+                     nowhere else; finish it there or give it up",
+                    unfinished.join(", ")
+                ),
+                blocking_paths: Vec::new(),
+                anyway_removes: true,
+            });
+        }
+
         // What the copy has checked out now, on whatever branch or none: a commit made after
         // the merge, or on a branch of the worker's own, lives in this copy alone. It is
         // looked for in the project's own branch, by name: a project that has no branch
@@ -3334,6 +3351,91 @@ mod tests {
             other => panic!("expected NotThere with its branch left, got {other:?}"),
         }
         assert!(git::branch_exists(&repo, "cf4/T-100"));
+    }
+
+    #[test]
+    fn a_copy_in_which_git_holds_work_for_an_unfinished_merge_is_kept() {
+        // The worker had a draft it had not committed, merged another branch with
+        // `--autostash` (git sets the draft aside for the merge), settled the conflict for
+        // its own side, and reported before finishing the merge. Nothing shows as changed:
+        // the draft is in a commit that git holds for this copy alone, on no branch.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-100", None).unwrap();
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["branch", "-q", "other"]);
+        fs::write(copy.join("README.md"), "# mine\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "mine"]);
+        worker_git(copy, &["switch", "-q", "other"]);
+        fs::write(copy.join("README.md"), "# theirs\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "theirs"]);
+        worker_git(copy, &["switch", "-q", "cf4/T-100"]);
+        fs::write(copy.join("app.txt"), "the worker's draft\n").unwrap();
+        // The merge stops at the conflict, with the draft set aside.
+        let _ = git::run_git(copy, &["merge", "--autostash", "other"]);
+        worker_git(copy, &["checkout", "--ours", "README.md"]);
+        worker_git(copy, &["add", "README.md"]);
+        let draft = git::run_git_text(copy, &["rev-parse", "--verify", "MERGE_AUTOSTASH"]).unwrap();
+        assert!(git::status_porcelain_z(copy, true).unwrap().is_empty(), "nothing shows as changed");
+        merged(&mgr, &repo, &rec);
+
+        // Both careful looks keep it, and say what git is in the middle of.
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_kept_copy(&repo, &rec)] {
+            let (why, _, anyway_removes) = kept(asked.unwrap());
+            assert!(why.contains("a merge"), "{why}");
+            assert!(anyway_removes, "the person's word removes it, having been shown that");
+        }
+        assert!(copy.exists());
+        let still = git::run_git_text(copy, &["rev-parse", "--verify", "MERGE_AUTOSTASH"]).unwrap();
+        assert_eq!(still, draft);
+
+        // On the person's word it goes.
+        assert!(matches!(
+            mgr.remove_copy_anyway(&repo, &rec).unwrap(),
+            RemoveOutcome::Removed { .. }
+        ));
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_copy_git_is_in_the_middle_of_something_in_is_kept_whatever_that_is() {
+        // A cherry-pick and a rebase that stopped at a conflict, and a bisect under way.
+        let middle_of: [(&[&[&str]], &str); 3] = [
+            (&[&["cherry-pick", "other"]], "a cherry-pick"),
+            (&[&["rebase", "other"]], "a rebase"),
+            (
+                &[&["bisect", "start"], &["bisect", "bad"], &["bisect", "good", "HEAD~1"]],
+                "a bisect",
+            ),
+        ];
+        for (commands, what) in middle_of {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            init_repo(&repo);
+            let mgr = WorktreeManager::new(tmp.path().join("copies"));
+            let rec = mgr.create_copy(&repo, "demo", "T-100", None).unwrap();
+            let copy = Path::new(&rec.path);
+            worker_git(copy, &["branch", "-q", "other"]);
+            fs::write(copy.join("README.md"), "# mine\n").unwrap();
+            worker_git(copy, &["commit", "-q", "-am", "mine"]);
+            worker_git(copy, &["switch", "-q", "other"]);
+            fs::write(copy.join("README.md"), "# theirs\n").unwrap();
+            worker_git(copy, &["commit", "-q", "-am", "theirs"]);
+            worker_git(copy, &["switch", "-q", "cf4/T-100"]);
+            for command in commands {
+                let mut with_a_name = vec!["-c", "user.name=Worker", "-c", "user.email=worker@example.com"];
+                with_a_name.extend(*command);
+                let _ = git::run_git(copy, &with_a_name);
+            }
+            let (why, _, anyway_removes) = kept(mgr.remove_kept_copy(&repo, &rec).unwrap());
+            assert!(why.contains(what), "in the middle of {what}: {why}");
+            assert!(anyway_removes);
+            assert!(copy.exists());
+        }
     }
 
     #[test]

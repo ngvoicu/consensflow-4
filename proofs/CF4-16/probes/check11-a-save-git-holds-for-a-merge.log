@@ -1,0 +1,12 @@
+   Compiling cf-worktrees v4.0.0-alpha.1 (/private/tmp/cf4-review-T26.znDosv/crates/cf-worktrees)
+   Compiling cf-host v4.0.0-alpha.1 (/private/tmp/cf4-review-T26.znDosv/crates/cf-host)
+   Compiling cf4 v4.0.0-alpha.1 (/private/tmp/cf4-review-T26.znDosv/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.76s
+     Running tests/review_t26.rs (target/debug/deps/review_t26-ef3bb057e32d771b)
+
+running 1 test
+Worker created autostash before accept, kept for build; saved draft in 2499e2cbdf42b9f802b97332872844f705140c4b: plain removal="T-1's copy is removed. Its branch is left: cf4/T-1 is left as it is; when you no longer want it: git branch -d cf4/T-1.\n", unreachable=true, stash list="", folder=false, row=false
+test review_save_already_pending_at_accept ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 2.29s
+

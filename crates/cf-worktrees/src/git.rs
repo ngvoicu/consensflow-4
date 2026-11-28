@@ -538,6 +538,54 @@ pub fn worktree_named(
     Ok(back.parent().map(Path::to_path_buf))
 }
 
+/// What git itself is in the middle of in a checkout: a merge, a rebase, a cherry-pick, a
+/// revert, a bisect, or refs that are the checkout's alone. Git keeps these in its own folder
+/// for the checkout, with whatever it set aside for them (the changes `--autostash` put by,
+/// the commits a rebase has yet to replay), and none of it shows as a changed file. Empty
+/// when there is nothing.
+pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError> {
+    const KEPT_BY_GIT: &[(&str, &str)] = &[
+        ("MERGE_HEAD", "a merge"),
+        ("MERGE_AUTOSTASH", "changes set aside for a merge"),
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+        ("BISECT_LOG", "a bisect"),
+    ];
+    let mut asked = vec!["rev-parse"];
+    for (name, _) in KEPT_BY_GIT {
+        asked.extend(["--git-path", name]);
+    }
+    let said = run_git_text(checkout_dir, &asked)?;
+    let mut found: Vec<String> = Vec::new();
+    for ((_, what), path) in KEPT_BY_GIT.iter().zip(said.lines()) {
+        let path = Path::new(path.trim());
+        let there = if path.is_absolute() {
+            path.try_exists()?
+        } else {
+            checkout_dir.join(path).try_exists()?
+        };
+        if there && !found.iter().any(|known| known == what) {
+            found.push((*what).to_owned());
+        }
+    }
+    let its_own = run_git_text(
+        checkout_dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/bisect",
+            "refs/worktree",
+            "refs/rewritten",
+        ],
+    )?;
+    if its_own.lines().any(|name| !name.trim().is_empty()) {
+        found.push("refs that are this copy's alone".to_owned());
+    }
+    Ok(found)
+}
+
 /// Whether the repository that answers at this folder has this commit.
 pub fn has_commit(repo_dir: &Path, commit: &str) -> bool {
     matches!(

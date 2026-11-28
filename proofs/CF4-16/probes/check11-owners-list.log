@@ -1,0 +1,14 @@
+   Compiling cf-worktrees v4.0.0-alpha.1 (/private/tmp/cf4-review-T26.znDosv/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.36s
+     Running unittests src/lib.rs (target/debug/deps/cf_worktrees-d40753f90a0f76f6)
+
+running 2 tests
+test manager::tests::review_offline_links ... offline physical=true chained=false its folder is not at /var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpELmbaE/copies/demo/T-1 now, and git still has the checkout, with whatever was staged in it. If it is on a disk that is away, bring that back and ask again. If the folder was moved, tell git where it is with: git worktree repair <where it is now>. Only if it was deleted, tell git with: git worktree remove --force '/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpELmbaE/copies/demo/T-1'; then ask again
+offline physical=false chained=false it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpef0Nvi/volume/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpef0Nvi/volume/demo/T-1' '/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpef0Nvi/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpef0Nvi/volume/demo/T-1'; then ask again
+offline physical=true chained=true it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUq3KmF/volume/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUq3KmF/volume/demo/T-1' '/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUq3KmF/copies/demo/T-1'; or remove it there yourself with: git worktree remove '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUq3KmF/volume/demo/T-1'; then ask again
+ok
+test manager::tests::review_shared_base_replacement ... replacement result=NotThere { branch_deleted: None, branch_left: None } original still registers copy=true
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 1.93s
+
