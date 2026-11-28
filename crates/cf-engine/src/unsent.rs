@@ -44,6 +44,16 @@ impl UnsentInput {
     }
 
     fn take(&mut self, bytes: &[u8], for_the_prompt: bool) {
+        // A read that is nothing but Esc is the Esc key, pressed once or more: a key's own
+        // sequence comes in one read. Nothing is waited for after it. Taken for the
+        // beginning of a sequence, it would swallow the next key, or the beginning of the
+        // next paste, whose line ends would then count as Enter and a real draft as none.
+        // A sequence cut right after its Esc into a read of its own is read as text for
+        // this: on the side of "there is a draft".
+        if !bytes.is_empty() && bytes.iter().all(|&byte| byte == 0x1b) {
+            self.seq = Seq::None;
+            return;
+        }
         for &byte in bytes {
             match self.seq {
                 Seq::Escape => {
@@ -53,6 +63,8 @@ impl UnsentInput {
                             Seq::Csi
                         }
                         b'O' => Seq::Ss3,
+                        // An Esc after an Esc begins a sequence of its own.
+                        0x1b => Seq::Escape,
                         // Alt+Enter and the like: a new line in the draft, nothing sent.
                         _ => Seq::None,
                     };
@@ -226,7 +238,30 @@ mod tests {
 
     #[test]
     fn a_sequence_split_across_two_reads_is_still_one_sequence() {
-        assert!(!after(&[b"\x1b", b"[", b"A"]));
+        assert!(!after(&[b"\x1b[", b"A"]));
+        assert!(!after(&[b"abc\x7f\x7f\x7f\x1b", b"[A"]));
         assert!(after(&[b"\x1b[20", b"0~", b"\r"]));
+    }
+
+    #[test]
+    fn a_read_that_is_only_esc_is_the_esc_key() {
+        // A key's own sequence comes in one read, so an Esc that comes by itself is the Esc
+        // key, and what follows it is whatever it is by itself: text, or a paste. Taken for
+        // the beginning of a sequence, it would swallow the next key, or the beginning of a
+        // paste, and a real draft would count as none.
+        assert!(after(&[b"\x1b", b"OK"]));
+        assert!(after(&[b"\x1b", b"y"]));
+        assert!(after(&[b"\x1b\x1b", b"y"]));
+        assert!(after(&[b"\x1b", b"\x1b[200~a\rb\r\x1b[201~"]));
+        // Two Escs in one read before a paste: the second begins the paste's sequence.
+        assert!(after(&[b"\x1b\x1b[200~a\rb\r\x1b[201~"]));
+        // The cost, on the side of "there is a draft": a sequence cut right after its Esc
+        // into a read of its own is read as text.
+        assert!(after(&[b"\x1b", b"[A"]));
+        // The same for keys that went to a question.
+        let mut input = UnsentInput::default();
+        input.feed_elsewhere(b"\x1b");
+        input.feed(b"\x1b[200~a\rb\r\x1b[201~");
+        assert!(input.pending());
     }
 }

@@ -979,6 +979,51 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_after_esc_is_a_draft_whatever_the_esc_was_for() {
+        // Esc answers a question ("No"), or stops a turn. The next thing the person does in
+        // that terminal is paste a block whose lines end in line ends, and leave it there to
+        // write more. The Esc was a key by itself: it does not swallow the beginning of the
+        // paste, and the line ends in the paste send nothing.
+        let paste = b"\x1b[200~error: build failed\rat src/main.rs:12\r\x1b[201~";
+        for asked in [true, false] {
+            let mut t = idle(TYPED);
+            t.status(1000, Some(Working));
+            if asked {
+                t.status(2000, Some(Blocked));
+            }
+            t.keys(3000, b"\x1b");
+            t.status(3030, Some(Done));
+            t.keys(5000, paste);
+            let later = 5000 + PERSON_QUIET_MS + 1;
+            assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "asked: {asked}");
+            assert_eq!(t.next(later, Some(1), false), Step::Nothing, "the paste would be sent");
+        }
+    }
+
+    #[test]
+    fn a_short_reply_typed_after_esc_is_a_draft() {
+        // The first key after an Esc is not taken for the rest of a sequence: "OK" typed
+        // after Esc is two characters in the prompt.
+        for reply in [&b"ok"[..], &b"OK"[..], &b"y"[..]] {
+            let mut t = idle(TYPED);
+            t.status(1000, Some(Working));
+            t.status(2000, Some(Blocked));
+            t.keys(3000, b"\x1b");
+            t.status(3030, Some(Done));
+            for (i, key) in reply.iter().enumerate() {
+                t.keys(5000 + i as u64 * 100, std::slice::from_ref(key));
+            }
+            let later = 6000 + PERSON_QUIET_MS;
+            assert_eq!(
+                t.held(later, Some(1)),
+                Some(Hold::UnsentInput),
+                "{:?}",
+                String::from_utf8_lossy(reply)
+            );
+        }
+    }
+
+    #[test]
     fn a_read_ends_the_doubt_about_a_command_stopped_at_its_limit() {
         // `unsure` says a command was stopped before it was known to have handed the line
         // in. The agent read: it was handed in. A watcher that saw only the end of that turn
