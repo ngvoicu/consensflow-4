@@ -177,7 +177,9 @@ impl Telling {
         // it is no draft, and an Enter there is not the Enter for a line in the prompt. The
         // question takes them with it when it closes. A screen the person opened is another
         // matter: nothing says it is really there, so what is typed then stays a draft.
-        if self.state != Some(ProgramState::Blocked) {
+        if self.state == Some(ProgramState::Blocked) {
+            self.draft.feed_elsewhere(bytes);
+        } else {
             self.draft.feed(bytes);
             if bytes.contains(&b'\r') {
                 self.person_entered = true;
@@ -953,6 +955,27 @@ mod tests {
         t.status(5000, Some(Done));
         let later = 2000 + PERSON_QUIET_MS + 1;
         assert_eq!(t.next(later, Some(1), false), Step::PressEnter);
+    }
+
+    #[test]
+    fn a_paste_cut_by_the_question_does_not_leave_the_draft_in_a_paste_for_good() {
+        // A paste into the prompt that a question interrupts: its start went to the prompt,
+        // its end to the question. The draft must not believe a paste is open for good: an
+        // Enter would then count as a new line in it, and the way out the reason gives
+        // would never work.
+        let mut t = idle(TYPED);
+        t.status(1000, Some(Working));
+        t.keys(2000, b"\x1b[200~some pasted text");
+        t.status(2001, Some(Blocked));
+        t.keys(2002, b"\x1b[201~");
+        t.status(3000, Some(Working));
+        t.status(9000, Some(Done));
+        let later = 9000 + PERSON_QUIET_MS + 1;
+        assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput));
+        // The person sends what is in the prompt.
+        t.keys(20_000, b"\r");
+        let later = 20_000 + PERSON_QUIET_MS + 1;
+        assert_eq!(t.held(later, Some(1)), None, "held for unsent text that Enter cannot clear");
     }
 
     #[test]

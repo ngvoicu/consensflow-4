@@ -32,6 +32,18 @@ pub struct UnsentInput {
 impl UnsentInput {
     /// Takes the bytes the person's keys produced, in the order they were typed.
     pub fn feed(&mut self, bytes: &[u8]) {
+        self.take(bytes, true);
+    }
+
+    /// Takes keys that went somewhere other than the prompt, to a question the harness
+    /// asked: nothing of them is text in the draft, and no Enter among them sends it. Where
+    /// a sequence or a paste begins and ends is followed all the same, since the next keys
+    /// for the prompt are read by it.
+    pub fn feed_elsewhere(&mut self, bytes: &[u8]) {
+        self.take(bytes, false);
+    }
+
+    fn take(&mut self, bytes: &[u8], for_the_prompt: bool) {
         for &byte in bytes {
             match self.seq {
                 Seq::Escape => {
@@ -49,22 +61,24 @@ impl UnsentInput {
                 Seq::Csi => {
                     if (0x40..=0x7e).contains(&byte) {
                         self.seq = Seq::None;
-                        self.csi_ended(byte);
+                        self.csi_ended(byte, for_the_prompt);
                     } else if self.csi.len() < 16 {
                         self.csi.push(byte);
                     }
                 }
-                Seq::None => self.plain(byte),
+                Seq::None if byte == 0x1b => self.seq = Seq::Escape,
+                Seq::None if for_the_prompt => self.plain(byte),
+                Seq::None => {}
             }
         }
     }
 
-    fn csi_ended(&mut self, last: u8) {
+    fn csi_ended(&mut self, last: u8, for_the_prompt: bool) {
         match (self.csi.as_slice(), last) {
             (b"200", b'~') => self.in_paste = true,
             (b"201", b'~') => self.in_paste = false,
             // Enter, as terminals that report keys as sequences send it without a modifier.
-            (b"13" | b"13;1", b'u') if !self.in_paste => self.sent(),
+            (b"13" | b"13;1", b'u') if !self.in_paste && for_the_prompt => self.sent(),
             _ => {}
         }
     }
@@ -87,7 +101,6 @@ impl UnsentInput {
 
     fn plain(&mut self, byte: u8) {
         match byte {
-            0x1b => self.seq = Seq::Escape,
             b'\r' if !self.in_paste => self.sent(),
             0x7f | 0x08 => self.chars = self.chars.saturating_sub(1),
             // A new line pasted or typed into the draft is part of the draft.
@@ -181,6 +194,34 @@ mod tests {
         assert!(!input.take_command_sent());
         input.feed(b"hello\r");
         assert!(!input.take_command_sent());
+    }
+
+    #[test]
+    fn keys_that_went_elsewhere_are_no_text_and_send_nothing_but_are_followed() {
+        // Keys that went to a question the harness asked, not to the prompt.
+        let mut input = UnsentInput::default();
+        input.feed(b"half a thought");
+        input.feed_elsewhere(b"y");
+        input.feed_elsewhere(b"\r");
+        input.feed_elsewhere(b"\x1b[13u");
+        assert!(input.pending(), "an Enter that went elsewhere sent the draft");
+        input.feed(b"\r");
+        assert!(!input.pending());
+        input.feed_elsewhere(b"/model\r");
+        assert!(!input.pending());
+        assert!(!input.take_command_sent(), "a line typed elsewhere was taken for a command");
+
+        // Where a paste and a sequence begin and end is followed all the same: the next
+        // keys for the prompt are read by it.
+        let mut input = UnsentInput::default();
+        input.feed(b"\x1b[200~pasted");
+        input.feed_elsewhere(b"\x1b[201~");
+        input.feed(b"\r");
+        assert!(!input.pending(), "the paste was never seen to end");
+        let mut input = UnsentInput::default();
+        input.feed_elsewhere(b"\x1b[");
+        input.feed(b"A");
+        assert!(!input.pending(), "the end of a sequence was taken for text");
     }
 
     #[test]

@@ -889,6 +889,108 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
     );
 }
 
+/// How long Claude Code goes on reporting its question after the question was answered. The
+/// board does not count keys typed while a question is reported as unsent text; a harness
+/// that went on reporting one after it had closed would have text typed into its prompt
+/// meanwhile go uncounted. A worker is told to run a command that takes twelve seconds;
+/// Claude Code asks before it; the test answers "yes, once" with the question's own key and
+/// notes each report that follows with its time.
+///
+/// ```sh
+/// cargo test -p cf4 --test contract -- --ignored --nocapture live_claude_a_question
+/// ```
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_claude_a_question_is_no_longer_reported_once_it_is_answered() {
+    use base64::Engine as _;
+    use cf_proto::ProgramState;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    let scene = Scene::make(Some(&repo), |root| {
+        Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process())
+    });
+    scene.cf4(&[
+        "seat", "add", "w1", "--harness", "claude", "--model", &model, "--",
+        "--permission-mode", "acceptEdits",
+    ]);
+    scene.cf4(&[
+        "task",
+        "new",
+        "Wait a little",
+        "--brief",
+        // A command Claude Code asks before, in the mode it is started in here: it runs a
+        // program of the worker's own writing. `sleep 12; echo slept` it runs unasked.
+        "First run this one shell command, exactly as written, and nothing before it: \
+         python3 -c \"import time; time.sleep(12); print('slept')\". When it has ended, \
+         finish the task with the result: slept.",
+        "--to",
+        "w1",
+    ]);
+    let seat = || scene.board().seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+    let state = || seat().status.map(|status| status.state);
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while state() != Some(ProgramState::Blocked) {
+        if Instant::now() >= deadline {
+            let (_, board, _) = scene.cf4_raw(&["board"]);
+            let (_, screen, _) = scene.cf4_raw(&["screen", "w1"]);
+            panic!("the worker never asked before its command\n{board}\n{screen}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The key is sent only when the screen shows which choice is "yes, this once": another
+    // choice there saves an answer into the person's settings.
+    let screen = scene.cf4(&["screen", "w1"]);
+    let once = screen
+        .lines()
+        .find(|line| line.contains("1. Yes"))
+        .unwrap_or_else(|| panic!("no choice 1 on the question; nothing was typed\n{screen}"));
+    assert!(!once.contains("don't ask"), "choice 1 is not once-only; nothing was typed\n{screen}");
+
+    let pane_id = seat().pane_id.unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+            .await
+            .unwrap();
+        let request = HostRequest::PaneInput {
+            pane_id,
+            data_base64: base64::engine::general_purpose::STANDARD.encode(b"1"),
+        };
+        assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+    });
+    let answered = Instant::now();
+    let mut seen = vec![(0_u128, Some(ProgramState::Blocked))];
+    while answered.elapsed() < Duration::from_secs(20) {
+        let now = state();
+        if seen.last().map(|(_, was)| *was) != Some(now) {
+            seen.push((answered.elapsed().as_millis(), now));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("reports after the answer, in milliseconds: {seen:?}");
+    let left = seen
+        .iter()
+        .find(|(_, state)| *state != Some(ProgramState::Blocked))
+        .map(|(at, _)| *at);
+    // The command itself takes twelve seconds: a question still reported while it runs
+    // would show here as a report that changes only after it.
+    assert!(
+        left.is_some_and(|at| at < 3000),
+        "the question was still reported {left:?} ms after its answer: {seen:?}"
+    );
+    scene.wait_live(180, "T-1", TaskState::Done);
+    // The key that answered the question left no unsent text behind: a message for the
+    // seat is not held for it.
+    scene.cf4(&["say", "w1", "Thank you. Nothing more to do."]);
+    std::thread::sleep(Duration::from_secs(3));
+    let held = seat().held;
+    assert!(
+        !held.as_deref().is_some_and(|why| why.contains("unsent text")),
+        "held for a draft that is not there: {held:?}"
+    );
+}
+
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {

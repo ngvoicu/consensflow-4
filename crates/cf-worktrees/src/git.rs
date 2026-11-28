@@ -10,9 +10,6 @@ pub enum WorktreeError {
     Git { cmd: String, stderr: String },
     #[error("project folder is not on a named git branch (detached HEAD)")]
     DetachedHead,
-    /// Git would not write over files in the project that are in no commit.
-    #[error("{0}")]
-    WouldOverwrite(String),
     #[error("invalid path or identifier: {0}")]
     InvalidPath(String),
     #[error("worktree carry limit exceeded: {0}")]
@@ -362,23 +359,46 @@ pub fn checked_out_before(dir: &Path) -> Vec<String> {
     seen
 }
 
-/// Where git has a checkout on `branch`, when it has one.
-pub fn worktree_on_branch(repo_dir: &Path, branch: &str) -> Option<std::path::PathBuf> {
-    let listed = run_git(repo_dir, &["worktree", "list", "--porcelain", "-z"]).ok()?;
-    let wanted = format!("branch refs/heads/{branch}");
-    let mut at = None;
-    // Each checkout is a run of lines ended by an empty one: where it is, then what it has
-    // checked out.
+/// A checkout git has registered: where, as git names the place, and on which branch, when
+/// it is on one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    pub at: String,
+    pub branch: Option<String>,
+}
+
+/// The checkouts git has registered, the folder of each being there or not.
+pub fn worktrees_registered(repo_dir: &Path) -> Result<Vec<Checkout>, WorktreeError> {
+    let listed = run_git(repo_dir, &["worktree", "list", "--porcelain", "-z"])?;
+    let mut found: Vec<Checkout> = Vec::new();
+    // Each checkout is a run of lines: where it is, then what it has checked out.
     for line in listed.split(|&b| b == 0) {
-        if line.is_empty() {
-            at = None;
-        } else if let Some(path) = line.strip_prefix(b"worktree ") {
-            at = Some(String::from_utf8_lossy(path).into_owned());
-        } else if line == wanted.as_bytes() {
-            return at.map(std::path::PathBuf::from);
+        if let Some(path) = line.strip_prefix(b"worktree ") {
+            found.push(Checkout {
+                at: String::from_utf8_lossy(path).into_owned(),
+                branch: None,
+            });
+        } else if let (Some(name), Some(last)) =
+            (line.strip_prefix(b"branch refs/heads/"), found.last_mut())
+        {
+            last.branch = Some(String::from_utf8_lossy(name).into_owned());
         }
     }
-    None
+    Ok(found)
+}
+
+/// Whether two names are one folder: the folder itself when it is there, else the folder it
+/// would be in and its own name. Git writes the resolved name down.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    let resolved = |path: &Path| {
+        std::fs::canonicalize(path).unwrap_or_else(|_| {
+            match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                _ => path.to_path_buf(),
+            }
+        })
+    };
+    a == b || resolved(a) == resolved(b)
 }
 
 /// Whether the repository has a branch of this name.
@@ -446,20 +466,14 @@ pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), Work
         .cwd(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("CF4_NO_MERGE_OPTIONS", "")
-        // Git's own words, in the one language they are read in below.
-        .env("LC_ALL", "C")
         .output()?;
     if !out.success() {
-        let stderr = said(&out.stderr);
-        // Git says which files it would not write over; anything else it stops for is a
-        // reason of its own, and is passed on as that.
-        return Err(if stderr.contains("would be overwritten") {
-            WorktreeError::WouldOverwrite(stderr)
-        } else {
-            WorktreeError::Git {
-                cmd: format!("git merge --ff-only {commit}"),
-                stderr,
-            }
+        // Why git stopped is not read out of its words, which come in the person's own
+        // language, and nothing is set here to change that: a hook of the project's runs
+        // under this command too. Whoever asked looks at the project instead.
+        return Err(WorktreeError::Git {
+            cmd: format!("git merge --ff-only {commit}"),
+            stderr: said(&out.stderr),
         });
     }
     if is_ancestor(repo_dir, commit, "HEAD") {
@@ -475,18 +489,8 @@ pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), Work
 /// Whether git has a checkout registered at `path`, the folder being there or not: one that
 /// was moved or deleted by hand is registered still, with whatever was staged in it.
 pub fn worktree_registered(repo_dir: &Path, path: &Path) -> bool {
-    // Two spellings of one folder are one: git writes the resolved name down.
-    let resolved = |path: &Path| match (path.parent().map(std::fs::canonicalize), path.file_name()) {
-        (Some(Ok(parent)), Some(name)) => parent.join(name),
-        _ => path.to_path_buf(),
-    };
-    let wanted = resolved(path);
-    let Ok(listed) = run_git(repo_dir, &["worktree", "list", "--porcelain", "-z"]) else {
-        return false;
-    };
-    listed
-        .split(|&b| b == 0)
-        .filter_map(|entry| entry.strip_prefix(b"worktree "))
-        .map(|at| Path::new(&String::from_utf8_lossy(at).into_owned()).to_path_buf())
-        .any(|at| at == path || resolved(&at) == wanted)
+    worktrees_registered(repo_dir)
+        .unwrap_or_default()
+        .iter()
+        .any(|made| same_place(Path::new(&made.at), path))
 }

@@ -1,0 +1,70 @@
+===== review-neighbours.log
+
+running 5 tests
+test an_unlogged_previous_branch ... disabled reflogs: tips=0, loan=["sample"], accept=Ok(CarriedPathsCommitted { paths: ["sample"], message: "its commits hold private files that were only lent to the copy: sample" })
+ok
+test checkout_with_unborn_task_branch ... unborn checkout: before="worktree /private/tmp/cf4-review-T10.k7IoOy/probe-tmp/.tmpoyWpxG/project\nHEAD 993e465bf0d10f6a9ecfb0410ffd7936e3d4311b\nbranch refs/heads/main\n\nworktree /private/tmp/cf4-review-T10.k7IoOy/probe-tmp/.tmpoyWpxG/existing-checkout\nHEAD 0000000000000000000000000000000000000000\nbranch refs/heads/cf4/T-1", create=Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T10.k7IoOy/probe-tmp/.tmpoyWpxG/copies/demo/T-1 993e465bf0d10f6a9ecfb0410ffd7936e3d4311b", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: 'cf4/T-1' is already used by worktree at '/private/tmp/cf4-review-T10.k7IoOy/probe-tmp/.tmpoyWpxG/existing-checkout'" }), folder=false, staged=Err(Io(Os { code: 2, kind: NotFound, message: "No such file or directory" })), file=Err(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+ok
+test historical_inspection_omits_unrelated_loan ... previously inspected release commit; current task has zero commits, loan plan=[]
+ok
+test locale_of_checkout_hook ... hook counts é: accept=Merged { merged_commit: "b10f71fd1357b6975690cf9855a25fe302beb860", committed_leftovers: true } produced 2, same hook with caller locale produced 1, exit=exit status: 0
+ok
+test mode_changes_and_untouched_read_only_loan ... folder permissions original=777, delivered=777, changed to=Some(1023), result=Ok(Removed)
+folder permissions original=550, delivered=550, changed to=None, result=Err(Io(Os { code: 13, kind: PermissionDenied, message: "Permission denied" }))
+folder permissions original=770, delivered=770, changed to=Some(448), result=Ok(Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/shared"] })
+folder permissions original=750, delivered=750, changed to=None, result=Ok(Removed)
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.25s
+
+
+===== review-expiry.log
+
+running 1 test
+standard reflog expiry: feature tip in HEAD log before=true, after=false, feature branch still points to it=true, plan=["sample"], accept=CarriedPathsCommitted { paths: ["sample"], message: "its commits hold private files that were only lent to the copy: sample" }
+test normal_expiry_while_feature_branch_still_exists ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.81s
+
+
+===== review-project-mode.log
+
+running 1 test
+only project folder mode changed; removal=Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/shared"] }
+test mode_changed_only_in_project ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.54s
+
+
+===== review-cwd.log
+holder 77546 /private/tmp/cf4-review-T10.k7IoOy/lîve\日本/sub
+path "/private/tmp/cf4-review-T10.k7IoOy/lîve\\日本" => Some([77546])
+path "/System/Volumes/Data/private/tmp/cf4-review-T10.k7IoOy/lîve\\日本" => Some([77546])
+holder 77588 /System/Volumes/Data/private/tmp/cf4-review-T10.k7IoOy/lîve\日本/sub
+path "/private/tmp/cf4-review-T10.k7IoOy/lîve\\日本" => Some([77588])
+path "/System/Volumes/Data/private/tmp/cf4-review-T10.k7IoOy/lîve\\日本" => Some([77588])
+self scan Some([])
+self scan Some([])
+self scan Some([])
+
+===== review-parallel-cwd.log
+pass 0: [Some([81353, 81354]), Some([81352, 81354]), Some([81352, 81353, 81355, 81356])]
+pass 1: [Some([81401, 81402]), Some([81402, 81403]), Some([81401, 81403])]
+pass 2: [Some([81513, 81515]), Some([81514, 81515]), Some([81513, 81514])]
+pass 3: [Some([81575, 81576]), Some([81576, 81577]), Some([81575, 81577])]
+
+===== review-repeat.log (the 30 delayed saves; last lines)
+ok
+test restart_while_verifying_base_mislabels_returned_work ... restart at base, return to task: loan=[], prior worker contents=Ok("worker fixture"), outcome=Merged { merged_commit: "38f77ed2a6ca3c32e1d73f55718ceac25d2656da", committed_leftovers: false }
+ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.94s
+
+
+===== review-T-11-tests.log (delivery)
+test a_key_that_beats_the_blocked_report_is_still_a_draft ... ok
+test keys_typed_into_the_prompt_while_blocked_is_still_reported_are_uncounted ... ok
+test a_paste_cut_by_the_question_does_not_leave_the_draft_in_a_paste_for_good ... FAILED
+thread 'a_paste_cut_by_the_question_does_not_leave_the_draft_in_a_paste_for_good' (100191697) panicked at crates/cf-engine/tests/review_t11.rs:68:5:
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.00s

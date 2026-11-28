@@ -59,7 +59,9 @@ pub enum AcceptOutcome {
         paths: Vec<String>,
         message: String,
     },
-    /// The branch's own commits hold private files that were only lent to the copy.
+    /// The branch's own commits hold files under names that are only lent to the copy.
+    /// Whether what they hold is the person's private file or a file of the worker's own
+    /// that had the name first is not known, and is not said.
     CarriedPathsCommitted {
         paths: Vec<String>,
         message: String,

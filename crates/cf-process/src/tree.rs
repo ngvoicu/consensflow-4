@@ -490,6 +490,10 @@ pub fn working_in(dir: &std::path::Path) -> Option<Vec<u32>> {
         .into_iter()
         .find(|at| std::path::Path::new(at).is_file())
         .unwrap_or("lsof");
+    // One look at a time: a lister stands in the folder it looks at, and two that look at
+    // one folder at once would each take the other for somebody working there.
+    static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = LOOKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     // The lister is started in the folder itself, and lists itself among the others. It
     // writes a name in a way of its own (a backslash doubled, and whatever is not plain
     // ASCII as `\xNN` or as it is, by the language set), so the folder's name is not

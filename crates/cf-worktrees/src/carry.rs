@@ -325,11 +325,14 @@ fn collect_changed(
 }
 
 /// Whether two files may be read, written and run by the same people: making a script
-/// runnable is a change like any other.
+/// runnable is a change like any other. The nine bits are compared, and the one beside them
+/// that lending hands over as it is ("only the owner removes"). The other two ("run as its
+/// owner", "as its group") the system may drop when a file is copied to where its group
+/// cannot be kept: compared, they would make an untouched copy look changed.
 #[cfg(unix)]
 fn same_mode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    a.permissions().mode() & 0o777 == b.permissions().mode() & 0o777
+    a.permissions().mode() & 0o1777 == b.permissions().mode() & 0o1777
 }
 
 #[cfg(not(unix))]
@@ -344,10 +347,12 @@ pub fn remove_carried_paths(
     for rel in carried_paths {
         let norm = normalize_rel(rel)?;
         let target = worktree_dir.join(&norm);
-        if !target.exists() {
+        // The thing itself, never what a link points to: a link that leads nowhere is there.
+        let Ok(there) = fs::symlink_metadata(&target) else {
             continue;
-        }
-        if target.is_dir() {
+        };
+        if there.is_dir() {
+            make_removable(&target);
             fs::remove_dir_all(&target)?;
         } else {
             fs::remove_file(&target)?;
@@ -355,6 +360,31 @@ pub fn remove_carried_paths(
     }
     Ok(())
 }
+
+/// Lets a folder, and every folder in it, be emptied by its owner. A folder lent as one
+/// nobody may write to is in the copy as such, and could not be taken away otherwise.
+#[cfg(unix)]
+fn make_removable(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            make_removable(&entry.path());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn make_removable(_dir: &Path) {}
 
 fn measure_tree(
     path: &Path,

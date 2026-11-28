@@ -134,10 +134,15 @@ impl WorktreeManager {
             carried_paths,
             uncopied_main_changes: Vec::new(),
         };
-        // Neither folder, branch nor a checkout registered by git was there: whatever of them
-        // is there from here on was made by this call. A copy that cannot be finished is taken away again, so that it
-        // does not stand in the way of the next try. Git may have made both and still end
-        // badly: a hook of the project's own runs after the checkout.
+        // A copy that cannot be finished is taken away again, so that it does not stand in
+        // the way of the next try: git may make the folder and the branch and still end
+        // badly, since a hook of the project's own runs after the checkout. What is taken
+        // away is the checkout git has then and did not have before, at the copy's folder
+        // and on its branch: all three, since each alone has been somebody else's. Git takes
+        // two spellings of a name for one folder; a branch with no commit yet is "not there"
+        // while somebody's checkout stands on it; and a checkout that is new since may be
+        // one a hook, or the person, made meanwhile.
+        let before = git::worktrees_registered(project_dir)?;
         let made = git::run_git(
             project_dir,
             &["worktree", "add", "-b", &branch, &copy_str, &base_commit],
@@ -154,7 +159,7 @@ impl WorktreeManager {
                 ..record
             }),
             Err(why) => {
-                self.discard_new_copy(project_dir, &record(Vec::new()));
+                self.discard_made_since(project_dir, &before, &record(Vec::new()));
                 Err(why)
             }
         }
@@ -335,7 +340,7 @@ impl WorktreeManager {
         if !committed.is_empty() {
             return Ok(AcceptOutcome::CarriedPathsCommitted {
                 message: format!(
-                    "its commits hold private files that were only lent to the copy: {}",
+                    "its commits hold files under names that are only lent to the copy: {}",
                     committed.join(", ")
                 ),
                 paths: committed,
@@ -417,17 +422,31 @@ impl WorktreeManager {
                         actual,
                     });
                 }
-                // Only what git itself says is a file it would write over is called that;
-                // whatever else it stops for (a signature it wants, a hook of the project's)
-                // is passed on in its own words.
-                let WorktreeError::WouldOverwrite(files) = stopped else {
+                // What of the person's is in the way now is looked for in the project, not
+                // read out of git's words: a file in no commit where the merge would write,
+                // or a change of theirs, not committed, to a file the merge changes. With
+                // neither there, git stopped for a reason of its own (a signature it wants,
+                // a hook of the project's), which is passed on as git said it.
+                let in_way: Vec<String> = git::status_porcelain_z(project_dir, true)?
+                    .into_iter()
+                    .filter(|e| {
+                        if e.is_untracked() || e.is_ignored() {
+                            in_the_way(&e.path)
+                        } else {
+                            merge_touched.contains(e.path.trim_end_matches('/'))
+                        }
+                    })
+                    .map(|e| e.path)
+                    .collect();
+                if in_way.is_empty() {
                     return Err(stopped);
-                };
+                }
                 return Ok(AcceptOutcome::BlockedByMainFiles {
                     message: format!(
-                        "git would not write over files of yours in the project: {files}"
+                        "git would not write over files of yours in the project: {}",
+                        in_way.join(", ")
                     ),
-                    paths: Vec::new(),
+                    paths: in_way,
                 });
             }
         }
@@ -454,24 +473,60 @@ impl WorktreeManager {
         })
     }
 
-    /// Takes away a copy that was just made and never given to anyone: its folder, the two
-    /// files beside it and its branch. Nobody has worked in it, so nothing is asked.
-    ///
-    /// The copy is found by its branch, not by its folder's name. The branch was not there
-    /// before the copy was made, so a checkout on it is the copy. A checkout git has under
-    /// this folder's name on another branch, or on none, is somebody else's, moved by hand
-    /// perhaps and registered under a spelling of the name the system takes for the same:
-    /// asked by name, git would take that one away, with whatever was staged in it.
-    pub fn discard_new_copy(&self, project_dir: &Path, record: &WorktreeRecord) {
-        if let Some(at) = git::worktree_on_branch(project_dir, &record.branch) {
-            let at = at.to_string_lossy();
-            let _ = git::run_git(project_dir, &["worktree", "remove", "--force", &at]);
+    /// Takes away what a failed making of a copy left: the checkout git has registered now
+    /// and had not in `before`, at the copy's folder and on its branch; then an empty
+    /// folder, the two files beside it, and the branch if it is there now, which it was not
+    /// before.
+    fn discard_made_since(
+        &self,
+        project_dir: &Path,
+        before: &[git::Checkout],
+        record: &WorktreeRecord,
+    ) {
+        if let Ok(now) = git::worktrees_registered(project_dir) {
+            let copy_path = Path::new(&record.path);
+            for made in now.iter().filter(|made| {
+                !before.iter().any(|was| was.at == made.at)
+                    && made.branch.as_deref() == Some(record.branch.as_str())
+                    && git::same_place(Path::new(&made.at), copy_path)
+            }) {
+                let _ = git::run_git(project_dir, &["worktree", "remove", "--force", &made.at]);
+            }
         }
-        // An empty folder git left behind; one with anything in it is not touched.
+        self.discard_leftovers(project_dir, record);
+    }
+
+    /// The rest of a copy that is no longer registered: its folder if nothing is in it, the
+    /// two files beside it, and its branch. Git itself keeps a branch a checkout stands on.
+    fn discard_leftovers(&self, project_dir: &Path, record: &WorktreeRecord) {
         let _ = fs::remove_dir(&record.path);
         let _ = fs::remove_file(excludes_path(&record.path));
         let _ = fs::remove_file(git_config_path(&record.path));
-        let _ = git::run_git(project_dir, &["branch", "-D", &record.branch]);
+        if git::branch_exists(project_dir, &record.branch) {
+            let _ = git::run_git(project_dir, &["branch", "-D", &record.branch]);
+        }
+    }
+
+    /// Takes away a copy that was just made and never given to anyone: its folder, the two
+    /// files beside it and its branch. Nobody has worked in it, so nothing is asked.
+    ///
+    /// The copy is what git has on the copy's branch at the copy's folder: both are asked.
+    /// A checkout under this folder's name on another branch, or on this branch at another
+    /// folder, is somebody else's and is left alone.
+    pub fn discard_new_copy(&self, project_dir: &Path, record: &WorktreeRecord) {
+        let copy_path = Path::new(&record.path);
+        let ours = git::worktrees_registered(project_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|made| {
+                made.branch.as_deref() == Some(record.branch.as_str())
+                    && git::same_place(Path::new(&made.at), copy_path)
+            });
+        let Some(ours) = ours else {
+            return;
+        };
+        let _ = git::run_git(project_dir, &["worktree", "remove", "--force", &ours.at]);
+        self.discard_leftovers(project_dir, record);
     }
 
     pub fn remove_copy(
@@ -544,7 +599,8 @@ impl WorktreeManager {
         let changed = carry::changed_since_lent(project_dir, copy_path, &record.carried_paths)?;
         if !changed.is_empty() {
             return Ok(RemoveOutcome::Kept {
-                explanation: "files lent to the copy are new or changed there; kept for safety"
+                explanation: "files lent to the copy are not as the project has them now, \
+                              changed in the copy or in the project since; kept for safety"
                     .to_owned(),
                 blocking_paths: changed,
             });
@@ -1896,6 +1952,16 @@ mod tests {
             other => panic!("expected Kept, got {other:?}"),
         }
 
+        // A bit beside the nine that say who may read, write and enter: only the owner of a
+        // file in the folder may now remove it.
+        let rec = mgr.create_copy(&repo, "demo", "T-90", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::set_permissions(copy.join("local/shared"), fs::Permissions::from_mode(0o1777)).unwrap();
+        match mgr.remove_copy(&repo, &rec).unwrap() {
+            RemoveOutcome::Kept { blocking_paths, .. } => assert_eq!(blocking_paths, ["local/shared"]),
+            other => panic!("expected Kept, got {other:?}"),
+        }
+
         // A lent file with an empty folder in its place: nothing inside to compare, and a
         // change all the same.
         let rec = mgr.create_copy(&repo, "demo", "T-84", None).unwrap();
@@ -1960,5 +2026,181 @@ mod tests {
         assert!(!said.contains("files of yours"), "{said}");
         assert_eq!(git::rev_parse_head(&repo).unwrap(), head);
         assert!(!repo.join("feature.txt").exists());
+    }
+
+    #[test]
+    fn a_checkout_on_the_copys_branch_before_its_first_commit_is_left_as_it_is() {
+        // Someone has a checkout elsewhere on a branch of the copy's name that has no commit
+        // yet. To git such a branch is not there, and it is in use all the same: the copy is
+        // refused. The checkout that was there is as it was, with what is staged in it and
+        // what is not.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let other = tmp.path().join("someones-own");
+        git::run_git(
+            &repo,
+            &["worktree", "add", "--orphan", "-b", "cf4/T-87", &other.to_string_lossy()],
+        )
+        .unwrap();
+        fs::write(other.join("draft.txt"), "staged\n").unwrap();
+        git::run_git(&other, &["add", "draft.txt"]).unwrap();
+        fs::write(other.join("draft.txt"), "not yet staged\n").unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        assert!(mgr.create_copy(&repo, "demo", "T-87", None).is_err());
+        assert_eq!(git::run_git_text(&other, &["show", ":draft.txt"]).unwrap(), "staged");
+        assert_eq!(fs::read_to_string(other.join("draft.txt")).unwrap(), "not yet staged\n");
+    }
+
+    #[test]
+    fn a_new_copy_that_is_discarded_takes_nothing_but_itself() {
+        // A copy that was made and then not given to anyone goes again, and the next try
+        // gets its place. A checkout of somebody's that happens to stand on a branch of the
+        // same name is not the copy: only what is at the copy's own folder is taken.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-88", None).unwrap();
+        mgr.discard_new_copy(&repo, &rec);
+        assert!(!Path::new(&rec.path).exists());
+        assert!(!git::branch_exists(&repo, "cf4/T-88"));
+        mgr.create_copy(&repo, "demo", "T-88", None).unwrap();
+
+        // A record that names a branch somebody's checkout stands on, at another folder.
+        let other = tmp.path().join("someones-own");
+        git::run_git(&repo, &["worktree", "add", "-b", "theirs", &other.to_string_lossy()]).unwrap();
+        fs::write(other.join("draft.txt"), "theirs\n").unwrap();
+        let not_ours = WorktreeRecord {
+            task_id: "T-89".into(),
+            path: tmp.path().join("copies/demo/T-89").to_string_lossy().into_owned(),
+            branch: "theirs".into(),
+            base_commit: rec.base_commit.clone(),
+            carried_paths: Vec::new(),
+            uncopied_main_changes: Vec::new(),
+        };
+        mgr.discard_new_copy(&repo, &not_ours);
+        assert_eq!(fs::read_to_string(other.join("draft.txt")).unwrap(), "theirs\n");
+        assert!(git::branch_exists(&repo, "theirs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lent_folder_nobody_may_write_to_goes_with_its_copy_when_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "vendor/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "vendor\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "what to lend").unwrap();
+        let vendor = repo.join("vendor");
+        fs::create_dir_all(vendor.join("pkg")).unwrap();
+        fs::write(vendor.join("pkg/lib"), "x\n").unwrap();
+        fs::set_permissions(vendor.join("pkg"), fs::Permissions::from_mode(0o550)).unwrap();
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o550)).unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-91", None).unwrap();
+        let outcome = mgr.remove_copy(&repo, &rec);
+        // So that the test's own folder can be cleared away afterwards.
+        fs::set_permissions(&vendor, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(vendor.join("pkg"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(outcome, Ok(RemoveOutcome::Removed)), "{outcome:?}");
+        assert!(!Path::new(&rec.path).exists());
+    }
+
+    #[test]
+    fn a_change_of_the_persons_that_git_will_not_write_over_is_named() {
+        // The person has changed a file of the project's and not committed it, and the work
+        // changes the same file. Git refuses the step. Accept names the file, and the
+        // person's change is as it was.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-92", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("app.txt"), "line1\nline2\nthe work's line\n").unwrap();
+        fs::write(repo.join("meanwhile.txt"), "x\n").unwrap();
+        git::stage_individual_paths(&repo, &["meanwhile.txt".into()]).unwrap();
+        git::commit_staged(&repo, "meanwhile").unwrap();
+        fs::write(repo.join("app.txt"), "the person's line\nline1\nline2\n").unwrap();
+
+        match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
+            AcceptOutcome::BlockedByMainFiles { paths, .. } => assert_eq!(paths, ["app.txt"]),
+            other => panic!("expected the person's change to be in the way, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(repo.join("app.txt")).unwrap(),
+            "the person's line\nline1\nline2\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_somebody_makes_while_a_copy_is_made_is_not_the_copys_to_take() {
+        use std::os::unix::fs::PermissionsExt;
+        // While git makes the copy, a hook of the project's makes a checkout of its own
+        // elsewhere, and then fails. The copy goes again. The other checkout is new since
+        // the copy was begun, and is not the copy: it stays, with what is in it.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let other = tmp.path().join("somebodys-own");
+        let hooks = repo.join(".git/hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\n[ -n \"$IN_HOOK\" ] && exit 0\nexport IN_HOOK=1\n\
+                 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n\
+                 git -C '{repo}' worktree add -q -b theirs '{other}' HEAD || exit 0\n\
+                 echo theirs > '{other}/draft.txt'\nexit 1\n",
+                repo = repo.display(),
+                other = other.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        assert!(mgr.create_copy(&repo, "demo", "T-93", None).is_err());
+        assert!(!tmp.path().join("copies/demo/T-93").exists());
+        assert!(!git::branch_exists(&repo, "cf4/T-93"));
+        assert_eq!(fs::read_to_string(other.join("draft.txt")).unwrap(), "theirs\n");
+        assert!(git::branch_exists(&repo, "theirs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lent_folder_with_only_the_owner_removes_set_goes_with_its_copy_when_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        // The bit beside the nine is handed over with the folder, so an untouched copy does
+        // not look changed for it.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "local/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()])
+            .unwrap();
+        git::commit_staged(&repo, "what to lend").unwrap();
+        fs::create_dir_all(repo.join("local/shared")).unwrap();
+        fs::write(repo.join("local/shared/list"), "x\n").unwrap();
+        fs::set_permissions(repo.join("local/shared"), fs::Permissions::from_mode(0o1777)).unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-94", None).unwrap();
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed));
     }
 }

@@ -86,14 +86,25 @@ case "$HARNESS" in
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
 "$CF4" seat add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
-"$CF4" say chief "Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it, give it to w1, and accept it when it is done. Then tell me it is in."
+# A seat that asks before a step waits for an answer in its terminal, and nobody is at these.
+# Claude Code asks before a shell command here (it is not started in its never-ask mode: its
+# scratch project is a worktree of this repository), so the task says to do without one.
+"$CF4" say chief "Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it, give it to w1, and accept it when it is done. Say in the task that the file is to be written directly, with no shell command and no git command. Then tell me it is in."
 
 echo
 echo "The board, shown again each time it changes (up to 5 minutes):"
 "$CF4" board --watch &
 WATCH=$!
 tries=0
+asking=0
 until "$CF4" board | grep -q 'T-1  finished' || [ "$tries" -ge 150 ]; do
+    # Ten seconds of a seat waiting for an answer: nobody will give it one here.
+    if "$CF4" board | grep -q '^  [^ ]*  [a-z]*  [a-z]*  blocked: '; then
+        asking=$((asking + 1))
+        [ "$asking" -ge 5 ] && break
+    else
+        asking=0
+    fi
     sleep 2
     tries=$((tries + 1))
 done
@@ -105,6 +116,15 @@ while "$CF4" board | grep -q '^  chief .* working' && [ "$tries" -lt 30 ]; do
 done
 { kill "$WATCH" && wait "$WATCH"; } 2>/dev/null || true
 WATCH=""
+
+if [ "$asking" -ge 5 ]; then
+    echo
+    echo "A seat asked before a step, and nobody is at its terminal to answer:"
+    "$CF4" board | grep '^  [^ ]*  [a-z]*  [a-z]*  blocked: '
+    echo "In the window you would answer it there. Run the demo again: a small model does"
+    echo "not choose that step every time."
+    exit 1
+fi
 
 echo
 echo "The project's last commits:"
