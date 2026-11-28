@@ -707,6 +707,54 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
 }
 
 #[test]
+fn what_the_terminal_reports_by_itself_is_not_the_persons_typing() {
+    // A harness asks its terminal to say when the window gets and loses focus and where
+    // the pointer is. The window passes those on. They are not keys of the person's: a
+    // message for the seat is told at once, with no ten seconds of hands off.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > /dev/null && touch {}", scene.o("nudge-read")),
+            &format!("cf4 inbox > {}", scene.o("told-at-once.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    let seat = || scene.board().seats.into_iter().find(|seat| seat.name == "w1").unwrap();
+    wait(15, "the seat to be idle with nothing left to read", || {
+        scene.out.join("nudge-read").exists()
+            && seat().status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    let pane_id = seat().pane_id.unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reported = |bytes: &[u8]| {
+        use base64::Engine as _;
+        let request = HostRequest::PaneInput {
+            pane_id: pane_id.clone(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        };
+        runtime.block_on(async {
+            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
+                .await
+                .unwrap();
+            assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+        });
+    };
+    reported(b"\x1b[I");
+    reported(b"\x1b[<35;10;5M\x1b[<35;11;5M");
+    reported(b"\x1b[O");
+
+    scene.cf4(&["say", "w1", "One more thing."]);
+    // Well inside the ten seconds a key of the person's would have kept the board away.
+    wait(6, "the message to be read at once", || {
+        scene.out("told-at-once.txt").contains("One more thing.")
+    });
+}
+
+#[test]
 fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a_new_host() {
     let mut scene = Scene::with(Scripted {
         door: Door::TypedLine,
@@ -844,19 +892,47 @@ fn live_worker_in(
         "task",
         "rework",
         "T-1",
-        "Add a second line to hello.txt with the single word bye. Do not run a command to look \
-         at the file or at git afterwards. Then finish the task again.",
+        // Said as what the file is to be, not as what to add: a small model that had left
+        // the first line without its end once wrote "hibye".
+        "Change hello.txt so that it has two lines: the first is the word hi, the second is \
+         the word bye. Do not run a command to look at the file or at git afterwards. Then \
+         finish the task again.",
     ]);
     scene.wait_live(60, "T-1", TaskState::Working);
     scene.wait_live(240, "T-1", TaskState::Done);
     turn_over(&scene);
 
+    record_pane(&scene, id);
     let merged = scene.cf4(&["task", "accept", "T-1"]);
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
     let written = std::fs::read_to_string(scene.project.join("hello.txt")).unwrap();
     assert_eq!(written.split_whitespace().collect::<Vec<_>>(), ["hi", "bye"], "{written:?}");
     assert!(!scene.board().seats[0].running);
     scene
+}
+
+/// Keeps everything the worker's terminal has written so far, when `CF4_RECORD_DIR` names a
+/// folder: `<harness>.bin` there, byte for byte as the harness wrote it. The window's tests
+/// write these into a terminal and check that the terminal sends nothing back by itself.
+fn record_pane(scene: &Scene, harness: &str) {
+    use base64::Engine as _;
+    let Some(dir) = Env::from_process().path("CF4_RECORD_DIR") else {
+        return;
+    };
+    let Some(pane_id) = scene.board().seats.into_iter().find_map(|seat| seat.pane_id) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let reply = runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the recorder").await.unwrap();
+        client.request(HostRequest::PaneAttach { pane_id, since_seq: None }).await.unwrap()
+    });
+    let HostResponse::PaneAttached { replay_base64, .. } = reply else {
+        panic!("the pane could not be read: {reply:?}");
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(replay_base64).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{harness}.bin")), bytes).unwrap();
 }
 
 /// A model named in the environment for one live test, or the small one it runs on.

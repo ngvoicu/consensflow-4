@@ -5,6 +5,55 @@
 //! would land on top of that draft, so while there is one the board holds its line back.
 //! When in doubt this errs towards "there is a draft": only Enter sends.
 
+/// Whether a write into a pane is its terminal reporting, and not the person typing: the
+/// window got or lost focus (`ESC [ I`, `ESC [ O`), or the pointer moved or was pressed over
+/// the pane (`ESC [ < b ; x ; y M`, or `m`). A harness asks its terminal for these. They put
+/// nothing into a prompt, and the pointer crossing a pane is not a hand in it: the board
+/// neither keeps its hands off for them nor takes them for the person having seen the pane.
+/// The whole write must be reports, one or more.
+pub fn is_report(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(after) = rest.strip_prefix(b"\x1b[") else {
+            return false;
+        };
+        rest = match after {
+            [b'I' | b'O', more @ ..] => more,
+            [b'<', more @ ..] => {
+                let Some(more) = pointer_report(more) else {
+                    return false;
+                };
+                more
+            }
+            _ => return false,
+        };
+    }
+    true
+}
+
+/// What follows one pointer report's numbers and its last letter, when `bytes` begin with
+/// them: three numbers with `;` between, then `M` or `m`.
+fn pointer_report(bytes: &[u8]) -> Option<&[u8]> {
+    let mut rest = bytes;
+    for part in 0..3 {
+        let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &rest[digits..];
+        if part < 2 {
+            rest = rest.strip_prefix(b";")?;
+        }
+    }
+    match rest {
+        [b'M' | b'm', more @ ..] => Some(more),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Seq {
     #[default]
@@ -147,6 +196,40 @@ mod tests {
             input.feed(key);
         }
         input.pending()
+    }
+
+    #[test]
+    fn a_terminals_own_reports_are_told_from_the_persons_keys() {
+        // Focus got and lost; the pointer pressed, let go and moved; several in one write.
+        for report in [
+            &b"\x1b[I"[..],
+            b"\x1b[O",
+            b"\x1b[<0;10;5M",
+            b"\x1b[<0;10;5m",
+            b"\x1b[<35;120;40M",
+            b"\x1b[<35;1;1M\x1b[<35;2;1M\x1b[O",
+        ] {
+            assert!(is_report(report), "{:?}", String::from_utf8_lossy(report));
+        }
+        // Keys, a paste, an arrow, nothing at all, a report cut short, a report with a key
+        // behind it or before it.
+        for keys in [
+            &b""[..],
+            b"y",
+            b"\r",
+            b"\x1b",
+            b"\x1b[A",
+            b"\x1b[200~text\x1b[201~",
+            b"\x1b[<0;10;5",
+            b"\x1b[<0;10M",
+            b"\x1b[<;10;5M",
+            b"\x1b[Iy",
+            b"y\x1b[I",
+            b"\x1b[<0;10;5My",
+            b"\x1b[M !!",
+        ] {
+            assert!(!is_report(keys), "{:?}", String::from_utf8_lossy(keys));
+        }
     }
 
     #[test]

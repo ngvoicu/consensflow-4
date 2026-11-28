@@ -75,11 +75,17 @@ describe("what a terminal sends by itself", () => {
     expect(sent).toEqual(["y", "\x1b[A", "\x1b[200~two\rlines\r\x1b[201~"]);
   });
 
-  it("sends nothing that is said not to be the person's", () => {
+  it("sends nothing else that is said not to be the person's, but for focus got and lost", () => {
     const { terminal: quiet, sent } = terminal();
     sendOnlyThePersonsInput(quiet);
-    quiet.input("\x1b[I", false);
+    quiet.input("\x1b[?1;2c", false);
+    quiet.input("\x1b[12;40R", false);
+    quiet.input("\x1b]11;rgb:0000/0000/0000\x1b\\", false);
+    quiet.input("\x1b[I\x1b[O", false);
     expect(sent).toEqual([]);
+    quiet.input("\x1b[I", false);
+    quiet.input("\x1b[O", false);
+    expect(sent).toEqual(["\x1b[I", "\x1b[O"]);
   });
 
   it("refuses a terminal it cannot make sure of", () => {

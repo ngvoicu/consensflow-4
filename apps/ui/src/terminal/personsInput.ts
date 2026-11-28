@@ -10,6 +10,13 @@
 //
 // xterm.js sends everything through one function, and says there whether it was the
 // person's input. That function is the one place this is decided.
+//
+// One kind of report is passed on: that the terminal got or lost focus. Five of the six
+// harnesses ask for it, and the host knows it for a report and not for typing.
+
+/** What a terminal says when it gets and loses focus, to a program that asked. */
+export const FOCUS_GOT = "\x1b[I";
+export const FOCUS_LOST = "\x1b[O";
 
 /** A terminal as far as this file needs it: xterm.js, in a window or without one. */
 export interface WithCore {
@@ -36,6 +43,8 @@ export function sendOnlyThePersonsInput(terminal: object): void {
   service.triggerDataEvent = (data: string, wasUserInput = false) => {
     if (wasUserInput) {
       sendAll(data, true);
+    } else if (data === FOCUS_GOT || data === FOCUS_LOST) {
+      sendAll(data, false);
     }
   };
 }

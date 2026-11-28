@@ -555,8 +555,13 @@ async fn handle_client(
                 Ok(bytes) => match panes.get(&pane_id) {
                     Some(pane) => match pane.write_input(&bytes) {
                         Ok(()) => {
+                            // What the window's terminal reports by itself (focus, the
+                            // pointer) reaches the harness that asked for it, and is not
+                            // the person typing.
                             if let Some(board) = &board {
-                                board.person_typed(&pane_id, &bytes);
+                                if !cf_engine::is_report(&bytes) {
+                                    board.person_typed(&pane_id, &bytes);
+                                }
                             }
                             HostResponse::Ok
                         }
