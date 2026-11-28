@@ -21,6 +21,11 @@ cf-base = { path = "../../crates/cf-base" }
 cf-host = { path = "../../crates/cf-host" }
 cf-proto = { path = "../../crates/cf-proto" }
 
+[features]
+# The UI's pages are put inside the program (apps/ui/dist). Without it the program looks for
+# the UI's dev server instead, which is what `tauri dev` wants.
+pages-inside = ["tauri/custom-protocol"]
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

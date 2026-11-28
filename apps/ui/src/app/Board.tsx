@@ -8,7 +8,7 @@ import { COLUMNS, seatLine, seatNow } from "./words";
 export function Staff({ board, shown, onShow }: { board: BoardView; shown: string | null; onShow: (seat: string) => void }) {
   return (
     <ul className="flex flex-col">
-      {board.seats.map((seat) => (
+      {[...board.seats.filter((seat) => seat.role === "chief"), ...board.seats.filter((seat) => seat.role !== "chief")].map((seat) => (
         <SeatRow key={seat.name} seat={seat} holds={board.tasks.find((task) => task.assignee === seat.name && task.state !== "finished")} chosen={shown === seat.name} onShow={() => onShow(seat.name)} />
       ))}
       {board.seats.length === 0 ? <li className="px-3 py-2 text-sm text-muted">No seats yet. Add one with: cf4 seat add</li> : null}
