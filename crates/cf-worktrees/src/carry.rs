@@ -290,13 +290,20 @@ fn collect_changed(
         // Gone from the copy: nothing there to lose.
         return Ok(());
     };
+    let lent = project_dir.join(rel);
     if now.is_dir() {
+        // A folder is something too: one that stands where the project has a file or a link,
+        // or that other people may enter than before, is no longer as it was lent, with
+        // nothing in it or not. One the project has nothing for is new, and is whatever it
+        // holds: an empty one holds nothing to lose.
+        if fs::symlink_metadata(&lent).is_ok_and(|orig| !orig.is_dir() || !same_mode(&orig, &now)) {
+            changed.push(rel.to_string_lossy().replace('\\', "/"));
+        }
         for entry in fs::read_dir(&in_copy)? {
             collect_changed(project_dir, worktree_dir, &rel.join(entry?.file_name()), changed)?;
         }
         return Ok(());
     }
-    let lent = project_dir.join(rel);
     let same = fs::symlink_metadata(&lent).is_ok_and(|orig| {
         if orig.file_type().is_symlink() || now.file_type().is_symlink() {
             // A link is what it points to by name, not the bytes found there.
@@ -383,8 +390,11 @@ fn clone_or_copy(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
     #[cfg(target_os = "macos")]
     {
         // Prefer instant APFS copy-on-write clone; fall back cleanly if cross-volume or non-APFS.
+        // `-p`: as it is, whoever may read, write and run it included. Without it a folder,
+        // and a file that could not be cloned, is made as a new one would be, and is then
+        // not what was lent.
         let cloned = Program::new("/bin/cp")
-            .arg("-cR")
+            .arg("-cRp")
             .arg(src)
             .arg(dst)
             .output();
@@ -395,6 +405,9 @@ fn clone_or_copy(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
     copy_recursive(src, dst)
 }
 
+/// Copies a file, a folder with everything in it, or a link, as it is: a link stays a link,
+/// and a folder may be entered by whoever could before. Anything else (a pipe, a device) is
+/// not something a project lends, and is an error, not a silent gap.
 fn copy_recursive(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
     let meta = fs::symlink_metadata(src)?;
     if meta.is_file() {
@@ -407,8 +420,31 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
             let entry = entry?;
             copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
+        // Last, so that a folder nobody may write to can still be filled.
+        fs::set_permissions(dst, meta.permissions())?;
+        return Ok(());
     }
+    if meta.file_type().is_symlink() {
+        return copy_link(src, dst);
+    }
+    Err(WorktreeError::InvalidPath(format!(
+        "{} is neither a file, a folder nor a link",
+        src.display()
+    )))
+}
+
+#[cfg(unix)]
+fn copy_link(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
+    std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn copy_link(src: &Path, _dst: &Path) -> Result<(), WorktreeError> {
+    Err(WorktreeError::InvalidPath(format!(
+        "{} is a link, which cannot be lent here",
+        src.display()
+    )))
 }
 
 #[cfg(test)]
@@ -523,5 +559,30 @@ mod tests {
         write_copy_excludes(&written, Some(&tmp.path().join("gone")), &["CLAUDE.md".into()])
             .unwrap();
         assert_eq!(fs::read_to_string(&written).unwrap(), "/CLAUDE.md\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_plain_copy_hands_over_links_as_links_and_folders_as_they_are() {
+        // The way of copying that is used where the system's own cannot be: a link stays a
+        // link, named as it was, and a folder may be entered by whoever could before.
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("shared")).unwrap();
+        fs::write(src.join("shared/list"), "x\n").unwrap();
+        fs::set_permissions(src.join("shared/list"), fs::Permissions::from_mode(0o666)).unwrap();
+        fs::set_permissions(src.join("shared"), fs::Permissions::from_mode(0o777)).unwrap();
+        symlink("shared/list", src.join("latest")).unwrap();
+        symlink("nowhere", src.join("dangling")).unwrap();
+
+        let dst = tmp.path().join("dst");
+        copy_recursive(&src, &dst).unwrap();
+        let mode = |at: &Path| fs::symlink_metadata(at).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fs::read_link(dst.join("latest")).unwrap(), Path::new("shared/list"));
+        assert_eq!(fs::read_link(dst.join("dangling")).unwrap(), Path::new("nowhere"));
+        assert_eq!(mode(&dst.join("shared")), 0o777);
+        assert_eq!(mode(&dst.join("shared/list")), 0o666);
+        assert_eq!(fs::read_to_string(dst.join("shared/list")).unwrap(), "x\n");
     }
 }

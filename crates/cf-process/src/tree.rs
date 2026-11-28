@@ -490,21 +490,20 @@ pub fn working_in(dir: &std::path::Path) -> Option<Vec<u32>> {
         .into_iter()
         .find(|at| std::path::Path::new(at).is_file())
         .unwrap_or("lsof");
-    let done = Program::new(lsof).args(["-a", "-d", "cwd", "-Fpn"]).output().ok()?;
-    let listing = String::from_utf8_lossy(&done.stdout);
-    // It ends badly when one process could not be read and still lists the others; a list
-    // with nobody in it is a list that could not be made.
-    let found = working_folders(&listing);
-    if found.is_empty() {
-        return None;
-    }
-    Some(
-        found
-            .into_iter()
-            .filter(|(pid, cwd)| *pid != me && std::path::Path::new(cwd).starts_with(&dir))
-            .map(|(pid, _)| pid)
-            .collect(),
-    )
+    // The lister is started in the folder itself, and lists itself among the others. It
+    // writes a name in a way of its own (a backslash doubled, and whatever is not plain
+    // ASCII as `\xNN` or as it is, by the language set), so the folder's name is not
+    // compared with what it writes: its own line says how it writes this folder, and the
+    // others are compared with that. It ends badly when one process could not be read and
+    // still lists the rest.
+    let (lister, done) = Program::new(lsof)
+        .args(["-a", "-d", "cwd", "-FpRn"])
+        .cwd(&dir)
+        // One way of writing names, whatever language this program was started with.
+        .env("LC_ALL", "C")
+        .output_and_pid()
+        .ok()?;
+    working_where(&String::from_utf8_lossy(&done.stdout), lister, me)
 }
 
 #[cfg(not(unix))]
@@ -512,15 +511,59 @@ pub fn working_in(_dir: &std::path::Path) -> Option<Vec<u32>> {
     None
 }
 
-/// Reads `lsof -Fpn`: a line `p<number>` for each process, then `n<its working folder>`.
-fn working_folders(listing: &str) -> Vec<(u32, String)> {
+/// Who works in the folder the lister itself was started in, by its own listing. The lister,
+/// whatever it started for its own work, and `me` are left out. `None` when the lister is
+/// not in its own list: how it writes the folder's name is then not known.
+fn working_where(listing: &str, lister: u32, me: u32) -> Option<Vec<u32>> {
+    let found = working_folders(listing);
+    let here = found
+        .iter()
+        .find(|at| at.pid == lister)
+        .map(|at| at.folder.clone())?;
+    // Inside it is whatever begins with its name and a slash: a folder beside it whose name
+    // only begins the same is another folder.
+    let inside = format!("{}/", here.trim_end_matches('/'));
+    Some(
+        found
+            .into_iter()
+            .filter(|at| {
+                at.pid != me
+                    && at.pid != lister
+                    && at.parent != Some(lister)
+                    && (at.folder == here || at.folder.starts_with(&inside))
+            })
+            .map(|at| at.pid)
+            .collect(),
+    )
+}
+
+/// A process and the folder it works in, as the lister wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorksIn {
+    pid: u32,
+    /// Who started it, when the lister said.
+    parent: Option<u32>,
+    folder: String,
+}
+
+/// Reads `lsof -FpRn`: a line `p<number>` for each process, `R<who started it>`, then
+/// `n<its working folder>`.
+fn working_folders(listing: &str) -> Vec<WorksIn> {
     let mut found = Vec::new();
     let mut pid = None;
+    let mut parent = None;
     for line in listing.lines() {
         if let Some(number) = line.strip_prefix('p') {
             pid = number.parse::<u32>().ok();
-        } else if let (Some(folder), Some(of)) = (line.strip_prefix('n'), pid) {
-            found.push((of, folder.to_owned()));
+            parent = None;
+        } else if let Some(number) = line.strip_prefix('R') {
+            parent = number.parse::<u32>().ok();
+        } else if let (Some(folder), Some(pid)) = (line.strip_prefix('n'), pid) {
+            found.push(WorksIn {
+                pid,
+                parent,
+                folder: folder.to_owned(),
+            });
         }
     }
     found
@@ -884,13 +927,18 @@ mod tests {
 
     #[test]
     fn a_list_of_working_folders_is_read_process_by_process() {
-        let listing = "p250\nfcwd\nn/Users/me/project\np410\nfcwd\nn/\np7\nfcwd\nn/copies/demo/T-1/sub dir\n";
+        let listing = "p250\nR1\nfcwd\nn/Users/me/project\np410\nfcwd\nn/\np7\nR250\nfcwd\nn/copies/demo/T-1/sub dir\n";
+        let at = |pid, parent, folder: &str| WorksIn {
+            pid,
+            parent,
+            folder: folder.to_owned(),
+        };
         assert_eq!(
             working_folders(listing),
             [
-                (250, "/Users/me/project".to_owned()),
-                (410, "/".to_owned()),
-                (7, "/copies/demo/T-1/sub dir".to_owned())
+                at(250, Some(1), "/Users/me/project"),
+                at(410, None, "/"),
+                at(7, Some(250), "/copies/demo/T-1/sub dir")
             ]
         );
         assert!(working_folders("").is_empty());
@@ -929,5 +977,75 @@ mod tests {
         let found = working_in(tmp.path());
         let _ = Program::new("kill").args(["-KILL", &pid.to_string()]).output();
         assert_eq!(found, Some(vec![pid]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_working_in_a_folder_is_found_however_the_folders_name_is_written() {
+        // The system's lister writes a name in its own way: a backslash doubled, a tab as
+        // two characters, and a letter that is not plain ASCII as `\xNN` when no language is
+        // set, as it is for a host started from the desktop. A folder so named has somebody
+        // in it all the same.
+        let tmp = tempfile::tempdir().unwrap();
+        let named = tmp.path().join("wörk\\in\tg 日本");
+        std::fs::create_dir_all(named.join("deep")).unwrap();
+        assert_eq!(working_in(&named), Some(Vec::new()));
+
+        let pid_file = tmp.path().join("pid");
+        let done = Program::new("/bin/sh")
+            .args([
+                "-c",
+                "set -m; sh -c 'trap \"\" HUP; cd deep; echo $$ > \"$PID_FILE\"; exec sleep 30' </dev/null >/dev/null 2>&1 &",
+            ])
+            .cwd(&named)
+            .env("PID_FILE", &pid_file)
+            .output()
+            .unwrap();
+        assert!(done.success());
+        let mut pid = String::new();
+        for _ in 0..100 {
+            pid = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().to_owned();
+            if !pid.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid: u32 = pid.parse().unwrap();
+        let found = working_in(&named);
+        // And a folder beside it whose name begins the same is another folder.
+        let beside = tmp.path().join("wörk");
+        std::fs::create_dir_all(&beside).unwrap();
+        let found_beside = working_in(&beside);
+        let _ = Program::new("kill").args(["-KILL", &pid.to_string()]).output();
+        assert_eq!(found, Some(vec![pid]));
+        assert_eq!(found_beside, Some(Vec::new()));
+    }
+
+    #[test]
+    fn who_works_in_a_folder_is_read_by_the_listers_own_name_for_it() {
+        // The lister (process 900) was started in the folder, and its own line says how it
+        // writes the folder's name. Here: no language set, so `é` is two `\xNN`.
+        let listing = "p250\nfcwd\nn/Users/me/project\n\
+                       p7\nfcwd\nn/copies/d\\xc3\\xa9mo/T-1/sub dir\n\
+                       p8\nfcwd\nn/copies/d\\xc3\\xa9mo/T-1\n\
+                       p9\nfcwd\nn/copies/d\\xc3\\xa9mo/T-10\n\
+                       p900\nfcwd\nn/copies/d\\xc3\\xa9mo/T-1\n\
+                       p33\nfcwd\nn/copies/d\\xc3\\xa9mo/T-1/a\n";
+        // Process 33 is whoever asks: it is not counted, and neither is the lister.
+        assert_eq!(working_where(listing, 900, 33), Some(vec![7, 8]));
+        // A listing in which the lister is not found says nothing about the folder: its
+        // name for it is not known, and nobody can be said to be out of it.
+        assert_eq!(working_where(listing, 901, 33), None);
+        assert_eq!(working_where("", 900, 33), None);
+    }
+
+    #[test]
+    fn what_the_lister_itself_started_is_not_somebody_working_in_the_folder() {
+        // The lister may do part of its work in a process of its own, which stands where
+        // the lister stands. It names who started each process (`R`).
+        let listing = "p900\nR400\nfcwd\nn/copies/demo/T-1\n\
+                       p901\nR900\nfcwd\nn/copies/demo/T-1\n\
+                       p7\nR1\nfcwd\nn/copies/demo/T-1\n";
+        assert_eq!(working_where(listing, 900, 33), Some(vec![7]));
     }
 }

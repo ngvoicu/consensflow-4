@@ -82,6 +82,15 @@ impl Program {
         reason = "the single place a process is started"
     )]
     pub fn output(&self) -> std::io::Result<Finished> {
+        self.output_and_pid().map(|(_, finished)| finished)
+    }
+
+    /// As [`Program::output`], with the number the system gave the program while it ran.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the single place a process is started"
+    )]
+    pub fn output_and_pid(&self) -> std::io::Result<(u32, Finished)> {
         let mut command = std::process::Command::new(&self.program);
         command
             .args(&self.args)
@@ -95,12 +104,16 @@ impl Program {
             command.env(name, value);
         }
         let child = while_starting(|| command.spawn())?;
+        let pid = child.id();
         let out = child.wait_with_output()?;
-        Ok(Finished {
-            code: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        })
+        Ok((
+            pid,
+            Finished {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            },
+        ))
     }
 
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:

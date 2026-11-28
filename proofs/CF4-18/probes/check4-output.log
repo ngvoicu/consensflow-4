@@ -1,0 +1,152 @@
+===== review-files.log
+   Compiling cf-worktrees v4.0.0-alpha.1 (<snapshot>/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.51s
+     Running tests/review_t6.rs (target/debug/deps/review_t6-d923b223a28149c9)
+
+running 7 tests
+overlapping callers: returned 1 successes, copy exists true, branch exists true
+test independent_creators_cannot_assume_failure_owns_branch ... ok
+restart restored deleted file with new project bytes after it was removed from .worktreeinclude
+test restart_relends_deleted_and_withdrawn_file ... ok
+unchanged symlink: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/latest"] }
+test unchanged_symlink_reported_changed ... ok
+chmod-only work: copy removed, only remaining script is 0644
+test changed_executable_mode_disappears_on_removal ... ok
+test edit_to_link_target_is_lost ... ok
+later loan: CarriedPathsCommitted { paths: ["sample"], message: "its commits hold private files that were only lent to the copy: sample" }
+test later_loan_makes_earlier_worker_history_look_private ... ok
+post-merge hook: git ended without moving the project onto the merge (a5d5d41a1c); see `git status` there; task included in HEAD, checkout clean, feature and generated stamp present
+test post_merge_automation_commits_after_install ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+
+===== review-config.log
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running tests/review_t6.rs (target/debug/deps/review_t6-d923b223a28149c9)
+
+running 1 test
+on accept [102, 101, 97, 116, 117, 114, 101, 10], normal checkout [102, 101, 97, 116, 117, 114, 101, 13, 10]
+test inherited_checkout_settings_applied ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.72s
+
+
+===== review-group.log
+   Compiling errno v0.3.15
+   Compiling tokio v1.54.1
+   Compiling rustix v1.1.6
+   Compiling tempfile v3.27.0
+   Compiling cf-panes v4.0.0-alpha.1 (<snapshot>/crates/cf-panes)
+warning: unused import: `fs`
+ --> crates/cf-panes/tests/review_t6.rs:2:11
+  |
+2 | use std::{fs,time::{Duration,Instant},thread};
+  |           ^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `cf-panes` (test "review_t6") generated 1 warning (run `cargo fix --test "review_t6" -p cf-panes` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.47s
+     Running tests/review_t6.rs (target/debug/deps/review_t6-a14218ce3f49f212)
+
+running 1 test
+wait_ended=true, return at 192.450417ms, save then=false, save subsequently=true, elapsed 1.717334875s
+test naturally_ended_root_had_started_an_independent_job_group ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+
+
+===== review-host.log
+   Compiling cf4 v4.0.0-alpha.1 (<snapshot>/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.44s
+     Running tests/review_host.rs (target/debug/deps/review_host-56933b66c8d13999)
+
+running 1 test
+accept=T-1 is merged into the project (aded069fd5). Its copy is removed.
+background save=LOST
+
+test review_accept_before_background_job_finishes_its_save ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 30 filtered out; finished in 3.76s
+
+
+===== review-lend-retry.log
+   Compiling cf-worktrees v4.0.0-alpha.1 (<snapshot>/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s
+     Running tests/review_t6.rs (target/debug/deps/review_t6-d923b223a28149c9)
+
+running 1 test
+directory lending: first failed=true, retry success=true, repaired contents=Err(Os { code: 2, kind: NotFound, message: "No such file or directory" })
+test failed_folder_copy_only_partly_repaired ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.28s
+
+
+===== review-moved.log
+   Compiling cf-worktrees v4.0.0-alpha.1 (<snapshot>/crates/cf-worktrees)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+     Running tests/review_t6.rs (target/debug/deps/review_t6-d923b223a28149c9)
+
+running 1 test
+moved checkout: create=Err(Git { cmd: "git worktree add -b cf4/T-1 <tmp> 09ea0705cc7500c6846df86164883928f9062821", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: '<tmp>' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear" }), registration_before=true, registration_after=false, index_after=Err(Git { cmd: "git show :base", stderr: "fatal: gitfile does not point to a valid repository: <tmp>" })
+test moved_checkout_registration_belongs_to_earlier_owner ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.42s
+
+
+===== review-group-choice.log
+unrelated remaining member of reused leaderless group: selected=true, classified_inside=true, may_signal=true
+
+===== review-T-7-tests.log
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+     Running tests/review_t7.rs (<snapshot>/target/debug/deps/review_t7-85f7f07742664d5f)
+
+running 6 tests
+test a_command_that_hangs_every_time_is_run_for_every_message ... ok
+test a_command_that_opens_no_screen_holds_the_seat_until_esc ... ok
+test a_read_inside_a_turn_nobody_entered_does_not_get_a_second_line_on_top ... FAILED
+test a_draft_kept_through_a_turn_nobody_entered_is_not_sent_by_the_board ... FAILED
+test after_told_not_started_and_a_key_the_line_is_typed_again_on_top ... ok
+test f2_and_the_draft_rule_send_the_persons_draft_with_the_boards_line ... FAILED
+
+failures:
+
+---- a_read_inside_a_turn_nobody_entered_does_not_get_a_second_line_on_top stdout ----
+
+thread 'a_read_inside_a_turn_nobody_entered_does_not_get_a_second_line_on_top' (89408508) panicked at crates/cf-engine/tests/review_t7.rs:65:5:
+assertion `left == right` failed
+  left: TypeLine { upto: 2 }
+ right: PressEnter
+
+---- a_draft_kept_through_a_turn_nobody_entered_is_not_sent_by_the_board stdout ----
+
+thread 'a_draft_kept_through_a_turn_nobody_entered_is_not_sent_by_the_board' (89408507) panicked at crates/cf-engine/tests/review_t7.rs:50:5:
+assertion `left == right` failed: typed after the draft
+  left: TypeLine { upto: 1 }
+ right: Nothing
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- f2_and_the_draft_rule_send_the_persons_draft_with_the_boards_line stdout ----
+
+thread 'f2_and_the_draft_rule_send_the_persons_draft_with_the_boards_line' (89408510) panicked at crates/cf-engine/tests/review_t7.rs:33:5:
+assertion `left == right` failed: Enter sends 'Read your board inbox with cf4 inbox.delete the old'
+  left: PressEnter
+ right: Nothing
+
+
+failures:
+    a_draft_kept_through_a_turn_nobody_entered_is_not_sent_by_the_board
+    a_read_inside_a_turn_nobody_entered_does_not_get_a_second_line_on_top
+    f2_and_the_draft_rule_send_the_persons_draft_with_the_boards_line
+
+test result: FAILED. 3 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p cf-engine --test review_t7`
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+test a_seat_started_again_after_its_task_was_sent_back_is_told_the_task_and_the_note ... ok
+test a_harness_that_keeps_ending_before_it_reads_is_not_started_for_ever ... ok
+test a_typed_line_whose_enter_was_not_taken_gets_its_enter_again_and_not_the_line ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 27 filtered out; finished in 5.10s

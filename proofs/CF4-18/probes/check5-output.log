@@ -1,0 +1,139 @@
+===== review-probes.log
+
+running 14 tests
+test case_variation_of_moved_registration ... folded name: create=Err(Git { cmd: "git worktree add -b cf4/T-1 /tmp/cf4-review-T8.vLmDqd/probe-tmp/.tmpaPw31X/copies/demo/T-1 71e4992e30749e45b863a4aec66032d68b7c6cd1", stderr: "Preparing worktree (new branch 'cf4/T-1')\nfatal: '/tmp/cf4-review-T8.vLmDqd/probe-tmp/.tmpaPw31X/copies/demo/T-1' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear" }), old index=Err(Git { cmd: "git show :base", stderr: "fatal: gitfile does not point to a valid repository: /private/tmp/cf4-review-T8.vLmDqd/probe-tmp/.tmpaPw31X/saved/.git" })
+ok
+test changed_executable_mode_disappears_on_removal ... chmod-only work: copy preserved
+ok
+test cwd_guard_escaped_copies_root ... escaped copies root: child 28493 scan=Some([]) removal=Removed writer=ExitStatus(unix_wait_status(256)) saved=false
+ok
+test directory_changes_and_saved_metadata ... chmod: Removed
+empty_dir: Removed
+resource_fork: Removed
+dir_replaces_file: Removed
+ok
+test earlier_name_omits_siblings_of_later_loan ... later loan records [], unrelated sibling delivered=false
+ok
+test edit_to_link_target_is_lost ... ok
+test failed_folder_copy_only_partly_repaired ... directory lending: first failed=true, retry success=true, repaired contents=Ok("temporary error")
+ok
+test inherited_checkout_settings_applied ... ok
+test later_loan_makes_earlier_worker_history_look_private ... later loan: Merged { merged_commit: "051e24bd5d2c7279aa5174198a417dc2a431c0e0", committed_leftovers: false }
+ok
+test moved_checkout_registration_belongs_to_earlier_owner ... moved checkout: create=Err(InvalidPath("git has a checkout registered at /tmp/cf4-review-T8.vLmDqd/probe-tmp/.tmpj44mPC/copies/demo/T-1 whose folder is gone; it may have been moved by hand. See `git worktree list`, then `git worktree repair` or `git worktree prune`")), registration_before=true, registration_after=true, index_after=Ok("staged contents")
+ok
+test post_merge_automation_commits_after_install ... post-merge hook: Merged { merged_commit: "efd9ef99df37a642bd76de800f5a8e9f3f34a5b4", committed_leftovers: true }; task included in HEAD, checkout clean, feature and generated stamp present
+ok
+test restart_relends_deleted_and_withdrawn_file ... restart omitted withdrawn file after it was removed from .worktreeinclude
+ok
+test resume_completed_loan_revives_deleted_subfolder ... deleted subfolder and its rule restored on restart after completed loan
+ok
+test unchanged_symlink_reported_changed ... unchanged symlink: Removed
+ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.89s
+
+
+===== review-branch.log
+
+running 1 test
+short branch=Ok("heads/v2"), configured=--squash, outcome=Ok(Merged { merged_commit: "98acf61afd8fc204b55b85d50b9fa84dcf855d3f", committed_leftovers: true }), task in project=true
+short branch=Ok("heads/v2"), configured=-s ours, outcome=Ok(Merged { merged_commit: "2bd5e16dbd600178dca55324ad242eea20a5b757", committed_leftovers: true }), task in project=true
+short branch=Ok("heads/v2"), configured=--verify-signatures, outcome=Ok(BlockedByMainFiles { paths: [], message: "git would not write over files of yours in the project: git command failed (git merge --ff-only ed72fe7bd8c680dcba74dec2c25c3543a3c190d7): fatal: Commit ed72fe7 does not have a GPG signature." }), task in project=false
+test ambiguous_short_branch_name ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 4.55s
+
+
+===== review-branch-lend.log
+
+running 1 test
+restart at base, return to task: loan=["sample"], prior worker contents=Ok("worker fixture"), outcome=CarriedPathsCommitted { paths: ["sample"], message: "its commits hold private files that were only lent to the copy: sample" }
+test restart_while_verifying_base_mislabels_returned_work ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 1.01s
+
+
+===== review-final-save.log
+
+running 1 test
+scheduled save 0.02s, remove took 171.4225ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.04s, remove took 185.496334ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.06s, remove took 410.21125ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.08s, remove took 169.937208ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.10s, remove took 150.159208ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.12s, remove took 162.690125ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.16s, remove took 382.888416ms: Kept { explanation: "a program is still working in it (process 15692, 15719)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.20s, remove took 361.06175ms: Kept { explanation: "a program is still working in it (process 16346, 16366)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+test finished_save_around_cwd_scan ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 7.96s
+
+
+===== review-final-save-2.log
+
+running 1 test
+scheduled save 0.118s, remove took 151.290583ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.122s, remove took 163.604625ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.126s, remove took 164.237792ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.130s, remove took 156.056833ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.134s, remove took 641.415708ms: Removed, write success=true, retained=None
+scheduled save 0.138s, remove took 332.981333ms: Kept { explanation: "a program is still working in it (process 21729, 21764)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.142s, remove took 182.987166ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.146s, remove took 286.648959ms: Kept { explanation: "a program is still working in it (process 22409, 22433)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.150s, remove took 363.202708ms: Kept { explanation: "a program is still working in it (process 22730, 22749)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.154s, remove took 178.323916ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.158s, remove took 231.274917ms: Kept { explanation: "a program is still working in it (process 23461, 23481)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.162s, remove took 283.864958ms: Kept { explanation: "a program is still working in it (process 23816, 23834)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.166s, remove took 247.41525ms: Kept { explanation: "a program is still working in it (process 24067, 24085)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.170s, remove took 489.799083ms: Removed, write success=true, retained=None
+scheduled save 0.174s, remove took 314.655042ms: Kept { explanation: "a program is still working in it (process 24889, 24907)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.118s, remove took 258.362625ms: Kept { explanation: "a program is still working in it (process 25138, 25157)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.122s, remove took 164.34375ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.126s, remove took 237.914292ms: Kept { explanation: "a program is still working in it (process 25868, 25887)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.130s, remove took 168.96675ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.134s, remove took 232.465834ms: Kept { explanation: "a program is still working in it (process 26700, 26718)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.138s, remove took 178.166917ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.142s, remove took 515.232458ms: Removed, write success=true, retained=None
+scheduled save 0.146s, remove took 298.791833ms: Kept { explanation: "a program is still working in it (process 28021, 28042)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.150s, remove took 272.996292ms: Kept { explanation: "a program is still working in it (process 28324, 28342)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.154s, remove took 302.135125ms: Kept { explanation: "a program is still working in it (process 28998, 29017)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.158s, remove took 277.581625ms: Kept { explanation: "a program is still working in it (process 29336, 29354)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.162s, remove took 243.728916ms: Kept { explanation: "a program is still working in it (process 29584, 29602)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.166s, remove took 194.728834ms: Kept { explanation: "files lent to the copy are new or changed there; kept for safety", blocking_paths: ["local/note"] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.170s, remove took 213.269708ms: Kept { explanation: "a program is still working in it (process 30338, 30356)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+scheduled save 0.174s, remove took 288.155083ms: Kept { explanation: "a program is still working in it (process 30583, 30601)", blocking_paths: [] }, write success=true, retained=Some("completed version\n")
+test finished_save_around_cwd_scan ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 25.16s
+
+
+===== review-cwd-spellings.log
+cwd holder 92237
+"/private/tmp/cf4-review-T8.vLmDqd/café" canonical=Ok("/private/tmp/cf4-review-T8.vLmDqd/café") scan=Some([92237])
+"/tmp/cf4-review-T8.vLmDqd/café" canonical=Ok("/private/tmp/cf4-review-T8.vLmDqd/café") scan=Some([92237])
+"/private/tmp/cf4-review-T8.vLmDqd/CAFÉ" canonical=Ok("/private/tmp/cf4-review-T8.vLmDqd/café") scan=Some([92237])
+"/System/Volumes/Data/private/tmp/cf4-review-T8.vLmDqd/café" canonical=Ok("/System/Volumes/Data/private/tmp/cf4-review-T8.vLmDqd/café") scan=Some([])
+"/private/tmp/cf4-review-T8.vLmDqd/cafe\u{301}" canonical=Ok("/private/tmp/cf4-review-T8.vLmDqd/café") scan=Some([92237])
+
+===== review-self-cwd.log
+Host-equivalent PID 68127, cwd "/private/tmp/cf4-review-T8.vLmDqd/self-cwd-only"
+scan Some([68128])
+scan Some([68191])
+scan Some([68336])
+
+===== review-T-9-tests.log (delivery)
+test a_line_kept_through_a_read_is_entered_with_the_next_message ... ok
+test a_queued_line_picked_up_after_the_wait_is_also_typed_and_the_command_is_off ... ok
+test a_read_ends_the_doubt_about_a_command_stopped_at_its_limit ... FAILED
+test text_typed_into_a_screen_and_closed_with_esc_is_not_a_draft ... FAILED
+test a_key_that_answers_the_harnesss_own_question_is_not_a_draft ... FAILED
+thread 'a_read_ends_the_doubt_about_a_command_stopped_at_its_limit' (98559877) panicked at crates/cf-engine/tests/review_t9.rs:95:5:
+thread 'text_typed_into_a_screen_and_closed_with_esc_is_not_a_draft' (98559878) panicked at crates/cf-engine/tests/review_t9.rs:50:5:
+thread 'a_key_that_answers_the_harnesss_own_question_is_not_a_draft' (98559874) panicked at crates/cf-engine/tests/review_t9.rs:35:9:
+test result: FAILED. 2 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 44 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test a_key_that_answers_the_harnesss_own_question_is_not_a_draft ... ok
+test text_typed_into_a_screen_and_closed_with_esc_is_not_a_draft ... FAILED
+thread 'text_typed_into_a_screen_and_closed_with_esc_is_not_a_draft' (98560296) panicked at crates/cf-engine/tests/review_t9_before.rs:50:5:
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

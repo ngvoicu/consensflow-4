@@ -820,7 +820,10 @@ fn live_worker_in(
         "new",
         "Say hi",
         "--brief",
-        "Create a file named hello.txt that contains the single word hi. Then finish the task.",
+        // A small model that looks at its file afterwards with a shell command is asked by its
+        // harness whether it may, and nobody is there to answer: the task says not to.
+        "Create a file named hello.txt that contains the single word hi. Do not run a command \
+         to look at the file or at git afterwards. Then finish the task.",
         "--to",
         "w1",
     ]);
@@ -841,7 +844,8 @@ fn live_worker_in(
         "task",
         "rework",
         "T-1",
-        "Add a second line to hello.txt with the single word bye. Then finish the task again.",
+        "Add a second line to hello.txt with the single word bye. Do not run a command to look \
+         at the file or at git afterwards. Then finish the task again.",
     ]);
     scene.wait_live(60, "T-1", TaskState::Working);
     scene.wait_live(240, "T-1", TaskState::Done);

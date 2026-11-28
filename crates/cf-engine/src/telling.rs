@@ -171,10 +171,17 @@ impl Telling {
 
     /// Keys the person typed into the pane.
     pub fn keys(&mut self, now_ms: u64, bytes: &[u8]) {
-        self.draft.feed(bytes);
         self.keys_at_ms = Some(now_ms);
-        if bytes.contains(&b'\r') {
-            self.person_entered = true;
+        // While the harness reports a question of its own (may it run this, which of these,
+        // sign in), the keys go to the question and not to the prompt: the key that answers
+        // it is no draft, and an Enter there is not the Enter for a line in the prompt. The
+        // question takes them with it when it closes. A screen the person opened is another
+        // matter: nothing says it is really there, so what is typed then stays a draft.
+        if self.state != Some(ProgramState::Blocked) {
+            self.draft.feed(bytes);
+            if bytes.contains(&b'\r') {
+                self.person_entered = true;
+            }
         }
         if self.draft.take_command_sent() {
             self.screen_open = true;
@@ -210,6 +217,8 @@ impl Telling {
         self.told_again = 0;
         self.not_started = false;
         self.door_stuck = false;
+        // Whatever was in doubt about how the line got there: it got there.
+        self.unsure = false;
     }
 
     /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
@@ -882,6 +891,96 @@ mod tests {
         // old one, and nothing happens here.
         assert_eq!(t.next(30_999, Some(1), false), Step::Nothing);
         assert_eq!(t.next(31_000, Some(1), false), Step::TypeLine { upto: 1 });
+    }
+
+    #[test]
+    fn a_key_that_answers_the_harnesss_own_question_is_not_a_draft() {
+        // In the middle of a turn the harness asks whether it may run a command, and the
+        // person answers with the question's own key (Codex: y; Claude Code: 1). The key went
+        // to the question, never to the prompt: the turn goes on and ends, and the prompt is
+        // as empty as it was.
+        let codex = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
+        for answer in [&b"y"[..], &b"1"[..], &b"no, use the other file"[..]] {
+            let mut t = idle(codex);
+            t.status(1000, Some(Working));
+            t.status(2000, Some(Blocked));
+            t.keys(3000, answer);
+            t.status(3100, Some(Working));
+            t.status(9000, Some(Done));
+            let later = 3000 + PERSON_QUIET_MS + 1;
+            assert_eq!(t.held(later, Some(1)), None, "answered with {answer:?}");
+            assert_eq!(t.next(later, Some(1), false), Step::TypeLine { upto: 1 });
+        }
+        // The person is still left alone for their ten seconds after such a key.
+        let mut t = idle(TYPED);
+        t.status(1000, Some(Working));
+        t.status(2000, Some(Blocked));
+        t.keys(3000, b"y");
+        t.status(3100, Some(Working));
+        t.status(4000, Some(Done));
+        assert_eq!(t.held(5000, Some(1)), Some(Hold::PersonAtIt));
+    }
+
+    #[test]
+    fn what_was_a_draft_before_the_question_opened_is_a_draft_after_it() {
+        // Half a thought in the prompt, then a turn the harness starts by itself asks a
+        // question, and the person answers it with its key. The half thought is still there.
+        let mut t = idle(TYPED);
+        t.keys(100, b"half a thought");
+        t.status(1000, Some(Working));
+        t.status(2000, Some(Blocked));
+        t.keys(3000, b"y");
+        t.status(3100, Some(Working));
+        t.status(9000, Some(Done));
+        let later = 3000 + PERSON_QUIET_MS + 1;
+        assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput));
+        assert_eq!(t.next(later, Some(1), false), Step::Nothing);
+    }
+
+    #[test]
+    fn enter_that_answers_a_question_is_not_the_enter_for_the_boards_line() {
+        // The board's line is in the prompt when a turn the harness starts by itself asks a
+        // question. The person answers it with Enter (the first choice). That Enter went to
+        // the question: the line is in the prompt still, and gets its own Enter, not a
+        // second line on top of it.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1000, 1);
+        t.status(1100, Some(Working));
+        t.status(1200, Some(Blocked));
+        t.keys(2000, b"\r");
+        t.status(2100, Some(Working));
+        t.status(5000, Some(Done));
+        let later = 2000 + PERSON_QUIET_MS + 1;
+        assert_eq!(t.next(later, Some(1), false), Step::PressEnter);
+    }
+
+    #[test]
+    fn a_read_ends_the_doubt_about_a_command_stopped_at_its_limit() {
+        // `unsure` says a command was stopped before it was known to have handed the line
+        // in. The agent read: it was handed in. A watcher that saw only the end of that turn
+        // must not leave the doubt standing for the next hand-in to be judged by.
+        let codex = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
+        let mut t = idle(codex);
+        t.session("thread-1");
+        assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
+        t.handed_in_unsure(6000, 1);
+        t.read();
+        t.status(9000, Some(Done));
+        assert!(matches!(t.next(20_000, Some(2), false), Step::Run { .. }));
+        t.handed_in(20_100, 2);
+        // Codex is slow to pick this one up; the wait runs out and the line is typed.
+        assert_eq!(t.next(50_100, Some(2), false), Step::TypeLine { upto: 2 });
+        t.line_typed(50_100, 2);
+        t.enter_pressed(50_400);
+        t.status(50_500, Some(Working));
+        t.read();
+        t.status(55_000, Some(Done));
+        // The command ended well every time it was run: it is still used.
+        assert!(
+            matches!(t.next(100_000, Some(3), false), Step::Run { .. }),
+            "switched off by a doubt a read had ended"
+        );
     }
 
     #[test]

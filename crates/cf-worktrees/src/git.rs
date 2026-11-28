@@ -10,6 +10,9 @@ pub enum WorktreeError {
     Git { cmd: String, stderr: String },
     #[error("project folder is not on a named git branch (detached HEAD)")]
     DetachedHead,
+    /// Git would not write over files in the project that are in no commit.
+    #[error("{0}")]
+    WouldOverwrite(String),
     #[error("invalid path or identifier: {0}")]
     InvalidPath(String),
     #[error("worktree carry limit exceeded: {0}")]
@@ -122,13 +125,16 @@ pub fn rev_parse_ref(dir: &Path, reference: &str) -> Result<String, WorktreeErro
     run_git_text(dir, &["rev-parse", "--verify", reference])
 }
 
+/// The branch `dir` has checked out, by its own name. Git is asked for the full name: its
+/// short one is for reading, and with a tag of the same name it shortens the branch `v2` to
+/// `heads/v2`, which is no branch's name and no setting's.
 pub fn current_branch(dir: &Path) -> Result<String, WorktreeError> {
-    let name = run_git_text(dir, &["symbolic-ref", "--short", "HEAD"])
+    let full = run_git_text(dir, &["symbolic-ref", "HEAD"])
         .map_err(|_| WorktreeError::DetachedHead)?;
-    if name.is_empty() {
-        return Err(WorktreeError::DetachedHead);
+    match full.trim().strip_prefix("refs/heads/") {
+        Some(name) if !name.is_empty() => Ok(name.to_owned()),
+        _ => Err(WorktreeError::DetachedHead),
     }
-    Ok(name)
 }
 
 pub fn is_tracked(dir: &Path, rel_path: &str) -> bool {
@@ -310,8 +316,21 @@ pub fn paths_in_commits(
     base: &str,
     head: &str,
 ) -> Result<Vec<String>, WorktreeError> {
-    let range = format!("{base}..{head}");
-    let commits = run_git_text(repo_dir, &["rev-list", &range])?;
+    paths_in_commits_of(repo_dir, base, &[head.to_owned()])
+}
+
+/// As [`paths_in_commits`], for the commits after `base` up to any of `tips`. A tip git no
+/// longer has is left out.
+pub fn paths_in_commits_of(
+    repo_dir: &Path,
+    base: &str,
+    tips: &[String],
+) -> Result<Vec<String>, WorktreeError> {
+    let mut asked = vec!["rev-list", "--ignore-missing"];
+    asked.extend(tips.iter().map(String::as_str));
+    let not_base = format!("^{base}");
+    asked.push(&not_base);
+    let commits = run_git_text(repo_dir, &asked)?;
     let mut paths = Vec::new();
     // Each commit is asked by itself: its names come back ended by a NUL each and nothing
     // else, so a name is whatever stands between two of them, new lines and all.
@@ -329,6 +348,37 @@ pub fn paths_in_commits(
     paths.sort();
     paths.dedup();
     Ok(paths)
+}
+
+/// Every commit the checkout at `dir` has had checked out, as far back as git remembers for
+/// it: on the task's branch, on a branch of the worker's own, on none.
+pub fn checked_out_before(dir: &Path) -> Vec<String> {
+    let mut seen: Vec<String> = run_git_text(dir, &["reflog", "show", "-n", "1000", "--format=%H", "HEAD"])
+        .map(|log| log.lines().map(|line| line.trim().to_owned()).collect())
+        .unwrap_or_default();
+    seen.retain(|id| !id.is_empty());
+    seen.sort();
+    seen.dedup();
+    seen
+}
+
+/// Where git has a checkout on `branch`, when it has one.
+pub fn worktree_on_branch(repo_dir: &Path, branch: &str) -> Option<std::path::PathBuf> {
+    let listed = run_git(repo_dir, &["worktree", "list", "--porcelain", "-z"]).ok()?;
+    let wanted = format!("branch refs/heads/{branch}");
+    let mut at = None;
+    // Each checkout is a run of lines ended by an empty one: where it is, then what it has
+    // checked out.
+    for line in listed.split(|&b| b == 0) {
+        if line.is_empty() {
+            at = None;
+        } else if let Some(path) = line.strip_prefix(b"worktree ") {
+            at = Some(String::from_utf8_lossy(path).into_owned());
+        } else if line == wanted.as_bytes() {
+            return at.map(std::path::PathBuf::from);
+        }
+    }
+    None
 }
 
 /// Whether the repository has a branch of this name.
@@ -396,11 +446,20 @@ pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), Work
         .cwd(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("CF4_NO_MERGE_OPTIONS", "")
+        // Git's own words, in the one language they are read in below.
+        .env("LC_ALL", "C")
         .output()?;
     if !out.success() {
-        return Err(WorktreeError::Git {
-            cmd: format!("git merge --ff-only {commit}"),
-            stderr: said(&out.stderr),
+        let stderr = said(&out.stderr);
+        // Git says which files it would not write over; anything else it stops for is a
+        // reason of its own, and is passed on as that.
+        return Err(if stderr.contains("would be overwritten") {
+            WorktreeError::WouldOverwrite(stderr)
+        } else {
+            WorktreeError::Git {
+                cmd: format!("git merge --ff-only {commit}"),
+                stderr,
+            }
         });
     }
     if is_ancestor(repo_dir, commit, "HEAD") {
