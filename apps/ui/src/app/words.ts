@@ -45,13 +45,21 @@ export function seatNow(seat: SeatView): { text: string; tone: Tone } {
 /** The task's branch, when it is still there after its copy went, and why. */
 const branchLeft = (why: string | null): string[] => (why ? [`Its branch is left: ${why}.`] : []);
 
+/** The task's branch, when it was still there after its copy had gone and is deleted now. */
+const branchDeleted = (branch: string | null): string[] =>
+  branch ? [`Its branch ${branch}, which holds nothing the project lacks, is deleted.`] : [];
+
 /** What asking for a task's copy to be removed came to, when the copy is no longer listed. */
 export function copyGoneAs(task: string, outcome: Exclude<RemoveOutcome, { reason: "kept" }>): string[] {
   switch (outcome.reason) {
     case "removed":
       return [`${task}'s copy is removed.`, ...branchLeft(outcome.branch_left)];
     case "notThere":
-      return [`${task}'s copy is no longer there: nothing was removed, and the board no longer lists it.`, ...branchLeft(outcome.branch_left)];
+      return [
+        `${task}'s copy is no longer there: its checkout was already gone, and the board no longer lists it.`,
+        ...branchDeleted(outcome.branch_deleted),
+        ...branchLeft(outcome.branch_left),
+      ];
   }
 }
 
@@ -90,7 +98,7 @@ export function acceptedAs(task: string, outcome: AcceptOutcome, copy: RemoveOut
       if (copy?.reason === "removed") {
         lines.push("Its copy is removed.", ...branchLeft(copy.branch_left));
       } else if (copy?.reason === "notThere") {
-        lines.push("Its copy was no longer there.", ...branchLeft(copy.branch_left));
+        lines.push("Its copy was no longer there.", ...branchDeleted(copy.branch_deleted), ...branchLeft(copy.branch_left));
       } else if (copy?.reason === "kept") {
         lines.push(`Its copy is kept: ${copy.explanation}.`);
         lines.push(...copy.blocking_paths.map((path) => `  ${path}`));

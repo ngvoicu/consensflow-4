@@ -24,9 +24,12 @@ describe("what the window says of a copy and of a seat it was asked to change", 
       "T-1's copy is removed.",
       "Its branch is left: cf4/T-1 holds commits.",
     ]);
-    const gone = copyGoneAs("T-1", { reason: "notThere", branch_left: null }).join(" ");
+    const gone = copyGoneAs("T-1", { reason: "notThere", branch_deleted: "cf4/T-1", branch_left: null }).join(" ");
     expect(gone).toContain("no longer there");
     expect(gone).not.toContain("is removed");
+    // What was done is said: the branch that was still there is deleted.
+    expect(gone).not.toContain("nothing was removed");
+    expect(gone).toContain("Its branch cf4/T-1, which holds nothing the project lacks, is deleted.");
   });
 
   it("says after an accept what became of the copy, each of the three ways", () => {
@@ -36,7 +39,9 @@ describe("what the window says of a copy and of a seat it was asked to change", 
       "Its copy is removed.",
       "Its branch is left: cf4/T-1 holds commits.",
     ]);
-    expect(acceptedAs("T-1", merged, { reason: "notThere", branch_left: null })[1]).toBe("Its copy was no longer there.");
+    expect(acceptedAs("T-1", merged, { reason: "notThere", branch_deleted: null, branch_left: null })[1]).toBe(
+      "Its copy was no longer there.",
+    );
   });
 
   it("says under a terminal that is not running what it waits for, and not that something will come when nothing will", () => {

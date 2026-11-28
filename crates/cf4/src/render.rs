@@ -144,6 +144,13 @@ fn message(message: &MessageView) -> String {
     out
 }
 
+/// The task's branch, when it was still there after its copy had gone and is deleted now.
+fn branch_deleted_words(branch: Option<&str>) -> String {
+    branch.map_or_else(String::new, |branch| {
+        format!(" Its branch {branch}, which holds nothing the project lacks, is deleted.")
+    })
+}
+
 /// The task's branch, when it is still there after its copy went, and why.
 fn branch_left_words(branch_left: Option<&str>) -> String {
     branch_left.map_or_else(String::new, |why| format!(" Its branch is left: {why}."))
@@ -169,8 +176,12 @@ fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView
                     out.push_str(" Its copy is removed.");
                     out.push_str(&branch_left_words(branch_left.as_deref()));
                 }
-                Some(RemoveOutcome::NotThere { branch_left }) => {
+                Some(RemoveOutcome::NotThere {
+                    branch_deleted,
+                    branch_left,
+                }) => {
                     out.push_str(" Its copy was no longer there.");
+                    out.push_str(&branch_deleted_words(branch_deleted.as_deref()));
                     out.push_str(&branch_left_words(branch_left.as_deref()));
                 }
                 None => out.push_str(" Its copy is removed."),
@@ -248,10 +259,14 @@ pub fn reply(reply: &BoardReply) -> String {
                 task.id,
                 branch_left_words(branch_left.as_deref())
             ),
-            RemoveOutcome::NotThere { branch_left } => format!(
-                "{}'s copy is no longer there: nothing was removed, and the board no longer \
-                 lists it.{}\n",
+            RemoveOutcome::NotThere {
+                branch_deleted,
+                branch_left,
+            } => format!(
+                "{}'s copy is no longer there: its checkout was already gone, and the board \
+                 no longer lists it.{}{}\n",
                 task.id,
+                branch_deleted_words(branch_deleted.as_deref()),
                 branch_left_words(branch_left.as_deref())
             ),
             RemoveOutcome::Kept {
@@ -486,8 +501,14 @@ mod tests {
             }),
             "T-1's copy is removed. Its branch is left: cf4/T-1 holds commits.\n"
         );
-        let gone = removal(RemoveOutcome::NotThere { branch_left: None });
+        let gone = removal(RemoveOutcome::NotThere {
+            branch_deleted: Some("cf4/T-1".to_owned()),
+            branch_left: None,
+        });
         assert!(gone.contains("no longer there") && !gone.contains("is removed"), "{gone}");
+        // What was done is said: the branch that was still there is deleted.
+        assert!(!gone.contains("nothing was removed"), "{gone}");
+        assert!(gone.contains("Its branch cf4/T-1, which holds nothing the project lacks, is deleted."), "{gone}");
         let kept = |anyway_removes| {
             removal(RemoveOutcome::Kept {
                 explanation: "it holds a file".to_owned(),

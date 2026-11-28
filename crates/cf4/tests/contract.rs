@@ -1922,6 +1922,51 @@ fn a_seat_that_cannot_be_started_says_why_and_the_start_is_a_failure() {
 }
 
 #[test]
+fn a_start_that_failed_is_not_held_against_a_seat_whose_task_was_accepted_since() {
+    let scene = Scene::new(Door::TypedLine);
+    let go = scene.o("accept-now");
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null",
+            // The Chief reads the result, and accepts when the test says so: nobody but the
+            // Chief touches the board from then on.
+            &format!(
+                "cf4 inbox > /dev/null; while [ ! -e {go} ]; do sleep 0.1; done; \
+                 cf4 task accept T-1 > /dev/null"
+            ),
+        ],
+    );
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"],
+    );
+    scene.cf4(&["say", "chief", "Get hi written."]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The worker is stopped, its copy is away for a moment, and a start fails for that.
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+    let (ok, _, why) = scene.cf4_raw(&["seat", "start", "w1"]);
+    assert!(!ok && why.contains("w1 could not be started"), "{why}");
+    assert!(seat_shown(&scene, "w1").held.is_some());
+    std::fs::rename(&away, &copy).unwrap();
+
+    // The Chief accepts the task. The worker holds nothing now, and nothing is to be
+    // started for it: the reason of a start that failed for that task is no longer shown.
+    std::fs::write(&go, "").unwrap();
+    scene.wait_task("T-1", TaskState::Finished);
+    let now = seat_shown(&scene, "w1");
+    assert_eq!(now.held, None, "{now:?}");
+    assert!(!scene.cf4(&["board"]).contains("held: "), "{}", scene.cf4(&["board"]));
+}
+
+#[test]
 fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
     let scene = Scene::new(Door::TypedLine);
     // The project lets a secret file through its own ignore rules and names it to be lent.

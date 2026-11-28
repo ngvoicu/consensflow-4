@@ -89,8 +89,12 @@ pub enum RemoveOutcome {
         branch_left: Option<String>,
     },
     /// There was no copy to remove: git has no such checkout any more and nothing is at its
-    /// folder. The board no longer lists it.
-    NotThere { branch_left: Option<String> },
+    /// folder. The board no longer lists it. The task's branch may have been there still:
+    /// `branch_deleted` names it when it was deleted now, `branch_left` says why it stays.
+    NotThere {
+        branch_deleted: Option<String>,
+        branch_left: Option<String>,
+    },
     Kept {
         explanation: String,
         blocking_paths: Vec<String>,

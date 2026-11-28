@@ -1,0 +1,27 @@
+   Compiling cf4 v4.0.0-alpha.1 (/private/tmp/cf4-review-T21.dv5qSN/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.60s
+     Running tests/review_t21.rs (target/debug/deps/review_t21-4cb81d406d124f6c)
+
+running 9 tests
+test review_already_removed ... ALREADY REMOVED ref_before="  cf4/T-1\n" reply=(true, "T-1's copy is no longer there: nothing was removed, and the board no longer lists it.\n", "") ref_after=""
+ok
+test review_configured_from_creation ... RELATIVE FROM CREATION accept=(true, "T-1 is merged into the project (de4de7b5bf). Its copy was kept: it was moved: git has it at ../../../../copies/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move ../../../../copies/demo/T-1 /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpajznqT/copies/demo/T-1; or remove it there yourself with: git worktree remove ../../../../copies/demo/T-1; then ask again\n", "") force=(false, "", "T-1's copy is kept: it was moved: git has it at ../../../../copies/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move ../../../../copies/demo/T-1 /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpajznqT/copies/demo/T-1; or remove it there yourself with: git worktree remove ../../../../copies/demo/T-1; then ask again.\n") copy=true git_merged="work\n"
+ok
+test review_idle_reason ... IDLE AFTER ACCEPT task=Finished unread=0 running=false held=Some("its copy could not be made again: git command failed (git worktree add /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpCAieRP/copies/demo/T-1 cf4/T-1): Preparing worktree (checking out 'cf4/T-1')\nfatal: '/private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpCAieRP/copies/demo/T-1' is a missing but already registered worktree;\nuse 'add -f' to override, or 'prune' or 'remove' to clear")
+ok
+test review_move_back ... MOVE ADVICE (false, "", "T-1's copy is kept: it was moved: git has it at /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqUhC2a/saved copy now, and nothing there is touched. Move it back with: git worktree move /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqUhC2a/saved copy /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqUhC2a/copies/demo/T-1; or remove it there yourself with: git worktree remove /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpqUhC2a/saved copy; then ask again.\n")
+MOVED BACK (true, "T-1's copy is removed.\n", "") exists=false row=false
+ok
+test review_preexisting_move ... LEGACY (true, "T-1's copy is no longer there: nothing was removed, and the board no longer lists it.\n", "") layout and rows="5\n0\n" registered=true file=true
+ok
+test review_relative_registration ... RELATIVE (false, "", "T-1's copy is kept: it was moved: git has it at ../../../../copies/demo/T-1 now, and nothing there is touched. Move it back with: git worktree move ../../../../copies/demo/T-1 /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpVE5Dvp/copies/demo/T-1; or remove it there yourself with: git worktree remove ../../../../copies/demo/T-1; then ask again.\n") unchanged=true originally_registered=true
+ok
+test review_rename_outside_git ... FS MOVE (true, "T-1's copy is no longer there: nothing was removed, and the board no longer lists it.\n", "") kept row=false moved file=true git index accessible=false git says=fatal: gitfile does not point to a valid repository: /private/var/folders/5f/cy8ywl5d2_z_1g1zcn45g7gr0000gn/T/.tmpUmMUFe/parked/.git
+ok
+test review_upstream ... UPSTREAM before="  cf4/T-1\n  saved-upstream\n" reply=(true, "T-1's copy is removed.\n", "") task_ref_after=""
+ok
+test review_upstream_behind ... MERGED LOCALLY before="  behind\n  cf4/T-1\n* main\n" reply=(true, "T-1's copy is removed. Its branch is left: cf4/T-1 could not be deleted (warning: not deleting branch 'cf4/T-1' that is not yet merged to).\n", "") ref_after="  cf4/T-1\n"
+ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 21.39s
+

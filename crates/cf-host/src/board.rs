@@ -743,6 +743,14 @@ impl BoardRuntime {
         };
         let gone = removed.copy_is_gone();
         let finished = self.board.accepted(task.id, gone)?;
+        // The seat holds the task no longer: a start that failed for it is not held against
+        // the seat, which has nothing to be started for now.
+        if let Some(seat_id) = task.assignee {
+            if let Some(slot) = self.slots().get_mut(&seat_id) {
+                slot.failed_starts = 0;
+                slot.start_error = None;
+            }
+        }
         Ok(BoardReply::Accept {
             outcome,
             copy: Some(removed),
@@ -1294,7 +1302,11 @@ impl BoardRuntime {
             // Nothing waits to be read, so nothing would start a terminal for it. A seat
             // that needs one all the same says so: the last start failed, or its terminal
             // is gone in the middle of its task. The person starts it.
-            if running || seat.stopped {
+            // Only of a seat that has somewhere to be started: the Chief, or a worker that
+            // holds a task.
+            let has_place = seat.role == SeatRole::Chief
+                || ledger.open_task_of(seat.id)?.is_some();
+            if running || seat.stopped || !has_place {
                 None
             } else if let Some(why) = start_error {
                 Some(why)

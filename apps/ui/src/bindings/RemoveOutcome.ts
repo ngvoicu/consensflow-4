@@ -6,7 +6,7 @@ export type RemoveOutcome = { "reason": "removed",
  * nothing in it would be lost, or when it is what the copy had checked out and the
  * person said to remove the copy with what it holds.
  */
-branch_left: string | null, } | { "reason": "notThere", branch_left: string | null, } | { "reason": "kept", explanation: string, blocking_paths: Array<string>, 
+branch_left: string | null, } | { "reason": "notThere", branch_deleted: string | null, branch_left: string | null, } | { "reason": "kept", explanation: string, blocking_paths: Array<string>, 
 /**
  * Whether the person's word (`cf4 copy remove <T-n> --anyway`) would remove it.
  */

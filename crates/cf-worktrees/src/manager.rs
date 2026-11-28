@@ -566,7 +566,7 @@ impl WorktreeManager {
     ///
     /// An error when git cannot be asked: the project's folder away, a repository that
     /// cannot be read. Nothing is concluded from that. "Git has no such checkout" is said
-    /// only when git answered.
+    /// only when git answered, and only of a copy whose name is known.
     fn whereabouts(
         project_dir: &Path,
         record: &WorktreeRecord,
@@ -577,28 +577,44 @@ impl WorktreeManager {
         let at_the_folder = registered
             .iter()
             .any(|made| git::same_place(Path::new(&made.at), copy_path));
+        let there = copy_path.exists();
         // For a copy made before names were kept: the name the folder itself gives.
         let name = record
             .git_name
             .clone()
             .or_else(|| git::worktree_name(copy_path));
         let Some(name) = name else {
-            // No name to go by. Git may still list a checkout at the folder, the folder
-            // being gone: that is the copy, deleted by hand.
-            return Ok(if !copy_path.exists() && at_the_folder {
-                Whereabouts::Here
-            } else {
+            // No name on record, and the folder gives none: it is away, or is no checkout.
+            return Ok(if there {
                 Whereabouts::Gone
+            } else if at_the_folder {
+                Whereabouts::FolderAway
+            } else if let Some(on_its_branch) = registered
+                .iter()
+                .find(|made| made.branch.as_deref() == Some(record.branch.as_str()))
+            {
+                // The one thing left to go by: whatever has the task's branch checked out.
+                Whereabouts::Moved(PathBuf::from(&on_its_branch.at))
+            } else {
+                Whereabouts::CannotTell(
+                    registered
+                        .iter()
+                        .filter(|made| !git::same_place(Path::new(&made.at), project_dir))
+                        .map(|made| made.at.clone())
+                        .collect(),
+                )
             });
         };
         Ok(match git::worktree_named(project_dir, &name)? {
             Some(at) if git::same_place(&at, copy_path) => {
-                // The folder, when it is there, says itself which checkout it is: a folder
-                // somebody put in the copy's place is not the copy.
-                if copy_path.exists() && git::worktree_name(copy_path).as_deref() != Some(&name) {
-                    Whereabouts::Gone
-                } else {
+                if !there {
+                    Whereabouts::FolderAway
+                } else if git::worktree_name(copy_path).as_deref() == Some(&name) {
                     Whereabouts::Here
+                } else {
+                    // The folder says itself which checkout it is: a folder somebody put in
+                    // the copy's place is not the copy.
+                    Whereabouts::Gone
                 }
             }
             Some(at) => Whereabouts::Moved(at),
@@ -608,47 +624,83 @@ impl WorktreeManager {
 
     /// What is said of a copy that is not a checkout at its folder; nothing when it is there
     /// and is to be looked at. Nothing is removed that is not the copy at the copy's folder:
-    /// a copy that was moved is left where it is, and a folder git does not know is left.
+    /// a copy that was moved is left where it is, a folder git does not know is left, and
+    /// git is not told to let go of a checkout whose folder is away. `the_persons_word` is
+    /// their saying that a copy the board cannot find is gone.
     fn unless_here(
         &self,
         project_dir: &Path,
         record: &WorktreeRecord,
+        the_persons_word: bool,
     ) -> Result<Option<RemoveOutcome>, WorktreeError> {
         let copy_path = Path::new(&record.path);
-        Ok(match Self::whereabouts(project_dir, record)? {
-            Whereabouts::Here if copy_path.exists() => None,
-            Whereabouts::Here => {
-                // Its folder was deleted by hand, and git lists it still. Git is told; only
-                // this one checkout, not every one whose folder happens to be away.
-                git::run_git(project_dir, &["worktree", "remove", "--force", &record.path])?;
-                Some(RemoveOutcome::NotThere {
-                    branch_left: self.tidy(project_dir, record, false),
-                })
-            }
-            Whereabouts::Moved(at) => Some(RemoveOutcome::Kept {
-                explanation: format!(
-                    "it was moved: git has it at {at} now, and nothing there is touched. Move \
-                     it back with: git worktree move {at} {back}; or remove it there yourself \
-                     with: git worktree remove {at}; then ask again",
-                    at = at.display(),
-                    back = record.path,
-                ),
+        let kept = |explanation: String, anyway_removes: bool| {
+            Some(RemoveOutcome::Kept {
+                explanation,
                 blocking_paths: Vec::new(),
-                anyway_removes: false,
-            }),
-            Whereabouts::Gone if copy_path.exists() => Some(RemoveOutcome::Kept {
-                explanation: format!(
+                anyway_removes,
+            })
+        };
+        let gone = || {
+            let tidied = self.tidy(project_dir, record, false);
+            Some(RemoveOutcome::NotThere {
+                branch_deleted: tidied.deleted,
+                branch_left: tidied.left,
+            })
+        };
+        Ok(match Self::whereabouts(project_dir, record)? {
+            Whereabouts::Here => None,
+            // Git still has the checkout, and with it what was staged there. A folder that
+            // was moved with the file manager would be left with no index if git were told
+            // to let go: the person says which it was.
+            Whereabouts::FolderAway => kept(
+                format!(
+                    "its folder is not at {path}, and git still has the checkout, with \
+                     whatever was staged in it. If the folder was moved, tell git where it \
+                     is with: git worktree repair <where it is now>; if it was deleted, \
+                     tell git with: git worktree remove --force {quoted}; then ask again",
+                    path = record.path,
+                    quoted = quoted(&record.path),
+                ),
+                false,
+            ),
+            Whereabouts::Moved(at) => kept(
+                format!(
+                    "it was moved: git has it at {at} now, and nothing there is touched. Move \
+                     it back with: git worktree move {from} {back}; or remove it there \
+                     yourself with: git worktree remove {from}; then ask again",
+                    at = at.display(),
+                    from = quoted(&at.to_string_lossy()),
+                    back = quoted(&record.path),
+                ),
+                false,
+            ),
+            Whereabouts::Gone if copy_path.exists() => kept(
+                format!(
                     "what is at {} is not a checkout git has for this task any more, and the \
                      board does not delete a folder it cannot tell is the copy. Remove the \
                      folder yourself, then ask again",
                     record.path
                 ),
-                blocking_paths: Vec::new(),
-                anyway_removes: false,
-            }),
-            Whereabouts::Gone => Some(RemoveOutcome::NotThere {
-                branch_left: self.tidy(project_dir, record, false),
-            }),
+                false,
+            ),
+            Whereabouts::Gone => gone(),
+            Whereabouts::CannotTell(_) if the_persons_word => gone(),
+            Whereabouts::CannotTell(others) => kept(
+                format!(
+                    "nothing is at {path}, and this copy was made before the board kept \
+                     git's name for copies: it cannot tell whether the copy was removed or \
+                     moved. Git has {others} now. If none of that is this task's copy, the \
+                     board lets go of it on your word",
+                    path = record.path,
+                    others = if others.is_empty() {
+                        "no other checkout of the project".to_owned()
+                    } else {
+                        format!("these checkouts of the project: {}", others.join(", "))
+                    },
+                ),
+                true,
+            ),
         })
     }
 
@@ -666,37 +718,43 @@ impl WorktreeManager {
     }
 
     /// What is left beside a copy that is gone: the two files of the board's beside its
-    /// folder, and the task's branch. The branch is deleted when nothing in it would be
-    /// lost; `with_its_commits` deletes it whatever it holds, and is for the one case where
-    /// the person was shown that and said to go on. Says why the branch is still there, when
-    /// it is.
-    fn tidy(
-        &self,
-        project_dir: &Path,
-        record: &WorktreeRecord,
-        with_its_commits: bool,
-    ) -> Option<String> {
+    /// folder, and the task's branch. The branch is deleted when its commits are in the
+    /// project's branch; that is judged here and not left to git, whose own "merged" means
+    /// "into what the branch follows" when it follows something. `with_its_commits` deletes
+    /// it whatever it holds, and is for the one case where the person was shown that and
+    /// said to go on. Says what became of the branch.
+    fn tidy(&self, project_dir: &Path, record: &WorktreeRecord, with_its_commits: bool) -> Tidied {
         let _ = fs::remove_file(excludes_path(&record.path));
         let _ = fs::remove_file(git_config_path(&record.path));
         let branch = record.branch.as_str();
+        let mut tidied = Tidied::default();
         if !git::branch_exists(project_dir, branch) {
-            return None;
+            return tidied;
         }
-        let flag = if with_its_commits { "-D" } else { "-d" };
-        let refused = git::run_git(project_dir, &["branch", flag, branch]).err()?;
-        Some(if git::is_ancestor(project_dir, branch, "HEAD") {
-            // Git's own reason, in its first line: checked out elsewhere, or not deletable.
-            let said = match &refused {
-                WorktreeError::Git { stderr, .. } => stderr.lines().next().unwrap_or("").trim(),
-                _ => "",
-            };
-            format!("{branch} could not be deleted ({})", said.trim_start_matches("error: "))
-        } else {
-            format!(
+        if !with_its_commits && !git::is_ancestor(project_dir, branch, "HEAD") {
+            tidied.left = Some(format!(
                 "{branch} holds commits that are not in the project's branch; to delete it \
                  all the same: git branch -D {branch}"
-            )
-        })
+            ));
+            return tidied;
+        }
+        match git::run_git(project_dir, &["branch", "-D", branch]) {
+            Ok(_) => tidied.deleted = Some(branch.to_owned()),
+            Err(refused) => {
+                // Git's own reason, in its first line: checked out elsewhere, or the like.
+                let said = match &refused {
+                    WorktreeError::Git { stderr, .. } => {
+                        stderr.lines().next().unwrap_or("").trim().to_owned()
+                    }
+                    other => other.to_string(),
+                };
+                tidied.left = Some(format!(
+                    "{branch} could not be deleted ({})",
+                    said.trim_start_matches("error: ")
+                ));
+            }
+        }
+        tidied
     }
 
     /// Takes a copy away on the person's word, whatever it holds that exists nowhere else:
@@ -713,7 +771,7 @@ impl WorktreeManager {
         project_dir: &Path,
         record: &WorktreeRecord,
     ) -> Result<RemoveOutcome, WorktreeError> {
-        if let Some(said) = self.unless_here(project_dir, record)? {
+        if let Some(said) = self.unless_here(project_dir, record, true)? {
             return Ok(said);
         }
         let copy_path = Path::new(&record.path);
@@ -727,7 +785,7 @@ impl WorktreeManager {
         git::run_git(project_dir, &["worktree", "remove", "--force", &record.path])?;
         Self::seen_gone(project_dir, record)?;
         Ok(RemoveOutcome::Removed {
-            branch_left: self.tidy(project_dir, record, on_its_branch),
+            branch_left: self.tidy(project_dir, record, on_its_branch).left,
         })
     }
 
@@ -736,7 +794,7 @@ impl WorktreeManager {
         project_dir: &Path,
         record: &WorktreeRecord,
     ) -> Result<RemoveOutcome, WorktreeError> {
-        if let Some(said) = self.unless_here(project_dir, record)? {
+        if let Some(said) = self.unless_here(project_dir, record, false)? {
             return Ok(said);
         }
         let copy_path = Path::new(&record.path);
@@ -798,19 +856,39 @@ impl WorktreeManager {
         git::run_git(project_dir, &["worktree", "remove", &record.path])?;
         Self::seen_gone(project_dir, record)?;
         Ok(RemoveOutcome::Removed {
-            branch_left: self.tidy(project_dir, record, false),
+            branch_left: self.tidy(project_dir, record, false).left,
         })
     }
 }
 
 /// Where a task's copy is, as git has it.
 enum Whereabouts {
-    /// Git has it at the copy's folder. The folder itself may have been deleted by hand.
+    /// Git has it at the copy's folder, and the folder is that checkout.
     Here,
+    /// Git has it at the copy's folder, and the folder is not there: moved or deleted with
+    /// something other than git.
+    FolderAway,
     /// Git has it somewhere else: it was moved.
     Moved(PathBuf),
     /// Git has no such checkout.
     Gone,
+    /// A copy with no name on record, and nothing at its folder: removed or moved, and
+    /// nothing says which. With it, the checkouts git has besides the project's own.
+    CannotTell(Vec<String>),
+}
+
+/// What became of a task's branch when what was left beside its copy was tidied.
+#[derive(Default)]
+struct Tidied {
+    /// The branch, when it was deleted now.
+    deleted: Option<String>,
+    /// Why the branch is still there, when it is.
+    left: Option<String>,
+}
+
+/// A path as it can be pasted into a shell, whatever is in its name.
+fn quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
 }
 
 fn sanitize_segment(raw: &str) -> Result<String, WorktreeError> {
@@ -2547,7 +2625,10 @@ mod tests {
         // Asked again, there is no copy, and that is what is said.
         assert_eq!(
             mgr.remove_copy_anyway(&repo, &rec).unwrap(),
-            RemoveOutcome::NotThere { branch_left: None }
+            RemoveOutcome::NotThere {
+                branch_deleted: None,
+                branch_left: None
+            }
         );
     }
 
@@ -2685,20 +2766,172 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_whose_folder_was_deleted_by_hand_is_gone_and_git_is_told() {
+    fn a_copy_whose_folder_is_away_keeps_what_git_holds_for_it_until_the_person_says() {
+        // The folder was moved with the file manager, not with git. Git still has the
+        // checkout, and with it what was staged there. The board does not tell git to let
+        // go of it: that would leave the moved folder with no index, and what was staged
+        // only there would be gone.
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
         let copy = Path::new(&rec.path);
         merged(&mgr, &repo, &rec);
-        fs::remove_dir_all(copy).unwrap();
-        assert!(git::worktree_registered(&repo, copy), "git still lists it");
+        fs::write(copy.join("draft"), "staged\n").unwrap();
+        worker_git(copy, &["add", "draft"]);
+        fs::write(copy.join("draft"), "in the folder\n").unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::rename(copy, &elsewhere).unwrap();
 
+        for asked in [mgr.remove_copy(&repo, &rec), mgr.remove_copy_anyway(&repo, &rec)] {
+            let (why, _, anyway_removes) = kept(asked.unwrap());
+            assert!(why.contains("git still has"), "{why}");
+            assert!(
+                why.contains("git worktree repair") && why.contains("git worktree remove --force"),
+                "{why}"
+            );
+            assert!(!anyway_removes);
+        }
+        assert!(git::worktree_registered(&repo, copy), "the board told git to let go of it");
+
+        // Git is told where the folder is now: what was staged is still there.
+        git::run_git(&repo, &["worktree", "repair", &elsewhere.to_string_lossy()]).unwrap();
+        let staged = git::run_git_text(&elsewhere, &["show", ":draft"]).unwrap();
+        assert_eq!(staged.trim_end(), "staged");
+        let (why, _, _) = kept(mgr.remove_copy(&repo, &rec).unwrap());
+        assert!(why.contains("it was moved"), "{why}");
+
+        // Deleted by hand instead, and git told so by the person: then there is no copy.
+        fs::remove_dir_all(&elsewhere).unwrap();
+        git::run_git(&repo, &["worktree", "prune"]).unwrap();
         assert_eq!(
             mgr.remove_copy(&repo, &rec).unwrap(),
-            RemoveOutcome::NotThere { branch_left: None }
+            RemoveOutcome::NotThere {
+                branch_deleted: Some("cf4/T-100".to_owned()),
+                branch_left: None
+            }
         );
-        assert!(!git::worktree_registered(&repo, copy));
         assert!(!git::branch_exists(&repo, "cf4/T-100"));
+    }
+
+    #[test]
+    fn a_copy_with_no_name_on_record_is_not_forgotten_when_it_cannot_be_told_where_it_is() {
+        // A copy made before the board kept git's name for copies, moved with git. On the
+        // task's branch it is found by that; on no branch nothing says where it is, and the
+        // board does not take "cannot tell" for "gone". The person can say it is gone.
+        for (leave, found) in [(None, true), (Some(&["switch", "-q", "--detach"][..]), false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+            let copy = Path::new(&rec.path);
+            if let Some(leave) = leave {
+                worker_git(copy, leave);
+            }
+            merged(&mgr, &repo, &rec);
+            let rec = WorktreeRecord { git_name: None, ..rec };
+            let elsewhere = tmp.path().join("elsewhere");
+            git::run_git(&repo, &["worktree", "move", &rec.path, &elsewhere.to_string_lossy()])
+                .unwrap();
+
+            let (why, _, anyway_removes) = kept(mgr.remove_copy(&repo, &rec).unwrap());
+            if found {
+                assert!(why.contains("it was moved") && why.contains("elsewhere"), "{why}");
+                assert!(!anyway_removes);
+                let (again, _, _) = kept(mgr.remove_copy_anyway(&repo, &rec).unwrap());
+                assert!(again.contains("it was moved"), "{again}");
+            } else {
+                assert!(why.contains("cannot tell") && why.contains("elsewhere"), "{why}");
+                assert!(anyway_removes, "the person can say it is gone");
+                assert!(matches!(
+                    mgr.remove_copy_anyway(&repo, &rec).unwrap(),
+                    RemoveOutcome::NotThere { .. }
+                ));
+            }
+            assert!(elsewhere.join("kept.tmp").exists());
+            assert!(git::worktree_registered(&repo, &elsewhere));
+        }
+    }
+
+    #[test]
+    fn a_copy_is_found_when_git_writes_its_way_back_relative() {
+        // `worktree.useRelativePaths`: git writes the way from its own folder for the
+        // checkout to the checkout, not the whole path. The copy is where it always was.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "*.tmp\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into()]).unwrap();
+        git::commit_staged(&repo, "ignore build files").unwrap();
+        git::run_git(&repo, &["config", "worktree.useRelativePaths", "true"]).unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-100", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("feature.txt"), "done\n").unwrap();
+        fs::write(copy.join("kept.tmp"), "a build file\n").unwrap();
+        merged(&mgr, &repo, &rec);
+
+        let (why, files, anyway_removes) = kept(mgr.remove_copy(&repo, &rec).unwrap());
+        assert_eq!(files, ["kept.tmp"], "{why}");
+        assert!(anyway_removes);
+        assert_eq!(
+            mgr.remove_copy_anyway(&repo, &rec).unwrap(),
+            RemoveOutcome::Removed { branch_left: None }
+        );
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn the_way_back_for_a_moved_copy_can_be_pasted_whatever_its_folder_is_called() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+        merged(&mgr, &repo, &rec);
+        let elsewhere = tmp.path().join("saved copy");
+        git::run_git(&repo, &["worktree", "move", &rec.path, &elsewhere.to_string_lossy()]).unwrap();
+        let (why, _, _) = kept(mgr.remove_copy(&repo, &rec).unwrap());
+        assert!(why.contains("saved copy' "), "the folder's name is not kept whole: {why}");
+        assert!(!why.contains(" saved copy "), "{why}");
+    }
+
+    #[test]
+    fn a_checkout_the_person_removed_is_said_to_have_been_gone_and_its_branch_to_be_deleted() {
+        // The way out the board itself names for a moved copy: remove it there with git,
+        // then ask again. Asked again, the board deletes the task's branch, which nothing
+        // would be lost with, and says so; it does not say that nothing was removed.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+        merged(&mgr, &repo, &rec);
+        git::run_git(&repo, &["worktree", "remove", "--force", &rec.path]).unwrap();
+        assert_eq!(
+            mgr.remove_copy(&repo, &rec).unwrap(),
+            RemoveOutcome::NotThere {
+                branch_deleted: Some("cf4/T-100".to_owned()),
+                branch_left: None
+            }
+        );
+        assert!(!git::branch_exists(&repo, "cf4/T-100"));
+    }
+
+    #[test]
+    fn the_tasks_branch_is_judged_by_the_projects_branch_and_not_by_one_it_follows() {
+        // The task's branch was set to follow another branch that has its commit. Git's own
+        // "merged" would then mean "merged into what it follows". The board deletes the
+        // branch only when its commits are in the project's branch.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = a_copy_with_work_and_a_build_file(tmp.path());
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["branch", "-q", "elsewhere-too"]);
+        worker_git(copy, &["branch", "-q", "--set-upstream-to=elsewhere-too", "cf4/T-100"]);
+        worker_git(copy, &["switch", "-q", "-c", "topic", &rec.base_commit]);
+        fs::write(copy.join("other.txt"), "more\n").unwrap();
+        worker_git(copy, &["add", "other.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "other work"]);
+        merged(&mgr, &repo, &rec);
+
+        match mgr.remove_copy_anyway(&repo, &rec).unwrap() {
+            RemoveOutcome::Removed {
+                branch_left: Some(why),
+            } => assert!(why.contains("not in the project"), "{why}"),
+            other => panic!("expected Removed with its branch left, got {other:?}"),
+        }
+        assert!(git::branch_exists(&repo, "cf4/T-100"));
     }
 
     #[test]

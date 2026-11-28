@@ -438,7 +438,17 @@ pub fn worktree_named(
         .join(name)
         .join("gitdir");
     match std::fs::read_to_string(&kept) {
-        Ok(back) => Ok(Path::new(back.trim()).parent().map(Path::to_path_buf)),
+        Ok(back) => {
+            // The whole path, or (`worktree.useRelativePaths`) the way from git's own
+            // folder for the checkout.
+            let back = Path::new(back.trim());
+            let back = if back.is_absolute() {
+                back.to_path_buf()
+            } else {
+                kept.parent().map_or_else(|| back.to_path_buf(), |own| own.join(back))
+            };
+            Ok(back.parent().map(Path::to_path_buf))
+        }
         Err(none) if none.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(why) => Err(why.into()),
     }
