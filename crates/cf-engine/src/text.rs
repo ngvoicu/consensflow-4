@@ -256,8 +256,9 @@ fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person:
 }
 
 /// What whoever asked for a task to be accepted is told when its merge is found made and
-/// the board had not written it down: they were never answered. The copy was kept, since
-/// nobody looked at what its terminal left.
+/// the board had not written it down: they were never answered. `copy` is where its copy
+/// was kept, since nobody looked at what its terminal left; `None` when the copy had been
+/// removed already.
 pub fn merged_unwritten_body(
     task: &str,
     commit: &str,
@@ -270,13 +271,17 @@ pub fn merged_unwritten_body(
         "{task} is merged into the project ({short}, in {branch}). The merge was made and \
          the board had not written it down, so you were not answered. {task} is finished now."
     );
-    if let Some(copy) = copy {
-        let _ = write!(out, " Its copy was kept at {copy}: nothing there was looked at since.");
-        if for_the_person {
-            let _ = write!(out, " Remove it when you have looked: cf4 copy remove {task}");
-        } else {
-            out.push_str(" Removing it is the person's to ask.");
+    match copy {
+        Some(copy) => {
+            let _ = write!(out, " Its copy was kept at {copy}: nothing there was looked at since.");
+            if for_the_person {
+                let _ = write!(out, " Remove it when you have looked: cf4 copy remove {task}");
+            } else {
+                out.push_str(" Removing it is the person's to ask.");
+            }
         }
+        // The copy had gone before the board stopped hearing of the accept.
+        None => out.push_str(" Its copy is removed."),
     }
     out
 }

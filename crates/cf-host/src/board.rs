@@ -327,17 +327,28 @@ impl BoardRuntime {
             .ok()
             .flatten()
             .and_then(|task| ledger.project(task.project_id).ok().flatten());
-        let in_branch = match project {
+        let in_branch = match &project {
             None => Err("its project is no longer on the board".to_owned()),
             Some(project) if !Path::new(&project.dir).is_dir() => {
                 Err(format!("its folder {} is not there", project.dir))
             }
             Some(project) => self
-                .worktrees(&project)
+                .worktrees(project)
                 .is_merged(Path::new(&project.dir), &mark.commit, &mark.branch)
                 .map_err(|e| e.to_string()),
         };
-        self.board.settle_accepting(mark, in_branch).ok()
+        // The accept removes the copy before it writes the task down: when the merge was
+        // made and nothing is at the copy's place, the copy went then. What git still
+        // keeps of it is tidied as a removal does, and the board lists no copy. A folder
+        // that is there is kept: nobody looked at what its terminal left.
+        let copy_gone = match (&in_branch, &project, ledger.copy_of(mark.task_id)) {
+            (Ok(true), Some(project), Ok(Some(copy))) if !Path::new(&copy.path).exists() => self
+                .worktrees(project)
+                .remove_copy(Path::new(&project.dir), &copy)
+                .is_ok_and(|removed| removed.copy_is_gone()),
+            _ => false,
+        };
+        self.board.settle_accepting(mark, in_branch, copy_gone).ok()
     }
 
     /// The host is ending every terminal: none of them ends by itself from here on.

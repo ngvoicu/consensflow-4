@@ -762,9 +762,13 @@ mod tests {
         let mut resyncs = 0u32;
         let mut pending = Vec::new();
         let mut buf = vec![0u8; 256 * 1024];
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        // The reading ends at the marker. The limits are for a host that hangs, and are wide:
+        // sixteen megabytes through a host on a machine that is busy with other builds took
+        // more than twenty seconds once, and the test said the client was never brought up
+        // to date when it only had not been yet.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         'read: while tokio::time::Instant::now() < deadline {
-            let n = match tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf)).await {
+            let n = match tokio::time::timeout(Duration::from_secs(60), raw.read(&mut buf)).await {
                 Ok(Ok(n)) if n > 0 => n,
                 _ => break,
             };

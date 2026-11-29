@@ -3352,6 +3352,14 @@ fn three_things_wait_for_a_busy_chief(scene: &Scene, each_turn: &str) {
     });
 }
 
+/// The Chief's turns, once they hold what is waited for. The board counts a message read
+/// when it hands it over; what the turn's command prints of it is in the file a moment
+/// later, so the file is what is waited on, not the board's count.
+fn turns_when(scene: &Scene, what: &str, ready: impl Fn(&[String]) -> bool) -> Vec<String> {
+    wait(30, what, || ready(&turns_of(scene)));
+    turns_of(scene)
+}
+
 /// What the Chief read, turn by turn.
 fn turns_of(scene: &Scene) -> Vec<String> {
     scene
@@ -3373,8 +3381,10 @@ fn what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order() {
     assert_eq!(seat_shown(&scene, "chief").unread, 3);
     assert_eq!(turns_of(&scene).len(), 1, "nothing is brought to a seat at work");
 
-    wait(30, "the Chief to be brought all three", || seat_shown(&scene, "chief").unread == 0);
-    let turns = turns_of(&scene);
+    let turns = turns_when(&scene, "the Chief to be brought all three", |turns| {
+        turns.get(3).is_some_and(|last| last.contains("third result"))
+    });
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
     assert_eq!(turns.len(), 4, "{turns:#?}");
     // One message a turn, oldest first, and each time how many more wait.
     for (turn, words, waits) in [
@@ -3400,8 +3410,10 @@ fn a_seat_that_reads_twice_in_one_turn_is_brought_the_same_message_and_no_other(
     for words in ["first result", "second result"] {
         scene.cf4(&["say", "chief", words]);
     }
-    wait(30, "the Chief to be brought both", || seat_shown(&scene, "chief").unread == 0);
-    let turns = turns_of(&scene);
+    // Each turn reads, and reads again: its second answer ends what the turn prints.
+    let whole = |turn: &String| turn.split_once("-- again").is_some_and(|(_, again)| again.contains("nothing new is with it."));
+    let turns = turns_when(&scene, "the Chief to be brought both", |turns| turns.get(2).is_some_and(whole));
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
     assert_eq!(turns.len(), 3, "{turns:#?}");
     let (first, again) = turns[1].split_once("-- again").unwrap();
     assert!(first.contains("first result") && !first.contains("second result"), "{first}");
@@ -3472,8 +3484,10 @@ fn what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited() {
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
     scene.cf4(&["say", "chief", "A word from the person."]);
-    wait(30, "the Chief to be brought both", || seat_shown(&scene, "chief").unread == 0);
-    let turns = turns_of(&scene);
+    let turns = turns_when(&scene, "the Chief to be brought both", |turns| {
+        turns.get(2).is_some_and(|last| last.contains("the result of the worker"))
+    });
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
     assert!(turns[1].contains("A word from the person."), "{turns:#?}");
     assert!(turns[2].contains("the result of the worker"), "{turns:#?}");
 }
@@ -3896,6 +3910,46 @@ fn a_merge_made_just_before_the_host_stopped_is_found_when_it_opens_again() {
 }
 
 #[test]
+fn a_merge_made_with_its_copy_already_removed_is_found_and_no_copy_is_said_to_be_kept() {
+    // The host removes the copy before it writes the task down as accepted. One that
+    // stopped between the two left the merge written down, the copy on the board, and no
+    // folder. A note that the copy "was kept at" a folder that is gone would be false.
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["inbox"]);
+
+    scene.host.stop();
+    let store = store_of(&scene);
+    let copy = store.copy_of(1).unwrap().unwrap();
+    let copies = cf_worktrees::WorktreeManager::new(scene.root.join("copies"));
+    let outcome = copies
+        .accept_copy_marked(&scene.project, &copy, "Say hi", None, &mut |merging| {
+            store.accepting_set(1, &merging.commit, &merging.branch, None, 0).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(outcome, cf_proto::AcceptOutcome::Merged { .. }), "{outcome:?}");
+    let removed = copies.remove_copy(&scene.project, &copy).unwrap();
+    assert!(removed.copy_is_gone(), "{removed:?}");
+    assert!(!Path::new(&copy.path).exists());
+    assert!(store.copy_of(1).unwrap().is_some());
+    drop(store);
+
+    started_again(&mut scene);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("T-1 is merged into the project") && told.contains("T-1 is finished now"), "{told}");
+    assert!(!told.contains("was kept"), "{told}");
+    assert!(told.contains("Its copy is removed."), "{told}");
+    // The board has no copy for it any more, and offers none to remove.
+    assert!(scene.board().tasks.iter().all(|task| task.copy.is_none()), "{:?}", scene.board().tasks);
+    scene.host.stop();
+    assert!(store_of(&scene).copy_of(1).unwrap().is_none());
+}
+
+#[test]
 fn a_merge_that_was_written_down_and_never_made_leaves_the_task_to_be_accepted() {
     let mut scene = Scene::new(Door::TypedLine);
     scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
@@ -4002,7 +4056,8 @@ fn accept_comes_after_a_look_and_each_readers_look_is_their_own() {
     // The person writes to the Chief; on that turn it looks, and then accepts.
     scene.cf4(&["say", "chief", "Look at it, then accept it."]);
     scene.wait_task("T-1", TaskState::Finished);
-    assert!(scene.out("chief.txt").contains("T-1 is merged into the project"), "{}", scene.out("chief.txt"));
+    // What the Chief's accept printed is in its file a moment after the board finished the task.
+    wait(10, "the Chief's accept to be answered", || scene.out("chief.txt").contains("T-1 is merged into the project"));
     assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
 }
 
