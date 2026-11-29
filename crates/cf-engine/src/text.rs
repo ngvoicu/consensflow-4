@@ -94,6 +94,44 @@ pub fn standing_task(
     text
 }
 
+/// What whoever decides on a task is told when its worker is not getting on. Each command
+/// named is one the reader may run: the Chief cannot look at a terminal or start a seat.
+pub fn trouble_body(task: &str, worker: &str, trouble: &crate::board::Trouble<'_>, for_the_person: bool) -> String {
+    use crate::board::Trouble;
+    let write_to_it = format!("Write to it with: cf4 say {worker} \"<what to do>\".");
+    let the_person = "Only the person can look at its terminal or start it: cf4 say you \"<what you want of them>\".";
+    match trouble {
+        Trouble::Silent => format!(
+            "Worker {worker} ended its turn on {task} without reporting a result or asking a \
+             question, after one reminder. {task} is still open: only its worker's own report \
+             marks it done. What it changed so far: cf4 task diff {task}. {write_to_it}"
+        ),
+        Trouble::NotReached(why) => {
+            let next = if for_the_person {
+                format!("Its terminal: cf4 screen {worker}.")
+            } else {
+                the_person.to_owned()
+            };
+            format!(
+                "{task} has not reached worker {worker}: {why}. The board has stopped trying \
+                 by itself. To have it told once more, write to it: cf4 say {worker} \
+                 \"<text>\". {next}"
+            )
+        }
+        Trouble::TerminalEnded => {
+            let next = if for_the_person {
+                format!("Start it again with: cf4 seat start {worker}.")
+            } else {
+                the_person.to_owned()
+            };
+            format!(
+                "Worker {worker}'s terminal ended while {task} was under way, and nothing \
+                 waits that would start it. What it changed so far: cf4 task diff {task}. {next}"
+            )
+        }
+    }
+}
+
 pub fn nudge_body(task: &str) -> String {
     format!(
         "Your turn ended and {task} is not finished. Reading it was not the work: do it now, in \

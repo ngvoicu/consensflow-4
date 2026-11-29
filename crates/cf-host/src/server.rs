@@ -272,6 +272,10 @@ impl HostServer {
             }
         }
 
+        // Every terminal is ended now, by the host: none of them ends by itself.
+        if let Some(board) = &board {
+            board.closing();
+        }
         self.panes.kill_all();
         let _ = std::fs::remove_file(&self.socket_path);
         Ok(())

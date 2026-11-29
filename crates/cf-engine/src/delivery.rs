@@ -71,6 +71,18 @@ impl Hold {
     }
 }
 
+impl Hold {
+    /// Whether the board has stopped trying by itself: it told the pane, as often as it
+    /// does, and nothing came of it. The other reasons wait on the person, on work under
+    /// way or on a moment passing, and end by themselves.
+    pub fn gave_up(self) -> bool {
+        matches!(
+            self,
+            Hold::ToldNotStarted | Hold::DoorNotTaken | Hold::ToldNotRead
+        )
+    }
+}
+
 /// Whether a status report ends a turn of the agent's.
 ///
 /// All six harnesses report `done` when a turn ends. Going from working back to idle is not
@@ -120,6 +132,23 @@ mod tests {
     fn a_turn_ends_with_done_and_not_with_the_idle_a_harness_shows_while_it_starts() {
         use ProgramState::{Blocked, Done, Idle, Working};
         assert!(turn_ended(Some(Working), Done));
+        // What the board gave up on, and what only waits.
+        for hold in [Hold::ToldNotStarted, Hold::DoorNotTaken, Hold::ToldNotRead] {
+            assert!(hold.gave_up(), "{hold:?}");
+        }
+        for hold in [
+            Hold::NoPane,
+            Hold::Starting,
+            Hold::Silent,
+            Hold::Working,
+            Hold::Blocked,
+            Hold::Settling,
+            Hold::UnsentInput,
+            Hold::PersonAtIt,
+            Hold::ScreenOpen,
+        ] {
+            assert!(!hold.gave_up(), "{hold:?}");
+        }
         // Codex at startup: idle, working for a second, idle again. No turn was run.
         assert!(!turn_ended(Some(Working), Idle));
         // A report that repeats, or follows anything but work, ends nothing.

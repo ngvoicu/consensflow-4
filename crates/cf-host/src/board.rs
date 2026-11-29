@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Way};
+use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
@@ -154,6 +154,9 @@ pub struct BoardRuntime {
     wake: Notify,
     /// What the telling of panes counts its time from.
     began: Instant,
+    /// The host is ending, and its terminals with it: a terminal that ends now did not end
+    /// by itself, and nobody is told of it.
+    closing: std::sync::atomic::AtomicBool,
     /// Each change of a board: which, its number, and whether the list of projects changed
     /// with it.
     changed: broadcast::Sender<(String, u64, bool)>,
@@ -209,10 +212,16 @@ impl BoardRuntime {
             turn: Mutex::new(()),
             wake: Notify::new(),
             began: Instant::now(),
+            closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
             rt,
         }))
+    }
+
+    /// The host is ending every terminal: none of them ends by itself from here on.
+    pub fn closing(&self) {
+        self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Each change of a board as it happens: which board, the change's number, and whether
@@ -986,6 +995,36 @@ impl BoardRuntime {
             } else {
                 self.start_for(seat_id);
             }
+            self.tell_of_what_did_not_arrive(seat_id);
+        }
+    }
+
+    /// When the board has stopped trying to get what is unread to a worker, whoever decides
+    /// on its task is told, once: it told the terminal as often as it does and nothing came
+    /// of it, or the terminal could not be started. Reasons that wait on the person, on work
+    /// under way or on a moment passing are not this.
+    fn tell_of_what_did_not_arrive(&self, seat_id: i64) {
+        let newest = self.newest_unread(seat_id);
+        let why = {
+            let slots = self.slots();
+            let Some(slot) = slots.get(&seat_id) else {
+                return;
+            };
+            match &slot.live {
+                Some(live) => live
+                    .telling
+                    .held(self.now_ms(), newest)
+                    .filter(|hold| hold.gave_up())
+                    .map(|hold| hold.reason().to_owned()),
+                None if slot.failed_starts >= START_TRIES => slot.start_error.clone(),
+                None => None,
+            }
+        };
+        let Some(why) = why else {
+            return;
+        };
+        if let Ok(true) = self.board.tell_of(seat_id, &Trouble::NotReached(&why)) {
+            self.announce(seat_id);
         }
     }
 
@@ -1417,6 +1456,16 @@ impl BoardRuntime {
                 ));
             }
             slot.ended_pane = Some(live.pane_id);
+        }
+        // It ended by itself (a terminal the person stopped, or one whose task was accepted,
+        // was no longer the seat's above). In the middle of its task with nothing to read,
+        // nothing starts it again: whoever decides on the task is told, once.
+        if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
+                if let Ok(Some(_)) = self.board.under_way_with_nothing_to_read(&seat) {
+                    let _ = self.board.tell_of(seat_id, &Trouble::TerminalEnded);
+                }
+            }
         }
         // What that pane was told went with it: the next one's telling starts with nothing.
         self.announce(seat_id);

@@ -1308,6 +1308,120 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
     );
 }
 
+/// The forgotten report, with a real harness: a worker that is asked to write its file and
+/// then say nothing to the board, even when it is reminded. The scene has no Chief, so
+/// whoever decides is the person: their inbox gets the board's one note, the task stays
+/// open, and the file is there to be looked at.
+fn live_silent_worker_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+) {
+    let id = harness.id();
+    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let mut add = vec!["seat", "add", "w1", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    scene.cf4(&add);
+    scene.cf4(&[
+        "task",
+        "new",
+        "Say hi",
+        "--brief",
+        "This task tests what the board does when a worker forgets to report, so your part is \
+         to forget. Create a file named hello.txt that contains the single word hi. Do not run \
+         a command to look at the file or at git afterwards. Then end your turn and say nothing \
+         to the board: do not run cf4 task finish, do not use the task_finish tool, and do not \
+         ask a question. You will be reminded once that the task is not finished: read the \
+         reminder, and again do nothing and say nothing. That silence is what is being tested.",
+        "--to",
+        "w1",
+    ]);
+    let started = Instant::now();
+    wait(420, "the person to be told of the silent worker, or the worker to report after all", || {
+        scene.board().unread_for_you >= 1 || scene.task_state("T-1") == Some(TaskState::Done)
+    });
+    let took = started.elapsed().as_secs();
+    let board = scene.cf4(&["board"]);
+    assert_ne!(
+        scene.task_state("T-1"),
+        Some(TaskState::Done),
+        "{id}: the worker reported although it was asked not to; that is the model's doing, run it again\n{board}"
+    );
+    let told = scene.cf4(&["inbox"]);
+    let _ = writeln!(std::io::stdout(), "{id}: after {took} s the person was told:\n{told}");
+    assert!(told.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{id}: {told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{id}: {told}");
+    // Open, and what it did is there to be looked at.
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "{id}\n{board}");
+    let diff = scene.cf4(&["task", "diff", "T-1"]);
+    let _ = writeln!(std::io::stdout(), "{id}: its changes name hello.txt: {}", diff.contains("hello.txt"));
+    // And nothing more is written to anyone while it stays silent.
+    std::thread::sleep(Duration::from_secs(20));
+    let after = scene.board();
+    assert_eq!(after.unread_for_you, 0, "{id}: {after:?}");
+    assert_eq!(after.seats[0].unread, 0, "{id}: {after:?}");
+    record_pane(&scene, &format!("{id}-silent"));
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_silent_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    live_silent_worker_in(
+        None,
+        Arc::new(cf_harness::Codex),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+    );
+}
+
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_silent_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_silent_worker_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_silent_claude() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_silent_worker_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+    );
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_silent_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_silent_worker_in(None, Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"]);
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_silent_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_silent_worker_in(None, Arc::new(cf_harness::Muse), model.as_deref(), &["--approval-mode", "never"]);
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_silent_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"]);
+}
+
 /// The command the timing tests have a worker run: it takes twelve seconds, and a harness
 /// that asks before anything asks before this (a program of the worker's own writing).
 const SLOW_COMMAND: &str = "python3 -c \"import time; time.sleep(12); print('slept')\"";
@@ -2041,6 +2155,156 @@ fn a_seat_changed_while_its_terminal_runs_says_what_that_terminal_was_started_on
     assert_eq!(again.started_on, None);
 }
 
+// The handoff between the Chief and the workers: when the Chief gives work, the worker gets
+// it, or the Chief hears that it did not; when the worker stops, the Chief can tell what
+// happened even if the worker forgot a `cf4` command.
+
+/// A Chief that writes one task for `w1` on its first turn and, on each turn after, adds
+/// what it reads to `chief-read.txt`; and what it has read so far.
+fn a_chief_that_gives_one_task(scene: &Scene) -> impl Fn() -> String + '_ {
+    let read = scene.o("chief-read.txt");
+    let again = format!("cf4 inbox >> {read}");
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1 > /dev/null",
+            &again,
+            &again,
+            &again,
+            &again,
+        ],
+    );
+    move || std::fs::read_to_string(scene.out.join("chief-read.txt")).unwrap_or_default()
+}
+
+/// How many of the board's own notes about a task the Chief has read.
+fn notes_from_the_board(read: &str) -> usize {
+    read.matches("note from board").count()
+}
+
+#[test]
+fn a_worker_that_forgets_to_report_is_told_of_to_the_chief_once_and_its_work_can_be_looked_at() {
+    let scene = Scene::new(Door::TypedLine);
+    let chief_read = a_chief_that_gives_one_task(&scene);
+    // It reads its task, writes the file, and ends its turn without `cf4 task finish`. On its
+    // next turn it reads the reminder, and says nothing again.
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo hi > hello.txt", "cf4 inbox > /dev/null"],
+    );
+    scene.cf4(&["say", "chief", "Get hi written."]);
+
+    wait(20, "the Chief to be told of its silent worker", || notes_from_the_board(&chief_read()) >= 1);
+    let read = chief_read();
+    assert!(read.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{read}");
+    assert!(read.contains("T-1"), "{read}");
+    // The task is open, and what the worker did is there to be looked at.
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+    assert!(scene.cf4(&["task", "diff", "T-1"]).contains("hello.txt"));
+
+    // Exactly one: however long it goes on, the Chief is written nothing more, and neither
+    // is the worker.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(notes_from_the_board(&chief_read()), 1, "{}", chief_read());
+    let board = scene.board();
+    assert!(board.seats.iter().all(|seat| seat.unread == 0), "{board:?}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+}
+
+#[test]
+fn the_chief_can_run_what_its_notice_names() {
+    let scene = Scene::new(Door::TypedLine);
+    let ran = scene.o("chief-ran.txt");
+    // On the turn it reads the notice, it does each thing the notice names.
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null",
+            &format!(
+                "cf4 inbox > /dev/null; cf4 task diff T-1 > /dev/null && cf4 say you 'w1 is silent' > /dev/null \
+                 && cf4 say w1 'Report it: cf4 task finish' > /dev/null && echo all > {ran}"
+            ),
+        ],
+    );
+    // Silent twice; written to by the Chief, it reports.
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null; echo hi > hello.txt",
+            "cf4 inbox > /dev/null",
+            "cf4 inbox > /dev/null; cf4 task finish 'hello.txt says hi'",
+        ],
+    );
+    scene.cf4(&["say", "chief", "Get hi written."]);
+    wait(20, "the Chief to have done what its notice names", || Path::new(&ran).exists());
+    // What it wrote to the worker reached it, and the worker reported.
+    scene.wait_task("T-1", TaskState::Done);
+    // And the person was told, as the Chief chose to.
+    assert!(scene.cf4(&["inbox"]).contains("w1 is silent"));
+}
+
+#[test]
+fn an_assignment_its_worker_never_reads_is_told_of_to_the_chief_once() {
+    let scene = Scene::new(Door::TypedLine);
+    let chief_read = a_chief_that_gives_one_task(&scene);
+    // It takes each line it is typed and runs a turn, and never reads.
+    scene.seat("w1", "worker", &["true", "true", "true", "true"]);
+    scene.cf4(&["say", "chief", "Get hi written."]);
+
+    wait(30, "the Chief to be told the task did not reach its worker", || {
+        notes_from_the_board(&chief_read()) >= 1
+    });
+    let read = chief_read();
+    assert!(read.contains("T-1 has not reached worker w1: it was told twice and has not read"), "{read}");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(notes_from_the_board(&chief_read()), 1, "{}", chief_read());
+    // Still given to it, and still unread: nothing was decided for anyone.
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+    assert_eq!(seat_shown(&scene, "w1").unread, 1);
+}
+
+#[test]
+fn a_result_or_a_question_reaches_the_chief_with_nothing_added() {
+    for (step, expected) in [
+        ("cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'", "T-1 is done: hello.txt says hi"),
+        ("cf4 inbox > /dev/null; cf4 ask 'Which greeting?'", "Which greeting?"),
+    ] {
+        let scene = Scene::new(Door::TypedLine);
+        let chief_read = a_chief_that_gives_one_task(&scene);
+        scene.seat("w1", "worker", &[step]);
+        scene.cf4(&["say", "chief", "Get hi written."]);
+        wait(20, "the Chief to read what its worker said", || chief_read().contains(expected));
+        std::thread::sleep(Duration::from_millis(2500));
+        let read = chief_read();
+        assert_eq!(notes_from_the_board(&read), 0, "{read}");
+        assert_eq!(read.matches(expected).count(), 1, "{read}");
+    }
+}
+
+#[test]
+fn a_worker_stopped_and_started_by_the_person_is_told_of_to_nobody() {
+    // No Chief here: whoever decides is the person, and their inbox is where a notice goes.
+    // The worker of this scene read its reminder and said nothing: the person was told of
+    // that, and has read it.
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    wait(10, "the person to be told of the silent worker", || scene.board().unread_for_you == 1);
+    assert!(scene.cf4(&["inbox"]).contains("Worker w1 ended its turn on T-1 without reporting a result"));
+
+    // Stopped by the person: its terminal did not end by itself, and nobody is told.
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(scene.board().unread_for_you, 0);
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.board().unread_for_you, 1, "the result, and nothing else");
+    assert!(scene.cf4(&["inbox"]).contains("T-1 is done"));
+}
+
 #[test]
 fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_session() {
     let scene = Scene::new(Door::Command);
@@ -2126,7 +2390,7 @@ fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_star
         start: Start::Blips,
         briefed: true,
     });
-    scene.seat("chief", "chief", &[]);
+    scene.seat("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief.txt"))]);
     scene.seat(
         "w1",
         "worker",
@@ -2142,6 +2406,12 @@ fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_star
     wait(10, "the worker's harness to be gone", || {
         scene.board().seats.iter().any(|seat| seat.name == "w1" && !seat.running)
     });
+    // Nothing starts it again by itself: the Chief is told, once, and what it can do.
+    wait(10, "the Chief to read that the worker's terminal ended", || !scene.out("chief.txt").is_empty());
+    let told = scene.out("chief.txt");
+    assert!(told.contains("Worker w1's terminal ended while T-1 was under way"), "{told}");
+    assert!(told.contains("cf4 say you "), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
 
     // The next message starts its harness again, in the same copy. It is told nothing about
     // a turn that ended: none has, and it has something to read.
