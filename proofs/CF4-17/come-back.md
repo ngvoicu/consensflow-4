@@ -68,7 +68,7 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 
 The host program ends by default since these runs; before them it only listed.
 
-What these runs are, and are not: one command (`sleep`), one worker, small models, a scratch project. No harness started anything of its own that outlived its terminal here; a harness that does so in other use (a server it shares between sessions) would be named as that seat's if the seat's harness started it, and ended only if it also works in a task's copy.
+What these runs are, and are not: one command (`sleep`), one worker, small models, a scratch project. No harness started anything of its own that outlived its terminal here. Codex's own background server, which it shares between sessions, is never started or joined by a seat: the adapter always starts Codex with `--no-daemon` [test]. A harness that starts something of its own in other use would be named as that seat's if the seat's harness started it, and ended only if it also works in a task's copy.
 
 Settings files, by their times (names and times only; nothing read): `~/.claude.json` changed during the runs, as it does whenever this session, which is itself Claude Code, writes it. No other settings file of the six harnesses changed.
 
@@ -88,7 +88,7 @@ Checked before any of the ending is built [probe: `leftover.sh`, `leftover2.sh`;
 - **macOS only.** On any other system nothing is written down and nothing is ended; Windows needs its own way (a Job Object).
 - **The Chief's leftovers** work in the project itself, which is not the board's: they are listed on its line and never ended.
 - **A command whose shell lived under a quarter of a second and was gone before any look** names nobody the board wrote down: it is the seat's by nothing. If it works in the seat's copy it is listed as "not known to be its own"; anywhere else it is not seen at all.
-- **What is written down grows** until the seat's next terminal starts with nothing of theirs running: a few rows a turn. Not pruned.
+- **What is written down grows** until the seat's next terminal starts with nothing of theirs running. Measured on the stand-in [test, run by name]: a turn of 16 s that started about 1200 processes wrote 637 rows; reading them back took 0.6 ms and one look at every process with the rule 1.7 ms. Not pruned, and not measured over a day of real builds.
 - **The window:** no Resume, no Close, no "paused"; the seat's line (with what was ended) is shown as the note it already shows.
 - **An old terminal's request after its replacement started** is not refused yet.
 - **A read whose answer was lost, across a terminal or host that died.**

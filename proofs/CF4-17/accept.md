@@ -2,14 +2,14 @@
 
 **What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it, accept six times. The turn's rule is "ready: nothing blocks" (T-52). Accept was "not ready" each time, six times: every earlier finding gone, and new ones from deeper corners of git each round; every one is fixed here from a failing test, and a seventh look is asked for. Accept has not yet passed an independent look.**
 
-The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `28fb398`. Written by Claude Fable 5.2.
+The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `59abb08`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a reviewer's own test; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                             # 472 pass, 53 ignored, no model called
+cargo test                                             # 473 pass, 54 ignored, no model called
 cargo test -p cf4 --test contract -- what_is_shown_is_what_the_accept_does      # the owner's case
 cargo test -p cf4 --test contract live_prompt_devin -- --ignored --nocapture --exact   # live, on your login
 ```
@@ -123,7 +123,7 @@ Two tests failed once on a machine at load 38 and pass alone: a time limit that 
 ## Not done, and not claimed
 
 - **The seventh look** at accept: it has not passed one yet. Six looks (11, 5, 7, 7, 6 and 5 findings), each with every earlier finding gone and new ones from deeper corners of git. After the sixth, the three classes that kept coming back were closed by refusing more, not by more cases.
-- **Refused now, with the reason shown, where it was handled before:** work whose merge runs a driver that writes into git's answer in a way that cannot be kept out; work that holds a lent file is not shown at all until the file is taken out; an accept while git has anything unfinished in the copy, a bisect included.
+- **Refused now, with the reason shown, where it was handled before:** work whose merge runs a driver that writes into git's answer in a way that cannot be kept out; work that holds a lent file is not shown at all until the file is taken out; an accept while an operation of git's is under way in the copy that the worker can finish or give up, a bisect included (and not for anything else git keeps for a copy: a submodule's folder, a tool's folder, an editor's leftover; `59abb08`).
 - **A project must be the top folder of its git repository.** A folder inside one is refused with where the top is. Say if a project in a subfolder is needed: it is a piece of work of its own (what is lent, where a seat starts, what a look names).
 - **A look taken before the project moved on is no longer good:** after one task is accepted, the next is looked at again, though its own work is as it was. That is the price of naming the merge itself.
 - **A Chief that means not to look is not stopped:** `cf4 task diff T-1 > /dev/null && cf4 task accept T-1` merges work it did not read.
