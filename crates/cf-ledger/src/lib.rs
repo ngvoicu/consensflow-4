@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -25,7 +25,12 @@ const UPGRADES: &[(i64, &str)] = &[
     (9, TASK_SHOWN),
     (10, ACCEPTING),
     (11, CONVERSATIONS),
+    (12, TASK_GIVEN_BY),
 ];
+
+/// Who gave a task: the seat that wrote it (a coordinator), or 0 for the person. Whoever
+/// owns a piece of work hears what comes of it and decides on it.
+const TASK_GIVEN_BY: &str = "ALTER TABLE tasks ADD COLUMN given_by INTEGER NOT NULL DEFAULT 0;";
 
 /// What a harness calls the conversation a seat is in, so that the seat comes back to it
 /// after its terminal, or the host, is gone. A seat that outlives its tasks (the Chief) has
@@ -192,7 +197,8 @@ CREATE TABLE tasks (
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
     told          INTEGER NOT NULL DEFAULT 0,
-    said          TEXT
+    said          TEXT,
+    given_by      INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE task_copies (
     task_id               INTEGER PRIMARY KEY REFERENCES tasks(id),
@@ -313,6 +319,8 @@ pub struct Task {
     /// What its worker said as its turn ended with nothing reported, where its harness
     /// hands that over; none once the worker has reported, asked, or been written to.
     pub said: Option<String>,
+    /// The seat that gave the task (a coordinator); `None` when the person did.
+    pub given_by: Option<i64>,
 }
 
 /// Who a message is from or for.
@@ -470,7 +478,8 @@ fn list_text(items: &[String]) -> String {
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
-const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged, told, said";
+const TASK_COLS: &str =
+    "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached";
 
@@ -515,6 +524,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let (id, project_id, title, brief) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
     let (assignee, result) = (row.get(5)?, row.get(6)?);
     let said = row.get(9)?;
+    let given_by: i64 = row.get(10)?;
     Ok(state_from(&state).map(|state| Task {
         id,
         project_id,
@@ -526,6 +536,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         nudged: nudged != 0,
         told: told == 1 || told == TOLD_AS_NOT_REACHED,
         said,
+        given_by: (given_by != THE_PERSON).then_some(given_by),
     }))
 }
 
@@ -855,7 +866,17 @@ impl Ledger {
             nudged: false,
             told: false,
             said: None,
+            given_by: None,
         })
+    }
+
+    /// Writes down who gave a task: the seat that wrote it, or `None` for the person.
+    pub fn task_set_given_by(&self, id: i64, seat: Option<i64>) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET given_by = ?2 WHERE id = ?1",
+            params![id, seat.unwrap_or(THE_PERSON)],
+        )?;
+        Ok(())
     }
 
     pub fn task(&self, id: i64) -> Result<Option<Task>, LedgerError> {
@@ -1470,7 +1491,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1514,7 +1535,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1544,7 +1565,7 @@ mod tests {
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1591,7 +1612,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by;
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1621,7 +1642,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by;
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1654,7 +1675,7 @@ mod tests {
         ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 6;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
 
@@ -1683,7 +1704,7 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 7;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 7;")
             .unwrap();
         drop(old);
 
@@ -1724,7 +1745,7 @@ mod tests {
         assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 8;")
+        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 8;")
             .unwrap();
         drop(old);
 
@@ -1755,7 +1776,7 @@ mod tests {
         assert_eq!(ledger.task_shown(task.id, Some(8)).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 9;").unwrap();
+        old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 9;").unwrap();
         drop(old);
 
         // It opens, the task is there as before, and nobody was shown its work.
@@ -1800,7 +1821,7 @@ mod tests {
         assert_eq!(ledger.accepting_of(other.id).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 10;").unwrap();
+        old.execute_batch("DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 10;").unwrap();
         drop(old);
 
         let ledger = Ledger::open(&path).unwrap();
@@ -1842,12 +1863,39 @@ mod tests {
         ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE conversations; PRAGMA user_version = 11;").unwrap();
+        old.execute_batch("DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 11;").unwrap();
         drop(old);
 
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.conversation_of(seat.id, None).unwrap(), None);
         ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_twelfth_layout_gets_tasks_the_person_gave() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
+        assert_eq!(task.given_by, None);
+        ledger.task_set_given_by(task.id, Some(7)).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap().unwrap().given_by, Some(7));
+        ledger.task_set_given_by(task.id, None).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap().unwrap().given_by, None);
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN given_by; PRAGMA user_version = 12;").unwrap();
+        drop(old);
+
+        // It opens, and a task that was there is one the person gave: nothing said otherwise.
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap(), Some(task));
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

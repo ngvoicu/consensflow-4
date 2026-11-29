@@ -1479,17 +1479,17 @@ impl BoardRuntime {
             slot.newest_seen = newest;
         }
         let ledger = self.board.ledger();
-        let from_who_leads_it = newest
-            .and_then(|id| ledger.message(id).ok().flatten())
-            .is_some_and(|message| match message.from {
-                cf_ledger::Party::Person => true,
-                cf_ledger::Party::Seat(writer) => ledger
-                    .seat(writer)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|writer| writer.role == SeatRole::Chief),
-                cf_ledger::Party::Board => false,
-            });
+        // Whoever leads the seat: the person, or the owner of the work it holds. The board's
+        // rule says who that is.
+        let from_who_leads_it = match (
+            newest.and_then(|id| ledger.message(id).ok().flatten()),
+            ledger.seat(seat_id).ok().flatten(),
+        ) {
+            (Some(message), Some(seat)) => {
+                self.board.leads_it(&seat, message.from).unwrap_or(false)
+            }
+            _ => false,
+        };
         if !from_who_leads_it {
             return;
         }

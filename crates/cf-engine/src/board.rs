@@ -665,13 +665,8 @@ impl Board {
         };
         let now = self.now();
         let task = self.ledger.open_task_of(seat.id)?;
-        let to = match seat.role {
-            SeatRole::Chief => Party::Person,
-            SeatRole::Worker => self
-                .ledger
-                .chief(seat.project_id)?
-                .map_or(Party::Person, |chief| Party::Seat(chief.id)),
-        };
+        // A question goes to whoever owns the work it is about.
+        let to = self.answers_to(seat, task.as_ref())?;
         if let Some(task) = &task {
             if matches!(task.state, TaskState::Queued | TaskState::Working) {
                 self.ledger.task_set_state(task.id, TaskState::Waiting, now)?;
@@ -793,9 +788,68 @@ impl Board {
         if title.trim().is_empty() {
             return refused("a task needs a title");
         }
+        // Who gave it is written down with it: the seat that wrote it, or the person.
+        self.ledger.atomic(|| {
+            let task = self
+                .ledger
+                .task_add(project.id, title.trim(), brief.trim(), self.now())?;
+            if let Caller::Seat(seat) = caller {
+                self.ledger.task_set_given_by(task.id, Some(seat.id))?;
+            }
+            self.reread(task.id)
+        })
+    }
+
+    /// Who owns a piece of work: whoever hears what comes of it (its result, a question,
+    /// that its worker forgot to report, was not reached, or its harness failed) and decides
+    /// on it. The coordinator that gave the task, while it is a coordinator of the project
+    /// still; with none such, the project's Chief; with no Chief, the person.
+    ///
+    /// The one place that says so. A project has one coordinator today, its Chief, so the
+    /// answer is what it always was; with leads, each lead's tasks answer to that lead.
+    pub fn owner_of(&self, task: &Task) -> Result<Party, BoardError> {
+        if let Some(giver) = task.given_by {
+            let still_coordinates = self.ledger.seat(giver)?.is_some_and(|seat| {
+                seat.project_id == task.project_id && seat.role == SeatRole::Chief
+            });
+            if still_coordinates {
+                return Ok(Party::Seat(giver));
+            }
+        }
         Ok(self
             .ledger
-            .task_add(project.id, title.trim(), brief.trim(), self.now())?)
+            .chief(task.project_id)?
+            .map_or(Party::Person, |chief| Party::Seat(chief.id)))
+    }
+
+    /// Whether a message's writer is whoever leads a seat: the person, or the one the seat
+    /// answers to. A line from them is a new reason to tell a seat that has not read.
+    pub fn leads_it(&self, seat: &Seat, from: Party) -> Result<bool, BoardError> {
+        Ok(from == Party::Person || from == self.answers_to(seat, None)?)
+    }
+
+    /// Who a seat answers to: a worker to the owner of the work it is about (`task`, or
+    /// with none the task it holds, or with none of that the project's coordinator); a
+    /// coordinator to the person.
+    pub fn answers_to(&self, seat: &Seat, task: Option<&Task>) -> Result<Party, BoardError> {
+        if seat.role == SeatRole::Chief {
+            return Ok(Party::Person);
+        }
+        let held;
+        let task = match task {
+            Some(task) => Some(task),
+            None => {
+                held = self.ledger.open_task_of(seat.id)?;
+                held.as_ref()
+            }
+        };
+        match task {
+            Some(task) => self.owner_of(task),
+            None => Ok(self
+                .ledger
+                .chief(seat.project_id)?
+                .map_or(Party::Person, |chief| Party::Seat(chief.id))),
+        }
     }
 
     /// Whether a task may be given to a seat. Nothing is changed: the host makes the task's
@@ -933,10 +987,8 @@ impl Board {
         self.ledger.task_set_state(task.id, TaskState::Done, now)?;
         self.ledger.task_set_told(task.id, false)?;
         self.ledger.task_set_said(task.id, None)?;
-        let to = self
-            .ledger
-            .chief(task.project_id)?
-            .map_or(Party::Person, |chief| Party::Seat(chief.id));
+        // A result goes to whoever owns the work.
+        let to = self.owner_of(&task)?;
         self.ledger.message_add(
             &NewMessage {
                 project_id: task.project_id,
@@ -1296,13 +1348,7 @@ impl Board {
             if self.work_under_way(seat.id)? {
                 return Ok(false);
             }
-            let to = match seat.role {
-                SeatRole::Chief => Party::Person,
-                SeatRole::Worker => self
-                    .ledger
-                    .chief(seat.project_id)?
-                    .map_or(Party::Person, |chief| Party::Seat(chief.id)),
-            };
+            let to = self.answers_to(&seat, None)?;
             self.mark_what_did_not_arrive(seat.id)?;
             self.ledger.message_add(
                 &NewMessage {
@@ -1336,13 +1382,7 @@ impl Board {
     }
 
     fn read_after_all(&self, seat: &Seat, task: Option<&Task>) -> Result<(), BoardError> {
-        let to = match seat.role {
-            SeatRole::Chief => Party::Person,
-            SeatRole::Worker => self
-                .ledger
-                .chief(seat.project_id)?
-                .map_or(Party::Person, |chief| Party::Seat(chief.id)),
-        };
+        let to = self.answers_to(seat, task)?;
         self.ledger.message_add(
             &NewMessage {
                 project_id: seat.project_id,
@@ -1371,8 +1411,8 @@ impl Board {
         if !under_way || task.told {
             return Ok(false);
         }
-        let chief = self.ledger.chief(seat.project_id)?;
-        let to = chief.map_or(Party::Person, |chief| Party::Seat(chief.id));
+        // Whoever owns the work is who is told.
+        let to = self.owner_of(task)?;
         self.ledger.task_set_told(task.id, true)?;
         if matches!(trouble, Trouble::NotReached { .. }) {
             self.mark_what_did_not_arrive(seat.id)?;
@@ -2576,6 +2616,42 @@ mod tests {
             assert!(body.lines().any(|is| is == line), "{line:?} is not a line of: {body:?}");
         }
         assert!(!body.contains(['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}']), "{body:?}");
+    }
+
+    #[test]
+    fn a_task_records_who_gave_it_and_what_comes_of_it_goes_to_its_owner() {
+        let demo = demo();
+        let chief = seat_of(&demo.chief).id;
+        // The Chief's task is the Chief's; one the person wrote is the project's
+        // coordinator's to hear of, as it always was.
+        let given = given(&demo);
+        assert_eq!(given.given_by, Some(chief));
+        assert_eq!(demo.board.owner_of(&given).unwrap(), Party::Seat(chief));
+        let by_the_person = demo
+            .board
+            .task_new(&Caller::Person, &demo.project, "Another", "Do it.")
+            .unwrap();
+        assert_eq!(by_the_person.given_by, None);
+        assert_eq!(demo.board.owner_of(&by_the_person).unwrap(), Party::Seat(chief));
+        // A worker answers to the owner of what it holds; the Chief to the person.
+        let worker = seat_of(&demo.worker);
+        assert_eq!(demo.board.answers_to(worker, None).unwrap(), Party::Seat(chief));
+        assert_eq!(demo.board.answers_to(seat_of(&demo.chief), None).unwrap(), Party::Person);
+        assert!(demo.board.leads_it(worker, Party::Seat(chief)).unwrap());
+        assert!(demo.board.leads_it(worker, Party::Person).unwrap());
+        assert!(!demo.board.leads_it(worker, Party::Seat(worker.id)).unwrap());
+        assert!(!demo.board.leads_it(worker, Party::Board).unwrap());
+        // Its result goes there.
+        read(&demo, &demo.worker);
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        let told = read(&demo, &demo.chief);
+        assert_eq!((told.len(), told[0].kind), (1, MessageKind::Result));
+
+        // With no Chief on the board, the person owns what is given.
+        let alone = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let project = alone.project_add(&Caller::Person, "/work/alone", None).unwrap();
+        let task = alone.task_new(&Caller::Person, &project, "Work", "Do it.").unwrap();
+        assert_eq!(alone.owner_of(&task).unwrap(), Party::Person);
     }
 
     #[test]
