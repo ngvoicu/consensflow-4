@@ -253,7 +253,7 @@ describe("what a pane writes", () => {
   it("is not mixed with another pane's", async () => {
     const { host, screen } = await attached();
     host.say(output(6, "another pane's", "p2"));
-    host.say({ event: "boardChanged", project: "demo", change: 1 });
+    host.say({ event: "boardChanged", project: "demo", change: 1, listed: false });
     expect(screen.log).toEqual(["history"]);
   });
 

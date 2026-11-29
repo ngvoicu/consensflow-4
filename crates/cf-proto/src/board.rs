@@ -53,9 +53,40 @@ pub enum MessageKind {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ProjectView {
+    /// The short name it was added under, by which `cf4 --project` knows it. It stays when
+    /// the project is renamed.
     pub slug: String,
+    /// The name it is shown by.
     pub name: String,
     pub dir: String,
+    /// What the person wrote of it, for themselves. Given to the person only: no seat is
+    /// told it.
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// A seat to be added: who it is and what it runs on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SeatSpec {
+    pub name: String,
+    pub role: SeatRole,
+    pub harness: String,
+    pub model: Option<String>,
+    /// The person's own arguments for the harness, each as one argument.
+    pub args: Vec<String>,
+}
+
+/// A harness this host can run a seat on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HarnessView {
+    /// The short name a seat names it by.
+    pub id: String,
+    /// Whether its program is found where the host looks for programs.
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -140,9 +171,37 @@ pub enum BoardCall {
         name: Option<String>,
     },
     ProjectList,
+    /// A project with its staff, all of it or nothing: the folder is added as a project and
+    /// each seat is added to it, and then its Chief's terminal is started. The person's alone.
+    ProjectStart {
+        dir: String,
+        name: Option<String>,
+        seats: Vec<SeatSpec>,
+    },
+    /// Another name for the project to be shown by. Its short name and its folder stay.
+    /// The person's alone.
+    ProjectRename {
+        name: String,
+    },
+    /// One line the person writes of the project, for themselves; empty takes it away. No
+    /// seat is told it. The person's alone.
+    ProjectDescribe {
+        description: String,
+    },
+    /// The harnesses this host can run a seat on.
+    Harnesses,
     SeatAdd {
         name: String,
         role: SeatRole,
+        harness: String,
+        model: Option<String>,
+        args: Vec<String>,
+    },
+    /// What a seat runs on from its next start: its harness, its model and the person's own
+    /// arguments. A terminal that is running keeps what it was started with. The person's
+    /// alone.
+    SeatChange {
+        name: String,
         harness: String,
         model: Option<String>,
         args: Vec<String>,
@@ -215,6 +274,29 @@ pub enum BoardReply {
     },
     Project {
         project: ProjectView,
+    },
+    /// A project has another name. `was` is the name it had; its short name is as it was.
+    ProjectRenamed {
+        project: ProjectView,
+        was: String,
+    },
+    /// What the person wrote of a project is saved, or taken away.
+    ProjectDescribed {
+        project: ProjectView,
+    },
+    /// What a seat runs on was changed. It runs on it from its next start: `seat.running`
+    /// says whether a terminal started before is still up.
+    SeatChanged {
+        seat: SeatView,
+    },
+    /// A project was added with its staff. Its Chief's terminal is up unless `chief_failed`
+    /// says why it could not be started; the project and its seats are there either way.
+    ProjectStarted {
+        project: ProjectView,
+        chief_failed: Option<String>,
+    },
+    Harnesses {
+        harnesses: Vec<HarnessView>,
     },
     Seat {
         seat: SeatView,

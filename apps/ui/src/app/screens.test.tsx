@@ -15,6 +15,8 @@ import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
 import { ChangesOf, lineKind } from "./Changes";
 import { Messages, StackDialog } from "./Dialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, SeatFields } from "./ProjectDialogs";
+import { ProjectMenu } from "./ProjectMenu";
 import { TerminalCard } from "./Dock";
 import { TaskDrawer } from "./TaskDrawer";
 
@@ -46,7 +48,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   ...over,
 });
 const copyOf = (n: number) => ({ taskId: `T-${n}`, path: `/home/copies/p/T-${n}`, branch: `cf4/T-${n}`, baseCommit: "abc", carriedPaths: [], uncopiedMainChanges: [], gitName: `T-${n}` });
-const board = (seats: SeatView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p" }, seats, tasks, unreadForYou, change: 1 });
+const board = (seats: SeatView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null }, seats, tasks, unreadForYou, change: 1 });
 
 const nothing = () => undefined;
 const actions = (shown: string[] = []): BoardActions => ({ shown, onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing });
@@ -157,7 +159,7 @@ describe("the board", () => {
 
   it("says how to add a seat while the project has none", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([])} actions={actions()} />);
-    expect(text(page.querySelector(".board-empty"))).toBe("No seats yet. Add one with: cf4 seat add");
+    expect(text(page.querySelector(".board-empty"))).toBe("No seats yet. Add them in Project settings.");
     expect(page.querySelector(".kanban")).toBeNull();
   });
 });
@@ -305,5 +307,78 @@ describe("what was written to the person", () => {
     const page = drawn(<StackDialog title="Finished · @w1" tasks={[task(5, "finished", "w1"), task(4, "finished", "w1")]} onOpen={nothing} onClose={nothing} />);
     expect(text(page.querySelector("h2"))).toBe("2 tasks: Finished · @w1");
     expect(texts(page, ".card-number")).toEqual(["T-5", "T-4"]);
+  });
+});
+
+describe("a project's menu and its dialogs", () => {
+  const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for" };
+
+  it("offers Rename, Description and Project settings, as a menu named for the project", () => {
+    const page = drawn(<ProjectMenu name="The demo" at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);
+    const menu = page.querySelector("[role='menu']");
+    expect(menu?.getAttribute("aria-label")).toBe("The demo");
+    expect(texts(page, "[role='menuitem']")).toEqual(["Rename…", "Description…", "Project settings…"]);
+  });
+
+  it("opens Rename on the name the project has, which may not be left empty", () => {
+    const page = drawn(<RenameDialog bridge={bridge} project={project} onSaid={nothing} onClose={nothing} />);
+    expect(text(page.querySelector("h2"))).toBe("Rename project");
+    const field = page.querySelector("input");
+    expect(field?.getAttribute("value")).toBe("The demo");
+    expect(field?.hasAttribute("required")).toBe(true);
+    expect(field?.getAttribute("maxlength")).toBe("100");
+    // The short name cf4 knows it by is said to stay.
+    expect(text(page.querySelector(".dialog-help"))).toContain("For cf4 it stays demo.");
+    expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Rename"]);
+  });
+
+  it("opens Description on what was written, which may be left empty, and says no agent is told it", () => {
+    const page = drawn(<DescribeDialog bridge={bridge} project={project} onSaid={nothing} onClose={nothing} />);
+    const field = page.querySelector("input");
+    expect(field?.getAttribute("value")).toBe("what it is for");
+    expect(field?.hasAttribute("required")).toBe(false);
+    expect(field?.getAttribute("maxlength")).toBe("200");
+    expect(text(page.querySelector(".dialog-help"))).toContain("no agent is told it");
+    const empty = drawn(<DescribeDialog bridge={bridge} project={{ ...project, description: null }} onSaid={nothing} onClose={nothing} />);
+    expect(empty.querySelector("input")?.getAttribute("value")).toBe("");
+  });
+
+  it("lists the staff in Project settings, the Chief first, each with what it runs on and a way to change it", () => {
+    const seats = [seat("w1", { args: ["-a", "never"] }), chief(), seat("w2", { harness: "pi", model: null })];
+    const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(seats)} onChanged={nothing} onClose={nothing} />);
+    expect(text(page.querySelector("h2"))).toBe("Project settings");
+    expect(texts(page, ".staff tbody tr")).toEqual([
+      "Chief of Staff chiefClaude Code · opusnoneChange",
+      "@w1 workerCodex · small-a neverChange",
+      "@w2 workerPinoneChange",
+    ]);
+    expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change w1", "Change w2"]);
+    // A worker can be added; the Chief only where there is none.
+    expect(texts(page, ".staff-tools button")).toEqual(["Add a worker"]);
+    const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([seat("w1")])} onChanged={nothing} onClose={nothing} />);
+    expect(texts(none, ".staff-tools button")).toEqual(["Add a worker", "Add the Chief"]);
+  });
+
+  it("asks for a new project's folder, its name, its Chief and its workers, and starts them together", () => {
+    const page = drawn(<NewProjectDialog bridge={bridge} onStarted={nothing} onClose={nothing} />);
+    expect(text(page.querySelector("h2"))).toBe("New project");
+    const folder = page.querySelector("input[name='directory']");
+    expect(folder?.hasAttribute("required")).toBe(true);
+    // In a plain browser there is no dialog of the system's to choose with: the path is typed.
+    expect(page.querySelector(".folder-pick button")).toBeNull();
+    expect(texts(page, "legend")).toEqual(["The Chief", "Workers"]);
+    expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Start project"]);
+    const inApp = drawn(<NewProjectDialog bridge={bridge} chooseFolder={async () => null} onStarted={nothing} onClose={nothing} />);
+    expect(text(inApp.querySelector(".folder-pick button"))).toBe("Choose…");
+  });
+
+  it("marks a harness that is not found on this computer, and shows one the host does not list as it is", () => {
+    const harnesses = [
+      { id: "claude", installed: true },
+      { id: "devin", installed: false },
+    ];
+    const page = drawn(<SeatFields draft={{ name: "w1", harness: "gone", model: "", args: "" }} harnesses={harnesses} onChange={nothing} about="w1" />);
+    expect(texts(page, "option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);
+    expect(page.querySelector("textarea")?.getAttribute("aria-label")).toBe("Arguments for w1");
   });
 });

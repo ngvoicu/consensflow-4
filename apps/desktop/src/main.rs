@@ -1,6 +1,7 @@
 //! The ConsensFlow 4 window's shell: one connection to the host, handed to the window's pages
 //! as they ask for it. No rule of the board's lives here: the pages ask the host, through
-//! this, exactly what `cf4` asks.
+//! this, exactly what `cf4` asks. The one thing of the system's it does for them is ask the
+//! person for a folder.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::Write as _;
@@ -151,6 +152,24 @@ async fn host_request(
     client.request(request).await.map_err(|why| why.to_string())
 }
 
+/// Asks the person for a folder with the system's own dialog, for a new project. Answers
+/// with the folder's path, or nothing when they chose none. The dialog is the system's, and
+/// this does not wait for it on the window's own thread.
+#[tauri::command]
+async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt as _;
+    let (chosen, answer) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("The project's folder")
+        .pick_folder(move |folder| {
+            let _ = chosen.send(folder);
+        });
+    let folder = answer.await.ok().flatten()?;
+    let path = folder.into_path().ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
 fn main() -> ExitCode {
     // The one read of the environment.
     let env = Env::from_process();
@@ -175,8 +194,14 @@ fn main() -> ExitCode {
         client: Mutex::new(None),
     };
     let ran = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(shell)
-        .invoke_handler(tauri::generate_handler![shell_facts, host_connect, host_request])
+        .invoke_handler(tauri::generate_handler![
+            shell_facts,
+            host_connect,
+            host_request,
+            choose_folder
+        ])
         .run(tauri::generate_context!());
     match ran {
         Ok(()) => ExitCode::SUCCESS,

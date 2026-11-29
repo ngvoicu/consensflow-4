@@ -8,6 +8,9 @@ import { useBoard, useLinkState, useProjects } from "./hooks";
 import { waitingForYou } from "./lanes";
 import { boardWithin, type Folds, keep, keepFolds, kept, keptFolds, keptShare, type Panel, SHARE, shareFor, toggled } from "./layout";
 import { FoldButton, Problem } from "./parts";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
+import { isMenuKey } from "./projectForms";
+import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { TaskDrawer } from "./TaskDrawer";
 
 /**
@@ -15,7 +18,7 @@ import { TaskDrawer } from "./TaskDrawer";
  * right. Either side folds away to a rail; the divider between the board and the terminals
  * sets how they share the width.
  */
-export function App({ link, note }: { link: Link; note?: string }) {
+export function App({ link, note, chooseFolder }: { link: Link; note?: string; chooseFolder?: () => Promise<string | null> }) {
   const state = useLinkState(link);
   const since = state.kind === "connected" ? state.since : null;
   const { projects, problem: projectsProblem } = useProjects(link, since);
@@ -26,7 +29,19 @@ export function App({ link, note }: { link: Link; note?: string }) {
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
   const [reveal, setReveal] = useState<{ seat: string; n: number } | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<{ kind: "inbox" } | { kind: "new" } | { kind: "stack"; title: string; tasks: string[] } | null>(null);
+  const [dialog, setDialog] = useState<
+    | { kind: "inbox" }
+    | { kind: "new" }
+    | { kind: "stack"; title: string; tasks: string[] }
+    | { kind: "newProject" }
+    /** A project's own dialog; `fromMenu` when its menu opened it, and the keyboard goes back to the project. */
+    | { kind: "rename" | "describe" | "settings"; slug: string; fromMenu: boolean }
+    | null
+  >(null);
+  // The menu of a project in the list, open at a place in the window.
+  const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
+  // What came of the last thing the person did to a project, said at the foot of the board.
+  const [said, setSaid] = useState<string | null>(null);
   const [folds, setFolds] = useState<Folds>(keptFolds);
   const [share, setShare] = useState<number | null>(() => keptShare(kept(SHARE)));
   const [resizing, setResizing] = useState(false);
@@ -101,6 +116,48 @@ export function App({ link, note }: { link: Link; note?: string }) {
   };
 
   const current = projects?.find((one) => one.slug === project);
+  const focusProject = (slug: string) => document.querySelector<HTMLElement>(`.project[data-slug="${CSS.escape(slug)}"] .project-select`)?.focus();
+  // The menu shuts, and the keyboard goes back to its project: at once, or unless the press
+  // that shut it put the keyboard somewhere.
+  const closeMenu = (back: Back) => {
+    const slug = menu?.slug;
+    setMenu(null);
+    if (!slug) {
+      return;
+    }
+    if (back === "now") {
+      focusProject(slug);
+    } else {
+      setTimeout(() => {
+        const focused = document.activeElement;
+        if (focused === null || focused === document.body) {
+          focusProject(slug);
+        }
+      });
+    }
+  };
+  const chosen = (action: ProjectAction) => {
+    const slug = menu?.slug;
+    setMenu(null);
+    if (!slug) {
+      return;
+    }
+    if (action === "settings") {
+      // The page shows the project first, if the board shows another.
+      setProject(slug);
+      setOpenTask(null);
+    }
+    setDialog({ kind: action, slug, fromMenu: true });
+  };
+  const closeDialog = () => {
+    const was = dialog;
+    setDialog(null);
+    if (was && "fromMenu" in was && was.fromMenu) {
+      // After the dialog has gone from the page, the keyboard is the project's again.
+      setTimeout(() => focusProject(was.slug));
+    }
+  };
+  const ofDialog = dialog && "slug" in dialog ? projects?.find((one) => one.slug === dialog.slug) : undefined;
   const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
   const shown = (project && shownIn[project]) || [];
   const waiting = board ? waitingForYou(board).unread : 0;
@@ -139,6 +196,12 @@ export function App({ link, note }: { link: Link; note?: string }) {
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "new" })}>
           New task
         </button>
+        <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
+          Project settings
+        </button>
+        <button type="button" className="primary-button" disabled={state.kind !== "connected"} onClick={() => setDialog({ kind: "newProject" })}>
+          New project
+        </button>
       </header>
 
       {state.kind === "noHost" ? (
@@ -158,26 +221,44 @@ export function App({ link, note }: { link: Link; note?: string }) {
         </div>
         <ul className="projects">
           {projects?.map((one) => (
-            <li key={one.slug} className="project" data-current={one.slug === project ? "true" : undefined}>
+            <li
+              key={one.slug}
+              className="project"
+              data-slug={one.slug}
+              data-current={one.slug === project ? "true" : undefined}
+              // Its menu, where the pointer is; the browser's own is kept away.
+              onContextMenu={(event) => {
+                event.preventDefault();
+                setMenu({ slug: one.slug, x: event.clientX, y: event.clientY });
+              }}
+            >
               <button
                 type="button"
                 className="project-select"
                 title={one.dir}
                 aria-current={one.slug === project ? "true" : undefined}
+                aria-haspopup="menu"
                 onClick={() => {
                   setProject(one.slug);
                   setOpenTask(null);
                   setDialog(null);
                 }}
+                // And from the keyboard, under the project.
+                onKeyDown={(event) => {
+                  if (isMenuKey(event)) {
+                    event.preventDefault();
+                    const box = event.currentTarget.getBoundingClientRect();
+                    setMenu({ slug: one.slug, x: box.left, y: box.bottom });
+                  }
+                }}
               >
                 <span className="project-name">{one.name}</span>
+                {one.description ? <span className="project-description">{one.description}</span> : null}
               </button>
             </li>
           ))}
           {projects?.length === 0 ? (
-            <li className="projects-empty">
-              None yet. In a project's folder, run: <code>cf4 project add</code>
-            </li>
+            <li className="projects-empty">None yet. Start one with New project.</li>
           ) : null}
           {projectsProblem ? (
             <li>
@@ -232,7 +313,29 @@ export function App({ link, note }: { link: Link; note?: string }) {
           </aside>
         )}
         {board && task ? <TaskDrawer key={task.id} bridge={link} board={board} task={task} onClose={() => setOpenTask(null)} onChanged={refresh} /> : null}
+        {said ? (
+          <p className="status" role="status" aria-live="polite">
+            {said}
+          </p>
+        ) : null}
       </main>
+
+      {menu ? <ProjectMenu name={projects?.find((one) => one.slug === menu.slug)?.name ?? menu.slug} at={menu} onChoose={chosen} onClose={closeMenu} /> : null}
+      {dialog?.kind === "rename" && ofDialog ? <RenameDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
+      {dialog?.kind === "describe" && ofDialog ? <DescribeDialog bridge={link} project={ofDialog} onSaid={setSaid} onClose={closeDialog} /> : null}
+      {dialog?.kind === "settings" && board && board.project.slug === dialog.slug ? <ProjectSettingsDialog bridge={link} board={board} onChanged={refresh} onClose={closeDialog} /> : null}
+      {dialog?.kind === "newProject" ? (
+        <NewProjectDialog
+          bridge={link}
+          chooseFolder={chooseFolder}
+          onStarted={(started, words) => {
+            setProject(started.slug);
+            setOpenTask(null);
+            setSaid(words);
+          }}
+          onClose={closeDialog}
+        />
+      ) : null}
 
       {board && dialog?.kind === "inbox" ? <InboxDialog bridge={link} project={board.project.slug} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
       {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}

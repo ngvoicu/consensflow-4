@@ -23,3 +23,11 @@ export const tauriShell: ShellCalls = {
 export function insideTheShell(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
+
+/**
+ * Asks the person for a folder with the system's own dialog. The answer is the folder's
+ * path, or nothing when they chose none.
+ */
+export function chooseFolder(): Promise<string | null> {
+  return invoke<string | null>("choose_folder").catch(() => null);
+}

@@ -123,6 +123,11 @@ pub struct Flag {
 pub trait Harness: Send + Sync {
     /// The short name a seat names its harness by.
     fn id(&self) -> &'static str;
+    /// The program it is run as, by the name it is looked for where programs are: the same
+    /// as its short name, unless an adapter says otherwise.
+    fn program(&self) -> &'static str {
+        self.id()
+    }
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec;

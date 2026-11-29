@@ -18,8 +18,8 @@ class FakeHost implements Bridge {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
-  changed(project: string, change = 1): void {
-    for (const listener of this.listeners) listener({ event: "boardChanged", project, change });
+  changed(project: string, change = 1, listed = false): void {
+    for (const listener of this.listeners) listener({ event: "boardChanged", project, change, listed });
   }
   answer(projects: ProjectView[]): void {
     const answer = this.waiting.shift();
@@ -34,7 +34,7 @@ class FakeHost implements Bridge {
   }
 }
 
-const project = (slug: string): ProjectView => ({ slug, name: slug, dir: `/${slug}` });
+const project = (slug: string): ProjectView => ({ slug, name: slug, dir: `/${slug}`, description: null });
 const settle = () => new Promise((done) => setTimeout(done, 0));
 
 function watching() {
@@ -66,6 +66,19 @@ describe("the projects the window lists", () => {
     host.answer([project("demo")]);
     await settle();
     expect(lists).toEqual([[], ["demo"]]);
+  });
+
+  it("are asked for again when the host says the list changed: a project renamed or described", async () => {
+    // Renamed from the command line with the window open: the project is one the window
+    // lists, and its name on the screen would stay the old one.
+    const { host, lists } = watching();
+    host.answer([project("demo")]);
+    await settle();
+    host.changed("demo", 2, true);
+    expect(host.asked).toHaveLength(2);
+    host.answer([{ ...project("demo"), name: "The demo", description: "said of it" }]);
+    await settle();
+    expect(lists).toHaveLength(2);
   });
 
   it("are not asked for again over a change of a project the window lists", async () => {

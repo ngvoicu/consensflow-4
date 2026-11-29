@@ -28,9 +28,14 @@ You only, from a terminal of your own
   cf4 screen <seat>                   what a seat's terminal shows now
   cf4 host stop                       end the host and every terminal it runs
   cf4 project add [<folder>] [--name <name>]
-  cf4 project list
+  cf4 project list                    each project's short name, its name, its folder
+  cf4 project rename \"<name>\"         another name to show it by; its short name stays
+  cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
+  cf4 harnesses                       the harnesses this host runs, and which are installed
   cf4 seat add <name> --harness <harness> [--role chief|worker] [--model <model>]
                [-- <your own arguments for the harness>]
+  cf4 seat change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
+                                      what it runs on from its next start, said whole
   cf4 copy remove <T-n> [--anyway]    remove the copy the board kept when a task was accepted
   cf4 seat stop <name>                end a seat's terminal; it is not started again by itself
   cf4 seat start <name>               let it be started again, and start it now if it has work
@@ -160,6 +165,25 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             Command::Call(BoardCall::SeatAdd {
                 name: one(&words, 2, "the seat's name")?.to_owned(),
                 role,
+                harness,
+                model,
+                args: tail.to_vec(),
+            })
+        }
+        ["project", "rename"] => Command::Call(BoardCall::ProjectRename {
+            name: text_of(&[words.get(2..).unwrap_or(&[]), tail].concat(), "the name")?,
+        }),
+        // Empty takes the description away, so no text is not an error here.
+        ["project", "describe"] => Command::Call(BoardCall::ProjectDescribe {
+            description: [words.get(2..).unwrap_or(&[]), tail].concat().join(" "),
+        }),
+        ["harnesses", ..] => Command::Call(BoardCall::Harnesses),
+        ["seat", "change"] => {
+            let harness = option(&mut words, "--harness")?
+                .ok_or("say which harness the seat runs: --harness <harness>")?;
+            let model = option(&mut words, "--model")?;
+            Command::Call(BoardCall::SeatChange {
+                name: one(&words, 2, "the seat's name")?.to_owned(),
                 harness,
                 model,
                 args: tail.to_vec(),

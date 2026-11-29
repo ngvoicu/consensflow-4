@@ -130,6 +130,10 @@ impl Harness for Scripted {
         "scripted"
     }
 
+    fn program(&self) -> &'static str {
+        "sh"
+    }
+
     fn flags(&self) -> &'static [Flag] {
         &[]
     }
@@ -792,7 +796,7 @@ fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
     runtime.block_on(async {
         let until = tokio::time::Instant::now() + Duration::from_millis(500);
         while let Ok(Ok(event)) = tokio::time::timeout_at(until, events.recv()).await {
-            if let cf_proto::HostEvent::BoardChanged { project, change } = event {
+            if let cf_proto::HostEvent::BoardChanged { project, change, .. } = event {
                 assert_eq!(project, after.project.slug);
                 announced.push(change);
             }
@@ -804,6 +808,231 @@ fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
     // Asked for after the last announcement, the board is as of that number or a later one.
     let last = *announced.last().unwrap();
     assert!(scene.board().change >= last);
+}
+
+/// Asks the host one thing as the person, with no project named.
+fn asked(scene: &Scene, call: cf_proto::BoardCall) -> HostResponse {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
+        client
+            .request(HostRequest::Board { seat: None, project: None, call, session: None })
+            .await
+            .unwrap()
+    })
+}
+
+#[test]
+fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
+    let scene = Scene::new(Door::TypedLine);
+    let seen = scene.o("seat-board.json");
+    scene.seat("chief", "chief", &[&format!("cf4 --json board > {seen}; cf4 inbox > /dev/null")]);
+
+    assert_eq!(
+        scene.cf4(&["project", "rename", "The", "demo"]),
+        "demo is now The demo. Its short name for cf4 stays demo.\n"
+    );
+    assert_eq!(
+        scene.cf4(&["project", "describe", "what it is for"]),
+        "The description of The demo is saved.\n"
+    );
+    // Shown by its new name, and found by its short name from anywhere.
+    let board = scene.board();
+    assert_eq!((board.project.slug.as_str(), board.project.name.as_str()), ("demo", "The demo"));
+    assert_eq!(board.project.description.as_deref(), Some("what it is for"));
+    let elsewhere = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        .args(["--project", "demo", "board"])
+        .cwd(&scene.root)
+        .env("CF4_SOCKET", &scene.host.socket)
+        .output()
+        .unwrap();
+    assert!(elsewhere.success());
+    assert!(String::from_utf8_lossy(&elsewhere.stdout).starts_with("The demo ("));
+    // The list has the short name, the name, the folder and what was written of it.
+    let list = scene.cf4(&["project", "list"]);
+    assert_eq!(list, format!("demo  The demo  {}  what it is for\n", scene.project.display()));
+
+    // No seat is told what the person wrote of the project: not on its board, and not in
+    // the list of projects.
+    scene.cf4(&["say", "chief", "Look at the board."]);
+    wait(10, "the Chief to have looked at its board", || {
+        std::fs::read_to_string(&seen).is_ok_and(|text| text.contains("\"reply\""))
+    });
+    let theirs: BoardReply = serde_json::from_str(&std::fs::read_to_string(&seen).unwrap()).unwrap();
+    let BoardReply::Board { board: theirs } = theirs else { panic!("{theirs:?}") };
+    assert_eq!(theirs.project.name, "The demo");
+    assert_eq!(theirs.project.description, None);
+
+    // Left empty, the description is taken away; a name is refused when it is not one.
+    assert_eq!(scene.cf4(&["project", "describe", ""]), "The demo has no description.\n");
+    assert_eq!(scene.board().project.description, None);
+    let (ok, _, why) = scene.cf4_raw(&["project", "rename", &"n".repeat(101)]);
+    assert!(!ok && why.contains("at most 100 characters"), "{why}");
+    assert_eq!(scene.board().project.name, "The demo");
+}
+
+#[test]
+fn a_change_of_the_list_of_projects_is_announced_as_one() {
+    // A window lists the projects, and asks for the list again when told it changed: a
+    // project added, renamed or described. Any other change of a board is not one.
+    let scene = Scene::new(Door::TypedLine);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (client, _) = runtime.block_on(async {
+        HostClient::connect(&scene.host.socket, "the person's window").await.unwrap()
+    });
+    let mut events = client.subscribe();
+    let mut heard = || {
+        let mut all = Vec::new();
+        runtime.block_on(async {
+            let until = tokio::time::Instant::now() + Duration::from_millis(400);
+            while let Ok(Ok(event)) = tokio::time::timeout_at(until, events.recv()).await {
+                if let cf_proto::HostEvent::BoardChanged { listed, .. } = event {
+                    all.push(listed);
+                }
+            }
+        });
+        all
+    };
+
+    scene.cf4(&["task", "new", "One"]);
+    assert_eq!(heard(), [false]);
+    scene.cf4(&["project", "rename", "Renamed"]);
+    assert_eq!(heard(), [true]);
+    scene.cf4(&["project", "describe", "said of it"]);
+    assert_eq!(heard(), [true]);
+    let other = scene.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    std::fs::write(other.join("README.md"), "other\n").unwrap();
+    git(&other, &["add", "README.md"]);
+    git(&other, &["commit", "-q", "-m", "start"]);
+    scene.cf4(&["project", "add", &other.to_string_lossy()]);
+    assert_eq!(heard(), [true]);
+}
+
+#[test]
+fn a_seat_is_changed_and_runs_on_what_it_was_changed_to_from_its_next_start() {
+    let scene = Scene::new(Door::TypedLine);
+    let first = scene.o("first.txt");
+    let second = scene.o("second.txt");
+    scene.seat("w1", "worker", &[&format!("cf4 inbox > /dev/null; echo ran > {first}; cf4 task finish one")]);
+    scene.cf4(&["task", "new", "One", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(std::path::Path::new(&first).exists());
+    scene.cf4(&["task", "accept", "T-1"]);
+    wait(10, "its terminal to be ended with its task", || !seat_shown(&scene, "w1").running);
+
+    // What it runs on is said whole, as when it was added: here, another steps file.
+    let steps = scene.root.join("w1-changed.steps");
+    std::fs::write(&steps, format!("cf4 inbox > /dev/null; echo ran > {second}; cf4 task finish two\n")).unwrap();
+    assert_eq!(
+        scene.cf4(&["seat", "change", "w1", "--harness", "scripted", "--model", "small", "--", &steps.to_string_lossy()]),
+        "w1 runs on scripted (small) from its next start.\n"
+    );
+    let now = seat_shown(&scene, "w1");
+    assert_eq!((now.harness.as_str(), now.model.as_deref()), ("scripted", Some("small")));
+    assert_eq!(now.args, [steps.to_string_lossy().into_owned()]);
+
+    scene.cf4(&["task", "new", "Two", "--to", "w1"]);
+    scene.wait_task("T-2", TaskState::Done);
+    assert!(std::path::Path::new(&second).exists(), "its next terminal ran what it had before");
+
+    // A harness this host does not know is refused, and the seat is as it was.
+    let (ok, _, why) = scene.cf4_raw(&["seat", "change", "w1", "--harness", "nonesuch"]);
+    assert!(!ok && why.contains("no harness is named"), "{why}");
+    assert_eq!(seat_shown(&scene, "w1").harness, "scripted");
+    let (ok, _, why) = scene.cf4_raw(&["seat", "change", "nobody", "--harness", "scripted"]);
+    assert!(!ok && why.contains("no seat is named nobody"), "{why}");
+}
+
+#[test]
+fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
+    let scene = Scene::new(Door::TypedLine);
+    let folder = scene.root.join("fresh");
+    std::fs::create_dir_all(&folder).unwrap();
+    git(&folder, &["init", "-q", "-b", "main"]);
+    std::fs::write(folder.join("README.md"), "fresh\n").unwrap();
+    git(&folder, &["add", "README.md"]);
+    git(&folder, &["commit", "-q", "-m", "start"]);
+    let steps = scene.root.join("fresh.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
+    let seat = |name: &str, role: cf_proto::SeatRole, harness: &str| cf_proto::board::SeatSpec {
+        name: name.to_owned(),
+        role,
+        harness: harness.to_owned(),
+        model: None,
+        args: vec![steps.to_string_lossy().into_owned()],
+    };
+    let start = |seats: Vec<cf_proto::board::SeatSpec>, dir: &Path| {
+        asked(
+            &scene,
+            cf_proto::BoardCall::ProjectStart {
+                dir: dir.to_string_lossy().into_owned(),
+                name: Some("Fresh start".to_owned()),
+                seats,
+            },
+        )
+    };
+    let projects = || scene.cf4(&["project", "list"]);
+    let before = projects();
+
+    // A seat that cannot be added, a harness the host does not know, a folder that is not a
+    // repository: nothing is added.
+    use cf_proto::SeatRole::{Chief, Worker};
+    for refused in [
+        start(vec![seat("chief", Chief, "scripted"), seat("Not Plain", Worker, "scripted")], &folder),
+        start(vec![seat("chief", Chief, "nonesuch")], &folder),
+        start(vec![seat("chief", Chief, "scripted")], &scene.root.join("out")),
+    ] {
+        assert!(matches!(refused, HostResponse::Error { .. }), "{refused:?}");
+    }
+    assert_eq!(projects(), before);
+
+    // All of it: the project, its seats, and its Chief's terminal up with nothing sent to it.
+    let started = start(vec![seat("chief", Chief, "scripted"), seat("w1", Worker, "scripted")], &folder);
+    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let BoardReply::ProjectStarted { project, chief_failed } = *reply else { panic!("{reply:?}") };
+    assert_eq!((project.slug.as_str(), project.name.as_str()), ("fresh-start", "Fresh start"));
+    assert_eq!(chief_failed, None);
+    let board = || {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", "fresh-start", "--json", "board"])
+            .cwd(&scene.root)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        match serde_json::from_slice::<BoardReply>(&done.stdout).unwrap() {
+            BoardReply::Board { board } => board,
+            other => panic!("{other:?}"),
+        }
+    };
+    let seats = board().seats;
+    assert_eq!(seats.iter().map(|seat| seat.name.as_str()).collect::<Vec<_>>(), ["chief", "w1"]);
+    wait(10, "the Chief's terminal to be up", || {
+        board().seats.iter().any(|seat| seat.name == "chief" && seat.running)
+    });
+    // A worker with no task has nowhere to work yet.
+    assert!(!board().seats.iter().any(|seat| seat.name == "w1" && seat.running));
+
+    // The same folder is not started a second time.
+    let again = start(vec![seat("w2", Worker, "scripted")], &folder);
+    let HostResponse::Error { message, .. } = again else { panic!("{again:?}") };
+    assert!(message.contains("is a project already: Fresh start"), "{message}");
+    assert_eq!(board().seats.len(), 2);
+}
+
+#[test]
+fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
+    let scene = Scene::new(Door::TypedLine);
+    assert_eq!(scene.cf4(&["harnesses"]), "scripted  installed\n");
+    let listed = asked(&scene, cf_proto::BoardCall::Harnesses);
+    let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
+    assert_eq!(
+        *reply,
+        BoardReply::Harnesses {
+            harnesses: vec![cf_proto::board::HarnessView { id: "scripted".to_owned(), installed: true }]
+        }
+    );
 }
 
 #[test]

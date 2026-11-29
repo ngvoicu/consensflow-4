@@ -10,13 +10,13 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 303 pass, 23 ignored, no model called
-(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 151 pass, 2 more with a built host
+cargo test                         # 317 pass, 23 ignored, no model called
+(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 167 pass, 2 more with a built host
 ```
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. The eye on the worker's row shows its terminal beside the Chief's. When the task is Done, click it, look at Changes, accept it; the Done column is at the board's right, so drag the divider or scroll the board sideways. Closing the window ends the demo.
 
-On the code as it stands the Rust suite passed ten times in a row, 303 tests each (`325f2a1`; nothing in Rust changed after it), and the window's 153 with a built host. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
+The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; with them it is 317, run twice, and the window's 169 with a built host. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
 
 ## What the owner decided, and what is still his
 
@@ -30,19 +30,30 @@ His answers of 2026-11-29 to the three questions this step ended with, and what 
    - **ConsensFlow 3's rule for both:** a start opens every project paused; one Resume on a project brings back the Chief and each member with work under way, each in its own conversation. That is the first piece of step 6, for all six harnesses or none: a seat's conversation must be kept by name and taken up again, which each harness does its own way.
    - **`cf4 copy remove`** removes by hand the copy of the project a task worked in, when accept kept it for something that exists nowhere else. The window's task drawer has the same two buttons.
 
-**Still his:** to look at the rebuilt window and say whether it is ConsensFlow 3's design as he meant it, and then whether the step is closed.
+His second answer, the same day, after looking at the rebuilt window: **"1 yes, but we need rename for projects, description for projects and the right click just like in cf3 … i dont see the new project button, project settings window"**. Done, as far as this board goes:
+
+- **A project's menu,** on a right-click and from the keyboard (the context-menu key, or Shift+F10): Rename…, Description…, Project settings…. A name is shown in the list and over the board; a description is one line under the name, his alone, and no seat is told it. The project's folder and its short name for `cf4` stay.
+- **New project,** in the bar: the folder (typed, or chosen with the system's dialog in the app), a name, the Chief and any workers, each with its harness, its model and his own arguments, one on each line. All of it is added or nothing, and the Chief's terminal is started with it.
+- **Project settings,** in the bar and in the menu: the staff, each seat with what it runs on; a seat can be changed (harness, model, arguments; from its next start) and a worker added.
+- **Not there, because the board has no such thing yet:** removing a seat; Close, Resume and Delete on a project's card (they come with "seats come back as in ConsensFlow 3"); Specs; the gear with the harnesses' own page.
+
+**Still his:**
+
+- to try two things in the app itself, which nothing can press from outside: **a right-click on a project** (its menu, not the system's own) and **Choose… in New project** (the system's folder dialog);
+- whether the step is closed.
 
 ## What is in the window
 
 Drawn as ConsensFlow 3's: its colours and its two faces, the same parts in the same places. Only what this board has is drawn: no tiers, roles beyond Chief and worker, specs, history or project settings.
 
-- **The bar:** the name, the project and its folder, Inbox (amber while something waits) and New task.
-- **Projects,** on the left, each a card; the one shown is lit. The panel folds to a rail.
+- **The bar:** the name, the project and its folder, Inbox (amber while something waits), New task, Project settings and New project.
+- **Projects,** on the left, each a card with its name and what he wrote of it; the one shown is lit. The panel folds to a rail.
 - **The board:** "For you" first (what was written to him, and each seat that waits for him in its terminal, with the way there), then a table: a row for each worker under the band "Workers", a column for each state (Backlog, Queued, Working, Waiting, Done, Finished). A row says who the worker is, what it runs on, what its harness reports, how many messages it has not read and why it is not getting on, with the eye that shows or hides its terminal and Start where a start would do something. A task is a card with its number in its state's colour; four or more in one cell are one stack that opens as a list. A task nobody holds is on the Chief's row, which is there only then. The band folds, and folded it says what in it needs him.
 - **The terminals,** in a dock that takes half the window: the Chief's card is the whole dock; a worker's terminal is out of it until shown, opens at the right end, comes into view and takes the keyboard, and nothing already there changes size or place. The row moves a card at a time: a sideways swipe, Ctrl+Tab, or the map in the dock's head, which marks what is in view and which terminal is typed into. A divider shares the width between board and dock; either folds away. What he set is kept in the window's own storage.
 - **A terminal** is the host's own pane, in the system's monospace and the stylesheet's colours; words read at 4.5 to 1 at least, and a harness's dim hints are readable and still dim. A worker's is read only until its switch is on.
 - **A task's drawer:** its number, title, how it stands and who holds it; give it to a worker, or accept it, at the top with what the board answered; then brief, result, send back, the kept copy with its two removals, and its changes.
-- **Dialogs:** the inbox, with a field under each question; a new task; a crowded cell's tasks.
+- **Dialogs:** the inbox, with a field under each question; a new task; a crowded cell's tasks; a new project; a project's settings, its name and its description.
+- **A project's menu,** on a right-click or the menu key: Rename…, Description…, Project settings….
 - **A seat:** Stop (asked twice) on its card, Start on its row and card, each with what came of it, said once.
 
 ## What was seen working
@@ -69,6 +80,13 @@ On `d39782e` unless a row says otherwise. **The app** is the real window, opened
 | A worker whose copy's place is taken by a plain file: Start is refused, row and card say "its copy's folder, …, is not a folder", once; the folder put back, Start starts it in its copy | the pages; `window-start-failed.png`; the harness's own line names the copy's folder [live] |
 | The host stopped and started again under the open window, twice: the window reads the board again by itself | the pages [live], after the fix of the dev bridge below |
 | The divider moved by the arrow keys and by the pointer; the share is kept | the pages |
+| **New project** by a typed folder whose name has a space: the project is added with its Chief and a worker, it is the one shown, and its Chief's terminal is up in that folder with nothing sent to it; a line typed to that Chief was answered | the pages, Codex [live] (the commit of the project things) |
+| A folder that is not a git repository, and one that is a project already, are refused in the dialog, which keeps what was typed | the pages [live] |
+| **A right-click on a project** opens its menu where the pointer is, the keyboard on Rename…; Rename opens on the name, selected; saved, the card and the bar have the new name, the foot of the board says "my project is now The pantry app.", and the keyboard is back on the project | the pages, real mouse and keys; `window-project-menu.png` [live] |
+| The menu from the keyboard: Shift+F10 opens it under the project, the arrow keys move in it, Enter opens Description…, which is saved and shown under the name; the context-menu key opens it, and Esc shuts it with the keyboard back on the project | the pages, real keys [live] |
+| A project renamed from the command line while the window is open has its new name on the card and over the board at once | `cf4 project rename`, then the pages [live] |
+| **Project settings:** the staff, the Chief first; Change on a worker opens on what it runs on, a new model and arguments (one of them with quotes in it) are saved and shown; a worker on another harness is added | the pages; `window-project-settings.png` [live] |
+| The app with a named and described project: the four buttons in the bar, the name and the description on the card | the app, captured [live] |
 | The app opened on a home with no project says how to add one; a project, a seat and a task added from the command line while it was open appeared in it, the task nobody holds on a row of its own | the app, captured before and after [live] (the last commit) |
 
 **The harnesses' settings files.** `~/.codex/config.toml` got a newer time at 13:31:57 on 2026-11-29. Another Codex session, started from a shell on this machine at 13:31:45 and not by this host, was running then; a scratch Codex Chief started alone by this host afterwards left the file's time as it was, and so did the later run of typing. That does not cover the worker that ran in the home folder at 13:18: a write then would be hidden behind the later time. What speaks against one: that worker was not asked whether it trusts the folder (it went straight to work), and answering that question is when Codex writes a folder into that file. The file does name the home folder; I counted the line and read nothing else of it, and cannot say since when. `~/.claude.json` is rewritten by Claude Code as it runs.
@@ -154,6 +172,18 @@ Smaller things done with them:
 - Under a terminal that is not running, the window says the board's own reason when there is one [test] [live].
 - Stop says when not everything its terminal started is seen to be gone. I found no way to make that happen; only the wording is tested [inf].
 
+## What the project things added to the host
+
+Each from a test that failed first.
+
+- **The store's layout is 6:** a project has what the person wrote of it. A store of layout 5 is brought up, its projects with no description.
+- **`cf4 project rename "<name>"`** and **`cf4 project describe "<text>"`**, the person's alone. A name is some text on one line, at most 100 characters; a description one line of at most 200, and empty takes it away. The short name a project was added under never changes: `--project` finds it as before, and its copies' and launches' folders are named by it. `cf4 project list` shows the short name, the name, the folder and the description.
+- **No seat is told the description:** a seat's board and a seat's list of projects carry none.
+- **A project with its staff in one call** (`projectStart`, which the window's New project makes): the folder and every seat, or nothing; then its Chief's terminal is started, and the answer says when that failed. A folder that is a project already is refused.
+- **`cf4 seat change <name> --harness <harness> [--model <model>] [-- <arguments>]`:** what a seat runs on from its next start, said whole. Its name, its role and what it holds stay; a terminal that is running goes on as it was started.
+- **`cf4 harnesses`:** the harnesses the host runs, and whether each one's program is found.
+- **A change of the list of projects is announced as one** (`boardChanged.listed`): a project added, renamed or described. The window asks for the list again on it.
+
 ## What the window types, and why it took care
 
 The board takes every byte the window sends into a terminal for your own typing: it keeps its hands off for ten seconds, and counts the text as a draft it must never send. So this part is delivery code.
@@ -200,6 +230,7 @@ Each from a test that failed first.
 | 15 (T-30) | Claude Opus 5.5 | the window's changes since check 5: Shift+Enter as a line feed, the words for what a seat and a copy came to, check 5's three notes | Ready: nothing blocks. Two cosmetic notes, below [probe] |
 | 16 (T-31) | Claude Opus 5.5 | the rebuilt screens at `d39782e`: what is sent into a pane, Show and Hide, the read-only rule, connecting again | Ready: nothing blocks. Nothing sends bytes the person did not type; no pane is left shown without its card; a read-only terminal takes no key, paste or Shift+Enter; the window does not stay on a gone host's board. One note, done: a host that goes before its hello is answered was marked connected for 1.5 s [probe] |
 | 17 (T-32) | GPT-6.2 Astra | the fix that a seat is never started outside its folder | Ready: nothing blocks. Start was refused for the worker and for the Chief, each with its reason, and worked once the folder was back; a start and an accept hold the same lock, so nothing of the board's moves the folder between the check and the start. Four notes, below [probe] |
+| 18 (T-33) | GPT-6.2 Astra | the project things in the host: the store's sixth layout, rename and describe, a project started with its staff, a seat changed | asked; not back |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 
@@ -241,6 +272,8 @@ Each look at removing a copy found rarer conditions than the one before: a worke
 - **The screens' tests draw them to markup and read it back.** They say what is on a screen for a given board, and press nothing; what a press does was clicked through in a test browser.
 - **Nothing was typed or clicked in the app's own view,** only looked at. Keys, pastes, clicks, Ctrl+Tab and the divider were tried in Chromium; the app uses Safari's engine. A trackpad's sideways swipe along the terminals was tried nowhere: its rule is ConsensFlow 3's, measured there in both engines.
 - **At the window's first size the board shows the staff and the first states; Done and Finished are to the right,** behind a scroll or a drag of the divider. ConsensFlow 3 shares the width the same way, half to the terminals.
-- **Not in the window:** adding a project or a seat, and `cf4 say` (the Chief's terminal is where you talk to it). A project's card has no Close, Resume or Delete: the board has no such thing yet, and Resume comes with step 6's first piece.
+- **Not in the window:** removing a seat, and `cf4 say` (the Chief's terminal is where you talk to it). A project's card has no Close, Resume or Delete: the board has no such thing yet, and Resume comes with "seats come back as in ConsensFlow 3". No Specs and no gear.
+- **Two things only the owner can try,** in the app's own view: a right-click on a project (the page keeps the system's own menu away; seen in Chromium, not in Safari's engine), and Choose… in New project (the system's folder dialog, asked for by the app's shell and not waited for on the window's thread; it was built and never opened).
+- **A model is typed, not picked:** the board does not know which models a harness lists.
 - **Seats do not come back by themselves after the host was started again,** and a seat started again begins a new conversation. Step 6's first piece.
 - **Windows** was not run.

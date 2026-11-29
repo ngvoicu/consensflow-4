@@ -40,8 +40,8 @@ describe("the window's connection to the host", () => {
     expect(link.state()).toEqual({ kind: "connected", hostVersion: "4.0.0-alpha.1", since: 1 });
     const heard: HostEvent[] = [];
     link.onEvent((event) => heard.push(event));
-    fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 1 } });
-    fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 2 } });
+    fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 1, listed: false } });
+    fake.say({ kind: "event", event: { event: "boardChanged", project: "demo", change: 2, listed: false } });
     expect(heard.map((event) => (event.event === "boardChanged" ? event.change : 0))).toEqual([1, 2]);
   });
 

@@ -17,7 +17,7 @@ use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Way};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
-use cf_proto::board::parse_label;
+use cf_proto::board::{parse_label, HarnessView};
 use cf_proto::{
     AcceptOutcome, BoardCall, BoardReply, BoardView, ProgramState, SeatRole,
     SeatView,
@@ -48,6 +48,7 @@ fn only_looks(call: &BoardCall) -> bool {
         call,
         BoardCall::Show
             | BoardCall::ProjectList
+            | BoardCall::Harnesses
             | BoardCall::TaskShow { .. }
             | BoardCall::TaskDiff { .. }
     )
@@ -150,7 +151,9 @@ pub struct BoardRuntime {
     wake: Notify,
     /// What the telling of panes counts its time from.
     began: Instant,
-    changed: broadcast::Sender<(String, u64)>,
+    /// Each change of a board: which, its number, and whether the list of projects changed
+    /// with it.
+    changed: broadcast::Sender<(String, u64, bool)>,
     /// How many changes of any board have been announced since the host began.
     changes: std::sync::atomic::AtomicU64,
     rt: tokio::runtime::Handle,
@@ -209,26 +212,69 @@ impl BoardRuntime {
         }))
     }
 
-    /// Each change of a board as it happens: which board, and the change's number.
-    pub fn subscribe(&self) -> broadcast::Receiver<(String, u64)> {
+    /// Each change of a board as it happens: which board, the change's number, and whether
+    /// the list of projects changed with it.
+    pub fn subscribe(&self) -> broadcast::Receiver<(String, u64, bool)> {
         self.changed.subscribe()
     }
 
     /// Every board with the number of the last change announced: what a client that fell
-    /// behind is sent, so that it asks again for whichever board it shows.
-    pub fn all_changed(&self) -> Vec<(String, u64)> {
+    /// behind is sent, so that it asks again for whichever board it shows, and for the list
+    /// of projects, which may have changed meanwhile.
+    pub fn all_changed(&self) -> Vec<(String, u64, bool)> {
         let now = self.changes.load(std::sync::atomic::Ordering::SeqCst);
         self.board
             .ledger()
             .projects()
-            .map(|projects| projects.into_iter().map(|project| (project.slug, now)).collect())
+            .map(|projects| {
+                projects
+                    .into_iter()
+                    .map(|project| (project.slug, now, true))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     fn touched(&self, project: &Project) {
+        self.announce_change(project, false);
+    }
+
+    /// A change that the list of projects shows: a project added, renamed or described.
+    fn touched_in_the_list(&self, project: &Project) {
+        self.announce_change(project, true);
+    }
+
+    fn announce_change(&self, project: &Project, listed: bool) {
         let number = self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        let _ = self.changed.send((project.slug.clone(), number));
+        let _ = self.changed.send((project.slug.clone(), number, listed));
         self.wake.notify_one();
+    }
+
+    /// Refuses a harness this host does not know, naming the ones it does.
+    fn known_harness(&self, harness: &str) -> Result<(), BoardError> {
+        if self.harnesses.contains_key(harness) {
+            return Ok(());
+        }
+        let mut known: Vec<&str> = self.harnesses.keys().copied().collect();
+        known.sort_unstable();
+        Err(refused(format!(
+            "no harness is named {harness:?}; this host knows: {}",
+            known.join(", ")
+        )))
+    }
+
+    /// A folder that can be a project: a folder, and a git repository with a commit.
+    fn project_folder(dir: &str) -> Result<String, BoardError> {
+        let dir = resolved(dir);
+        if !Path::new(&dir).is_dir() {
+            return Err(refused(format!("{dir} is not a folder")));
+        }
+        cf_worktrees::git::rev_parse_head(Path::new(&dir)).map_err(|_| {
+            refused(format!(
+                "{dir} is not a git repository with a commit; each task gets a copy made by git"
+            ))
+        })?;
+        Ok(dir)
     }
 
     fn programs(&self) -> std::sync::MutexGuard<'_, SeatPrograms> {
@@ -339,20 +385,42 @@ impl BoardRuntime {
         }
         match call {
             BoardCall::ProjectAdd { dir, name } => {
-                let dir = resolved(&dir);
-                if !Path::new(&dir).is_dir() {
-                    return Err(refused(format!("{dir} is not a folder")));
-                }
-                cf_worktrees::git::rev_parse_head(Path::new(&dir)).map_err(|_| {
-                    refused(format!(
-                        "{dir} is not a git repository with a commit; each task gets a copy \
-                         made by git"
-                    ))
-                })?;
+                let dir = Self::project_folder(&dir)?;
                 let project = self.board.project_add(&caller, &dir, name.as_deref())?;
-                self.touched(&project);
+                self.touched_in_the_list(&project);
                 Ok(BoardReply::Project {
-                    project: Board::project_view(&project),
+                    project: Board::project_view(&project, &caller),
+                })
+            }
+            BoardCall::ProjectStart { dir, name, seats } => {
+                let dir = Self::project_folder(&dir)?;
+                for seat in &seats {
+                    self.known_harness(&seat.harness)?;
+                }
+                let passes: Vec<String> =
+                    seats.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
+                let (project, added) =
+                    self.board
+                        .project_start(&caller, &dir, name.as_deref(), &seats, &passes)?;
+                self.touched_in_the_list(&project);
+                // Its Chief's terminal is started now: nothing has been written to it yet,
+                // and a terminal is otherwise started only for something to read.
+                let mut chief_failed = None;
+                if let Some(chief) = added.iter().find(|seat| seat.role == SeatRole::Chief) {
+                    self.start_pane(chief);
+                    chief_failed = self
+                        .slots()
+                        .get(&chief.id)
+                        .filter(|slot| slot.live.is_none())
+                        .map(|slot| {
+                            slot.start_error
+                                .clone()
+                                .unwrap_or_else(|| "its terminal did not come up".to_owned())
+                        });
+                }
+                Ok(BoardReply::ProjectStarted {
+                    project: Board::project_view(&project, &caller),
+                    chief_failed,
                 })
             }
             BoardCall::ProjectList => Ok(BoardReply::Projects {
@@ -361,14 +429,32 @@ impl BoardRuntime {
                     .ledger()
                     .projects()?
                     .iter()
-                    .map(Board::project_view)
+                    .map(|project| Board::project_view(project, &caller))
                     .collect(),
             }),
+            BoardCall::Harnesses => {
+                let mut harnesses: Vec<HarnessView> = self
+                    .harnesses
+                    .values()
+                    .map(|harness| HarnessView {
+                        id: harness.id().to_owned(),
+                        installed: find_program(&self.cfg.env, harness.program()).is_some(),
+                    })
+                    .collect();
+                harnesses.sort_by(|a, b| a.id.cmp(&b.id));
+                Ok(BoardReply::Harnesses { harnesses })
+            }
             other => {
                 let named = project.map(resolved);
                 let project = self.board.project_for(&caller, named.as_deref())?;
+                let in_the_list = matches!(
+                    other,
+                    BoardCall::ProjectRename { .. } | BoardCall::ProjectDescribe { .. }
+                );
                 let reply = self.in_project(&caller, &project, other)?;
-                if !looks {
+                if in_the_list {
+                    self.touched_in_the_list(&project);
+                } else if !looks {
                     self.touched(&project);
                 }
                 Ok(reply)
@@ -399,8 +485,35 @@ impl BoardRuntime {
             })
         };
         match call {
-            BoardCall::ProjectAdd { .. } | BoardCall::ProjectList => {
-                Err(refused("this call is not about one project"))
+            BoardCall::ProjectAdd { .. }
+            | BoardCall::ProjectStart { .. }
+            | BoardCall::ProjectList
+            | BoardCall::Harnesses => Err(refused("this call is not about one project")),
+            BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
+                project: Board::project_view(
+                    &board.project_rename(caller, project, &name)?,
+                    caller,
+                ),
+                was: project.name.clone(),
+            }),
+            BoardCall::ProjectDescribe { description } => Ok(BoardReply::ProjectDescribed {
+                project: Board::project_view(
+                    &board.project_describe(caller, project, &description)?,
+                    caller,
+                ),
+            }),
+            BoardCall::SeatChange {
+                name,
+                harness,
+                model,
+                args,
+            } => {
+                self.known_harness(&harness)?;
+                let seat =
+                    board.seat_change(caller, project, &name, &harness, model.as_deref(), &args)?;
+                Ok(BoardReply::SeatChanged {
+                    seat: self.seat_view(&seat)?,
+                })
             }
             BoardCall::SeatAdd {
                 name,
@@ -409,14 +522,7 @@ impl BoardRuntime {
                 model,
                 args,
             } => {
-                if !self.harnesses.contains_key(harness.as_str()) {
-                    let mut known: Vec<&str> = self.harnesses.keys().copied().collect();
-                    known.sort_unstable();
-                    return Err(refused(format!(
-                        "no harness is named {harness:?}; this host knows: {}",
-                        known.join(", ")
-                    )));
-                }
+                self.known_harness(&harness)?;
                 let pass = format!("s-{}", Uuid::new_v4());
                 let seat = board.seat_add(
                     caller,
@@ -517,7 +623,7 @@ impl BoardRuntime {
                 })
             }
             BoardCall::Show => Ok(BoardReply::Board {
-                board: self.view(project)?,
+                board: self.view(project, caller)?,
             }),
             BoardCall::Say { to, body } => message(board.say(caller, project, &to, &body)?),
             BoardCall::TaskNew {
@@ -1382,7 +1488,7 @@ impl BoardRuntime {
         })
     }
 
-    fn view(&self, project: &Project) -> Result<BoardView, BoardError> {
+    fn view(&self, project: &Project, caller: &Caller) -> Result<BoardView, BoardError> {
         // Read before the board is: the board may then be newer than its number says, which
         // costs one more asking, and never older.
         let change = self.changes.load(std::sync::atomic::Ordering::SeqCst);
@@ -1396,7 +1502,7 @@ impl BoardRuntime {
             tasks.push(self.board.task_view(&task)?);
         }
         Ok(BoardView {
-            project: Board::project_view(project),
+            project: Board::project_view(project, caller),
             seats,
             tasks,
             unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len())

@@ -19,7 +19,7 @@ class FakeHost implements Bridge {
     return () => this.listeners.delete(listener);
   }
   changed(change: number, project = "demo"): void {
-    for (const listener of this.listeners) listener({ event: "boardChanged", project, change });
+    for (const listener of this.listeners) listener({ event: "boardChanged", project, change, listed: false });
   }
   answer(reply: HostResponse): void {
     const answer = this.waiting.shift();
@@ -32,7 +32,7 @@ class FakeHost implements Bridge {
 }
 
 const board = (change: number): BoardView => ({
-  project: { slug: "demo", name: "demo", dir: "/demo" },
+  project: { slug: "demo", name: "demo", dir: "/demo", description: null },
   seats: [],
   tasks: [],
   unreadForYou: 0,

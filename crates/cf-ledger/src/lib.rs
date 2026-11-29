@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -18,7 +18,14 @@ const UPGRADES: &[(i64, &str)] = &[
     (2, NO_TOLD_MARKS),
     (3, SEAT_STOPPED),
     (4, COPY_NAME),
+    (5, PROJECT_DESCRIPTION),
 ];
+
+/// What the person wrote of a project, for themselves: one line under its name in the list.
+/// A project from before has none.
+const PROJECT_DESCRIPTION: &str = "
+ALTER TABLE projects ADD COLUMN description TEXT;
+";
 
 /// Git's own name for a task's copy, by which the copy is found when it was moved. A copy
 /// made before this has none, and is looked for at its folder.
@@ -51,7 +58,8 @@ CREATE TABLE projects (
     slug          TEXT NOT NULL UNIQUE,
     name          TEXT NOT NULL,
     dir           TEXT NOT NULL UNIQUE,
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    description   TEXT
 );
 CREATE TABLE seats (
     id            INTEGER PRIMARY KEY,
@@ -120,9 +128,14 @@ pub enum LedgerError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub id: i64,
+    /// The short name it was added under. It names the project to `cf4`, and its copies'
+    /// and launches' folders: it never changes.
     pub slug: String,
+    /// The name it is shown by, which the person may change.
     pub name: String,
     pub dir: String,
+    /// What the person wrote of it, for themselves. No seat is told it.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +329,7 @@ fn list_text(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
 }
 
-const PROJECT_COLS: &str = "id, slug, name, dir";
+const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
@@ -331,6 +344,7 @@ fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         slug: row.get(1)?,
         name: row.get(2)?,
         dir: row.get(3)?,
+        description: row.get(4)?,
     })
 }
 
@@ -528,7 +542,24 @@ impl Ledger {
             slug: slug.to_owned(),
             name: name.to_owned(),
             dir: dir.to_owned(),
+            description: None,
         })
+    }
+
+    /// Gives a project another name to be shown by. Its short name and its folder stay.
+    pub fn project_rename(&self, id: i64, name: &str) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
+        Ok(())
+    }
+
+    /// Writes down what the person says of a project, or takes it away.
+    pub fn project_describe(&self, id: i64, description: Option<&str>) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE projects SET description = ?2 WHERE id = ?1",
+            params![id, description],
+        )?;
+        Ok(())
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, LedgerError> {
@@ -584,6 +615,22 @@ impl Ledger {
             pass: seat.pass.to_owned(),
             stopped: false,
         })
+    }
+
+    /// What a seat runs on from its next start: its harness, its model and the person's own
+    /// arguments. Its name, its role and its pass stay.
+    pub fn seat_change(
+        &self,
+        id: i64,
+        harness: &str,
+        model: Option<&str>,
+        args: &[String],
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE seats SET harness = ?2, model = ?3, args = ?4 WHERE id = ?1",
+            params![id, harness, model, list_text(args)],
+        )?;
+        Ok(())
     }
 
     /// Writes down that the person stopped a seat, or started it again.
@@ -1110,6 +1157,7 @@ mod tests {
              ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
+             ALTER TABLE projects DROP COLUMN description;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1152,6 +1200,7 @@ mod tests {
             "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
+             ALTER TABLE projects DROP COLUMN description;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1180,6 +1229,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
+             ALTER TABLE projects DROP COLUMN description;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1223,8 +1273,12 @@ mod tests {
         assert_eq!(ledger.copy_of(task.id).unwrap(), Some(record.clone()));
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE task_copies DROP COLUMN git_name; PRAGMA user_version = 4;")
-            .unwrap();
+        old.execute_batch(
+            "ALTER TABLE task_copies DROP COLUMN git_name;
+             ALTER TABLE projects DROP COLUMN description;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
         drop(old);
 
         // It opens, the copy is there as before, and git's name for it is not known.
@@ -1238,6 +1292,92 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_fifth_layout_gets_projects_with_no_description() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        ledger.project_describe(project.id, Some("for the demo")).unwrap();
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE projects DROP COLUMN description; PRAGMA user_version = 5;")
+            .unwrap();
+        drop(old);
+
+        // It opens, the project is there as before, and it has no description.
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(
+            ledger.project(project.id).unwrap(),
+            Some(Project { description: None, ..project })
+        );
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_project_keeps_its_short_name_and_folder_when_it_is_renamed_and_described() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        assert_eq!(project.description, None);
+
+        ledger.project_rename(project.id, "The demo").unwrap();
+        ledger.project_describe(project.id, Some("what it is for")).unwrap();
+        let now = ledger.project(project.id).unwrap().unwrap();
+        assert_eq!(
+            now,
+            Project {
+                name: "The demo".to_owned(),
+                description: Some("what it is for".to_owned()),
+                ..project.clone()
+            }
+        );
+        // Found by its short name as before, and listed with what it has now.
+        assert_eq!(ledger.project_by_slug("demo").unwrap(), Some(now.clone()));
+        assert_eq!(ledger.projects().unwrap(), vec![now]);
+
+        // No description takes it away.
+        ledger.project_describe(project.id, None).unwrap();
+        assert_eq!(ledger.project(project.id).unwrap().unwrap().description, None);
+    }
+
+    #[test]
+    fn a_seat_that_is_changed_keeps_its_name_its_role_and_its_pass() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let seat = ledger
+            .seat_add(
+                &NewSeat {
+                    project_id: project.id,
+                    name: "w1",
+                    role: SeatRole::Worker,
+                    harness: "codex",
+                    model: Some("small"),
+                    args: &["-a".to_owned(), "never".to_owned()],
+                    pass: "s-1",
+                },
+                1,
+            )
+            .unwrap();
+        ledger
+            .seat_change(seat.id, "claude", None, &["--permission-mode".to_owned(), "x y".to_owned()])
+            .unwrap();
+        assert_eq!(
+            ledger.seat(seat.id).unwrap(),
+            Some(Seat {
+                harness: "claude".to_owned(),
+                model: None,
+                args: vec!["--permission-mode".to_owned(), "x y".to_owned()],
+                ..seat
+            })
+        );
     }
 
     #[test]

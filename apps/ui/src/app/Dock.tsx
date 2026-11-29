@@ -124,7 +124,7 @@ export function Dock({
             onChanged={onChanged}
           />
         ))}
-        {cards.length === 0 ? <p className="stage-empty">This project has no Chief of Staff yet. Add one with: cf4 seat add chief --role chief --harness …</p> : null}
+        {cards.length === 0 ? <p className="stage-empty">This project has no Chief of Staff yet. Add one in Project settings.</p> : null}
       </section>
     </aside>
   );

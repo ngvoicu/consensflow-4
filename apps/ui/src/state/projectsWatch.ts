@@ -1,9 +1,9 @@
 // The projects on the host, kept as the host has them.
 //
-// The host announces each change of a board with the project it is a change of. A project
-// added while the window is open is first heard of that way: a board the window does not
-// list. So the window asks for the list once, and again whenever such a board is announced;
-// never twice at once.
+// The host announces each change of a board with the project it is a change of, and says
+// when the list of projects changed with it: a project added, renamed or described. So the
+// window asks for the list once, and again whenever the host says so, or a board is
+// announced that it does not list; never twice at once.
 
 import type { HostEvent } from "../bindings/HostEvent";
 import type { ProjectView } from "../bindings/ProjectView";
@@ -57,7 +57,9 @@ export class ProjectsWatch {
     if (this.asking) {
       // What comes back may be older than this.
       this.askAgain = true;
-    } else if (this.known !== null && !this.known.has(event.project)) {
+    } else if (event.listed || (this.known !== null && !this.known.has(event.project))) {
+      // The host says the list changed (a project added, renamed or described); or the
+      // board is one the window does not list, which a host that says nothing shows too.
       void this.ask();
     }
   }

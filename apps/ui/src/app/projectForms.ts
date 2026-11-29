@@ -1,0 +1,77 @@
+// What the project dialogs and the project's menu work out for themselves. The rules are
+// the board's: a name that is refused is refused there, and said where it was typed.
+
+import type { SeatSpec } from "../bindings/SeatSpec";
+import type { SeatView } from "../bindings/SeatView";
+
+/** The most a project's name and description hold; the board refuses more. */
+export const NAME_MOST = 100;
+export const DESCRIPTION_MOST = 200;
+
+/**
+ * The person's own arguments for a harness, one on each line: a line is one argument as it
+ * is written, spaces and quotes and all. Empty lines are no arguments.
+ */
+export function argsFromLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.replace(/\r$/, ""))
+    .filter((line) => line.trim() !== "");
+}
+
+export function linesFromArgs(args: string[]): string {
+  return args.join("\n");
+}
+
+/** The name a project gets when none is given: its folder's own. */
+export function nameFromFolder(dir: string): string {
+  const parts = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts.at(-1) ?? "";
+}
+
+/** The room a menu keeps between itself and the window's edge. */
+const EDGE = 8;
+
+/** Where a menu of `size` asked for at `at` is put, to be whole inside a window of `room`. */
+export function placedWithin(at: number, size: number, room: number): number {
+  return Math.max(EDGE, Math.min(at, room - size - EDGE));
+}
+
+/** A seat's fields as a dialog holds them. */
+export interface SeatDraft {
+  name: string;
+  harness: string;
+  model: string;
+  /** Arguments, one on each line. */
+  args: string;
+}
+
+export function draftOf(seat: SeatView): SeatDraft {
+  return { name: seat.name, harness: seat.harness, model: seat.model ?? "", args: linesFromArgs(seat.args) };
+}
+
+export function specOf(draft: SeatDraft, role: SeatSpec["role"]): SeatSpec {
+  return { name: draft.name.trim(), role, harness: draft.harness, model: draft.model.trim() === "" ? null : draft.model.trim(), args: argsFromLines(draft.args) };
+}
+
+/** Whether the menu key was pressed: the context-menu key, or Shift+F10 where there is none. */
+export function isMenuKey(event: { key: string; shiftKey: boolean }): boolean {
+  return event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
+}
+
+/** The item a menu's arrow keys go to from `at` among `count`; `null` for any other key. */
+export function menuItemAfter(key: string, at: number, count: number): number | null {
+  const last = count - 1;
+  switch (key) {
+    case "ArrowDown":
+      return at >= last ? 0 : at + 1;
+    case "ArrowUp":
+      return at <= 0 ? last : at - 1;
+    case "Home":
+      return 0;
+    case "End":
+      return last;
+    default:
+      return null;
+  }
+}

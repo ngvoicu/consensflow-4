@@ -459,8 +459,8 @@ async fn handle_client(
                     Err(broadcast::error::RecvError::Lagged(_)) => board.all_changed(),
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
-                for (project, change) in changed {
-                    let ev = HostEvent::BoardChanged { project, change };
+                for (project, change, listed) in changed {
+                    let ev = HostEvent::BoardChanged { project, change, listed };
                     if out.send(WireFrame::Event { ev }).await.is_err() {
                         return;
                     }

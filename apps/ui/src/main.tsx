@@ -2,7 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./app/App";
 import { ShellLink } from "./host/link";
-import { insideTheShell, tauriShell } from "./host/tauriShell";
+import { chooseFolder, insideTheShell, tauriShell } from "./host/tauriShell";
 import "./styles.css";
 
 async function start(): Promise<void> {
@@ -16,7 +16,7 @@ async function start(): Promise<void> {
   if (insideTheShell()) {
     createRoot(root).render(
       <StrictMode>
-        <App link={new ShellLink(tauriShell)} />
+        <App link={new ShellLink(tauriShell)} chooseFolder={chooseFolder} />
       </StrictMode>,
     );
     return;

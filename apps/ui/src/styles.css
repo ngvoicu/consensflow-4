@@ -262,6 +262,36 @@ button:disabled { opacity: .45; cursor: default; }
   cursor: pointer;
 }
 .project-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* What the person wrote under a project's name, quieter than the name, whole: on as many rows
+   as it takes, a word too long for the list broken where it must be rather than widening it. */
+.project-description { overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
+.project-name + .project-description { margin-top: -3px; }
+/* A project's menu, opened where it was asked for and over whatever the page draws: it sits
+   outside the list, which would clip it. */
+.project-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 168px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-raised);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.project-menu button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.project-menu button:hover, .project-menu button:focus-visible { background: var(--panel); }
+.project-menu button:focus-visible { outline-offset: -2px; }
 .projects-empty { color: var(--muted); padding: 6px 9px; overflow-wrap: anywhere; }
 .projects-empty code, .board-empty code { font: 12px var(--mono); color: var(--text); }
 
@@ -997,6 +1027,29 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 .dialog-form textarea { resize: vertical; }
 .dialog-form .strips { margin: 0; }
 .dialog-help { margin: 0; font-size: 12px; color: var(--muted); }
+/* A project's folder: the field, and the button that asks the system for one. */
+.folder-pick { display: flex; gap: 8px; }
+.folder-pick input { flex: 1; min-width: 0; }
+.dialog-form input[name="directory"] { font: 12px var(--mono); }
+/* A section of a project's settings, and of a new project: each a group of its own. */
+.chief-pick, .project-section { display: grid; gap: 12px; min-width: 0; margin: 0; border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px 12px; }
+.chief-pick legend, .project-section legend, .staff-add legend { padding: 0 6px; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
+.staff { width: 100%; border-collapse: collapse; font-size: 13px; }
+.staff th { text-align: left; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); padding: 4px 8px 6px; }
+.staff td { padding: 10px 10px; border-top: 1px solid var(--line-soft); vertical-align: middle; }
+.staff .member-name { font: 600 13px var(--mono); }
+.staff .member-meta { color: var(--muted); font: 11px/1.6 var(--mono); }
+.staff .member-args { overflow-wrap: anywhere; }
+.staff td:last-child { text-align: right; }
+/* A seat's form, where it was opened: lit violet, as what the person is about to add or change. */
+.staff-add { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 0; border: 1px solid rgba(167, 139, 250, .45); border-radius: 8px; padding: 10px 12px 12px; background: rgba(124, 58, 237, .05); }
+.staff-add legend, .staff-add-title { color: var(--violet); }
+.staff-add-title { flex-basis: 100%; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
+.staff-add label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
+.staff-add .seat-args, .chief-pick .seat-args { flex-basis: 100%; }
+.staff-add textarea, .chief-pick textarea { font: 12px/1.5 var(--mono); }
+.staff-tools { display: flex; gap: 8px; }
+.dialog-note[role="status"] { color: var(--ok); }
 .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
 /* What the board refused, said under what the person typed. */
 .dialog-refusal { margin: 0; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }

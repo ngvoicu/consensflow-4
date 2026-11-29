@@ -185,5 +185,9 @@ pub enum HostEvent {
         project: String,
         #[ts(type = "number")]
         change: u64,
+        /// The list of projects changed with it: a project was added, renamed or described.
+        /// A client that shows the list asks for it again.
+        #[serde(default)]
+        listed: bool,
     },
 }

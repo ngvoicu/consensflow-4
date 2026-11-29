@@ -6,6 +6,7 @@ use std::sync::Arc;
 use cf_base::time::Clock;
 use cf_ledger::{Ledger, LedgerError, Message, NewMessage, NewSeat, Party, Project, Seat, Task};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
+use cf_proto::board::SeatSpec;
 use cf_proto::{
     MessageKind, MessageView, ProjectView, SeatRole, TaskState, TaskView, WorktreeRecord,
 };
@@ -60,6 +61,10 @@ pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
 }
+
+/// The most characters in a project's name, and in what the person writes of it.
+const NAME_MOST: usize = 100;
+const DESCRIPTION_MOST: usize = 200;
 
 fn refused<T>(why: impl Into<String>) -> Result<T, BoardError> {
     Err(BoardError::Refused(why.into()))
@@ -230,6 +235,121 @@ impl Board {
             n += 1;
         }
         Ok(self.ledger.project_add(&slug, &name, dir, self.now())?)
+    }
+
+    /// Adds a project with its staff, all of it or nothing. `dir` is the project's folder as
+    /// the host resolved it; `passes` are the fresh passes the host made, one for each seat.
+    pub fn project_start(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+        seats: &[SeatSpec],
+        passes: &[String],
+    ) -> Result<(Project, Vec<Seat>), BoardError> {
+        Self::person_only(caller, "start a project")?;
+        self.ledger.atomic(|| {
+            if let Some(there) = self
+                .ledger
+                .projects()?
+                .into_iter()
+                .find(|project| project.dir == dir)
+            {
+                return refused(format!(
+                    "{dir} is a project already: {}; its staff is changed in its settings",
+                    there.name
+                ));
+            }
+            let project = self.project_add(caller, dir, name)?;
+            let mut added = Vec::with_capacity(seats.len());
+            for (seat, pass) in seats.iter().zip(passes) {
+                added.push(self.seat_add(
+                    caller,
+                    &project,
+                    &seat.name,
+                    seat.role,
+                    &seat.harness,
+                    seat.model.as_deref(),
+                    &seat.args,
+                    pass,
+                )?);
+            }
+            Ok((project, added))
+        })
+    }
+
+    /// Gives a project another name to be shown by: some text on one line, at most 100
+    /// characters. Its short name and its folder stay, so it is found as before.
+    pub fn project_rename(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+    ) -> Result<Project, BoardError> {
+        Self::person_only(caller, "rename a project")?;
+        let name = name.trim();
+        if name.is_empty() {
+            return refused("a project's name is some text");
+        }
+        if name.contains(['\n', '\r']) {
+            return refused("a project's name is one line");
+        }
+        if name.chars().count() > NAME_MOST {
+            return refused(format!("a project's name is at most {NAME_MOST} characters"));
+        }
+        self.ledger.project_rename(project.id, name)?;
+        self.project_again(project)
+    }
+
+    /// What the person writes of a project, for themselves: one line of at most 200
+    /// characters. Left empty, it is taken away. No seat is told it.
+    pub fn project_describe(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        description: &str,
+    ) -> Result<Project, BoardError> {
+        Self::person_only(caller, "describe a project")?;
+        let description = description.trim();
+        if description.contains(['\n', '\r']) {
+            return refused("a project's description is one line");
+        }
+        if description.chars().count() > DESCRIPTION_MOST {
+            return refused(format!(
+                "a project's description is at most {DESCRIPTION_MOST} characters"
+            ));
+        }
+        self.ledger
+            .project_describe(project.id, (!description.is_empty()).then_some(description))?;
+        self.project_again(project)
+    }
+
+    fn project_again(&self, project: &Project) -> Result<Project, BoardError> {
+        self.ledger
+            .project(project.id)?
+            .ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
+    }
+
+    /// What a seat runs on from its next start. Who it is stays: its name, its role, its
+    /// pass, and what it holds.
+    pub fn seat_change(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        harness: &str,
+        model: Option<&str>,
+        args: &[String],
+    ) -> Result<Seat, BoardError> {
+        Self::person_only(caller, "change a seat")?;
+        let seat = self
+            .ledger
+            .seat_by_name(project.id, name)?
+            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))?;
+        self.ledger.seat_change(seat.id, harness, model, args)?;
+        self.ledger
+            .seat(seat.id)?
+            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))
     }
 
     /// Adds a seat. `pass` is the fresh pass the host made for it.
@@ -914,11 +1034,17 @@ impl Board {
         })
     }
 
-    pub fn project_view(project: &Project) -> ProjectView {
+    /// A project as it is shown to `caller`. What the person wrote of it is the person's
+    /// alone: no seat is told it.
+    pub fn project_view(project: &Project, caller: &Caller) -> ProjectView {
         ProjectView {
             slug: project.slug.clone(),
             name: project.name.clone(),
             dir: project.dir.clone(),
+            description: match caller {
+                Caller::Person => project.description.clone(),
+                Caller::Seat(_) => None,
+            },
         }
     }
 
@@ -1017,6 +1143,153 @@ mod tests {
         demo.board
             .assigned(&demo.chief, &task, &seat, &copy_for(&task))
             .unwrap()
+    }
+
+    #[test]
+    fn a_project_is_renamed_and_described_by_the_person_alone_and_keeps_its_short_name() {
+        let demo = demo();
+        let you = Caller::Person;
+        let renamed = demo.board.project_rename(&you, &demo.project, "  The demo  ").unwrap();
+        assert_eq!(renamed.name, "The demo");
+        // Its short name and its folder are what they were, and it is found by them as before.
+        assert_eq!((renamed.slug.as_str(), renamed.dir.as_str()), ("demo", "/work/demo"));
+        assert_eq!(demo.board.project_for(&you, Some("demo")).unwrap(), renamed);
+        assert_eq!(demo.board.project_for(&you, Some("/work/demo/src")).unwrap(), renamed);
+
+        let described = demo
+            .board
+            .project_describe(&you, &renamed, " what it is for ")
+            .unwrap();
+        assert_eq!(described.description.as_deref(), Some("what it is for"));
+        // Left empty, it is taken away.
+        let bare = demo.board.project_describe(&you, &described, "   ").unwrap();
+        assert_eq!(bare.description, None);
+
+        // A name is some text on one line, at most 100 characters; a description one line of
+        // at most 200.
+        for name in ["", "   ", "two\nlines", &"n".repeat(101)] {
+            let refused = demo.board.project_rename(&you, &demo.project, name);
+            assert!(matches!(refused, Err(BoardError::Refused(_))), "{name:?}: {refused:?}");
+        }
+        assert!(demo.board.project_rename(&you, &demo.project, &"n".repeat(100)).is_ok());
+        for text in ["two\nlines", &"d".repeat(201)] {
+            let refused = demo.board.project_describe(&you, &demo.project, text);
+            assert!(matches!(refused, Err(BoardError::Refused(_))), "{text:?}: {refused:?}");
+        }
+        assert!(demo.board.project_describe(&you, &demo.project, &"d".repeat(200)).is_ok());
+
+        // Neither is a seat's to do.
+        for seat in [&demo.chief, &demo.worker] {
+            assert!(matches!(
+                demo.board.project_rename(seat, &demo.project, "Theirs"),
+                Err(BoardError::NotAllowed(_))
+            ));
+            assert!(matches!(
+                demo.board.project_describe(seat, &demo.project, "theirs"),
+                Err(BoardError::NotAllowed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn no_seat_is_told_what_the_person_wrote_of_a_project() {
+        let demo = demo();
+        let you = Caller::Person;
+        let project = demo.board.project_describe(&you, &demo.project, "for me alone").unwrap();
+        assert_eq!(
+            Board::project_view(&project, &you).description.as_deref(),
+            Some("for me alone")
+        );
+        for seat in [&demo.chief, &demo.worker] {
+            let shown = Board::project_view(&project, seat);
+            assert_eq!(shown.description, None);
+            assert_eq!((shown.slug.as_str(), shown.name.as_str()), ("demo", "demo"));
+        }
+    }
+
+    #[test]
+    fn a_seat_is_changed_by_the_person_alone_and_keeps_who_it_is() {
+        let demo = demo();
+        let you = Caller::Person;
+        let before = seat_of(&demo.worker).clone();
+        let args = vec!["--thinking".to_owned(), "low and slow".to_owned()];
+        let after = demo
+            .board
+            .seat_change(&you, &demo.project, "w1", "codex", Some("small"), &args)
+            .unwrap();
+        assert_eq!(
+            after,
+            Seat {
+                harness: "codex".to_owned(),
+                model: Some("small".to_owned()),
+                args,
+                ..before
+            }
+        );
+        // Its pass is the one it had: a terminal that runs is still its seat's.
+        assert_eq!(demo.board.caller(Some("pass-w1")).unwrap(), Caller::Seat(after));
+
+        assert!(matches!(
+            demo.board.seat_change(&demo.chief, &demo.project, "w1", "pi", None, &[]),
+            Err(BoardError::NotAllowed(_))
+        ));
+        assert!(matches!(
+            demo.board.seat_change(&you, &demo.project, "nobody", "pi", None, &[]),
+            Err(BoardError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_project_is_started_with_its_staff_or_not_at_all() {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let seat = |name: &str, role: SeatRole| SeatSpec {
+            name: name.to_owned(),
+            role,
+            harness: "pi".to_owned(),
+            model: None,
+            args: Vec::new(),
+        };
+        let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
+
+        // A seat that cannot be added takes the whole project with it.
+        let bad = [seat("chief", SeatRole::Chief), seat("Not Plain", SeatRole::Worker)];
+        assert!(matches!(
+            board.project_start(&you, "/work/demo", None, &bad, &passes(2)),
+            Err(BoardError::Refused(_))
+        ));
+        let two_chiefs = [seat("chief", SeatRole::Chief), seat("other", SeatRole::Chief)];
+        assert!(board.project_start(&you, "/work/demo", None, &two_chiefs, &passes(2)).is_err());
+        let twice = [seat("w1", SeatRole::Worker), seat("w1", SeatRole::Worker)];
+        assert!(board.project_start(&you, "/work/demo", None, &twice, &passes(2)).is_err());
+        assert!(board.ledger().projects().unwrap().is_empty());
+
+        // All of it, in the order given.
+        let staff = [seat("chief", SeatRole::Chief), seat("w1", SeatRole::Worker), seat("w2", SeatRole::Worker)];
+        let (project, seats) = board
+            .project_start(&you, "/work/demo", Some("The demo"), &staff, &passes(3))
+            .unwrap();
+        assert_eq!((project.slug.as_str(), project.name.as_str()), ("the-demo", "The demo"));
+        assert_eq!(
+            seats.iter().map(|seat| (seat.name.as_str(), seat.role)).collect::<Vec<_>>(),
+            [("chief", SeatRole::Chief), ("w1", SeatRole::Worker), ("w2", SeatRole::Worker)]
+        );
+        assert_eq!(board.ledger().seats(project.id).unwrap(), seats);
+        assert_eq!(board.caller(Some("pass-1")).unwrap(), Caller::Seat(seats[1].clone()));
+
+        // A folder that is a project already is not started again, and nothing is added to it.
+        let more = [seat("w3", SeatRole::Worker)];
+        assert!(matches!(
+            board.project_start(&you, "/work/demo", None, &more, &passes(1)),
+            Err(BoardError::Refused(_))
+        ));
+        assert_eq!(board.ledger().seats(project.id).unwrap().len(), 3);
+
+        // The person's alone.
+        assert!(matches!(
+            board.project_start(&Caller::Seat(seats[0].clone()), "/work/other", None, &more, &passes(1)),
+            Err(BoardError::NotAllowed(_))
+        ));
     }
 
     #[test]

@@ -27,9 +27,7 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
     <>
       <ForYou board={board} actions={actions} />
       {board.seats.length === 0 ? (
-        <p className="board-empty">
-          No seats yet. Add one with: <code>cf4 seat add</code>
-        </p>
+        <p className="board-empty">No seats yet. Add them in Project settings.</p>
       ) : (
         <Kanban bridge={bridge} board={board} actions={actions} />
       )}

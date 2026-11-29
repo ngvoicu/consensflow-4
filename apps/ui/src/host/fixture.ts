@@ -15,7 +15,7 @@ import type { Link, LinkState } from "./link";
 const RECORDINGS: Record<string, string> = { "pane-chief": claudeUrl, "pane-w1": codexUrl, "pane-w2": piUrl };
 
 const BOARD: BoardView = {
-  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry" },
+  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app" },
   change: 1,
   unreadForYou: 1,
   seats: [
@@ -75,7 +75,7 @@ class FixtureLink implements Link {
       case "board":
         switch (request.call.call) {
           case "projectList":
-            return { kind: "board", reply: { reply: "projects", projects: [BOARD.project, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger" }] } };
+            return { kind: "board", reply: { reply: "projects", projects: [BOARD.project, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null }] } };
           case "show":
             return { kind: "board", reply: { reply: "board", board: BOARD } };
           case "taskDiff":

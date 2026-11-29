@@ -231,14 +231,57 @@ pub fn reply(reply: &BoardReply) -> String {
         BoardReply::Projects { projects } if projects.is_empty() => {
             "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
         }
+        // The short name first: it is what `--project` takes.
         BoardReply::Projects { projects } => projects.iter().fold(String::new(), |mut out, p| {
-            let _ = writeln!(out, "{}  {}  {}", p.slug, p.name, p.dir);
+            let _ = write!(out, "{}  {}  {}", p.slug, p.name, p.dir);
+            if let Some(description) = &p.description {
+                let _ = write!(out, "  {description}");
+            }
+            out.push('\n');
             out
         }),
         BoardReply::Project { project } => {
             format!("Project {} ({}) is at {}\n", project.name, project.slug, project.dir)
         }
+        BoardReply::ProjectRenamed { project, was } if *was == project.name => {
+            format!("{} keeps its name.\n", project.name)
+        }
+        BoardReply::ProjectRenamed { project, was } => format!(
+            "{was} is now {}. Its short name for cf4 stays {}.\n",
+            project.name, project.slug
+        ),
+        BoardReply::ProjectDescribed { project } => match &project.description {
+            Some(_) => format!("The description of {} is saved.\n", project.name),
+            None => format!("{} has no description.\n", project.name),
+        },
+        BoardReply::ProjectStarted {
+            project,
+            chief_failed: None,
+        } => format!("Project {} ({}) is started at {}\n", project.name, project.slug, project.dir),
+        BoardReply::ProjectStarted {
+            project,
+            chief_failed: Some(why),
+        } => format!(
+            "Project {} ({}) is added at {}, and its Chief could not be started: {why}\n",
+            project.name, project.slug, project.dir
+        ),
+        BoardReply::Harnesses { harnesses } => harnesses.iter().fold(String::new(), |mut out, h| {
+            let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
+            out
+        }),
         BoardReply::Seat { seat } => format!("Seat {} ({}) is on the board.\n", seat.name, seat.harness),
+        BoardReply::SeatChanged { seat } => {
+            let on = match &seat.model {
+                Some(model) => format!("{} ({model})", seat.harness),
+                None => seat.harness.clone(),
+            };
+            let still = if seat.running {
+                " The terminal it has now goes on as it was started."
+            } else {
+                ""
+            };
+            format!("{} runs on {on} from its next start.{still}\n", seat.name)
+        }
         BoardReply::SeatStopped {
             seat,
             all_ended: true,
@@ -541,6 +584,7 @@ mod tests {
                 slug: "demo".to_owned(),
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),
+                description: None,
             },
             seats: vec![
                 seat("chief", SeatRole::Chief, None),
