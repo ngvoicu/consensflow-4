@@ -52,7 +52,8 @@ impl Harness for Agy {
             // Starting, `agy` asks to sign in for a moment before it reports idle.
             status: StatusSource { settle_ms: 500 },
             briefed: false,
-            // `agy` sends the agent's last reply with its own report that the turn ended.
+            // `agy` sends the first line of the agent's last reply with its own report that
+            // the turn ended (seen: a reply of five lines, and its first in the report).
             // (Its hook for the end of a turn is handed a transcript's path and no reply.)
             last_reply: Some(LastReply::WithReport),
         }

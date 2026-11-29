@@ -72,6 +72,9 @@ pub enum Trouble<'a> {
     Silent {
         said_then: Option<&'a str>,
         said_after: Option<&'a str>,
+        /// What its harness hands over is the first line of what the agent said, and no
+        /// more: the note says so, and does not pass a line off as the whole reply.
+        first_line: bool,
     },
     /// What was written to it did not get to it, and the board has stopped trying: what the
     /// board saw, and how it gave up, which says what would get it going again.
@@ -1218,10 +1221,21 @@ impl Board {
     /// harness hands that over: its last reply, whole. It is kept with the task, and goes
     /// to whoever decides on it, in the worker's own words, if the worker stays silent.
     pub fn turn_ended_saying(&self, seat_id: i64, said: Option<&str>) -> Result<bool, BoardError> {
+        self.turn_ended_with(seat_id, said, false)
+    }
+
+    /// As [`Board::turn_ended_saying`], for a harness that hands over the first line of
+    /// what the agent said and no more (its own report of the turn's end carries one line).
+    /// Both turns of a round end in the same terminal, so what holds for one holds for both.
+    pub fn turn_ended_saying_its_first_line(&self, seat_id: i64, line: Option<&str>) -> Result<bool, BoardError> {
+        self.turn_ended_with(seat_id, line, true)
+    }
+
+    fn turn_ended_with(&self, seat_id: i64, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
         let said = said.and_then(text::said_clean);
         // One change: kept whole, or not at all.
         self.ledger
-            .atomic(|| self.turn_ended_as_one(seat_id, said.as_deref()))
+            .atomic(|| self.turn_ended_as_one(seat_id, said.as_deref(), first_line))
     }
 
     /// Whether the end of a turn of this seat's would have the board write something: a
@@ -1295,7 +1309,7 @@ impl Board {
             .filter(|task| task.state == TaskState::Working))
     }
 
-    fn turn_ended_as_one(&self, seat_id: i64, said: Option<&str>) -> Result<bool, BoardError> {
+    fn turn_ended_as_one(&self, seat_id: i64, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
         let Some(seat) = self.ledger.seat(seat_id)? else {
             return Ok(false);
         };
@@ -1317,6 +1331,7 @@ impl Board {
             let trouble = Trouble::Silent {
                 said_then: task.said.as_deref(),
                 said_after: said,
+                first_line,
             };
             return self.tell_of_task(&seat, &task, &trouble);
         }
@@ -1910,6 +1925,62 @@ mod tests {
         assert!(body.contains("(cut: "), "{body}");
         // What was nothing but control characters is nothing said.
         assert_eq!(body.matches("After its reminder").count(), 0, "{body}");
+    }
+
+    #[test]
+    fn a_first_line_is_not_passed_off_as_the_whole_of_what_a_worker_said() {
+        // A harness whose report of a turn's end carries the first line of the reply.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        demo.board.turn_ended_saying_its_first_line(worker, Some("I read the task.")).unwrap();
+        read(&demo, &demo.worker);
+        demo.board.turn_ended_saying_its_first_line(worker, Some("I read the reminder.")).unwrap();
+        let body = read(&demo, &demo.chief)[0].body.clone();
+        assert!(body.contains("The first line of what it said as its turn ended, which is as much as its harness hands over"), "{body}");
+        assert!(body.contains("\n> I read the task.\n") && body.contains("\n> I read the reminder.\n"), "{body}");
+        assert!(body.contains("After its reminder, the first line:"), "{body}");
+        // The whole of it, where a harness hands that over, is said as before.
+        let demo = self::demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        demo.board.turn_ended_saying(worker, Some("I read the task.")).unwrap();
+        read(&demo, &demo.worker);
+        demo.board.turn_ended(worker).unwrap();
+        let body = read(&demo, &demo.chief)[0].body.clone();
+        assert!(body.contains("What it said as its turn ended, in its own words as its harness gave them"), "{body}");
+        assert!(!body.contains("first line"), "{body}");
+    }
+
+    #[test]
+    fn words_that_came_in_already_cut_are_said_to_be_cut_with_no_number_made_up() {
+        // A harness's report keeps so much of its line and ends it in "…": how long the
+        // reply was is not known here, and the note does not say a number that is not so.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        let came_cut = format!("{}…", "w".repeat(1024));
+        demo.board.turn_ended_saying(worker, Some(&came_cut)).unwrap();
+        read(&demo, &demo.worker);
+        // A short one that ends in "…" is passed on as it came.
+        demo.board.turn_ended_saying(worker, Some("And then…")).unwrap();
+        let body = read(&demo, &demo.chief)[0].body.clone();
+        assert!(body.contains("\n> … (cut)\n"), "{body}");
+        assert!(!body.contains("characters in all"), "{body}");
+        assert!(body.contains("\n> And then…\n"), "{body}");
+        // One that came whole and is cut here says how long it was.
+        let demo = self::demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        demo.board.turn_ended_saying(worker, Some(&"w".repeat(3000))).unwrap();
+        read(&demo, &demo.worker);
+        demo.board.turn_ended(worker).unwrap();
+        let body = read(&demo, &demo.chief)[0].body.clone();
+        assert!(body.contains("… (cut: 3000 characters in all)"), "{body}");
     }
 
     #[test]

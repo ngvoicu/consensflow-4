@@ -200,7 +200,7 @@ impl Line {
                 return Err(format!(
                     "{name} stands after the text began: is it an option, or a word of the \
                      text? An option goes before the text: cf4 {name} … {written} …. Text \
-                     that holds {name} goes in quotes, or after --: cf4 {written} -- <text>"
+                     that holds {name} goes after --: cf4 {written} -- <text>"
                 ));
             }
             // A switch takes no value. One written with one is most likely the beginning of
@@ -244,7 +244,7 @@ impl Line {
             } else {
                 return Err(format!(
                     "{name} is not an option of cf4 {written}. If it is a word of the text, \
-                     put the text in quotes, or after --: cf4 {written} -- <text>"
+                     put the text after --: cf4 {written} -- <text>"
                 ));
             };
             if text_began {
@@ -256,8 +256,8 @@ impl Line {
         if let Some((option, _)) = in_text.filter(|(_, words)| line.words.len() > *words) {
             return Err(format!(
                 "{option} stands inside the text: is it an option, or a word of the text? \
-                 Write the option before the text or after it; put text that holds \
-                 {option} in quotes, or after --"
+                 Write the option before the text or after it; text that holds {option} \
+                 goes after --: cf4 {written} -- <text>"
             ));
         }
         Ok(line)

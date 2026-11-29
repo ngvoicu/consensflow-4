@@ -11,6 +11,7 @@ import { FoldButton, Problem } from "./parts";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
 import { isMenuKey } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
+import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { TaskDrawer } from "./TaskDrawer";
 
 /**
@@ -30,7 +31,6 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const [reveal, setReveal] = useState<{ seat: string; n: number } | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<
-    | { kind: "inbox" }
     | { kind: "new" }
     | { kind: "stack"; title: string; tasks: string[] }
     | { kind: "newProject" }
@@ -45,6 +45,17 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const [folds, setFolds] = useState<Folds>(keptFolds);
   const [share, setShare] = useState<number | null>(() => keptShare(kept(SHARE)));
   const [resizing, setResizing] = useState(false);
+  // The person's inbox is read once, where its answer is never dropped, and shown as read.
+  const [inboxShown, setInboxShown] = useState<InboxShown>(null);
+  const refreshNow = useRef(refresh);
+  refreshNow.current = refresh;
+  const inboxRead = useRef<InboxRead | null>(null);
+  inboxRead.current ??= new InboxRead({ bridge: link, onShown: setInboxShown, onRead: () => refreshNow.current() });
+  const openInbox = () => {
+    if (board) {
+      inboxRead.current?.open(board.project.slug);
+    }
+  };
   const main = useRef<HTMLElement>(null);
   const boardBox = useRef<HTMLElement>(null);
 
@@ -190,7 +201,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
         </div>
         {note ? <span className="bar-note">{note}</span> : null}
         <span className="spacer" />
-        <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={() => setDialog({ kind: "inbox" })}>
+        <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={openInbox}>
           Inbox{waiting > 0 ? ` (${waiting})` : ""}
         </button>
         <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "new" })}>
@@ -289,7 +300,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
                 onHideTerminal: hideTerminal,
                 onOpenTask: (one) => setOpenTask(one.id),
                 onOpenStack: (title, tasks) => setDialog({ kind: "stack", title, tasks: tasks.map((one) => one.id) }),
-                onInbox: () => setDialog({ kind: "inbox" }),
+                onInbox: openInbox,
                 onChanged: refresh,
               }}
             />
@@ -337,7 +348,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
         />
       ) : null}
 
-      {board && dialog?.kind === "inbox" ? <InboxDialog bridge={link} project={board.project.slug} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
+      {inboxShown ? <InboxDialog bridge={link} shown={inboxShown} onClose={() => inboxRead.current?.shut()} onChanged={refresh} /> : null}
       {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
       {board && dialog?.kind === "stack" ? (
         <StackDialog

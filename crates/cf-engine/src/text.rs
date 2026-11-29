@@ -124,7 +124,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
     let TroubleWith { task, worker, .. } = *with;
     let changes = format!("What it changed so far: cf4 task diff {task}.");
     match trouble {
-        Trouble::Silent { said_then, said_after } => {
+        Trouble::Silent { said_then, said_after, first_line } => {
             let head = format!(
                 "Worker {worker} ended its turn on {task} without reporting a result or \
                  asking a question, after one reminder."
@@ -135,21 +135,42 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             );
             // The same words twice are said once.
             let said_after = said_after.filter(|after| Some(*after) != *said_then);
-            let whose = "in its own words as its harness gave them (not a report, and not \
-                         the board's words)";
+            let not_ours = "(not a report, and not the board's words)";
+            // The whole of what it said, or its first line where that is as much as its
+            // harness hands over: said as it is, and a line is not passed off as the whole.
+            let (then_is, after_alone_is, after_is) = if *first_line {
+                (
+                    format!(
+                        "The first line of what it said as its turn ended, which is as much \
+                         as its harness hands over {not_ours}:"
+                    ),
+                    format!(
+                        "The first line of what it said after its reminder, which is as \
+                         much as its harness hands over {not_ours}:"
+                    ),
+                    "After its reminder, the first line:".to_owned(),
+                )
+            } else {
+                (
+                    format!(
+                        "What it said as its turn ended, in its own words as its harness \
+                         gave them {not_ours}:"
+                    ),
+                    format!(
+                        "What it said after its reminder, in its own words as its harness \
+                         gave them {not_ours}:"
+                    ),
+                    "After its reminder it said:".to_owned(),
+                )
+            };
             match (said_then, said_after) {
                 (None, None) => format!("{head} {tail}"),
-                (Some(then), None) => format!(
-                    "{head}\nWhat it said as its turn ended, {whose}:\n{}\n{tail}",
-                    quoted(then)
-                ),
-                (None, Some(after)) => format!(
-                    "{head}\nWhat it said after its reminder, {whose}:\n{}\n{tail}",
-                    quoted(after)
-                ),
+                (Some(then), None) => format!("{head}\n{then_is}\n{}\n{tail}", quoted(then)),
+                (None, Some(after)) => {
+                    format!("{head}\n{after_alone_is}\n{}\n{tail}", quoted(after))
+                }
                 (Some(then), Some(after)) => format!(
-                    "{head}\nWhat it said as its turn ended, {whose}:\n{}\nAfter its \
-                     reminder it said:\n{}\n{tail}",
+                    "{head}\n{then_is}\n{}\n{after_is}\n{}\n{tail}",
                     quoted(then),
                     quoted(after)
                 ),
@@ -342,7 +363,13 @@ pub fn said_clean(text: &str) -> Option<String> {
         return Some(plain.to_owned());
     }
     let kept: String = plain.chars().take(SAID_MOST).collect();
-    Some(format!("{}\n… (cut: {all} characters in all)", kept.trim_end()))
+    let kept = kept.trim_end();
+    // A text that came in already cut ends in "…" (a harness's report keeps so much of
+    // its line and no more): how long it was is not known, and no number is made up.
+    if plain.ends_with('…') {
+        return Some(format!("{}\n… (cut)", kept.trim_end_matches('…').trim_end()));
+    }
+    Some(format!("{kept}\n… (cut: {all} characters in all)"))
 }
 
 /// Words that are somebody's, set apart from the note they are in: each line marked, so

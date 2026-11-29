@@ -1496,12 +1496,16 @@ fn live_silent_worker_with(
         told
     };
     if words && !with_chief {
-        // In the worker's own words, as its harness handed them over.
-        assert!(told.contains("in its own words"), "{id}: no words of the worker's in: {told}");
+        // In the worker's own words, as its harness handed them over: the whole of what
+        // it said, or its first line.
+        assert!(
+            told.contains("in its own words") || told.contains("The first line of what it said"),
+            "{id}: no words of the worker's in: {told}"
+        );
         assert!(told.contains("\n> "), "{id}: {told}");
     }
     if !words {
-        assert!(!told.contains("in its own words"), "{id}: {told}");
+        assert!(!told.contains("\n> "), "{id}: {told}");
     }
     // Open, and what it did is there to be looked at.
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "{id}\n{board}");
@@ -2721,7 +2725,8 @@ fn what_a_harness_sends_with_its_report_of_the_turns_end_is_what_the_worker_said
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     wait(20, "the person to be told of the silent worker", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("in its own words as its harness gave them"), "{told}");
+    // A report carries one line: said to be the first line, not the whole of the reply.
+    assert!(told.contains("The first line of what it said as its turn ended"), "{told}");
     assert!(told.contains("> I created hello.txt with the word hi."), "{told}");
     assert!(!told.contains("After its reminder"), "{told}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));

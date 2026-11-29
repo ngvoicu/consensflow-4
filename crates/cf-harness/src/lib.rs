@@ -125,7 +125,8 @@ pub struct LaunchSpec {
 pub enum LastReply {
     /// In this file: its text, whole, put there in one move by something this launch added.
     File(PathBuf),
-    /// In the harness's own report that the turn ended, as that report's line of text.
+    /// In the harness's own report that the turn ended, as that report's line of text:
+    /// the first line of what the agent said.
     WithReport,
 }
 

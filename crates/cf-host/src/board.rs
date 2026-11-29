@@ -1553,8 +1553,11 @@ impl BoardRuntime {
                         let _ = self.board.turn_ended(seat_id);
                     }
                     // What the agent said came with this very report: it is this turn's.
+                    // A report carries one line: the first of what was said.
                     Some(LastReply::WithReport) => {
-                        let _ = self.board.turn_ended_saying(seat_id, line.as_deref());
+                        let _ = self
+                            .board
+                            .turn_ended_saying_its_first_line(seat_id, line.as_deref());
                     }
                     // Its harness leaves what the agent said in a file. Looked for only
                     // when the board would write something of this turn's end.

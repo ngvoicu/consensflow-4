@@ -1,39 +1,26 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
+import type { InboxShown } from "../state/inboxRead";
 import { TaskCard } from "./Board";
 import { Dialog } from "./parts";
 import { harnessName } from "./words";
 
-/** What was written to the person on the board. Reading it here reads it, as `cf4 inbox` does. */
-export function InboxDialog({ bridge, project, onClose, onChanged }: { bridge: Bridge; project: string; onClose: () => void; onChanged: () => void }) {
-  const [messages, setMessages] = useState<MessageView[] | null>(null);
+/**
+ * What was written to the person on the board, as it was read (`InboxRead`): reading it
+ * marks it read, as `cf4 inbox` does, so the read is done once, where its answer is never
+ * dropped, and this only shows it.
+ */
+export function InboxDialog({ bridge, shown, onClose, onChanged }: { bridge: Bridge; shown: NonNullable<InboxShown>; onClose: () => void; onChanged: () => void }) {
+  const project = shown.project;
+  const messages = shown.reading ? null : shown.messages;
   const [problem, setProblem] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [sent, setSent] = useState<Record<string, boolean>>({});
-
-  useEffect(() => {
-    let current = true;
-    void ask(bridge, project, { call: "inbox" }).then((answer) => {
-      if (!current) {
-        return;
-      }
-      if (answer.ok && answer.reply.reply === "inbox") {
-        setMessages(answer.reply.messages);
-        onChanged();
-      } else {
-        setProblem(answer.ok ? "the board answered something else" : answer.why);
-      }
-    });
-    return () => {
-      current = false;
-    };
-    // Read once, when the dialog is opened.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridge, project]);
+  const couldNotRead = shown.reading ? null : shown.problem;
 
   const reply = async (message: MessageView) => {
     const body = (answers[message.id] ?? "").trim();
@@ -55,12 +42,12 @@ export function InboxDialog({ bridge, project, onClose, onChanged }: { bridge: B
       <div className="dialog-form">
         <h2 id="inbox-title">Inbox</h2>
         <p className="dialog-help">What was written to you on the board. Opening this reads it, as cf4 inbox does.</p>
-        {messages === null && !problem ? <p className="dialog-note">Reading…</p> : null}
+        {shown.reading ? <p className="dialog-note">Reading…</p> : null}
         {messages?.length === 0 ? <p className="dialog-note">Nothing new for you.</p> : null}
         {messages && messages.length > 0 ? <Messages messages={messages} answers={answers} sent={sent} onType={(id, text) => setAnswers((was) => ({ ...was, [id]: text }))} onAnswer={(message) => void reply(message)} /> : null}
-        {problem ? (
+        {(problem ?? couldNotRead) ? (
           <p className="dialog-refusal" role="alert">
-            {problem}
+            {problem ?? couldNotRead}
           </p>
         ) : null}
         <div className="dialog-actions">
