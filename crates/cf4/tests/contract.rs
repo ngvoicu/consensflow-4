@@ -4468,12 +4468,26 @@ fn a_project_opens_paused_and_one_resume_brings_its_seats_back() {
         assert!(!first.is_empty() && first == again, "{name}: {started}");
     }
 
-    // Closed, its terminals end and it is paused again; no seat is marked stopped by it.
+    // Closed with a worker in the middle of its task: its terminals end and it is paused
+    // again; no seat is marked stopped by it, and nobody is told that a terminal ended in
+    // the middle of a task. It was the person's doing.
+    scene.seat("w3", "worker", &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; cf4 task finish 'went on'"]);
+    scene.cf4(&["task", "new", "Wait too", "--brief", "Wait.", "--to", "w3"]);
+    scene.wait_task("T-3", TaskState::Working);
+    let waiting_for_the_chief = seat_shown(&scene, "chief").unread;
     let closed = scene.cf4(&["project", "close"]);
-    assert!(closed.contains("chief"), "{closed}");
+    assert!(closed.contains("chief") && closed.contains("w3"), "{closed}");
     assert!(scene.cf4(&["board"]).contains("Paused"));
-    let chief = seat_shown(&scene, "chief");
-    assert!(!chief.running && !chief.stopped, "{chief:?}");
+    std::thread::sleep(Duration::from_millis(1500));
+    for name in ["chief", "w3"] {
+        let seat = seat_shown(&scene, name);
+        assert!(!seat.running && !seat.stopped, "{seat:?}");
+    }
+    assert_eq!(seat_shown(&scene, "chief").unread, waiting_for_the_chief, "the Chief was told of a terminal the person closed");
+    assert!(!scene.cf4(&["inbox"]).contains("terminal ended"));
+    // Resumed once more, the worker that was in the middle goes on, and finishes.
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-3", TaskState::Done);
 }
 
 // A merge nobody heard the end of. The board writes down a merge when every check has
