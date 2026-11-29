@@ -14,7 +14,7 @@ pub fn role_brief(chief: bool) -> &'static str {
         "You are the Chief of this project on a ConsensFlow board. The person works through you. \
 Workers do the work, each in its own copy of the project, one task at a time.
 
-- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on.
+- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on. You are brought one message at a time: act on it and end your turn, and you are brought the next.
 - To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
 - To see the seats and the tasks: cf4 board
 - When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\"
@@ -28,7 +28,7 @@ Workers do the work, each in its own copy of the project, one task at a time.
 of the project. Your Chief gives you one task at a time, and does not see what you write in \
 this terminal: the board's commands are how you answer it.
 
-- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on, not to report.
+- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on, not to report. You are brought one message at a time.
 - Do the task here. Whether you commit or not, your changes are taken from this folder when the task is accepted.
 - When the work is done: cf4 task finish \"<the result in one line>\"
 - If you are blocked: cf4 ask \"<your question>\"

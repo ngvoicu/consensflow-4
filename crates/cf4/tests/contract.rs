@@ -2874,8 +2874,10 @@ fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
         "worker",
         &[
             "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
-            // Its next task, in a new terminal.
+            // Its next task, in a new terminal: the task first, then what waited, each in
+            // a turn of its own.
             &format!("cf4 inbox > {}", scene.o("next.txt")),
+            &format!("cf4 inbox >> {}", scene.o("next.txt")),
         ],
     );
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
@@ -2914,9 +2916,12 @@ fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
 
     // With its next task it reads what waited, and gets on.
     scene.cf4(&["task", "new", "Say bye", "--brief", "Write bye.", "--to", "w1"]);
-    wait(20, "it to read what waited", || !scene.out("next.txt").is_empty());
+    wait(20, "it to read its task and what waited", || {
+        let next = scene.out("next.txt");
+        next.contains("One more thing for next time.") && next.contains("Say bye")
+    });
     let next = scene.out("next.txt");
-    assert!(next.contains("One more thing for next time.") && next.contains("Say bye"), "{next}");
+    assert!(next.find("Say bye").unwrap() < next.find("One more thing for next time.").unwrap(), "{next}");
 }
 
 #[test]
@@ -2933,6 +2938,7 @@ fn a_line_written_just_before_an_accept_is_never_marked_read_unread() {
             "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
             &format!("cf4 inbox > {}", scene.o("after.txt")),
             &format!("cf4 inbox > {}", scene.o("next.txt")),
+            &format!("cf4 inbox >> {}", scene.o("next.txt")),
         ],
     );
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
@@ -2954,11 +2960,135 @@ fn a_line_written_just_before_an_accept_is_never_marked_read_unread() {
     }
 }
 
+// One at a time: what waits for a seat is held until it is idle, and brought to it one
+// message at a time, oldest first, each in a turn of its own.
+
+/// A Chief that, each turn, adds what it reads to `chief-turns.txt` under a line that names
+/// the turn; and three workers' worth of results, written while it is busy.
+fn three_things_wait_for_a_busy_chief(scene: &Scene, each_turn: &str) {
+    let turns = scene.o("chief-turns.txt");
+    let step = |n: usize| format!("echo '== turn {n}' >> {turns}; {{ {each_turn}; }} >> {turns}");
+    let steps: Vec<String> = std::iter::once(
+        // Its first turn takes a while: what is written meanwhile waits.
+        format!("echo '== turn 1' >> {turns}; cf4 inbox >> {turns}; sleep 2"),
+    )
+    .chain((2..=6).map(step))
+    .collect();
+    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
+    scene.seat("chief", "chief", &steps);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "the Chief to be at work", || {
+        seat_shown(scene, "chief").status.is_some_and(|status| status.state == cf_proto::ProgramState::Working)
+    });
+}
+
+/// What the Chief read, turn by turn.
+fn turns_of(scene: &Scene) -> Vec<String> {
+    scene
+        .out("chief-turns.txt")
+        .split("== turn ")
+        .skip(1)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order() {
+    let scene = Scene::new(Door::TypedLine);
+    three_things_wait_for_a_busy_chief(&scene, "cf4 inbox");
+    // Three things are written to it while it works: nothing is brought to it meanwhile.
+    for words in ["first result", "second result", "third result"] {
+        scene.cf4(&["say", "chief", words]);
+    }
+    assert_eq!(seat_shown(&scene, "chief").unread, 3);
+    assert_eq!(turns_of(&scene).len(), 1, "nothing is brought to a seat at work");
+
+    wait(30, "the Chief to be brought all three", || seat_shown(&scene, "chief").unread == 0);
+    let turns = turns_of(&scene);
+    assert_eq!(turns.len(), 4, "{turns:#?}");
+    // One message a turn, oldest first, and each time how many more wait.
+    for (turn, words, waits) in [
+        (1, "first result", "2 more wait for you"),
+        (2, "second result", "1 more waits for you"),
+        (3, "third result", ""),
+    ] {
+        let read = &turns[turn];
+        assert!(read.contains(words), "turn {turn}: {read}");
+        assert_eq!(read.matches("note from the person").count(), 1, "turn {turn}: {read}");
+        assert!(read.contains(waits), "turn {turn}: {read}");
+        if waits.is_empty() {
+            assert!(!read.contains("more wait"), "turn {turn}: {read}");
+        }
+    }
+}
+
+#[test]
+fn a_seat_that_reads_twice_in_one_turn_is_brought_nothing_more_for_that_turn() {
+    // An agent that reads until nothing is left would have the lot in one turn.
+    let scene = Scene::new(Door::TypedLine);
+    three_things_wait_for_a_busy_chief(&scene, "cf4 inbox; echo '-- again'; cf4 inbox");
+    for words in ["first result", "second result"] {
+        scene.cf4(&["say", "chief", words]);
+    }
+    wait(30, "the Chief to be brought both", || seat_shown(&scene, "chief").unread == 0);
+    let turns = turns_of(&scene);
+    assert_eq!(turns.len(), 3, "{turns:#?}");
+    let (first, again) = turns[1].split_once("-- again").unwrap();
+    assert!(first.contains("first result") && !first.contains("second result"), "{first}");
+    assert!(
+        again.contains("Nothing more for this turn. 1 more waits for you: end your turn, and you are brought it."),
+        "{again}"
+    );
+    // The one that waited is brought with the next turn, and then nothing waits.
+    let (second, again) = turns[2].split_once("-- again").unwrap();
+    assert!(second.contains("second result"), "{second}");
+    assert!(again.contains("Nothing new."), "{again}");
+}
+
+#[test]
+fn what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited() {
+    let scene = Scene::new(Door::TypedLine);
+    three_things_wait_for_a_busy_chief(&scene, "cf4 inbox");
+    // A worker's result waits; then the person writes.
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; cf4 task finish 'the result of the worker'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["say", "chief", "A word from the person."]);
+    wait(30, "the Chief to be brought both", || seat_shown(&scene, "chief").unread == 0);
+    let turns = turns_of(&scene);
+    assert!(turns[1].contains("A word from the person."), "{turns:#?}");
+    assert!(turns[2].contains("the result of the worker"), "{turns:#?}");
+}
+
+#[test]
+fn a_chief_that_does_not_read_is_told_of_once_however_many_results_wait() {
+    let scene = Scene::new(Door::TypedLine);
+    // It takes each line typed to it and runs a turn, and never reads.
+    scene.seat("chief", "chief", &["true"; 12]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
+    assert!(scene.cf4(&["inbox"]).contains("The Chief (chief) has not read what was last written to it"));
+
+    // Three workers' worth of results arrive behind what it has not read: each is a new
+    // reason to tell it, and it is told; the person is not written a note for each.
+    for (name, task) in [("w1", "T-1"), ("w2", "T-2"), ("w3", "T-3")] {
+        scene.seat(name, "worker", &["cf4 inbox > /dev/null; cf4 task finish done"]);
+        scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", name]);
+        scene.wait_task(task, TaskState::Done);
+    }
+    std::thread::sleep(Duration::from_secs(6));
+    // The three results are the person's to read when there is no Chief; here they are
+    // the Chief's, and wait there.
+    assert_eq!(seat_shown(&scene, "chief").unread, 4);
+    let written = scene.cf4(&["inbox"]);
+    assert_eq!(written.matches("has not read").count(), 0, "{written}");
+}
+
 #[test]
 fn a_chief_that_reads_after_all_is_said_to_have_read() {
     let scene = Scene::new(Door::TypedLine);
-    // Told twice, it does not read; written to once more, it does.
-    scene.seat("chief", "chief", &["true", "true", "cf4 inbox > /dev/null"]);
+    // Told twice, it does not read; written to once more, it does: one message a turn.
+    scene.seat("chief", "chief", &["true", "true", "cf4 inbox > /dev/null", "cf4 inbox > /dev/null"]);
     scene.cf4(&["say", "chief", "Are you there?"]);
     wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
     assert!(scene.cf4(&["inbox"]).contains("The Chief (chief) has not read what was last written to it"));
@@ -2968,7 +3098,8 @@ fn a_chief_that_reads_after_all_is_said_to_have_read() {
     let told = scene.cf4(&["inbox"]);
     assert!(told.contains("The Chief (chief) has now read what had not got to it. What was said of it before is over."), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
-    assert_eq!(seat_shown(&scene, "chief").unread, 0);
+    // The second line it was written is brought in a turn of its own.
+    wait(20, "the Chief to be brought the second line", || seat_shown(&scene, "chief").unread == 0);
 }
 
 #[test]

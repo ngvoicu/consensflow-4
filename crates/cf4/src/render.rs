@@ -379,11 +379,23 @@ pub fn reply(reply: &BoardReply) -> String {
             messages,
             brief,
             standing,
+            more,
         } => {
-            let read = if messages.is_empty() {
-                "Nothing new.\n".to_owned()
-            } else {
-                messages.iter().map(message).collect::<Vec<_>>().join("\n---\n")
+            // A seat is brought one message a turn: what waits is said, so that it ends
+            // its turn to be brought the next, and does not read on for it.
+            let waits = match more {
+                0 => String::new(),
+                1 => "1 more waits for you: end your turn, and you are brought it.\n".to_owned(),
+                more => format!("{more} more wait for you: end your turn, and you are brought the next.\n"),
+            };
+            let read = match (messages.is_empty(), *more) {
+                (true, 0) => "Nothing new.\n".to_owned(),
+                (true, _) => format!("Nothing more for this turn. {waits}"),
+                (false, 0) => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
+                (false, _) => {
+                    let read = messages.iter().map(message).collect::<Vec<_>>().join("\n---\n");
+                    format!("{}\n---\n{waits}", read.trim_end())
+                }
             };
             // The seat's place on the board, then the task it holds, before what is new.
             let mut out = String::new();
@@ -444,6 +456,7 @@ mod tests {
             messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
             brief: None,
             standing: None,
+            more: 0,
         });
         assert!(text.starts_with("m-4 · task from chief · T-1\nT-1: Say hi\n"), "{text}");
         assert!(text.contains("cf4 task finish"), "{text}");
@@ -453,6 +466,7 @@ mod tests {
             messages: vec![note(MessageKind::Result, "chief", Some("T-1"))],
             brief: None,
             standing: None,
+            more: 0,
         });
         assert!(result.contains("cf4 task diff T-1"), "{result}");
         assert!(result.contains("cf4 task accept T-1"), "{result}");
@@ -461,12 +475,14 @@ mod tests {
             messages: vec![note(MessageKind::Question, PERSON, None)],
             brief: None,
             standing: None,
+            more: 0,
         });
         assert!(question.contains("cf4 answer m-4"), "{question}");
         let nothing = BoardReply::Inbox {
             messages: Vec::new(),
             brief: None,
             standing: None,
+            more: 0,
         };
         assert_eq!(reply(&nothing), "Nothing new.\n");
 
@@ -475,6 +491,7 @@ mod tests {
             messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
             brief: Some("You are a worker.\n".to_owned()),
             standing: None,
+            more: 0,
         });
         assert!(first.starts_with("You are a worker.\n---\nm-4 · task from chief"), "{first}");
     }
@@ -490,6 +507,7 @@ mod tests {
             messages: vec![asked.clone()],
             brief: None,
             standing: None,
+            more: 0,
         });
         assert!(text.starts_with("m-4 · note from the person\nPlease add a hello file.\n"), "{text}");
         assert!(text.contains("The person you work for wrote this to you. Do what it asks"), "{text}");
@@ -502,6 +520,7 @@ mod tests {
             messages: vec![asked],
             brief: None,
             standing: None,
+            more: 0,
         });
         assert!(own.starts_with("m-4 · note from chief\n"), "{own}");
         assert!(!own.contains("The person you work for"), "{own}");

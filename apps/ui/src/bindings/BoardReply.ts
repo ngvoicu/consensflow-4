@@ -24,7 +24,13 @@ brief: string | null,
  * The task the seat holds, as it stands, given with the first read of a pane that
  * was not there when the task was read: a harness started again remembers nothing.
  */
-standing: string | null, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
+standing: string | null, 
+/**
+ * How many more messages wait for the seat. A seat is brought one at a time, each
+ * in a turn of its own, and is brought the next when its turn ends. Always 0 for
+ * the person, who reads everything at once.
+ */
+more: number, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
 /**
  * What became of the copy after a merge; `None` when nothing was merged.
  */

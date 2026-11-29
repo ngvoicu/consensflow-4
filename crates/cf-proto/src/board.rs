@@ -342,6 +342,11 @@ pub enum BoardReply {
         /// was not there when the task was read: a harness started again remembers nothing.
         #[serde(default)]
         standing: Option<String>,
+        /// How many more messages wait for the seat. A seat is brought one at a time, each
+        /// in a turn of its own, and is brought the next when its turn ends. Always 0 for
+        /// the person, who reads everything at once.
+        #[serde(default)]
+        more: u32,
     },
     Diff {
         diff: WorktreeDiff,

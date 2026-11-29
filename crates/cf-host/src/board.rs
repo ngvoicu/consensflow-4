@@ -88,6 +88,11 @@ struct LivePane {
     started_on: (String, Option<String>, Vec<String>),
     /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
     last_reply: Option<LastReply>,
+    /// The agent has read since it was last told, and its turn goes on: it is brought one
+    /// message a turn, and another read in the same turn brings nothing more. Taken back
+    /// whenever a turn begins or ends and whenever the board tells the pane, so that
+    /// nothing a harness fails to report can leave it set.
+    read_this_turn: bool,
     /// Whether it reports work now, and when the turn it is in, or was last in, began, by
     /// the time of day: what the agent said counts for a turn only when it was left since
     /// that turn began.
@@ -176,6 +181,11 @@ struct SeatSlot {
     /// Somebody was told that what is unread did not get to this seat: told once for each
     /// such spell, until the seat reads, is being told again, or is started.
     told_unread: bool,
+    /// How the board had given up when that was said: told and not read is tried anew by
+    /// a line from whoever leads the seat.
+    told_kind: Option<GaveUp>,
+    /// The newest message that was seen to wait for this seat: one after it is news.
+    newest_seen: Option<i64>,
     /// Somebody was told so of this seat while it held no work under way, and it has not
     /// read since: when it reads, they are told that as well. (Of a worker with work under
     /// way, the board keeps this with the task.)
@@ -642,6 +652,10 @@ impl BoardRuntime {
             BoardCall::SeatStart { name } => {
                 let seat = board.seat_to_stop_or_start(caller, project, &name, "start a seat")?;
                 board.ledger().seat_set_stopped(seat.id, false)?;
+                // The person's own try: what comes of it is said anew.
+                if let Some(slot) = self.slots().get_mut(&seat.id) {
+                    slot.told_unread = false;
+                }
                 let seat = board.seat_to_stop_or_start(caller, project, &name, "start a seat")?;
                 let has_pane = self
                     .slots()
@@ -779,7 +793,35 @@ impl BoardRuntime {
                 task(board.task_finish(caller, id, &result)?)
             }
             BoardCall::Inbox => {
-                let read = board.inbox(caller, project)?;
+                // A seat is brought one message a turn. One that has read in this turn and
+                // asks again is brought nothing more for now, and told how many wait: an
+                // agent that reads until nothing is left would have the lot in one turn.
+                let read_already = match caller {
+                    Caller::Seat(seat) => self
+                        .slots()
+                        .get(&seat.id)
+                        .and_then(|slot| slot.live.as_ref())
+                        .is_some_and(|live| live.read_this_turn),
+                    Caller::Person => false,
+                };
+                let read = if read_already {
+                    Vec::new()
+                } else {
+                    board.inbox(caller, project)?
+                };
+                if let (Caller::Seat(seat), false) = (caller, read.is_empty()) {
+                    if let Some(live) = self
+                        .slots()
+                        .get_mut(&seat.id)
+                        .and_then(|slot| slot.live.as_mut())
+                    {
+                        live.read_this_turn = true;
+                    }
+                }
+                let more = match caller {
+                    Caller::Seat(seat) => u32::try_from(board.waiting_for(seat.id)?).unwrap_or(u32::MAX),
+                    Caller::Person => 0,
+                };
                 let mut messages = Vec::with_capacity(read.len());
                 for m in &read {
                     messages.push(board.message_view(m)?);
@@ -835,6 +877,7 @@ impl BoardRuntime {
                     messages,
                     brief,
                     standing,
+                    more,
                 })
             }
             BoardCall::Ask { question } => message(board.ask(caller, &question)?),
@@ -1045,6 +1088,53 @@ impl BoardRuntime {
         self.board.ledger().newest_unread(seat_id).ok().flatten()
     }
 
+    /// The message a seat is brought next: the head of what waits for it. A seat is told
+    /// of this one, reads this one, and is told of the next when its turn has ended.
+    fn next_unread(&self, seat_id: i64) -> Option<i64> {
+        self.board.next_unread(seat_id).ok().flatten()
+    }
+
+    /// Looks whether something more was written to a seat since the last pass. That is a
+    /// new reason to tell it of what it is to be brought next. And where it was told and
+    /// did not read, a line from whoever leads it is a new try: if that comes to nothing
+    /// too, it is said again. What others write behind it (a worker's result that waits
+    /// at a Chief that does not read) is not: one note, however many wait.
+    fn more_may_have_arrived(&self, seat_id: i64) {
+        let newest = self.newest_unread(seat_id);
+        let arrived = {
+            let mut slots = self.slots();
+            let slot = slots.entry(seat_id).or_default();
+            if newest <= slot.newest_seen {
+                return;
+            }
+            slot.newest_seen = newest;
+            if let Some(live) = slot.live.as_mut() {
+                live.telling.more_arrived();
+            }
+            slot.told_kind == Some(GaveUp::NotRead)
+        };
+        if !arrived {
+            return;
+        }
+        let ledger = self.board.ledger();
+        let from_who_leads_it = newest
+            .and_then(|id| ledger.message(id).ok().flatten())
+            .is_some_and(|message| match message.from {
+                cf_ledger::Party::Person => true,
+                cf_ledger::Party::Seat(writer) => ledger
+                    .seat(writer)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|writer| writer.role == SeatRole::Chief),
+                cf_ledger::Party::Board => false,
+            });
+        if from_who_leads_it {
+            if let Some(slot) = self.slots().get_mut(&seat_id) {
+                slot.told_unread = false;
+            }
+        }
+    }
+
     /// One pass: every seat that has something unread is started, told, or left as it is.
     /// What to do is the telling's to say; this only does it.
     fn deliver(self: &Arc<Self>) {
@@ -1056,6 +1146,7 @@ impl BoardRuntime {
                 .slots()
                 .get(&seat_id)
                 .is_some_and(|slot| slot.live.is_some());
+            self.more_may_have_arrived(seat_id);
             if has_pane {
                 self.step(seat_id);
             } else {
@@ -1070,7 +1161,7 @@ impl BoardRuntime {
     /// of it, or the terminal could not be started. Reasons that wait on the person, on work
     /// under way or on a moment passing are not this.
     fn tell_of_what_did_not_arrive(&self, seat_id: i64) {
-        let newest = self.newest_unread(seat_id);
+        let newest = self.next_unread(seat_id);
         let Ok(Some(seat)) = self.board.ledger().seat(seat_id) else {
             return;
         };
@@ -1098,16 +1189,17 @@ impl BoardRuntime {
                 None => None,
             };
             match gave_up {
-                // It is being told, or waits on something that ends by itself: whatever
-                // was said of it not being reached is over.
-                None => {
-                    slot.told_unread = false;
-                    None
-                }
+                None => None,
                 // Said once for each such spell, however much more is written to it
-                // meanwhile: a line that changes nothing brings no second note.
+                // meanwhile: a line that changes nothing brings no second note, and what
+                // waits behind an unread message does not bring one each. A spell ends
+                // when the seat reads, is started, or (told and not read) is written to
+                // by whoever leads it.
                 Some(_) if std::mem::replace(&mut slot.told_unread, true) => None,
-                first => first,
+                Some((why, how)) => {
+                    slot.told_kind = Some(how);
+                    Some((why, how))
+                }
             }
         };
         let Some((why, gave_up)) = gave_up else {
@@ -1148,7 +1240,7 @@ impl BoardRuntime {
             .slots()
             .get(&seat_id)
             .is_some_and(|slot| slot.live.is_some());
-        if has_pane || self.newest_unread(seat_id).is_none() {
+        if has_pane || self.next_unread(seat_id).is_none() {
             return;
         }
         if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
@@ -1175,7 +1267,7 @@ impl BoardRuntime {
     /// go, with the seat's state held: no report of the harness's comes in between. What the
     /// pane was told is kept by its telling and nowhere else.
     fn step(self: &Arc<Self>, seat_id: i64) {
-        let newest = self.newest_unread(seat_id);
+        let newest = self.next_unread(seat_id);
         let now = self.now_ms();
         let mut slots = self.slots();
         let Some(live) = slots.get_mut(&seat_id).and_then(|slot| slot.live.as_mut()) else {
@@ -1196,6 +1288,7 @@ impl BoardRuntime {
                     return;
                 }
                 live.telling.line_typed(now, upto);
+                live.read_this_turn = false;
             }
             Step::PressEnter => {
                 let pressed = self
@@ -1220,6 +1313,7 @@ impl BoardRuntime {
                     return;
                 }
                 live.telling.handed_in(now, upto);
+                live.read_this_turn = false;
             }
             Step::Run { session, upto } => {
                 let DeliveryDoor::Command { program, args, .. } = &live.door else {
@@ -1256,7 +1350,10 @@ impl BoardRuntime {
                         me.command_ended(seat_id, &pane_id, ended_well, upto);
                     });
                 match started {
-                    Ok(_) => live.command_running = true,
+                    Ok(_) => {
+                        live.command_running = true;
+                        live.read_this_turn = false;
+                    }
                     Err(_) => live.telling.failed(),
                 }
             }
@@ -1476,6 +1573,7 @@ impl BoardRuntime {
                 has_read: false,
                 started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
                 last_reply: spec.last_reply,
+                read_this_turn: false,
                 working: false,
                 turn_began_ms: None,
             },
@@ -1542,9 +1640,11 @@ impl BoardRuntime {
             let working = state == Some(ProgramState::Working);
             if working && !live.working {
                 live.turn_began_ms = Some(SystemClock.now_ms());
+                live.read_this_turn = false;
             }
             live.working = working;
             if live.telling.status(self.now_ms(), state) {
+                live.read_this_turn = false;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
                 // rule. Done while this pane is still known to be the seat's: a report that
                 // comes late does not count for the pane that follows it.
@@ -1678,7 +1778,8 @@ impl BoardRuntime {
     fn seat_view(&self, seat: &Seat, for_the_person: bool) -> Result<SeatView, BoardError> {
         let ledger = self.board.ledger();
         let unread = ledger.unread_for_seat(seat.id)?;
-        let newest = unread.iter().map(|m| m.id).max();
+        // What it is to be brought next: the telling is of that one.
+        let newest = self.board.next_unread(seat.id)?;
         let (pane_id, start_error, started_on) = {
             let slots = self.slots();
             let slot = slots.get(&seat.id);

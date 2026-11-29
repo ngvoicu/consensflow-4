@@ -89,7 +89,7 @@ class FixtureLink implements Link {
               reply: {
                 reply: "inbox",
                 brief: null,
-                standing: null,
+                standing: null, more: 0,
                 messages: [{ id: "m-11", from: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: 0 }],
               },
             };

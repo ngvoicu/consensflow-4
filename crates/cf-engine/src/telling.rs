@@ -95,8 +95,8 @@ pub struct Telling {
     keys_at_ms: Option<u64>,
     session: Option<String>,
     told: Option<Told>,
-    /// The newest message this pane was told of. What a pane was told is known here and
-    /// nowhere else: it ends with the pane.
+    /// The message this pane was last told of: the one its seat is to be brought. What a
+    /// pane was told is known here and nowhere else: it ends with the pane.
     told_upto: Option<i64>,
     /// How often the pane was told again of messages it had been told of and did not read.
     told_again: u32,
@@ -200,6 +200,17 @@ impl Telling {
         }
     }
 
+    /// Something more was written to the seat. That is a new reason to tell it of what it
+    /// is to be brought next, and once more: a seat that was told and did not read gets
+    /// another try when somebody writes to it. A telling under way is left as it is, and
+    /// so is one that waits on the person (no turn began; its harness did not take it).
+    pub fn more_arrived(&mut self) {
+        if self.told.is_none() {
+            self.told_upto = None;
+            self.told_again = 0;
+        }
+    }
+
     /// What the harness calls the agent's session, as the agent's own call said.
     pub fn session(&mut self, session: &str) {
         if self.session.as_deref() != Some(session) {
@@ -217,6 +228,9 @@ impl Telling {
             self.told = None;
         }
         self.told_again = 0;
+        // What it was told of, it has read: whatever comes to the head next is told anew,
+        // one that was the head before something went ahead of it too.
+        self.told_upto = None;
         self.not_started = false;
         self.door_stuck = false;
         // Whatever was in doubt about how the line got there: it got there.
@@ -268,12 +282,16 @@ impl Telling {
         Ok(())
     }
 
-    /// The newest unread message this pane was not told of, when there is one.
-    fn owed(&self, newest: Option<i64>) -> Option<i64> {
-        newest.filter(|newest| self.told_upto.is_none_or(|told| *newest > told))
+    /// The message the seat is brought next, when this pane was not told of it. A seat is
+    /// brought one message at a time, and not always the newest: what the person wrote
+    /// goes ahead of what waited. So it is told of each as that one comes to the head,
+    /// whichever number it has.
+    fn owed(&self, next: Option<i64>) -> Option<i64> {
+        next.filter(|next| self.told_upto != Some(*next))
     }
 
-    /// What to do now. `newest` is the newest message the seat has not read, `None` when it
+    /// What to do now. `newest` is the message the seat is brought next (the head of what
+    /// waits for it; the name is from when a seat read everything at once), `None` when it
     /// has read everything. `door_full` says the door's file is still there, not yet taken.
     pub fn next(&mut self, now_ms: u64, newest: Option<i64>, door_full: bool) -> Step {
         if let Some(told) = self.told {
@@ -364,8 +382,8 @@ impl Telling {
     }
 
     fn began(&mut self, now_ms: u64, upto: i64, how: How) {
-        if self.told_upto.is_some_and(|told| told >= upto) {
-            // Told of these before, and not read.
+        if self.told_upto == Some(upto) {
+            // Told of this one before, and not read.
             self.told_again += 1;
         } else {
             // Something new to tell is a new reason to tell it, and once more.
@@ -754,6 +772,54 @@ mod tests {
         assert!(told(&mut t, 17_000, 2), "the second telling was spent on the first message");
         assert!(!told(&mut t, 21_000, 2));
         assert_eq!(t.held(21_000, Some(2)), Some(Hold::ToldNotRead));
+    }
+
+    #[test]
+    fn a_seat_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number() {
+        // Told of one, the turn starts, and it reads: one message, as a seat does.
+        let turn = |t: &mut Telling, at: u64, next: i64, reads: bool| -> bool {
+            let Step::TypeLine { upto } = t.next(at, Some(next), false) else {
+                return false;
+            };
+            assert_eq!(upto, next);
+            t.line_typed(at, upto);
+            assert_eq!(t.next(at + 300, Some(next), false), Step::PressEnter);
+            t.enter_pressed(at + 300);
+            t.status(at + 400, Some(Working));
+            if reads {
+                t.read();
+            }
+            t.status(at + 2000, Some(Done));
+            true
+        };
+        let mut t = idle(TYPED);
+        // The person's line (9) went ahead of a result (5): it is brought first. Then the
+        // result comes to the head, with a lower number than what was told last.
+        assert!(turn(&mut t, 1000, 9, true));
+        assert!(turn(&mut t, 5000, 5, true), "the one behind is told when it comes to the head");
+        assert!(turn(&mut t, 9000, 6, true));
+        assert_eq!(t.next(13_000, None, false), Step::Nothing);
+
+        // One that is not read is told once more, and no more: what arrives behind it
+        // does not make it the head again, and by itself changes nothing.
+        let mut t = idle(TYPED);
+        assert!(turn(&mut t, 1000, 5, false));
+        assert!(turn(&mut t, 5000, 5, false), "once more");
+        assert!(!turn(&mut t, 9000, 5, false));
+        assert_eq!(t.held(9000, Some(5)), Some(Hold::ToldNotRead));
+        // Somebody writes to the seat: a new reason to tell it, of the same head, and
+        // once more.
+        t.more_arrived();
+        assert!(turn(&mut t, 13_000, 5, false));
+        assert!(turn(&mut t, 17_000, 5, false));
+        assert!(!turn(&mut t, 21_000, 5, false));
+
+        // More arriving leaves a telling under way as it is: no second line on top.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(5), false), Step::TypeLine { upto: 5 });
+        t.line_typed(1000, 5);
+        t.more_arrived();
+        assert_eq!(t.next(1300, Some(5), false), Step::PressEnter);
     }
 
     #[test]

@@ -525,17 +525,46 @@ impl Board {
     }
 
     /// What the caller has not read, now read. Reading a task is what starts it.
+    /// What is new for the caller, read now: for the person, everything; for a seat, the
+    /// one message it is brought next (see [`Board::next_unread`]), or nothing.
     pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger
             .atomic(|| self.inbox_as_one(caller, project))
     }
 
+    /// What waits for a seat, in the order it is brought to it: its task first (given, or
+    /// sent back), which is the work itself; then what the person wrote; then the rest.
+    /// Each as it came, oldest first.
+    fn queue_of(&self, seat_id: i64) -> Result<Vec<Message>, BoardError> {
+        let mut waiting = self.ledger.unread_for_seat(seat_id)?;
+        // Kept in the order they came within each kind: the sort is a stable one.
+        waiting.sort_by_key(|message| match (message.kind, message.from) {
+            (MessageKind::Task, _) => 0,
+            (_, Party::Person) => 1,
+            _ => 2,
+        });
+        Ok(waiting)
+    }
+
+    /// The message a seat is brought next: the head of what waits for it.
+    pub fn next_unread(&self, seat_id: i64) -> Result<Option<i64>, BoardError> {
+        Ok(self.queue_of(seat_id)?.first().map(|message| message.id))
+    }
+
+    /// How many messages wait for a seat.
+    pub fn waiting_for(&self, seat_id: i64) -> Result<usize, BoardError> {
+        Ok(self.ledger.unread_for_seat(seat_id)?.len())
+    }
+
     fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         let now = self.now();
         let messages = match caller {
+            // The person reads everything written to them at once.
             Caller::Person => self.ledger.unread_for_person(project.id)?,
-            Caller::Seat(seat) => self.ledger.unread_for_seat(seat.id)?,
+            // A seat is brought one message at a time: each gets a turn of its own, and
+            // none is skimmed past in a pile. The rest wait, and stay unread.
+            Caller::Seat(seat) => self.queue_of(seat.id)?.into_iter().take(1).collect(),
         };
         let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
         self.ledger.mark_read(&ids, now)?;
@@ -1795,9 +1824,93 @@ mod tests {
         assert!(demo.board.turn_ended(worker).unwrap());
     }
 
-    /// What is unread for `who`, read now.
+    /// Everything unread for `who`, read now, in the order it is brought: a seat reads one
+    /// message at a time, and here reads until nothing waits.
     fn read(demo: &Demo, who: &Caller) -> Vec<Message> {
-        demo.board.inbox(who, &demo.project).unwrap()
+        let mut all = Vec::new();
+        loop {
+            let brought = demo.board.inbox(who, &demo.project).unwrap();
+            if brought.is_empty() {
+                return all;
+            }
+            all.extend(brought);
+        }
+    }
+
+    // One at a time: what waits for a seat is brought to it one message at a time, oldest
+    // first, each in a turn of its own; the rest wait unread.
+
+    #[test]
+    fn a_seat_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait() {
+        // Three workers' worth of results for the Chief, here from one worker.
+        let demo = demo();
+        let chief = seat_of(&demo.chief).id;
+        for words in ["first", "second", "third"] {
+            demo.board.say(&demo.worker, &demo.project, "chief", words).unwrap();
+        }
+        assert_eq!(demo.board.waiting_for(chief).unwrap(), 3);
+        for (words, left) in [("first", 2), ("second", 1), ("third", 0)] {
+            let next = demo.board.next_unread(chief).unwrap();
+            let brought = demo.board.inbox(&demo.chief, &demo.project).unwrap();
+            assert_eq!(brought.len(), 1, "{words}");
+            assert_eq!(brought[0].body, words);
+            // What it was to be brought next is what it read.
+            assert_eq!(next, Some(brought[0].id));
+            assert_eq!(demo.board.waiting_for(chief).unwrap(), left, "{words}");
+        }
+        assert!(demo.board.inbox(&demo.chief, &demo.project).unwrap().is_empty());
+        assert_eq!(demo.board.next_unread(chief).unwrap(), None);
+
+        // The person reads everything written to them at once.
+        for words in ["one", "two"] {
+            demo.board.say(&demo.chief, &demo.project, PERSON, words).unwrap();
+        }
+        assert_eq!(demo.board.inbox(&Caller::Person, &demo.project).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everything() {
+        let demo = demo();
+        demo.board.say(&demo.worker, &demo.project, "chief", "a result, in effect").unwrap();
+        demo.board.say(&demo.worker, &demo.project, "chief", "another").unwrap();
+        demo.board.say(&Caller::Person, &demo.project, "chief", "from the person").unwrap();
+        demo.board.say(&Caller::Person, &demo.project, "chief", "and again").unwrap();
+        let order: Vec<String> = read(&demo, &demo.chief).into_iter().map(|m| m.body).collect();
+        assert_eq!(order, ["from the person", "and again", "a result, in effect", "another"]);
+
+        // For a worker, its task is the work itself: what is written to it before it has
+        // read the task is read after the task, the person's line too.
+        let task = demo.board.task_new(&demo.chief, &demo.project, "Say hi", "Write hi.").unwrap();
+        let (task, seat) = demo.board.may_assign(&demo.chief, &demo.project, task.id, "w1").unwrap();
+        // Written to it between its task being written and being given.
+        demo.board.assigned(&demo.chief, &task, &seat, &copy_for(&task)).unwrap();
+        demo.board.say(&Caller::Person, &demo.project, "w1", "Use tabs.").unwrap();
+        demo.board.say(&demo.chief, &demo.project, "w1", "And be quick.").unwrap();
+        let kinds: Vec<MessageKind> = read(&demo, &demo.worker).into_iter().map(|m| m.kind).collect();
+        assert_eq!(kinds, [MessageKind::Task, MessageKind::Note, MessageKind::Note]);
+    }
+
+    #[test]
+    fn a_worker_with_more_waiting_is_not_reminded_until_it_has_read_it_all() {
+        // Its turn ends with its task unfinished and a line still waiting: it is not silent,
+        // it has not been brought everything. The reminder comes when nothing waits.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        demo.board.say(&demo.chief, &demo.project, "w1", "One more thing.").unwrap();
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
+        assert!(!demo.board.turn_end_counts(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.under_way_with_nothing_to_read(seat_of(&demo.worker)).unwrap().is_none());
+        // The line is brought; its turn ends with nothing more waiting: reminded.
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].body, "One more thing.");
+        assert!(demo.board.turn_end_counts(worker).unwrap());
+        assert!(demo.board.turn_ended(worker).unwrap());
+        // The reminder waits; a line from the person goes ahead of it.
+        demo.board.say(&Caller::Person, &demo.project, "w1", "From me.").unwrap();
+        let next = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(next[0].body, "From me.");
+        assert_eq!(demo.board.waiting_for(worker).unwrap(), 1);
     }
 
     #[test]
