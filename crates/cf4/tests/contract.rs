@@ -2888,6 +2888,41 @@ fn what_a_harness_sends_with_its_report_of_the_turns_end_is_what_the_worker_said
 }
 
 #[test]
+fn what_a_worker_said_as_it_did_the_work_is_kept_though_something_still_waited() {
+    // The Chief gives the task and writes a line right after. The worker reads the task,
+    // does the work and says so; its turn ends with the line still waiting, so it is not
+    // silent yet. It is brought the line, and says something else. What tells what
+    // happened is what it said when it did the work: that is what the note carries.
+    let scene = Scene::saying();
+    let read = scene.o("chief-read.txt");
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null; cf4 say w1 'And use tabs.' > /dev/null",
+            &format!("cf4 inbox >> {read}"),
+            &format!("cf4 inbox >> {read}"),
+        ],
+    );
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null; echo hi > hello.txt; printf 'I wrote hello.txt with the word hi.' > \"$SAY\"",
+            "cf4 inbox > /dev/null; printf 'Tabs it is.' > \"$SAY\"",
+            "cf4 inbox > /dev/null; printf 'It is done already.' > \"$SAY\"",
+        ],
+    );
+    scene.cf4(&["say", "chief", "Get hi written."]);
+    wait(30, "the Chief to be told of its silent worker", || notes_from_the_board(&scene.out("chief-read.txt")) >= 1);
+    let read = scene.out("chief-read.txt");
+    assert!(read.contains("> I wrote hello.txt with the word hi."), "{read}");
+    assert!(read.contains("> It is done already."), "{read}");
+    // What it said to the line in between is not what it said as it did the work.
+    assert!(!read.contains("Tabs it is."), "{read}");
+}
+
+#[test]
 fn a_reply_handed_over_a_moment_after_the_turn_ended_is_still_the_turns() {
     // No Chief: the person decides, and reads the note.
     let scene = Scene::saying();

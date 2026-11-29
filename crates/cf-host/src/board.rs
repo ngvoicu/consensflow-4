@@ -1655,19 +1655,19 @@ impl BoardRuntime {
                             .board
                             .turn_ended_saying_its_first_line(seat_id, line.as_deref());
                     }
-                    // Its harness leaves what the agent said in a file. Looked for only
+                    // Its harness leaves what the agent said in a file. What is there is
+                    // handed on, whatever still waits for the seat: the board keeps the
+                    // first words of a round. One that is not there yet is waited for only
                     // when the board would write something of this turn's end.
-                    Some(LastReply::File(path))
-                        if self.board.turn_end_counts(seat_id).unwrap_or(false) =>
-                    {
-                        match said_since(&path, live.turn_began_ms) {
-                            Some(said) => {
-                                let _ = self.board.turn_ended_saying(seat_id, Some(&said));
-                            }
-                            None => awaited = Some((path, live.turn_began_ms)),
+                    Some(LastReply::File(path)) => match said_since(&path, live.turn_began_ms) {
+                        Some(said) => {
+                            let _ = self.board.turn_ended_saying(seat_id, Some(&said));
                         }
-                    }
-                    Some(LastReply::File(_)) => {}
+                        None if self.board.turn_end_counts(seat_id).unwrap_or(false) => {
+                            awaited = Some((path, live.turn_began_ms));
+                        }
+                        None => {}
+                    },
                 }
             }
         }

@@ -1362,6 +1362,18 @@ impl Board {
         if task.state != TaskState::Working {
             return Ok(false);
         }
+        // What it said as its turn ended with nothing reported is what tells what happened:
+        // the first such words of a round are kept until it is told of. Kept whatever still
+        // waits for it: a worker that did the work and said so, with a line of the Chief's
+        // waiting behind its task, is not silent yet, and what it says to that line next
+        // is not what it said as it did the work.
+        let said_then = match (&task.said, said) {
+            (None, Some(said)) if !task.nudged => {
+                self.ledger.task_set_said(task.id, Some(said))?;
+                Some(said.to_owned())
+            }
+            (kept, _) => kept.clone(),
+        };
         if !self.ledger.unread_for_seat(seat.id)?.is_empty() {
             return Ok(false);
         }
@@ -1369,15 +1381,13 @@ impl Board {
             // Reminded already, and silent again: whoever decides on the task is told,
             // with what the worker said when it did the work and what it said now.
             let trouble = Trouble::Silent {
-                said_then: task.said.as_deref(),
+                said_then: said_then.as_deref(),
                 said_after: said,
                 first_line,
             };
             return self.tell_of_task(&seat, &task, &trouble);
         }
         self.ledger.task_set_nudged(task.id, true)?;
-        // What it said as it stopped is what tells what happened: kept until it is told of.
-        self.ledger.task_set_said(task.id, said)?;
         self.ledger.message_add(
             &NewMessage {
                 project_id: seat.project_id,
@@ -1992,6 +2002,42 @@ mod tests {
         let then = body.find("> I wrote hello.txt").unwrap();
         assert!(then < body.find("> It is done already.").unwrap(), "{body}");
         assert_eq!(demo.board.reread(1).unwrap().state, TaskState::Working);
+    }
+
+    #[test]
+    fn the_first_words_of_a_round_are_kept_though_something_still_waited() {
+        // It reads its task, does the work and says so; a line still waits, so the end of
+        // that turn is not a silence. It is brought the line and says something else.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        demo.board.say(&demo.chief, &demo.project, "w1", "And use tabs.").unwrap();
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
+        assert!(!demo.board.turn_ended_saying(worker, Some("I wrote hello.txt.")).unwrap());
+        assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("I wrote hello.txt."));
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        // Nothing waits now: reminded. What it said to the line is not kept over the first.
+        assert!(demo.board.turn_ended_saying(worker, Some("Tabs it is.")).unwrap());
+        assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("I wrote hello.txt."));
+        read(&demo, &demo.worker);
+        assert!(demo.board.turn_ended_saying(worker, Some("It is done already.")).unwrap());
+        let body = read(&demo, &demo.chief)[0].body.clone();
+        assert!(body.contains("> I wrote hello.txt.") && body.contains("> It is done already."), "{body}");
+        assert!(!body.contains("Tabs it is."), "{body}");
+
+        // Nothing said on the first turn: the first words there are, are the first kept.
+        let demo = self::demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        demo.board.say(&demo.chief, &demo.project, "w1", "And use tabs.").unwrap();
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.turn_ended(worker).unwrap();
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.turn_ended_saying(worker, Some("Tabs it is.")).unwrap();
+        assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("Tabs it is."));
+        // A report takes them with it.
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        assert_eq!(demo.board.reread(1).unwrap().said, None);
     }
 
     #[test]
