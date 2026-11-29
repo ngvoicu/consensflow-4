@@ -9,14 +9,14 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 ## Run it
 
 ```sh
-cargo test                                             # 408 pass, 44 ignored, no model called
+cargo test                                             # 409 pass, 44 ignored, no model called
 cargo test -p cf4 --test contract -- accept_merges_the_work_that_was_shown      # the reported fault
 cargo test -p cf4 --test contract live_accept_claude -- --ignored --nocapture --exact   # live, on your login
 ```
 
 The last one starts a real Claude Code Chief in a scratch project, has a stand-in worker report a task, and waits for the Chief to look and accept. Put `pi`, `codex`, `devin`, `muse` or `agy` for `claude`.
 
-The Rust suite passed three times in a row at `8b0aec8` (408 each). The window's tests: 185 with `CF4_HOST_BIN`, 183 and 2 skipped without.
+The Rust suite passed three times in a row at `8b0aec8` (408 each), and three times in a row at the commit after it (409 each) on a machine at load 28, where two tests had failed once at load 38: a time limit that was too tight, and four tests that read a file before the seat's command had finished writing it. Both are fixed in the tests; neither was a fault of the product. The window's tests: 185 with `CF4_HOST_BIN`, 183 and 2 skipped without.
 
 ## The fault
 
@@ -60,14 +60,14 @@ An accept merges, ends the seat's terminal, removes the copy, and then writes th
 
 - **Written down before it is made:** when every check has passed, the copy's own commit and the project's branch it goes into (store layout 11). Taken away when the task is written down as accepted [test].
 - **Settled as the board opens, before any seat starts,** by what the project holds [test]:
-  - the commit is in that branch: the task is finished, its copy kept (nobody looked at what its terminal left), and whoever asked is told: "T-1 is merged into the project (…, in main). The merge was made and the board had not written it down, so you were not answered. T-1 is finished now. Its copy was kept at …";
+  - the commit is in that branch: the task is finished, its copy kept (nobody looked at what its terminal left), and whoever asked is told: "T-1 is merged into the project (…, in main). The merge was made and the board had not written it down, so you were not answered. T-1 is finished now. Its copy was kept at …". When the accept had removed the copy already, the board lists none and the note says "Its copy is removed.";
   - it is not: the merge was not made; the task waits as before and nobody is told anything;
   - the project cannot be read: it stays written down, and whoever asked is told why, once. Nothing of this stops the open.
 - **"Not in the branch" and "git could not say" are told apart:** a branch that is gone, a commit git does not know, a folder that is no repository are never "no" [test].
 - **Asked again,** the accept is refused as before: "T-1 is finished: it was accepted and merged before" [test].
 - An accept that ends without saying merged settles its own in the same way, at once.
 
-**How it was tried:** the two half-states are made by hand with the host stopped (the merge written down and made, by the same call the host uses; written down and not made), and the host opened on them. **Not tried:** a host killed outright in that gap. The helper that kills a host and opens it again on the same store belongs to "seats come back".
+**How it was tried:** the three half-states are made by hand with the host stopped (the merge written down and made, by the same call the host uses; the same with the copy removed; written down and not made), and the host opened on them. **Not tried:** a host killed outright in that gap. The helper that kills a host and opens it again on the same store belongs to "seats come back".
 
 ## Live: a real Chief accepts
 
