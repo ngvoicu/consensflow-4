@@ -2,7 +2,7 @@
 
 **A project opens paused after the host was stopped or killed; one Resume brings back the Chief and each worker with unfinished work; a seat the person stopped stays stopped. On Claude Code, Pi and Codex a worker comes back to its own conversation: seen live through a host killed in the middle of the worker's command. Not built yet: the same on Devin, Muse Code and `agy`; ending what a killed host's terminal left running, which Codex and Devin need; Resume and Close in the window. Not looked at by a member who did not write it.**
 
-The third piece of step 6, under way. Run on 2026-11-29 on macOS 27.0.1, at `9d4f33a`. Written by Claude Fable 5.2.
+The third piece of step 6, under way. Run on 2026-11-29 on macOS 27.0.1, at `14978c6`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a script of mine, read-only unless it says otherwise; **[inf]** my inference.
 
@@ -39,6 +39,7 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 - **Claude Code:** `--session-id <uuid>` as it starts, `--resume <uuid>` to come back. **Pi:** `--session-id <id>` both times. **Codex** names its own session; the board hears the name with the agent's first call and writes it down then; it is taken up with Codex's own `resume <thread>` [test] [live].
 - **What a seat's terminal runs is written down as the system tells it apart** (store layout 14): a unique id that is never given to another process while the machine stays up, and a version. The terminal's program as it starts (taken only if it names this host as its starter); then whatever is the seat's by the rule, and whatever is in the session of a program that still runs, at each report of the harness and four times a second through a turn [test]. One reading of every process takes about half a millisecond [probe].
 - **One rule says whose a running process is** (`cf_process::identity::theirs`): it is one that was written down, or whoever started or forked it is, however far down. Not a name, a folder, a command line, a terminal or a number. Whoever asks is never named [test].
+- **Only after a killed host.** What is written down is for a terminal that no host saw end. When a terminal ends while the host runs, and the host has ended what it ends of it, the seat's rows are forgotten; so too for every seat when the host stops in an orderly way. A program an accept kept a copy for (a preview a worker leaves up) is not ended at the seat's next start [test].
 - **Ending** (`see_to_what_was_left`, just before a seat's terminal starts, and only while none of its terminals runs): what is the seat's by the rule and works in a copy of a task this seat holds or held (not anywhere under the task copies: another seat's copy is another seat's) is asked to end by number **and** version together, which the system delivers to that very process or to nobody [test] [probe: a wrong version reaches nobody; a process that has started another program since is not reached by what was read]; everything named is written down first, so what was the seat's through a shell stays the seat's once the shell has gone [test]; after two seconds what is still there is ended without asking; what is there after that is said. **The seat is started whatever comes of it**, and its line says what was done.
 - **Who vouches:** one of the seat's that still **runs** vouches for what it starts only while it works in a folder of the seat's own (its copies; the project, for a Chief). A build server a seat's command started lives on in a folder of its own and runs other seats' jobs in their folders: the server is the seat's, the jobs are not [test].
 - **Where a process works** is read from the system for that very process (about twenty microseconds [probe]). One that ended by itself while it was looked for is not spoken of; one whose folder the system will not tell is said as that [test].
@@ -68,7 +69,7 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 | Codex | 1 | 0 | "its terminal before this one left running in a task's copy, and it was ended: sleep 300.7328 (pid 55040)" |
 | Devin | 1 | 0 | "its terminal before this one left running in a task's copy, and it was ended: sleep 300.7564 (pid 36567)" |
 
-These two runs were at `5f2c71c`, before the rework below; Codex was run again with ending on at `9d4f33a` (1 left, 0 at the end, "…left running in its copy, and it was ended: sleep 300.7721 (pid 60645)").
+These two runs were at `5f2c71c`, before the rework below; Codex and Devin were run again with ending on at `14978c6`, after the rework: on each, 1 left after the kill, written down itself, working in its copy; 0 at the end; "…left running in its copy, and it was ended: sleep 300.7448 (pid 6558)" (Codex), "…sleep 300.7996 (pid 37812)" (Devin); nothing else named.
 
 **The host program only lists, and ends nothing** (`5bdd5f6`), until the ending has passed a look by a member who did not write it.
 
@@ -77,7 +78,8 @@ These two runs were at `5f2c71c`, before the rework below; Codex was run again w
 | Task | By | Verdict |
 |---|---|---|
 | T-57 | Claude Opus 5.5 | the ending at `28fb398`: "Not ready: 2 findings block." A build server one seat started (Gradle's daemon, sccache's server) had another seat's job ended as the first seat's, at any start of the first seat, with default settings; and a process that ended by itself while it was looked for was said to be left running. **Both fixed from failing tests** (`9d4f33a`): who vouches, and where things are ended, as above; four outcomes for where a process works. What held in that look: unique ids and starters cannot name a stranger; a signal goes by number and version to the very process that was judged; it never runs while a terminal of the seat's is alive; the host is never named |
-| T-59 | Claude Opus 5.5 | the reworked ending at `9d4f33a`: asked for, not back yet |
+| T-59 | Claude Opus 5.5 | the reworked ending at `9d4f33a`: "Not ready: 1 finding blocks", the one case named as left (a server inside the seat's own copy). Both findings of T-57 are fixed. Its owner's list, taken as findings and **fixed from its own probes** (`14978c6`): an ordinary start ended what an accept had kept a copy for (the ending now runs only after a killed host); a job a server ran for someone else in the project was said to be what the seat's terminal left (said now as "started by something its terminal left running"); a path longer than the system returns came back as another path; the forgetting of rows could drop one just written. Its probes are in the suite |
+| T-61 | Claude Opus 5.5 | the ending at `14978c6`, with the one exception named: asked for, not back yet |
 
 What these runs are, and are not: one command (`sleep`), one worker, small models, a scratch project. No harness started anything of its own that outlived its terminal here. Codex's own background server, which it shares between sessions, is never started or joined by a seat: the adapter always starts Codex with `--no-daemon` [test]. A harness that starts something of its own in other use would be named as that seat's if the seat's harness started it, and ended only if it also works in a task's copy.
 
@@ -104,6 +106,5 @@ Checked before any of the ending is built [probe: `leftover.sh`, `leftover2.sh`;
 - **An old terminal's request after its replacement started** is not refused yet.
 - **A read whose answer was lost, across a terminal or host that died.**
 - **Seen on the stand-in only:** the Chief coming back to its conversation (the live runs bring back a worker).
-- **The ending has not passed a look yet** (T-57: not ready; T-59 asked for), and the host program only lists until it has.
-- **A server that works inside the seat's own copy** is one of the seat's leftovers there and is ended with them; a job it was running for someone else goes with it.
-- **The ending runs at every start of a seat that has something written down**, not only after a host was killed.
+- **The ending has not passed a look yet** (T-57 and T-59: not ready; T-61 asked for), and the host program only lists until it has.
+- **The one exception, the owner's to accept:** after a killed host, a server that a seat's command started **inside its own copy** (sccache started there, say) is one of the seat's leftovers there and is ended; a job it was running in that copy for someone else goes with it, and the seat's line says so ("…with what it had started there"). Nothing tells such a job from the seat's own. A server that works in a folder of its own (Gradle's daemon) is left alone, with every job it runs.
