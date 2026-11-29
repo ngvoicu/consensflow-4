@@ -405,6 +405,24 @@ impl WorktreeManager {
             .collect()
     }
 
+    /// The submodules a change moves to another commit, or brings: declared ones (one that
+    /// is not declared is an embedded repository, said as that).
+    fn submodules_moved(dir: &Path, tree: &str, changes: &[git::TreeChange]) -> Vec<String> {
+        let links: Vec<&git::TreeChange> = changes
+            .iter()
+            .filter(|change| change.new_mode == "160000" && change.status != 'D')
+            .collect();
+        if links.is_empty() {
+            return Vec::new();
+        }
+        let declared = git::declared_submodules(dir, tree);
+        links
+            .into_iter()
+            .filter(|change| declared.contains(&change.path))
+            .map(|change| change.path.clone())
+            .collect()
+    }
+
     /// A look with its picture: the files that differ and the patch, both read from the
     /// look's own objects and never from the folder, so that what is shown is what is
     /// named, whatever is written in the copy meanwhile.
@@ -479,6 +497,14 @@ impl WorktreeManager {
         let (shown_from, shown_to) = (from.clone(), to.clone());
         let changes = git::changes_between(project_dir, &shown_from, &shown_to)?;
         let mut left_out: Vec<String> = Vec::new();
+        let moved = Self::submodules_moved(project_dir, &to, &changes);
+        if !moved.is_empty() {
+            notes.push(format!(
+                "A submodule moves: {}. A submodule is a repository of its own, which the board does not look into, so it cannot tell that the commit it now points at can be had by anyone else. An accept refuses work that moves a submodule.",
+                moved.join(", ")
+            ));
+            conflicts.push("(its work moves a submodule)".to_owned());
+        }
         let embedded = Self::embedded(project_dir, &to, &changes);
         if !embedded.is_empty() {
             notes.push(format!(
@@ -718,13 +744,17 @@ impl WorktreeManager {
         // A repository of its own that the merge would bring in would go in as a link to a
         // commit the project does not have, and none of its files: refused, whatever was
         // shown.
-        let embedded = Self::embedded(
-            project_dir,
-            &merged_tree,
-            &git::changes_between(project_dir, &expected_head, &merged_tree)?,
-        );
+        let would_change = git::changes_between(project_dir, &expected_head, &merged_tree)?;
+        let embedded = Self::embedded(project_dir, &merged_tree, &would_change);
         if !embedded.is_empty() {
             return Err(WorktreeError::EmbeddedRepository(embedded));
+        }
+        // A submodule that the merge would move: the board does not look into a
+        // submodule's own repository, so it cannot tell that the commit can be had by
+        // anyone else. Refused, whatever was shown.
+        let moved = Self::submodules_moved(project_dir, &merged_tree, &would_change);
+        if !moved.is_empty() {
+            return Err(WorktreeError::SubmoduleMoved(moved));
         }
 
         // 4. Refuse if merging would overwrite any untracked or ignored file in the project folder.
@@ -1321,9 +1351,12 @@ impl WorktreeManager {
         let unfinished = git::unfinished_work(copy_path)?;
         if !unfinished.is_empty() {
             return Ok(RemoveOutcome::Kept {
+                // Said as what was found: whether it is something to finish, or something
+                // git or a tool left behind, is for whoever looks at it there.
                 explanation: format!(
-                    "git has unfinished work in it ({}), and may hold changes for it that are \
-                     nowhere else; finish it there or give it up",
+                    "git's own folder for it holds more than a quiet copy's ({}), which may be \
+                     work that is nowhere else; look at it there, and finish it or give it up, \
+                     before the copy is removed",
                     unfinished.join(", ")
                 ),
                 blocking_paths: Vec::new(),
@@ -2218,42 +2251,133 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "line1\nthe work\n");
     }
 
-    #[test]
-    fn an_answer_that_is_not_gits_alone_is_refused_and_nothing_is_merged() {
-        // A driver that could not be kept out of git's answer (its name cannot be given as
-        // an option) and writes into it: which of what is there is git's cannot be told.
-        // The merge is not read, it is said why, and nothing is merged.
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
+    /// A project whose `app.txt` is merged by a driver of its own, set down in git's config
+    /// as these bytes; a copy; a line changed on each side, so that the driver runs.
+    fn with_a_driver(tmp: &Path, name: &str, command: &[u8]) -> (PathBuf, WorktreeManager, WorktreeRecord) {
+        use std::io::Write as _;
+        let repo = tmp.join("repo");
         fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
         fs::write(repo.join("app.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
-        fs::write(repo.join(".gitattributes"), "app.txt merge=noisy=1\n").unwrap();
+        fs::write(repo.join(".gitattributes"), format!("app.txt merge={name}\n")).unwrap();
         worker_git(&repo, &["add", "app.txt", ".gitattributes"]);
         worker_git(&repo, &["commit", "-q", "-m", "a driver"]);
-        worker_git(
-            &repo,
-            &["config", "merge.noisy=1.driver", "git rev-parse 'HEAD^{tree}'; git merge-file -q --union %A %O %B"],
-        );
-        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let mut config = fs::OpenOptions::new().append(true).open(repo.join(".git/config")).unwrap();
+        config.write_all(format!("[merge \"{name}\"]\n\tdriver = ").as_bytes()).unwrap();
+        config.write_all(command).unwrap();
+        config.write_all(b"\n").unwrap();
+        drop(config);
+        let mgr = WorktreeManager::new(tmp.join("copies"));
         let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
         fs::write(repo.join("app.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
         worker_git(&repo, &["commit", "-q", "-am", "the project's line"]);
         fs::write(Path::new(&rec.path).join("app.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+        (repo, mgr, rec)
+    }
 
-        let before = git::rev_parse_head(&repo).unwrap();
-        let looked = mgr.look(&repo, &rec);
-        assert!(
-            matches!(&looked, Err(WorktreeError::Git { stderr, .. }) if stderr.contains("wrote into git's answer")),
-            "{looked:?}"
-        );
-        let accepted = mgr.accept_copy(&repo, &rec, "t");
-        assert!(
-            matches!(&accepted, Err(WorktreeError::Git { stderr, .. }) if stderr.contains("nothing was merged")),
-            "{accepted:?}"
-        );
-        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
-        assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    #[test]
+    fn a_merge_drivers_result_is_what_gits_own_merge_makes_whatever_its_command_is() {
+        // Keeping a driver's output out of git's answer must not change what the driver
+        // does (T-56): nothing is put after its command, nothing of it is read as text and
+        // written again, and no driver is left out for its name.
+        let cases: [(&str, &[u8], &[u8], &str); 3] = [
+            // A byte that is no UTF-8 in the command itself. (In git's config a backslash
+            // is doubled.)
+            ("latin", b"printf 'Caf\xe9\\\\n' > %A", b"Caf\xe9\n", "a byte that is no UTF-8"),
+            // A here-document ended by the end of the command, with no closing word.
+            ("heredoc", b"\"cat > %A <<EOF\\nmerged\"", b"merged\n", "a here-document ended by the end"),
+            // A name with `=` in it, and a tree's id with a NUL written before git's answer.
+            (
+                "xml=merge",
+                // (In git's config a `;` begins a comment unless the value is quoted.)
+                b"\"git log -1 -z --format=%T; git merge-file -q --union %A %O %B\"",
+                b"ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n",
+                "a name with = in it",
+            ),
+        ];
+        for (name, command, merged, what) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = with_a_driver(tmp.path(), name, command);
+            // What git's own merge makes of it, in a clone that has the driver too.
+            let native = tmp.path().join("native");
+            worker_git(tmp.path(), &["clone", "-q", &repo.to_string_lossy(), "native"]);
+            fs::copy(repo.join(".git/config"), native.join(".git/config.driver")).unwrap();
+            worker_git(&native, &["config", "include.path", "config.driver"]);
+            let copy = Path::new(&rec.path);
+            fs::copy(copy.join("app.txt"), native.join("app.txt.theirs")).unwrap();
+            worker_git(&native, &["checkout", "-q", "-b", "work", "HEAD^"]);
+            fs::rename(native.join("app.txt.theirs"), native.join("app.txt")).unwrap();
+            worker_git(&native, &["commit", "-q", "-am", "the work"]);
+            worker_git(&native, &["checkout", "-q", "main"]);
+            worker_git(&native, &["merge", "-q", "--no-edit", "work"]);
+            let natively = fs::read(native.join("app.txt")).unwrap();
+            assert_eq!(natively, merged, "{what}: git's own merge");
+
+            assert_eq!(shown_to_be_done(&mgr, &repo, &rec), [('M', "app.txt".to_owned())], "{what}");
+            let look = mgr.look_name(&repo, &rec).unwrap();
+            let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+            assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{what}: {outcome:?}");
+            assert_eq!(fs::read(repo.join("app.txt")).unwrap(), natively, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_conflict_is_in_the_files_git_names_and_in_nothing_a_driver_wrote() {
+        // A driver with `=` in its name that writes a tree's id and a NUL, and then cannot
+        // merge: the id was listed as a second file that conflicts (T-56).
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = with_a_driver(tmp.path(), "xml=merge", b"\"git log -1 -z --format=%T; exit 1\"");
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert_eq!(diff.conflicts, ["app.txt"], "{:?}", diff.notes);
+    }
+
+    #[test]
+    fn what_is_left_in_gits_folder_is_said_as_what_it_is_and_only_an_operation_under_way_is_called_one() {
+        // What git leaves behind after it has finished is not said to be unfinished (T-56):
+        // `EDIT_DESCRIPTION` after a branch's description was saved, an empty `sequencer`,
+        // the empty folder a merge of notes leaves when it is committed or given up.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        let own = git::run_git_text(copy, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let own = Path::new(own.trim());
+        fs::write(own.join("EDIT_DESCRIPTION"), "what the branch is for\n").unwrap();
+        fs::create_dir_all(own.join("sequencer")).unwrap();
+        fs::create_dir_all(own.join("NOTES_MERGE_WORKTREE")).unwrap();
+        assert_eq!(git::unfinished_work(copy).unwrap(), Vec::<String>::new());
+        assert_eq!(git::half_done(copy).unwrap(), None);
+
+        // A leftover of an editor's is said as what was found, and stops no accept.
+        fs::write(own.join("COMMIT_EDITMSG~"), "a backup").unwrap();
+        let found = git::unfinished_work(copy).unwrap().join("; ");
+        assert!(found.contains("`COMMIT_EDITMSG~`") && !found.contains("git keeps"), "{found}");
+        assert_eq!(git::half_done(copy).unwrap(), None);
+        // A message kept for the next commit (a pick with `--no-commit` leaves one) is that,
+        // and no merge.
+        fs::write(own.join("MERGE_MSG"), "picked\n").unwrap();
+        let found = git::unfinished_work(copy).unwrap().join("; ");
+        assert!(found.contains("a message kept for the next commit") && !found.contains("a merge"), "{found}");
+        assert_eq!(git::half_done(copy).unwrap(), None);
+        fs::remove_file(own.join("MERGE_MSG")).unwrap();
+        fs::remove_file(own.join("COMMIT_EDITMSG~")).unwrap();
+
+        // A merge of notes that stopped at a conflict is an operation under way; once it
+        // is given up, it is none, though git leaves its empty folder.
+        worker_git(copy, &["notes", "add", "-m", "one"]);
+        worker_git(copy, &["notes", "--ref", "other", "add", "-m", "two"]);
+        let _ = git::run_git(copy, &["-c", "user.name=W", "-c", "user.email=w@example.com", "notes", "merge", "other"]);
+        let pending = git::half_done(copy).unwrap().unwrap_or_default();
+        assert!(pending.contains("a merge of notes"), "{pending}");
+        fs::write(copy.join("app.txt"), "line1\nthe work\n").unwrap();
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t"), Err(WorktreeError::NotMerged(why)) if why.contains("notes")));
+        worker_git(copy, &["notes", "merge", "--abort"]);
+        assert!(own.join("NOTES_MERGE_WORKTREE").is_dir(), "git left its folder");
+        assert_eq!(git::half_done(copy).unwrap(), None);
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
     }
 
     #[test]
@@ -2522,12 +2646,19 @@ mod tests {
         let named: Vec<(&str, FileChangeKind)> = diff.files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
         assert_eq!(named, [("dep", FileChangeKind::Modified)], "{}", diff.patch);
         assert!(diff.patch.contains(&second), "{}", diff.patch);
-        // A declared submodule that moves is ordinary work: no note, and it is merged.
-        assert!(diff.notes.is_empty(), "{:?}", diff.notes);
-        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
-        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        // It is shown; and it is not merged by the board (T-56): a submodule is a
+        // repository of its own, which the board does not look into, so it cannot tell that
+        // the commit it now points at can be had by anyone else (a conflicted update in a
+        // worker's submodule left the project pointing at a commit only that copy had).
+        assert!(diff.notes.iter().any(|note| note.contains("submodule") && note.contains("dep")), "{:?}", diff.notes);
+        assert!(!diff.conflicts.is_empty(), "an accept is offered");
+        let refused = mgr.accept_copy_shown(&repo, &rec, "t", &look.name);
+        assert!(
+            matches!(&refused, Err(WorktreeError::SubmoduleMoved(paths)) if paths == &["dep".to_owned()]),
+            "{refused:?}"
+        );
         let now = git::run_git_text(&repo, &["rev-parse", "HEAD:dep"]).unwrap();
-        assert_eq!(now, second);
+        assert_eq!(now, first);
     }
 
     #[test]

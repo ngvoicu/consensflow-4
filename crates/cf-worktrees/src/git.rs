@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -24,6 +25,11 @@ pub enum WorktreeError {
     /// submodule: git would record a link to it, and none of its files.
     #[error("its work holds a git repository of its own ({}): git would record only a link to it, and none of its files", .0.join(", "))]
     EmbeddedRepository(Vec<String>),
+    /// The work moves a submodule. A submodule is a repository of its own, which the board
+    /// does not look into: it cannot tell that the commit it now points at can be had by
+    /// anyone else.
+    #[error("its work moves a submodule ({}): a submodule is a repository of its own, which the board does not look into, so it cannot tell that the commit it now points at can be had by anyone else. The board does not merge work that moves a submodule yet", .0.join(", "))]
+    SubmoduleMoved(Vec<String>),
     /// The project's folder is inside its git repository and is not the top of it. A copy
     /// is all of the repository: what is lent, shown and merged is named from its top.
     #[error("its folder is inside a git repository whose top folder is {0}; a project is the top folder of its git repository")]
@@ -680,35 +686,53 @@ fn status_entries(raw: &[u8]) -> Vec<StatusEntry> {
     entries
 }
 
-/// The project's merge drivers, each as an option that runs it with whatever it writes
-/// sent to the error stream.
+/// The project's merge drivers, each as a setting for one command that runs it with
+/// whatever it writes sent to the error stream: the setting's name, and its value.
 ///
 /// A merge driver runs inside git's own merge and writes where git writes. Three looks in
 /// a row found a way for what one writes to be taken for git's answer: before it, with a
 /// NUL, and after it from a helper left running. So nothing a driver writes is where the
-/// answer is read: for this one command the driver is the person's own, run in a group
-/// whose output is the error stream. What it does to the files it merges is unchanged.
-fn drivers_kept_out_of_the_answer(repo_dir: &Path) -> Vec<String> {
+/// answer is read: for this one command, a line is put **before** the person's own
+/// command that sends the shell's output to the error stream, and nothing after it.
+///
+/// What the driver does to the files it merges is unchanged, and a fourth look checked
+/// that against git's own merge: nothing follows the person's command (a here-document
+/// that ends with the command still ends there); the command is handed on as the bytes it
+/// is (one in another encoding than UTF-8 is not read as text and written again); and no
+/// driver is left out for its name (the settings are given in the environment, which
+/// takes any name, and not as `-c name=value`, which cannot take a name with `=` in it).
+fn drivers_kept_out_of_the_answer(repo_dir: &Path) -> Vec<(OsString, OsString)> {
     let Ok(raw) = run_git(repo_dir, &["config", "-z", "--get-regexp", r"^merge\..*\.driver$"]) else {
         // None is set: git ends badly when nothing matches.
         return Vec::new();
     };
-    let mut options = Vec::new();
-    // Each is "<key>\n<value>" and ended by a NUL.
+    let mut settings = Vec::new();
+    // Each is "<name>\n<value>" and ended by a NUL.
     for entry in raw.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
-        let entry = String::from_utf8_lossy(entry);
-        let Some((key, command)) = entry.split_once('\n') else {
+        let Some(at) = entry.iter().position(|&b| b == b'\n') else {
             continue;
         };
-        // A name with `=` in it cannot be given as an option: left as it is, and if it
-        // writes into the answer the answer is refused.
-        if key.contains('=') || command.trim().is_empty() {
+        let (name, command) = (&entry[..at], &entry[at + 1..]);
+        if command.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        options.push("-c".to_owned());
-        options.push(format!("{key}={{ {command}\n}} 1>&2"));
+        let mut kept_out = b"exec 1>&2\n".to_vec();
+        kept_out.extend_from_slice(command);
+        settings.push((as_given(name), as_given(&kept_out)));
     }
-    options
+    settings
+}
+
+/// Bytes as a word for a program, unchanged.
+#[cfg(unix)]
+fn as_given(bytes: &[u8]) -> OsString {
+    use std::os::unix::ffi::OsStringExt;
+    OsString::from_vec(bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+fn as_given(bytes: &[u8]) -> OsString {
+    OsString::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
 pub fn merge_tree_dry_run(
@@ -716,12 +740,20 @@ pub fn merge_tree_dry_run(
     base_oid: &str,
     branch_oid: &str,
 ) -> Result<MergeDryRun, WorktreeError> {
-    let mut args = drivers_kept_out_of_the_answer(repo_dir);
-    args.extend(
-        ["merge-tree", "--write-tree", "--name-only", "-z", base_oid, branch_oid].map(str::to_owned),
-    );
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = git(repo_dir, &args)?;
+    let mut merge = Program::new("git")
+        .args(["merge-tree", "--write-tree", "--name-only", "-z", base_oid, branch_oid])
+        .cwd(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let drivers = drivers_kept_out_of_the_answer(repo_dir);
+    if !drivers.is_empty() {
+        merge = merge.env("GIT_CONFIG_COUNT", drivers.len().to_string());
+        for (at, (name, value)) in drivers.into_iter().enumerate() {
+            merge = merge
+                .env(format!("GIT_CONFIG_KEY_{at}"), name)
+                .env(format!("GIT_CONFIG_VALUE_{at}"), value);
+        }
+    }
+    let out = merge.output()?;
     // With `-z`, a merge that is clean answers with the merged tree's id and one NUL, and
     // nothing else. One that conflicts goes on: the names where it conflicts, each
     // NUL-ended, an empty one, and git's own words. The answer is taken only when it is
@@ -737,7 +769,7 @@ pub fn merge_tree_dry_run(
     let cmd = format!("git merge-tree --write-tree {base_oid} {branch_oid}");
     let not_gits_alone = || WorktreeError::Git {
         cmd: cmd.clone(),
-        stderr: "something beside git wrote into git's answer (a merge driver of the project's that writes to its output), so the merge could not be read; nothing was merged".to_owned(),
+        stderr: "something beside git wrote into git's answer, so the merge could not be read; nothing was merged".to_owned(),
     };
     match out.code {
         Some(0) => out
@@ -748,13 +780,14 @@ pub fn merge_tree_dry_run(
             .ok_or_else(not_gits_alone),
         Some(1) => {
             let mut fields = out.stdout.split(|&b| b == 0);
-            let mut paths: Vec<String> = Vec::new();
-            if fields.next().and_then(is_a_tree).is_some() {
-                paths = fields
-                    .take_while(|name| !name.is_empty())
-                    .map(|name| String::from_utf8_lossy(name).into_owned())
-                    .collect();
+            // Git's answer begins with the tree's id; the names where it conflicts follow.
+            if fields.next().and_then(is_a_tree).is_none() {
+                return Err(not_gits_alone());
             }
+            let mut paths: Vec<String> = fields
+                .take_while(|name| !name.is_empty())
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect();
             // A conflict is one whatever could be read of where: it is never shown as none.
             if paths.is_empty() {
                 paths.push("(git did not say in which files)".to_owned());
@@ -1169,6 +1202,8 @@ const QUIET: &[&str] = &[
     "MERGE_RR",
     "AUTO_MERGE",
     "REBASE_HEAD",
+    // Left by `git branch --edit-description` once the description is saved.
+    "EDIT_DESCRIPTION",
     "index",
     "gitdir",
     "commondir",
@@ -1224,7 +1259,11 @@ fn kept_beyond_a_quiet_checkout(
             || name.starts_with("fsmonitor")
             || name.starts_with("sharedindex.")
             // The index of its own that a look at the copy makes its tree in, for a moment.
-            || name.starts_with("cf4-shown-index-");
+            || name.starts_with("cf4-shown-index-")
+            // What git leaves when it has finished, with nothing in it: the folder of a
+            // series of picks, and the folder a merge of notes worked in.
+            || (name == "sequencer" && !has_something(&own.join("sequencer").join("todo")))
+            || (name == "NOTES_MERGE_WORKTREE" && !has_something(&own.join(&name)));
         if !quiet {
             note(&name);
         }
@@ -1299,25 +1338,25 @@ fn is_an_operation(name: &str, own: &Path) -> bool {
         | "REVERT_HEAD" => true,
         // Only while its list of what is still to do has something in it. Its size is
         // asked, and it is not read: a subject in another encoding than UTF-8 is in it.
-        "sequencer" => std::fs::metadata(own.join("sequencer").join("todo"))
-            .is_ok_and(|todo| todo.len() > 0),
-        other => {
-            other.starts_with("BISECT_")
-                || other.starts_with("refs/bisect/")
-                || other.starts_with("NOTES_MERGE_")
-        }
+        "sequencer" => has_something(&own.join("sequencer").join("todo")),
+        // What git itself goes by for a merge of notes that is under way.
+        "NOTES_MERGE_PARTIAL" | "NOTES_MERGE_REF" => true,
+        other => other.starts_with("BISECT_") || other.starts_with("refs/bisect/"),
     }
 }
 
 /// One thing git keeps for a checkout, said as what git is in the middle of; by its own name
 /// when it is not one of these.
 fn in_words(name: &str, own: &Path) -> String {
+    // Each says what was found. It says what git is in the middle of only where the thing
+    // is there for no other reason: git takes it away when the operation ends.
     let words = match name {
         "MERGE_AUTOSTASH" => "changes set aside for a merge",
-        "MERGE_HEAD" | "MERGE_MSG" | "MERGE_MODE" | "SQUASH_MSG" => "a merge",
+        "MERGE_HEAD" => "a merge",
+        "MERGE_MSG" | "MERGE_MODE" => "a message kept for the next commit",
+        "SQUASH_MSG" => "a squashed merge that is not committed yet",
         "rebase-merge" => "a rebase",
         "TAG_EDITMSG" => "the message of a tag that was not made",
-        "EDIT_DESCRIPTION" => "a branch's description that was not saved",
         // Git keeps patches being applied where it keeps one kind of rebase.
         "rebase-apply" if own.join("rebase-apply").join("applying").exists() => {
             "patches being applied (git am)"
@@ -1331,13 +1370,23 @@ fn in_words(name: &str, own: &Path) -> String {
             "a bisect"
         }
         bisect if bisect.starts_with("refs/bisect/") => "a bisect",
-        notes if notes.starts_with("NOTES_MERGE_") => "a merge of notes",
+        "NOTES_MERGE_PARTIAL" | "NOTES_MERGE_REF" => "a merge of notes",
+        "NOTES_MERGE_WORKTREE" => "files of a merge of notes",
         alone if alone.starts_with("refs/worktree/") || alone.starts_with("refs/rewritten/") => {
             "refs that are this copy's alone"
         }
-        other => return format!("`{other}`, which git keeps for this copy alone"),
+        other => return format!("`{other}`, in git's own folder for this copy"),
     };
     words.to_owned()
+}
+
+/// Whether there is a file with something in it, or a folder with something in it, here.
+fn has_something(at: &Path) -> bool {
+    match std::fs::metadata(at) {
+        Ok(found) if found.is_dir() => std::fs::read_dir(at).is_ok_and(|mut inside| inside.next().is_some()),
+        Ok(found) => found.len() > 0,
+        Err(_) => false,
+    }
 }
 
 /// Whether the repository that answers at this folder has this commit.
