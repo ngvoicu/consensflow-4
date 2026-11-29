@@ -2177,6 +2177,48 @@ mod tests {
     // The sixth look (T-55).
 
     #[test]
+    fn what_git_keeps_for_a_copy_that_is_no_unfinished_operation_does_not_stop_an_accept() {
+        // An accept refuses while git has an operation under way in the copy that the
+        // worker can finish or give up. What git keeps for the copy otherwise is not that:
+        // the folder of a submodule the worker set up, a tool's own folder, a message that
+        // a pick with `--no-commit` left for the next commit, an editor's leftover. A task
+        // refused for those could never be accepted, for a reason nobody can act on.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // A repository to be a submodule of the project's.
+        let lib = tmp.path().join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        init_repo(&lib);
+        worker_git(
+            &repo,
+            &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &lib.to_string_lossy(), "vendor/lib"],
+        );
+        worker_git(&repo, &["commit", "-q", "-m", "a submodule"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        // The worker sets the submodule up in its copy, as a build needs it.
+        worker_git(copy, &["-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init"]);
+        let own = git::run_git_text(copy, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let own = Path::new(own.trim());
+        assert!(own.join("modules").is_dir(), "git keeps the submodule's own folder with the copy's");
+        // And other things that are no operation under way.
+        fs::create_dir_all(own.join("lfs").join("tmp")).unwrap();
+        fs::write(own.join(".COMMIT_EDITMSG.swp"), "an editor's").unwrap();
+        fs::create_dir_all(own.join("sequencer")).unwrap();
+        fs::write(copy.join("app.txt"), "line1\nthe work\n").unwrap();
+
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.conflicts.is_empty() && diff.notes.is_empty(), "{diff:?}");
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "line1\nthe work\n");
+    }
+
+    #[test]
     fn an_answer_that_is_not_gits_alone_is_refused_and_nothing_is_merged() {
         // A driver that could not be kept out of git's answer (its name cannot be given as
         // an option) and writes into it: which of what is there is git's cannot be told.

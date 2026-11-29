@@ -5006,6 +5006,51 @@ fn a_host_that_only_lists_ends_nothing_and_says_what_it_found() {
     );
 }
 
+/// A measurement, not a check: how much is written down through a turn that starts many
+/// processes, as a build does, and how long one look takes with that much in the store.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "a measurement; run by name"]
+fn measure_what_is_written_down_through_a_turn_that_starts_many_processes() {
+    use cf_process::identity;
+    let scene = Scene::new(Door::TypedLine);
+    // Six hundred commands, sixteen at a time, each with a shell and a program of its
+    // own that lives a little under half a second: twelve hundred processes in a turn.
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; seq 1 600 | xargs -n1 -P 16 sh -c 'sleep 0.4'; cf4 task finish 'built'"],
+    );
+    let began = Instant::now();
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let took = began.elapsed();
+    let store = cf_ledger::Ledger::open(&scene.root.join("board.sqlite3")).unwrap();
+    let project = store.projects().unwrap().remove(0);
+    let seat = store.seat_by_name(project.id, "w1").unwrap().unwrap();
+    let rows = store.seat_processes(seat.id).unwrap();
+    let read = Instant::now();
+    let seen: Vec<identity::Seen> = store
+        .seat_processes(seat.id)
+        .unwrap()
+        .into_iter()
+        .map(|row| identity::Seen { unique: row.unique, version: row.version })
+        .collect();
+    let read = read.elapsed();
+    let look = Instant::now();
+    let live = identity::all().unwrap();
+    let named = identity::theirs(&live, &seen, None);
+    let look = look.elapsed();
+    let _ = writeln!(
+        std::io::stdout(),
+        "a turn of {took:?} that started about 1200 processes: {} rows written down; reading them back {read:?}; \
+         one reading of all {} processes and the rule {look:?}; {} named now",
+        rows.len(),
+        live.len(),
+        named.len()
+    );
+}
+
 const STAND_IN: Scripted = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
 
 #[test]

@@ -350,17 +350,18 @@ pub fn text_shown(bytes: &[u8]) -> String {
     }
 }
 
-/// What git has unfinished in a checkout, in words; `None` when there is nothing. A commit
-/// made then would finish it for whoever began it, or hold a conflict's marks, and what is
-/// still to do of it would be left out of the work.
+/// The operations of git's that are under way in a checkout, in words; `None` when there
+/// is none. A commit made then would finish one for whoever began it, or hold a
+/// conflict's marks, and what is still to do of it would be left out of the work.
 ///
-/// It goes by no list of the things git can be in the middle of: three looks in a row
-/// found one more that a list had missed (a merge left pending, a series of picks with one
-/// settled, a list of what is to do that could not be read as text). Whatever git keeps
-/// for the checkout beyond what a quiet one has counts ([`unfinished_work`]), and so do
-/// files left in conflict.
+/// Three looks in a row found one that a short list of names had missed (a merge left
+/// pending, a series of picks with one settled, a list of what is to do that could not be
+/// read as text). So it is found by the look that goes by no list of names
+/// ([`unfinished_work`]: whatever git keeps for the checkout beyond what a quiet one has),
+/// and of what that finds, only what is an operation the worker can finish or give up
+/// stops an accept ([`is_an_operation`]); and so do files left in conflict.
 pub fn half_done(checkout_dir: &Path) -> Result<Option<String>, WorktreeError> {
-    let mut what = unfinished_work(checkout_dir)?;
+    let mut what = kept_beyond_a_quiet_checkout(checkout_dir, true)?;
     if !run_git(checkout_dir, &["ls-files", "--unmerged"])?.is_empty() {
         what.push("files left in conflict".to_owned());
     }
@@ -1190,10 +1191,23 @@ const QUIET: &[&str] = &[
 /// some. Whatever is there and is not what a quiet checkout has counts, and what is not
 /// known by name is named as it is.
 pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError> {
+    kept_beyond_a_quiet_checkout(checkout_dir, false)
+}
+
+/// What [`unfinished_work`] finds; with `only_operations`, only what is an operation of
+/// git's that is under way and can be finished or given up there ([`is_an_operation`]).
+fn kept_beyond_a_quiet_checkout(
+    checkout_dir: &Path,
+    only_operations: bool,
+) -> Result<Vec<String>, WorktreeError> {
     let own = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"])?;
     let own = Path::new(own.trim());
     let mut found: Vec<String> = Vec::new();
-    let mut note = |what: String| {
+    let mut note = |name: &str| {
+        if only_operations && !is_an_operation(name, own) {
+            return;
+        }
+        let what = in_words(name, own);
         if !found.contains(&what) {
             found.push(what);
         }
@@ -1212,7 +1226,7 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
             // The index of its own that a look at the copy makes its tree in, for a moment.
             || name.starts_with("cf4-shown-index-");
         if !quiet {
-            note(in_words(&name, own));
+            note(&name);
         }
     }
 
@@ -1232,7 +1246,7 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
             for name in listed.lines().map(str::trim) {
                 let its_own = !name.is_empty() && !name.starts_with("refs/");
                 if (its_own && !QUIET.contains(&name)) || alone(name) {
-                    note(in_words(name, own));
+                    note(name);
                 }
             }
         }
@@ -1247,7 +1261,7 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
                 "BISECT_EXPECTED_REV",
             ] {
                 if run_git_text(checkout_dir, &["rev-parse", "--verify", "--quiet", name]).is_ok() {
-                    note(in_words(name, own));
+                    note(name);
                 }
             }
             let listed = run_git_text(
@@ -1261,11 +1275,38 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
                 ],
             )?;
             for name in listed.lines().map(str::trim).filter(|name| !name.is_empty()) {
-                note(in_words(name, own));
+                note(name);
             }
         }
     }
     Ok(found)
+}
+
+/// Whether something git keeps for a checkout is an operation under way there, which
+/// whoever began it can finish or give up: a merge (and changes set aside for one), a
+/// rebase or patches being applied, a pick, a revert, a series of either with something
+/// still to do, a bisect, a merge of notes. As git's own `status` has them, with the two
+/// it does not show.
+///
+/// Not these, which a quiet checkout does not have and which are no operation: the folder
+/// of a submodule that was set up in the checkout, a tool's own folder, an editor's
+/// leftover, a message kept for the next commit (`MERGE_MSG` after a pick with
+/// `--no-commit`, `SQUASH_MSG`), an empty folder a series left. An accept that refused for
+/// those could never be made, for a reason nobody can act on.
+fn is_an_operation(name: &str, own: &Path) -> bool {
+    match name {
+        "MERGE_HEAD" | "MERGE_AUTOSTASH" | "rebase-merge" | "rebase-apply" | "CHERRY_PICK_HEAD"
+        | "REVERT_HEAD" => true,
+        // Only while its list of what is still to do has something in it. Its size is
+        // asked, and it is not read: a subject in another encoding than UTF-8 is in it.
+        "sequencer" => std::fs::metadata(own.join("sequencer").join("todo"))
+            .is_ok_and(|todo| todo.len() > 0),
+        other => {
+            other.starts_with("BISECT_")
+                || other.starts_with("refs/bisect/")
+                || other.starts_with("NOTES_MERGE_")
+        }
+    }
 }
 
 /// One thing git keeps for a checkout, said as what git is in the middle of; by its own name
