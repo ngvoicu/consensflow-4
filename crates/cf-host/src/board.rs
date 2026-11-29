@@ -432,6 +432,22 @@ impl BoardRuntime {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
+        if let (Caller::Seat(seat), false) = (&caller, looks) {
+            // A seat's call that changes something comes from that seat's terminal. One
+            // that waited for the board's turn while its terminal was ended (its task was
+            // accepted, the person stopped it) is not carried out for a terminal that is
+            // gone: a read done then marked as read what nobody read.
+            let has_terminal = self
+                .slots()
+                .get(&seat.id)
+                .is_some_and(|slot| slot.live.is_some());
+            if !has_terminal {
+                return Err(BoardError::Refused(format!(
+                    "{}'s terminal is gone: what was asked from it is not carried out",
+                    seat.name
+                )));
+            }
+        }
         if let (Caller::Seat(seat), Some(session)) = (&caller, session) {
             // The agent's own call says what its harness calls its session.
             if let Some(live) = self

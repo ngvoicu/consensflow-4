@@ -655,6 +655,30 @@ impl Board {
                 message_label(message_id)
             )));
         }
+        // A worker that holds no task any more has no terminal to read the answer in: it
+        // asked about a task that was accepted since. Said to whoever answers, at once;
+        // the answer is not kept where it would be read at the head of another task.
+        if let Party::Seat(asker) = question.from {
+            let worker = self
+                .ledger
+                .seat(asker)?
+                .filter(|seat| seat.role == SeatRole::Worker);
+            if let Some(worker) = worker {
+                if self.ledger.open_task_of(worker.id)?.is_none() {
+                    let about = question.task_id.map_or_else(
+                        || "a task that is finished".to_owned(),
+                        |task| format!("{}, which is finished", task_label(task)),
+                    );
+                    return refused(format!(
+                        "{name} asked this about {about}, and holds no task now: it has no \
+                         terminal to read an answer in, and would read it at the head of \
+                         its next task. Nothing was sent. If it still matters, put it into \
+                         a task: cf4 task new \"<title>\" --brief \"<text>\" --to {name}",
+                        name = worker.name
+                    ));
+                }
+            }
+        }
         let now = self.now();
         self.ledger.mark_read(&[question.id], now)?;
         if let Some(task_id) = question.task_id {
@@ -2103,6 +2127,28 @@ mod tests {
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         demo.board.say(&demo.chief, &demo.project, "w1", "And another.").unwrap();
+    }
+
+    #[test]
+    fn an_answer_to_a_worker_whose_task_is_finished_is_refused_and_not_kept_for_its_next() {
+        // It asks, then finishes in the same turn; its task is accepted; the question is
+        // answered after that. Kept, the answer was read at the head of its next task.
+        let demo = demo();
+        let task = given(&demo);
+        read(&demo, &demo.worker);
+        demo.board.ask(&demo.worker, "Add a README too?").unwrap();
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        let asked = read(&demo, &demo.chief);
+        let question = asked.iter().find(|m| m.kind == MessageKind::Question).unwrap().id;
+        demo.board.accepted(task.id, true).unwrap();
+        match demo.board.answer(&demo.chief, &demo.project, question, "Yes, add one.") {
+            Err(BoardError::Refused(why)) => {
+                assert!(why.contains("w1 asked this about T-1, which is finished"), "{why}");
+                assert!(why.contains("Nothing was sent") && why.contains("cf4 task new"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(read(&demo, &demo.worker).is_empty());
     }
 
     #[test]

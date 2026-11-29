@@ -2915,6 +2915,41 @@ fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
 }
 
 #[test]
+fn a_line_written_just_before_an_accept_is_never_marked_read_unread() {
+    // The task is reported; a line is written to its worker and the task accepted at
+    // once, as a Chief does in one turn. The line is typed to the worker while the merge
+    // runs, and its read waits for the board; the accept ends its terminal. Carried out
+    // after that, the read marked as read what nobody had read.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
+            &format!("cf4 inbox > {}", scene.o("after.txt")),
+            &format!("cf4 inbox > {}", scene.o("next.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["say", "w1", "One more thing about T-1."]);
+    assert!(scene.cf4(&["task", "accept", "T-1"]).contains("T-1 is merged into the project"));
+
+    // Either it read the line in time, for real, or the line is still unread and waits:
+    // never read by nobody.
+    std::thread::sleep(Duration::from_millis(1500));
+    let read_it = scene.out("after.txt").contains("One more thing about T-1.");
+    let unread = seat_shown(&scene, "w1").unread;
+    assert!(read_it != (unread == 1), "read: {read_it}, unread: {unread}, what it read: {:?}", scene.out("after.txt"));
+    if !read_it {
+        // It waits for the worker's next task, and is read with it.
+        scene.cf4(&["task", "new", "Say bye", "--brief", "Write bye.", "--to", "w1"]);
+        wait(20, "it to read what waited", || scene.out("next.txt").contains("One more thing about T-1.")
+            || scene.out("after.txt").contains("One more thing about T-1."));
+    }
+}
+
+#[test]
 fn a_chief_that_reads_after_all_is_said_to_have_read() {
     let scene = Scene::new(Door::TypedLine);
     // Told twice, it does not read; written to once more, it does.

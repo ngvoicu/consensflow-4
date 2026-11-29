@@ -121,53 +121,96 @@ fn shape_of(verb: &[&str]) -> Shape {
     }
 }
 
-/// A command line, read from left to right. An option's value is the word after it,
-/// whatever that word looks like (`--brief "--json"` is a brief), or what follows its `=`.
-/// What comes after a bare `--` is never read as an option.
+/// A command line, read once from left to right.
+///
+/// Before a bare `--`, a word that begins with two dashes is an option: one every command
+/// takes, one of this command's own, or `--help`. Any other is refused, a mistyped
+/// `--projet` among them: left as a word of the text, the command ran on another project
+/// with the option's name in what it wrote. An option's value is the word after it,
+/// whatever that word looks like (`--brief "--json"` is a brief; so is `--brief --`), or
+/// what follows its `=`. After `--`, every word is a word.
 struct Line {
     options: Vec<(&'static str, String)>,
     switches: Vec<&'static str>,
+    help: bool,
     words: Vec<String>,
     /// What came after `--`, when there was one.
     after: Vec<String>,
+}
+
+fn is_option(word: &str) -> bool {
+    word.len() > 2 && word.starts_with("--")
 }
 
 impl Line {
     fn read(args: &[String]) -> Result<Self, String> {
         // The command is named by its first words, wherever the options that every
         // command takes stand; what it takes beside them is known from there.
-        let first = Self::read_as(args, Shape::default())?;
-        let verb: Vec<&str> = first.words.iter().take(2).map(String::as_str).collect();
-        Self::read_as(args, shape_of(&verb))
+        let mut verb: Vec<&str> = Vec::new();
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            if word == "--" || verb.len() == 2 {
+                break;
+            }
+            let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+            if EVERYWHERE_VALUES.contains(&name) {
+                if name == word {
+                    words.next();
+                }
+            } else if !is_option(word) {
+                verb.push(word);
+            }
+        }
+        Self::read_as(args, shape_of(&verb), &verb.join(" "))
     }
 
-    fn read_as(args: &[String], shape: Shape) -> Result<Self, String> {
-        let (head, after) = match args.iter().position(|arg| arg == "--") {
-            Some(at) => (&args[..at], args[at + 1..].to_vec()),
-            None => (args, Vec::new()),
-        };
+    fn read_as(args: &[String], shape: Shape, written: &str) -> Result<Self, String> {
         let mut line = Line {
             options: Vec::new(),
             switches: Vec::new(),
+            help: false,
             words: Vec::new(),
-            after,
+            after: Vec::new(),
         };
-        // An option that stood after free text had begun, and how many words there were
-        // before it: more words after it, and it stands inside the text.
+        // One of the command's own options that stood after its free text had begun, and
+        // how many words there were before it: more words after it, and it stands inside
+        // the text.
         let mut in_text: Option<(&'static str, usize)> = None;
-        let mut head = head.iter();
-        while let Some(word) = head.next() {
+        let mut rest = args.iter();
+        while let Some(word) = rest.next() {
+            if word == "--" {
+                line.after = rest.cloned().collect();
+                break;
+            }
+            if !is_option(word) {
+                line.words.push(word.clone());
+                continue;
+            }
             let (name, joined) = match word.split_once('=') {
-                Some((name, value)) if name.starts_with("--") => (name, Some(value)),
-                _ => (word.as_str(), None),
+                Some((name, value)) => (name, Some(value)),
+                None => (word.as_str(), None),
             };
-            let known = |names: [&'static [&'static str]; 2]| {
-                names.into_iter().flatten().copied().find(|known| *known == name)
-            };
-            let option = if let Some(option) = known([EVERYWHERE_VALUES, shape.values]) {
+            let among = |names: &'static [&'static str]| names.iter().copied().find(|known| *known == name);
+            let everywhere = among(EVERYWHERE_VALUES).or(among(EVERYWHERE_SWITCHES)).is_some() || name == "--help";
+            let text_began = shape.text_from.is_some_and(|from| line.words.len() > from);
+            // After the text has begun, one of the options every command takes may be a
+            // word of the text: an agent that reports on `--json` writes it there. Taken
+            // for the option, the text would go out without it and nobody would know.
+            if everywhere && text_began {
+                return Err(format!(
+                    "{name} stands after the text began: is it an option, or a word of the \
+                     text? An option goes before the text: cf4 {name} … {written} …. Text \
+                     that holds {name} goes in quotes, or after --: cf4 {written} -- <text>"
+                ));
+            }
+            if name == "--help" {
+                line.help = true;
+                continue;
+            }
+            let option = if let Some(option) = among(EVERYWHERE_VALUES).or(among(shape.values)) {
                 let value = match joined {
                     Some(value) => value.to_owned(),
-                    None => head
+                    None => rest
                         .next()
                         .ok_or_else(|| format!("{option} needs a value"))?
                         .clone(),
@@ -177,25 +220,27 @@ impl Line {
                 }
                 line.options.push((option, value));
                 option
-            } else if let Some(switch) = known([EVERYWHERE_SWITCHES, shape.switches]) {
+            } else if let Some(switch) = among(EVERYWHERE_SWITCHES).or(among(shape.switches)) {
                 if joined.is_some() {
                     return Err(format!("{switch} takes no value"));
                 }
-                if !line.switches.contains(&switch) {
-                    line.switches.push(switch);
+                if line.switches.contains(&switch) {
+                    return Err(format!("{switch} is given twice"));
                 }
+                line.switches.push(switch);
                 switch
             } else {
-                line.words.push(word.clone());
-                continue;
+                return Err(format!(
+                    "{name} is not an option of cf4 {written}. If it is a word of the text, \
+                     put the text in quotes, or after --: cf4 {written} -- <text>"
+                ));
             };
-            if shape.text_from.is_some_and(|from| line.words.len() > from) {
+            if text_began {
                 in_text.get_or_insert((option, line.words.len()));
             }
         }
-        // An option before the text or after it is the option. One with text on both
-        // sides may be a word of the text: taken for the option, the text would go out
-        // without it and nobody would know.
+        // One of the command's own options before the text or after it is the option. With
+        // text on both sides it may be a word of the text.
         if let Some((option, _)) = in_text.filter(|(_, words)| line.words.len() > *words) {
             return Err(format!(
                 "{option} stands inside the text: is it an option, or a word of the text? \
@@ -226,6 +271,19 @@ impl Line {
     /// The words, with what came after `--`: all of it is what the command is about.
     fn all(&self) -> Vec<String> {
         [self.words.as_slice(), self.after.as_slice()].concat()
+    }
+
+    /// Whether help was asked for: `--help` before any text, or `-h` as the one word after
+    /// the command's name. Never run as the command with "--help" for its text.
+    fn asks_for_help(&self) -> bool {
+        let named = match self.words.first().map(String::as_str) {
+            Some("project" | "seat" | "task" | "copy" | "host") => 2,
+            _ => 1,
+        };
+        self.help
+            || (self.after.is_empty()
+                && self.words.len() == named + 1
+                && self.words.last().is_some_and(|word| word == "-h"))
     }
 }
 
@@ -267,6 +325,14 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let socket = line.option("--socket").map(PathBuf::from);
     let project = line.option("--project");
     let json = line.switch("--json");
+    if line.asks_for_help() {
+        return Ok(Invocation {
+            socket,
+            project,
+            json,
+            command: Command::Help,
+        });
+    }
 
     // The command as it was written, for what is said of it afterwards.
     let written = line.words.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
@@ -460,17 +526,21 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             note: text_of(all.get(3..).unwrap_or(&[]), "what to change")?,
         }),
         ["task", "finish"] => {
-            let rest = all.get(2..).unwrap_or(&[]);
-            // A task may be named first; without one it is the task the seat holds.
-            let (task_id, rest) = match rest.split_first() {
-                Some((first, more)) if looks_like_a_task(first) && !more.is_empty() => {
+            // A task may be named first; without one it is the task the seat holds. Named
+            // before `--` only: after it every word is the result's, one that looks like a
+            // task's name too.
+            let before = words.get(2..).unwrap_or(&[]);
+            let (task_id, before) = match before.split_first() {
+                Some((first, more))
+                    if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) =>
+                {
                     (Some(first.clone()), more)
                 }
-                _ => (None, rest),
+                _ => (None, before),
             };
             Command::Call(BoardCall::TaskFinish {
                 task_id,
-                result: text_of(rest, "the result")?,
+                result: text_of(&[before, after.as_slice()].concat(), "the result")?,
             })
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
@@ -549,14 +619,27 @@ mod tests {
         // What comes after `--` is what the command is about, as before it: a script that
         // puts `--` before a name is understood.
         assert_eq!(call(&["seat", "stop", "--", "alpha"]), BoardCall::SeatStop { name: "alpha".to_owned() });
-        // Those that take free words take them as before, dashes and all.
+        // After `--` every word is a word, dashes and all, and one that looks like a task's
+        // name or like an option too.
         assert_eq!(
             call(&["say", "w1", "--", "-v", "is", "a", "flag", "and", "so", "is", "--json"]),
             BoardCall::Say { to: "w1".to_owned(), body: "-v is a flag and so is --json".to_owned() }
         );
         assert_eq!(
-            call(&["task", "finish", "Implemented", "--dry-run", "support"]),
+            call(&["task", "finish", "--", "Implemented", "--dry-run", "support"]),
             BoardCall::TaskFinish { task_id: None, result: "Implemented --dry-run support".to_owned() }
+        );
+        assert_eq!(
+            call(&["task", "finish", "--", "T-99", "now", "passes"]),
+            BoardCall::TaskFinish { task_id: None, result: "T-99 now passes".to_owned() }
+        );
+        assert_eq!(
+            call(&["task", "finish", "T-3", "--", "T-99", "now", "passes"]),
+            BoardCall::TaskFinish { task_id: Some("T-3".to_owned()), result: "T-99 now passes".to_owned() }
+        );
+        assert_eq!(
+            call(&["task", "finish", "--", "--help"]),
+            BoardCall::TaskFinish { task_id: None, result: "--help".to_owned() }
         );
         // A harness's hook is never an error.
         assert!(matches!(parsed(&["turn-said", "/x", "--", "y"]).unwrap().command, Command::TurnSaid { .. }));
@@ -569,13 +652,21 @@ mod tests {
         let stop = parsed(&["seat", "stop", "beta", "--project=docs"]).unwrap();
         assert_eq!(stop.project.as_deref(), Some("docs"));
         assert_eq!(stop.command, Command::Call(BoardCall::SeatStop { name: "beta".to_owned() }));
-        let describe = parsed(&["project", "describe", "release notes", "--project=docs"]).unwrap();
-        assert_eq!(describe.project.as_deref(), Some("docs"));
-        assert_eq!(
-            describe.command,
-            Command::Call(BoardCall::ProjectDescribe { description: "release notes".to_owned() })
-        );
+        for line in [
+            &["--project=docs", "project", "describe", "release notes"][..],
+            &["project", "describe", "--project", "docs", "release notes"],
+        ] {
+            let describe = parsed(line).unwrap();
+            assert_eq!(describe.project.as_deref(), Some("docs"), "{line:?}");
+            assert_eq!(
+                describe.command,
+                Command::Call(BoardCall::ProjectDescribe { description: "release notes".to_owned() }),
+                "{line:?}"
+            );
+        }
         assert_eq!(parsed(&["--socket=/tmp/a b.sock", "board"]).unwrap().socket, Some(PathBuf::from("/tmp/a b.sock")));
+        assert!(parsed(&["--json", "say", "w1", "hello", "there"]).unwrap().json);
+        assert_eq!(parsed(&["board", "--watch"]).unwrap().command, Command::Board { watch: true });
 
         // An option's value is the word after it, whatever that word looks like: a brief
         // about a flag is a brief, and what follows it is read as before.
@@ -593,62 +684,88 @@ mod tests {
             call(&["task", "new", "A", "--brief=--to", "--to=w1"]),
             BoardCall::TaskNew { title: "A".to_owned(), brief: "--to".to_owned(), assignee: Some("w1".to_owned()) }
         );
+        assert_eq!(
+            call(&["task", "new", "A", "--brief", "--"]),
+            BoardCall::TaskNew { title: "A".to_owned(), brief: "--".to_owned(), assignee: None }
+        );
+        assert_eq!(
+            call(&["task", "new", "--to", "w1", "Fix", "it", "--brief", "As said."]),
+            BoardCall::TaskNew { title: "Fix it".to_owned(), brief: "As said.".to_owned(), assignee: Some("w1".to_owned()) }
+        );
 
-        // An option is one only for the commands that take it. Elsewhere it is a word: what
-        // an agent writes of another command's option goes out whole, as it always did.
+        // A word with two dashes that is no option of the command is not run as text: a
+        // mistyped `--projet` wrote "--projet=docs" into another project's description.
+        // It is said, with how to write it if it is text.
+        for line in [
+            &["project", "describe", "Release notes", "--projet=docs"][..],
+            &["task", "finish", "Implemented", "--dry-run", "support"],
+            &["ask", "Should", "we", "keep", "--model", "selection"],
+            &["say", "w1", "go", "--to", "the", "store"],
+            &["seat", "stop", "w1", "--watch"],
+            &["inbox", "--anyway"],
+            &["board", "--model", "x"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("is not an option of cf4") && why.contains("after --"), "{line:?}: {why}");
+        }
+        // One of the options every command takes, after the text has begun: an agent that
+        // reports on `--json` writes it there. Taken for the option, the report went out
+        // without the flag it was about. It is asked, at the end of the text as inside it.
+        for line in [
+            &["task", "finish", "Implemented", "--json", "support"][..],
+            &["task", "finish", "Added", "support", "for", "--json"],
+            &["say", "you", "Use", "--json", "for", "machine-readable", "output"],
+            &["say", "w1", "use", "--project", "docs", "next", "time"],
+            &["project", "describe", "Release notes", "--project=docs"],
+            &["say", "w1", "see", "--help"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("stands after the text began"), "{line:?}: {why}");
+        }
+        // One of the command's own with text on both sides of it.
+        let why = parsed(&["task", "new", "Fix", "--to", "w1", "it"]).unwrap_err();
+        assert!(why.contains("stands inside the text"), "{why}");
+        // In quotes, the text holds what it holds.
         assert_eq!(
-            call(&["say", "w1", "go", "--to", "the", "store"]),
-            BoardCall::Say { to: "w1".to_owned(), body: "go --to the store".to_owned() }
+            call(&["say", "w1", "the --json flag is broken"]),
+            BoardCall::Say { to: "w1".to_owned(), body: "the --json flag is broken".to_owned() }
         );
-        assert_eq!(
-            call(&["ask", "Should", "I", "add", "a", "--name", "option", "or", "--model=x?"]),
-            BoardCall::Ask { question: "Should I add a --name option or --model=x?".to_owned() }
-        );
-        assert_eq!(
-            call(&["task", "finish", "T-3", "added", "--watch", "and", "--anyway"]),
-            BoardCall::TaskFinish { task_id: Some("T-3".to_owned()), result: "added --watch and --anyway".to_owned() }
-        );
-        // In a command that takes no free text, such a word is one too many, and is said.
+
+        // One given twice, a switch with a value, an option with none.
         for (line, says) in [
-            (&["seat", "stop", "w1", "--watch"][..], "takes nothing more: \"--watch\""),
-            (&["inbox", "--anyway"], "takes nothing more: \"--anyway\""),
-            (&["board", "--model", "x"], "takes nothing more: \"--model\""),
-            // One given twice, a switch with a value, an option with none.
-            (&["board", "--project", "a", "--project=b"], "--project is given twice"),
+            (&["board", "--project", "a", "--project=b"][..], "--project is given twice"),
+            (&["board", "--json", "--json"], "--json is given twice"),
             (&["board", "--json=1"], "--json takes no value"),
             (&["task", "new", "A", "--brief"], "--brief needs a value"),
         ] {
             let why = parsed(line).unwrap_err();
             assert!(why.contains(says), "{line:?}: {why}");
         }
-        // An option of the command's own, or one every command takes, with text on both
-        // sides of it: an option, or a word of the text? Taken for the option, the text
-        // would go out without it and nobody would know. It is asked, not guessed.
+    }
+
+    #[test]
+    fn asking_for_help_is_never_run_as_the_command() {
+        // `cf4 task finish --help` marked the task done, with "--help" for its result.
         for line in [
-            &["say", "w1", "the", "--json", "flag", "is", "broken"][..],
-            &["say", "w1", "use", "--project", "docs", "next", "time"],
-            &["task", "new", "Fix", "--to", "w1", "it"],
-            &["task", "finish", "wrote", "--socket=x", "handling"],
+            &["task", "finish", "--help"][..],
+            &["task", "finish", "-h"],
+            &["project", "describe", "--help"],
+            &["say", "-h"],
+            &["say", "--help"],
+            &["--help"],
+            &["-h"],
+            &["help"],
+            &["task", "new", "--help", "--to", "w1"],
+            &["seat", "stop", "--help"],
+            &["board", "-h"],
         ] {
-            let why = parsed(line).unwrap_err();
-            assert!(why.contains("stands inside the text"), "{line:?}: {why}");
+            assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
         }
-        // Before the text or after it, it is the option; in quotes or after `--`, the text.
-        let say = parsed(&["say", "w1", "use", "it", "next", "time", "--project", "docs"]).unwrap();
-        assert_eq!(say.project.as_deref(), Some("docs"));
-        assert_eq!(say.command, Command::Call(BoardCall::Say { to: "w1".to_owned(), body: "use it next time".to_owned() }));
-        assert!(parsed(&["--json", "say", "w1", "hello", "there"]).unwrap().json);
+        // A word of the text that is `-h` is a word.
         assert_eq!(
-            call(&["say", "w1", "the --json flag is broken"]),
-            BoardCall::Say { to: "w1".to_owned(), body: "the --json flag is broken".to_owned() }
+            call(&["say", "w1", "-h", "prints", "help"]),
+            BoardCall::Say { to: "w1".to_owned(), body: "-h prints help".to_owned() }
         );
-        assert_eq!(
-            call(&["task", "new", "--to", "w1", "Fix", "it", "--brief", "As said."]),
-            BoardCall::TaskNew { title: "Fix it".to_owned(), brief: "As said.".to_owned(), assignee: Some("w1".to_owned()) }
-        );
-        // Where it is written does not matter, before the command or after it.
-        assert!(parsed(&["--json", "board", "--watch"]).unwrap().json);
-        assert_eq!(parsed(&["board", "--watch"]).unwrap().command, Command::Board { watch: true });
     }
 
     #[test]

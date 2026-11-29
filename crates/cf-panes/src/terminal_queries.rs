@@ -8,6 +8,10 @@ pub const OSC_7501_QUERY_REPLY_BODY: &str =
     "?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
 
 const MAX_OSC_PAYLOAD: usize = 8192;
+/// How much more of a sequence that is longer than that is passed over while its end is
+/// looked for. A status report with a long line of text is longer: its state must not be
+/// lost with its text, or the seat would be shown at work for good.
+const MAX_OSC_PASSED_OVER: usize = 1 << 20;
 const MAX_CSI_PAYLOAD: usize = 64;
 const MAX_MSG_LEN: usize = 1024;
 
@@ -89,6 +93,9 @@ enum ParserState {
     Esc,
     Osc(Vec<u8>),
     OscEsc(Vec<u8>),
+    /// A sequence longer than is kept: its beginning, and how much of it was passed over.
+    OscCut(Vec<u8>, usize),
+    OscCutEsc(Vec<u8>),
     Csi(Vec<u8>),
 }
 
@@ -129,7 +136,7 @@ impl QueryScanner {
                 },
                 ParserState::Osc(mut buf) => match b {
                     0x07 => {
-                        handle_osc(&buf, Terminator::Bel, &mut outcome);
+                        handle_osc(&buf, false, Terminator::Bel, &mut outcome);
                         ParserState::Ground
                     }
                     0x1b => ParserState::OscEsc(buf),
@@ -138,13 +145,35 @@ impl QueryScanner {
                             buf.push(b);
                             ParserState::Osc(buf)
                         } else {
-                            ParserState::Ground
+                            // Longer than is kept: what there is of it is kept, and its
+                            // end is looked for. A report's state stands at its beginning.
+                            ParserState::OscCut(buf, 1)
                         }
                     }
                 },
+                ParserState::OscCut(buf, over) => match b {
+                    0x07 => {
+                        handle_osc(&buf, true, Terminator::Bel, &mut outcome);
+                        ParserState::Ground
+                    }
+                    0x1b => ParserState::OscCutEsc(buf),
+                    _ if over < MAX_OSC_PASSED_OVER => ParserState::OscCut(buf, over + 1),
+                    // No end in sight: not a report.
+                    _ => ParserState::Ground,
+                },
+                ParserState::OscCutEsc(buf) => match b {
+                    b'\\' => {
+                        handle_osc(&buf, true, Terminator::St, &mut outcome);
+                        ParserState::Ground
+                    }
+                    b']' => ParserState::Osc(Vec::new()),
+                    b'[' => ParserState::Csi(Vec::new()),
+                    0x1b => ParserState::Esc,
+                    _ => ParserState::Ground,
+                },
                 ParserState::OscEsc(buf) => match b {
                     b'\\' => {
-                        handle_osc(&buf, Terminator::St, &mut outcome);
+                        handle_osc(&buf, false, Terminator::St, &mut outcome);
                         ParserState::Ground
                     }
                     b']' => ParserState::Osc(Vec::new()),
@@ -172,9 +201,13 @@ impl QueryScanner {
     }
 }
 
-fn handle_osc(payload: &[u8], term: Terminator, out: &mut ScanOutcome) {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return;
+/// `cut` says the sequence was longer than is kept, and `payload` is its beginning.
+fn handle_osc(payload: &[u8], cut: bool, term: Terminator, out: &mut ScanOutcome) {
+    // A beginning may end in the middle of a character.
+    let text = match std::str::from_utf8(payload) {
+        Ok(text) => text,
+        Err(bad) if cut => std::str::from_utf8(&payload[..bad.valid_up_to()]).unwrap_or(""),
+        Err(_) => return,
     };
     let Some((code, body)) = text.split_once(';') else {
         return;
@@ -189,7 +222,7 @@ fn handle_osc(payload: &[u8], term: Terminator, out: &mut ScanOutcome) {
                 reply.extend_from_slice(term.as_bytes());
                 out.replies_always.push(reply.clone());
                 out.ordered_replies_detached.push(reply);
-            } else if let Some(update) = parse_osc7501_body(body) {
+            } else if let Some(update) = parse_osc7501(body, cut) {
                 out.status_updates.push(update);
             }
         }
@@ -233,6 +266,13 @@ fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome) {
 }
 
 pub fn parse_osc7501_body(body: &str) -> Option<Osc7501State> {
+    parse_osc7501(body, false)
+}
+
+/// A status report's body. With `cut`, the body is the beginning of one that was longer
+/// than is kept: its last part is not whole. A line of text there is taken as far as it
+/// goes and said to be cut; anything else that is cut is left out.
+fn parse_osc7501(body: &str, cut: bool) -> Option<Osc7501State> {
     let mut state_raw: Option<&str> = None;
     let mut kind: Option<BlockedKind> = None;
     let mut app: Option<String> = None;
@@ -240,11 +280,17 @@ pub fn parse_osc7501_body(body: &str) -> Option<Osc7501State> {
     let mut progress: Option<u8> = None;
     let mut msg: Option<String> = None;
 
-    for part in body.split(':') {
+    let parts: Vec<&str> = body.split(':').collect();
+    let last = parts.len().saturating_sub(1);
+    for (at, part) in parts.into_iter().enumerate() {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
         if v.is_empty() || v.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            continue;
+        }
+        let part_is_cut = cut && at == last;
+        if part_is_cut && k != "msg" {
             continue;
         }
         match k {
@@ -264,7 +310,7 @@ pub fn parse_osc7501_body(body: &str) -> Option<Osc7501State> {
                     progress = Some(pct.min(100));
                 }
             }
-            "msg" => msg = decode_msg(v),
+            "msg" => msg = decode_msg(v, part_is_cut),
             _ => {}
         }
     }
@@ -292,29 +338,93 @@ pub fn parse_osc7501_body(body: &str) -> Option<Osc7501State> {
     }
 }
 
-fn decode_msg(raw: &str) -> Option<String> {
+/// A report's line of text: one line, with nothing in it a terminal would act on, and not
+/// longer than is kept. One that was longer, or whose report was cut, ends in "…": whoever
+/// passes it on can say it is not all of it.
+fn decode_msg(raw: &str, cut: bool) -> Option<String> {
+    // What is encoded comes four characters at a time: a cut one is taken up to the last
+    // whole four.
+    let raw = if cut { &raw[..raw.len() - raw.len() % 4] } else { raw };
     let bytes = STANDARD
         .decode(raw)
         .or_else(|_| STANDARD_NO_PAD.decode(raw))
         .or_else(|_| URL_SAFE.decode(raw))
         .or_else(|_| URL_SAFE_NO_PAD.decode(raw))
         .ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let cleaned: String = text
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // A cut one may end in the middle of a character.
+        Err(bad) if cut => {
+            let whole = bad.utf8_error().valid_up_to();
+            String::from_utf8_lossy(&bad.as_bytes()[..whole]).into_owned()
+        }
+        Err(_) => return None,
+    };
+    // One line: where a line ended, a space stands, so that its words stay apart.
+    let mut one_line = text
         .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_MSG_LEN)
-        .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
+        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control());
+    let mut cleaned: String = one_line.by_ref().take(MAX_MSG_LEN).collect();
+    if cleaned.trim().is_empty() {
+        return None;
     }
+    if cut || one_line.next().is_some() {
+        cleaned.push('…');
+    }
+    Some(cleaned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_with_a_long_line_of_text_is_still_a_report() {
+        // A harness that puts the agent's whole reply into its report that the turn ended.
+        // Dropped for its length, the seat was shown at work for good: no reminder, no
+        // note, and everything written to it held for "it is working".
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        for (chars, cut) in [(500, false), (1024, false), (1025, true), (3000, true), (7000, true), (200_000, true)] {
+            let reply: String = "I wrote the file. ".chars().cycle().take(chars).collect();
+            let report = format!("\x1b]7501;state=done:app=agy:msg={}\x07", STANDARD.encode(&reply));
+            let mut scanner = QueryScanner::new();
+            let out = scanner.feed(report.as_bytes());
+            let [Osc7501State::Record(record)] = out.status_updates.as_slice() else {
+                panic!("{chars} characters: {:?}", out.status_updates);
+            };
+            assert_eq!(record.state, ProgramState::Done, "{chars}");
+            assert_eq!(record.app.as_deref(), Some("agy"), "{chars}");
+            let msg = record.msg.as_deref().expect("its line of text");
+            assert!(msg.starts_with("I wrote the file. I wrote"), "{chars}: {msg}");
+            // Said to be cut when it is, and only then.
+            assert_eq!(msg.ends_with('…'), cut, "{chars}: {} characters kept", msg.chars().count());
+            assert!(msg.chars().count() <= MAX_MSG_LEN + 1, "{chars}");
+            // What follows the report is read as before.
+            let next = scanner.feed(b"\x1b]7501;state=working:app=agy\x1b\\");
+            assert_eq!(next.status_updates.len(), 1, "{chars}");
+        }
+        // Cut in the middle of a character, or in a part that is no text: the state stands.
+        let reply = "é".repeat(6000);
+        let out = QueryScanner::new().feed(format!("\x1b]7501;state=done:msg={}\x07", STANDARD.encode(&reply)).as_bytes());
+        let [Osc7501State::Record(record)] = out.status_updates.as_slice() else { panic!("{:?}", out.status_updates) };
+        assert!(record.msg.as_deref().is_some_and(|msg| msg.starts_with("ééé") && msg.ends_with('…')));
+        let long_app = "a".repeat(9000);
+        let out = QueryScanner::new().feed(format!("\x1b]7501;state=done:app={long_app}\x07").as_bytes());
+        let [Osc7501State::Record(record)] = out.status_updates.as_slice() else { panic!("{:?}", out.status_updates) };
+        assert_eq!((record.state, record.app.as_deref()), (ProgramState::Done, None));
+        // A line that ends lines keeps its words apart.
+        let out = QueryScanner::new().feed(format!("\x1b]7501;state=done:msg={}\x07", STANDARD.encode("one\ntwo\r\nthree")).as_bytes());
+        let [Osc7501State::Record(record)] = out.status_updates.as_slice() else { panic!("{:?}", out.status_updates) };
+        assert_eq!(record.msg.as_deref(), Some("one two  three"));
+        // A sequence with no end is no report, and what follows it is read again.
+        let mut scanner = QueryScanner::new();
+        let mut endless = b"\x1b]7501;state=done:msg=".to_vec();
+        endless.extend(std::iter::repeat_n(b'A', MAX_OSC_PAYLOAD + MAX_OSC_PASSED_OVER + 10));
+        assert!(scanner.feed(&endless).status_updates.is_empty());
+        assert_eq!(scanner.feed(b"\x1b]7501;state=idle\x07").status_updates.len(), 1);
+    }
 
     #[test]
     fn answers_osc7501_probe_strictly_before_da1_in_single_write() {
