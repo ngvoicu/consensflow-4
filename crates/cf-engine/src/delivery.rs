@@ -47,6 +47,20 @@ pub enum Hold {
 }
 
 impl Hold {
+    /// The reason, as a seat's agent reads it on the board: what the person did in a
+    /// terminal is said of the person, not of the reader.
+    pub fn reason_for_a_seat(self) -> &'static str {
+        match self {
+            Hold::UnsentInput => "the person has unsent text in its terminal",
+            Hold::PersonAtIt => "the person is typing in its terminal",
+            Hold::ScreenOpen => {
+                "the person ran a command of its harness's own in its terminal, and its \
+                 screen may still be open"
+            }
+            other => other.reason(),
+        }
+    }
+
     /// The reason, as the person reads it beside the seat.
     pub fn reason(self) -> &'static str {
         match self {
@@ -82,6 +96,8 @@ pub enum GaveUp {
     Stuck,
     /// Its terminal could not be started. The person starts it.
     NotStarted,
+    /// The person stopped its seat, and the board starts no seat the person stopped.
+    Stopped,
 }
 
 impl Hold {
@@ -214,6 +230,8 @@ mod tests {
         for (facts, hold) in cases {
             assert_eq!(may_point(&facts), Err(hold), "{facts:?}");
             assert!(!hold.reason().is_empty());
+            // What a seat's agent reads never calls the reader "you".
+            assert!(!hold.reason_for_a_seat().contains("you"), "{hold:?}");
         }
     }
 }

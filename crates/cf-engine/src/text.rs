@@ -94,12 +94,23 @@ pub fn standing_task(
     text
 }
 
+/// What a worker that was not reached has not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// Its task, given to it and never read.
+    Given,
+    /// Its task, reported done and sent back with what to change.
+    SentBack,
+    /// Something written to it while it was in the middle of its task.
+    Later,
+}
+
 /// Whose trouble a notice is about, and who reads it.
 pub struct TroubleWith<'a> {
     pub task: &'a str,
     pub worker: &'a str,
-    /// The task was given and its worker has not read it: the task itself did not arrive.
-    pub task_unread: bool,
+    /// What of the task its worker has not read.
+    pub unread: Unread,
     /// The person reads this; else the Chief does.
     pub for_the_person: bool,
 }
@@ -112,7 +123,6 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
     use crate::board::Trouble;
     let TroubleWith { task, worker, .. } = *with;
     let changes = format!("What it changed so far: cf4 task diff {task}.");
-    let ask_the_person = "cf4 say you \"<what you want of them>\"";
     match trouble {
         Trouble::Silent { said_then, said_after } => {
             let head = format!(
@@ -146,22 +156,40 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             }
         }
         Trouble::NotReached { why, gave_up } => {
-            let what = if with.task_unread {
-                format!("{task} has not reached worker {worker}: {why}.")
-            } else {
-                format!(
+            // Of a seat the person stopped, what the board saw is that: said of the person
+            // to the Chief, and to the person as their own doing.
+            let stopped = *gave_up == crate::delivery::GaveUp::Stopped;
+            let why = match (stopped, with.for_the_person) {
+                (true, true) => "you stopped it",
+                (true, false) => "the person stopped it",
+                (false, _) => why,
+            };
+            let what = match with.unread {
+                Unread::Given => format!("{task} has not reached worker {worker}: {why}."),
+                Unread::SentBack => format!(
+                    "{task}, sent back to worker {worker}, has not reached it: {why}."
+                ),
+                Unread::Later => format!(
                     "Worker {worker}, in the middle of {task}, has not read what was last \
                      written to it: {why}. {changes}"
-                )
+                ),
+            };
+            let gave_up_how = if stopped {
+                "The board starts no seat that was stopped."
+            } else {
+                "The board has stopped trying by itself."
             };
             let next = what_would_help(worker, *gave_up, with.for_the_person);
-            format!("{what} The board has stopped trying by itself. {next}")
+            format!("{what} {gave_up_how} {next}")
         }
         Trouble::TerminalEnded => {
+            // A line to it gives it something to read, and a seat with something to read
+            // is started: the Chief's own line does it, and so does the person's.
+            let line = format!("A line to it starts it again: cf4 say {worker} \"<what to do>\"");
             let next = if with.for_the_person {
-                format!("Start it again with: cf4 seat start {worker}.")
+                format!("{line}; or start it with: cf4 seat start {worker}.")
             } else {
-                format!("Only the person can start it: {ask_the_person}.")
+                format!("{line}.")
             };
             format!(
                 "Worker {worker}'s terminal ended while {task} was under way, and nothing \
@@ -195,8 +223,31 @@ fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person:
             "Nothing more is told to it until the person has had a hand in its terminal: \
              {ask_the_person}."
         ),
-        (GaveUp::NotStarted, true) => format!("Start it with: cf4 seat start {seat}."),
-        (GaveUp::NotStarted, false) => format!("Only the person can start it: {ask_the_person}."),
+        (GaveUp::NotStarted | GaveUp::Stopped, true) => {
+            format!("Start it with: cf4 seat start {seat}.")
+        }
+        (GaveUp::NotStarted | GaveUp::Stopped, false) => {
+            format!("Only the person can start it: {ask_the_person}.")
+        }
+    }
+}
+
+/// What whoever was told a seat was not reached is told when it reads after all: what was
+/// said before is over, and nobody need look into it.
+pub fn read_after_all_body(seat: &str, is_chief: bool, task: Option<&str>) -> String {
+    let who = if is_chief {
+        format!("The Chief ({seat})")
+    } else {
+        format!("Worker {seat}")
+    };
+    match task {
+        Some(task) => format!(
+            "{who} has now read what had not got to it: {task} is with it. What was said of \
+             it before is over."
+        ),
+        None => format!(
+            "{who} has now read what had not got to it. What was said of it before is over."
+        ),
     }
 }
 
@@ -220,9 +271,19 @@ pub fn unread_body(
     } else {
         ""
     };
+    let stopped = gave_up == crate::delivery::GaveUp::Stopped;
+    let why = match (stopped, for_the_person) {
+        (true, true) => "you stopped it",
+        (true, false) => "the person stopped it",
+        (false, _) => why,
+    };
+    let gave_up_how = if stopped {
+        "The board starts no seat that was stopped."
+    } else {
+        "The board has stopped trying by itself."
+    };
     format!(
-        "{who} has not read what was last written to it: {why}.{waits} The board has stopped \
-         trying by itself. {}",
+        "{who} has not read what was last written to it: {why}.{waits} {gave_up_how} {}",
         what_would_help(seat, gave_up, for_the_person)
     )
 }

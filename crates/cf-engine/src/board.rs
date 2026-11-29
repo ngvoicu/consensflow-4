@@ -177,7 +177,12 @@ impl Board {
         // folder has to be there. One that is not is never guessed at from how it is
         // written: a link whose end was cleaned away, or a path that crosses a file, reads
         // as a folder of the project it is written in, and the write went there.
-        let Ok(leads_to) = std::fs::canonicalize(asked) else {
+        // A folder, and nothing else: a file names no project, nor does a link to one,
+        // which leads into whatever project the file is in.
+        let leads_to = std::fs::canonicalize(asked)
+            .ok()
+            .filter(|leads_to| leads_to.is_dir());
+        let Some(leads_to) = leads_to else {
             return Err(BoardError::NotFound(format!(
                 "no folder is at {named}. A project is named by its short name (see them \
                  with: cf4 project list) or by a folder that is there."
@@ -535,12 +540,16 @@ impl Board {
                     }
                 }
             }
-            // What the Chief or the person wrote has got to it now: whatever was told of
-            // it before (that nothing got to it, say) is over, and what it does from here
-            // is told of anew. Reading the board's own lines changes nothing.
-            if messages.iter().any(|message| message.from != Party::Board) {
+            // Somebody was told that what is unread did not get to this worker, and it has
+            // read now: they are told that as well, so that nobody looks into what is over,
+            // and what the worker does from here is told of anew. Anything else that was
+            // told of a task stands until a new round.
+            if seat.role == SeatRole::Worker && !messages.is_empty() {
                 if let Some(task) = self.ledger.open_task_of(seat.id)? {
-                    self.ledger.task_set_told(task.id, false)?;
+                    if task.unreached {
+                        self.read_after_all(seat, Some(&task))?;
+                        self.ledger.task_set_told(task.id, false)?;
+                    }
                 }
             }
         }
@@ -1071,6 +1080,42 @@ impl Board {
         })
     }
 
+    /// A seat that somebody was told had not been reached has read after all: they are
+    /// told that too. For a seat with no work under way, whoever told of it calls this.
+    pub fn seat_read_after_all(&self, seat_id: i64) -> Result<(), BoardError> {
+        self.ledger.atomic(|| match self.ledger.seat(seat_id)? {
+            Some(seat) => self.read_after_all(&seat, None),
+            None => Ok(()),
+        })
+    }
+
+    fn read_after_all(&self, seat: &Seat, task: Option<&Task>) -> Result<(), BoardError> {
+        let to = match seat.role {
+            SeatRole::Chief => Party::Person,
+            SeatRole::Worker => self
+                .ledger
+                .chief(seat.project_id)?
+                .map_or(Party::Person, |chief| Party::Seat(chief.id)),
+        };
+        self.ledger.message_add(
+            &NewMessage {
+                project_id: seat.project_id,
+                to,
+                from: Party::Board,
+                task_id: task.map(|task| task.id),
+                kind: MessageKind::Note,
+                body: &text::read_after_all_body(
+                    &seat.name,
+                    seat.role == SeatRole::Chief,
+                    task.map(|task| task_label(task.id)).as_deref(),
+                ),
+                reply_to: None,
+            },
+            self.now(),
+        )?;
+        Ok(())
+    }
+
     fn tell_of_task(&self, seat: &Seat, task: &Task, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
         // Work under way: a task reported done waits for whoever decides, not for its worker.
         let under_way = matches!(
@@ -1082,7 +1127,11 @@ impl Board {
         }
         let chief = self.ledger.chief(seat.project_id)?;
         let to = chief.map_or(Party::Person, |chief| Party::Seat(chief.id));
-        self.ledger.task_set_told(task.id, true)?;
+        if matches!(trouble, Trouble::NotReached { .. }) {
+            self.ledger.task_set_unreached(task.id)?;
+        } else {
+            self.ledger.task_set_told(task.id, true)?;
+        }
         self.ledger.message_add(
             &NewMessage {
                 project_id: seat.project_id,
@@ -1093,8 +1142,13 @@ impl Board {
                 body: &text::trouble_body(&text::TroubleWith {
                     task: &task_label(task.id),
                     worker: &seat.name,
-                    // Given and not yet read by its worker: the task itself did not arrive.
-                    task_unread: task.state == TaskState::Queued,
+                    // Given and not yet read by its worker: the task itself did not arrive;
+                    // one that has a result was reported done and sent back.
+                    unread: match (task.state, &task.result) {
+                        (TaskState::Queued, None) => text::Unread::Given,
+                        (TaskState::Queued, Some(_)) => text::Unread::SentBack,
+                        _ => text::Unread::Later,
+                    },
                     for_the_person: to == Party::Person,
                 }, trouble),
                 reply_to: None,
@@ -1108,7 +1162,9 @@ impl Board {
     /// back or answered: a new round. It may be reminded once more, and told of once more.
     fn new_round(&self, task_id: i64) -> Result<(), BoardError> {
         self.ledger.task_set_nudged(task_id, false)?;
-        self.ledger.task_set_told(task_id, false)?;
+        // Nobody was told of this round yet. That the worker was not reached, if it was
+        // not, stays known until it reads: whoever was told hears of it then.
+        self.ledger.task_told_new_round(task_id)?;
         self.ledger.task_set_said(task_id, None)?;
         Ok(())
     }
@@ -1964,6 +2020,7 @@ mod tests {
             (GaveUp::NotRead, "cf4 say w1 ", "until the person"),
             (GaveUp::Stuck, "until the person has had a hand in its terminal", "cf4 say w1 "),
             (GaveUp::NotStarted, "Only the person can start it", "cf4 say w1 "),
+            (GaveUp::Stopped, "Only the person can start it", "cf4 say w1 "),
         ] {
             let demo = demo();
             given(&demo);
@@ -1971,12 +2028,58 @@ mod tests {
             assert!(demo.board.tell_of(worker, &Trouble::NotReached { why: "what the board saw", gave_up }).unwrap());
             let told = read(&demo, &demo.chief);
             let body = &told[0].body;
-            assert!(body.contains("T-1 has not reached worker w1: what the board saw"), "{gave_up:?}: {body}");
+            // Of a seat the person stopped, that is what the board saw, and it does not
+            // say it gave up trying: it never starts such a seat.
+            let saw = if gave_up == GaveUp::Stopped { "the person stopped it. The board starts no seat that was stopped." } else { "what the board saw. The board has stopped trying by itself." };
+            assert!(body.contains(&format!("T-1 has not reached worker w1: {saw}")), "{gave_up:?}: {body}");
             assert!(body.contains(to_chief), "{gave_up:?}: {body}");
             assert!(!body.contains(not_to_chief), "{gave_up:?}: {body}");
             assert!(body.contains("cf4 say you "), "{gave_up:?}: {body}");
             assert!(!body.contains("cf4 screen") && !body.contains("cf4 seat start"), "{gave_up:?}: {body}");
         }
+    }
+
+    #[test]
+    fn a_worker_that_reads_after_it_was_written_to_again_is_said_to_have_read() {
+        // Told that its task did not reach its worker, the Chief writes to it again, as the
+        // note says: a new round. This time it reads. The Chief, who was told it was not
+        // reached, is told that it has read; and told once.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        read(&demo, &demo.chief);
+        demo.board.say(&demo.chief, &demo.project, "w1", "Are you there?").unwrap();
+        // Not reached again in the new round: told again, for this round.
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(!demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert_eq!(read(&demo, &demo.chief).len(), 1);
+        // The person starts it: a new round again, and still not said to have read.
+        demo.board.started_again(worker).unwrap();
+        assert!(read(&demo, &demo.chief).is_empty());
+
+        read(&demo, &demo.worker);
+        let over = read(&demo, &demo.chief);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        read(&demo, &demo.worker);
+        assert!(read(&demo, &demo.chief).is_empty());
+    }
+
+    #[test]
+    fn a_task_sent_back_that_does_not_arrive_is_said_to_be_sent_back() {
+        // It read its task and reported; the Chief sent it back, and that did not arrive.
+        // The task reached it once: what has not is the sending back.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        demo.board.task_finish(&demo.worker, None, "wrote hi").unwrap();
+        read(&demo, &demo.chief);
+        demo.board.rework(&demo.chief, &demo.project, 1, "Add bye.").unwrap();
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        let body = read(&demo, &demo.chief)[0].body.clone();
+        assert!(body.contains("T-1, sent back to worker w1, has not reached it: it was told twice and has not read"), "{body}");
     }
 
     #[test]
@@ -2001,26 +2104,40 @@ mod tests {
         }
         assert!(!told[0].body.contains("has not reached"), "{}", told[0].body);
 
-        // It reads the reminder at last, a line of the board's own, and is silent: the
-        // Chief knows of this task already and is written nothing more.
+        // It reads the reminder at last: what the Chief was told is over, and the Chief is
+        // told so. Silent after that, it is told of as any silent worker is.
         assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
+        let over = read(&demo, &demo.chief);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it"), "{}", over[0].body);
+        assert!(demo.board.turn_ended(worker).unwrap());
+        let silent = read(&demo, &demo.chief);
+        assert_eq!(silent.len(), 1);
+        assert!(silent[0].body.contains("ended its turn on T-1 without reporting a result"), "{}", silent[0].body);
         assert!(!demo.board.turn_ended(worker).unwrap());
-        assert!(read(&demo, &demo.chief).is_empty());
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
     }
 
     #[test]
     fn a_worker_said_to_be_unreached_that_reads_late_and_forgets_is_told_of_as_silent() {
         // The board gave up on its task getting to it, and the Chief was told so. Then it
-        // read after all. What the Chief was told is no longer so, and must not stand in
-        // the way of what comes next.
+        // read after all. What the Chief was told is no longer so: the Chief is told that
+        // too, and it does not stand in the way of what comes next.
         let demo = demo();
-        given(&demo);
+        let task = given(&demo);
         let worker = seat_of(&demo.worker).id;
         assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
         assert_eq!(read(&demo, &demo.chief).len(), 1);
 
         read(&demo, &demo.worker);
+        let over = read(&demo, &demo.chief);
+        assert_eq!(over.len(), 1);
+        assert_eq!((over[0].kind, over[0].from, over[0].task_id), (MessageKind::Note, Party::Board, Some(task.id)));
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        // Once: reading again says nothing more.
+        read(&demo, &demo.worker);
+        assert!(read(&demo, &demo.chief).is_empty());
+
         assert!(demo.board.turn_ended(worker).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         read(&demo, &demo.worker);
@@ -2033,7 +2150,8 @@ mod tests {
 
     #[test]
     fn a_worker_whose_terminal_ended_is_told_of_and_the_person_is_whoever_decides_without_a_chief() {
-        // With a Chief: it is told, and that only the person can start the terminal.
+        // With a Chief: it is told, and that a line of its own starts the terminal again.
+        // Not that only the person can: a seat with something to read is started.
         let demo = demo();
         given(&demo);
         let worker = seat_of(&demo.worker).id;
@@ -2041,7 +2159,8 @@ mod tests {
         assert!(demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
         let told = read(&demo, &demo.chief);
         assert!(told[0].body.contains("Worker w1's terminal ended while T-1 was under way"), "{}", told[0].body);
-        assert!(told[0].body.contains("cf4 say you "), "{}", told[0].body);
+        assert!(told[0].body.contains("A line to it starts it again: cf4 say w1 "), "{}", told[0].body);
+        assert!(!told[0].body.contains("Only the person"), "{}", told[0].body);
         assert!(!told[0].body.contains("cf4 seat start"), "{}", told[0].body);
         assert!(!demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
 
@@ -2062,6 +2181,7 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].task_id, Some(task.id));
         assert!(told[0].body.contains("cf4 seat start w1"), "{}", told[0].body);
+        assert!(told[0].body.contains("A line to it starts it again: cf4 say w1 "), "{}", told[0].body);
 
         // Silent after its reminder, with no Chief: the person as well.
         board.turn_ended(seat.id).unwrap();
@@ -2274,7 +2394,10 @@ mod tests {
         std::fs::write(root.join("work/demo/README"), "a file").unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere/gone"), root.join("work/demo/to-gone")).unwrap();
         std::os::unix::fs::symlink(root.join("work/demo/README"), root.join("work/other/guide")).unwrap();
-        for missing in ["work/demo/not-built-yet", "work/demo/to-gone", "work/demo/to-gone/..", "work/other/guide/examples", "work/demo/README/x"] {
+        // Nor does a file, or a link to a file in another project.
+        std::os::unix::fs::symlink(root.join("work/demo/tools/inner/src"), root.join("work/other/to-inner")).unwrap();
+        assert_eq!(named(&at("work/other/to-inner")).unwrap(), "inner-tool", "a link to a folder leads there");
+        for missing in ["work/demo/not-built-yet", "work/demo/to-gone", "work/demo/to-gone/..", "work/other/guide/examples", "work/demo/README/x", "work/demo/README", "work/other/guide", "work/other/guide/"] {
             match named(&at(missing)) {
                 Err(BoardError::NotFound(why)) => assert!(why.contains("no folder is at"), "{missing}: {why}"),
                 other => panic!("{missing}: {other:?}"),

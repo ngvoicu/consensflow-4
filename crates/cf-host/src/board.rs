@@ -38,6 +38,9 @@ const TICK: Duration = Duration::from_millis(100);
 /// stops starting it: at start, or after a turn in which it did not read. Each start may be
 /// a paid turn of a model.
 const START_TRIES: u32 = 2;
+/// Why a seat is down when its harness never got as far as idle. Where to look is added
+/// for whoever reads it: the person can look at its last screen, a seat's agent cannot.
+const ENDED_AS_IT_STARTED: &str = "its harness ended as it started";
 /// How long an accept waits for the seat's turn to end. A seat reports its task from inside
 /// its turn, so whoever accepts at once arrives a moment before that turn is over.
 const ACCEPT_WAIT: Duration = Duration::from_secs(30);
@@ -170,9 +173,13 @@ struct SeatSlot {
     ended_pane: Option<String>,
     failed_starts: u32,
     start_error: Option<String>,
-    /// Somebody was told that what is unread did not get to this seat, which holds no work
-    /// under way: told once, until the seat reads, is being told again, or is started.
+    /// Somebody was told that what is unread did not get to this seat: told once for each
+    /// such spell, until the seat reads, is being told again, or is started.
     told_unread: bool,
+    /// Somebody was told so of this seat while it held no work under way, and it has not
+    /// read since: when it reads, they are told that as well. (Of a worker with work under
+    /// way, the board keeps this with the task.)
+    owed_a_word_when_it_reads: bool,
 }
 
 pub struct BoardRuntime {
@@ -572,7 +579,7 @@ impl BoardRuntime {
                 let seat =
                     board.seat_change(caller, project, &name, &harness, model.as_deref(), &args)?;
                 Ok(BoardReply::SeatChanged {
-                    seat: self.seat_view(&seat)?,
+                    seat: self.seat_view(&seat, true)?,
                 })
             }
             BoardCall::SeatAdd {
@@ -595,7 +602,7 @@ impl BoardRuntime {
                     &pass,
                 )?;
                 Ok(BoardReply::Seat {
-                    seat: self.seat_view(&seat)?,
+                    seat: self.seat_view(&seat, true)?,
                 })
             }
             BoardCall::SeatStop { name } => {
@@ -612,7 +619,7 @@ impl BoardRuntime {
                 self.touched(project);
                 let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
                 Ok(BoardReply::SeatStopped {
-                    seat: self.seat_view(&seat)?,
+                    seat: self.seat_view(&seat, true)?,
                     all_ended,
                 })
             }
@@ -650,7 +657,7 @@ impl BoardRuntime {
                 self.touched(project);
                 self.wake.notify_one();
                 Ok(BoardReply::SeatStarted {
-                    seat: self.seat_view(&seat)?,
+                    seat: self.seat_view(&seat, true)?,
                     failed,
                 })
             }
@@ -764,13 +771,16 @@ impl BoardRuntime {
                 }
                 // An agent whose harness could not be handed its place at launch reads it
                 // with the first inbox of its pane.
+                let mut read_after_all = false;
                 let brief = match caller {
                     Caller::Seat(seat) => self
                         .slots()
                         .get_mut(&seat.id)
                         .and_then(|slot| {
-                            // It read: whatever was said of it not being reached is over.
+                            // It read: whatever was said of it not being reached is over,
+                            // and whoever was told is told that as well.
                             slot.told_unread = false;
+                            read_after_all = std::mem::take(&mut slot.owed_a_word_when_it_reads);
                             slot.live.as_mut()
                         })
                         .and_then(|live| {
@@ -783,6 +793,11 @@ impl BoardRuntime {
                         }),
                     Caller::Person => None,
                 };
+                if let (true, Caller::Seat(seat)) = (read_after_all, caller) {
+                    // Somebody was told this seat was not reached while it held no work
+                    // under way, and it has read now: they are told that as well.
+                    board.seat_read_after_all(seat.id)?;
+                }
                 // A pane that was not there when its seat's task was read is told the task
                 // as it stands, once, beside what it reads now: a harness started again
                 // remembers nothing of it.
@@ -1041,52 +1056,62 @@ impl BoardRuntime {
     /// under way or on a moment passing are not this.
     fn tell_of_what_did_not_arrive(&self, seat_id: i64) {
         let newest = self.newest_unread(seat_id);
+        // A seat the person stopped is never started by the board: what is written to it
+        // waits, and whoever wrote hears of it.
+        let stopped = self
+            .board
+            .ledger()
+            .seat(seat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|seat| seat.stopped);
         let gave_up: Option<(String, GaveUp)> = {
-            let slots = self.slots();
-            let Some(slot) = slots.get(&seat_id) else {
-                return;
-            };
-            match &slot.live {
+            let mut slots = self.slots();
+            let slot = slots.entry(seat_id).or_default();
+            let gave_up = match &slot.live {
                 Some(live) => live
                     .telling
                     .held(self.now_ms(), newest)
                     .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
+                None if stopped => Some((String::new(), GaveUp::Stopped)),
                 None if slot.failed_starts >= START_TRIES => slot
                     .start_error
                     .clone()
                     .map(|why| (why, GaveUp::NotStarted)),
                 None => None,
+            };
+            match gave_up {
+                // It is being told, or waits on something that ends by itself: whatever
+                // was said of it not being reached is over.
+                None => {
+                    slot.told_unread = false;
+                    None
+                }
+                // Said once for each such spell, however much more is written to it
+                // meanwhile: a line that changes nothing brings no second note.
+                Some(_) if std::mem::replace(&mut slot.told_unread, true) => None,
+                first => first,
             }
         };
         let Some((why, gave_up)) = gave_up else {
-            // It is being told, or waits on something that ends by itself: whatever was
-            // said of it not being reached is over.
-            if let Some(slot) = self.slots().get_mut(&seat_id) {
-                slot.told_unread = false;
-            }
             return;
         };
-        if self.board.work_under_way(seat_id).unwrap_or(false) {
-            // Told of by its task, once for each round: the mark is with the task.
-            let trouble = Trouble::NotReached { why: &why, gave_up };
-            if let Ok(true) = self.board.tell_of(seat_id, &trouble) {
-                self.announce(seat_id);
+        let written = if self.board.work_under_way(seat_id).unwrap_or(false) {
+            // Told of by its task, and marked there: a host started again finds the mark.
+            self.board
+                .tell_of(seat_id, &Trouble::NotReached { why: &why, gave_up })
+        } else {
+            // The Chief, or a worker that holds no work under way.
+            let written = self.board.tell_of_seat(seat_id, &why, gave_up);
+            if let (Ok(true), Some(slot)) = (&written, self.slots().get_mut(&seat_id)) {
+                slot.owed_a_word_when_it_reads = true;
             }
-            return;
-        }
-        // The Chief, or a worker that holds no work under way: once, however much more is
-        // written to it meanwhile, until it reads, is being told again, or is started. What
-        // a terminal was told is this host's to know, and so is this.
-        let first = self
-            .slots()
-            .get_mut(&seat_id)
-            .is_some_and(|slot| !std::mem::replace(&mut slot.told_unread, true));
-        if first {
-            if let Ok(true) = self.board.tell_of_seat(seat_id, &why, gave_up) {
-                self.announce(seat_id);
-                // Whoever was written to is told in turn.
-                self.wake.notify_one();
-            }
+            written
+        };
+        if let Ok(true) = written {
+            self.announce(seat_id);
+            // Whoever was written to is told in turn.
+            self.wake.notify_one();
         }
     }
 
@@ -1545,13 +1570,6 @@ impl BoardRuntime {
     }
 
     fn pane_ended(&self, seat_id: i64, pane_id: &str) {
-        let seat_name = self
-            .board
-            .ledger()
-            .seat(seat_id)
-            .ok()
-            .flatten()
-            .map_or_else(|| "<its name>".to_owned(), |seat| seat.name);
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&seat_id) else {
@@ -1578,9 +1596,7 @@ impl BoardRuntime {
                 // It never got as far as idle: it ended as it started. Said at once, for a
                 // seat with nothing to read is not started a second time, and would sit
                 // there with no terminal and no reason.
-                slot.start_error = Some(format!(
-                    "its harness ended as it started; its last screen: cf4 screen {seat_name}"
-                ));
+                slot.start_error = Some(ENDED_AS_IT_STARTED.to_owned());
             }
             slot.ended_pane = Some(live.pane_id);
         }
@@ -1608,7 +1624,10 @@ impl BoardRuntime {
 
     // Views
 
-    fn seat_view(&self, seat: &Seat) -> Result<SeatView, BoardError> {
+    /// A seat as the board shows it. Why it is not getting on is said to whoever reads:
+    /// to the person with what the person can do; to a seat's agent, which can neither
+    /// start a seat nor look at a terminal, with what it can.
+    fn seat_view(&self, seat: &Seat, for_the_person: bool) -> Result<SeatView, BoardError> {
         let ledger = self.board.ledger();
         let unread = ledger.unread_for_seat(seat.id)?;
         let newest = unread.iter().map(|m| m.id).max();
@@ -1635,6 +1654,15 @@ impl BoardRuntime {
                     }),
             )
         };
+        let start_error = start_error.map(|why| {
+            if why != ENDED_AS_IT_STARTED {
+                why
+            } else if for_the_person {
+                format!("{why}; its last screen: cf4 screen {}", seat.name)
+            } else {
+                format!("{why}; only the person can look at its terminal")
+            }
+        });
         let live = pane_id
             .as_deref()
             .and_then(|id| self.panes.get(id))
@@ -1656,38 +1684,61 @@ impl BoardRuntime {
                 Some(why)
             } else {
                 self.board.under_way_with_nothing_to_read(seat)?.map(|task| {
-                    format!(
-                        "its terminal is gone while {} is under way; start it again with: \
-                         cf4 seat start {}",
-                        cf_proto::board::task_label(task.id),
-                        seat.name
-                    )
+                    let task = cf_proto::board::task_label(task.id);
+                    if for_the_person {
+                        format!(
+                            "its terminal is gone while {task} is under way; start it again \
+                             with: cf4 seat start {}",
+                            seat.name
+                        )
+                    } else {
+                        format!(
+                            "its terminal is gone while {task} is under way; a line to it \
+                             starts it again: cf4 say {} \"<text>\"",
+                            seat.name
+                        )
+                    }
                 })
             }
         } else if seat.stopped {
-            Some(format!("you stopped it; start it again with: cf4 seat start {}", seat.name))
+            Some(if for_the_person {
+                format!("you stopped it; start it again with: cf4 seat start {}", seat.name)
+            } else {
+                "the person stopped it; only the person can start it".to_owned()
+            })
         } else {
             let from_pane = self
                 .slots()
                 .get(&seat.id)
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.now_ms(), newest));
+            // Where looking at its terminal is what helps, the board says how to the
+            // person; a seat's agent cannot look, and is told who can.
+            let look = |why: &str| {
+                if for_the_person {
+                    format!("{why}; see: cf4 screen {}", seat.name)
+                } else {
+                    format!("{why}; only the person can look at its terminal")
+                }
+            };
+            let reason = |why: Hold| {
+                if for_the_person {
+                    why.reason()
+                } else {
+                    why.reason_for_a_seat()
+                }
+            };
             match from_pane {
-                // Where looking at its terminal is what helps, the board says how.
                 Some(Some(
                     why @ (Hold::Silent
                     | Hold::ToldNotStarted
                     | Hold::ToldNotRead
                     | Hold::ScreenOpen
                     | Hold::DoorNotTaken),
-                )) => {
-                    Some(format!("{}; see: cf4 screen {}", why.reason(), seat.name))
-                }
-                Some(why) => why.map(|why| why.reason().to_owned()),
+                )) => Some(look(reason(why))),
+                Some(why) => why.map(|why| reason(why).to_owned()),
                 None => Some(match start_error {
-                    Some(why) if why.contains("without reading") => {
-                        format!("{why}; see: cf4 screen {}", seat.name)
-                    }
+                    Some(why) if why.contains("without reading") => look(&why),
                     Some(why) => why,
                     None => Hold::NoPane.reason().to_owned(),
                 }),
@@ -1716,7 +1767,7 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let mut seats = Vec::new();
         for seat in ledger.seats(project.id)? {
-            seats.push(self.seat_view(&seat)?);
+            seats.push(self.seat_view(&seat, matches!(caller, Caller::Person))?);
         }
         let mut tasks = Vec::new();
         for task in ledger.tasks(project.id)? {

@@ -33,6 +33,13 @@ ALTER TABLE tasks ADD COLUMN said TEXT;
 /// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
 /// not getting on. Told once for each such time: the mark is kept here, where a terminal or
 /// a host started again finds it.
+/// In `tasks.told`: nobody was told (0); told that its worker is not getting on (1); told
+/// that what was written to its worker did not get to it (2); told so in a round that is
+/// over, and the worker has not read since (3): nobody need be told again of that round,
+/// and whoever was told still hears of it when the worker reads.
+const TOLD_UNREACHED: i64 = 2;
+const WAS_TOLD_UNREACHED: i64 = 3;
+
 const TASK_TOLD: &str = "
 ALTER TABLE tasks ADD COLUMN told INTEGER NOT NULL DEFAULT 0;
 ";
@@ -194,9 +201,14 @@ pub struct Task {
     pub result: Option<String>,
     /// Whether its seat was already told that a turn ended without the task being finished.
     pub nudged: bool,
-    /// Whether whoever decides on it was told that its worker is not getting on: silent
-    /// after its reminder, not reached by what was written to it, or its terminal ended.
+    /// Whether whoever decides on it was told, in this round, that its worker is not
+    /// getting on: silent after its reminder, not reached by what was written to it, or
+    /// its terminal ended.
     pub told: bool,
+    /// Whether they were told that what was written to its worker did not get to it, in
+    /// this round or one before, and the worker has not read since: when it reads after
+    /// all, they are told that as well.
+    pub unreached: bool,
     /// What its worker said as its turn ended with nothing reported, where its harness
     /// hands that over; none once the worker has reported, asked, or been written to.
     pub said: Option<String>,
@@ -409,7 +421,8 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         assignee,
         result,
         nudged: nudged != 0,
-        told: told != 0,
+        told: told == 1 || told == TOLD_UNREACHED,
+        unreached: told == TOLD_UNREACHED || told == WAS_TOLD_UNREACHED,
         said,
     }))
 }
@@ -737,6 +750,7 @@ impl Ledger {
             result: None,
             nudged: false,
             told: false,
+            unreached: false,
             said: None,
         })
     }
@@ -820,6 +834,26 @@ impl Ledger {
         self.conn()?.execute(
             "UPDATE tasks SET told = ?2 WHERE id = ?1",
             params![id, i64::from(told)],
+        )?;
+        Ok(())
+    }
+
+    /// A new round for a task: nobody was told of it yet. That its worker was not reached
+    /// and has not read since stays known.
+    pub fn task_told_new_round(&self, id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET told = CASE WHEN told IN (?2, ?3) THEN ?3 ELSE 0 END WHERE id = ?1",
+            params![id, TOLD_UNREACHED, WAS_TOLD_UNREACHED],
+        )?;
+        Ok(())
+    }
+
+    /// Writes down that whoever decides on a task was told that what was written to its
+    /// worker did not get to it.
+    pub fn task_set_unreached(&self, id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET told = ?2 WHERE id = ?1",
+            params![id, TOLD_UNREACHED],
         )?;
         Ok(())
     }
@@ -1383,7 +1417,30 @@ mod tests {
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
         ledger.task_set_told(task.id, true).unwrap();
+        let told = ledger.task(task.id).unwrap().unwrap();
+        assert!(told.told && !told.unreached);
+        // Told that it was not reached is told too, and says which.
+        ledger.task_set_unreached(task.id).unwrap();
+        let told = ledger.task(task.id).unwrap().unwrap();
+        assert!(told.told && told.unreached);
+        // A new round: nobody was told of it yet, and that it was not reached stays known
+        // until it reads; told again in the new round, it is told again.
+        ledger.task_told_new_round(task.id).unwrap();
+        let told = ledger.task(task.id).unwrap().unwrap();
+        assert!(!told.told && told.unreached);
+        ledger.task_told_new_round(task.id).unwrap();
+        assert!(ledger.task(task.id).unwrap().unwrap().unreached);
+        ledger.task_set_unreached(task.id).unwrap();
         assert!(ledger.task(task.id).unwrap().unwrap().told);
+        ledger.task_set_told(task.id, false).unwrap();
+        let told = ledger.task(task.id).unwrap().unwrap();
+        assert!(!told.told && !told.unreached);
+        // A new round after anything else that was told leaves nothing.
+        ledger.task_set_told(task.id, true).unwrap();
+        ledger.task_told_new_round(task.id).unwrap();
+        let told = ledger.task(task.id).unwrap().unwrap();
+        assert!(!told.told && !told.unreached);
+        ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
         old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; PRAGMA user_version = 6;")
