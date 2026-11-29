@@ -11,4 +11,9 @@ baseCommit: string, files: Array<FileChange>, patch: string,
  * What whoever looks must know and the patch does not show: lent files that were
  * staged, a repository of its own inside the copy.
  */
-notes: Array<string>, };
+notes: Array<string>, 
+/**
+ * Where the work conflicts with the project, when it cannot be merged as it is: what
+ * is shown is then what the work itself changed, and an accept is refused.
+ */
+conflicts: Array<string>, };

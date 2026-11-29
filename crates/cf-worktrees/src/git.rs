@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
 use cf_process::{Finished, Program};
@@ -245,8 +246,33 @@ pub fn patch_between(
         ":(top)",
     ];
     args.extend(excluded.iter().map(String::as_str));
-    let bytes = run_git(dir, &args)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(text_shown(&run_git(dir, &args)?))
+}
+
+/// Bytes as text for whoever reads a patch. What is UTF-8 is shown as it is. A byte that is
+/// not (a file in another encoding) is shown by its number, `\xE9`: one mark for every such
+/// byte would show two different lines as the same.
+pub fn text_shown(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                out.push_str(text);
+                return out;
+            }
+            Err(error) => {
+                let (good, bad) = rest.split_at(error.valid_up_to());
+                // Checked just above: the bytes up to the error are UTF-8.
+                out.push_str(std::str::from_utf8(good).unwrap_or_default());
+                let wrong = error.error_len().unwrap_or(bad.len()).max(1);
+                for byte in &bad[..wrong.min(bad.len())] {
+                    let _ = write!(out, "\\x{byte:02X}");
+                }
+                rest = &bad[wrong.min(bad.len())..];
+            }
+        }
+    }
 }
 
 /// How large each of `paths` is in a tree, for those that are files there.
@@ -504,15 +530,18 @@ pub fn merge_tree_dry_run(
         &["merge-tree", "--write-tree", "--name-only", base_oid, branch_oid],
     )?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    match out.code {
-        Some(0) => {
-            let tree_oid = stdout.lines().next().unwrap_or_default().trim().to_owned();
-            Ok(MergeDryRun::Clean { tree_oid })
-        }
-        Some(1) => {
+    // Git's answer begins with the merged tree's id. A merge driver of the project's may
+    // have written lines of its own before it, as it worked: what stands before the first
+    // line that is an object's id is not git's answer.
+    let is_an_id = |line: &str| {
+        matches!(line.len(), 40 | 64) && line.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let mut lines = stdout.lines().skip_while(|line| !is_an_id(line.trim()));
+    let tree_oid = lines.next().map(|line| line.trim().to_owned());
+    match (out.code, tree_oid) {
+        (Some(0), Some(tree_oid)) => Ok(MergeDryRun::Clean { tree_oid }),
+        (Some(1), Some(_)) => {
             let mut paths = Vec::new();
-            let mut lines = stdout.lines();
-            let _tree_line = lines.next();
             for line in lines {
                 if line.is_empty() {
                     break;
@@ -1109,6 +1138,11 @@ pub fn step_onto(repo_dir: &Path, branch: &str, commit: &str) -> Result<(), Work
             "--ff-only",
             "--no-squash",
             "--no-overwrite-ignore",
+            // Whatever the person's `merge.autostash` says: with their changes put away and
+            // brought back, what they had staged is staged no more, and an edit of a file
+            // the merge changes leaves their checkout in conflict. Without it git refuses
+            // the step where it would touch a file of theirs, and nothing of theirs moves.
+            "--no-autostash",
             commit,
         ])
         .cwd(repo_dir)

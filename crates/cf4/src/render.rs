@@ -473,7 +473,17 @@ pub fn reply(reply: &BoardReply) -> String {
             // merged, whatever is written into the copy afterwards. It stands last, where
             // whoever read the changes has it at hand.
             let name: String = shown.chars().take(SHOWN_NAME_SHORT).collect();
-            if !name.is_empty() {
+            if !diff.conflicts.is_empty() {
+                // It cannot be merged as it is: no command to merge it is offered.
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                let _ = writeln!(
+                    out,
+                    "\nIt cannot be merged as it is. Send it back with: cf4 task rework {} \"<what to change>\"",
+                    diff.task_id
+                );
+            } else if !name.is_empty() {
                 if !out.ends_with('\n') {
                     out.push('\n');
                 }

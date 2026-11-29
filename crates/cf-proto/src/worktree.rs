@@ -52,6 +52,10 @@ pub struct WorktreeDiff {
     /// staged, a repository of its own inside the copy.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Where the work conflicts with the project, when it cannot be merged as it is: what
+    /// is shown is then what the work itself changed, and an accept is refused.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

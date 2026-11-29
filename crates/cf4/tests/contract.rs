@@ -4914,6 +4914,27 @@ fn what_is_shown_is_what_the_accept_does_to_the_project() {
 }
 
 #[test]
+fn work_that_conflicts_is_shown_as_what_it_changed_and_no_accept_is_offered() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo theirs > README.md; cf4 task finish 'changed the readme'"]);
+    scene.cf4(&["task", "new", "Change it", "--brief", "Change README.md.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    std::fs::write(scene.project.join("README.md"), "ours\n").unwrap();
+    git(&scene.project, &["add", "README.md"]);
+    git(&scene.project, &["commit", "-q", "-m", "ours"]);
+
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("Note: It conflicts with the project in README.md."), "{shown}");
+    assert!(shown.contains("+theirs"), "{shown}");
+    // No command to merge it: the one that helps.
+    assert!(!shown.contains("--shown"), "{shown}");
+    assert!(shown.trim_end().ends_with("It cannot be merged as it is. Send it back with: cf4 task rework T-1 \"<what to change>\""), "{shown}");
+    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok && format!("{said}{why}").contains("T-1 was not merged: it conflicts"), "{said}{why}");
+    assert_eq!(std::fs::read_to_string(scene.project.join("README.md")).unwrap(), "ours\n");
+}
+
+#[test]
 fn a_look_is_good_for_its_own_task_and_round_and_for_no_other() {
     let scene = Scene::new(Door::TypedLine);
     scene.seat(

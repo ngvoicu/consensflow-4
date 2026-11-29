@@ -81,7 +81,7 @@ class FixtureLink implements Link {
           case "taskDiff":
             return {
               kind: "board",
-              reply: { reply: "diff", diff: { taskId: request.call.task_id, branch: `cf4/${request.call.task_id}`, baseCommit: "0a1b2c3", files: [{ path: "web/src/format.ts", kind: "modified" }], patch: PATCH, notes: [] }, shown: "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4" },
+              reply: { reply: "diff", diff: { taskId: request.call.task_id, branch: `cf4/${request.call.task_id}`, baseCommit: "0a1b2c3", files: [{ path: "web/src/format.ts", kind: "modified" }], patch: PATCH, notes: [], conflicts: [] }, shown: "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4" },
             };
           case "inbox":
             return {

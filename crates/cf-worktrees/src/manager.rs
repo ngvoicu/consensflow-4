@@ -302,11 +302,7 @@ impl WorktreeManager {
     ) -> Result<Look, WorktreeError> {
         let copy_path = Path::new(&record.path);
         // The same paths accept stages, named the same way.
-        let to_stage: Vec<String> = git::status_for_a_look(copy_path)?
-            .into_iter()
-            .filter(|e| !carry::is_carried(&e.path, &record.carried_paths))
-            .map(|e| e.path)
-            .collect();
+        let to_stage = Self::to_stage(git::status_for_a_look(copy_path)?, record);
         let tree = git::tree_with(copy_path, &to_stage)?;
         let copy_head = git::rev_parse_head(copy_path)?;
         let ours = git::rev_parse_head(project_dir)?;
@@ -338,6 +334,19 @@ impl WorktreeManager {
         })
     }
 
+    /// The paths of a copy that are to be staged for its work: every one the folder has
+    /// otherwise than what is staged (changed, taken away, new), and none that is lent. A
+    /// path that is staged already and as the folder has it needs nothing: a file taken
+    /// away with `git rm` is in neither, and git refuses to be told of it again.
+    fn to_stage(status: Vec<git::StatusEntry>, record: &WorktreeRecord) -> Vec<String> {
+        status
+            .into_iter()
+            .filter(|entry| entry.y != ' ')
+            .filter(|entry| !carry::is_carried(&entry.path, &record.carried_paths))
+            .map(|entry| entry.path)
+            .collect()
+    }
+
     /// Git repositories of their own that a change brings and `tree` does not declare as
     /// submodules: git records a link to such a one, and none of its files.
     fn embedded(dir: &Path, tree: &str, changes: &[git::TreeChange]) -> Vec<String> {
@@ -364,7 +373,6 @@ impl WorktreeManager {
         project_dir: &Path,
         record: &WorktreeRecord,
     ) -> Result<(Look, WorktreeDiff), WorktreeError> {
-        let copy_path = Path::new(&record.path);
         let look = self.look_name(project_dir, record)?;
         let mut notes = Vec::new();
         // What the accept would change in the project: from the project's commit to the
@@ -383,20 +391,19 @@ impl WorktreeManager {
                 )
             }
         };
-        let changes = git::changes_between(copy_path, &from, &to)?;
-        let is_lent = |change: &git::TreeChange| {
-            carry::is_carried(&change.path, &record.carried_paths)
-                || change
-                    .from
-                    .as_ref()
-                    .is_some_and(|from| carry::is_carried(from, &record.carried_paths))
-        };
+        // Drawn where the project is checked out: by the project's own word of how its
+        // files are shown (`.gitattributes`), not the copy's, which may be an older one.
+        let changes = git::changes_between(project_dir, &from, &to)?;
         // What is lent to the copy is the person's own: if the worker staged or committed
-        // it, it is named, and its content is not shown to whoever looks.
+        // it, the change adds a file under a lent name. It is named, and its content is not
+        // shown to whoever looks. A file the project itself has under that name (it began
+        // to track it, or renamed another to it) is no loan: its changes are shown.
+        let is_lent = |change: &git::TreeChange| {
+            change.status == 'A' && carry::is_carried(&change.path, &record.carried_paths)
+        };
         let mut left_out: Vec<String> = Vec::new();
         for change in changes.iter().filter(|change| is_lent(change)) {
             left_out.push(change.path.clone());
-            left_out.extend(change.from.clone());
         }
         if !left_out.is_empty() {
             notes.push(format!(
@@ -404,7 +411,7 @@ impl WorktreeManager {
                 left_out.join(", ")
             ));
         }
-        let embedded = Self::embedded(copy_path, &to, &changes);
+        let embedded = Self::embedded(project_dir, &to, &changes);
         if !embedded.is_empty() {
             notes.push(format!(
                 "A git repository of its own is inside the copy: {}. Git would record only a link to it, and none of its files: an accept refuses it.",
@@ -417,7 +424,7 @@ impl WorktreeManager {
             .filter(|change| change.status == 'A' && change.new_mode != "160000" && !is_lent(change))
             .map(|change| change.path.as_str())
             .collect();
-        let sizes = git::sizes_in(copy_path, &to, &added)?;
+        let sizes = git::sizes_in(project_dir, &to, &added)?;
         let mut too_large: Vec<(&str, u64)> = added
             .iter()
             .filter_map(|path| sizes.get(*path).map(|size| (*path, *size)))
@@ -425,7 +432,7 @@ impl WorktreeManager {
             .collect();
         too_large.sort_unstable();
         left_out.extend(too_large.iter().map(|(path, _)| (*path).to_owned()));
-        let mut patch = git::patch_between(copy_path, &from, &to, &left_out)?;
+        let mut patch = git::patch_between(project_dir, &from, &to, &left_out)?;
         for (path, size) in too_large {
             let _ = writeln!(patch, "new file {path}: {size} bytes, too large to show here");
         }
@@ -453,6 +460,7 @@ impl WorktreeManager {
             files,
             patch,
             notes,
+            conflicts: look.conflicts.clone(),
         };
         Ok((look, diff))
     }
@@ -529,17 +537,30 @@ impl WorktreeManager {
         let copy_path = Path::new(&record.path);
 
         // 1. Commit any non-carried changes inside the copy by staging individual paths (NEVER `git add -A`).
-        let status = git::status_porcelain_z(copy_path, false)?;
-        let to_stage: Vec<String> = status
-            .into_iter()
-            .filter(|e| !carry::is_carried(&e.path, &record.carried_paths))
-            .map(|e| e.path)
-            .collect();
+        let to_stage = Self::to_stage(git::status_porcelain_z(copy_path, false)?, record);
 
         // What is only lent to the copy and was staged there (a worker's `git add -A`, where
         // the project's own ignore file lets the name through) would be committed with the
         // work, or sit staged for ever while the work beside it is refused. Said as what it
         // is, before anything is committed.
+        //
+        // First, one that is in the copy's commits already: taking it out of what is staged
+        // does not take it out of those, and saying "unstage it" sent the worker round the
+        // same refusal.
+        let in_commits: Vec<String> =
+            git::paths_in_commits(copy_path, &record.base_commit, &git::rev_parse_head(copy_path)?)?
+                .into_iter()
+                .filter(|path| carry::is_carried(path, &record.carried_paths))
+                .collect();
+        if !in_commits.is_empty() {
+            return Ok(AcceptOutcome::CarriedPathsCommitted {
+                message: format!(
+                    "its commits hold files under names that are only lent to the copy: {}",
+                    in_commits.join(", ")
+                ),
+                paths: in_commits,
+            });
+        }
         let staged_loans: Vec<String> = git::staged_paths(copy_path)?
             .into_iter()
             .filter(|path| carry::is_carried(path, &record.carried_paths))
@@ -547,26 +568,24 @@ impl WorktreeManager {
         if !staged_loans.is_empty() {
             return Ok(AcceptOutcome::CarriedPathsCommitted {
                 message: format!(
-                    "files that are only lent to the copy are staged there, and would be committed with its work: {}. Nothing was committed. They are taken out of what is staged with: git rm --cached -- <file>",
+                    "files that are only lent to the copy are staged there, and would be committed with its work: {}. Nothing was committed. They are taken out of what is staged, and left as they are in the folder, with: git restore --staged -- <file>",
                     staged_loans.join(", ")
                 ),
                 paths: staged_loans,
             });
         }
 
-        let committed_leftovers = if to_stage.is_empty() {
-            false
+        git::stage_individual_paths(copy_path, &to_stage)?;
+        // What is staged is committed: what was just staged, and what the worker had staged
+        // already (a file taken away with `git rm`, a rename with `git mv`). A file that was
+        // staged one way and is in the folder as the last commit has it leaves nothing to
+        // commit once it is staged as it is: that is no failure.
+        let committed_leftovers = if git::anything_staged(copy_path)? {
+            let commit_msg = format!("{}: {task_title}", record.task_id);
+            git::commit_staged(copy_path, &commit_msg)?;
+            true
         } else {
-            git::stage_individual_paths(copy_path, &to_stage)?;
-            // A file that was staged one way and is in the folder as the last commit has it
-            // leaves nothing to commit once it is staged as it is: that is no failure.
-            if git::anything_staged(copy_path)? {
-                let commit_msg = format!("{}: {task_title}", record.task_id);
-                git::commit_staged(copy_path, &commit_msg)?;
-                true
-            } else {
-                false
-            }
+            false
         };
 
         // 2. Verify project folder is on a named branch and record expected HEAD.
@@ -1584,6 +1603,211 @@ mod tests {
         let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
         assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
         assert_eq!(done_to_the_project(&repo, &before), shown);
+    }
+
+    // The third look (T-51): corners of git where the picture and the accept still parted.
+
+    #[test]
+    fn a_file_taken_away_with_git_is_looked_at_and_accepted_like_any_other() {
+        // `git rm` stages the deletion and takes the file: there is nothing left to stage,
+        // and staging it again failed, for the look and for the accept alike.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        worker_git(Path::new(&rec.path), &["rm", "-q", "README.md"]);
+        let before = git::rev_parse_head(&repo).unwrap();
+        assert_eq!(shown_to_be_done(&mgr, &repo, &rec), [('D', "README.md".to_owned())]);
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(done_to_the_project(&repo, &before), [('D', "README.md".to_owned())]);
+    }
+
+    #[test]
+    fn a_tracked_file_under_a_name_that_was_lent_is_shown_and_not_taken_for_the_loan() {
+        // `.env.local` was lent to the copy. The project then gave that name to a file it
+        // tracks (it renamed README.md to it). The worker edited README.md, and the merge
+        // carries the edit to the new name. Left out of the picture as "lent", the look
+        // said nothing had changed, and the accept changed the file.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".worktreeinclude".into()]).unwrap();
+        git::commit_staged(&repo, "lend it").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        assert!(rec.carried_paths.contains(&".env.local".to_owned()));
+        fs::remove_file(repo.join(".env.local")).unwrap();
+        worker_git(&repo, &["mv", "README.md", ".env.local"]);
+        worker_git(&repo, &["commit", "-q", "-m", "renamed onto the name"]);
+        fs::write(Path::new(&rec.path).join("README.md"), "# demo\nwith a line more\n").unwrap();
+
+        let before = git::rev_parse_head(&repo).unwrap();
+        let (look, diff) = mgr.look(&repo, &rec).unwrap();
+        assert_eq!(shown_to_be_done(&mgr, &repo, &rec), [('M', ".env.local".to_owned())]);
+        assert!(diff.patch.contains("+with a line more"), "{}", diff.patch);
+        assert!(diff.notes.is_empty(), "{:?}", diff.notes);
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(done_to_the_project(&repo, &before), [('M', ".env.local".to_owned())]);
+    }
+
+    #[test]
+    fn the_persons_own_git_settings_do_not_let_an_accept_touch_what_they_staged() {
+        // With `merge.autostash` the step that moves the project put the person's changes
+        // away and back: what they had staged was staged no more, and with an edit of the
+        // same file the checkout was left in conflict, with "merged" said.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        worker_git(&repo, &["config", "merge.autostash", "true"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+
+        // Staged one way, edited again; the task adds another file.
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        fs::write(Path::new(&rec.path).join("feature.txt"), "code\n").unwrap();
+        fs::write(repo.join("README.md"), "# demo\nstaged\n").unwrap();
+        worker_git(&repo, &["add", "README.md"]);
+        fs::write(repo.join("README.md"), "# demo\nstaged\nand edited again\n").unwrap();
+        let staged_before = git::run_git_text(&repo, &["diff", "--cached"]).unwrap();
+        let outcome = mgr.accept_copy(&repo, &rec, "t").unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(git::run_git_text(&repo, &["diff", "--cached"]).unwrap(), staged_before, "what was staged");
+        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# demo\nstaged\nand edited again\n");
+        assert_eq!(git::run_git_text(&repo, &["stash", "list"]).unwrap(), "");
+        worker_git(&repo, &["reset", "-q", "--hard"]);
+
+        // The task and the person both changed README.md: refused, and the person's file
+        // is as they left it, with nothing put away.
+        let rec = mgr.create_copy(&repo, "demo", "T-2", None).unwrap();
+        fs::write(Path::new(&rec.path).join("README.md"), "# demo\nthe worker's line\n").unwrap();
+        fs::write(repo.join("README.md"), "# demo\nthe person's line\n").unwrap();
+        let before = git::rev_parse_head(&repo).unwrap();
+        let outcome = mgr.accept_copy(&repo, &rec, "t").unwrap();
+        assert!(matches!(outcome, AcceptOutcome::BlockedByMainFiles { .. }), "{outcome:?}");
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
+        assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# demo\nthe person's line\n");
+        assert_eq!(git::run_git_text(&repo, &["stash", "list"]).unwrap(), "");
+    }
+
+    #[test]
+    fn what_a_merge_driver_prints_is_not_read_as_what_git_says() {
+        // A merge driver of the project's that writes a line of its own as it works: the
+        // line came before the merged tree's id, and was taken for it.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join("app.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "app.txt merge=noisy\n").unwrap();
+        worker_git(&repo, &["add", "app.txt", ".gitattributes"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a driver"]);
+        worker_git(&repo, &["config", "merge.noisy.driver", "echo merging %P; git merge-file -q --union %A %O %B"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        // Both change the file, in different places: the driver is run.
+        fs::write(repo.join("app.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        worker_git(&repo, &["commit", "-q", "-am", "the project's line"]);
+        fs::write(Path::new(&rec.path).join("app.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+
+        let before = git::rev_parse_head(&repo).unwrap();
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        assert!(look.merged.is_some() && look.conflicts.is_empty(), "{look:?}");
+        assert_eq!(shown_to_be_done(&mgr, &repo, &rec), [('M', "app.txt".to_owned())]);
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(done_to_the_project(&repo, &before), [('M', "app.txt".to_owned())]);
+        assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n");
+    }
+
+    #[test]
+    fn the_patch_is_drawn_as_the_project_draws_it_and_shows_bytes_that_are_no_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // The project told git not to show README.md's changes when the task began, and
+        // has since taken that back. The copy still has the old word on it.
+        fs::write(repo.join(".gitattributes"), "README.md -diff\n").unwrap();
+        fs::write(repo.join("latin.txt"), b"Caf\xe9\n").unwrap();
+        worker_git(&repo, &["add", ".gitattributes", "latin.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "not shown"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        worker_git(&repo, &["rm", "-q", ".gitattributes"]);
+        worker_git(&repo, &["commit", "-q", "-m", "shown again"]);
+        fs::write(Path::new(&rec.path).join("README.md"), "# demo\nwith a line more\n").unwrap();
+        // A file that is not UTF-8: one accent for another.
+        fs::write(Path::new(&rec.path).join("latin.txt"), b"Caf\xe8\n").unwrap();
+
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.patch.contains("+with a line more"), "{}", diff.patch);
+        assert!(!diff.patch.contains("Binary files"), "{}", diff.patch);
+        // The two lines differ in what is shown, as they differ in the file.
+        let (was, is) = (
+            diff.patch.lines().find(|line| line.starts_with("-Caf")).unwrap(),
+            diff.patch.lines().find(|line| line.starts_with("+Caf")).unwrap(),
+        );
+        assert_ne!(&was[1..], &is[1..], "{}", diff.patch);
+        assert!(was.contains("\\xE9") && is.contains("\\xE8"), "{was} {is}");
+    }
+
+    #[test]
+    fn a_loan_that_is_in_the_copys_commits_is_said_to_be_there_and_the_remedy_for_a_staged_one_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "!.env.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()]).unwrap();
+        git::commit_staged(&repo, "lend it").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+
+        // Staged, and then edited again: the remedy that is named takes it out of what is
+        // staged and leaves the file as it is.
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("feature.txt"), "code\n").unwrap();
+        worker_git(copy, &["add", "-A"]);
+        fs::write(copy.join(".env.local"), "SECRET_TOKEN=12345\nMORE=1\n").unwrap();
+        let AcceptOutcome::CarriedPathsCommitted { message, .. } = mgr.accept_copy(&repo, &rec, "t").unwrap() else {
+            panic!("not refused");
+        };
+        assert!(message.contains("git restore --staged -- <file>"), "{message}");
+        worker_git(copy, &["restore", "--staged", "--", ".env.local"]);
+        assert_eq!(fs::read_to_string(copy.join(".env.local")).unwrap(), "SECRET_TOKEN=12345\nMORE=1\n");
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
+
+        // Committed by the worker, and then changed and staged again: what is in the way
+        // is the commit, and unstaging does not take it out of that. Said as that, with
+        // nothing more committed; and said the same after the remedy for a staged one.
+        let rec = mgr.create_copy(&repo, "demo", "T-2", None).unwrap();
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["add", "-A"]);
+        worker_git(copy, &["commit", "-q", "-m", "everything"]);
+        fs::write(copy.join(".env.local"), "SECRET_TOKEN=12345\nMORE=1\n").unwrap();
+        worker_git(copy, &["add", "-A"]);
+        let head = git::rev_parse_head(copy).unwrap();
+        for _ in 0..2 {
+            let AcceptOutcome::CarriedPathsCommitted { message, paths } = mgr.accept_copy(&repo, &rec, "t").unwrap() else {
+                panic!("not refused");
+            };
+            assert_eq!(paths, [".env.local"]);
+            assert!(message.contains("its commits hold"), "{message}");
+            assert!(!message.contains("git restore --staged"), "{message}");
+            assert_eq!(git::rev_parse_head(copy).unwrap(), head, "nothing more was committed");
+            // (The second time it is out of the index already.)
+            let _ = git::run_git(copy, &["rm", "-q", "--cached", "-f", "--", ".env.local"]);
+        }
     }
 
     #[test]
