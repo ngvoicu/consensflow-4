@@ -2350,6 +2350,68 @@ fn live_prompt_agy() {
     );
 }
 
+/// What a killed host's terminal left, for a live run's report: every process the rule
+/// names as the seat's, with how it is named, what it was started as (cut short) and where
+/// it works; and every process that works in the seat's copy and is named by nothing.
+#[cfg(target_os = "macos")]
+fn what_was_left(scene: &Scene, seat: &str, id: &str) -> String {
+    use cf_process::identity;
+    let store = store_of(scene);
+    let project = store.projects().unwrap().remove(0);
+    let seat_row = store.seat_by_name(project.id, seat).unwrap().unwrap();
+    let boot = identity::boot().unwrap_or_default();
+    let rows: Vec<identity::Seen> = store
+        .seat_processes(seat_row.id)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.boot == boot)
+        .map(|row| identity::Seen { unique: row.unique, version: row.version })
+        .collect();
+    let live = identity::all().unwrap_or_default();
+    let named = identity::theirs(&live, &rows, None);
+    let command = |pid: u32| -> String {
+        cf_process::tree::command_of(pid).unwrap_or_default().chars().take(90).collect()
+    };
+    let folder = |pid: u32| -> String {
+        Program::new("/usr/sbin/lsof")
+            .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .and_then(|done| {
+                String::from_utf8_lossy(&done.stdout)
+                    .lines()
+                    .find_map(|line| line.strip_prefix('n').map(str::to_owned))
+            })
+            .unwrap_or_else(|| "?".to_owned())
+    };
+    let mut out = format!(
+        "{id}: {} rows were written down for {seat}; of {} processes running, the rule names {} as its own:\n",
+        rows.len(),
+        live.len(),
+        named.len()
+    );
+    for p in &named {
+        let how = if rows.iter().any(|row| row.unique == p.unique) {
+            "was written down itself"
+        } else if rows.iter().any(|row| row.unique == p.starter) {
+            "started by one written down"
+        } else if rows.iter().any(|row| row.version == p.forker_version) {
+            "forked by one written down"
+        } else {
+            "through a running one of its own"
+        };
+        out.push_str(&format!("  pid {} [{how}] in {} : {}\n", p.pid, folder(p.pid), command(p.pid)));
+    }
+    let copy = scene.root.join("copies").join("demo").join("T-1");
+    let there = cf_process::tree::working_in(&copy).unwrap_or_default();
+    let strangers: Vec<u32> = there.into_iter().filter(|pid| named.iter().all(|p| p.pid != *pid)).collect();
+    out.push_str(&format!("  working in its copy and named by nothing: {}\n", strangers.len()));
+    for pid in strangers {
+        out.push_str(&format!("  pid {pid} [none] : {}\n", command(pid)));
+    }
+    out
+}
+
 /// A real worker comes back to its own conversation after the host was killed in the middle
 /// of a command of its own.
 ///
@@ -2358,6 +2420,14 @@ fn live_prompt_agy() {
 /// store: the project is paused. One Resume, and the worker is asked for the word: it has
 /// it only if it is in the conversation it was in.
 fn live_a_worker_comes_back_in(repo: Option<&Path>, id: &str, model: Option<&str>, own: &[&str]) {
+    live_a_worker_comes_back(repo, id, model, own, true);
+}
+
+/// As [`live_a_worker_comes_back_in`]; with `keeps` false, for a harness whose conversation
+/// the board does not keep yet: the worker comes back on a new one, is told its task again
+/// by the board, and is given the word again. What its terminal left is looked for and
+/// printed the same way.
+fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, own: &[&str], keeps: bool) {
     let words = format!("real {id}");
     let mut scene = Scene::make(repo, |root| Host::apart_as(root, &words));
     let mut add = vec!["seat", "add", "w1", "--harness", id];
@@ -2417,14 +2487,28 @@ fn live_a_worker_comes_back_in(repo: Option<&Path>, id: &str, model: Option<&str
     std::thread::sleep(Duration::from_secs(5));
     let left = running();
     let named_before = store_of(&scene).conversation_of(1, Some(1)).unwrap();
-    scene.open_again_as(&words);
+    // What the killed host's terminal left, as the host that comes next will find it:
+    // printed whole, so that it is seen what the rule names with this harness before
+    // anything real is ended on it.
+    #[cfg(target_os = "macos")]
+    let _ = writeln!(std::io::stdout(), "{}", what_was_left(&scene, "w1", id));
+    // Whether the next host ends it or only lists it: only lists, unless this run says
+    // otherwise.
+    let only_lists = Env::from_process().text("CF4_LIVE_LEFTOVERS") != Some("end");
+    assert!(scene.host.apart.is_none() && scene.host.here.is_none(), "the host is still there");
+    scene.host = Host::apart_with(&scene.root, &words, only_lists);
     assert!(scene.cf4(&["board"]).contains("Paused"), "{id}");
     let resumed = scene.cf4(&["project", "resume"]);
     scene.cf4(&[
         "say",
         "w1",
-        "Go on with your task: write the word I gave you into a new file, word.txt, with only that word in it, \
-         and then finish the task.",
+        if keeps {
+            "Go on with your task: write the word I gave you into a new file, word.txt, with only that word in it, \
+             and then finish the task."
+        } else {
+            "Go on with your task: write the word mango into a new file, word.txt, with only that word in it, \
+             and then finish the task."
+        },
     ]);
     let finished = Instant::now() + Duration::from_secs(300);
     while scene.task_state("T-1") != Some(TaskState::Done) {
@@ -2449,10 +2533,18 @@ fn live_a_worker_comes_back_in(repo: Option<&Path>, id: &str, model: Option<&str
     // The same conversation: it has the word, which was written nowhere; its name on the
     // board is the one it had; and it was taken up, not started anew.
     assert!(word.to_lowercase().contains("mango"), "{id}: {word:?}");
-    assert!(named_before.is_some(), "{id}: no conversation was kept");
+    assert!(named_before.is_some() == keeps, "{id}: a conversation kept: {named_before:?}");
     scene.host.stop();
     assert_eq!(store_of(&scene).conversation_of(1, Some(1)).unwrap(), named_before, "{id}");
-    assert_eq!(w1.note, None, "{id}");
+    // Its line says nothing of a new conversation; what it says of what was left running
+    // is printed above.
+    let said = w1.note.clone().unwrap_or_default();
+    assert!(!said.contains("could not be taken up"), "{id}: {said}");
+    // A host that ends what was left: the worker's old command is gone by the end.
+    if !only_lists {
+        assert_eq!(still, 0, "{id}: its old command was still running at the end; its line: {said}");
+        assert!(left == 0 || said.contains("it was ended"), "{id}: {said}");
+    }
 }
 
 #[test]
@@ -2477,6 +2569,30 @@ fn live_resume_codex() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
     // Never asks, in the scratch copy only, which the adapter trusts for the launch.
     live_a_worker_comes_back_in(None, "codex", Some(&model), &["-a", "never", "-s", "workspace-write"]);
+}
+
+// What a killed host's terminal leaves with the three harnesses whose conversation the
+// board does not keep yet: the same kill and Resume, the worker on a new conversation.
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_left_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_a_worker_comes_back(None, "devin", Some(&model), &["--permission-mode", "dangerous"], false);
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_left_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_a_worker_comes_back(None, "muse", model.as_deref(), &["--approval-mode", "never"], false);
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_left_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_a_worker_comes_back(None, "agy", Some(&model), &["--dangerously-skip-permissions"], false);
 }
 
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
