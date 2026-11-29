@@ -16,7 +16,7 @@ class FakeHost implements Bridge {
     return () => {};
   }
   answer(messages: MessageView[]): void {
-    this.waiting.shift()?.({ kind: "board", reply: { reply: "inbox", messages, brief: null, standing: null, more: 0 } });
+    this.waiting.shift()?.({ kind: "board", reply: { reply: "inbox", messages, brief: null, standing: null, more: 0, again: false } });
   }
   refuse(message: string): void {
     this.waiting.shift()?.({ kind: "error", code: "x", message });

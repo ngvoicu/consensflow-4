@@ -88,11 +88,11 @@ struct LivePane {
     started_on: (String, Option<String>, Vec<String>),
     /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
     last_reply: Option<LastReply>,
-    /// The agent has read since it was last told, and its turn goes on: it is brought one
-    /// message a turn, and another read in the same turn brings nothing more. Taken back
-    /// whenever a turn begins or ends and whenever the board tells the pane, so that
-    /// nothing a harness fails to report can leave it set.
-    read_this_turn: bool,
+    /// The message the agent was brought since it was last told, while its turn goes on:
+    /// it is brought one message a turn, and another read in the same turn brings that
+    /// one again and no other. Taken back whenever a turn begins or ends and whenever the
+    /// board tells the pane, so that nothing a harness fails to report can leave it set.
+    read_this_turn: Option<i64>,
     /// Whether it reports work now, and when the turn it is in, or was last in, began, by
     /// the time of day: what the agent said counts for a turn only when it was left since
     /// that turn began.
@@ -818,21 +818,24 @@ impl BoardRuntime {
                         .slots()
                         .get(&seat.id)
                         .and_then(|slot| slot.live.as_ref())
-                        .is_some_and(|live| live.read_this_turn),
-                    Caller::Person => false,
+                        .and_then(|live| live.read_this_turn),
+                    Caller::Person => None,
                 };
-                let read = if read_already {
-                    Vec::new()
-                } else {
-                    board.inbox(caller, project)?
+                // Asked again in the same turn, it is given what it was brought again: the
+                // answer to its first read may never have arrived, and the message is
+                // marked read by now. Nothing new is brought with it.
+                let again = read_already.is_some();
+                let read = match read_already {
+                    Some(brought) => board.ledger().message(brought)?.into_iter().collect(),
+                    None => board.inbox(caller, project)?,
                 };
-                if let (Caller::Seat(seat), false) = (caller, read.is_empty()) {
+                if let (Caller::Seat(seat), Some(brought), false) = (caller, read.first(), again) {
                     if let Some(live) = self
                         .slots()
                         .get_mut(&seat.id)
                         .and_then(|slot| slot.live.as_mut())
                     {
-                        live.read_this_turn = true;
+                        live.read_this_turn = Some(brought.id);
                     }
                 }
                 let more = match caller {
@@ -889,6 +892,7 @@ impl BoardRuntime {
                     brief,
                     standing,
                     more,
+                    again,
                 })
             }
             BoardCall::Ask { question } => message(board.ask(caller, &question)?),
@@ -1327,7 +1331,7 @@ impl BoardRuntime {
                     return;
                 }
                 live.telling.line_typed(now, upto);
-                live.read_this_turn = false;
+                live.read_this_turn = None;
             }
             Step::PressEnter => {
                 let pressed = self
@@ -1352,7 +1356,7 @@ impl BoardRuntime {
                     return;
                 }
                 live.telling.handed_in(now, upto);
-                live.read_this_turn = false;
+                live.read_this_turn = None;
             }
             Step::Run { session, upto } => {
                 let DeliveryDoor::Command { program, args, .. } = &live.door else {
@@ -1391,7 +1395,7 @@ impl BoardRuntime {
                 match started {
                     Ok(_) => {
                         live.command_running = true;
-                        live.read_this_turn = false;
+                        live.read_this_turn = None;
                     }
                     Err(_) => live.telling.failed(),
                 }
@@ -1612,7 +1616,7 @@ impl BoardRuntime {
                 has_read: false,
                 started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
                 last_reply: spec.last_reply,
-                read_this_turn: false,
+                read_this_turn: None,
                 working: false,
                 turn_began_ms: None,
             },
@@ -1679,11 +1683,11 @@ impl BoardRuntime {
             let working = state == Some(ProgramState::Working);
             if working && !live.working {
                 live.turn_began_ms = Some(SystemClock.now_ms());
-                live.read_this_turn = false;
+                live.read_this_turn = None;
             }
             live.working = working;
             if live.telling.status(self.now_ms(), state) {
-                live.read_this_turn = false;
+                live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
                 // rule. Done while this pane is still known to be the seat's: a report that
                 // comes late does not count for the pane that follows it.

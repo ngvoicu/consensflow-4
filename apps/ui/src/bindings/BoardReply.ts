@@ -30,7 +30,13 @@ standing: string | null,
  * in a turn of its own, and is brought the next when its turn ends. Always 0 for
  * the person, who reads everything at once.
  */
-more: number, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
+more: number, 
+/**
+ * These are the messages the seat was brought earlier in this same turn, given
+ * again because it asked again: an answer that was lost on its way is not a
+ * message lost. Nothing new is among them.
+ */
+again: boolean, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
 /**
  * What became of the copy after a merge; `None` when nothing was merged.
  */

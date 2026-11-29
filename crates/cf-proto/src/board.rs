@@ -347,6 +347,11 @@ pub enum BoardReply {
         /// the person, who reads everything at once.
         #[serde(default)]
         more: u32,
+        /// These are the messages the seat was brought earlier in this same turn, given
+        /// again because it asked again: an answer that was lost on its way is not a
+        /// message lost. Nothing new is among them.
+        #[serde(default)]
+        again: bool,
     },
     Diff {
         diff: WorktreeDiff,

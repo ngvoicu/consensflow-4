@@ -3240,14 +3240,42 @@ fn a_seat_that_reads_twice_in_one_turn_is_brought_nothing_more_for_that_turn() {
     assert_eq!(turns.len(), 3, "{turns:#?}");
     let (first, again) = turns[1].split_once("-- again").unwrap();
     assert!(first.contains("first result") && !first.contains("second result"), "{first}");
-    assert!(
-        again.contains("Nothing more for this turn. 1 more waits for you: end your turn, and you are brought it."),
-        "{again}"
-    );
+    // Asked again in the same turn, it is given the same message again, said to be the
+    // same, and no other: the one that waits is for its next turn.
+    assert!(again.contains("first result") && !again.contains("second result"), "{again}");
+    assert!(again.contains("You were brought this earlier in this turn"), "{again}");
+    assert!(again.contains("1 more waits for you: end your turn, and you are brought it."), "{again}");
     // The one that waited is brought with the next turn, and then nothing waits.
     let (second, again) = turns[2].split_once("-- again").unwrap();
     assert!(second.contains("second result"), "{second}");
-    assert!(again.contains("Nothing new."), "{again}");
+    assert!(again.contains("second result"), "{again}");
+}
+
+#[test]
+fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
+    // The board marks a message read when it hands it over. If the answer never arrives
+    // (the command was cut off, a tool call's reply was dropped), the agent asks again in
+    // the same turn. Told "nothing more", it had a message marked read that nobody saw.
+    let scene = Scene::new(Door::TypedLine);
+    let read = scene.o("chief-read.txt");
+    scene.seat(
+        "chief",
+        "chief",
+        // The first read's answer is thrown away, as a lost one is; then it reads again,
+        // twice more.
+        &[&format!("cf4 inbox > /dev/null; cf4 inbox > {read}; echo '-- once more' >> {read}; cf4 inbox >> {read}")],
+    );
+    scene.cf4(&["say", "chief", "The one thing you must not miss."]);
+    wait(20, "the Chief to have read", || scene.out("chief-read.txt").contains("-- once more"));
+    wait(5, "its last read to be written", || scene.out("chief-read.txt").matches("must not miss").count() == 2);
+    let read = scene.out("chief-read.txt");
+    let (again, once_more) = read.split_once("-- once more").unwrap();
+    for answer in [again, once_more] {
+        assert!(answer.contains("The one thing you must not miss."), "{answer}");
+        // Said to be what it was brought already, so that it is not taken for a new one.
+        assert!(answer.contains("You were brought this earlier in this turn"), "{answer}");
+    }
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
 }
 
 #[test]
