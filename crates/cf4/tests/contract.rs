@@ -4899,7 +4899,7 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_in_its_copy_and_leaves_a_st
     // And w1's line says what was ended and what was left alone, each by its number.
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
     assert!(
-        said.contains("left running in its copy, and it was ended") && said.contains(&format!("(pid {command})")),
+        said.contains("left running in its copy") && said.contains("and it was ended") && said.contains(&format!("(pid {command})")),
         "{said}"
     );
     assert!(
@@ -5177,14 +5177,18 @@ fn after_a_killed_host_a_server_that_works_elsewhere_is_left_with_the_jobs_it_ru
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_server_inside_the_seats_own_copy_is_ended_with_what_it_started_there_and_that_is_said() {
-    // What is left, and named as left (T-59): a build server w1's command started works
-    // in w1's own copy; the person has it run a job there, and another in the project.
-    // After a killed host, the server is one of w1's leftovers in its copy and is ended;
-    // the job it ran in that copy goes with it, since nothing tells a job such a server
-    // ran for the seat from one it ran for someone else in the same folder. That is said
-    // as what it is. The job in the project is left alone, and is not said to be what
-    // w1's terminal left; a process of the person's own in the copy is left alone.
+fn a_server_inside_the_seats_own_copy_is_ended_with_the_jobs_it_ran_there_and_nothing_untrue_is_said() {
+    // What is left, and named as left (T-59, T-61): a build server w1's command started
+    // works in w1's own copy; the person has it run a job there, and another in the
+    // project, while w1 is in its turn, so the host writes those jobs down as w1's (the
+    // server vouches for them: it works in w1's copy). After a killed host, the server is
+    // one of w1's leftovers in its copy and is ended; the job it ran in that copy goes with
+    // it, since nothing tells a job such a server ran for the seat from one it ran for
+    // someone else in the same folder. The job in the project is left alone.
+    //
+    // What is said claims only what is known: each was left "by its terminal before this
+    // one, or by something that terminal had started". (It had said the person's jobs
+    // were what w1's terminal left, with their whole command lines.)
     let mut scene = Scene::apart();
     let out = scene.out.clone();
     let strange = out.join("stranger.pid");
@@ -5217,7 +5221,10 @@ fn a_server_inside_the_seats_own_copy_is_ended_with_what_it_started_there_and_th
     std::fs::write(out.join("job2.pid"), job_in_project.to_string()).unwrap();
     std::fs::write(out.join("job.pid"), job.to_string()).unwrap();
     let stranger = a_stranger_working_in(&copy, &strange, &out.join("a-stranger"));
-    // The host is killed before it has seen the jobs: they are the server's alone.
+    // w1 is in its turn: the host writes down what the server runs, as w1's.
+    wait(10, "the person's jobs to be written down as w1's", || {
+        is_written_down_as(&scene, "w1", job) && is_written_down_as(&scene, "w1", job_in_project)
+    });
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(1));
     scene.open_again(&STAND_IN);
@@ -5226,16 +5233,122 @@ fn a_server_inside_the_seats_own_copy_is_ended_with_what_it_started_there_and_th
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
     assert!(is_running(stranger), "the person's own process was ended: {said}");
     assert!(is_running(job_in_project), "a job in the project was ended: {said}");
-    // The job in the project is not said to be what w1's terminal left.
-    let of_the_terminal = said.split("; ").find(|part| part.contains("left running outside its copies")).unwrap_or_default();
-    assert!(!of_the_terminal.contains(&format!("(pid {job_in_project})")), "{said}");
-    // The server was ended, as w1's own in its copy.
-    assert!(!is_running(server_pid), "{said}");
-    assert!(said.contains("it was ended") && said.contains(&format!("(pid {server_pid})")), "{said}");
-    // The named exception: the job it ran in that copy went with it, and that is said.
-    if !is_running(job) {
-        assert!(said.contains("with what it had started there") && said.contains(&format!("(pid {job})")), "{said}");
+    // The exception that is named: the server, and the job it ran in that copy, are ended.
+    assert!(!is_running(server_pid) && !is_running(job), "{said}");
+    // Each part of what is said claims no more than is known of whose it was.
+    for part in said.split("; ").filter(|part| !part.contains("not known to be its own")) {
+        assert!(part.contains("or by something that terminal had started"), "{part}");
     }
+    let ended = said.split("; ").find(|part| part.contains("it was ended")).unwrap_or_default();
+    assert!(ended.contains(&format!("(pid {server_pid})")) && ended.contains(&format!("(pid {job})")), "{said}");
+    let outside = said.split("; ").find(|part| part.contains("outside its copies")).unwrap_or_default();
+    assert!(outside.contains(&format!("(pid {job_in_project})")) && outside.contains("left alone"), "{said}");
+    // And no more of anyone's command line than the program's name.
+    assert!(!said.contains("sleep 600") && !said.contains("a-stranger"), "{said}");
+}
+
+/// A command that ends up as Codex's and Devin's do once their harness is gone: in a
+/// session of its own, its starter gone. A helper that lives a second and a half starts
+/// it, so that both are seen and written down in the turn. Its number goes into `$1`.
+#[cfg(target_os = "macos")]
+fn a_command_whose_starter_goes(out: &Path) -> PathBuf {
+    let script = out.join("detach.sh");
+    std::fs::write(
+        &script,
+        "perl -MPOSIX -e 'POSIX::setsid(); open(F,\">\",$ARGV[0]); print F $$; close F; sleep 600' \"$1\" < /dev/null > /dev/null 2>&1 &\n\
+         sleep 1.5\n",
+    )
+    .unwrap();
+    script
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn after_a_harness_that_ended_by_itself_its_command_is_ended_at_the_seats_next_start() {
+    // From the third look at the ending (T-61): the harness ends by itself (a crash) while
+    // its agent's command runs in a session of its own. The host sees the terminal end and
+    // ends what it finds of it, which is not the command: its starter is gone. That is the
+    // owner's own case with the harness gone in place of the host, and the command was
+    // neither ended nor said: what was written down had been forgotten as the terminal
+    // ended. It is kept for a terminal that ended by itself, and ended at the next start.
+    let scene = Scene::apart();
+    let out = scene.out.clone();
+    let (left, standin_at) = (out.join("left.pid"), out.join("standin.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: out.to_string_lossy().into_owned() };
+    let detach = a_command_whose_starter_goes(&out);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $PPID > {}; /bin/sh {} {}; sleep 600",
+                standin_at.display(),
+                detach.display(),
+                left.display()
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'went on'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(20, "the command to run", || number_in(&left).is_some());
+    let command = number_in(&left).unwrap();
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    std::thread::sleep(Duration::from_secs(2));
+    // The harness crashes: the stand-in, a process of this test's own, is ended outright.
+    let standin = number_in(&standin_at).unwrap();
+    let named = Program::new("ps").args(["-o", "command=", "-p", &standin.to_string()]).output().unwrap();
+    assert!(String::from_utf8_lossy(&named.stdout).contains("w1.steps"), "not the stand-in: {named:?}");
+    let _ = Program::new("kill").args(["-9", &standin.to_string()]).output();
+    wait(10, "w1's terminal to be seen gone", || !seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(is_running(command), "the command went with its harness");
+    // The person writes to w1: it is started again, on the same task.
+    scene.cf4(&["say", "w1", "go on"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!is_running(command), "the old command runs on: {said}");
+    assert!(said.contains("and it was ended") && said.contains(&format!("(pid {command})")), "{said}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn after_an_orderly_stop_a_command_that_had_lost_its_starter_is_said_at_resume_and_left_alone() {
+    // From the third look at the ending (T-61): the host is stopped as the person stops it.
+    // It ends what it finds of each terminal; a command that had already lost its starter
+    // is out of its reach and runs on. Everything written down had been forgotten at the
+    // stop, so at Resume nothing even said it was there. What a host itself ended is
+    // marked as that: what still runs of it is said at the seat's next start, and left
+    // alone (the host may have left it on purpose, as it leaves a preview an accept kept
+    // a copy for).
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let left = out.join("left.pid");
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: out.to_string_lossy().into_owned() };
+    let detach = a_command_whose_starter_goes(&out);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox > /dev/null; /bin/sh {} {}; sleep 600", detach.display(), left.display()),
+            "cf4 inbox > /dev/null; cf4 task finish 'went on'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(20, "the command to run", || number_in(&left).is_some());
+    let command = number_in(&left).unwrap();
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    std::thread::sleep(Duration::from_secs(2));
+    scene.host.stop();
+    assert!(is_running(command), "the stop ended it");
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(is_running(command), "what an orderly stop left was ended at Resume: {said}");
+    assert!(
+        said.contains("a terminal of its that the board itself ended") && said.contains("left alone") && said.contains(&format!("(pid {command})")),
+        "{said}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -5269,7 +5382,13 @@ fn what_an_accept_kept_a_copy_for_is_not_ended_at_the_seats_next_start() {
     scene.cf4(&["task", "new", "Again", "--brief", "Something else.", "--to", "w1"]);
     scene.wait_task("T-2", TaskState::Done);
     assert!(is_running(preview), "what the accept kept T-1's copy for was ended at w1's next start");
-    assert_eq!(seat_shown(&scene, "w1").note, None);
+    // It is said, as what a terminal the board itself ended left, and left alone.
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(
+        said.contains("a terminal of its that the board itself ended") && said.contains("left alone") && said.contains(&format!("(pid {preview})")),
+        "{said}"
+    );
+    assert!(!said.contains("it was ended"), "{said}");
 }
 
 #[cfg(target_os = "macos")]
