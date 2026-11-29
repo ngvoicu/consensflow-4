@@ -33,7 +33,7 @@ const seat = (name: string, over: Partial<SeatView> = {}): SeatView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false,
+  stopped: false, startedOn: null,
   ...over,
 });
 const chief = (over: Partial<SeatView> = {}) => seat("chief", { role: "chief", harness: "claude", model: "opus", ...over });
@@ -146,6 +146,16 @@ describe("the board", () => {
     expect(text(row("w4")?.querySelector(".row-status"))).toBe("Ready for a task");
     expect(texts(page, "tr[data-seat='w4'] .row-tools .quiet-button")).toEqual([]);
     expect(texts(page, "tr[data-seat='w1'] .row-tools .quiet-button")).toEqual([]);
+  });
+
+  it("says of a worker changed while its terminal runs what that terminal runs", () => {
+    const changed = seat("w1", { harness: "pi", model: "big", running: true, paneId: "p1", status: { state: "idle" }, startedOn: "codex (small)" });
+    const page = drawn(<BoardPage bridge={bridge} board={board([changed, seat("w2")], [task(1, "working", "w1")])} actions={actions()} />);
+    const row = page.querySelector("tr[data-seat='w1']");
+    expect(text(row?.querySelector(".row-meta"))).toBe("worker · Pi · big, from its next start");
+    expect(text(row?.querySelector(".row-runs"))).toBe("Its terminal runs Codex · small");
+    expect(text(row?.querySelector(".row-status"))).toBe("Idle");
+    expect(page.querySelector("tr[data-seat='w2'] .row-runs")).toBeNull();
   });
 
   it("folds the workers away when this browser kept it so, and says what in the fold needs the person", () => {

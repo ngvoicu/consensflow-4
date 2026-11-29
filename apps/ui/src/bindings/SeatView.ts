@@ -29,4 +29,10 @@ held: string | null,
 /**
  * The person stopped it: its terminal is not started until they start it again.
  */
-stopped: boolean, };
+stopped: boolean, 
+/**
+ * What the terminal that runs now was started on (its harness, and its model when it
+ * had one), when the seat was changed since: `harness` and `model` are then what its
+ * next terminal is started on, and `status` is this one's.
+ */
+startedOn: string | null, };

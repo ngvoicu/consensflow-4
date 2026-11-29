@@ -80,6 +80,9 @@ struct LivePane {
     /// the task its seat holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
     has_read: bool,
+    /// What it was started on: the seat's harness, model and arguments at that moment. A
+    /// seat changed since runs this until its next start.
+    started_on: (String, Option<String>, Vec<String>),
 }
 
 /// The programs of the seats' terminals: what a seat's own commands are started under. One
@@ -353,7 +356,7 @@ impl BoardRuntime {
             // Whether the caller may accept this task at all comes first: one who may not is
             // told so at once. Then the seat's turn is waited for, before the board's own
             // turn is taken: a seat that is finishing its turn makes board calls of its own.
-            let named = project.map(resolved);
+            let named = project.map(str::to_owned);
             let in_project = self.board.project_for(&caller, named.as_deref())?;
             let (task, _) =
                 self.board
@@ -377,10 +380,11 @@ impl BoardRuntime {
             }
         }
         if caller == Caller::Person && !looks {
-            // The person did something: a harness that ended at start is tried again.
+            // The person did something: a harness that ended at start is tried again. Why
+            // the last start failed is still said until one works: a seat with nothing to
+            // read is not started by this, and is still down for that reason.
             for slot in self.slots().values_mut() {
                 slot.failed_starts = 0;
-                slot.start_error = None;
             }
         }
         match call {
@@ -445,7 +449,7 @@ impl BoardRuntime {
                 Ok(BoardReply::Harnesses { harnesses })
             }
             other => {
-                let named = project.map(resolved);
+                let named = project.map(str::to_owned);
                 let project = self.board.project_for(&caller, named.as_deref())?;
                 let in_the_list = matches!(
                     other,
@@ -1298,6 +1302,7 @@ impl BoardRuntime {
                 command_running: false,
                 briefed: spec.briefed,
                 has_read: false,
+                started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
             },
             pane,
         ))
@@ -1359,6 +1364,13 @@ impl BoardRuntime {
     }
 
     fn pane_ended(&self, seat_id: i64, pane_id: &str) {
+        let seat_name = self
+            .board
+            .ledger()
+            .seat(seat_id)
+            .ok()
+            .flatten()
+            .map_or_else(|| "<its name>".to_owned(), |seat| seat.name);
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&seat_id) else {
@@ -1381,6 +1393,13 @@ impl BoardRuntime {
                 } else {
                     format!("its harness ended at start {START_TRIES} times in a row")
                 });
+            } else if !live.has_read && !live.telling.idle_seen() {
+                // It never got as far as idle: it ended as it started. Said at once, for a
+                // seat with nothing to read is not started a second time, and would sit
+                // there with no terminal and no reason.
+                slot.start_error = Some(format!(
+                    "its harness ended as it started; its last screen: cf4 screen {seat_name}"
+                ));
             }
             slot.ended_pane = Some(live.pane_id);
         }
@@ -1402,7 +1421,7 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         let unread = ledger.unread_for_seat(seat.id)?;
         let newest = unread.iter().map(|m| m.id).max();
-        let (pane_id, start_error) = {
+        let (pane_id, start_error, started_on) = {
             let slots = self.slots();
             let slot = slots.get(&seat.id);
             (
@@ -1413,6 +1432,16 @@ impl BoardRuntime {
                         .or_else(|| s.ended_pane.clone())
                 }),
                 slot.and_then(|s| s.start_error.clone()),
+                // Said only of a terminal that runs on something else than the seat does now.
+                slot.and_then(|s| s.live.as_ref())
+                    .map(|live| &live.started_on)
+                    .filter(|(harness, model, args)| {
+                        *harness != seat.harness || *model != seat.model || *args != seat.args
+                    })
+                    .map(|(harness, model, _)| match model {
+                        Some(model) => format!("{harness} ({model})"),
+                        None => harness.clone(),
+                    }),
             )
         };
         let live = pane_id
@@ -1485,6 +1514,7 @@ impl BoardRuntime {
             unread: u32::try_from(unread.len()).unwrap_or(u32::MAX),
             held,
             stopped: seat.stopped,
+            started_on: started_on.filter(|_| running),
         })
     }
 

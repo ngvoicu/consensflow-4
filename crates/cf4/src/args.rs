@@ -41,7 +41,8 @@ You only, from a terminal of your own
   cf4 seat start <name>               let it be started again, and start it now if it has work
 
 Anywhere
-  --project <name|folder>             which project (default: the folder you are in)
+  --project <short name|folder>       which project (default: the folder you are in); a
+                                      folder is written as a path: ./sub, /work/project
   --socket <path>                     which host
   --json                              the reply as JSON
   cf4 mcp                             the same board as an MCP server on stdin/stdout

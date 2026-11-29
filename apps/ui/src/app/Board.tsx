@@ -7,7 +7,7 @@ import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp } from "./parts";
-import { COLUMNS, seatLine, seatNow, unsaid } from "./words";
+import { COLUMNS, runsNow, seatLine, seatNow, unsaid } from "./words";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -188,6 +188,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
         <span className="row-meta">
           <span className="meta-role">worker</span> · {seatLine(seat)}
         </span>
+        {runsNow(seat) ? <span className="row-runs">{runsNow(seat)}</span> : null}
         <span className="row-status" data-state={now.lamp}>
           {now.text}
         </span>

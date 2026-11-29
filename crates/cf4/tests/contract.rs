@@ -1784,6 +1784,170 @@ fn a_harness_that_ends_at_start_is_tried_twice_and_again_only_when_the_person_ac
     assert_eq!(starts(), 4);
 }
 
+/// A fresh git repository at `dir`, with one commit.
+fn a_repository(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "start\n").unwrap();
+    git(dir, &["add", "README.md"]);
+    git(dir, &["commit", "-q", "-m", "start"]);
+}
+
+#[test]
+fn a_project_named_by_its_short_name_is_that_project_whatever_folders_there_are() {
+    // The host runs somewhere, and that place has folders of its own: here `src` and
+    // `tests`, beside this file. A short name that is also such a folder's name is the
+    // project's all the same. Taken for a folder of the host's, it reached another project,
+    // or none.
+    assert!(Path::new("src").is_dir() && Path::new("tests").is_dir(), "the host's folder is this crate's");
+    let scene = Scene::new(Door::TypedLine);
+    let other = scene.root.join("elsewhere");
+    a_repository(&other);
+    scene.cf4(&["project", "add", &other.to_string_lossy(), "--name", "src"]);
+    let from = |cwd: &Path, args: &[&str]| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(args.iter().copied())
+            .cwd(cwd)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    };
+
+    // By its short name, from anywhere: the project of that name, and only it.
+    let (ok, out, why) = from(&scene.root, &["--project", "src", "project", "describe", "of src"]);
+    assert!(ok, "{why}");
+    assert_eq!(out, "The description of src is saved.\n");
+    let list = scene.cf4(&["project", "list"]);
+    assert!(list.contains(&format!("src  src  {}  of src\n", other.display())), "{list}");
+    assert!(list.contains(&format!("demo  demo  {}\n", scene.project.display())), "{list}");
+
+    // A word that is no project's short name is not looked for among the host's folders.
+    let (ok, _, why) = from(&scene.root, &["--project", "tests", "board"]);
+    assert!(!ok && why.contains("no project has the short name tests"), "{why}");
+
+    // A folder is named with its path, and by whoever asks from where they are.
+    std::fs::create_dir_all(scene.project.join("sub")).unwrap();
+    for folder in [".", "./sub", "sub/"] {
+        let (ok, out, why) = from(&scene.project, &["--project", folder, "board"]);
+        assert!(ok && out.starts_with("demo ("), "{folder}: {out}{why}");
+    }
+    let (ok, out, _) = from(&scene.root, &["--project", &scene.project.join("sub").to_string_lossy(), "board"]);
+    assert!(ok && out.starts_with("demo ("), "{out}");
+}
+
+#[test]
+fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
+    // A new project's Chief has nothing to read, so nothing starts it a second time: one
+    // start that ends at once is all there is, and the seat must not sit there with no
+    // terminal and no reason.
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Dies,
+        briefed: true,
+    });
+    let folder = scene.root.join("fresh");
+    a_repository(&folder);
+    let steps = scene.root.join("fresh.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
+    let started = asked(
+        &scene,
+        cf_proto::BoardCall::ProjectStart {
+            dir: folder.to_string_lossy().into_owned(),
+            name: None,
+            seats: vec![cf_proto::board::SeatSpec {
+                name: "chief".to_owned(),
+                role: cf_proto::SeatRole::Chief,
+                harness: "scripted".to_owned(),
+                model: None,
+                args: vec![steps.to_string_lossy().into_owned()],
+            }],
+        },
+    );
+    assert!(matches!(started, HostResponse::Board { .. }), "{started:?}");
+    let chief = || {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", "fresh", "--json", "board"])
+            .cwd(&scene.root)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        match serde_json::from_slice::<BoardReply>(&done.stdout).unwrap() {
+            BoardReply::Board { board } => board.seats.into_iter().next().unwrap(),
+            other => panic!("{other:?}"),
+        }
+    };
+    wait(10, "the Chief's terminal to have ended", || !chief().running);
+    wait(5, "the board to say why the Chief has no terminal", || chief().held.is_some());
+    let now = chief();
+    assert_eq!(now.unread, 0);
+    assert_eq!(now.held.as_deref(), Some("its harness ended as it started; its last screen: cf4 screen chief"));
+}
+
+#[test]
+fn the_reason_a_seat_could_not_be_started_stays_until_it_is_started() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+    let (ok, _, why) = scene.cf4_raw(&["seat", "start", "w1"]);
+    assert!(!ok, "{why}");
+    let reason = seat_shown(&scene, "w1").held.expect("the reason of the start that failed");
+
+    // The person does other things on the board: the seat is still down for that reason,
+    // and it still says so.
+    scene.cf4(&["project", "describe", "said of it"]);
+    scene.cf4(&["task", "new", "Another"]);
+    assert_eq!(seat_shown(&scene, "w1").held.as_deref(), Some(reason.as_str()));
+
+    // Started, it no longer says it.
+    std::fs::rename(&away, &copy).unwrap();
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    assert_ne!(seat_shown(&scene, "w1").held.as_deref(), Some(reason.as_str()));
+}
+
+#[test]
+fn a_seat_changed_while_its_terminal_runs_says_what_that_terminal_was_started_on() {
+    // What the board shows of a running terminal (working, idle) is that terminal's: beside
+    // a harness that has not run yet it would say the new one is idle.
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    let before = seat_shown(&scene, "w1");
+    assert!(before.running);
+    assert_eq!(before.started_on, None);
+
+    let args = before.args.clone();
+    let mut change = vec!["seat", "change", "w1", "--harness", "scripted", "--model", "another", "--"];
+    change.extend(args.iter().map(String::as_str));
+    assert_eq!(
+        scene.cf4(&change),
+        "w1 runs on scripted (another) from its next start. The terminal it has now goes on as it was started.\n"
+    );
+    let now = seat_shown(&scene, "w1");
+    assert!(now.running);
+    assert_eq!(now.model.as_deref(), Some("another"));
+    assert_eq!(now.started_on.as_deref(), Some("scripted"));
+    let board = scene.cf4(&["board"]);
+    assert!(
+        board.contains("w1  worker  scripted (another), from its next start; its terminal runs scripted  "),
+        "{board}"
+    );
+
+    // Its next terminal is started on what it was changed to, and the board says only that.
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    assert_eq!(seat_shown(&scene, "w1").started_on, None);
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    let again = seat_shown(&scene, "w1");
+    assert!(again.running);
+    assert_eq!(again.started_on, None);
+}
+
 #[test]
 fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_session() {
     let scene = Scene::new(Door::Command);

@@ -136,9 +136,26 @@ export function harnessName(harness: string): string {
   return HARNESSES[harness] ?? harness;
 }
 
-/** What a seat runs on, as one line: its harness and its model. */
+/**
+ * What a seat runs on, as one line: its harness and its model. For a seat changed while its
+ * terminal runs, that is what its next terminal is started on, and the line says so.
+ */
 export function seatLine(seat: SeatView): string {
-  return [harnessName(seat.harness), seat.model].filter(Boolean).join(" · ");
+  const runsOn = [harnessName(seat.harness), seat.model].filter(Boolean).join(" · ");
+  return seat.startedOn === null ? runsOn : `${runsOn}, from its next start`;
+}
+
+/**
+ * What the terminal that runs now was started on, for a seat changed since: what it
+ * reports (working, idle) is that terminal's, not the next one's. Nothing otherwise.
+ */
+export function runsNow(seat: SeatView): string | null {
+  if (seat.startedOn === null) {
+    return null;
+  }
+  // The board says it as `harness` or `harness (model)`.
+  const [, harness = seat.startedOn, model] = /^(\S+)(?: \((.*)\))?$/.exec(seat.startedOn) ?? [];
+  return `Its terminal runs ${[harnessName(harness), model].filter(Boolean).join(" · ")}`;
 }
 
 /**

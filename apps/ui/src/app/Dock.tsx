@@ -7,7 +7,7 @@ import { DockStrip } from "./dockStrip";
 import { useStopStart } from "./hooks";
 import { holdsTask } from "./lanes";
 import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
-import { notRunningWords, seatLine, seatNow, unsaid } from "./words";
+import { notRunningWords, runsNow, seatLine, seatNow, unsaid } from "./words";
 
 /** Gives a card's terminal the keyboard, without the browser moving the row to it. */
 function giveKeyboard(card: HTMLElement): void {
@@ -228,7 +228,8 @@ export function TerminalCard({
           <span className="terminal-status" data-state={now.lamp}>
             {now.text}
           </span>
-          <span className="terminal-meta">{seatLine(seat)}</span>
+          <span className="terminal-meta">{runsNow(seat) ?? seatLine(seat)}</span>
+          {runsNow(seat) ? <span className="terminal-meta">{seatLine(seat)}</span> : null}
           {seat.held && seat.running ? <span className="terminal-note">Held: {seat.held}</span> : null}
           {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
           {unsaid(problem, seat) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, seat)}</span> : null}

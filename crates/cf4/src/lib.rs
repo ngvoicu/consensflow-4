@@ -100,6 +100,23 @@ fn not_done(reply: &BoardReply) -> bool {
     }
 }
 
+/// Which project a call is about, as the host is told it. With none named, the folder the
+/// person is in. A word with no path in it is a project's short name, as it is; a word that
+/// is written as a path (`.`, `./sub`, `sub/`, `~/work`, `/work/x`) is a folder, made whole
+/// from where the person is. The host is never left to read a folder's name from where it
+/// happens to run.
+fn project_named(named: Option<&str>, cwd: &Path) -> String {
+    let Some(named) = named else {
+        return cwd.to_string_lossy().into_owned();
+    };
+    let as_a_path = named == "." || named == ".." || named.contains(['/', '\\']);
+    if as_a_path {
+        cwd.join(named).to_string_lossy().into_owned()
+    } else {
+        named.to_owned()
+    }
+}
+
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
     invocation
         .socket
@@ -163,12 +180,7 @@ pub fn run(
                 .and_then(|name| env.text(name))
                 .filter(|session| !session.is_empty())
                 .map(str::to_owned),
-            project: Some(
-                invocation
-                    .project
-                    .clone()
-                    .unwrap_or_else(|| cwd.to_string_lossy().into_owned()),
-            ),
+            project: Some(project_named(invocation.project.as_deref(), cwd)),
         },
         Err(_) if env.text("CF4_SEAT").is_some() => {
             // An agent in a seat: its host runs, or it would not have been started. A harness

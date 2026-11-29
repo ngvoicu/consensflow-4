@@ -16,7 +16,7 @@ const seat = (name: string, role: "chief" | "worker"): SeatView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false,
+  stopped: false, startedOn: null,
 });
 
 const task = (n: number, state: TaskState, assignee: string | null): TaskView => ({

@@ -85,12 +85,24 @@ pub fn board(view: &BoardView) -> String {
             })
             .map(|task| format!("  holds {}", task.id))
             .unwrap_or_default();
+        // A seat changed while its terminal runs: what is reported is that terminal's, and
+        // it runs what it was started on.
+        let runs_on = match &seat.started_on {
+            None => seat.harness.clone(),
+            Some(started_on) => {
+                let next = match &seat.model {
+                    Some(model) => format!("{} ({model})", seat.harness),
+                    None => seat.harness.clone(),
+                };
+                format!("{next}, from its next start; its terminal runs {started_on}")
+            }
+        };
         let _ = write!(
             out,
             "  {}  {}  {}  {}{}",
             seat.name,
             role,
-            seat.harness,
+            runs_on,
             seat_status(seat),
             holds
         );
@@ -497,6 +509,7 @@ mod tests {
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         let seat = |running: bool| SeatView {
             stopped: false,
+            started_on: None,
             name: "w1".to_owned(),
             role: SeatRole::Worker,
             harness: "pi".to_owned(),
@@ -568,6 +581,7 @@ mod tests {
     fn the_board_shows_each_seats_status_what_it_holds_and_why_it_is_held() {
         let seat = |name: &str, role, held: Option<&str>| SeatView {
             stopped: false,
+            started_on: None,
             name: name.to_owned(),
             role,
             harness: "pi".to_owned(),

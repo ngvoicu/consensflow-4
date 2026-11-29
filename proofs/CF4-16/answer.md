@@ -10,13 +10,13 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 317 pass, 23 ignored, no model called
-(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 167 pass, 2 more with a built host
+cargo test                         # 321 pass, 23 ignored, no model called
+(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 169 pass, 2 more with a built host
 ```
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. The eye on the worker's row shows its terminal beside the Chief's. When the task is Done, click it, look at Changes, accept it; the Done column is at the board's right, so drag the divider or scroll the board sideways. Closing the window ends the demo.
 
-The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; with them it is 317, run twice, and the window's 169 with a built host. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
+The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; with them and the fixes of check 18 it is 321, and the window's 171 with a built host. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
 
 ## What the owner decided, and what is still his
 
@@ -184,6 +184,17 @@ Each from a test that failed first.
 - **`cf4 harnesses`:** the harnesses the host runs, and whether each one's program is found.
 - **A change of the list of projects is announced as one** (`boardChanged.listed`): a project added, renamed or described. The window asks for the list again on it.
 
+What check 18 found in them, and what they do now. Each fixed from a test that failed first; with the fault put back, each test fails again.
+
+| Fault | What it does now |
+|---|---|
+| **`--project <short name>` could reach another project.** The host read the word as a folder of the place it runs in before it looked for the short name: with a folder `docs` there, inside a project `service`, `--project docs` described `service` and left the project `docs` untouched. It was so before the project things; they made it write | A short name is looked for first, as it was given. A folder is named with its path, and `cf4` makes the path whole from where the person is; the host looks for nothing among its own folders. A word that is neither is "no project has the short name …" [test] |
+| **A Chief whose harness ended as it started sat with no terminal and no reason.** A new project's Chief has nothing to read, so nothing starts it a second time, and the reason came only after two starts | A harness that ends before it ever reported idle says so at once: "its harness ended as it started; its last screen: cf4 screen chief" [test] |
+| **Anything the person did on the board took a failed start's reason off the seat,** which was still down. Describing the project was enough (check 17 had it as a note; with New project it is ordinary use) | The person's act lets a start be tried again; the reason stays until a start works [test] |
+| **A seat changed while its terminal ran was shown as its new harness, idle,** before that harness had run: the status was the old terminal's | The seat says what its running terminal was started on, in `cf4 board` ("…, from its next start; its terminal runs …") and in the window's row and card, until its next start [test] |
+
+Also from that look: a project is started with exactly one pass for each seat, or not at all.
+
 ## What the window types, and why it took care
 
 The board takes every byte the window sends into a terminal for your own typing: it keeps its hands off for ten seconds, and counts the text as a draft it must never send. So this part is delivery code.
@@ -230,7 +241,8 @@ Each from a test that failed first.
 | 15 (T-30) | Claude Opus 5.5 | the window's changes since check 5: Shift+Enter as a line feed, the words for what a seat and a copy came to, check 5's three notes | Ready: nothing blocks. Two cosmetic notes, below [probe] |
 | 16 (T-31) | Claude Opus 5.5 | the rebuilt screens at `d39782e`: what is sent into a pane, Show and Hide, the read-only rule, connecting again | Ready: nothing blocks. Nothing sends bytes the person did not type; no pane is left shown without its card; a read-only terminal takes no key, paste or Shift+Enter; the window does not stay on a gone host's board. One note, done: a host that goes before its hello is answered was marked connected for 1.5 s [probe] |
 | 17 (T-32) | GPT-6.2 Astra | the fix that a seat is never started outside its folder | Ready: nothing blocks. Start was refused for the worker and for the Chief, each with its reason, and worked once the folder was back; a start and an accept hold the same lock, so nothing of the board's moves the folder between the check and the start. Four notes, below [probe] |
-| 18 (T-33) | GPT-6.2 Astra | the project things in the host: the store's sixth layout, rename and describe, a project started with its staff, a seat changed | asked; not back |
+| 18 (T-33) | GPT-6.2 Astra | the project things in the host: the store's sixth layout, rename and describe, a project started with its staff, a seat changed | Not ready: four findings block, below; all four are fixed. Confirmed: the short name survives a rename; no seat is told a description (board, list, inbox, the MCP tools); a staff member that cannot be added takes the project with it; a real store of layout 5 is brought up and the build before refuses layout 6 [probe] |
+| 19 (T-34) | the same | the fixes of check 18 | asked; not back |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 

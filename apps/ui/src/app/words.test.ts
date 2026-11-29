@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SeatView } from "../bindings/SeatView";
-import { acceptedAs, COLUMNS, copyGoneAs, notRunningWords, seatLine, seatNow, stoppedOrStartedBut, unsaid } from "./words";
+import { acceptedAs, COLUMNS, copyGoneAs, notRunningWords, runsNow, seatLine, seatNow, stoppedOrStartedBut, unsaid } from "./words";
 
 const seat = (over: Partial<SeatView>): SeatView => ({
   name: "w1",
@@ -13,7 +13,7 @@ const seat = (over: Partial<SeatView>): SeatView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false,
+  stopped: false, startedOn: null,
   ...over,
 });
 
@@ -121,6 +121,18 @@ describe("the window's words", () => {
     expect(seatLine(seat({ harness: "muse", model: "m" }))).toBe("Muse Code · m");
     expect(seatLine(seat({ harness: "agy", model: null }))).toBe("agy");
     expect(seatLine(seat({ harness: "newone", model: null }))).toBe("newone");
+  });
+
+  it("says of a seat changed while its terminal runs what that terminal runs, and what comes next", () => {
+    // What it reports is the running terminal's: beside the new harness alone it would say
+    // that one is idle before it has run.
+    const changed = seat({ harness: "pi", model: "big", startedOn: "codex (small)", status: { state: "idle" } });
+    expect(seatLine(changed)).toBe("Pi · big, from its next start");
+    expect(runsNow(changed)).toBe("Its terminal runs Codex · small");
+    expect(runsNow(seat({ harness: "pi", startedOn: "claude" }))).toBe("Its terminal runs Claude Code");
+    // A seat that runs what it is set to says nothing of it.
+    expect(runsNow(seat({}))).toBeNull();
+    expect(seatLine(seat({ harness: "pi", model: "big" }))).toBe("Pi · big");
   });
 
   it("says what accepting came to, the copy that was kept and why included", () => {

@@ -549,6 +549,8 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 /* Under the name: the role first, then the harness and what it runs on. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .row-meta .meta-role { color: var(--text); font-weight: 600; }
+/* A seat changed while its terminal runs: what that terminal runs, over what it reports. */
+.row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
 .row-status { display: block; margin-top: 6px; font: 600 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 :is(.row-status, .terminal-status)[data-state="working"] { color: var(--violet); }
 :is(.row-status, .terminal-status)[data-state="waiting"] { color: var(--amber); }

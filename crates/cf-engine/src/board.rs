@@ -140,14 +140,24 @@ impl Board {
         let Some(named) = named else {
             return Err(BoardError::NotFound("no project was named".to_owned()));
         };
+        // A short name first, as it was given: a folder of that name, wherever, is not it.
         if let Some(project) = self.ledger.project_by_slug(named)? {
             return Ok(project);
         }
+        // Else a folder, by its whole path: whoever asks says where they are, and nothing
+        // is looked for among the folders of the place the host happens to run in.
         let asked = Path::new(named);
+        if !asked.is_absolute() {
+            return Err(BoardError::NotFound(format!(
+                "no project has the short name {named}; see them with: cf4 project list. A \
+                 folder is named by its path."
+            )));
+        }
+        let resolved = std::fs::canonicalize(asked).unwrap_or_else(|_| asked.to_path_buf());
         self.ledger
             .projects()?
             .into_iter()
-            .filter(|project| asked.starts_with(&project.dir))
+            .filter(|project| resolved.starts_with(&project.dir) || asked.starts_with(&project.dir))
             .max_by_key(|project| project.dir.len())
             .ok_or_else(|| {
                 BoardError::NotFound(format!(
@@ -248,6 +258,9 @@ impl Board {
         passes: &[String],
     ) -> Result<(Project, Vec<Seat>), BoardError> {
         Self::person_only(caller, "start a project")?;
+        if passes.len() != seats.len() {
+            return refused("a project is started with one pass for each of its seats");
+        }
         self.ledger.atomic(|| {
             if let Some(there) = self
                 .ledger
