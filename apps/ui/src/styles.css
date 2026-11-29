@@ -431,6 +431,22 @@ button:disabled { opacity: .45; cursor: default; }
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.paused {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  background: var(--deep);
+}
+.paused-line { display: flex; align-items: center; gap: 12px; min-height: 30px; flex-wrap: wrap; }
+.paused-name {
+  margin: 0;
+  font: 700 11px/1 var(--mono);
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.paused-words { flex: 1 1 260px; color: var(--text); font-size: 13px; }
 .foryou {
   border: 1px solid rgba(252, 211, 77, .28);
   border-radius: 10px;

@@ -28,7 +28,7 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 | A seat I stopped stays stopped | So [test] |
 | The old command is gone | Ended just before the worker's terminal is started again, when it is the seat's by what was written down while its terminal lived **and** works in a task's copy; the seat's line says what was ended, by its number [test] [live: Codex and Devin, 1 left after the kill and 0 once the worker was back]. On Claude Code, Pi, Muse Code and `agy` it goes with the host (0 left) [live] |
 | An unrelated session stays running | A process of someone else's working in the same copy runs on, and the seat's line names it as "not known to be its own, left alone" (its program's name and number; nothing more of its command line) [test]. With each of the six real harnesses nothing but the worker's own command was named, and nothing unnamed worked in its copy [live] |
-| Press Resume | `cf4 project resume` and `cf4 project close`. The window has no such button yet |
+| Press Resume | `cf4 project resume` and `cf4 project close`; and in the window, Resume on the board's Paused line and Close in the bar [test], not yet tried in the app against a real host |
 
 ## How it is built
 
@@ -89,7 +89,7 @@ Checked before any of the ending is built [probe: `leftover.sh`, `leftover2.sh`;
 - **The Chief's leftovers** work in the project itself, which is not the board's: they are listed on its line and never ended.
 - **A command whose shell lived under a quarter of a second and was gone before any look** names nobody the board wrote down: it is the seat's by nothing. If it works in the seat's copy it is listed as "not known to be its own"; anywhere else it is not seen at all.
 - **What is written down grows** until the seat's next terminal starts with nothing of theirs running. Measured on the stand-in [test, run by name]: a turn of 16 s that started about 1200 processes wrote 637 rows; reading them back took 0.6 ms and one look at every process with the rule 1.7 ms. Not pruned, and not measured over a day of real builds.
-- **The window:** no Resume, no Close, no "paused"; the seat's line (with what was ended) is shown as the note it already shows.
+- **The window** has the Paused line with Resume on the board and Close in the bar [test: `paused.test.tsx`; seen in a browser with the made-up preview board: Close pauses, the line shows, Resume takes it away]. **Not yet tried in the app against a real host.** The seat's line (with what was ended) is shown as the note it already shows.
 - **An old terminal's request after its replacement started** is not refused yet.
 - **A read whose answer was lost, across a terminal or host that died.**
 - **Seen on the stand-in only:** the Chief coming back to its conversation (the live runs bring back a worker).

@@ -2,6 +2,7 @@ import { type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, u
 import type { TaskView } from "../bindings/TaskView";
 import type { Link } from "../host/link";
 import { BoardPage } from "./Board";
+import { ask } from "../host/board";
 import { InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
 import { Dock } from "./Dock";
 import { useBoard, useLinkState, useProjects } from "./hooks";
@@ -42,6 +43,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const [menu, setMenu] = useState<{ slug: string; x: number; y: number } | null>(null);
   // What came of the last thing the person did to a project, said at the foot of the board.
   const [said, setSaid] = useState<string | null>(null);
+  const [closing, setClosing] = useState(false);
   const [folds, setFolds] = useState<Folds>(keptFolds);
   const [share, setShare] = useState<number | null>(() => keptShare(kept(SHARE)));
   const [resizing, setResizing] = useState(false);
@@ -189,6 +191,21 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
       setShownIn((was) => ({ ...was, [board.project.slug]: (was[board.project.slug] ?? []).filter((one) => one !== seat) }));
     }
   };
+  // Close: the project's terminals are ended and it is paused, until the person resumes it.
+  const closeProject = async () => {
+    if (!project) {
+      return;
+    }
+    setClosing(true);
+    const answer = await ask(link, project, { call: "projectClose" });
+    setClosing(false);
+    if (!answer.ok) {
+      setSaid(answer.why);
+    } else if (answer.reply.reply === "projectClosed") {
+      setSaid(answer.reply.all_ended ? null : "Closed, and something a terminal started could not be ended: look at its seat's line.");
+    }
+    refresh();
+  };
   const openStack = dialog?.kind === "stack" && board ? dialog.tasks.map((id) => board.tasks.find((one) => one.id === id)).filter((one): one is TaskView => one !== undefined) : [];
 
   return (
@@ -209,6 +226,9 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
         </button>
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
+        </button>
+        <button type="button" className="quiet-button" disabled={!board || !project || board.project.paused || closing} title="End this project's terminals and pause it. Resume brings its seats back." onClick={closeProject}>
+          {closing ? "Closing…" : "Close"}
         </button>
         <button type="button" className="primary-button" disabled={state.kind !== "connected"} onClick={() => setDialog({ kind: "newProject" })}>
           New project

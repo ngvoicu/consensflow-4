@@ -46,6 +46,9 @@ index 3f1c2aa..9b7d410 100644
  }
 `;
 
+/** Whether the made-up project is paused: Close in the preview pauses it, Resume opens it. */
+let paused = false;
+
 class FixtureLink implements Link {
   private listeners = new Set<(event: HostEvent) => void>();
   private readonly connected: LinkState = { kind: "connected", hostVersion: "made up", since: 1 };
@@ -75,9 +78,16 @@ class FixtureLink implements Link {
       case "board":
         switch (request.call.call) {
           case "projectList":
-            return { kind: "board", reply: { reply: "projects", projects: [BOARD.project, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false }] } };
+            return { kind: "board", reply: { reply: "projects", projects: [{ ...BOARD.project, paused }, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false }] } };
           case "show":
-            return { kind: "board", reply: { reply: "board", board: BOARD } };
+            return { kind: "board", reply: { reply: "board", board: { ...BOARD, project: { ...BOARD.project, paused } } } };
+          // Close pauses the made-up project and Resume opens it again, as the host does.
+          case "projectClose":
+            paused = true;
+            return { kind: "board", reply: { reply: "projectClosed", project: { ...BOARD.project, paused }, ended: BOARD.seats.map((seat) => seat.name), all_ended: true } };
+          case "projectResume":
+            paused = false;
+            return { kind: "board", reply: { reply: "projectResumed", project: { ...BOARD.project, paused }, started: BOARD.seats.map((seat) => seat.name), not_started: [] } };
           case "taskDiff":
             return {
               kind: "board",

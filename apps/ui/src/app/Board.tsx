@@ -2,11 +2,12 @@ import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { SeatView } from "../bindings/SeatView";
 import type { TaskView } from "../bindings/TaskView";
+import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
-import { Icon, ICONS, IconButton, Lamp } from "./parts";
+import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { COLUMNS, runsNow, seatLine, seatNow, unsaid } from "./words";
 
 /** What the board lets the person do from it. */
@@ -25,6 +26,7 @@ export interface BoardActions {
 export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
   return (
     <>
+      {board.project.paused ? <Paused bridge={bridge} board={board} onChanged={actions.onChanged} /> : null}
       <ForYou board={board} actions={actions} />
       {board.seats.length === 0 ? (
         <p className="board-empty">No seats yet. Add them in Project settings.</p>
@@ -32,6 +34,41 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
         <Kanban bridge={bridge} board={board} actions={actions} />
       )}
     </>
+  );
+}
+
+/**
+ * A paused project: the host opens every project paused, and a closed one is paused, so
+ * that no seat is started until the person says so. One Resume brings back the Chief and
+ * each worker with unfinished work; a seat the person stopped stays stopped. What came of
+ * it for a seat that was not started is said here.
+ */
+export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: BoardView; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const resume = async () => {
+    setBusy(true);
+    setProblem(null);
+    const answer = await ask(bridge, board.project.slug, { call: "projectResume" });
+    setBusy(false);
+    if (!answer.ok) {
+      setProblem(answer.why);
+    } else if (answer.reply.reply === "projectResumed" && answer.reply.not_started.length > 0) {
+      setProblem(`Not started: ${answer.reply.not_started.map((one) => `@${one.seat} (${one.why})`).join("; ")}`);
+    }
+    onChanged();
+  };
+  return (
+    <section className="paused" aria-label="Paused">
+      <div className="paused-line">
+        <h2 className="paused-name">Paused</h2>
+        <span className="paused-words">No seat is started until you resume this project. A seat you stopped stays stopped.</span>
+        <button type="button" className="primary-button" disabled={busy} onClick={resume}>
+          {busy ? "Resuming…" : "Resume"}
+        </button>
+      </div>
+      {problem ? <Problem>{problem}</Problem> : null}
+    </section>
   );
 }
 

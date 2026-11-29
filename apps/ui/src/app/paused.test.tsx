@@ -1,0 +1,93 @@
+// @vitest-environment jsdom
+// A paused project on the board: it says so, and one Resume brings its seats back. The
+// board is drawn for real here and its button pressed, against a host that answers as the
+// real one does.
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardView } from "../bindings/BoardView";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { NotStarted } from "../bindings/NotStarted";
+import type { Bridge } from "../host/bridge";
+import { type BoardActions, BoardPage } from "./Board";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const board = (paused: boolean): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused }, seats: [], tasks: [], unreadForYou: 0, change: 1 });
+
+/** A host that resumes its project, and says which seats it did not start. */
+function host(notStarted: NotStarted[], refuses: string | null = null) {
+  const calls: BoardCall[] = [];
+  const bridge: Bridge = {
+    onEvent: () => () => undefined,
+    request: async (request): Promise<HostResponse> => {
+      if (request.op !== "board") {
+        return { kind: "ok" };
+      }
+      calls.push(request.call);
+      if (request.call.call === "projectResume") {
+        if (refuses) {
+          return { kind: "error", code: "refused", message: refuses };
+        }
+        return { kind: "board", reply: { reply: "projectResumed", project: board(false).project, started: ["chief"], not_started: notStarted } };
+      }
+      return { kind: "ok" };
+    },
+  };
+  return { calls, bridge };
+}
+
+let root: Root | null = null;
+let changed = 0;
+const actions = (): BoardActions => ({ shown: [], onShowTerminal: () => undefined, onHideTerminal: () => undefined, onOpenTask: () => undefined, onOpenStack: () => undefined, onInbox: () => undefined, onChanged: () => (changed += 1) });
+
+function drawn(bridge: Bridge, paused: boolean): HTMLElement {
+  const page = document.createElement("div");
+  document.body.append(page);
+  root = createRoot(page);
+  act(() => root?.render(<BoardPage bridge={bridge} board={board(paused)} actions={actions()} />));
+  return page;
+}
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  changed = 0;
+  document.body.replaceChildren();
+});
+
+describe("a paused project on the board", () => {
+  it("says that it is paused and offers Resume; a project that is not paused has neither", () => {
+    const paused = drawn(host([]).bridge, true);
+    expect(paused.querySelector("section[aria-label=Paused]")?.textContent).toContain("No seat is started until you resume this project.");
+    expect(paused.querySelector(".paused button")?.textContent).toBe("Resume");
+    act(() => root?.unmount());
+    const open = drawn(host([]).bridge, false);
+    expect(open.querySelector(".paused")).toBeNull();
+  });
+
+  it("resumes with one press, and the board is read again", async () => {
+    const { calls, bridge } = host([]);
+    const page = drawn(bridge, true);
+    await act(async () => page.querySelector<HTMLButtonElement>(".paused button")?.click());
+    expect(calls.map((call) => call.call)).toEqual(["projectResume"]);
+    expect(changed).toBe(1);
+    expect(page.querySelector(".problem")).toBeNull();
+  });
+
+  it("says which seat was not started, and why", async () => {
+    const { bridge } = host([{ seat: "w2", why: "its copy's folder is not a folder" }]);
+    const page = drawn(bridge, true);
+    await act(async () => page.querySelector<HTMLButtonElement>(".paused button")?.click());
+    expect(page.querySelector(".paused")?.textContent).toContain("Not started: @w2 (its copy's folder is not a folder)");
+  });
+
+  it("says what the host said when it refuses", async () => {
+    const { bridge } = host([], "p is not paused");
+    const page = drawn(bridge, true);
+    await act(async () => page.querySelector<HTMLButtonElement>(".paused button")?.click());
+    expect(page.querySelector(".paused")?.textContent).toContain("p is not paused");
+  });
+});
