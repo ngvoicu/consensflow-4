@@ -1,15 +1,15 @@
 # CF4-17 — Accept merges what was shown
 
-**What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it twice and found it not ready both times; every finding over the bar is fixed here from a failing test, and their third look is asked for.**
+**What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it three times. The turn's rule is "ready: nothing blocks" (T-52). Accept was "not ready" each time, with every earlier finding gone and new ones from deeper corners of git; every one over the bar is fixed here from a failing test, and a fourth look is asked for.**
 
-The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `f086219`. Written by Claude Fable 5.2.
+The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `a739aa1`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a reviewer's own test; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                             # 433 pass, 47 ignored, no model called
+cargo test                                             # 443 pass, 49 ignored, no model called
 cargo test -p cf4 --test contract -- what_is_shown_is_what_the_accept_does      # the owner's case
 cargo test -p cf4 --test contract live_prompt_devin -- --ignored --nocapture --exact   # live, on your login
 ```
@@ -60,11 +60,14 @@ His second, the same day, after the first version of the fix: "Make the reviewed
 | T-49 | GPT-6.2 Astra | accept again, at `141ff88` | "Not ready: 5 findings block." All eleven of T-47's no longer reproduce. **Over the bar:** the picture against one common commit was still not the merge (a rename on main; histories that cross): the look is now the merge itself. Git's submodule settings hid a moved dependency: every listing asks for all. A staged loan gave a refusal that repeated with a false reason: refused by name before anything is committed. **Wording, fixed:** a copy whose removal was itself cut short was said to be "kept at" a folder that was gone; the error note after a rework said nothing had been reported. **Left, for the owner's list:** a question between two error reports in one turn can bring the warning twice [probe] |
 | T-50 | Claude Opus 5.5 | the turn's rule again, at `141ff88` | "Not ready: 1 finding blocks." The repeat read holds across a question. An older rule it exposed: a turn that ends after a question the person dismissed (working, waiting, done) was no turn's end, so no reminder and no note: the task sat open with no reason shown. Fixed: whether a turn is under way is kept in one place, and its reported end ends it whatever came before. **Also fixed:** an error the harness gets over by itself is not told of (it is told when it still stands two seconds later); the seat's line says "its harness reports an error"; no diff is offered for a task not yet read. **Left, for the owner's list:** one note for a round, so a worker that went on after an error and then went quiet leaves "error" as the Chief's last word; a harness that never reports a turn's end is given the same message at every read [probe] |
 
+| T-51 | GPT-6.2 Astra | accept a third time, at `f086219` | "Not ready: 7 findings block." All of T-47's and T-49's no longer reproduce. **Fixed, each from a failing test** (`a739aa1`): a file the project has under a name that was lent was left out of the picture as "lent"; the person's `merge.autostash` let the step unstage their changes or leave their checkout in conflict; a merge driver's own line was read as git's answer; the patch was drawn by the copy's older `.gitattributes`; bytes that are no UTF-8 showed two different lines alike; a loan in the copy's own commits was answered with "unstage it"; and, from its other checks, a file taken away with `git rm` made the look and the accept fail, and a look at work that conflicts ended with the command to merge it. **Left, for the owner's list:** a hook of the project's that commits after a merge takes the person's own staged changes into its commit (as after any merge of theirs); a merge driver that writes git's side label into its result; a type change is listed as "Modified"; recovery says a copy's folder is gone when it may not look into the copies folder [probe] |
+| T-52 | Claude Opus 5.5 | the turn's rule a third time, at `f086219` | **"Ready: nothing blocks."** A worker whose turn ends on a dismissed question is reminded, and the Chief is told; nothing is counted twice; one terminal's telling never answers for another's. **Left, for the owner's list:** a turn that ends on "idle" and never "done" after a question is still no turn's end (none of the six is known to do that; counting idle could remind a worker in the middle of a turn); an error that ends the turn within two seconds is told of as silence; an error on the Chief's own seat tells nobody [probe] |
+
 What held in T-47's look: changed work between look and accept refused; the rewriting hook; a rejecting hook and a dirty destination leave the project intact; person, window, worker and Chief looks stay separate; detached HEAD, sparse checkout, modes, symlinks, file-to-folder, CRLF, clean filters, ignored files and lent paths; the recorded branch found when another is checked out; a missing project or renamed branch keeps what was written down, with a reason.
 
 What held in T-49's: a rewound or rebased main and a change of branch refuse the old name; ordinary submodule updates and removals; names the same across a change of user name, signing and commit template, in SHA-1 and SHA-256 repositories; looking leaves the index, refs and reflogs as they were; the window's reducer through a failed refresh; a number given for a name is refused. In T-50's: a question before any work begins no turn; the worker's words are measured from the turn's real start; the error note is sent once for a round, and each command it names is its reader's to run.
 
-**Their third look is asked for** (both, on the board).
+**A fourth look at accept is asked for** (on the board). The turn's rule needs none.
 
 ## A read whose answer was lost
 
@@ -113,7 +116,7 @@ Two tests failed once on a machine at load 38 and pass alone: a time limit that 
 
 ## Not done, and not claimed
 
-- **The third look** by the two who looked twice.
+- **The fourth look** at accept.
 - **A look taken before the project moved on is no longer good:** after one task is accepted, the next is looked at again, though its own work is as it was. That is the price of naming the merge itself.
 - **A Chief that means not to look is not stopped:** `cf4 task diff T-1 > /dev/null && cf4 task accept T-1` merges work it did not read.
 - **May a Chief accept without the name?** Today yes: it merges what the board last showed it. The owner's to say whether it must always name the work.
