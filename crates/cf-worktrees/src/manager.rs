@@ -1222,6 +1222,86 @@ mod tests {
     }
 
     #[test]
+    fn a_file_taken_away_or_renamed_is_part_of_the_work_that_is_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+
+        // Taken away in the folder, renamed with git, renamed in the folder: each is work,
+        // each makes another tree, and each tree is the one accept commits.
+        type Change<'a> = &'a dyn Fn(&Path);
+        let ways: [(&str, Change); 3] = [
+            ("T-1", &|copy| fs::remove_file(copy.join("app.txt")).unwrap()),
+            ("T-2", &|copy| worker_git(copy, &["mv", "README.md", "moved.md"])),
+            ("T-3", &|copy| fs::rename(copy.join("moved.md"), copy.join("READ.md")).unwrap()),
+        ];
+        let mut trees = Vec::new();
+        for (task, change) in ways {
+            let rec = mgr.create_copy(&repo, "demo", task, None).unwrap();
+            let copy = Path::new(&rec.path);
+            let untouched = mgr.work_tree(&rec).unwrap();
+            change(copy);
+            let shown = mgr.work_tree(&rec).unwrap();
+            assert_ne!(shown, untouched, "{task}");
+            assert!(!trees.contains(&shown), "{task}");
+            trees.push(shown.clone());
+            let outcome = mgr.accept_copy_shown(&repo, &rec, task, &shown).unwrap();
+            assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{task}: {outcome:?}");
+            assert_eq!(git::tree_of(copy, "HEAD").unwrap(), shown, "{task}");
+        }
+        for gone in ["app.txt", "README.md", "moved.md"] {
+            assert!(!repo.join(gone).exists(), "{gone}");
+        }
+        assert_eq!(fs::read_to_string(repo.join("READ.md")).unwrap(), "# demo\n");
+
+        // Taken away after the look: the work is no longer what was shown.
+        let rec = mgr.create_copy(&repo, "demo", "T-4", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("READ.md"), "# demo, reviewed\n").unwrap();
+        let shown = mgr.work_tree(&rec).unwrap();
+        fs::remove_file(copy.join("READ.md")).unwrap();
+        assert!(matches!(mgr.accept_copy_shown(&repo, &rec, "t", &shown), Err(WorktreeError::ChangedSinceShown)));
+        assert_eq!(fs::read_to_string(repo.join("READ.md")).unwrap(), "# demo\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn work_that_a_commit_hook_of_the_projects_changes_is_shown_again_and_then_merged() {
+        // The commit in the copy runs the project's own hooks, as every commit there does.
+        // One that rewrites a file as it is committed makes other work than was shown.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho 'formatted by the hook' >> app.txt\ngit add app.txt\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        let project_before = git::rev_parse_head(&repo).unwrap();
+
+        fs::write(copy.join("app.txt"), "as it was reviewed\n").unwrap();
+        let shown = mgr.work_tree(&rec).unwrap();
+        // Refused once: what the hook made is not what was shown, and nothing is merged.
+        let refused = mgr.accept_copy_shown(&repo, &rec, "t", &shown);
+        assert!(matches!(refused, Err(WorktreeError::ChangedSinceShown)), "{refused:?}");
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), project_before);
+        // Looked at again, it is the work as the hook left it; and that is merged, with no
+        // hook run a second time over a commit that is already made.
+        let again = mgr.diff_worktree(&rec).unwrap();
+        assert!(again.patch.contains("+formatted by the hook"), "{}", again.patch);
+        let shown = mgr.work_tree(&rec).unwrap();
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &shown).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "as it was reviewed\nformatted by the hook\n");
+    }
+
+    #[test]
     fn accept_refuses_work_that_changed_since_it_was_shown_and_merges_nothing() {
         // The Chief looked at one version. Something wrote the file again before the
         // accept: a command the worker left running, the worker's next turn. What landed

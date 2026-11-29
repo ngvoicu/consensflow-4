@@ -246,11 +246,24 @@ pub enum BoardCall {
     TaskShow {
         task_id: Option<String>,
     },
+    /// What a task changed. The answer names the work it is the picture of.
     TaskDiff {
         task_id: String,
+        /// The caller keeps the name of the work it is shown and gives it when it accepts,
+        /// as the window does, which reads the changes again whenever the board changes:
+        /// this look is not written down as the last the caller had. A caller that keeps
+        /// nothing (an agent, the command line) leaves it off, and the board remembers.
+        #[serde(default)]
+        kept_by_caller: bool,
     },
+    /// Merges a done task's work: the work that was shown, and no other.
     TaskAccept {
         task_id: String,
+        /// The work the caller looked at, by the name its diff gave: whole, or its first
+        /// characters (eight or more). With none, the work the board last showed the
+        /// caller.
+        #[serde(default)]
+        shown: Option<String>,
     },
     TaskRework {
         task_id: String,
@@ -355,6 +368,10 @@ pub enum BoardReply {
     },
     Diff {
         diff: WorktreeDiff,
+        /// The name of the work this is the picture of: the git tree a commit of the copy
+        /// would hold now. Given with an accept, it is what is merged.
+        #[serde(default)]
+        shown: String,
     },
     Accept {
         outcome: AcceptOutcome,

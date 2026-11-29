@@ -886,11 +886,20 @@ fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
 
 /// Asks the host one thing as the person, with no project named.
 fn asked(scene: &Scene, call: cf_proto::BoardCall) -> HostResponse {
+    asked_of(scene, None, call)
+}
+
+/// As the window asks about the project it shows.
+fn asked_in(scene: &Scene, project: &str, call: cf_proto::BoardCall) -> HostResponse {
+    asked_of(scene, Some(project.to_owned()), call)
+}
+
+fn asked_of(scene: &Scene, project: Option<String>, call: cf_proto::BoardCall) -> HostResponse {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
         client
-            .request(HostRequest::Board { seat: None, project: None, call, session: None })
+            .request(HostRequest::Board { seat: None, project, call, session: None })
             .await
             .unwrap()
     })
@@ -3276,6 +3285,26 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
         assert!(answer.contains("You were brought this earlier in this turn"), "{answer}");
     }
     assert_eq!(seat_shown(&scene, "chief").unread, 0);
+
+    // What came with the lost answer comes again too: a seat that reads its place on the
+    // board with its first read has it once for its terminal, and that once was lost.
+    let unbriefed = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Normal,
+        briefed: false,
+        says: Says::Nothing,
+    });
+    unbriefed.seat("chief", "chief", &[]);
+    unbriefed.seat(
+        "w1",
+        "worker",
+        &[&format!("cf4 inbox > /dev/null; cf4 inbox > {} && cf4 task finish done", unbriefed.o("again.txt"))],
+    );
+    unbriefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    unbriefed.wait_task("T-1", TaskState::Done);
+    let again = unbriefed.out("again.txt");
+    assert!(again.starts_with("You are a worker on a ConsensFlow board."), "{again}");
+    assert!(again.contains("T-1: Say hi") && again.contains("You were brought this earlier in this turn"), "{again}");
 }
 
 #[test]
@@ -3556,6 +3585,125 @@ fn accept_merges_the_work_that_was_shown_and_shows_again_what_changed_since() {
     assert!(shown.contains("+a later version"), "{shown}");
     assert!(scene.cf4(&["task", "accept", "T-1"]).contains("T-1 is merged into the project"));
     assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "a later version\n");
+}
+
+/// The name of the work a diff showed: what its last line says to accept with.
+fn shown_in(diff: &str) -> String {
+    let named = diff.rsplit_once("--shown ").unwrap_or_else(|| panic!("no work named: {diff}")).1;
+    named.split_whitespace().next().unwrap().to_owned()
+}
+
+#[test]
+fn accept_merges_the_work_it_names_whatever_the_board_showed_since() {
+    // The window reads a task's changes again whenever the board changes, and a person may
+    // look in the window and in a terminal. What the board last showed a reader is then not
+    // what that reader read: a look in the background moved it. A reader that names the
+    // work it looked at accepts that work and no other; and the window's looks are its own.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo 'the version that was reviewed' > note.txt; cf4 task finish 'wrote the note'"],
+    );
+    scene.cf4(&["task", "new", "Write a note", "--brief", "Write note.txt.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let project_before = git(&scene.project, &["rev-parse", "HEAD"]);
+    let copy = scene.root.join("copies/demo/T-1");
+    let window_looks = || {
+        let diff = cf_proto::BoardCall::TaskDiff { task_id: "T-1".to_owned(), kept_by_caller: true };
+        let answer = asked_in(&scene, "demo", diff);
+        let HostResponse::Board { reply } = answer else { panic!("{answer:?}") };
+        let BoardReply::Diff { shown, .. } = *reply else { panic!("{reply:?}") };
+        shown
+    };
+    let window_accepts = |shown: &str| {
+        let accept = cf_proto::BoardCall::TaskAccept { task_id: "T-1".to_owned(), shown: Some(shown.to_owned()) };
+        asked_in(&scene, "demo", accept)
+    };
+    let nothing_merged = || {
+        assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), project_before);
+        assert!(!scene.project.join("note.txt").exists());
+        assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+    };
+
+    // The window looks. That look is the window's: the board writes down nothing for the
+    // person, who in a terminal has seen nothing yet.
+    let in_window = window_looks();
+    assert_eq!(in_window.len(), 40, "{in_window}");
+    let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok && why.contains("T-1's changes were not shown to you yet"), "{why}");
+
+    // The person looks in a terminal: the same work, named at the end of what is shown.
+    let first = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(first.contains("+the version that was reviewed"), "{first}");
+    let reviewed = shown_in(&first);
+    assert!(in_window.starts_with(&reviewed) && reviewed.len() == 12, "{reviewed} {in_window}");
+    assert!(first.trim_end().ends_with(&format!("cf4 task accept T-1 --shown {reviewed}")), "{first}");
+
+    // The work changes; the window reads it again in the background, and so does a
+    // terminal whose output nobody reads.
+    std::fs::write(copy.join("note.txt"), "a later version\n").unwrap();
+    let later = window_looks();
+    assert_ne!(later, in_window);
+    scene.cf4(&["task", "diff", "T-1"]);
+
+    // Accepting the work that was reviewed, by its name, is refused: it is not the work
+    // any more. In full or by its first characters, from the terminal or the window.
+    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &reviewed]);
+    assert!(!ok, "{said}");
+    assert!(why.contains("T-1 has changed since you looked at it") && why.contains("cf4 task diff T-1"), "{why}");
+    nothing_merged();
+    let refused = window_accepts(&in_window);
+    let HostResponse::Error { message, .. } = refused else { panic!("{refused:?}") };
+    assert!(message.contains("T-1 has changed since you looked at it"), "{message}");
+    nothing_merged();
+
+    // A name that names nothing is said to be one, and nothing is merged for it.
+    for odd in ["abc", "not-a-name-at-all", ""] {
+        let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", odd]);
+        assert!(!ok && why.contains("cf4 task diff T-1"), "{odd:?}: {why}");
+        nothing_merged();
+    }
+
+    // The window accepts what it shows now: that is what is merged.
+    let merged = window_accepts(&later);
+    let HostResponse::Board { reply } = merged else { panic!("{merged:?}") };
+    assert!(matches!(*reply, BoardReply::Accept { outcome: cf_proto::AcceptOutcome::Merged { .. }, .. }), "{reply:?}");
+    assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "a later version\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn work_that_the_projects_commit_hook_changes_is_shown_again_before_it_is_merged() {
+    use std::os::unix::fs::PermissionsExt;
+    let scene = Scene::new(Door::TypedLine);
+    let hook = scene.project.join(".git/hooks/pre-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 'formatted by the hook' >> note.txt\ngit add note.txt\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo 'as it was reviewed' > note.txt; cf4 task finish 'wrote the note'"]);
+    scene.cf4(&["task", "new", "Write a note", "--brief", "Write note.txt.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // Accepted as it was shown: the commit in the copy runs the project's hook, which
+    // rewrites the file. That is not what was looked at: it is said, and nothing is merged.
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("+as it was reviewed") && !shown.contains("formatted by the hook"), "{shown}");
+    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
+    assert!(!ok, "{said}");
+    assert!(why.contains("T-1 was changed as it was committed") && why.contains("commit hook"), "{why}");
+    assert!(why.contains("Nothing was merged") && why.contains("cf4 task diff T-1"), "{why}");
+    assert!(!scene.project.join("note.txt").exists());
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+
+    // Looked at again it is as the hook left it, and that is merged.
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("+formatted by the hook"), "{shown}");
+    assert!(scene.cf4(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]).contains("T-1 is merged into the project"));
+    assert_eq!(
+        std::fs::read_to_string(scene.project.join("note.txt")).unwrap(),
+        "as it was reviewed\nformatted by the hook\n"
+    );
 }
 
 #[test]

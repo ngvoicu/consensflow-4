@@ -70,6 +70,18 @@ pub struct BoardConfig {
     pub harnesses: Vec<Arc<dyn Harness>>,
 }
 
+/// What a read brought a seat: kept while its turn goes on, and given again if it asks
+/// again, since the answer to a read may be lost on its way and the read is done by then.
+#[derive(Clone)]
+struct Brought {
+    /// The message, when there was one.
+    message: Option<i64>,
+    /// The seat's place on the board and the task it holds as it stands, when that read
+    /// carried them: each is said once for a terminal, and that once was this read.
+    brief: Option<String>,
+    standing: Option<String>,
+}
+
 struct LivePane {
     pane_id: String,
     door: DeliveryDoor,
@@ -88,11 +100,12 @@ struct LivePane {
     started_on: (String, Option<String>, Vec<String>),
     /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
     last_reply: Option<LastReply>,
-    /// The message the agent was brought since it was last told, while its turn goes on:
-    /// it is brought one message a turn, and another read in the same turn brings that
-    /// one again and no other. Taken back whenever a turn begins or ends and whenever the
-    /// board tells the pane, so that nothing a harness fails to report can leave it set.
-    read_this_turn: Option<i64>,
+    /// What the agent was brought since it was last told, while its turn goes on: it is
+    /// brought one message a turn, and another read in the same turn brings that one again
+    /// and no other, with whatever came beside it. Taken back whenever a turn begins or
+    /// ends and whenever the board tells the pane, so that nothing a harness fails to
+    /// report can leave it set.
+    read_this_turn: Option<Brought>,
     /// Whether it reports work now, and when the turn it is in, or was last in, began, by
     /// the time of day: what the agent said counts for a turn only when it was left since
     /// that turn began.
@@ -153,6 +166,9 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
         cf_process::tree::Ending::Unknown => false,
     }
 }
+
+/// The fewest characters of a work's name that name it.
+const SHOWN_NAME_LEAST: usize = 8;
 
 /// Who a look at a task's work is written down for: the seat that looked, or the person.
 fn reader_of(caller: &Caller) -> Option<i64> {
@@ -430,7 +446,7 @@ impl BoardRuntime {
     ) -> Result<BoardReply, BoardError> {
         let caller = self.board.caller(pass)?;
         let looks = only_looks(&call);
-        if let BoardCall::TaskAccept { task_id } = &call {
+        if let BoardCall::TaskAccept { task_id, .. } = &call {
             // Whether the caller may accept this task at all comes first: one who may not is
             // told so at once. Then the seat's turn is waited for, before the board's own
             // turn is taken: a seat that is finishing its turn makes board calls of its own.
@@ -763,7 +779,10 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("{task_id} is not on this board")))?;
                 task(found)
             }
-            BoardCall::TaskDiff { task_id } => {
+            BoardCall::TaskDiff {
+                task_id,
+                kept_by_caller,
+            } => {
                 let id = Self::task_id(&task_id)?;
                 let copy = board
                     .ledger()
@@ -794,13 +813,18 @@ impl BoardRuntime {
                         "{task_id}'s files are being changed right now: look again in a moment"
                     )));
                 }
-                board
-                    .ledger()
-                    .task_set_shown(id, reader_of(caller), &after)?;
-                Ok(BoardReply::Diff { diff })
+                // A caller that keeps the name itself (the window, which reads the changes
+                // again in the background) has nothing written down: what it was last sent
+                // is not what its person last read.
+                if !kept_by_caller {
+                    board
+                        .ledger()
+                        .task_set_shown(id, reader_of(caller), &after)?;
+                }
+                Ok(BoardReply::Diff { diff, shown: after })
             }
-            BoardCall::TaskAccept { task_id } => {
-                self.accept(caller, project, Self::task_id(&task_id)?)
+            BoardCall::TaskAccept { task_id, shown } => {
+                self.accept(caller, project, Self::task_id(&task_id)?, shown.as_deref())
             }
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
@@ -813,31 +837,23 @@ impl BoardRuntime {
                 // A seat is brought one message a turn. One that has read in this turn and
                 // asks again is brought nothing more for now, and told how many wait: an
                 // agent that reads until nothing is left would have the lot in one turn.
-                let read_already = match caller {
+                let earlier = match caller {
                     Caller::Seat(seat) => self
                         .slots()
                         .get(&seat.id)
                         .and_then(|slot| slot.live.as_ref())
-                        .and_then(|live| live.read_this_turn),
+                        .and_then(|live| live.read_this_turn.clone()),
                     Caller::Person => None,
                 };
                 // Asked again in the same turn, it is given what it was brought again: the
                 // answer to its first read may never have arrived, and the message is
                 // marked read by now. Nothing new is brought with it.
-                let again = read_already.is_some();
-                let read = match read_already {
+                let brought_already = earlier.as_ref().and_then(|brought| brought.message);
+                let again = brought_already.is_some();
+                let read = match brought_already {
                     Some(brought) => board.ledger().message(brought)?.into_iter().collect(),
                     None => board.inbox(caller, project)?,
                 };
-                if let (Caller::Seat(seat), Some(brought), false) = (caller, read.first(), again) {
-                    if let Some(live) = self
-                        .slots()
-                        .get_mut(&seat.id)
-                        .and_then(|slot| slot.live.as_mut())
-                    {
-                        live.read_this_turn = Some(brought.id);
-                    }
-                }
                 let more = match caller {
                     Caller::Seat(seat) => u32::try_from(board.waiting_for(seat.id)?).unwrap_or(u32::MAX),
                     Caller::Person => 0,
@@ -887,6 +903,30 @@ impl BoardRuntime {
                     }
                     Caller::Person => None,
                 };
+                // What an earlier read of this turn carried beside its message is given
+                // again with it; and this read is kept, for a read after it.
+                let (earlier_brief, earlier_standing) = earlier
+                    .map(|brought| (brought.brief, brought.standing))
+                    .unwrap_or_default();
+                let brief = brief.or(earlier_brief);
+                let standing = standing.or(earlier_standing);
+                if let Caller::Seat(seat) = caller {
+                    let brought = Brought {
+                        message: read.first().map(|m| m.id),
+                        brief: brief.clone(),
+                        standing: standing.clone(),
+                    };
+                    let something =
+                        brought.message.is_some() || brought.brief.is_some() || brought.standing.is_some();
+                    if let Some(live) = self
+                        .slots()
+                        .get_mut(&seat.id)
+                        .and_then(|slot| slot.live.as_mut())
+                        .filter(|_| something)
+                    {
+                        live.read_this_turn = Some(brought);
+                    }
+                }
                 Ok(BoardReply::Inbox {
                     messages,
                     brief,
@@ -963,6 +1003,7 @@ impl BoardRuntime {
         caller: &Caller,
         project: &Project,
         task_id: i64,
+        named: Option<&str>,
     ) -> Result<BoardReply, BoardError> {
         let (task, copy) = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
@@ -978,26 +1019,57 @@ impl BoardRuntime {
         // and work that changed since the look (a command the worker left running, a turn
         // it took since) is shown again before it is merged.
         let look = format!("cf4 task diff {label}");
-        let Some(shown) = self.board.ledger().task_shown(task.id, reader_of(caller))? else {
-            return Err(refused(format!(
-                "{label}'s changes were not shown to you yet. Look at them first: {look}. \
-                 Accept merges what you were shown."
-            )));
-        };
         let changed = || {
             refused(format!(
                 "{label} has changed since you looked at it. Nothing was merged. Look again: \
                  {look}. Accept merges what you were shown."
             ))
         };
-        if worktrees.work_tree(&copy).map_err(refused)? != shown {
-            return Err(changed());
-        }
+        let now = worktrees.work_tree(&copy).map_err(refused)?;
+        let shown = match named {
+            // The caller names the work it looked at: that is the work, whatever the board
+            // showed anyone since. Named whole or by its first characters.
+            Some(named) => {
+                let is_a_name = named.len() >= SHOWN_NAME_LEAST
+                    && named.len() <= now.len()
+                    && named.bytes().all(|b| b.is_ascii_hexdigit());
+                if !is_a_name {
+                    return Err(refused(format!(
+                        "\"{named}\" is not the name of work that was shown: the name is at \
+                         the end of what {look} shows. Nothing was merged."
+                    )));
+                }
+                if !now.starts_with(&named.to_ascii_lowercase()) {
+                    return Err(changed());
+                }
+                now
+            }
+            // It names none: the work the board last showed it.
+            None => {
+                let Some(shown) = self.board.ledger().task_shown(task.id, reader_of(caller))?
+                else {
+                    return Err(refused(format!(
+                        "{label}'s changes were not shown to you yet. Look at them first: \
+                         {look}. Accept merges what you were shown."
+                    )));
+                };
+                if now != shown {
+                    return Err(changed());
+                }
+                shown
+            }
+        };
         let outcome = worktrees
             .accept_copy_shown(Path::new(&project.dir), &copy, &task.title, &shown)
             .map_err(|e| match e {
-                // It changed between this look and the commit: the same answer.
-                cf_worktrees::WorktreeError::ChangedSinceShown => changed(),
+                // It was what was shown a moment ago, and the commit of it is not: the
+                // commit itself changed it, or something wrote there in that moment.
+                cf_worktrees::WorktreeError::ChangedSinceShown => refused(format!(
+                    "{label} was changed as it was committed: by a commit hook of the \
+                     project's, or by something that wrote into its copy at that moment. \
+                     Nothing was merged. Look at it as it is now: {look}. Accept merges what \
+                     you were shown."
+                )),
                 e => refused(format!("{label} could not be merged: {e}")),
             })?;
         if !matches!(outcome, AcceptOutcome::Merged { .. }) {

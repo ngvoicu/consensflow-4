@@ -30,7 +30,7 @@ const UPGRADES: &[(i64, &str)] = &[
 /// other: work that changed since the look is shown again first.
 const TASK_SHOWN: &str = "
 CREATE TABLE task_shown (
-    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     reader  INTEGER NOT NULL,
     tree    TEXT NOT NULL,
     PRIMARY KEY (task_id, reader)
@@ -158,7 +158,7 @@ CREATE TABLE messages (
     said_unreached INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE task_shown (
-    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     reader  INTEGER NOT NULL,
     tree    TEXT NOT NULL,
     PRIMARY KEY (task_id, reader)

@@ -21,7 +21,9 @@ For the Chief, and for you
   cf4 task assign <T-n> <seat>        give a task to a worker; its copy is made
   cf4 task show [T-n]
   cf4 task diff <T-n>                 what the task changed
-  cf4 task accept <T-n>               merge a done task into the project: what its diff last showed you
+  cf4 task accept <T-n> [--shown <name>]
+                                      merge a done task into the project: the changes its diff
+                                      showed you (named at the diff's end), and no others
   cf4 task rework <T-n> \"<note>\"      send a done task back
 
 You only, from a terminal of your own
@@ -107,6 +109,10 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["copy", "remove"] => Shape {
             switches: &["--anyway"],
+            ..Shape::default()
+        },
+        ["task", "accept"] => Shape {
+            values: &["--shown"],
             ..Shape::default()
         },
         ["task", "new"] => Shape {
@@ -525,12 +531,15 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::TaskDiff {
                 task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
+                kept_by_caller: false,
             })
         }
         ["task", "accept"] => {
+            let shown = line.option("--shown");
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::TaskAccept {
                 task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
+                shown,
             })
         }
         ["task", "rework"] => Command::Call(BoardCall::TaskRework {

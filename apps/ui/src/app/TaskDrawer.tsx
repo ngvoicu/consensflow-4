@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { RemoveOutcome } from "../bindings/RemoveOutcome";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
+import { NOTHING_SHOWN, shownWork, workToAccept } from "../state/shownWork";
 import { Changes } from "./Changes";
 import { Problem } from "./parts";
 import { acceptedAs, COLUMNS, copyGoneAs, harnessName } from "./words";
@@ -38,9 +39,10 @@ export function TaskDrawer({
   // Open at first while the task waits to be accepted: its changes are what is looked at then.
   const [changesOpen, setChangesOpen] = useState(task.state === "done");
 
-  // Accept merges the changes that were shown here. When the board refuses because the work
-  // changed since (or was never shown), the changes are read again and laid open, so that
-  // what is on the screen is what the next Accept merges.
+  // Accept merges the changes that are shown here, and names them: the work on the screen,
+  // once the person has looked at it. When the board refuses because the work changed
+  // since, the changes are read again and laid open.
+  const [shown, onWork] = useReducer(shownWork, NOTHING_SHOWN);
   const [looks, setLooks] = useState(0);
   const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void, refused?: () => void) => {
     setBusy(true);
@@ -55,6 +57,29 @@ export function TaskDrawer({
       setProblem(answer.why);
       refused?.();
     }
+  };
+  const accept = () => {
+    const work = workToAccept(shown);
+    if (work === null) {
+      // Nothing is on the screen to accept: its changes are laid open, and nothing is asked
+      // of the board.
+      setChangesOpen(true);
+      setSaid(null);
+      setProblem("Look at its changes first: Accept merges what is shown here.");
+      return;
+    }
+    void run(
+      { call: "taskAccept", task_id: task.id, shown: work },
+      (reply) => {
+        if (reply.reply === "accept") {
+          setSaid(acceptedAs(task.id, reply.outcome, reply.copy));
+        }
+      },
+      () => {
+        setChangesOpen(true);
+        setLooks((n) => n + 1);
+      },
+    );
   };
   const removeCopy = (anyway: boolean) =>
     run({ call: "copyRemove", task_id: task.id, anyway }, (reply) => {
@@ -118,30 +143,21 @@ export function TaskDrawer({
           </div>
         ) : null}
 
-        {task.state === "done" ? (
-          <div className="drawer-actions">
-            <button
-              type="button"
-              className="primary-button"
-              disabled={busy}
-              onClick={() =>
-                void run(
-                  { call: "taskAccept", task_id: task.id },
-                  (reply) => {
-                    if (reply.reply === "accept") {
-                      setSaid(acceptedAs(task.id, reply.outcome, reply.copy));
-                    }
-                  },
-                  () => {
-                    setChangesOpen(true);
-                    setLooks((n) => n + 1);
-                  },
-                )
-              }
-            >
+        {task.state === "done" && shown.moved ? (
+          // The work changed while its changes were open: what is drawn now came under the
+          // person's eyes, perhaps a moment before a press. They say when they have looked.
+          <div className="drawer-actions" data-accept="moved">
+            <span className="drawer-hint">Its changes were changed while you had them open. Below is how they are now.</span>
+            <button type="button" className="quiet-button" onClick={() => onWork({ kind: "looked" })}>
+              I have looked at them
+            </button>
+          </div>
+        ) : task.state === "done" ? (
+          <div className="drawer-actions" data-accept="ready">
+            <button type="button" className="primary-button" disabled={busy} onClick={accept}>
               Accept: merge it into the project
             </button>
-            <span className="drawer-hint">Its changes go into the project's checked-out branch.</span>
+            <span className="drawer-hint">The changes shown below go into the project's checked-out branch, and nothing written after them.</span>
           </div>
         ) : null}
 
@@ -213,7 +229,7 @@ export function TaskDrawer({
               <span className="drawer-count">{task.copy.branch}</span>
             </summary>
             {/* Read when they are looked at, and again as the board changes. */}
-            {changesOpen ? <Changes bridge={bridge} project={project} taskId={task.id} asOf={board.change + looks} /> : null}
+            {changesOpen ? <Changes bridge={bridge} project={project} taskId={task.id} asOf={board.change + looks} onWork={onWork} /> : null}
           </details>
         ) : null}
       </div>

@@ -96,11 +96,22 @@ fn tools(chief: bool) -> Value {
                 "required": ["task_id", "seat"]
             }
         },
-        task("task_diff", "See what a task changed. Look before you accept."),
         task(
-            "task_accept",
-            "Merge a done task into the project: the changes task_diff last showed you. If the work changed since, you are told to look again.",
+            "task_diff",
+            "See what a task changed. Look before you accept. The answer ends with the name of the work as it was shown.",
         ),
+        {
+            "name": "task_accept",
+            "description": "Merge a done task into the project: the changes task_diff showed you, and no others. If the work changed since, you are told to look again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text("The task (T-<n>)"),
+                    "shown": text("The name of the work you looked at, from the end of task_diff's answer. Left out: what task_diff last showed you.")
+                },
+                "required": ["task_id"]
+            }
+        },
         {
             "name": "task_rework",
             "description": "Send a done task back to its worker with what to change.",
@@ -169,9 +180,11 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
         },
         "task_diff" => BoardCall::TaskDiff {
             task_id: need("task_id")?,
+            kept_by_caller: false,
         },
         "task_accept" => BoardCall::TaskAccept {
             task_id: need("task_id")?,
+            shown: may("shown"),
         },
         "task_rework" => BoardCall::TaskRework {
             task_id: need("task_id")?,
@@ -433,7 +446,8 @@ mod tests {
         assert_eq!(
             seen,
             vec![BoardCall::TaskAccept {
-                task_id: "T-1".to_owned()
+                task_id: "T-1".to_owned(),
+                shown: None
             }]
         );
 

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { WorktreeDiff } from "../bindings/WorktreeDiff";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
+import type { ShownEvent } from "../state/shownWork";
 import { Problem } from "./parts";
 
 /** What a line of a patch is, by the sign git puts before it. */
@@ -23,27 +24,38 @@ export function lineKind(line: string): PatchLine {
   return "same";
 }
 
-/** What a task changed in its own copy, against the commit it began from. */
-export function Changes({ bridge, project, taskId, asOf }: { bridge: Bridge; project: string; taskId: string; asOf: number }) {
+/**
+ * What a task changed in its own copy, against the commit it began from.
+ *
+ * `onWork` is told which work is on the screen: Accept names it. The changes are read again
+ * whenever `asOf` changes, and the window keeps the name of what it draws: the host is asked
+ * not to write these looks down as the person's.
+ */
+export function Changes({ bridge, project, taskId, asOf, onWork }: { bridge: Bridge; project: string; taskId: string; asOf: number; onWork: (event: ShownEvent) => void }) {
   const [diff, setDiff] = useState<WorktreeDiff | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   useEffect(() => {
     let current = true;
-    void ask(bridge, project, { call: "taskDiff", task_id: taskId }).then((answer) => {
+    void ask(bridge, project, { call: "taskDiff", task_id: taskId, kept_by_caller: true }).then((answer) => {
       if (!current) {
         return;
       }
       if (answer.ok && answer.reply.reply === "diff") {
+        // Drawn and named in one step: the name is never of changes that are not drawn.
         setDiff(answer.reply.diff);
         setProblem(null);
+        onWork({ kind: "shown", work: answer.reply.shown });
       } else {
         setProblem(answer.ok ? "the board answered something else" : answer.why);
+        onWork({ kind: "hidden" });
       }
     });
     return () => {
       current = false;
     };
-  }, [bridge, project, taskId, asOf]);
+  }, [bridge, project, taskId, asOf, onWork]);
+  // Folded shut or gone with its drawer, nothing of it is on the screen.
+  useEffect(() => () => onWork({ kind: "hidden" }), [onWork]);
 
   if (problem) {
     return <Problem>{problem}</Problem>;

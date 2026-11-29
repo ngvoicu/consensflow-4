@@ -5,4 +5,17 @@ import type { SeatSpec } from "./SeatSpec";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectStart", dir: string, name: string | null, seats: Array<SeatSpec>, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "harnesses" } | { "call": "seatAdd", name: string, role: SeatRole, harness: string, model: string | null, args: Array<string>, } | { "call": "seatChange", name: string, harness: string, model: string | null, args: Array<string>, } | { "call": "seatStop", name: string, } | { "call": "seatStart", name: string, } | { "call": "show" } | { "call": "copyRemove", task_id: string, anyway: boolean, } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, } | { "call": "taskAssign", task_id: string, seat: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskDiff", task_id: string, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "ask", question: string, } | { "call": "answer", message_id: string, body: string, };
+export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectStart", dir: string, name: string | null, seats: Array<SeatSpec>, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "harnesses" } | { "call": "seatAdd", name: string, role: SeatRole, harness: string, model: string | null, args: Array<string>, } | { "call": "seatChange", name: string, harness: string, model: string | null, args: Array<string>, } | { "call": "seatStop", name: string, } | { "call": "seatStart", name: string, } | { "call": "show" } | { "call": "copyRemove", task_id: string, anyway: boolean, } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, } | { "call": "taskAssign", task_id: string, seat: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskDiff", task_id: string, 
+/**
+ * The caller keeps the name of the work it is shown and gives it when it accepts,
+ * as the window does, which reads the changes again whenever the board changes:
+ * this look is not written down as the last the caller had. A caller that keeps
+ * nothing (an agent, the command line) leaves it off, and the board remembers.
+ */
+kept_by_caller: boolean, } | { "call": "taskAccept", task_id: string, 
+/**
+ * The work the caller looked at, by the name its diff gave: whole, or its first
+ * characters (eight or more). With none, the work the board last showed the
+ * caller.
+ */
+shown: string | null, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "ask", question: string, } | { "call": "answer", message_id: string, body: string, };

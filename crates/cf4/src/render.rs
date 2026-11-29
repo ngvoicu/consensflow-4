@@ -238,6 +238,9 @@ pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
     shown
 }
 
+/// How much of a work's name is written out: enough to name it, short enough to copy.
+const SHOWN_NAME_SHORT: usize = 12;
+
 pub fn reply(reply: &BoardReply) -> String {
     match reply {
         BoardReply::Projects { projects } if projects.is_empty() => {
@@ -413,15 +416,31 @@ pub fn reply(reply: &BoardReply) -> String {
             }
             out + &read
         }
-        BoardReply::Diff { diff } if diff.files.is_empty() => {
-            format!("{} has changed nothing yet.\n", diff.task_id)
-        }
-        BoardReply::Diff { diff } => {
-            let mut out = format!("{} changed {} file(s):\n", diff.task_id, diff.files.len());
-            for file in &diff.files {
-                let _ = writeln!(out, "  {:?}  {}", file.kind, file.path);
+        BoardReply::Diff { diff, shown } => {
+            let mut out = if diff.files.is_empty() {
+                format!("{} has changed nothing yet.\n", diff.task_id)
+            } else {
+                let mut out = format!("{} changed {} file(s):\n", diff.task_id, diff.files.len());
+                for file in &diff.files {
+                    let _ = writeln!(out, "  {:?}  {}", file.kind, file.path);
+                }
+                let _ = write!(out, "\n{}", diff.patch);
+                out
+            };
+            // The work as it was shown here has a name: accepted by it, it is what is
+            // merged, whatever is written into the copy afterwards. It stands last, where
+            // whoever read the changes has it at hand.
+            let name: String = shown.chars().take(SHOWN_NAME_SHORT).collect();
+            if !name.is_empty() {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                let _ = writeln!(
+                    out,
+                    "\nTo merge it as it is shown here, and nothing written after: cf4 task accept {} --shown {name}",
+                    diff.task_id
+                );
             }
-            let _ = write!(out, "\n{}", diff.patch);
             out
         }
         BoardReply::Accept {

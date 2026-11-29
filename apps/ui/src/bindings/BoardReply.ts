@@ -36,7 +36,12 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "diff", diff: WorktreeDiff, } | { "reply": "accept", outcome: AcceptOutcome, 
+again: boolean, } | { "reply": "diff", diff: WorktreeDiff, 
+/**
+ * The name of the work this is the picture of: the git tree a commit of the copy
+ * would hold now. Given with an accept, it is what is merged.
+ */
+shown: string, } | { "reply": "accept", outcome: AcceptOutcome, 
 /**
  * What became of the copy after a merge; `None` when nothing was merged.
  */
