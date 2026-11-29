@@ -10,13 +10,13 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 379 pass, 32 ignored, no model called
+cargo test                         # 393 pass, 38 ignored, no model called
 (cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 175 pass, 2 more with a built host
 ```
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. The eye on the worker's row shows its terminal beside the Chief's. When the task is Done, click it, look at Changes, accept it; the Done column is at the board's right, so drag the divider or scroll the board sideways. Closing the window ends the demo.
 
-The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; it is 379 now, and passed five times in a row at `b75c1c2`; the window's is 177 with a built host. The script was run again at `e9204ba` with `agy`, through to the window with its board and the Chief at work. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
+The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; it is 393 now, and passed three times in a row at `384d70e`; the window's is 177 with a built host. The app was built and linted, and the script run again with `agy` through to the window with its board, the Chief at work and a note waiting in "For you", at `e9204ba` and at `384d70e`. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
 
 ## What the owner decided, and what is still his
 

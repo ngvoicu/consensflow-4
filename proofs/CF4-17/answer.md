@@ -9,14 +9,14 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 ## Run it
 
 ```sh
-cargo test                                             # 391 pass, 38 ignored, no model called
+cargo test                                             # 393 pass, 38 ignored, no model called
 cargo test -p cf4 --test contract -- a_worker_that_forgets_to_report      # the owner's first case
 cargo test -p cf4 --test contract live_silent_claude -- --ignored --nocapture --exact   # live, on your login
 ```
 
 The last one starts a real Claude Code worker in a scratch project, asks it to write a file and report nothing, and prints the note the board wrote. Put `pi`, `agy`, `codex`, `devin` or `muse` for `claude`. A small model sometimes reports although asked not to; the test says so and is run again.
 
-The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 391 now, and passed five times in a row with one message a turn in place.
+The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 393 now, and passed three times in a row at `384d70e`.
 
 ## What the owner asked for, and what is so
 
@@ -88,6 +88,7 @@ What was looked at for the other three and not used:
 - **The hook cannot hold a turn up.** `cf4 turn-said` asks no host, prints nothing and is never an error, whatever it is handed. Pi's handler leaves nothing for a run that was stopped or failed, and swallows its own errors [test].
 - **Nothing of the person's is read or changed.** Claude Code's hook is left out when the seat's own arguments carry `--settings`: theirs is kept [test].
 - **They are forgotten with their round:** a report, a question, or a line from the Chief or the person [test].
+- **What is kept is what it said as it did the work:** the first words of a round, whatever still waited for it then. A worker that did the work and said so, with a line of the Chief's waiting behind its task, is brought that line next; what it says to it is not passed off as what it said as it did the work [test].
 
 ## The owner's four cases, and the rest
 
@@ -145,8 +146,9 @@ Seen live at `7583d6c`, each on the first run: a real Chief written three lines 
 
 Tests: `a_seat_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait`, `what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everything`, `a_worker_with_more_waiting_is_not_reminded_until_it_has_read_it_all` (engine); `a_seat_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number` (telling); `what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order`, `a_seat_that_reads_twice_in_one_turn_is_brought_nothing_more_for_that_turn`, `what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited`, `a_chief_that_does_not_read_is_told_of_once_however_many_results_wait` (contract). The first and the second-read test were seen to fail with their rule taken out.
 
-## Two things that changed and that the owner will meet
+## Three things that changed and that the owner will meet
 
+- **Every seat reads one message a turn.** Three results for the Chief are three turns, not one.
 - **A line to a worker that holds no task is refused,** with where it belongs (its next task). In ConsensFlow 3 a member can be written to between tasks; here a worker has a terminal only while it holds a task.
 - **A report that holds a bare `--word` outside quotes is refused,** with the fix in the message (`cf4 task finish -- <text>`). It used to go through, sometimes without the word.
 
@@ -160,4 +162,5 @@ The note was looked at in the window against a real host (`agy`): "For you" coun
 - **A host started again** tells nobody of a worker in the middle of its task. It goes with "seats come back as in ConsensFlow 3".
 - **Seen with one harness only:** a real Chief reading its note, and a hook beside another, both on Claude Code. The other hook was a project's own, not the person's own settings.
 - **From the last look, not seen to happen:** a seat's call is checked against the seat having a terminal, not against the terminal it came from; and a line written to a worker just before its task is accepted waits for its next task without its writer being told.
-- **`~/.claude.json`** changed its time during the live runs. This session is itself Claude Code and writes that file: it also moved during runs that started only Codex. No other settings file of the six harnesses changed its time.
+- **Settings files, by their times** (names and times only; nothing was read). `~/.claude.json` changed its time through the day: this session is itself Claude Code and writes that file, and it also moved during runs that started only Codex. `~/.codex/config.toml` changed its time once, at 15:17:02: none of these runs started Codex between 15:08 and 15:38, and the Codex reviewer on the owner's ConsensFlow 3 board was at work on T-36 then. No other settings file of the six harnesses changed its time between 14:58 and the end.
+- **Seen with the stand-in only, not with a real harness:** the person's line going ahead of what waited, and a second read in one turn bringing nothing more.
