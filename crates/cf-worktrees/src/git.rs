@@ -446,6 +446,21 @@ pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>,
         .collect())
 }
 
+/// The id of every blob a commit's tree holds.
+pub fn blob_ids_in(dir: &Path, commit: &str) -> Result<Vec<String>, WorktreeError> {
+    let raw = run_git(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
+    // "<mode> <type> <id>\t<path>", each ended by a NUL.
+    Ok(raw
+        .split(|&b| b == 0)
+        .filter_map(|entry| {
+            let head = entry.split(|&b| b == b'\t').next()?;
+            let mut words = head.split(|&b| b == b' ');
+            let (_, kind, id) = (words.next()?, words.next()?, words.next()?);
+            (kind == b"blob").then(|| String::from_utf8_lossy(id).into_owned())
+        })
+        .collect())
+}
+
 /// Each of `paths` that is a file or a link in a tree: its path, its mode (`120000` for a
 /// link), how long it is, and its blob's id.
 pub fn blobs_in(
@@ -489,8 +504,9 @@ pub fn sizes_in(
     if paths.is_empty() {
         return Ok(sizes);
     }
+    let named: Vec<String> = paths.iter().map(|path| format!(":(top,literal){path}")).collect();
     let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", tree, "--"];
-    args.extend(paths.iter().copied());
+    args.extend(named.iter().map(String::as_str));
     let raw = run_git(dir, &args)?;
     // "<mode> blob <id> <size>\t<path>", each ended by a NUL.
     for entry in raw.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
@@ -584,7 +600,9 @@ pub fn tree_with(dir: &Path, paths: &[String]) -> Result<String, WorktreeError> 
     let tree = made.map_err(WorktreeError::from).and_then(|()| {
         if !paths.is_empty() {
             // One path at a time is named, as accept names them: never everything.
-            let mut args: Vec<&str> = vec!["add", "--"];
+            // Each as the name it is: a file called `[ab].txt`, `*.log` or `:notes` is that
+            // file, and not a pattern that takes others with it.
+            let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
             args.extend(paths.iter().map(String::as_str));
             let out = git_with_index(dir, &beside, &args)?;
             if !out.success() {
@@ -681,7 +699,7 @@ pub fn current_branch(dir: &Path) -> Result<String, WorktreeError> {
 
 pub fn is_tracked(dir: &Path, rel_path: &str) -> bool {
     matches!(
-        git(dir, &["ls-files", "--error-unmatch", "--", rel_path]),
+        git(dir, &["--literal-pathspecs", "ls-files", "--error-unmatch", "--", rel_path]),
         Ok(out) if out.success()
     )
 }
@@ -920,7 +938,8 @@ pub fn stage_individual_paths(dir: &Path, paths: &[String]) -> Result<(), Worktr
         return Ok(());
     }
     // Never invoke `git add -A`: tracked `.gitignore` negations can leak carried secrets.
-    let mut args: Vec<&str> = vec!["add", "--"];
+    // And each path as the name it is, never as a pattern.
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "add", "--"];
     args.extend(paths.iter().map(String::as_str));
     let out = git(dir, &args)?;
     if out.success() {
