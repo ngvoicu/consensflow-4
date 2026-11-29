@@ -2098,6 +2098,175 @@ fn live_accept_agy() {
     );
 }
 
+/// The same message across a permission prompt, with a real Chief under its harness's
+/// ordinary approval: it reads A, is asked for approval before its next command, is
+/// answered, reads again in the same turn and is given A again; B waits for its next turn.
+///
+/// The person writes A and B back to back. A asks the Chief to run `cf4 inbox` a second
+/// time in the same turn and to say what that printed. Every question the harness asks is
+/// answered here as the person would, with the key `once_only` gives for what the screen
+/// shows: "yes, this once", never a choice that saves an answer. With `CF4_PROMPT_LOOK`
+/// set, the first question's screen is printed and nothing is typed.
+fn live_same_message_across_a_prompt(
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    trust: &dyn Fn(&Path) -> Vec<String>,
+    once_only: &dyn Fn(&str) -> Option<String>,
+) {
+    use base64::Engine as _;
+    use cf_proto::ProgramState;
+    let id = harness.id();
+    let scene = Scene::make(None, |root| Host::start_with(root, harness, Env::from_process()));
+    let trusted = trust(&scene.project);
+    let mut add = vec!["seat", "add", "chief", "--role", "chief", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(trusted.iter().map(String::as_str));
+    scene.cf4(&add);
+    scene.cf4(&[
+        "say",
+        "chief",
+        "This tests the board's inbox. You have just run cf4 inbox and read this. Now run cf4 inbox a second time, \
+         in this same turn, and read what it prints. Then tell me whether that second run gave you this same message \
+         again: run cf4 say you \"second read: same\" if it did, or cf4 say you \"second read: other\" if it gave \
+         you another message or nothing. Do nothing else, and then end your turn.",
+    ]);
+    scene.cf4(&["say", "chief", "Tell me the one word beta: run cf4 say you beta. Do nothing else, and then end your turn."]);
+    let chief = |scene: &Scene| seat_shown(scene, "chief");
+    let look_only = Env::from_process().text("CF4_PROMPT_LOOK").is_some();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut answered = 0;
+    let mut waiting_at_first_answer = None;
+    // A screen that waits and is no question this test knows: since when, and what it showed.
+    let mut unknown: Option<(Instant, String)> = None;
+    let mut looked_at: Vec<String> = Vec::new();
+    let mut questions: Vec<String> = Vec::new();
+    let began = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(420);
+    while scene.board().unread_for_you < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "{id}: two answers did not come ({answered} questions answered)\n{}\n{:?}",
+            scene.cf4(&["board"]),
+            scene.cf4_raw(&["screen", "chief"])
+        );
+        let now = chief(&scene);
+        // What still waits for the Chief when its first answer is here: its first turn is
+        // not over yet, or has only just ended.
+        if waiting_at_first_answer.is_none() && scene.board().unread_for_you >= 1 {
+            waiting_at_first_answer = Some(now.unread);
+        }
+        if now.status.as_ref().is_some_and(|status| status.state == ProgramState::Blocked) {
+            // The screen settles, and is read: the key is typed only for a question whose
+            // once-only answer is known.
+            std::thread::sleep(Duration::from_millis(700));
+            let screen = scene.cf4(&["screen", "chief"]);
+            if look_only {
+                // Each screen that waits is printed once, and nothing is typed: a harness
+                // also says it waits while it signs in, which passes by itself.
+                if !looked_at.contains(&screen) {
+                    let _ = writeln!(std::io::stdout(), "{id}: a screen that waits, nothing typed:\n{screen}\n--");
+                    looked_at.push(screen);
+                }
+                if began.elapsed() > Duration::from_secs(100) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            let Some(key) = once_only(&screen) else {
+                // Not a question this test knows the once-only answer to: nothing is typed.
+                // It may pass by itself (signing in); one that stays is the test's end.
+                let since = unknown.get_or_insert_with(|| (Instant::now(), screen.clone())).0;
+                assert!(
+                    since.elapsed() < Duration::from_secs(60),
+                    "{id}: a question this test knows no once-only answer to; nothing was typed\n{screen}"
+                );
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            };
+            unknown = None;
+            // What was asked for, as the screen names it: the lines that hold the command.
+            let asked_for: Vec<&str> = screen
+                .lines()
+                .rev()
+                .take(14)
+                .filter(|line| line.contains("cf4 "))
+                .map(str::trim)
+                .collect();
+            questions.push(format!("{} (waiting for the Chief then: {})", asked_for.join(" | "), now.unread));
+            let pane_id = now.pane_id.clone().unwrap();
+            runtime.block_on(async {
+                let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
+                let request = HostRequest::PaneInput {
+                    pane_id,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
+                };
+                assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
+            });
+            answered += 1;
+            // The question goes from the screen before the next look at it.
+            let gone = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < gone
+                && chief(&scene).status.as_ref().is_some_and(|status| status.state == ProgramState::Blocked)
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let answers = scene.cf4(&["inbox"]);
+    let _ = writeln!(
+        std::io::stdout(),
+        "{id}: {answered} questions answered \"yes, this once\", in order: {questions:#?}\nwhen its first answer came, \
+         {waiting_at_first_answer:?} still waited for the Chief; the person was written:\n{answers}"
+    );
+    assert!(answered >= 1, "{id}: the harness asked nothing: was it under its ordinary approval?");
+    // The second read, after a question in the same turn, gave the same message again.
+    assert!(answers.contains("second read: same"), "{id}: {answers}");
+    assert!(!answers.contains("second read: other"), "{id}: {answers}");
+    // And B waited for the next turn: it was still unread when the first answer came.
+    assert_eq!(waiting_at_first_answer, Some(1), "{id}: B did not wait for the next turn");
+    let (first, beta) = (answers.find("second read").unwrap(), answers.find("beta").unwrap_or_else(|| panic!("{id}: no beta: {answers}")));
+    assert!(first < beta, "{id}: not in order: {answers}");
+    record_pane(&scene, &format!("{id}-prompt"));
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_prompt_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_same_message_across_a_prompt(
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &|_| vec!["--respect-workspace-trust".to_owned(), "false".to_owned()],
+        // Devin 3000.15: "❭ Allow  ← ◼◼◼◼ → Once  Exec(…)", with Allow chosen and its
+        // scope at Once; Enter confirms that. The other scopes last longer than once.
+        &|screen| (screen.contains("❭ Allow") && screen.contains("→ Once")).then(|| "\r".to_owned()),
+    );
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_prompt_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_same_message_across_a_prompt(
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &|project| {
+            vec![
+                "--settings".to_owned(),
+                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+            ]
+        },
+        // agy 1.5: "> 1. Yes, run command" is chosen as the question opens; Enter takes it.
+        // Its second and third choices allow for longer, and the third writes to settings.
+        &|screen| screen.contains("> 1. Yes, run command").then(|| "\r".to_owned()),
+    );
+}
+
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
 /// in its own settings: both run. ConsensFlow's is added beside what is there.
 #[test]
