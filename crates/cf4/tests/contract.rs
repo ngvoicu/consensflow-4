@@ -1609,6 +1609,119 @@ fn live_silent_claude_with_a_chief() {
     );
 }
 
+/// One at a time, with a real Chief: three lines are written to it back to back, before its
+/// terminal is up. It is brought the first and told two more wait, answers it, and ends its
+/// turn; then the second; then the third. The person gets three answers, in order, and the
+/// Chief is seen to end at least three turns.
+fn live_chief_brought_one_at_a_time_in(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) {
+    let id = harness.id();
+    let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let mut add = vec!["seat", "add", "chief", "--role", "chief", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    scene.cf4(&add);
+    let words = ["alpha", "beta", "gamma"];
+    for word in words {
+        scene.cf4(&[
+            "say",
+            "chief",
+            &format!(
+                "This tests how the board brings you messages. Tell me the one word {word}: run cf4 say you {word} \
+                 (or use the say tool, to you, with the body {word}). Do nothing else, and then end your turn."
+            ),
+        ]);
+    }
+    let chief = |scene: &Scene| scene.board().seats.into_iter().find(|seat| seat.name == "chief").unwrap();
+    let mut was_working = false;
+    let mut turns_ended = 0;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while scene.board().unread_for_you < 3 {
+        let working = chief(&scene)
+            .status
+            .is_some_and(|status| status.state == cf_proto::ProgramState::Working);
+        if was_working && !working {
+            turns_ended += 1;
+        }
+        was_working = working;
+        assert!(Instant::now() < deadline, "{id}: three answers did not come\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "chief"]));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let answers = scene.cf4(&["inbox"]);
+    let _ = writeln!(std::io::stdout(), "{id}: the Chief was seen to end {turns_ended} turns before the third answer; the person was written:\n{answers}");
+    let at: Vec<usize> = words
+        .iter()
+        .map(|word| answers.find(word).unwrap_or_else(|| panic!("{id}: no {word} in: {answers}")))
+        .collect();
+    assert!(at[0] < at[1] && at[1] < at[2], "{id}: not in the order they were written: {answers}");
+    assert_eq!(answers.matches("note from chief").count(), 3, "{id}: {answers}");
+    // One message a turn: two turns had ended before the third answer was written.
+    assert!(turns_ended >= 2, "{id}: {turns_ended} turns ended; were they brought in one go?");
+    wait(120, "the Chief to have read all three", || chief(&scene).unread == 0);
+    record_pane(&scene, &format!("{id}-queue"));
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_queue_claude() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_chief_brought_one_at_a_time_in(Some(&repo), Arc::new(cf_harness::Claude), Some(&model), &["--permission-mode", "acceptEdits"]);
+}
+
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_queue_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_chief_brought_one_at_a_time_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_queue_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Codex),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+    );
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_queue_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &["--permission-mode", "dangerous", "--respect-workspace-trust", "false"],
+    );
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_queue_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Muse),
+        model.as_deref(),
+        &["--approval-mode", "never", "--trust-workspace"],
+    );
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_queue_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_chief_brought_one_at_a_time_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"]);
+}
+
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
 /// in its own settings: both run. ConsensFlow's is added beside what is there.
 #[test]
