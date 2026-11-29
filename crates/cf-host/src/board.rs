@@ -1839,6 +1839,8 @@ impl BoardRuntime {
         };
         // A reply its harness has yet to hand over, and the turn it is awaited for.
         let mut awaited = None;
+        // Its harness reports an error of its own.
+        let errored;
         {
             let mut slots = self.slots();
             let Some(live) = slots
@@ -1859,6 +1861,7 @@ impl BoardRuntime {
                 live.read_this_turn = None;
             }
             live.in_turn = working || (waits && live.in_turn);
+            errored = state == Some(ProgramState::Error);
             if live.telling.status(self.now_ms(), state) {
                 live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
@@ -1894,6 +1897,18 @@ impl BoardRuntime {
         if let Some((path, began)) = awaited {
             self.rt
                 .spawn(Arc::clone(self).turn_ended_once_said(seat_id, pane_id.to_owned(), path, began));
+        }
+        // An error of the harness's own, with work under way: whoever decides on the task is
+        // told, once for the round, and the task is left as it is. (A question that waits
+        // for the person is not an error: it waits, and nobody else is told.) The board's
+        // rule says whether there is work, and whether it was said already.
+        if errored {
+            let _ = self.board.tell_of(
+                seat_id,
+                &Trouble::HarnessError {
+                    said: line.as_deref(),
+                },
+            );
         }
         self.wake.notify_one();
         self.announce(seat_id);

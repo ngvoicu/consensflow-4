@@ -205,6 +205,33 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             let next = what_would_help(worker, *gave_up, with.for_the_person);
             format!("{what} {gave_up_how} {next}")
         }
+        Trouble::HarnessError { said } => {
+            // What the reader may do about it: the person looks at the terminal; the Chief
+            // cannot, and asks the person, or writes to the worker once the error is over.
+            let head = format!(
+                "Worker {worker}'s harness reported an error while it held {task}. This is \
+                 the harness's own error, not a question that waits for an answer."
+            );
+            let look = if with.for_the_person {
+                format!("Look at its terminal: cf4 screen {worker}.")
+            } else {
+                "What its terminal shows is the person's to look at: cf4 say you \"<what \
+                 you want of them>\"."
+                    .to_owned()
+            };
+            let tail = format!(
+                "{task} is still open: nothing was reported for it. {changes} {look} Once \
+                 the error is over, a line to it starts a turn: cf4 say {worker} \"<what to do>\"."
+            );
+            match said {
+                Some(said) if !said.trim().is_empty() => format!(
+                    "{head}\nWhat the harness said with it (not a report, and not the \
+                     board's words):\n{}\n{tail}",
+                    quoted(said)
+                ),
+                _ => format!("{head} {tail}"),
+            }
+        }
         Trouble::TerminalEnded => {
             // A line to it gives it something to read, and a seat with something to read
             // is started: the Chief's own line does it, and so does the person's.

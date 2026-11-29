@@ -3583,6 +3583,70 @@ fn a_seat_that_reads_twice_in_one_turn_is_brought_the_same_message_and_no_other(
 }
 
 #[test]
+fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_for_the_person() {
+    // The owner, 2026-11-29: "An approval prompt should wait for the person. An explicit
+    // harness error on an open assignment should send the Chief one notice naming the
+    // worker and task, and leave the task open. This is the case I've seen leave work
+    // queued with nobody told."
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief-read.txt"))]);
+    let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
+    // w1's harness reports an error in the middle of its task, twice, and stays there.
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!("cf4 inbox > /dev/null; {error}; sleep 0.5; {error}; sleep 600", error = report("error"))],
+    );
+    // w2's asks for an approval and waits for it.
+    scene.seat(
+        "w2",
+        "worker",
+        &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("blocked"))],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Say hi too", "--brief", "Write hi.", "--to", "w2"]);
+    scene.wait_task("T-1", TaskState::Working);
+    scene.wait_task("T-2", TaskState::Working);
+
+    // One note for the Chief, naming the worker and the task; the task stays open.
+    wait(20, "the Chief to be told of the error", || scene.out("chief-read.txt").contains("note from board"));
+    let told = scene.out("chief-read.txt");
+    assert!(told.contains("Worker w1's harness reported an error"), "{told}");
+    assert!(told.contains("T-1 is still open"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+    assert!(!told.contains("w2") && !told.contains("T-2"), "{told}");
+    // Told once, though it was reported twice; and nothing is said of the one that waits
+    // for the person's approval, to the Chief or to the person.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+    assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
+}
+
+#[test]
+fn a_harness_that_errors_before_it_reads_its_task_leaves_no_work_queued_with_nobody_told() {
+    // The case the owner has seen: the task is given, the worker's harness fails before
+    // it reads anything, and the task sits queued with nobody told.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief-read.txt"))]);
+    scene.seat(
+        "w1",
+        "worker",
+        &["printf '\\033]7501;state=error:app=standin\\007' > /dev/tty; sleep 600"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    wait(20, "the Chief to be told of the error", || scene.out("chief-read.txt").contains("note from board"));
+    let told = scene.out("chief-read.txt");
+    assert!(told.contains("Worker w1's harness reported an error while it held T-1"), "{told}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+    // And once: what the board would say later of a task that did not arrive is this round's
+    // one note already.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
+}
+
+#[test]
 fn a_question_inside_a_turn_does_not_begin_another_turn() {
     // A harness that asks the person something in the middle of a turn reports that it
     // waits, and that it works again when it is answered. Devin and agy ask before every

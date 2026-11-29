@@ -95,6 +95,11 @@ pub enum Trouble<'a> {
     /// Its terminal ended while the task was under way, with nothing waiting that would
     /// start it.
     TerminalEnded,
+    /// Its harness reported an error while it held the task: not a question that waits for
+    /// the person, an error of the harness's own (its provider refused, its limit was
+    /// reached, it could not go on). What the harness said with the report, when it said
+    /// anything.
+    HarnessError { said: Option<&'a str> },
 }
 
 /// The most characters in a project's name, and in what the person writes of it.
@@ -2537,6 +2542,41 @@ mod tests {
             assert!(body.lines().any(|is| is == line), "{line:?} is not a line of: {body:?}");
         }
         assert!(!body.contains(['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}']), "{body:?}");
+    }
+
+    #[test]
+    fn a_harness_error_is_told_of_once_for_a_round_with_what_the_harness_said() {
+        let demo = demo();
+        let task = given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        // Before the worker has read its task, and after: work is under way either way.
+        let error = Trouble::HarnessError { said: Some("API Error: 529 overloaded") };
+        assert!(demo.board.tell_of(worker, &error).unwrap());
+        assert!(!demo.board.tell_of(worker, &error).unwrap(), "once for the round");
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].body,
+            "Worker w1's harness reported an error while it held T-1. This is the harness's own \
+             error, not a question that waits for an answer.\nWhat the harness said with it (not a \
+             report, and not the board's words):\n> API Error: 529 overloaded\nT-1 is still open: \
+             nothing was reported for it. What it changed so far: cf4 task diff T-1. What its \
+             terminal shows is the person's to look at: cf4 say you \"<what you want of them>\". \
+             Once the error is over, a line to it starts a turn: cf4 say w1 \"<what to do>\"."
+        );
+        assert_eq!(demo.board.ledger().task(task.id).unwrap().unwrap().state, TaskState::Queued);
+        // The Chief writes to it: a new round, and an error after that is told of again,
+        // this time with nothing the harness said.
+        demo.board.say(&demo.chief, &demo.project, "w1", "Try again.").unwrap();
+        assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
+        let told = read(&demo, &demo.chief);
+        assert!(told[0].body.starts_with("Worker w1's harness reported an error while it held T-1. This is the harness's own error, not a question that waits for an answer. T-1 is still open"), "{}", told[0].body);
+        // A seat that holds no work under way is told of to nobody.
+        read(&demo, &demo.worker);
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        read(&demo, &demo.chief);
+        assert!(!demo.board.tell_of(worker, &error).unwrap());
+        assert!(!demo.board.tell_of(seat_of(&demo.chief).id, &error).unwrap());
     }
 
     #[test]
