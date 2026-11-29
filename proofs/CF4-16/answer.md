@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in twelve looks and found twenty-five faults over the bar. All twenty-five are dealt with. The typing path, the terminals, and Stop and Start were looked at again and passed. Removing a kept copy was looked at eight times and came back "not ready" each time, with rarer cases each time and none twice; its last fix has not had its second look yet (T-28).**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in fifteen looks and found twenty-eight faults over the bar by their count. Twenty-six are fixed, and each fix was looked at again by the model that found the fault; two I rank below the bar and have put on the next step's list. The last look at each part came back ready: the typing path and the terminals, Stop and Start, removing a kept copy (after nine rounds), and the window's last changes.**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
@@ -10,20 +10,22 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 298 pass, 23 ignored, no model called
+cargo test                         # 299 pass, 23 ignored, no model called
 (cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 61 pass, 2 need a built host
 ```
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. When the task is Done, click it, look at Changes, accept it. Closing the window ends the demo.
 
-On `f63d1a3` the Rust suite passed ten times in a row, 295 tests each, and once more with only 256 open files allowed. Two fixes came after (a copy in which git has unfinished work), with three tests; the suite passed with them (298).
+On the code as it stands (`f2633e2`) the Rust suite passed ten times in a row, 299 tests each, and once more with only 256 open files allowed.
 
 ## What the owner must decide
 
 1. **The arrangement.** Projects on the left; the board as one narrow list beside the terminals, and as a column for each state when the terminals are hidden; the Chief's terminal large, one member's beside it. Keep it?
 2. **A member's terminal is read only until you switch typing on for it.** The Chief's always takes your keys. Keep that rule?
-3. **Whether this step is closed,** once T-28 shows nothing over the bar by both of its halves, and with what is under "Not done" moved on. I sort what it finds myself: a state the board does not make (a copies folder closed to it or linked to a disk, a project that lost its own `.git`, a tag named like a task's branch, a store from before this build) goes to step 6 and not into another round. The stop rule was used once already: after the third way the board misjudged whether the task's branch could go, `cf4 copy remove` stopped deleting it. Before you say yes, four things ordinary use will meet:
+3. **Whether this step is closed,** with what is under "Not done" moved on to step 6. Both reviewers' last looks came back ready, and nothing they found over the bar is open but the two items I rank below it. Before you say yes, six things ordinary use will meet:
    - **A worker whose terminal is gone in the middle of its task waits for you.** That is so after you stop it, after its harness ends by itself, and after the host is started again. The seat says so; Start brings it up and tells it to carry on. The board does not start it by itself, and I would leave it so: a harness that keeps ending would be started over and over on your account.
+   - **After `cf4 copy remove`, the task's branch is still there.** The answer names the command to delete it; the board no longer judges whether it may go. An accept still deletes the branch it has just merged.
+   - **A copy can be kept at accept for something git holds for it** that the board does not know by name. The answer gives the name, and you can remove the copy on your word. With all six harnesses a finished worker's copy held nothing of the kind.
    - **The up arrow.** Press it in the Chief's prompt to bring an earlier line back, leave it unsent, and the board holds the Chief's messages as "unsent text" until you press Enter there. That is on purpose: the board cannot see the line that came back. Enter on an empty prompt as the way out was tried in none of the six.
    - **A store opened by this build is not opened by an older host,** and a window and a host of different builds refuse each other at hello, with the reason.
    - **The window started from Finder would find no harness.** There is no app bundle yet; the packaging step has it.
@@ -54,7 +56,7 @@ Two ways of looking, and the table says which. **The app** is the real window, o
 | A copy whose worker left the task's branch: accept merges it and keeps the copy for a build file; "Remove it if nothing would be lost" keeps it, with the reason and the file | the pages; `window-kept-copy.png` [live] | `f0a4432` |
 | That copy moved with git to a folder with a space in its name: "Look again" says where it is and offers no removal; the command it prints, pasted as it is, moves it back | the pages; `window-moved-copy.png` [live] | `f0a4432` |
 | "Remove it with what it holds" removes folder, checkout and record; the worker's own branch stays; the merged work is untouched. (It deleted the task's branch then; since `f63d1a3` it leaves it and names the command, which is tests only) | the pages; checked on disk [live] | `f0a4432` |
-| An ordinary accept: a Codex worker's task is merged, its copy is removed, and its merged branch is deleted. Git's folder for the finished copy held only what a quiet checkout holds | `cf4 task accept` on a real host; checked on disk [live] | `f63d1a3`, and again on `173b466` |
+| An ordinary accept with each of the six harnesses: the worker's task is merged and its copy removed; git's folder for the finished copy held only what a quiet checkout holds. Claude Code's project was itself a linked checkout of this repository | the six `live_<harness>_a_worker_…` tests, which end in an accept [live] | `f2633e2` |
 | Shift+Enter makes a new line in the Chief's prompt and sends nothing | the pages, Codex [live] | `f0a4432` |
 | A line feed is a new line in the prompt of each of the six harnesses and sends nothing; `ESC` Enter is one in five and sends the draft in Pi | `live_newline_<harness>`: each harness started with nothing to read, three keys typed, its screen read [live] | `d84affe` |
 | A window's session against a host of the build before is refused with "expected protocol 1, got 2" | the session's real-host test, run against the older host program | `e0ab1ca` |
@@ -66,7 +68,7 @@ Only Codex was opened in the window. The other five harnesses' terminals are the
 
 ## What the checks found, and what was done
 
-Twenty-five faults over the bar, by the reviewers' own count. The six of checks 1, 3 and 4 were fixed from tests that failed first, and so were the false reason on a seat and all of checks 7 to 12. The other four of check 6 failed in the reviewer's own runs [probe]; my tests for them were written with their fix.
+Twenty-eight faults over the bar, by the reviewers' own count; two of the last three I rank below it (see "Not done"). The six of checks 1, 3 and 4 were fixed from tests that failed first, and so were the false reason on a seat and all of checks 7 to 13. The other four of check 6 failed in the reviewer's own runs [probe]; my tests for them were written with their fix.
 
 | Found by | Fault | What it does now |
 |---|---|---|
@@ -83,7 +85,7 @@ Twenty-five faults over the bar, by the reviewers' own count. The six of checks 
 | check 6 | **A reason for a start that failed stayed on a seat** after its task was accepted | Cleared when the seat's task is accepted; shown only for a seat that has somewhere to be started [test] |
 | check 7 | **A copy that could not be seen or read** (permissions) was "not there" or "not a checkout", with advice to delete it | An error: the board says it cannot tell, and touches nothing [test] |
 | check 7 | **Another repository answered at the project's folder** (a submodule taken out of use): the copy was "not a checkout" | The repository that answers must be the one the copy says it belongs to [test] |
-| check 8 | **The task's branch could be deleted with work that was nowhere else:** "are its commits in the project" was asked by a name a tag could also have, against whatever the project had checked out. My own fix for check 6 opened this: it put the board's judgment in the place of git's own guard | The branch by its exact name, against the project's own branch by name; a project on no branch is not judged against; what is deleted is the branch as it was judged; a branch checked out anywhere is never deleted [test] |
+| check 8 | **The task's branch could be deleted with work that was nowhere else:** "are its commits in the project" was asked by a name a tag could also have, against whatever the project had checked out. My own fix for check 6 opened this: it put the board's judgment in the place of git's own guard | The branch by its exact name, against the project's own branch by name; a project on no branch is not judged against; a branch checked out anywhere is never deleted [test]. Check 10 went further: removing a kept copy no longer deletes the branch at all |
 | check 8 | **A copy with no name on record was taken for whatever had the task's branch checked out,** which could be the project itself; both commands the answer printed then failed | Nothing is guessed. The board says it cannot tell; on your word it lets go of its own row and of nothing else [test] |
 | check 8 | **With git's links relative and the folder of all copies away,** the copy was "moved" from one spelling of a missing place to another | Two spellings of one place are one place, the place being there or not [test] |
 | check 9 | **With the copy's folder away, another repository could still answer for the project:** the copy was "gone", and a branch of the task's name in that other repository was deleted | The repository that answers must have the commit the copy was made from [test] |
@@ -91,6 +93,7 @@ Twenty-five faults over the bar, by the reviewers' own count. The six of checks 
 | check 10 | **A copy the board could not find was offered for "removal with what it holds"**, and the answer said its checkout was gone, while it stood elsewhere | The answer names the command that lets go of the board's row and says it removes nothing; "no longer there" says only what was seen [test] |
 | check 10 | **Copies reached through a link to a disk that was away** were "moved", and the printed commands failed or let go of what was staged | A link in a path is followed as the system follows it, and one whose end is away as it is written. The copy's folder is then "not there now", and the answer says to bring the disk back before anything else [test] |
 | check 11 | **The careful look removed a copy in which git held a worker's saved draft** for a merge it had not finished (`git merge --autostash`): nothing showed as changed, and the draft was on no branch | A copy in which git has unfinished work of its own is kept, and the answer says what [test] |
+| check 13 | **The general rule's own fault: finished work taken for unfinished.** With `rerere` on every commit leaves an empty file, and a rebase that went through leaves a ref; a clean copy was kept at accept, and the answer spoke of a merge that had not begun | What finished work leaves behind counts as quiet; what is under way has its own marks beside it and still keeps the copy. The message of a tag that could not be made keeps the copy, and is called that [test] |
 | check 12 | **Four more that a list of names missed:** a squash merge with a draft set aside where git keeps refs in tables; a merge of notes; several commits being picked; patches being applied, called "a rebase" | The careful look no longer goes by a list of what git can be doing. It keeps a copy when git's own folder for it, or git's own refs for it, hold anything a quiet checkout does not, and names what it does not know as it is [test]. A real Codex worker's finished copy holds nothing beyond that, and an ordinary accept removes it [live] |
 
 Two more, found here and not by a reviewer:
@@ -147,7 +150,9 @@ Each from a test that failed first.
 | 10 (T-25) | the same | the fixes of check 8 | Not ready. The tag and the project on no branch are confirmed; three found [probe] |
 | 11 (T-26) | the same | the fixes of checks 9 and 10: branch deletion out of `copy remove` | Not ready. The branch change, the ordinary accept and the words for a copy that cannot be found are confirmed; one found, a draft git holds for an unfinished merge [probe] |
 | 12 (T-27) | the same | the fix of check 11 | Not ready. The merge case is confirmed; four more that a list of names missed [probe] |
-| 13 (T-28) | the same | the fix of check 12: anything git keeps beyond a quiet checkout | not in yet |
+| 13 (T-28) | the same | the fix of check 12: anything git keeps beyond a quiet checkout | Not ready. Its four cases are confirmed; three found: the rule kept clean copies after finished work; a message that reached no tag or commit; a fetched commit on no branch [probe] |
+| 14 (T-29) | the same | the fix of check 13, against the reviewer's own runs; no search for more | Ready, with one wording note. Finished work no longer keeps a copy (three runs); unfinished work still does, each by its right name (five runs); a tag's unsaved message keeps it [probe] |
+| 15 (T-30) | Claude Opus 5.5 | the window's changes since check 5: Shift+Enter as a line feed, the words for what a seat and a copy came to, check 5's three notes | Ready: nothing blocks. Two cosmetic notes, below [probe] |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 
@@ -161,6 +166,13 @@ Each look at removing a copy found rarer conditions than the one before: a worke
   - a damaged `.git` file or `gitdir` in a copy's records; git's folder of checkouts made unreadable; a task's branch made an alias of another;
   - somebody removes the board's copy and makes a checkout of their own at the copy's folder; git gives it the same name, and `--anyway` would remove it. A mark of the board's own in git's folder for the checkout would tell them apart; the board writes nothing there today;
   - a project's folder that has lost its own `.git`, with the copy's folder away as well: there is nothing to compare the answering repository with.
+- **From check 14:** while several commits are being picked, the answer names the picks and also says "a merge", which is not so.
+- **From check 15:**
+  - a newer window opened while an older host still runs says "the host was started and does not answer", and only then the real reason (the two are of different builds): the shell tries to start a host of its own first, which cannot take the home the old one holds;
+  - for a moment, under a seat that has something to read and no terminal yet, the window says "Its terminal is not running" twice.
+- **Found by check 13 and not fixed, which I rank below the bar:**
+  - a commit's message that reached no commit (signing failed after it was written) sits in a file every commit also writes, so it cannot be told from the last commit's own message without keeping ordinary copies. What is lost is the text of a message; the changes themselves keep the copy;
+  - a commit somebody else published, fetched by address without a branch, and then replaced by them: the copy's `FETCH_HEAD` was its only name here. It is not the worker's work, and it can still be had by its id until git cleans up.
 - **Left out of the careful look on purpose:** commits the worker itself threw away (they are in the copy's own log of where it has been, and nowhere else); files hidden from `git status` by a mark somebody set on them; what a submodule inside a copy holds.
 - **Alt+Enter in Pi sends the draft** (Pi's own rule), and the board counts it as a new line: it then holds Pi's messages as "unsent text" until the next Enter there. It errs on the side of holding.
 - **The reason shown for a start that failed is git's own sentence,** and says nothing of what to do.

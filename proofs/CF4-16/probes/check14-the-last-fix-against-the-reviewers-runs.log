@@ -1,0 +1,51 @@
+   Compiling cf4 v4.0.0-alpha.1 (/private/tmp/cf4-review-T29.SffNAP/crates/cf4)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.41s
+     Running tests/review_t29.rs (target/debug/deps/review_t29-611d9f0ae69d74fb)
+
+running 6 tests
+test review_finished_git_operations ... FINISHED rerere: records=[("MERGE_RR", 0)] board=T-1 is merged into the project (8a302b0e23). Its copy is removed.
+ folder=false
+FINISHED clean-rebase: records=[("AUTO_MERGE", 41)] board=T-1 is merged into the project (1830b5ba48). Its copy is removed.
+ folder=false
+FINISHED resolved-rebase: records=[("REBASE_HEAD", 41)] board=T-1 is merged into the project (3e88afe478). Its copy is removed.
+ folder=false
+ok
+test review_mail_patch ... mail patch: git status=On branch cf4/T-1
+You are in the middle of an am session.
+  (fix conflicts and then run "git am --continue")
+  (use "git am --skip" to skip this patch)
+  (use "git am --abort" to restore the original branch)
+
+nothing to commit, working tree clean
+ accept=T-1 is merged into the project (d8bf1fd5ec). Its copy was kept: git has unfinished work in it (patches being applied (git am)), and may hold changes for it that are nowhere else; finish it there or give it up
+ plain=T-1's copy is kept: git has unfinished work in it (patches being applied (git am)), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+
+ok
+test review_notes_merge ... notes merge: accept=T-1 is merged into the project (aee2e9b238). Its copy was kept: git has unfinished work in it (a merge of notes), and may hold changes for it that are nowhere else; finish it there or give it up
+ plain succeeded=false reply=T-1's copy is kept: git has unfinished work in it (a merge of notes), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+ draft still there=true resolved blob in object store=false row=true
+ok
+test review_quiet_editor_drafts ... SIGNING fatal: either user.signingkey or gpg.ssh.defaultKeyCommand needs to be configured
+ACCEPT T-1 is merged into the project (9402351a6d). Its copy was kept: git has unfinished work in it (the message of a tag that was not made), and may hold changes for it that are nowhere else; finish it there or give it up
+CAREFUL T-1's copy is kept: git has unfinished work in it (the message of a tag that was not made), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+SAVED unique release notes
+
+ok
+test review_save_already_pending_at_accept ... T26 accept=T-1 is merged into the project (e2709f61fc). Its copy was kept: git has unfinished work in it (changes set aside for a merge, a merge), and may hold changes for it that are nowhere else; finish it there or give it up
+
+T26 original draft 35086e64bd9226e4cafa66136c97b73fe89f1df1
+ plain=T-1's copy is kept: git has unfinished work in it (changes set aside for a merge, a merge), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+
+ok
+test review_sequence ... sequence: todo="pick c18b4fd first\npick 76991b7 second\n" status="" T-1 is merged into the project (91e467adf1). Its copy was kept: git has unfinished work in it (a merge, commits still to be cherry-picked or reverted), and may hold changes for it that are nowhere else; finish it there or give it up
+ plain=false T-1's copy is kept: git has unfinished work in it (a merge, commits still to be cherry-picked or reverted), and may hold changes for it that are nowhere else; finish it there or give it up.
+To remove it all the same, with what it holds: cf4 copy remove T-1 --anyway
+ todo survives=true
+ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 17.08s
+

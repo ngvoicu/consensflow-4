@@ -1003,8 +1003,22 @@ fn live_worker_in(
     turn_over(&scene);
 
     record_pane(&scene, id);
+    // What git keeps for the worker's copy now that its work is finished: the careful look
+    // at accept keeps a copy for anything there that a quiet checkout does not have, so a
+    // harness that left something of its own would have every copy kept.
+    let copy = scene.root.join("copies/demo/T-1");
+    let own = git(&copy, &["rev-parse", "--absolute-git-dir"]);
+    let mut kept_by_git: Vec<String> = std::fs::read_dir(own.trim())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    kept_by_git.sort();
+    let _ = writeln!(std::io::stdout(), "{id}: git's folder for the finished copy holds {kept_by_git:?}");
     let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let _ = writeln!(std::io::stdout(), "{id}: {merged}");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
+    assert!(merged.contains("Its copy is removed."), "{id} left its copy kept: {merged}");
+    assert!(!copy.exists());
     let written = std::fs::read_to_string(scene.project.join("hello.txt")).unwrap();
     assert_eq!(written.split_whitespace().collect::<Vec<_>>(), ["hi", "bye"], "{written:?}");
     assert!(!scene.board().seats[0].running);
