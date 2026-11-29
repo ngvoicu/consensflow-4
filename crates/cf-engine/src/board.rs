@@ -593,14 +593,20 @@ impl Board {
             // went ahead, with the one that did not arrive still waiting.
             for message in messages.iter().filter(|message| message.said_unreached) {
                 self.ledger.message_set_said_unreached(message.id, false)?;
-                let task = match seat.role {
-                    SeatRole::Worker => self.ledger.open_task_of(seat.id)?,
-                    SeatRole::Chief => None,
+                // The task named is the one the message is about, when it is about one (a
+                // task given or sent back, the board's reminder). Not the task the seat
+                // holds now: a line that waited through an accept is read under the next
+                // task, and is not that task's.
+                let about = match message.task_id {
+                    Some(id) => self.ledger.task(id)?,
+                    None => None,
                 };
-                self.read_after_all(seat, task.as_ref())?;
+                self.read_after_all(seat, about.as_ref())?;
                 // What its worker does from here is told of anew.
-                if let Some(task) = task {
-                    self.ledger.task_set_told(task.id, false)?;
+                if seat.role == SeatRole::Worker {
+                    if let Some(task) = self.ledger.open_task_of(seat.id)? {
+                        self.ledger.task_set_told(task.id, false)?;
+                    }
                 }
             }
         }
@@ -2384,8 +2390,46 @@ mod tests {
         assert_eq!(brought[0].body, "Use tabs.");
         let over = read(&demo, &demo.chief);
         assert_eq!(over.len(), 1);
-        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        // A line is no task's: no task is named with it.
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it. What was said of it before is over."), "{}", over[0].body);
+        assert_eq!(over[0].task_id, None);
         assert!(read(&demo, &demo.chief).is_empty());
+    }
+
+    #[test]
+    fn a_line_that_waited_through_an_accept_is_not_said_to_be_the_next_tasks() {
+        // The Chief's line does not get to w1, and the Chief is told. T-1 is reported and
+        // accepted with the line still unread. Given T-2, w1 reads T-2 and then the line.
+        let demo = demo();
+        let first = given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
+        demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        demo.board.task_finish(&demo.worker, None, "done").unwrap();
+        demo.board.accepted(first.id, true).unwrap();
+        read(&demo, &demo.chief);
+        let second = demo.board.task_new(&demo.chief, &demo.project, "Say bye", "Write bye.").unwrap();
+        let (second, seat) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
+        demo.board.assigned(&demo.chief, &second, &seat, &copy_for(&second)).unwrap();
+
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
+        assert!(read(&demo, &demo.chief).is_empty());
+        assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].body, "Use tabs.");
+        let over = read(&demo, &demo.chief);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it."), "{}", over[0].body);
+        assert!(!over[0].body.contains("T-2") && !over[0].body.contains("T-1"), "{}", over[0].body);
+
+        // A task that did not arrive is named when it is read: the note was about it.
+        let demo = self::demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        read(&demo, &demo.chief);
+        read(&demo, &demo.worker);
+        let over = read(&demo, &demo.chief);
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
     }
 
     #[test]

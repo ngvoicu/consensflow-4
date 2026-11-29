@@ -1,6 +1,6 @@
 # CF4-17 — The handoff between the Chief and the workers
 
-**The host owns the handoff. When the Chief gives work, the worker gets it, or the Chief hears that it did not. When a worker stops, the Chief can tell what happened even if the worker forgot a `cf4` command: it gets one note naming the worker and the task, with the worker's own words on Claude Code and Pi, and the first line of them on `agy`. Only a worker's own report marks a task done. Seen live on all six harnesses. Another model looked at it four times and found three faults over the bar and nine more worth fixing; all are fixed but two, which belong to the next two pieces. Its last look: ready, nothing blocks.**
+**The host owns the handoff. What is written to a seat is held until it is idle and brought one message at a time. When the Chief gives work, the worker gets it, or the Chief hears that it did not. When a worker stops, the Chief can tell what happened even if the worker forgot a `cf4` command: it gets one note naming the worker and the task, with the worker's own words on Claude Code and Pi, and the first line of them on `agy`. Only a worker's own report marks a task done. Seen live on all six harnesses. Another model looked at it six times and found four faults over the bar and thirteen more worth fixing; all are fixed but two, which belong to the next piece. Its last look at the notes, and its last look at one message a turn: ready, nothing blocks.**
 
 This is the first piece of step 6, not the whole step. Run on 2026-11-29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code); written by Claude Fable 5.2.
 
@@ -9,14 +9,14 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 ## Run it
 
 ```sh
-cargo test                                             # 379 pass, 32 ignored, no model called
+cargo test                                             # 391 pass, 38 ignored, no model called
 cargo test -p cf4 --test contract -- a_worker_that_forgets_to_report      # the owner's first case
 cargo test -p cf4 --test contract live_silent_claude -- --ignored --nocapture --exact   # live, on your login
 ```
 
 The last one starts a real Claude Code worker in a scratch project, asks it to write a file and report nothing, and prints the note the board wrote. Put `pi`, `agy`, `codex`, `devin` or `muse` for `claude`. A small model sometimes reports although asked not to; the test says so and is run again.
 
-The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 379 now, and passed five times in a row at `b75c1c2`.
+The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 391 now, and passed five times in a row with one message a turn in place.
 
 ## What the owner asked for, and what is so
 
@@ -56,7 +56,7 @@ A note names only what its reader may run. The Chief is never offered `cf4 scree
 | Claude Code | words | one hook for the launch (`--settings`), which Claude Code hands the agent's last reply | yes, first run. Also with a real Chief, who read the note; and in a project that has an end-of-turn hook of its own, which ran both times beside ConsensFlow's |
 | Pi | words | the extension ConsensFlow already loads; Pi hands it the run's messages as the run ends | yes, first run. Its small model often reports the task although asked not to, and the case is then not reached: at `e64bd2c` it took seven runs |
 | `agy` | the first line | its own report that the turn ended carries the first line of the agent's last reply: asked for five lines, it replied with five and reported the first. The note says "the first line" | yes, first run, at `b8cc397` and again at `b75c1c2` with that wording; five runs in all |
-| Codex | plain | none: its report carries no line | at `e64bd2c`, third run, and at `d8a0b00`, first run. At `b8cc397` its model reported the task in each of six runs, so the case was not reached; an ordinary Codex task ran there |
+| Codex | plain | none: its report carries no line | at `55de515`, first run; also at `e64bd2c` and `d8a0b00`. At `b8cc397` its model reported the task in each of six runs, so the case was not reached there |
 | Devin | plain | none: its report says "Devin finished" | yes, first run |
 | Muse Code | plain | none: its report carries no line | yes, first run |
 
@@ -106,7 +106,7 @@ The first two, the Chief running what its note names, the late reader and the st
 
 ## How it is kept
 
-- **The mark is on the task, in the store** (layout 7): nobody yet, told, told that it was not reached, or told so in a round that is over while the worker has still not read. A terminal or a host started again finds it there.
+- **The mark is on the task, in the store** (layout 7): whether whoever decides was told of it in this round. A terminal or a host started again finds it there. Which message did not arrive is kept with that message (layout 9).
 - **What the worker said is kept with the task** (layout 8) from its first silent turn until it is told of.
 - **A seat with no work under way** (the Chief; a worker whose task is reported) is told of once for each stuck spell, kept by the host: until it reads, is being told again, or is started.
 - **A worker that holds no task** has no terminal. A line or an answer to it is refused at once with where it belongs (its next task), and what was written to it before its task was accepted is read with its next one [test].
@@ -121,6 +121,29 @@ The first two, the Chief running what its note names, the late reader and the st
 | T-39 | the same | the fixes, the worker's words, and the Chief that does not read, at `69ef1c1` | Not ready: one finding blocks. A line to a worker whose task was accepted: a start was offered that starts nothing, and the note came back after everything the person did. Fixed. Its T-37 findings are confirmed fixed. Two more: the worker's words could step out of their marks at a line separator (fixed); a Chief that does not read is told of once for each new message (left: bringing the Chief one message at a time settles it). Nothing found that moves a task but its worker's report, that passes an earlier turn's words, or that lets the hook hold a turn up [probe] |
 | T-41 | the same | the fixes of T-39 and `agy`'s way, at `55190b7` | Not ready: one finding blocks. A line written to a worker just before its task was accepted was marked read and never seen: the worker's read waited for the board while the accept ended its terminal, and was carried out after. Fixed: a seat's call from a terminal that is gone is not carried out, and the line is read with the worker's next task (the test fails three runs in three without it). Its T-39 probes all hold. Two more, both fixed: a status report longer than 8192 bytes was dropped whole and the seat shown at work for good; an answer to a worker whose task is finished was kept for its next task. The words `agy` sends cannot be another turn's [probe] |
 | T-43 | the same | its T-41 probes again, at `b8cc397` | **Ready: nothing blocks.** Every T-41 reproduction is fixed, and T-39's still are. Refusing a seat's call from a terminal that is gone gets in the way of nothing a seat ordinarily does: its last `cf4 task finish` and a call through the board's MCP server come from a live terminal. Two for the owner's list, neither seen to happen: the check is by seat, not by terminal (a terminal that ends while its call waits, and a new one started before that call gets the board's turn); a line written just before an accept waits for the worker's next task and its writer hears nothing [probe] |
+| T-45 | the same | one message a turn, at `7583d6c` | Not ready: one finding blocks. "It has read now" was said when the worker had read another message: the person's line goes ahead, and the one that had not arrived still waits. Fixed: which message did not arrive is kept with it, and the word is said when that one is read. Nothing else found: no message is lost, none is brought twice or two in a turn, none out of order, nothing typed into a terminal at work, and the one-read-a-turn mark cannot stay set. Three for the owner's list, all fixed: the same fault for the Chief; a seat that does not read was typed to twice more for every new message, whoever wrote it; a terminal stuck again after the person had a hand in it was not said again [probe] |
+| T-46 | the same | its T-45 probe again, at `55de515` | **Ready: nothing blocks.** The T-45 finding is fixed. Keeping the mark with the message leaves no case where "read after all" is said wrongly or never: a read is carried out only while its terminal lives, a task sent back is the message marked, and the mark is in the store across a restart. One for the owner's list, fixed: a line that waited through an accept and was read under the next task was said with that task's name [probe] |
+
+## One message a turn
+
+The owner, 2026-11-29: "we need to hold results from the board to the chief until the chief is free, idle; and queue them up and also bring them to the chief one by one, same as cf3". ConsensFlow 3's own rule: everything for a participant lands in its inbox, a queue in the ledger, and the oldest is brought only when the recipient is idle again, one per turn, "so ten finished workers become ten focused turns, not one flood or a lost message".
+
+| He asked | What is so |
+|---|---|
+| Hold until the Chief is free | So before, and still: nothing is brought to a seat that is at work, that waits for an answer in its terminal, or that the person is typing in [test] |
+| Queue them up | So before, and still: what is written waits in the store, in order, and is there after a restart [test] |
+| Bring them one by one | New. A read gives a seat the one message at the head of what waits for it and says how many more wait ("2 more wait for you: end your turn, and you are brought the next"). It is brought the next when its turn has ended. A second read in the same turn brings nothing more [test] [live] |
+
+- **For every seat,** as in ConsensFlow 3, not the Chief alone. The person still reads everything written to them at once.
+- **The order:** a worker's task first (given or sent back), which is the work itself; then what the person wrote; then the rest. Each as it came. The person's line going ahead is my choice, and the owner's to change.
+- **The telling follows the message being brought,** whatever its number: the pane is told of the head, and of the next when that one was read and the turn ended [test].
+- **One read a turn cannot hold a seat back for good:** the mark is taken back when a turn begins, when one ends, and whenever the board tells the pane [test] [probe: the reviewer looked for a way it stays set and found none].
+- **A seat that does not read** is typed to again only for a line from whoever leads it (the person; the Chief to a worker), and whoever decides is told once for each spell. Three results behind a Chief that does not read: no line typed for them, and no note for each [test].
+- **"It has read now" is said of the message that had not arrived,** and of no other: which message that was is kept with the message (store layout 9) [test].
+
+Seen live at `7583d6c`, each on the first run: a real Chief written three lines back to back answered them in order, a turn each, on all six harnesses (`live_queue_<harness>`); an ordinary task ran on all six. At `55de515`, with the review's fix, each on the first run: the forgotten report on all six (Codex and Pi too, whose small models had often reported anyway), one message a turn on Claude Code and Codex, an ordinary task on Claude Code, Codex and Pi. The rows after `agy`'s there ran with the next commit's one change on disk (which task "it has read now" names).
+
+Tests: `a_seat_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait`, `what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everything`, `a_worker_with_more_waiting_is_not_reminded_until_it_has_read_it_all` (engine); `a_seat_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number` (telling); `what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order`, `a_seat_that_reads_twice_in_one_turn_is_brought_nothing_more_for_that_turn`, `what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited`, `a_chief_that_does_not_read_is_told_of_once_however_many_results_wait` (contract). The first and the second-read test were seen to fail with their rule taken out.
 
 ## Two things that changed and that the owner will meet
 
@@ -133,7 +156,6 @@ The note was looked at in the window against a real host (`agy`): "For you" coun
 
 ## Not done
 
-- **One at a time.** The owner asked on 2026-11-29 that what is written to the Chief be held until it is free, queued, and brought one by one, as in ConsensFlow 3. Held and queued are so; the Chief still reads everything unread at a go. It is the next piece.
 - **The worker's own words on Codex, Devin and Muse Code.** Each way in needs the owner's word, and none is verified to work.
 - **A host started again** tells nobody of a worker in the middle of its task. It goes with "seats come back as in ConsensFlow 3".
 - **Seen with one harness only:** a real Chief reading its note, and a hook beside another, both on Claude Code. The other hook was a project's own, not the person's own settings.
