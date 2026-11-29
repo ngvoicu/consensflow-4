@@ -2,14 +2,14 @@
 
 **What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it, accept six times. The turn's rule is "ready: nothing blocks" (T-52). Accept was "not ready" each time, six times: every earlier finding gone, and new ones from deeper corners of git each round; every one is fixed here from a failing test, and a seventh look is asked for. Accept has not yet passed an independent look.**
 
-The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 and 30 on macOS 27.0.1, at `f458526`. Written by Claude Fable 5.2.
+The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 and 30 on macOS 27.0.1, at `38ec4bd`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a reviewer's own test; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                             # 485 pass, 54 ignored, no model called
+cargo test                                             # 486 pass, 54 ignored, no model called
 cargo test -p cf4 --test contract -- what_is_shown_is_what_the_accept_does      # the owner's case
 cargo test -p cf4 --test contract live_prompt_devin -- --ignored --nocapture --exact   # live, on your login
 ```
@@ -76,7 +76,7 @@ What held in T-49's: a rewound or rebased main and a change of branch refuse the
 | T-56 | GPT-6.2 Astra | accept a seventh time, at `59abb08` | "Not ready: 8 findings block." T-55's five hold. **Five fixed, each from a failing test** (`0eefa04`): keeping a driver's output out of git's answer had changed what two drivers did (a line is now put before the person's command and nothing after, it is handed on as the bytes it is, and no driver is left out for its name; tested against git's own merge); an object's id was listed as a file in conflict; a saved branch description and a finished merge of notes were called unfinished (what is in git's folder is said as what was found); a conflicted update inside a worker's submodule left the project pointing at a commit only that copy had (work that moves a submodule is shown, said, and not merged). **Three about lent files**, closed as far as can be promised (`f458526`, each from a failing test; see "Lent files" below): a folder moved with `git mv` carried a lent file with it and it was merged; a merge driver's diagnostic printed a lent line; after the project published a lent file, a worker's edit to it was left out of the look. |
 | T-58 | GPT-6.2 Astra | a new rule for lent files, attacked **before it was built** | "The rule fails: 11 cases", six of them with default settings and an ordinary action. No rule by name, by the file itself or by content can tell a private file from the worker's own in every case; and one case is not about lent files at all: **an accept merges the worker's own commits, so text that a commit added and a later one took away is in the project's history though the look, rightly, showed no change.** Not built. With the owner: whether an accepted task lands as one commit. |
 
-**Accept has not passed a look.** Seven looks: 11, 5, 7, 7, 6, 5 and 8 findings. An eighth is not asked for yet: it would find again what is with the owner (below).
+**Accept has not passed a look.** Seven looks: 11, 5, 7, 7, 6, 5 and 8 findings. **An eighth is asked for** (T-60 on the board), of the lent files' answer and of the one-commit landing below.
 
 ## Lent files: what is promised, and what is not
 
@@ -89,7 +89,17 @@ Files a project lends to each copy (`.worktreeinclude`: a local `.env`, say) are
 **Not promised:**
 
 - **Text made from a lent file** (a copy of `.env.local` with a line changed) is the worker's file as far as anyone can tell. It is staged, and **shown at the look**, which is where it has to be caught. ConsensFlow 3 has nothing here: its workers write in the project's own folder.
-- **What a commit of the copy's own added and a later one took away** is in no tree the look compares, and is in the history an accept merges. That is so for any content, not only lent files, and is with the owner: whether an accepted task lands as one commit.
+- **A lent name is kept for the lent file:** what the worker puts under it is left out of the work, and said.
+
+## An accepted task lands as one commit
+
+A look shows what the project's files become. An accept used to merge the copy's own commits, so what one of them added and a later one took away was in the project's history, readable from a parent commit, though the look, rightly, showed no change (T-58, with default settings and an ordinary action). That was so for any content, not only lent files.
+
+Since `38ec4bd` **the work lands as one commit of the board's**, on the project's own commit, holding the tree that was shown; it has one parent, and its message names the task and the work it landed (`Cf4-Work: <the copy's last commit>`). The copy's own commits stay out of the project's history [test: `what_a_commit_of_the_copys_own_added_and_a_later_one_took_away_never_reaches_the_project`]. A copy and its branch are removed when the copy's last commit is one of the project's own or is named by such a landing commit [test].
+
+**This is the owner's to say no to** (asked 2026-11-30, recommended yes, built on that recommendation): it is one commit, `38ec4bd`, and comes out as one. What it changes for the person: each accepted task is one commit in `git log`, and none of a worker's own commits; `git branch --merged` does not list a task's branch (the board deletes it itself).
+
+Live at `38ec4bd`: a real Claude Code Chief looked at a stand-in worker's task and accepted it by the name its diff ends with, after 11 s [live].
 
 ## A read whose answer was lost
 
