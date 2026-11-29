@@ -47,7 +47,9 @@ export function Changes({ bridge, project, taskId, asOf, onWork }: { bridge: Bri
         onWork({ kind: "shown", work: answer.reply.shown });
       } else {
         setProblem(answer.ok ? "the board answered something else" : answer.why);
-        onWork({ kind: "hidden" });
+        // Off the screen, and not by the person's hand: what comes next is compared with
+        // what was there.
+        onWork({ kind: "unreadable" });
       }
     });
     return () => {

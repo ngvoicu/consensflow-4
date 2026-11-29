@@ -149,7 +149,16 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
             .map(str::to_owned)
             .ok_or_else(|| format!("{name} needs {key}"))
     };
-    let may = |key: &str| arguments.get(key).and_then(Value::as_str).map(str::to_owned);
+    // An argument that may be left out. One that is given and is not text is refused, not
+    // taken as left out: a name of work passed as a number would otherwise merge whatever
+    // the board last showed.
+    let may = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(other) => Err(format!(
+            "{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done."
+        )),
+    };
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
         "board_show" => BoardCall::Show,
@@ -172,7 +181,7 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
             brief: need("brief")?,
-            assignee: may("to"),
+            assignee: may("to")?,
         },
         "task_assign" => BoardCall::TaskAssign {
             task_id: need("task_id")?,
@@ -184,7 +193,7 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
         },
         "task_accept" => BoardCall::TaskAccept {
             task_id: need("task_id")?,
-            shown: may("shown"),
+            shown: may("shown")?,
         },
         "task_rework" => BoardCall::TaskRework {
             task_id: need("task_id")?,
@@ -449,6 +458,27 @@ mod tests {
                 task_id: "T-1".to_owned(),
                 shown: None
             }]
+        );
+
+        // A name of work given as a number is refused, and the board is not asked: taken
+        // as no name, it merged whatever was last shown. Given as text, it is passed on.
+        let named = |shown: Value| {
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"task_accept","arguments":{"task_id":"T-1","shown":shown}}})
+        };
+        let mut seen = Vec::new();
+        let answers = talk_as(true, &[named(json!(945_371_446_543_u64)), named(json!("945371446543")), named(Value::Null)], &mut |call| {
+            seen.push(call);
+            Ok("done".to_owned())
+        });
+        assert_eq!(answers[0]["result"]["isError"], true, "{answers:?}");
+        let why = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(why.contains("task_accept's shown is given as text, in quotes") && why.contains("Nothing was done"), "{why}");
+        assert_eq!(
+            seen,
+            vec![
+                BoardCall::TaskAccept { task_id: "T-1".to_owned(), shown: Some("945371446543".to_owned()) },
+                BoardCall::TaskAccept { task_id: "T-1".to_owned(), shown: None },
+            ]
         );
 
         // A worker is not offered the Chief's tools; the board would refuse them anyway.

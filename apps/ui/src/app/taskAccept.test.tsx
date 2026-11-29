@@ -31,7 +31,7 @@ const board = (change: number): BoardView => ({ project: { slug: "p", name: "p",
 
 /** A host with one task's work in it: it shows the work as it is, and merges only the work it is named. */
 function host(work: string) {
-  const state = { work, calls: [] as BoardCall[] };
+  const state = { work, calls: [] as BoardCall[], unreadable: false };
   const bridge: Bridge = {
     onEvent: () => () => undefined,
     request: async (request): Promise<HostResponse> => {
@@ -40,6 +40,9 @@ function host(work: string) {
       }
       state.calls.push(request.call);
       if (request.call.call === "taskDiff") {
+        if (state.unreadable) {
+          return { kind: "error", code: "refused", message: "T-3's files are being changed right now: look again in a moment" };
+        }
         const diff = { taskId: "T-3", branch: "cf4/T-3", baseCommit: "abc", files: [{ path: "note.txt", kind: "added" as const }], patch: `+++ b/note.txt\n+work ${state.work[0]}` };
         return { kind: "board", reply: { reply: "diff", diff, shown: state.work } };
       }
@@ -154,6 +157,25 @@ describe("accept in a task's drawer", () => {
     await page.press(LOOKED);
     await page.press(ACCEPT);
     expect(of("taskAccept").at(-1)).toEqual({ call: "taskAccept", task_id: "T-3", shown: B });
+  });
+
+  it("does not accept work that comes after a reading that failed, in place of what was open", async () => {
+    const { state, bridge, of } = host(A);
+    const page = await drawer(bridge);
+    // The work is being changed: one reading fails, and the next brings other work.
+    state.unreadable = true;
+    await page.again();
+    expect(page.at.querySelector(".patch")).toBeNull();
+    expect(page.text(".problem")).toContain("look again in a moment");
+    state.unreadable = false;
+    state.work = B;
+    await page.again();
+    expect(page.text(".patch")).toContain("+work b");
+    expect(page.button(ACCEPT)).toBeUndefined();
+    expect(of("taskAccept")).toEqual([]);
+    await page.press(LOOKED);
+    await page.press(ACCEPT);
+    expect(of("taskAccept")).toEqual([{ call: "taskAccept", task_id: "T-3", shown: B }]);
   });
 
   it("lays the changes open and asks nothing of the board while none are on the screen", async () => {

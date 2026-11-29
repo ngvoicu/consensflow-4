@@ -15,33 +15,47 @@ export type ShownWork = {
    * not said that they looked at it. Nothing is accepted until they have.
    */
   readonly moved: boolean;
+  /**
+   * The work that was on the screen when a reading of the changes failed and took it off:
+   * the person had it before them, and did not put it away. What is drawn next is compared
+   * with it. `null` when nothing was lost that way.
+   */
+  readonly last: string | null;
 };
 
-export const NOTHING_SHOWN: ShownWork = { work: null, moved: false };
+export const NOTHING_SHOWN: ShownWork = { work: null, moved: false, last: null };
 
 export type ShownEvent =
   /** Changes were drawn: these are of the work with this name. */
   | { kind: "shown"; work: string }
   /** The person says they looked at what is on the screen now. */
   | { kind: "looked" }
-  /** The changes are off the screen: folded shut, or not readable. */
-  | { kind: "hidden" };
+  /** The person put the changes away: folded them shut, or closed the drawer. */
+  | { kind: "hidden" }
+  /** A reading of the changes failed: they are off the screen, and not by the person's hand. */
+  | { kind: "unreadable" };
 
 export function shownWork(state: ShownWork, event: ShownEvent): ShownWork {
   switch (event.kind) {
-    case "shown":
+    case "shown": {
       if (state.work === event.work) {
         return state;
       }
-      // The first work to be drawn is what the person opened. Work that takes its place
-      // came under their eyes: it may be on the screen for a moment before a press.
-      return { work: event.work, moved: state.work !== null || state.moved };
+      // The first work to be drawn is what the person opened. Work that takes the place of
+      // other work came under their eyes: of what is on the screen, or of what a failed
+      // reading took off it. It may be on the screen for a moment before a press.
+      const before = state.work ?? state.last;
+      return { work: event.work, moved: state.moved || (before !== null && before !== event.work), last: null };
+    }
     case "looked":
-      return state.moved ? { work: state.work, moved: false } : state;
+      return state.moved ? { ...state, moved: false } : state;
     case "hidden":
-      // Off the screen, nothing is shown; whether it had moved is kept, so that folding
-      // the changes shut and open again is not a way past looking.
-      return state.work === null ? state : { work: null, moved: state.moved };
+      // Put away by the person, nothing is shown, and what they open next is what they
+      // see. Whether it had moved is kept, so that folding the changes shut and open again
+      // is not a way past looking.
+      return state.work === null && state.last === null ? state : { work: null, moved: state.moved, last: null };
+    case "unreadable":
+      return { work: null, moved: state.moved, last: state.work ?? state.last };
   }
 }
 

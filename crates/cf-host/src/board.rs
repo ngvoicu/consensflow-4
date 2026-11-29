@@ -108,10 +108,11 @@ struct LivePane {
     /// ends and whenever the board tells the pane, so that nothing a harness fails to
     /// report can leave it set.
     read_this_turn: Option<Brought>,
-    /// Whether it reports work now, and when the turn it is in, or was last in, began, by
+    /// Whether a turn is under way, and when the turn it is in, or was last in, began, by
     /// the time of day: what the agent said counts for a turn only when it was left since
-    /// that turn began.
-    working: bool,
+    /// that turn began. A turn begins when work is reported after idle, done or nothing;
+    /// a question in the middle of it (it waits, then works again) is the same turn.
+    in_turn: bool,
     turn_began_ms: Option<u64>,
 }
 
@@ -1776,7 +1777,7 @@ impl BoardRuntime {
                 started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
                 last_reply: spec.last_reply,
                 read_this_turn: None,
-                working: false,
+                in_turn: false,
                 turn_began_ms: None,
             },
             pane,
@@ -1840,11 +1841,16 @@ impl BoardRuntime {
                 return;
             };
             let working = state == Some(ProgramState::Working);
-            if working && !live.working {
+            // A harness that asks the person something in the middle of a turn reports that
+            // it waits, and that it works again once it is answered: the turn that asked
+            // goes on. Taken for a new turn, what the turn was brought was forgotten, and
+            // a second read brought the next message.
+            let waits = matches!(state, Some(ProgramState::Blocked | ProgramState::Error));
+            if working && !live.in_turn {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
             }
-            live.working = working;
+            live.in_turn = working || (waits && live.in_turn);
             if live.telling.status(self.now_ms(), state) {
                 live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
@@ -1909,7 +1915,7 @@ impl BoardRuntime {
             let still_its_turn_end = slots
                 .get(&seat_id)
                 .and_then(|slot| slot.live.as_ref())
-                .is_some_and(|live| live.pane_id == pane_id && !live.working);
+                .is_some_and(|live| live.pane_id == pane_id && !live.in_turn);
             if !still_its_turn_end {
                 return;
             }

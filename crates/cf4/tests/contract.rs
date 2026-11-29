@@ -3583,6 +3583,32 @@ fn a_seat_that_reads_twice_in_one_turn_is_brought_the_same_message_and_no_other(
 }
 
 #[test]
+fn a_question_inside_a_turn_does_not_begin_another_turn() {
+    // A harness that asks the person something in the middle of a turn reports that it
+    // waits, and that it works again when it is answered. Devin and agy ask before every
+    // `cf4 inbox` under their ordinary approval. That is the same turn going on: taken for
+    // a new one, the second read brought the next message, and a lost answer stayed lost.
+    let scene = Scene::new(Door::TypedLine);
+    // Reported to the terminal itself: what a turn prints here goes into a file.
+    let asks = "printf '\\033]7501;state=blocked:app=standin\\007' > /dev/tty; sleep 0.5; \
+                printf '\\033]7501;state=working:app=standin\\007' > /dev/tty; sleep 0.5";
+    three_things_wait_for_a_busy_chief(&scene, &format!("cf4 inbox; {asks}; echo '-- again'; cf4 inbox"));
+    for words in ["first result", "second result"] {
+        scene.cf4(&["say", "chief", words]);
+    }
+    let whole = |turn: &String| turn.split_once("-- again").is_some_and(|(_, again)| again.contains("nothing new is with it."));
+    let turns = turns_when(&scene, "the Chief to be brought both", |turns| turns.get(2).is_some_and(whole));
+    assert_eq!(turns.len(), 3, "{turns:#?}");
+    for (turn, words, other) in [(1, "first result", "second result"), (2, "second result", "first result")] {
+        let (first, again) = turns[turn].split_once("-- again").unwrap();
+        assert!(first.contains(words) && !first.contains(other), "turn {turn}: {first}");
+        // After the question, in the same turn: the same message again, and no other.
+        assert!(again.contains(words) && !again.contains(other), "turn {turn}: {again}");
+        assert!(again.contains("You were brought this earlier in this turn"), "turn {turn}: {again}");
+    }
+}
+
+#[test]
 fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
     // The board marks a message read when it hands it over. If the answer never arrives
     // (the command was cut off, a tool call's reply was dropped), the agent asks again in
