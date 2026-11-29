@@ -46,11 +46,10 @@ async fn main() -> ExitCode {
         cf4,
         env,
         harnesses: cf_harness::all(),
-        // Seen with each of the six real harnesses, with a host that only listed, before
-        // this was turned on (proofs/CF4-17/come-back.md): what is named as a seat's after
-        // a killed host is the agent's own command, and nothing a harness keeps for more
-        // than one seat.
-        leftovers: cf_host::Leftovers::End,
+        // Nothing is ended, only listed, until a member who did not write the ending says
+        // it is ready: the first look at it (T-57) found that a build server one seat
+        // started can have another seat's job ended as the first seat's.
+        leftovers: cf_host::Leftovers::ListOnly,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
     // the panes' programs started, before it goes.
