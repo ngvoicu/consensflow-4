@@ -1446,6 +1446,57 @@ pub fn branch_exists(repo_dir: &Path, branch: &str) -> bool {
     )
 }
 
+/// The line in a landing commit's message that names the work it landed: the copy's own
+/// last commit, whole. By it the board knows later that a copy's work is in the project,
+/// though none of the copy's own commits is.
+pub const LANDED: &str = "Cf4-Work: ";
+
+/// Makes the commit that lands a task's work: `tree` as what it holds, on `ours` and on
+/// nothing else, beside the checkout (no file and no branch is touched). Gives its id.
+///
+/// It has one parent. The copy's own commits are not in the project's history: a commit
+/// of the worker's that added something and a later one that took it away would bring it
+/// into that history though no look showed it, since a look shows what the project's files
+/// become. What lands is the tree that was shown, and nothing else of the copy.
+pub fn commit_landing(
+    repo_dir: &Path,
+    tree: &str,
+    ours: &str,
+    message: &str,
+) -> Result<String, WorktreeError> {
+    let made = ["commit-tree", tree, "-p", ours, "-m", message];
+    let first = git(repo_dir, &made)?;
+    let done = if first.success() {
+        first
+    } else {
+        // No name set for commits: the same fallback as for a copy's leftover changes.
+        let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
+        args.extend(made);
+        git(repo_dir, &args)?
+    };
+    if done.success() {
+        Ok(String::from_utf8_lossy(&done.stdout).trim().to_owned())
+    } else {
+        Err(WorktreeError::Git {
+            cmd: "git commit-tree".to_owned(),
+            stderr: said(&done.stderr),
+        })
+    }
+}
+
+/// Whether `work` (a copy's last commit) is in what `branch` holds: as one of its own
+/// commits, or landed there by a commit of the board's that names it ([`LANDED`]), made
+/// since `since`.
+pub fn in_the_project(repo_dir: &Path, since: &str, branch: &str, work: &str) -> bool {
+    if is_ancestor(repo_dir, work, branch) {
+        return true;
+    }
+    let named = format!("^{LANDED}{work}$");
+    let range = format!("{since}..{branch}");
+    run_git_text(repo_dir, &["log", "-1", "--format=%H", "--grep", &named, &range])
+        .is_ok_and(|found| !found.trim().is_empty())
+}
+
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the
 /// checkout: no file and no branch is touched. Gives its id.
 pub fn commit_merge(

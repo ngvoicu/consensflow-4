@@ -1012,26 +1012,38 @@ impl WorktreeManager {
             });
         }
 
-        // 5a. Every check has passed: what is left is to put this commit into this branch,
-        // or to find it there. Said before it is done, so that it can be written down.
+        // 6. The work, of the very commit that was checked. The task's branch is not asked:
+        // a worker may have left it for another branch or for no branch.
+        if git::in_the_project(project_dir, &record.base_commit, &expected_head, &copy_head) {
+            // Nothing in the copy that the project does not have already. Said before it
+            // is found there, so that it can be written down.
+            before(&Merging {
+                commit: expected_head.clone(),
+                branch: branch.clone(),
+            })?;
+            return Self::merged(project_dir, &expected_head, committed_leftovers);
+        }
+        // It lands as one commit, made beside the checkout from the tree that was checked:
+        // what the look showed, on the project's commit, and nothing else of the copy. The
+        // copy's own commits stay out of the project's history. The checkout is then
+        // stepped onto it. Git refuses that step when it would write over a file of the
+        // person's that is in no commit, ignored or not, and when the checkout has moved
+        // on since: both at the moment of the step, with no gap for either.
+        let landing_msg = format!(
+            "{}: {task_title}\n\nThe work of {}, as it was shown to whoever accepted it.\n\n{}{copy_head}",
+            record.task_id,
+            record.branch,
+            git::LANDED
+        );
+        let merged_commit =
+            git::commit_landing(project_dir, &merged_tree, &expected_head, &landing_msg)?;
+        // 6a. Every check has passed: what is left is to put this commit into this branch.
+        // Said before it is done, so that it can be written down: that commit in that
+        // branch is the proof it was done.
         before(&Merging {
-            commit: copy_head.clone(),
+            commit: merged_commit.clone(),
             branch: branch.clone(),
         })?;
-
-        // 6. The merge, of the very commit that was checked. The task's branch is not asked:
-        // a worker may have left it for another branch or for no branch.
-        if git::is_ancestor(project_dir, &copy_head, &expected_head) {
-            // Nothing in the copy that the project does not have already.
-            return Self::merged(project_dir, &copy_head, None, committed_leftovers);
-        }
-        // It is made as a commit beside the checkout, from the tree that was checked, and the
-        // checkout is then stepped onto it. Git refuses that step when it would write over
-        // a file of the person's that is in no commit, ignored or not, and when the checkout
-        // has moved on since: both at the moment of the step, with no gap for either.
-        let merge_msg = format!("Merge {} ({}: {task_title})", record.branch, record.task_id);
-        let merged_commit =
-            git::commit_merge(project_dir, &merged_tree, &expected_head, &copy_head, &merge_msg)?;
         // The step goes into whatever branch is checked out at that moment. It is the one
         // that was checked and written down, or nothing is merged: two branches at the
         // same commit cannot be told apart by the commit.
@@ -1082,30 +1094,30 @@ impl WorktreeManager {
                 });
             }
         }
-        Self::merged(project_dir, &copy_head, Some(&merged_commit), committed_leftovers)
+        Self::merged(project_dir, &merged_commit, committed_leftovers)
     }
 
     /// The one place that says "merged": only with the work in what the project has checked
     /// out now, whatever git said on the way.
     ///
-    /// The commit that is named is the merge itself (`made`), when one was made: a hook of
-    /// the project's may have committed on top of it since, and that commit is the hook's.
-    /// With nothing to merge, it is what the project has checked out.
+    /// `landed` is the commit the work is in: the one the accept made, or what the project
+    /// had checked out when nothing was left to land. A hook of the project's may have
+    /// committed on top of it since, and that commit is the hook's: what is named is
+    /// `landed`.
     fn merged(
         project_dir: &Path,
-        copy_head: &str,
-        made: Option<&str>,
+        landed: &str,
         committed_leftovers: bool,
     ) -> Result<AcceptOutcome, WorktreeError> {
         let checked_out = git::rev_parse_head(project_dir)?;
-        if !git::is_ancestor(project_dir, copy_head, &checked_out) {
+        if !git::is_ancestor(project_dir, landed, &checked_out) {
             return Err(WorktreeError::NotMerged(format!(
                 "the work ({}) is not in what the project has checked out",
-                copy_head.chars().take(10).collect::<String>()
+                landed.chars().take(10).collect::<String>()
             )));
         }
         Ok(AcceptOutcome::Merged {
-            merged_commit: made.map_or(checked_out, str::to_owned),
+            merged_commit: landed.to_owned(),
             committed_leftovers,
         })
     }
@@ -1463,13 +1475,15 @@ impl WorktreeManager {
                  whether its commits are in the project's branch"
             ));
         };
-        if !git::is_ancestor(project_dir, &tip, &format!("refs/heads/{own}")) {
+        if !git::in_the_project(project_dir, &record.base_commit, &format!("refs/heads/{own}"), &tip) {
             return left(format!(
                 "{branch} holds commits that are not in the project's branch; to delete it all \
                  the same: git branch -D {branch}"
             ));
         }
-        match git::run_git(project_dir, &["branch", "-d", branch]) {
+        // Its work is in the project: as its own commits, or landed there as one. Git goes
+        // by the commits alone, so it is told to delete it whatever it thinks.
+        match git::run_git(project_dir, &["branch", "-D", branch]) {
             Ok(_) => tidied.deleted = Some(branch.to_owned()),
             Err(refused) => {
                 let said = match &refused {
@@ -1588,7 +1602,7 @@ impl WorktreeManager {
         // it has checked out then is on no branch once they switch back.
         let copy_head = git::rev_parse_head(copy_path)?;
         let own = git::current_branch(project_dir)?;
-        if !git::is_ancestor(project_dir, &copy_head, &format!("refs/heads/{own}")) {
+        if !git::in_the_project(project_dir, &record.base_commit, &format!("refs/heads/{own}"), &copy_head) {
             return Ok(RemoveOutcome::Kept {
                 explanation: format!(
                     "its last commit ({}) is not in the project's branch",
@@ -3007,7 +3021,57 @@ mod tests {
         let head = git::rev_parse_head(&repo).unwrap();
         assert_ne!(merged_commit, head);
         assert_eq!(git::run_git_text(&repo, &["rev-parse", "HEAD^"]).unwrap(), merged_commit);
-        assert!(git::run_git_text(&repo, &["log", "-1", "--format=%s", &merged_commit]).unwrap().starts_with("Merge "));
+        // It is the board's one commit for the task: named for it, with one parent, and it
+        // says which work it landed.
+        let said = git::run_git_text(&repo, &["log", "-1", "--format=%s%n%b", &merged_commit]).unwrap();
+        assert!(said.starts_with("T-1: feature") && said.contains(git::LANDED), "{said}");
+        let parents = git::run_git_text(&repo, &["rev-list", "--parents", "-1", &merged_commit]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2, "{parents}");
+    }
+
+    #[test]
+    fn what_a_commit_of_the_copys_own_added_and_a_later_one_took_away_never_reaches_the_project() {
+        // A look shows what the project's files become. A worker's commit that added a
+        // file and a later one that took it away change nothing in that, and were merged
+        // into the project's history with the rest of the copy's commits: the text was
+        // then in the project, readable from a parent commit, though no look had shown it
+        // (T-58). An accepted task lands as one commit that holds what was shown; the
+        // copy's own commits stay out of the project's history.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("scratch.txt"), "something that was never meant to stay\n").unwrap();
+        worker_git(copy, &["add", "scratch.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "a try"]);
+        let a_try = git::rev_parse_head(copy).unwrap();
+        worker_git(copy, &["rm", "-q", "scratch.txt"]);
+        fs::write(copy.join("app.txt"), "line1\nthe work\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "the work"]);
+        // The project moves on meanwhile too.
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        worker_git(&repo, &["add", "other.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "other"]);
+
+        let before = git::rev_parse_head(&repo).unwrap();
+        assert_eq!(shown_to_be_done(&mgr, &repo, &rec), [('M', "app.txt".to_owned())]);
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "the work", &look.name).unwrap();
+        let AcceptOutcome::Merged { merged_commit, .. } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(done_to_the_project(&repo, &before), [('M', "app.txt".to_owned())]);
+        // One commit, on the project's own, and nothing of the copy's history under it.
+        assert_eq!(git::run_git_text(&repo, &["rev-parse", "HEAD"]).unwrap(), merged_commit);
+        assert_eq!(git::run_git_text(&repo, &["rev-parse", "HEAD^"]).unwrap(), before);
+        assert!(!git::is_ancestor(&repo, &a_try, "HEAD"), "the copy's own commit is in the project's history");
+        let ever = git::run_git_text(&repo, &["log", "--format=%H", "main", "--", "scratch.txt"]).unwrap();
+        assert_eq!(ever, "", "the project's history has had the file");
+        // The copy's work is in the project all the same, and the copy and its branch go.
+        let removed = mgr.remove_copy(&repo, &rec).unwrap();
+        assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: None }), "{removed:?}");
+        assert!(!git::branch_exists(&repo, &rec.branch));
     }
 
     #[test]
@@ -3396,9 +3460,15 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
-        assert_eq!(told, [Merging { commit: commit.clone(), branch: "main".to_owned() }]);
-        // And it is in that branch: the proof, whatever is checked out later.
-        assert!(mgr.is_merged(&repo, &commit, "main").unwrap());
+        // What is told is the commit the work lands as (one commit, on the project's own),
+        // and the branch it goes into.
+        let AcceptOutcome::Merged { merged_commit: landed, .. } = &outcome else { unreachable!() };
+        assert_eq!(told, [Merging { commit: landed.clone(), branch: "main".to_owned() }]);
+        // And it is in that branch: the proof, whatever is checked out later. The copy's
+        // own commit is not: it stays out of the project's history.
+        assert!(mgr.is_merged(&repo, landed, "main").unwrap());
+        assert!(!mgr.is_merged(&repo, &commit, "main").unwrap());
+        let commit = landed.clone();
         worker_git(&repo, &["checkout", "-q", "-b", "elsewhere", &project_before]);
         assert!(mgr.is_merged(&repo, &commit, "main").unwrap());
         assert!(!mgr.is_merged(&repo, &commit, "elsewhere").unwrap());
@@ -4149,11 +4219,16 @@ mod tests {
         let AcceptOutcome::Merged { merged_commit, .. } = outcome else {
             panic!("expected Merged, got {outcome:?}");
         };
-        // The commit that is named is the merge, and it is in what the project has checked
-        // out: at it, or under a commit a hook of the project's made on top.
-        assert!(git::is_ancestor(repo, merged_commit, "HEAD"), "the merge is not in the project");
+        // The commit that is named is the one the work landed as, and it is in what the
+        // project has checked out: at it, or under a commit a hook of the project's made
+        // on top.
+        assert!(git::is_ancestor(repo, merged_commit, "HEAD"), "the landing is not in the project");
+        // The work is in the project: landed as one commit that names it, or (when the
+        // copy had nothing of its own) as the commits the project already had.
         let work = git::rev_parse_head(copy).unwrap();
-        assert!(git::is_ancestor(repo, &work, "HEAD"), "the work is not in the project");
+        let first = git::run_git_text(repo, &["rev-list", "--max-parents=0", "HEAD"]).unwrap();
+        let first = first.lines().next().unwrap_or_default().to_owned();
+        assert!(git::in_the_project(repo, &first, "HEAD", &work), "the work is not in the project");
         assert_eq!(git::run_git_text(repo, &["status", "--porcelain"]).unwrap(), "");
     }
 

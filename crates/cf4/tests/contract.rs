@@ -824,7 +824,11 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
         std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(),
         "hi\n"
     );
-    assert!(git(&scene.project, &["log", "--oneline", "-1"]).contains("Merge cf4/T-1"));
+    // It landed as one commit of the board's, named for the task, which says which work
+    // of the copy it is; the copy's own commits are not in the project's history.
+    let landed = git(&scene.project, &["log", "-1", "--format=%s%n%b"]);
+    assert!(landed.starts_with("T-1: ") && landed.contains("Cf4-Work: "), "{landed}");
+    assert_eq!(git(&scene.project, &["log", "--merges", "--oneline"]), "");
     assert_eq!(git(&scene.project, &["status", "--porcelain"]), "");
 
     // Cleanup: the copy is gone, the worker's pane is gone, and nothing is left unread.
@@ -6340,7 +6344,10 @@ fn a_task_accepted_from_three_sides_at_once_is_merged_once() {
             assert!(said.contains("T-1 is finished"), "{said}");
         }
     }
-    assert_eq!(git(&scene.project, &["log", "--merges", "--oneline"]).lines().count(), 1);
+    // Landed once: one commit of the board's for the task, and no merge.
+    let landings = git(&scene.project, &["log", "--format=%s", "--grep", "^Cf4-Work: "]);
+    assert_eq!(landings.lines().count(), 1, "{landings}");
+    assert_eq!(git(&scene.project, &["log", "--merges", "--oneline"]), "");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
 }
 
