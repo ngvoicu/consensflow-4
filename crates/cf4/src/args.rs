@@ -31,6 +31,9 @@ You only, from a terminal of your own
   cf4 host stop                       end the host and every terminal it runs
   cf4 project add [<folder>] [--name <name>]
   cf4 project list                    each project's short name, its name, its folder
+  cf4 project resume                  bring a paused project's seats back, each in its own
+                                      conversation; a seat you stopped stays stopped
+  cf4 project close                   end the project's terminals and pause it
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 harnesses                       the harnesses this host runs, and which are installed
@@ -411,6 +414,14 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["project", "list"] => {
             no_more(&all, 2, &written)?;
             Command::Call(BoardCall::ProjectList)
+        }
+        ["project", "resume"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ProjectResume)
+        }
+        ["project", "close"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ProjectClose)
         }
         ["project", "add"] => {
             let name = line.option("--name");

@@ -14,4 +14,9 @@ name: string, dir: string,
  * What the person wrote of it, for themselves. Given to the person only: no seat is
  * told it.
  */
-description: string | null, };
+description: string | null, 
+/**
+ * Its seats are not started by the board: the host was started since the project was
+ * last at work, or the person closed it. One Resume brings them back.
+ */
+paused: boolean, };

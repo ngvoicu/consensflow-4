@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -24,7 +24,22 @@ const UPGRADES: &[(i64, &str)] = &[
     (8, MESSAGE_SAID_UNREACHED),
     (9, TASK_SHOWN),
     (10, ACCEPTING),
+    (11, CONVERSATIONS),
 ];
+
+/// What a harness calls the conversation a seat is in, so that the seat comes back to it
+/// after its terminal, or the host, is gone. A seat that outlives its tasks (the Chief) has
+/// one of its own, under task 0; a worker has one for each task it holds. With the harness
+/// it was started on: a name means nothing to another harness.
+const CONVERSATIONS: &str = "
+CREATE TABLE conversations (
+    seat_id INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+    task_id INTEGER NOT NULL DEFAULT 0,
+    harness TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    PRIMARY KEY (seat_id, task_id)
+);
+";
 
 /// A merge that is about to be made: written when every check of an accept has passed,
 /// taken away when the task is written down as accepted. One that is still here when the
@@ -95,6 +110,10 @@ fn accepting_row(row: &Row<'_>) -> Raw<Accepting> {
         told: row.get::<_, i64>(4)? != 0,
     }))
 }
+
+/// In `conversations.task_id`: the seat's own conversation, not a task's. Tasks are numbered
+/// from 1.
+const NO_TASK: i64 = 0;
 
 /// In `task_shown.reader`: the person, who holds no seat. Seats are numbered from 1.
 const THE_PERSON: i64 = 0;
@@ -211,6 +230,13 @@ CREATE TABLE accepting (
     asked_by  INTEGER NOT NULL,
     told      INTEGER NOT NULL DEFAULT 0,
     at_ms     INTEGER NOT NULL
+);
+CREATE TABLE conversations (
+    seat_id INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+    task_id INTEGER NOT NULL DEFAULT 0,
+    harness TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    PRIMARY KEY (seat_id, task_id)
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
 CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
@@ -915,6 +941,62 @@ impl Ledger {
         Ok(())
     }
 
+    /// Writes down what a harness calls the conversation a seat is in: the seat's own
+    /// (`task` is `None`) or the one it has for a task it holds.
+    pub fn conversation_set(
+        &self,
+        seat_id: i64,
+        task: Option<i64>,
+        harness: &str,
+        name: &str,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO conversations (seat_id, task_id, harness, name) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (seat_id, task_id) DO UPDATE SET harness = excluded.harness,
+                 name = excluded.name",
+            params![seat_id, task.unwrap_or(NO_TASK), harness, name],
+        )?;
+        Ok(())
+    }
+
+    /// The harness and the name of the conversation a seat is in, its own or a task's.
+    pub fn conversation_of(
+        &self,
+        seat_id: i64,
+        task: Option<i64>,
+    ) -> Result<Option<(String, String)>, LedgerError> {
+        self.one(
+            "SELECT harness, name FROM conversations WHERE seat_id = ?1 AND task_id = ?2",
+            params![seat_id, task.unwrap_or(NO_TASK)],
+            |row| Ok(Ok((row.get(0)?, row.get(1)?))),
+        )
+    }
+
+    /// Forgets one conversation of a seat: its own, or a task's.
+    pub fn conversation_forget(&self, seat_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "DELETE FROM conversations WHERE seat_id = ?1 AND task_id = ?2",
+            params![seat_id, task.unwrap_or(NO_TASK)],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets every conversation of a task, whoever held it: it is accepted, and its
+    /// conversation is over.
+    pub fn conversations_forget_for_task(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("DELETE FROM conversations WHERE task_id = ?1", [task_id])?;
+        Ok(())
+    }
+
+    /// Forgets every conversation of a seat: it is changed to another harness or model, and
+    /// starts afresh.
+    pub fn conversations_forget_for_seat(&self, seat_id: i64) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("DELETE FROM conversations WHERE seat_id = ?1", [seat_id])?;
+        Ok(())
+    }
+
     /// Writes down that a task's merge is about to be made: this commit into this branch,
     /// asked for by this seat (`None`: the person). It takes the place of an earlier one.
     pub fn accepting_set(
@@ -1388,7 +1470,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1432,7 +1514,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1462,7 +1544,7 @@ mod tests {
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1509,7 +1591,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1539,7 +1621,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations;
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1572,7 +1654,7 @@ mod tests {
         ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 6;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
 
@@ -1601,7 +1683,7 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 7;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 7;")
             .unwrap();
         drop(old);
 
@@ -1642,7 +1724,7 @@ mod tests {
         assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 8;")
+        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 8;")
             .unwrap();
         drop(old);
 
@@ -1673,7 +1755,7 @@ mod tests {
         assert_eq!(ledger.task_shown(task.id, Some(8)).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 9;").unwrap();
+        old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 9;").unwrap();
         drop(old);
 
         // It opens, the task is there as before, and nobody was shown its work.
@@ -1718,13 +1800,54 @@ mod tests {
         assert_eq!(ledger.accepting_of(other.id).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE accepting; PRAGMA user_version = 10;").unwrap();
+        old.execute_batch("DROP TABLE accepting; DROP TABLE conversations; PRAGMA user_version = 10;").unwrap();
         drop(old);
 
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
         assert!(ledger.accepting_all().unwrap().is_empty());
         ledger.accepting_set(task.id, "c1", "main", None, 5).unwrap();
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_eleventh_layout_gets_no_conversation_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let seat = ledger
+            .seat_add(&NewSeat { project_id: project.id, name: "w1", role: SeatRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
+            .unwrap();
+        // The seat's own, and one for each task; the last one written counts; each is
+        // forgotten alone, by task, or with the seat's others.
+        assert_eq!(ledger.conversation_of(seat.id, None).unwrap(), None);
+        ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
+        ledger.conversation_set(seat.id, Some(4), "pi", "four").unwrap();
+        ledger.conversation_set(seat.id, Some(4), "codex", "four-again").unwrap();
+        ledger.conversation_set(seat.id, Some(5), "pi", "five").unwrap();
+        let named = |task| ledger.conversation_of(seat.id, task).unwrap();
+        assert_eq!(named(None), Some(("pi".to_owned(), "own".to_owned())));
+        assert_eq!(named(Some(4)), Some(("codex".to_owned(), "four-again".to_owned())));
+        ledger.conversations_forget_for_task(4).unwrap();
+        assert_eq!((named(Some(4)), named(Some(5)).is_some(), named(None).is_some()), (None, true, true));
+        ledger.conversation_forget(seat.id, None).unwrap();
+        assert_eq!((named(None), named(Some(5)).is_some()), (None, true));
+        ledger.conversations_forget_for_seat(seat.id).unwrap();
+        assert_eq!(named(Some(5)), None);
+        ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DROP TABLE conversations; PRAGMA user_version = 11;").unwrap();
+        drop(old);
+
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.conversation_of(seat.id, None).unwrap(), None);
+        ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

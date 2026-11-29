@@ -48,7 +48,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   ...over,
 });
 const copyOf = (n: number) => ({ taskId: `T-${n}`, path: `/home/copies/p/T-${n}`, branch: `cf4/T-${n}`, baseCommit: "abc", carriedPaths: [], uncopiedMainChanges: [], gitName: `T-${n}` });
-const board = (seats: SeatView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null }, seats, tasks, unreadForYou, change: 1 });
+const board = (seats: SeatView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, seats, tasks, unreadForYou, change: 1 });
 
 const nothing = () => undefined;
 const actions = (shown: string[] = []): BoardActions => ({ shown, onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing });
@@ -331,7 +331,7 @@ describe("what was written to the person", () => {
 });
 
 describe("a project's menu and its dialogs", () => {
-  const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for" };
+  const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for", paused: false };
 
   it("offers Rename, Description and Project settings, as a menu named for the project", () => {
     const page = drawn(<ProjectMenu name="The demo" at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);

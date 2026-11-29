@@ -67,6 +67,32 @@ pub struct SeatLaunch<'a> {
     /// What the agent is told about its place on the board, added to the harness's own
     /// instructions for this launch.
     pub role_brief: &'a str,
+    /// The conversation this launch is to be in. `None` when the host adds none: the seat's
+    /// own arguments name one.
+    pub conversation: Option<Conversation<'a>>,
+}
+
+/// The conversation a launch is to be in, so that a seat comes back to its own: the Chief
+/// to the Chief's, a worker to its task's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conversation<'a> {
+    /// A first launch. `name` is one the host made (a UUID), for a harness that lets its
+    /// conversation be named as it starts.
+    New { name: &'a str },
+    /// The conversation of an earlier launch, by the name it is known by.
+    TakeUp { name: &'a str },
+}
+
+/// How the host knows what this launch's conversation is called, to take it up later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Named {
+    /// It is not kept: the adapter knows no way to take this harness's conversation up
+    /// that adds to the person's own setup and switches nothing off, or the host asked for
+    /// none. Each start is then a new conversation.
+    #[default]
+    NotKept,
+    /// By the name the launch was given: the harness was started on it, or took it up.
+    AsAsked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +144,8 @@ pub struct LaunchSpec {
     /// where it has no way to that adds to the person's own setup, reads none of it and
     /// switches nothing off; the board then says what happened without the agent's words.
     pub last_reply: Option<LastReply>,
+    /// How the host knows what this launch's conversation is called.
+    pub conversation: Named,
 }
 
 /// Where the agent's last reply is found as a turn ends.
@@ -154,6 +182,12 @@ pub trait Harness: Send + Sync {
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec;
+    /// Whether the person's own arguments for a seat already say which conversation the
+    /// harness is to be in (a session to resume, to continue, or not to keep). The host
+    /// then adds none of its own.
+    fn names_a_conversation(&self, _own_args: &[String]) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +256,7 @@ mod tests {
             // The fullest launch: in a copy, with a model and the board's server, and none
             // of the person's own arguments.
             let spec = harness.launch(&SeatLaunch {
+                conversation: None,
                 model: Some("m"),
                 args: &[],
                 cwd: Path::new("/copies/demo/T-1"),

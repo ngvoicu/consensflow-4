@@ -44,6 +44,7 @@ impl Harness for Agy {
         args.extend(seat.args.iter().cloned());
 
         LaunchSpec {
+            conversation: crate::Named::NotKept,
             program: "agy".to_owned(),
             args,
             env: seat.agent_env.to_vec(),
@@ -69,6 +70,7 @@ mod tests {
     fn launch(in_copy: bool, model: Option<&str>, own: &[String]) -> LaunchSpec {
         let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
         Agy.launch(&SeatLaunch {
+            conversation: None,
             model,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),

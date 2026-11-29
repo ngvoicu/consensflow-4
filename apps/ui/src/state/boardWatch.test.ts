@@ -32,7 +32,7 @@ class FakeHost implements Bridge {
 }
 
 const board = (change: number): BoardView => ({
-  project: { slug: "demo", name: "demo", dir: "/demo", description: null },
+  project: { slug: "demo", name: "demo", dir: "/demo", description: null, paused: false },
   seats: [],
   tasks: [],
   unreadForYou: 0,

@@ -63,6 +63,10 @@ pub struct ProjectView {
     /// told it.
     #[serde(default)]
     pub description: Option<String>,
+    /// Its seats are not started by the board: the host was started since the project was
+    /// last at work, or the person closed it. One Resume brings them back.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// A seat to be added: who it is and what it runs on.
@@ -166,6 +170,14 @@ pub struct BoardView {
     pub change: u64,
 }
 
+/// A seat that a Resume did not bring back, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct NotStarted {
+    pub seat: String,
+    pub why: String,
+}
+
 /// One call on the board. Who may make it is the board's rule, not the caller's claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "call", rename_all = "camelCase")]
@@ -178,6 +190,13 @@ pub enum BoardCall {
     ProjectList,
     /// A project with its staff, all of it or nothing: the folder is added as a project and
     /// each seat is added to it, and then its Chief's terminal is started. The person's alone.
+    /// Brings a paused project back: its Chief, and each worker that holds unfinished
+    /// work, each in its own conversation. A seat the person stopped stays stopped. The
+    /// person's alone.
+    ProjectResume,
+    /// Ends every terminal of the project, and pauses it. No seat is marked as stopped: one
+    /// Resume brings them back. The person's alone.
+    ProjectClose,
     ProjectStart {
         dir: String,
         name: Option<String>,
@@ -312,6 +331,20 @@ pub enum BoardReply {
     ProjectStarted {
         project: ProjectView,
         chief_failed: Option<String>,
+    },
+    /// A project was resumed: the seats whose terminals are up for it, and those that
+    /// could not be started, each with why.
+    ProjectResumed {
+        project: ProjectView,
+        started: Vec<String>,
+        not_started: Vec<NotStarted>,
+    },
+    /// A project was closed: the seats whose terminals were ended, and whether everything
+    /// they had started is seen to be gone.
+    ProjectClosed {
+        project: ProjectView,
+        ended: Vec<String>,
+        all_ended: bool,
     },
     Harnesses {
         harnesses: Vec<HarnessView>,

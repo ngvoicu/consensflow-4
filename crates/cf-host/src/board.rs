@@ -6,7 +6,7 @@
 //! told it has something to read only when `cf_engine::may_point` allows it; the receipt is
 //! the agent's own `cf4 inbox` call.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::{
     text, Board, BoardError, Caller, GaveUp, Hold, Settled, Step, Telling, Trouble, Way,
 };
-use cf_harness::{DeliveryDoor, Harness, LastReply, McpServer, SeatLaunch};
+use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, Named, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::{parse_label, HarnessView};
@@ -228,6 +228,11 @@ pub struct BoardRuntime {
     /// in between: two at once would both pass the check. Starting a seat's terminal is such
     /// a change too: it is never under way while a task is being accepted.
     turn: Mutex<()>,
+    /// The projects whose seats the board does not start: every project that was on the
+    /// board when this host opened it, until the person resumes it; and one the person
+    /// closed. Kept for this run of the host and nowhere else: a host that is started
+    /// again opens every project paused. A project added in this run is not in it.
+    paused: Mutex<HashSet<i64>>,
     wake: Notify,
     /// What the telling of panes counts its time from.
     began: Instant,
@@ -278,6 +283,13 @@ impl BoardRuntime {
             .map(|harness| (harness.id(), Arc::clone(harness)))
             .collect();
         let (changed, _) = broadcast::channel(64);
+        // Every project the store holds opens paused: its seats come back on the person's
+        // word, each in its own conversation, and not by themselves for what is unread.
+        let paused: HashSet<i64> = board
+            .ledger()
+            .projects()
+            .map(|projects| projects.iter().map(|project| project.id).collect())
+            .unwrap_or_default();
         let runtime = Self {
             board,
             cfg,
@@ -287,6 +299,7 @@ impl BoardRuntime {
             seats: Mutex::new(HashMap::new()),
             programs: Mutex::new(SeatPrograms::default()),
             turn: Mutex::new(()),
+            paused: Mutex::new(paused),
             wake: Notify::new(),
             began: Instant::now(),
             closing: std::sync::atomic::AtomicBool::new(false),
@@ -350,6 +363,32 @@ impl BoardRuntime {
             _ => false,
         };
         self.board.settle_accepting(mark, in_branch, copy_gone).ok()
+    }
+
+    /// A project as it is shown to `caller`, with whether it is paused.
+    fn project_shown(&self, project: &Project, caller: &Caller) -> cf_proto::board::ProjectView {
+        let mut shown = Board::project_view(project, caller);
+        shown.paused = self.is_paused(project.id);
+        shown
+    }
+
+    fn is_paused(&self, project_id: i64) -> bool {
+        self.paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&project_id)
+    }
+
+    fn set_paused(&self, project_id: i64, paused: bool) {
+        let mut all = self
+            .paused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if paused {
+            all.insert(project_id);
+        } else {
+            all.remove(&project_id);
+        }
     }
 
     /// The host is ending every terminal: none of them ends by itself from here on.
@@ -562,7 +601,7 @@ impl BoardRuntime {
                 let project = self.board.project_add(&caller, &dir, name.as_deref())?;
                 self.touched_in_the_list(&project);
                 Ok(BoardReply::Project {
-                    project: Board::project_view(&project, &caller),
+                    project: self.project_shown(&project, &caller),
                 })
             }
             BoardCall::ProjectStart { dir, name, seats } => {
@@ -592,7 +631,7 @@ impl BoardRuntime {
                         });
                 }
                 Ok(BoardReply::ProjectStarted {
-                    project: Board::project_view(&project, &caller),
+                    project: self.project_shown(&project, &caller),
                     chief_failed,
                 })
             }
@@ -602,7 +641,7 @@ impl BoardRuntime {
                     .ledger()
                     .projects()?
                     .iter()
-                    .map(|project| Board::project_view(project, &caller))
+                    .map(|project| self.project_shown(project, &caller))
                     .collect(),
             }),
             BoardCall::Harnesses => {
@@ -663,14 +702,14 @@ impl BoardRuntime {
             | BoardCall::ProjectList
             | BoardCall::Harnesses => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
-                project: Board::project_view(
+                project: self.project_shown(
                     &board.project_rename(caller, project, &name)?,
                     caller,
                 ),
                 was: project.name.clone(),
             }),
             BoardCall::ProjectDescribe { description } => Ok(BoardReply::ProjectDescribed {
-                project: Board::project_view(
+                project: self.project_shown(
                     &board.project_describe(caller, project, &description)?,
                     caller,
                 ),
@@ -726,6 +765,86 @@ impl BoardRuntime {
                 let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
                 Ok(BoardReply::SeatStopped {
                     seat: self.seat_view(&seat, true)?,
+                    all_ended,
+                })
+            }
+            BoardCall::ProjectResume => {
+                Board::may_resume_or_close(caller, "resume a project")?;
+                self.set_paused(project.id, false);
+                // The person's Start for each seat that has somewhere to work and that they
+                // did not stop: the Chief in the project's folder, a worker in the copy of
+                // the task it holds. The Chief first.
+                let mut seats = board.ledger().seats(project.id)?;
+                seats.sort_by_key(|seat| seat.role != SeatRole::Chief);
+                let (mut started, mut not_started) = (Vec::new(), Vec::new());
+                for seat in seats {
+                    if seat.stopped || !self.has_place(&seat) {
+                        continue;
+                    }
+                    if let Some(slot) = self.slots().get_mut(&seat.id) {
+                        slot.told_unread = false;
+                    }
+                    let has_pane = self
+                        .slots()
+                        .get(&seat.id)
+                        .is_some_and(|slot| slot.live.is_some());
+                    if !has_pane {
+                        // A worker in the middle of its task with nothing to read is written
+                        // one line, and reads its task with it.
+                        board.started_again(seat.id)?;
+                        self.start_pane(&seat);
+                    }
+                    let failed = self
+                        .slots()
+                        .get(&seat.id)
+                        .filter(|slot| slot.live.is_none())
+                        .map(|slot| {
+                            slot.start_error
+                                .clone()
+                                .unwrap_or_else(|| "its terminal did not come up".to_owned())
+                        });
+                    match failed {
+                        None => started.push(seat.name),
+                        Some(why) => not_started.push(cf_proto::board::NotStarted {
+                            seat: seat.name,
+                            why,
+                        }),
+                    }
+                }
+                self.touched_in_the_list(project);
+                self.wake.notify_one();
+                Ok(BoardReply::ProjectResumed {
+                    project: self.project_shown(project, caller),
+                    started,
+                    not_started,
+                })
+            }
+            BoardCall::ProjectClose => {
+                Board::may_resume_or_close(caller, "close a project")?;
+                // Paused first: nothing is started again for what is unread while its
+                // terminals are being ended.
+                self.set_paused(project.id, true);
+                let (mut ended, mut all_ended) = (Vec::new(), true);
+                for seat in board.ledger().seats(project.id)? {
+                    let has_pane = self
+                        .slots()
+                        .get(&seat.id)
+                        .is_some_and(|slot| slot.live.is_some());
+                    // Ended with everything it started, as a Stop ends it; the seat is not
+                    // marked as stopped, and comes back with the project.
+                    all_ended &= self.end_pane(seat.id);
+                    if let Some(slot) = self.slots().get_mut(&seat.id) {
+                        slot.failed_starts = 0;
+                        slot.start_error = None;
+                    }
+                    if has_pane {
+                        ended.push(seat.name);
+                    }
+                }
+                self.touched_in_the_list(project);
+                Ok(BoardReply::ProjectClosed {
+                    project: self.project_shown(project, caller),
+                    ended,
                     all_ended,
                 })
             }
@@ -1376,6 +1495,15 @@ impl BoardRuntime {
         if !self.has_place(&seat) {
             return;
         }
+        // In a paused project nothing was tried: nobody is told that a seat was not reached
+        // while its terminal is not there. The project's own line says it is paused.
+        let has_pane = self
+            .slots()
+            .get(&seat_id)
+            .is_some_and(|slot| slot.live.is_some());
+        if !has_pane && self.is_paused(seat.project_id) {
+            return;
+        }
         // A seat the person stopped is never started by the board: what is written to it
         // waits, and whoever wrote hears of it.
         let stopped = seat.stopped;
@@ -1457,7 +1585,9 @@ impl BoardRuntime {
         if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
             // A seat the person stopped is theirs to start again. A worker that holds no
             // task has nowhere to be started: what waits for it is read with its next task.
-            if !seat.stopped && self.has_place(&seat) {
+            // In a paused project nothing is started for what is unread: the person
+            // resumes it.
+            if !seat.stopped && self.has_place(&seat) && !self.is_paused(seat.project_id) {
                 self.start_pane(&seat);
             }
         }
@@ -1732,7 +1862,33 @@ impl BoardRuntime {
         };
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = std::fs::canonicalize(&place.cwd).unwrap_or_else(|_| place.cwd.clone());
+        // The conversation it comes back to: its own for a seat that outlives its tasks (the
+        // Chief), its task's for a worker. One that was kept under this harness is taken
+        // up; with none, a new one is named. None is added when the seat's own arguments
+        // already say which conversation it is to be in.
+        let of_task = match seat.role {
+            SeatRole::Chief => None,
+            SeatRole::Worker => ledger
+                .open_task_of(seat.id)
+                .map_err(|e| e.to_string())?
+                .map(|task| task.id),
+        };
+        let kept = ledger
+            .conversation_of(seat.id, of_task)
+            .map_err(|e| e.to_string())?
+            .filter(|(on, _)| *on == seat.harness)
+            .map(|(_, name)| name);
+        let fresh = Uuid::new_v4().to_string();
+        let conversation = if harness.names_a_conversation(&seat.args) {
+            None
+        } else {
+            Some(match &kept {
+                Some(name) => Conversation::TakeUp { name },
+                None => Conversation::New { name: &fresh },
+            })
+        };
         let spec = harness.launch(&SeatLaunch {
+            conversation,
             model: seat.model.as_deref(),
             args: &seat.args,
             cwd: &cwd,
@@ -1774,6 +1930,14 @@ impl BoardRuntime {
             None => programs.unknown.push((seat.id, pane_id.clone())),
         }
         drop(programs);
+        // Its terminal is up: the conversation it is in is written down, where the harness
+        // is in the one the launch asked for. Kept in the store, for a host that comes
+        // after this one.
+        if spec.conversation == Named::AsAsked {
+            if let Some(Conversation::New { name } | Conversation::TakeUp { name }) = conversation {
+                let _ = ledger.conversation_set(seat.id, of_task, &seat.harness, name);
+            }
+        }
         Ok((
             LivePane {
                 pane_id,
@@ -2050,7 +2214,17 @@ impl BoardRuntime {
             .filter(|snapshot| snapshot.alive);
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
-        let held = if unread.is_empty() {
+        // In a paused project no terminal is started by the board: said of each seat that
+        // would have one (not of one the person stopped, nor of a worker with no task).
+        let waits_for_resume =
+            !running && !seat.stopped && self.is_paused(seat.project_id) && self.has_place(seat);
+        let held = if waits_for_resume {
+            Some(if for_the_person {
+                "the project is paused; resume it with: cf4 project resume".to_owned()
+            } else {
+                "the project is paused; only the person can resume it".to_owned()
+            })
+        } else if unread.is_empty() {
             // Nothing waits to be read, so nothing would start a terminal for it. A seat
             // that needs one all the same says so: the last start failed, or its terminal
             // is gone in the middle of its task. The person starts it.
@@ -2158,7 +2332,7 @@ impl BoardRuntime {
             tasks.push(self.board.task_view(&task)?);
         }
         Ok(BoardView {
-            project: Board::project_view(project, caller),
+            project: self.project_shown(project, caller),
             seats,
             tasks,
             unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len())

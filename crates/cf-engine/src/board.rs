@@ -260,6 +260,11 @@ impl Board {
         }
     }
 
+    /// Resuming and closing a project are the person's alone.
+    pub fn may_resume_or_close(caller: &Caller, doing: &str) -> Result<(), BoardError> {
+        Self::person_only(caller, doing)
+    }
+
     fn task_in(&self, project: &Project, task_id: i64) -> Result<Task, BoardError> {
         self.ledger
             .task(task_id)?
@@ -415,6 +420,9 @@ impl Board {
             .seat_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))?;
         self.ledger.seat_change(seat.id, harness, model, args)?;
+        // Changed, it starts afresh: a conversation of what it ran before is not taken up
+        // on what it runs next.
+        self.ledger.conversations_forget_for_seat(seat.id)?;
         self.ledger
             .seat(seat.id)?
             .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))
@@ -1000,6 +1008,8 @@ impl Board {
             .task_set_state(task_id, TaskState::Finished, self.now())?;
         // Written down as made: nothing of the merge is left to look for.
         self.ledger.accepting_clear(task_id)?;
+        // And the task's conversation is over: nobody comes back to it.
+        self.ledger.conversations_forget_for_task(task_id)?;
         if copy_removed {
             self.ledger.copy_remove(task_id)?;
         }
@@ -1085,6 +1095,7 @@ impl Board {
                 if task.state == TaskState::Done {
                     self.ledger
                         .task_set_state(task.id, TaskState::Finished, self.now())?;
+                    self.ledger.conversations_forget_for_task(task.id)?;
                     if copy_gone {
                         self.ledger.copy_remove(task.id)?;
                     }
@@ -1560,6 +1571,8 @@ impl Board {
                 Caller::Person => project.description.clone(),
                 Caller::Seat(_) => None,
             },
+            // Whether it is paused is the host's to say: it is so for one run of the host.
+            paused: false,
         }
     }
 

@@ -106,6 +106,7 @@ impl Harness for Pi {
         env.extend(seat.agent_env.iter().cloned());
 
         LaunchSpec {
+            conversation: crate::Named::NotKept,
             program: "pi".to_owned(),
             args,
             env,
@@ -138,6 +139,7 @@ mod tests {
     fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
         Pi.launch(&SeatLaunch {
+            conversation: None,
             model,
             args: own,
             cwd: Path::new("/work/demo"),
@@ -308,6 +310,7 @@ console.log(JSON.stringify(out))
             env: Vec::new(),
         };
         let spec = Pi.launch(&SeatLaunch {
+            conversation: None,
             model: Some("m"),
             args: &[],
             cwd: Path::new("/work/demo"),

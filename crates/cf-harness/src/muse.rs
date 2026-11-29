@@ -69,6 +69,7 @@ impl Harness for Muse {
         args.extend(seat.args.iter().cloned());
 
         LaunchSpec {
+            conversation: crate::Named::NotKept,
             program: "muse".to_owned(),
             args,
             env,
@@ -99,6 +100,7 @@ mod tests {
     ) -> LaunchSpec {
         let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
         Muse.launch(&SeatLaunch {
+            conversation: None,
             model,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),

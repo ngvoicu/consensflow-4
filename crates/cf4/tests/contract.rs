@@ -63,6 +63,9 @@ typed_lines() {
 }
 stty -echo 2>/dev/null
 echo started >> "$steps.starts"
+# The conversation it was started on, as a harness that keeps its conversations has it: a
+# new one under a name, or an earlier one taken up by its name.
+if [ -n "$STANDIN_CONVERSATION" ]; then echo "$STANDIN_CONVERSATION" >> "$steps.conversations"; fi
 if [ -n "$STANDIN_DIES" ]; then
   # A harness that ends as soon as it starts: not installed properly, or not signed in.
   echo 'standin: cannot start'
@@ -266,10 +269,24 @@ impl Harness for Scripted {
                 Some(cf_harness::LastReply::WithReport)
             }
         };
+        // It is started on the conversation it is asked for, and says which, as Claude Code
+        // and Pi do with a name they are given.
+        let named = match seat.conversation {
+            Some(cf_harness::Conversation::New { name }) => {
+                env.push(("STANDIN_CONVERSATION".to_owned(), format!("new {name}")));
+                cf_harness::Named::AsAsked
+            }
+            Some(cf_harness::Conversation::TakeUp { name }) => {
+                env.push(("STANDIN_CONVERSATION".to_owned(), format!("taken up {name}")));
+                cf_harness::Named::AsAsked
+            }
+            None => cf_harness::Named::NotKept,
+        };
         let mut args = vec![program.to_string_lossy().into_owned()];
         // The person's own arguments for the seat: here, the seat's steps file.
         args.extend(seat.args.iter().cloned());
         LaunchSpec {
+            conversation: named,
             program: "/bin/sh".to_owned(),
             args,
             env,
@@ -1365,6 +1382,12 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
             says: Says::Nothing,
         },
     );
+    // A project opens paused: still there, still unread, and nothing is started for it.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+    assert_eq!(scene.board().seats[0].unread, 1);
+    // Resumed, it is delivered.
+    scene.cf4(&["project", "resume"]);
     scene.wait_task("T-1", TaskState::Done);
     assert_eq!(scene.board().tasks[0].result.as_deref(), Some("after the restart"));
 }
@@ -4316,9 +4339,86 @@ fn a_host_killed_outright_takes_its_terminals_with_it_and_not_a_command_in_a_ses
     assert!(is_running(command), "the command in a session of its own went with the host");
 
     // Opened again on the same store: the board is as it was left.
-    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    scene.open_again(&STAND_IN);
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
     assert!(is_running(command));
+}
+
+const STAND_IN: Scripted = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+
+#[test]
+fn a_project_opens_paused_and_one_resume_brings_its_seats_back() {
+    // The owner, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief and
+    // each worker with unfinished work, in their own conversations. A seat I explicitly
+    // stopped stays stopped."
+    let mut scene = Scene::apart();
+    let (chief_read, w1_read) = (scene.o("chief-read.txt"), scene.o("w1-read.txt"));
+    scene.seat("chief", "chief", &["cf4 inbox > /dev/null", &format!("cf4 inbox > {chief_read}")]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // In the middle of its task when the host goes.
+            "cf4 inbox > /dev/null; sleep 600",
+            &format!("cf4 inbox > {w1_read}; echo hi > hello.txt; cf4 task finish 'done after coming back'"),
+        ],
+    );
+    scene.seat("w2", "worker", &["cf4 inbox > /dev/null; sleep 600"; 4]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Wait", "--brief", "Wait.", "--to", "w2"]);
+    scene.wait_task("T-1", TaskState::Working);
+    scene.wait_task("T-2", TaskState::Working);
+    wait(10, "the Chief to have read", || seat_shown(&scene, "chief").unread == 0);
+    // The person stops w2 themselves.
+    scene.cf4(&["seat", "stop", "w2"]);
+
+    scene.kill_host();
+    scene.open_again(&STAND_IN);
+
+    // Paused: nothing is started, though something waits for the Chief; and it is said.
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    std::thread::sleep(Duration::from_secs(2));
+    let board = scene.cf4(&["board"]);
+    assert!(board.contains("Paused"), "{board}");
+    assert!(board.contains("cf4 project resume"), "{board}");
+    for name in ["chief", "w1", "w2"] {
+        assert!(!seat_shown(&scene, name).running, "{name} was started in a paused project\n{board}");
+    }
+    let held = seat_shown(&scene, "chief").held.unwrap_or_default();
+    assert!(held.contains("paused"), "{held}");
+    // And nobody is told that a seat was not reached: nothing was tried.
+    assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
+
+    // One Resume: the Chief is back and reads what waited; the worker with unfinished work
+    // is back in its copy, is told to go on, and finishes. The seat the person stopped
+    // stays stopped.
+    let resumed = scene.cf4(&["project", "resume"]);
+    assert!(resumed.contains("chief") && resumed.contains("w1"), "{resumed}");
+    assert!(!scene.cf4(&["board"]).contains("Paused"));
+    wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
+    let w2 = seat_shown(&scene, "w2");
+    assert!(!w2.running && w2.stopped, "{w2:?}");
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+
+    // Each in its own conversation: the stand-in was started on a name, and taken up on
+    // that same name.
+    for name in ["chief", "w1"] {
+        let started = std::fs::read_to_string(scene.root.join(format!("{name}.steps.conversations"))).unwrap();
+        let lines: Vec<&str> = started.lines().collect();
+        assert_eq!(lines.len(), 2, "{name}: {started}");
+        let (first, again) = (lines[0].strip_prefix("new ").unwrap(), lines[1].strip_prefix("taken up ").unwrap());
+        assert!(!first.is_empty() && first == again, "{name}: {started}");
+    }
+
+    // Closed, its terminals end and it is paused again; no seat is marked stopped by it.
+    let closed = scene.cf4(&["project", "close"]);
+    assert!(closed.contains("chief"), "{closed}");
+    assert!(scene.cf4(&["board"]).contains("Paused"));
+    let chief = seat_shown(&scene, "chief");
+    assert!(!chief.running && !chief.stopped, "{chief:?}");
 }
 
 // A merge nobody heard the end of. The board writes down a merge when every check has
@@ -4456,6 +4556,8 @@ fn a_merge_that_was_written_down_and_never_made_leaves_the_task_to_be_accepted()
     assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), project_before);
     assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
     assert!(scene.accept("T-1").contains("T-1 is merged into the project"));
+    // (A project opens paused: resumed, so that the next task's worker is started.)
+    scene.cf4(&["project", "resume"]);
 
     // An accept that ran its course leaves nothing written down; nor does one that was
     // refused for a conflict.
@@ -4994,7 +5096,8 @@ fn a_worker_whose_terminal_is_gone_in_the_middle_of_its_task_says_so_and_goes_on
     assert_eq!((now.unread, now.held.as_deref()), (0, Some(why)));
     assert!(scene.cf4(&["board"]).contains(why), "{}", scene.cf4(&["board"]));
 
-    // The same when the host is started again on the same store.
+    // When the host is started again on the same store, the project is paused, and that
+    // is what its line says: no terminal of it is there, and none is expected yet.
     scene.host.stop();
     scene.host = Host::start(
         &scene.root,
@@ -5008,7 +5111,7 @@ fn a_worker_whose_terminal_is_gone_in_the_middle_of_its_task_says_so_and_goes_on
     std::thread::sleep(Duration::from_millis(1500));
     let now = seat_shown(&scene, "w1");
     assert!(!now.running, "{now:?}");
-    assert_eq!(now.held.as_deref(), Some(why));
+    assert_eq!(now.held.as_deref(), Some("the project is paused; resume it with: cf4 project resume"));
 
     // Started by the person, it is told to go on, and finishes.
     assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");

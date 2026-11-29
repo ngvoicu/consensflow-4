@@ -3,13 +3,14 @@ import type { AcceptOutcome } from "./AcceptOutcome";
 import type { BoardView } from "./BoardView";
 import type { HarnessView } from "./HarnessView";
 import type { MessageView } from "./MessageView";
+import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
 import type { RemoveOutcome } from "./RemoveOutcome";
 import type { SeatView } from "./SeatView";
 import type { TaskView } from "./TaskView";
 import type { WorktreeDiff } from "./WorktreeDiff";
 
-export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "seatChanged", seat: SeatView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "seat", seat: SeatView, } | { "reply": "seatStopped", seat: SeatView, 
+export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "seatChanged", seat: SeatView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, } | { "reply": "projectResumed", project: ProjectView, started: Array<string>, not_started: Array<NotStarted>, } | { "reply": "projectClosed", project: ProjectView, ended: Array<string>, all_ended: boolean, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "seat", seat: SeatView, } | { "reply": "seatStopped", seat: SeatView, 
 /**
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.

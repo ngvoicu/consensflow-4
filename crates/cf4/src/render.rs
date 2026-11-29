@@ -67,6 +67,10 @@ fn task_line(task: &TaskView) -> String {
 
 pub fn board(view: &BoardView) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
+    if view.project.paused {
+        // Said first: nothing below is started by the board until it is resumed.
+        out.push_str("Paused: its seats are not started until it is resumed. Resume it with: cf4 project resume\n");
+    }
     out.push_str("Seats\n");
     if view.seats.is_empty() {
         out.push_str("  none yet; add one with: cf4 seat add <name> --harness <harness>\n");
@@ -280,6 +284,35 @@ pub fn reply(reply: &BoardReply) -> String {
             "Project {} ({}) is added at {}, and its Chief could not be started: {why}\n",
             project.name, project.slug, project.dir
         ),
+        BoardReply::ProjectResumed {
+            project,
+            started,
+            not_started,
+        } => {
+            let mut out = match started.as_slice() {
+                [] => format!("{} is resumed. No seat had anything to be started for.\n", project.name),
+                seats => format!("{} is resumed. Started: {}.\n", project.name, seats.join(", ")),
+            };
+            for seat in not_started {
+                let _ = writeln!(out, "{} was not started: {}", seat.seat, seat.why);
+            }
+            out
+        }
+        BoardReply::ProjectClosed {
+            project,
+            ended,
+            all_ended,
+        } => {
+            let mut out = match ended.as_slice() {
+                [] => format!("{} is closed. No terminal was running.", project.name),
+                seats => format!("{} is closed. Its terminals are ended: {}.", project.name, seats.join(", ")),
+            };
+            if !all_ended {
+                out.push_str(" Something one of them started may still be running.");
+            }
+            out.push_str(" Resume it with: cf4 project resume\n");
+            out
+        }
         BoardReply::Harnesses { harnesses } => harnesses.iter().fold(String::new(), |mut out, h| {
             let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
             out
@@ -661,6 +694,7 @@ mod tests {
                 name: "Demo".to_owned(),
                 dir: "/work/demo".to_owned(),
                 description: None,
+                paused: false,
             },
             seats: vec![
                 seat("chief", SeatRole::Chief, None),

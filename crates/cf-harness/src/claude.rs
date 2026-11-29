@@ -118,6 +118,7 @@ impl Harness for Claude {
         args.extend(seat.args.iter().cloned());
 
         LaunchSpec {
+            conversation: crate::Named::NotKept,
             program: "claude".to_owned(),
             args,
             // Claude Code hands its own environment to the commands the agent runs.
@@ -141,6 +142,7 @@ mod tests {
     fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
         Claude.launch(&SeatLaunch {
+            conversation: None,
             model,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),

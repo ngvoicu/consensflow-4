@@ -149,6 +149,7 @@ impl Harness for Codex {
         args.extend(seat.args.iter().cloned());
 
         LaunchSpec {
+            conversation: crate::Named::NotKept,
             program: "codex".to_owned(),
             args,
             env: seat.agent_env.to_vec(),
@@ -196,6 +197,7 @@ mod tests {
             ("GIT_CONFIG_GLOBAL".to_owned(), "/copies/demo/T-1.gitconfig".to_owned()),
         ];
         Codex.launch(&SeatLaunch {
+            conversation: None,
             model,
             args: own,
             cwd: Path::new("/Users/me/.consensflow4/copies/demo/T-1"),

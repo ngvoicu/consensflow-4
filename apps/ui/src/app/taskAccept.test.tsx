@@ -27,7 +27,7 @@ const done: TaskView = {
   result: "done it",
   copy: { taskId: "T-3", path: "/home/copies/p/T-3", branch: "cf4/T-3", baseCommit: "abc", carriedPaths: [], uncopiedMainChanges: [], gitName: "T-3" },
 };
-const board = (change: number): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null }, seats: [], tasks: [done], unreadForYou: 0, change });
+const board = (change: number): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, seats: [], tasks: [done], unreadForYou: 0, change });
 
 /** A host with one task's work in it: it shows the work as it is, and merges only the work it is named. */
 function host(work: string) {
