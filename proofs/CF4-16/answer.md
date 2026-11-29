@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. Two other models checked it in fifteen looks and found twenty-eight faults over the bar by their count. Twenty-six are fixed, and each fix was looked at again by the model that found the fault; two I rank below the bar and have put on the next step's list. The last look at each part came back ready: the typing path and the terminals, Stop and Start, removing a kept copy (after nine rounds), and the window's last changes.**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. Two more looks, at the rebuilt screens and at that fix, are asked for and not back.**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
@@ -10,36 +10,68 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 299 pass, 23 ignored, no model called
-(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 61 pass, 2 need a built host
+cargo test                         # 303 pass, 23 ignored, no model called
+(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 144 pass, 2 more with a built host
 ```
 
-The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. When the task is Done, click it, look at Changes, accept it. Closing the window ends the demo.
+The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. The eye on the worker's row shows its terminal beside the Chief's. When the task is Done, click it, look at Changes, accept it; the Done column is at the board's right, so drag the divider or scroll the board sideways. Closing the window ends the demo.
 
-On the code as it stands (`f2633e2`) the Rust suite passed ten times in a row, 299 tests each, and once more with only 256 open files allowed.
+On `d39782e` the Rust suite passed twice, 303 tests each, and the window's 146 with a built host. Ten runs in a row, and one with only 256 open files allowed, were on `f2633e2`, before the rebuild.
 
-## What the owner must decide
+## What the owner decided, and what is still his
 
-1. **The arrangement.** Projects on the left; the board as one narrow list beside the terminals, and as a column for each state when the terminals are hidden; the Chief's terminal large, one member's beside it. Keep it?
-2. **A member's terminal is read only until you switch typing on for it.** The Chief's always takes your keys. Keep that rule?
-3. **Whether this step is closed,** with what is under "Not done" moved on to step 6. Both reviewers' last looks came back ready, and nothing they found over the bar is open but the two items I rank below it. Before you say yes, six things ordinary use will meet:
-   - **A worker whose terminal is gone in the middle of its task waits for you.** That is so after you stop it, after its harness ends by itself, and after the host is started again. The seat says so; Start brings it up and tells it to carry on. The board does not start it by itself, and I would leave it so: a harness that keeps ending would be started over and over on your account.
-   - **After `cf4 copy remove`, the task's branch is still there.** The answer names the command to delete it; the board no longer judges whether it may go. An accept still deletes the branch it has just merged.
-   - **A copy can be kept at accept for something git holds for it** that the board does not know by name. The answer gives the name, and you can remove the copy on your word. With all six harnesses a finished worker's copy held nothing of the kind.
-   - **The up arrow.** Press it in the Chief's prompt to bring an earlier line back, leave it unsent, and the board holds the Chief's messages as "unsent text" until you press Enter there. That is on purpose: the board cannot see the line that came back. Enter on an empty prompt as the way out was tried in none of the six.
-   - **A store opened by this build is not opened by an older host,** and a window and a host of different builds refuse each other at hello, with the reason.
-   - **The window started from Finder would find no harness.** There is no app bundle yet; the packaging step has it.
+His answers of 2026-11-29 to the three questions this step ended with, and what was done with each.
+
+1. **The arrangement: "keep design of consensflow 3".** Done: the window was rebuilt in ConsensFlow 3's look and layout (`d39782e`). `window-beside-consensflow-3.png` in this folder shows the two, one above the other; it is kept out of git, since it shows his other projects' names.
+2. **A worker's terminal read only: yes, if the board's messages reach it another way.** They do, and always did: the host writes a seat's messages into its terminal itself; nothing of the board's goes through the window's keyboard. Typed into a read-only worker's card, a key did not reach its prompt [live]. One switch on the card lets it take his keys, because Devin and `agy` ask in a worker's terminal before each `cf4` command until he allows it there.
+3. **Closing the step: not yet.** He asked that seats come back by themselves after a restart, as in ConsensFlow 3, and for the rest in plainer words.
+   - **Closing and opening the window stops nothing**, seen with the real app: the host and a terminal it ran went on while the window was closed, and the reopened window was on the same host [live].
+   - **When the host itself stops** (the computer restarts, an update), its terminals end. Started again, a seat comes back only when a message arrives for it or he presses Start, and in a new conversation. **When one harness ends in the middle of its task**, the seat says so and waits for Start.
+   - **ConsensFlow 3's rule for both:** a start opens every project paused; one Resume on a project brings back the Chief and each member with work under way, each in its own conversation. That is the first piece of step 6, for all six harnesses or none: a seat's conversation must be kept by name and taken up again, which each harness does its own way.
+   - **`cf4 copy remove`** removes by hand the copy of the project a task worked in, when accept kept it for something that exists nowhere else. The window's task drawer has the same two buttons.
+
+**Still his:** to look at the rebuilt window and say whether it is ConsensFlow 3's design as he meant it, and then whether the step is closed.
 
 ## What is in the window
 
-- **Board:** the staff, each with what its harness reports, how many messages it has not read, and why it is not getting on; tasks by state.
-- **Terminals:** real ones, the host's own panes. Nothing is drawn from what a terminal shows.
-- **A task's sheet:** brief, result, the changes in its copy, assign, accept with what it came to, send back. For a finished task whose copy was kept: where it is, why, the files, and the ways to remove it that would work.
-- **For you:** what was written to you, with a field to answer a question. **New task.**
-- **A seat:** Stop (asked twice) and Start, each with what came of it.
-- **Only what the board has today.** No control for tiers, specs, history or switching the Chief, which the mockups show and the board does not have.
+Drawn as ConsensFlow 3's: its colours and its two faces, the same parts in the same places. Only what this board has is drawn: no tiers, roles beyond Chief and worker, specs, history or project settings.
+
+- **The bar:** the name, the project and its folder, Inbox (amber while something waits) and New task.
+- **Projects,** on the left, each a card; the one shown is lit. The panel folds to a rail.
+- **The board:** "For you" first (what was written to him, and each seat that waits for him in its terminal, with the way there), then a table: a row for each worker under the band "Workers", a column for each state (Backlog, Queued, Working, Waiting, Done, Finished). A row says who the worker is, what it runs on, what its harness reports, how many messages it has not read and why it is not getting on, with the eye that shows or hides its terminal and Start where a start would do something. A task is a card with its number in its state's colour; four or more in one cell are one stack that opens as a list. A task nobody holds is on the Chief's row, which is there only then. The band folds, and folded it says what in it needs him.
+- **The terminals,** in a dock that takes half the window: the Chief's card is the whole dock; a worker's terminal is out of it until shown, opens at the right end, comes into view and takes the keyboard, and nothing already there changes size or place. The row moves a card at a time: a sideways swipe, Ctrl+Tab, or the map in the dock's head, which marks what is in view and which terminal is typed into. A divider shares the width between board and dock; either folds away. What he set is kept in the window's own storage.
+- **A terminal** is the host's own pane, in the system's monospace and the stylesheet's colours; words read at 4.5 to 1 at least, and a harness's dim hints are readable and still dim. A worker's is read only until its switch is on.
+- **A task's drawer:** its number, title, how it stands and who holds it; give it to a worker, or accept it, at the top with what the board answered; then brief, result, send back, the kept copy with its two removals, and its changes.
+- **Dialogs:** the inbox, with a field under each question; a new task; a crowded cell's tasks.
+- **A seat:** Stop (asked twice) on its card, Start on its row and card, each with what came of it, said once.
 
 ## What was seen working
+
+### The window as it is now
+
+On `d39782e` unless a row says otherwise. **The app** is the real window, opened by the demo script and captured. **The pages** are the same pages in a test browser (Chromium) reaching a real host through the dev server, with a Chief and two workers on Codex: everything clicked and typed was done there.
+
+| What | How |
+|---|---|
+| The app opens on a live Chief and worker on Codex in the new design, the task done, one message waiting under "For you" | the app, by `scripts/demo-step5.sh codex`; `window-codex.png`, `window-beside-consensflow-3.png` [live] |
+| The window closed and opened again: the host it had started and a terminal went on meanwhile, and the new window was on the same host | the app's own program started, ended and started again on a scratch home; the host's process and a pane's output watched [live] (`5bd886c`, the app before the rebuild; the shell is unchanged) |
+| The eye on a worker's row shows its terminal at the right of the Chief's, brings it into view and gives it the keyboard; Hide takes it out; shown again it has its whole history | the pages [live] |
+| Ctrl+Tab goes from card to card and round, the row moving with it; the map marks what is in view and which is typed into | the pages [live] |
+| A key typed into a worker's read-only card does not reach its prompt | the pages, Codex [live] |
+| A task made in the New task dialog and given to a worker is on the board at once, and its worker starts | the pages [live] |
+| Stop on a worker's card in the middle of a command, asked twice: its terminal ends, row and card say "Stopped by you", Start on the row starts it and it is told to read | the pages; `window-seat-stopped.png` [live] |
+| Accept in the drawer: "T-1 is merged into the project (…). Its copy is removed." | the pages; the changes shown first [live] |
+| A copy kept for a file that exists nowhere else: the card says so; "Remove it if nothing would be lost" names the file; "Remove it with what it holds" removes the copy and says "Its branch is left: … git branch -d cf4/T-2"; on disk the copy was gone and the branch there | the pages; `window-kept-copy.png` [live]. This is the button that was tests only since the branch rule changed |
+| A copy moved with git: "Look again" says where it is, prints the command that moves it back, and offers no removal; its changes say where the copy was looked for | the pages; `window-moved-copy.png` [live] |
+| A worker whose copy's place is taken by a plain file: Start is refused, row and card say "its copy's folder, …, is not a folder", once; the folder put back, Start starts it in its copy | the pages; `window-start-failed.png`; the harness's own line names the copy's folder [live] |
+| The host stopped and started again under the open window, twice: the window reads the board again by itself | the pages [live], after the fix of the dev bridge below |
+| The divider moved by the arrow keys and by the pointer; the share is kept | the pages |
+
+No harness settings file of mine changed. `~/.codex/config.toml` got a newer time at 13:31:57 on 2026-11-29: another Codex session, started from a shell on this machine at 13:31:45 and not by this host, was running; a scratch Codex seat started alone by this host afterwards, with the same arguments, left the file's time as it was. `~/.claude.json` is rewritten by Claude Code as it runs.
+
+### Before the rebuild
+
+What follows was seen on the screens as they were before `d39782e`. The host under them is the same, and so is the code that decides what a terminal sends (`paneSession.ts`, `personsInput.ts`); the screens are not.
 
 Two ways of looking, and the table says which. **The app** is the real window, opened by the demo script and captured. **The pages** are the same pages in a test browser (Chromium), reaching a real host through the dev server: everything clicked and typed below was done there, since nothing can press a key in the app's own view from outside. The app's view is Safari's engine, not Chromium's. The last column is the commit it was seen on; the fixes of the checks came after `6d5f1fd`. The click-through of the fixes was on `f0a4432`. What came after it (how two names for a folder are compared, and that removing a kept copy leaves the task's branch) is tests only, but for the ordinary accept in the table.
 
@@ -101,6 +133,13 @@ Two more, found here and not by a reviewer:
 - **With the project's folder away, a real copy was called "not a checkout"** with advice to delete its folder. The second model that advises me pointed at it; the test failed; now an error [test].
 - **Shift+Enter sent the draft in Pi.** I had sent it as `ESC` then Enter, having seen that work in Codex only. Tried in each harness, Pi sends on it. A line feed is a new line in all six and sends nothing, so the window sends that [live].
 
+Found after the owner's answer, clicking through the rebuilt window against a real host. Each fixed from a test that failed first.
+
+- **A seat whose folder was not a folder was started in the person's home folder.** I had put a plain file where a stopped worker's copy folder was, and pressed Start: its harness came up in `~`, with whatever it may do without asking. The library that opens a terminal starts a program in the home folder when the folder it is given is not one, and says nothing. A Chief whose project folder was moved was started there the same way, and moving a project's folder is an ordinary thing to do. A pane is now started in the folder it was given or not at all, the board checks the seat's place before it starts anything, and the seat shows the reason [test] [live]. I stopped that worker before it wrote anything; nothing was written in the home folder.
+- **A task's changes, asked for when its copy is not at its place, said "I/O error: No such file or directory (os error 2)".** They say where the copy was looked for [test] [live].
+- **The window connected again more than once for one lost host.** Said twice that a connection was gone, it began two tries, and each try that found no host could be told so again. One try for each lost connection now, and an older connection's late word takes nothing down [test].
+- **The dev bridge (development only) multiplied those tries.** It told every page the host was gone for each failed try and for a connection it had replaced itself, and never ended a page's stream of events; after a host restart the browser had no connection left for the page, which sat at "Reading the board…". Each connection ends only what was asked on it, and a page's stream ends when the host is gone [test] [live].
+
 Smaller things done with them:
 
 - The way on to `--anyway` is offered only where it would remove the copy, in `cf4` and in the window; it was decided by a word in the answer's text [test] [live].
@@ -153,6 +192,8 @@ Each from a test that failed first.
 | 13 (T-28) | the same | the fix of check 12: anything git keeps beyond a quiet checkout | Not ready. Its four cases are confirmed; three found: the rule kept clean copies after finished work; a message that reached no tag or commit; a fetched commit on no branch [probe] |
 | 14 (T-29) | the same | the fix of check 13, against the reviewer's own runs; no search for more | Ready, with one wording note. Finished work no longer keeps a copy (three runs); unfinished work still does, each by its right name (five runs); a tag's unsaved message keeps it [probe] |
 | 15 (T-30) | Claude Opus 5.5 | the window's changes since check 5: Shift+Enter as a line feed, the words for what a seat and a copy came to, check 5's three notes | Ready: nothing blocks. Two cosmetic notes, below [probe] |
+| 16 (T-31) | Claude Opus 5.5 | the rebuilt screens at `d39782e`: what is sent into a pane, Show and Hide, the read-only rule, connecting again | asked; not back |
+| 17 (T-32) | GPT-6.2 Astra | the fix that a seat is never started outside its folder | asked; not back |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 
@@ -169,7 +210,7 @@ Each look at removing a copy found rarer conditions than the one before: a worke
 - **From check 14:** while several commits are being picked, the answer names the picks and also says "a merge", which is not so.
 - **From check 15:**
   - a newer window opened while an older host still runs says "the host was started and does not answer", and only then the real reason (the two are of different builds): the shell tries to start a host of its own first, which cannot take the home the old one holds;
-  - for a moment, under a seat that has something to read and no terminal yet, the window says "Its terminal is not running" twice.
+  - for a moment, a seat that has something to read and no terminal yet is "Terminal closed" on its card's head and "Its terminal is not running" under it.
 - **Found by check 13 and not fixed, which I rank below the bar:**
   - a commit's message that reached no commit (signing failed after it was written) sits in a file every commit also writes, so it cannot be told from the last commit's own message without keeping ordinary copies. What is lost is the text of a message; the changes themselves keep the copy;
   - a commit somebody else published, fetched by address without a branch, and then replaced by them: the copy's `FETCH_HEAD` was its only name here. It is not the worker's work, and it can still be had by its id until git cleans up.
@@ -186,7 +227,9 @@ Each look at removing a copy found rarer conditions than the one before: a worke
   - while text is being composed (an input method), Shift+Enter's new line goes out before the composed text;
   - a member's terminal that is only looked at is still told the size of its box, which changes the harness's size for anyone else showing it;
   - the shell keeps one connection for every page. A second window would get the first one's terminals wrong; there is one window today.
-- **The screens themselves have no tests,** only the logic under them. I looked at them and clicked through them in a test browser, and looked at the app.
-- **Nothing was typed or clicked in the app's own view,** only looked at. Keys, pastes and clicks were tried in Chromium; the app uses Safari's engine.
-- **Not in the window:** adding a project or a seat, and `cf4 say` (the Chief's terminal is where you talk to it).
+- **The screens' tests draw them to markup and read it back.** They say what is on a screen for a given board, and press nothing; what a press does was clicked through in a test browser.
+- **Nothing was typed or clicked in the app's own view,** only looked at. Keys, pastes, clicks, Ctrl+Tab and the divider were tried in Chromium; the app uses Safari's engine. A trackpad's sideways swipe along the terminals was tried nowhere: its rule is ConsensFlow 3's, measured there in both engines.
+- **At the window's first size the board shows the staff and the first states; Done and Finished are to the right,** behind a scroll or a drag of the divider. ConsensFlow 3 shares the width the same way, half to the terminals.
+- **Not in the window:** adding a project or a seat, and `cf4 say` (the Chief's terminal is where you talk to it). A project's card has no Close, Resume or Delete: the board has no such thing yet, and Resume comes with step 6's first piece.
+- **Seats do not come back by themselves after the host was started again,** and a seat started again begins a new conversation. Step 6's first piece.
 - **Windows** was not run.
