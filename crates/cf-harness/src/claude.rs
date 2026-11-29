@@ -6,7 +6,7 @@
 //! git worktree of the project, and Claude Code trusts a worktree of a project the person
 //! has trusted.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{sh_quoted, DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, SeatLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -22,6 +22,13 @@ const FLAGS: &[Flag] = &[
         flag: "--append-system-prompt <the seat's role text>",
         why: "adds the seat's place on the board to Claude Code's own instructions; nothing \
               of them is replaced",
+    },
+    Flag {
+        flag: "--settings {\"hooks\":{\"Stop\":[run: cf4 turn-said <launch folder>/said.txt]}}",
+        why: "one hook for this launch, beside the person's own: as a turn ends, Claude Code \
+              hands it the agent's last reply, which it leaves in a file so that the Chief \
+              can be told in the worker's own words. It prints nothing and never holds a \
+              turn. Left out when the seat's own arguments carry --settings: those are kept",
     },
     Flag {
         flag: "--model <model>",
@@ -83,6 +90,24 @@ impl Harness for Claude {
         args.push(allowed.join(","));
         args.push("--append-system-prompt".to_owned());
         args.push(seat.role_brief.to_owned());
+        // What the agent said as its turn ended. Claude Code takes one --settings: where the
+        // seat's own arguments carry theirs, theirs is the one, and the board says what
+        // happened without the agent's words.
+        let own_settings = seat
+            .args
+            .iter()
+            .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+        let last_reply = (!own_settings).then(|| seat.launch_dir.join("said.txt"));
+        if let Some(said) = &last_reply {
+            let command = format!(
+                "{} turn-said {}",
+                sh_quoted(&seat.cf4.to_string_lossy()),
+                sh_quoted(&said.to_string_lossy())
+            );
+            let hook = serde_json::json!({ "type": "command", "command": command, "timeout": 5 });
+            args.push("--settings".to_owned());
+            args.push(serde_json::json!({ "hooks": { "Stop": [{ "hooks": [hook] }] } }).to_string());
+        }
         if let Some(model) = seat.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -98,6 +123,7 @@ impl Harness for Claude {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
             briefed: true,
+            last_reply,
         }
     }
 }
@@ -117,10 +143,36 @@ mod tests {
             cwd: Path::new("/copies/demo/T-1"),
             in_copy,
             launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
         })
+    }
+
+    /// The settings added for one launch: one hook, run as a turn ends, with a limit of five
+    /// seconds; the program and the file each as one word for the shell.
+    const SAID_HOOK: &str = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"'/bin/cf4' turn-said '/launch/w1/said.txt'\",\"timeout\":5,\"type\":\"command\"}]}]}}";
+
+    #[test]
+    fn the_hook_is_left_out_when_the_person_names_settings_of_their_own() {
+        // Claude Code takes one --settings: theirs is kept, and nothing is said to be left
+        // where nothing will be.
+        for own in [
+            vec!["--settings".to_owned(), "/their/settings.json".to_owned()],
+            vec!["--settings={\"model\":\"x\"}".to_owned()],
+        ] {
+            let spec = launch(true, None, &own, None);
+            assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("--settings")).count(), 1, "{own:?}");
+            assert!(spec.args.ends_with(&own), "{:?}", spec.args);
+            assert_eq!(spec.last_reply, None);
+        }
+    }
+
+    #[test]
+    fn a_folder_with_a_space_or_a_quote_in_its_name_is_one_word_for_the_shell() {
+        assert_eq!(sh_quoted("/Users/me/Library/Application Support/cf4"), "'/Users/me/Library/Application Support/cf4'");
+        assert_eq!(sh_quoted("/it's/here"), "'/it'\\''s/here'");
     }
 
     #[test]
@@ -143,6 +195,9 @@ mod tests {
                  Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
                 "You are a worker.",
+                // One hook for this launch: it leaves what the agent said in a file.
+                "--settings",
+                SAID_HOOK,
                 "--model",
                 "haiku",
                 // The person's own arguments, last.
@@ -150,6 +205,7 @@ mod tests {
                 "plan",
             ]
         );
+        assert_eq!(spec.last_reply.as_deref(), Some(Path::new("/launch/w1/said.txt")));
         assert_eq!(spec.files.len(), 1);
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();
@@ -176,7 +232,9 @@ mod tests {
                 "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),\
                  Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
-                "You are a worker."
+                "You are a worker.",
+                "--settings",
+                SAID_HOOK,
             ]
         );
         assert!(in_copy.files.is_empty());

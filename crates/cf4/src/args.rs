@@ -52,6 +52,9 @@ Anywhere
 pub enum Command {
     Help,
     Mcp,
+    /// Run by a harness's own hook as a turn of the agent's ends, and by nobody else: it
+    /// leaves what the agent said in this file. Never an error, whatever it is handed.
+    TurnSaid { to: Option<PathBuf> },
     Board { watch: bool },
     Screen { seat: String },
     HostStop,
@@ -126,6 +129,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let command = match verb.as_slice() {
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
         ["mcp", ..] => Command::Mcp,
+        ["turn-said", ..] => Command::TurnSaid {
+            to: words.get(1).map(PathBuf::from),
+        },
         ["host", "stop"] => Command::HostStop,
         ["board" | "status", ..] => Command::Board {
             watch: switch(&mut words, "--watch"),

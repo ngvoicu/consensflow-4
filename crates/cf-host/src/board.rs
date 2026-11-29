@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cf_base::env::Env;
-use cf_base::time::SystemClock;
+use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
@@ -83,6 +83,39 @@ struct LivePane {
     /// What it was started on: the seat's harness, model and arguments at that moment. A
     /// seat changed since runs this until its next start.
     started_on: (String, Option<String>, Vec<String>),
+    /// Where its harness leaves the agent's last reply as a turn ends, when it has a way to.
+    last_reply: Option<PathBuf>,
+    /// Whether it reports work now, and when the turn it is in, or was last in, began, by
+    /// the time of day: what the agent said counts for a turn only when it was left since
+    /// that turn began.
+    working: bool,
+    turn_began_ms: Option<u64>,
+}
+
+/// How often, and how long apart, a reply that was not there as a turn ended is looked for
+/// again: a harness may hand it over a moment after it reports the turn's end.
+const SAID_LOOKS: u32 = 15;
+const SAID_LOOK_EVERY: Duration = Duration::from_millis(100);
+/// The most of a reply's file that is read; what is kept of it is far less.
+const SAID_READ_MOST: u64 = 64 * 1024;
+
+/// What the agent said in the turn that began at `began`: the file's text, if it was left
+/// since. One left by an earlier turn says nothing of this one.
+fn said_since(path: &Path, began_ms: Option<u64>) -> Option<String> {
+    use std::io::Read as _;
+    let began_ms = u128::from(began_ms?);
+    let left = std::fs::metadata(path).ok()?.modified().ok()?;
+    let left_ms = left.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    if left_ms < began_ms {
+        return None;
+    }
+    let mut text = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(SAID_READ_MOST)
+        .read_to_end(&mut text)
+        .ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// The programs of the seats' terminals: what a seat's own commands are started under. One
@@ -1312,6 +1345,7 @@ impl BoardRuntime {
             cwd: &cwd,
             in_copy: place.in_copy,
             launch_dir: &launch_dir,
+            cf4: &self.cfg.cf4,
             agent_env: &agent_env,
             mcp: Some(&mcp),
             role_brief: text::role_brief(seat.role == SeatRole::Chief),
@@ -1356,6 +1390,9 @@ impl BoardRuntime {
                 briefed: spec.briefed,
                 has_read: false,
                 started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
+                last_reply: spec.last_reply,
+                working: false,
+                turn_began_ms: None,
             },
             pane,
         ))
@@ -1395,7 +1432,9 @@ impl BoardRuntime {
         let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
     }
 
-    fn reported(&self, seat_id: i64, pane_id: &str, state: Option<ProgramState>) {
+    fn reported(self: &Arc<Self>, seat_id: i64, pane_id: &str, state: Option<ProgramState>) {
+        // A reply its harness has yet to hand over, and the turn it is awaited for.
+        let mut awaited = None;
         {
             let mut slots = self.slots();
             let Some(live) = slots
@@ -1405,12 +1444,70 @@ impl BoardRuntime {
             else {
                 return;
             };
+            let working = state == Some(ProgramState::Working);
+            if working && !live.working {
+                live.turn_began_ms = Some(SystemClock.now_ms());
+            }
+            live.working = working;
             if live.telling.status(self.now_ms(), state) {
                 // A turn that ended with the task unfinished is nudged, once, by the board's
                 // rule. Done while this pane is still known to be the seat's: a report that
                 // comes late does not count for the pane that follows it.
-                let _ = self.board.turn_ended(seat_id);
+                match live.last_reply.clone() {
+                    None => {
+                        let _ = self.board.turn_ended(seat_id);
+                    }
+                    // Its harness hands over what the agent said. Looked for only when
+                    // the board would write something of this turn's end.
+                    Some(path) if self.board.turn_end_counts(seat_id).unwrap_or(false) => {
+                        match said_since(&path, live.turn_began_ms) {
+                            Some(said) => {
+                                let _ = self.board.turn_ended_saying(seat_id, Some(&said));
+                            }
+                            None => awaited = Some((path, live.turn_began_ms)),
+                        }
+                    }
+                    Some(_) => {}
+                }
             }
+        }
+        if let Some((path, began)) = awaited {
+            self.rt
+                .spawn(Arc::clone(self).turn_ended_once_said(seat_id, pane_id.to_owned(), path, began));
+        }
+        self.wake.notify_one();
+        self.announce(seat_id);
+    }
+
+    /// The end of a turn whose reply was not there yet: looked for a little longer, outside
+    /// everything that is held, and then the board's rule is applied with it or without.
+    /// Not at all once the pane is no longer the seat's, or a new turn of it began: that
+    /// turn's own end is looked at.
+    async fn turn_ended_once_said(
+        self: Arc<Self>,
+        seat_id: i64,
+        pane_id: String,
+        path: PathBuf,
+        began: Option<u64>,
+    ) {
+        let mut said = None;
+        for _ in 0..SAID_LOOKS {
+            tokio::time::sleep(SAID_LOOK_EVERY).await;
+            said = said_since(&path, began);
+            if said.is_some() {
+                break;
+            }
+        }
+        {
+            let slots = self.slots();
+            let still_its_turn_end = slots
+                .get(&seat_id)
+                .and_then(|slot| slot.live.as_ref())
+                .is_some_and(|live| live.pane_id == pane_id && !live.working);
+            if !still_its_turn_end {
+                return;
+            }
+            let _ = self.board.turn_ended_saying(seat_id, said.as_deref());
         }
         self.wake.notify_one();
         self.announce(seat_id);

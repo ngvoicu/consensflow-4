@@ -57,6 +57,9 @@ pub struct SeatLaunch<'a> {
     pub in_copy: bool,
     /// A folder the host made for this one launch. The adapter's files go here.
     pub launch_dir: &'a Path,
+    /// The `cf4` program, for a hook of the harness's own to run: it leaves what the agent
+    /// said in a file, and talks to nobody.
+    pub cf4: &'a Path,
     /// Settings that must reach the commands the agent itself runs. Each adapter hands them
     /// over the way its harness needs.
     pub agent_env: &'a [(String, String)],
@@ -111,6 +114,18 @@ pub struct LaunchSpec {
     /// Whether this launch put the seat's role text into the harness's own instructions. An
     /// agent that was not told so reads it with its first inbox.
     pub briefed: bool,
+    /// A file the harness leaves the agent's last reply in, each time a turn of the agent's
+    /// ends: its text, whole, put there in one move by something this launch added. `None`
+    /// where the harness has no way to do so that adds to the person's own setup, reads
+    /// none of it and switches nothing off; the board then says what happened without the
+    /// agent's words.
+    pub last_reply: Option<PathBuf>,
+}
+
+/// A word for a shell, taken as it is whatever is in it: a folder with a space in its name,
+/// as a home folder under "Application Support" has.
+pub fn sh_quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
 }
 
 /// One thing an adapter adds to a launch, and why.
@@ -204,6 +219,7 @@ mod tests {
                 cwd: Path::new("/copies/demo/T-1"),
                 in_copy: true,
                 launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/bin/cf4"),
                 agent_env: &agent_env,
                 mcp: Some(&mcp),
                 role_brief: "You are a worker.",

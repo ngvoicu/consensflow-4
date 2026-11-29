@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -20,7 +20,15 @@ const UPGRADES: &[(i64, &str)] = &[
     (4, COPY_NAME),
     (5, PROJECT_DESCRIPTION),
     (6, TASK_TOLD),
+    (7, TASK_SAID),
 ];
+
+/// What a worker said as its turn ended with its task unfinished and nothing reported, as
+/// its harness handed it over: kept until whoever decides on the task is told, so that
+/// they are told in the worker's own words what it did.
+const TASK_SAID: &str = "
+ALTER TABLE tasks ADD COLUMN said TEXT;
+";
 
 /// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
 /// not getting on. Told once for each such time: the mark is kept here, where a terminal or
@@ -93,7 +101,8 @@ CREATE TABLE tasks (
     nudged        INTEGER NOT NULL DEFAULT 0,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
-    told          INTEGER NOT NULL DEFAULT 0
+    told          INTEGER NOT NULL DEFAULT 0,
+    said          TEXT
 );
 CREATE TABLE task_copies (
     task_id               INTEGER PRIMARY KEY REFERENCES tasks(id),
@@ -188,6 +197,9 @@ pub struct Task {
     /// Whether whoever decides on it was told that its worker is not getting on: silent
     /// after its reminder, not reached by what was written to it, or its terminal ended.
     pub told: bool,
+    /// What its worker said as its turn ended with nothing reported, where its harness
+    /// hands that over; none once the worker has reported, asked, or been written to.
+    pub said: Option<String>,
 }
 
 /// Who a message is from or for.
@@ -343,7 +355,7 @@ fn list_text(items: &[String]) -> String {
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
-const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged, told";
+const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged, told, said";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms";
 
@@ -387,6 +399,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let told: i64 = row.get(8)?;
     let (id, project_id, title, brief) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
     let (assignee, result) = (row.get(5)?, row.get(6)?);
+    let said = row.get(9)?;
     Ok(state_from(&state).map(|state| Task {
         id,
         project_id,
@@ -397,6 +410,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         result,
         nudged: nudged != 0,
         told: told != 0,
+        said,
     }))
 }
 
@@ -723,6 +737,7 @@ impl Ledger {
             result: None,
             nudged: false,
             told: false,
+            said: None,
         })
     }
 
@@ -806,6 +821,13 @@ impl Ledger {
             "UPDATE tasks SET told = ?2 WHERE id = ?1",
             params![id, i64::from(told)],
         )?;
+        Ok(())
+    }
+
+    /// Keeps what a worker said as its turn ended with nothing reported; `None` forgets it.
+    pub fn task_set_said(&self, id: i64, said: Option<&str>) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("UPDATE tasks SET said = ?2 WHERE id = ?1", params![id, said])?;
         Ok(())
     }
 
@@ -1183,7 +1205,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1227,7 +1249,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1257,7 +1279,7 @@ mod tests {
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1304,7 +1326,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1334,7 +1356,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1364,13 +1386,42 @@ mod tests {
         assert!(ledger.task(task.id).unwrap().unwrap().told);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; PRAGMA user_version = 6;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
 
         // It opens, the task is there as before, and nobody was told of it.
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.task(task.id).unwrap(), Some(Task { told: false, ..task }));
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_seventh_layout_gets_tasks_with_nothing_said_of_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
+        ledger.task_set_told(task.id, true).unwrap();
+        ledger.task_set_said(task.id, Some("I wrote the file.")).unwrap();
+        let kept = ledger.task(task.id).unwrap().unwrap();
+        assert_eq!(kept.said.as_deref(), Some("I wrote the file."));
+        ledger.task_set_said(task.id, None).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; PRAGMA user_version = 7;")
+            .unwrap();
+        drop(old);
+
+        // It opens, the task is there as before with what was told of it, and nothing said.
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap(), Some(Task { told: true, said: None, ..task }));
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

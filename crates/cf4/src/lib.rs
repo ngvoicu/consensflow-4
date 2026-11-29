@@ -3,7 +3,7 @@
 //! Who is calling is said by `CF4_SEAT`, the pass a seat's pane is handed at launch; without
 //! it the caller is the person. Every command is one call on the host over its socket.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use cf_base::env::Env;
@@ -122,6 +122,40 @@ fn project_named(named: Option<&str>, cwd: &Path, home: Option<&Path>) -> String
     }
 }
 
+/// The most of what a harness hands its hook that is read.
+const HOOK_MOST: u64 = 8 << 20;
+
+/// What a harness's own hook does as a turn of the agent's ends: the harness hands it what
+/// it knows of the turn, and the agent's last reply is left in `to`, whole or not at all,
+/// for the host to find. Nothing left of a turn that says nothing. It talks to nobody,
+/// prints nothing and is never an error: nothing here is the harness's or the agent's
+/// business, and a hook that fails or speaks can hold a turn up.
+fn leave_what_was_said(input: &mut dyn BufRead, to: Option<&Path>) {
+    let Some(to) = to else {
+        return;
+    };
+    let mut handed = String::new();
+    let mut input = input;
+    let said = std::io::Read::take(&mut input, HOOK_MOST)
+        .read_to_string(&mut handed)
+        .ok()
+        .and_then(|_| serde_json::from_str::<serde_json::Value>(&handed).ok())
+        .and_then(|handed| Some(handed.get("last_assistant_message")?.as_str()?.to_owned()))
+        .filter(|said| !said.trim().is_empty());
+    match said {
+        Some(said) => {
+            let mut partial = to.as_os_str().to_owned();
+            partial.push(".partial");
+            if std::fs::write(&partial, said).is_ok() {
+                let _ = std::fs::rename(&partial, to);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(to);
+        }
+    }
+}
+
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
     invocation
         .socket
@@ -148,6 +182,10 @@ pub fn run(
             return 2;
         }
     };
+    if let Command::TurnSaid { to } = &invocation.command {
+        leave_what_was_said(input, to.as_deref());
+        return 0;
+    }
     // A folder written from the person's home is under the home of whoever typed it.
     if let Command::Call(BoardCall::ProjectAdd { dir, .. }) = &mut invocation.command {
         if let Some(path) = cf_base::paths::from_home(dir, env.path("HOME").as_deref()) {
@@ -223,7 +261,8 @@ pub fn run(
         }
     };
     match invocation.command {
-        Command::Help => 0,
+        // Both were done above, with no host asked.
+        Command::Help | Command::TurnSaid { .. } => 0,
         Command::Mcp => {
             let chief = env.text("CF4_ROLE") == Some("chief");
             let served = mcp::Served {

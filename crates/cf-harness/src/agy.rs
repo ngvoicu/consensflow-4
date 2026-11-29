@@ -52,6 +52,7 @@ impl Harness for Agy {
             // Starting, `agy` asks to sign in for a moment before it reports idle.
             status: StatusSource { settle_ms: 500 },
             briefed: false,
+            last_reply: None,
         }
     }
 }
@@ -70,6 +71,7 @@ mod tests {
             cwd: Path::new("/copies/demo/T-1"),
             in_copy,
             launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp: None,
             role_brief: "You are a worker.",

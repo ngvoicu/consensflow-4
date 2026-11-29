@@ -39,6 +39,12 @@ const FLAGS: &[Flag] = &[
         flag: "CF4_MCP=<the board's MCP server>",
         why: "tells the door extension how to start the board's MCP server",
     },
+    Flag {
+        flag: "CF4_LAST_REPLY=<launch folder>/said.txt",
+        why: "tells the door extension where to leave what the agent said as its turn ended, \
+              so that the Chief can be told in the worker's own words; nothing of Pi's is \
+              read or changed",
+    },
 ];
 
 pub struct Pi;
@@ -55,6 +61,7 @@ impl Harness for Pi {
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
         let extension = seat.launch_dir.join("cf4-door.mjs");
         let door = seat.launch_dir.join("door.txt");
+        let said = seat.launch_dir.join("said.txt");
 
         let role = seat.launch_dir.join("role.md");
         let mut args = vec![
@@ -75,6 +82,7 @@ impl Harness for Pi {
         let mut env = vec![
             ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
             ("CF4_DOOR".to_owned(), door.to_string_lossy().into_owned()),
+            ("CF4_LAST_REPLY".to_owned(), said.to_string_lossy().into_owned()),
         ];
         if let Some(mcp) = seat.mcp {
             let server_env: serde_json::Map<String, serde_json::Value> = mcp
@@ -112,6 +120,8 @@ impl Harness for Pi {
             door: DeliveryDoor::File { path: door },
             status: StatusSource { settle_ms: 500 },
             briefed: true,
+            // Pi hands its extension the messages of a run as the run ends.
+            last_reply: Some(said),
         }
     }
 }
@@ -131,6 +141,7 @@ mod tests {
             cwd: Path::new("/work/demo"),
             in_copy,
             launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
@@ -156,6 +167,10 @@ mod tests {
         assert_eq!(spec.files[1].contents, "You are a worker.");
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/cf4-door.mjs"));
         assert!(spec.files[0].contents.contains("pi.sendUserMessage"));
+        // And where the same extension leaves what the agent said as its turn ended.
+        assert_eq!(spec.last_reply.as_deref(), Some(Path::new("/launch/w1/said.txt")));
+        assert!(spec.env.contains(&("CF4_LAST_REPLY".to_owned(), "/launch/w1/said.txt".to_owned())));
+        assert!(spec.files[0].contents.contains("process.env.CF4_LAST_REPLY"));
         assert_eq!(
             spec.door,
             DeliveryDoor::File {
@@ -196,6 +211,69 @@ mod tests {
         );
     }
 
+    /// The extension itself, run by Node with a stand-in for Pi: what it leaves of a run
+    /// that ended, for each way a run ends. Needs `node`, as the window's own tests do.
+    #[test]
+    fn the_extension_leaves_what_the_agent_said_whole_and_nothing_for_a_run_that_was_stopped() {
+        let Ok(node) = cf_process::Program::new("node").arg("--version").output() else {
+            eprintln!("node is not installed: the extension was not run");
+            return;
+        };
+        assert!(node.success());
+        let tmp = tempfile::tempdir().unwrap();
+        let extension = tmp.path().join("cf4-door.mjs");
+        std::fs::write(&extension, DOOR_EXTENSION).unwrap();
+        let said = tmp.path().join("said file.txt");
+        let script = r#"
+import { existsSync, readFileSync } from 'node:fs'
+const handlers = {}
+const pi = { on: (name, handler) => { handlers[name] = handler }, registerMcpServer() {}, sendUserMessage() {} }
+const { default: door, lastReplyOf } = await import(process.env.THE_EXTENSION)
+door(pi)
+const said = process.env.CF4_LAST_REPLY
+const left = () => (existsSync(said) ? readFileSync(said, 'utf8') : null)
+const text = (text) => ({ type: 'text', text })
+const out = []
+// A run that ended: the text of its last message, its thinking and tool calls left out.
+handlers.agent_end({ messages: [
+  { role: 'user', content: 'do it' },
+  { role: 'assistant', stopReason: 'toolUse', content: [text('Working on it.'), { type: 'toolCall', name: 'write' }] },
+  { role: 'toolResult', content: [text('ok')] },
+  { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: 'hm' }, text('I wrote hello.txt.'), text('It says hi.')] },
+] })
+out.push(left())
+// Stopped by the person, or failed: nothing is left, and what was there is gone.
+handlers.agent_end({ messages: [{ role: 'assistant', stopReason: 'aborted', content: [text('I was about to')] }] })
+out.push(left())
+handlers.agent_end({ messages: [{ role: 'assistant', stopReason: 'stop', content: [text('Again.')] }] })
+handlers.agent_end({ messages: [{ role: 'assistant', stopReason: 'error', content: [] }] })
+out.push(left())
+// A last message with no text; no message; no list at all: nothing, and no throw.
+handlers.agent_end({ messages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'toolCall', name: 'x' }] }] })
+handlers.agent_end({ messages: [] })
+handlers.agent_end({})
+handlers.agent_end(undefined)
+out.push(left())
+out.push(lastReplyOf([{ role: 'assistant', stopReason: 'stop', content: 'not a list' }]))
+out.push(existsSync(`${said}.partial`))
+console.log(JSON.stringify(out))
+"#;
+        let run = cf_process::Program::new("node")
+            .args(["--input-type=module", "-e", script])
+            .env("THE_EXTENSION", format!("file://{}", extension.display()))
+            .env("CF4_DOOR", tmp.path().join("door.txt"))
+            .env("CF4_LAST_REPLY", &said)
+            // The board's server is not this test's: the stand-in for Pi takes none.
+            .env("CF4_MCP", "")
+            .output()
+            .unwrap();
+        assert!(run.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            r#"["I wrote hello.txt.\nIt says hi.",null,null,null,null,false]"#
+        );
+    }
+
     #[test]
     fn the_boards_mcp_server_is_handed_to_the_extension_as_pi_reads_one() {
         let mcp = McpServer {
@@ -233,6 +311,7 @@ mod tests {
             cwd: Path::new("/work/demo"),
             in_copy: true,
             launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
             agent_env: &[],
             mcp: Some(&mcp),
             role_brief: "",

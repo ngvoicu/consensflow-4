@@ -166,6 +166,9 @@ impl Harness for Codex {
             // Starting, Codex reports idle, works for about a second, and reports idle again.
             status: StatusSource { settle_ms: 1500 },
             briefed: seat.mcp.is_some(),
+            // Codex runs a hook only once the person has said they trust it, or with its
+            // check for that switched off for the launch: neither is ConsensFlow's to do.
+            last_reply: None,
         }
     }
 }
@@ -198,6 +201,7 @@ mod tests {
             cwd: Path::new("/Users/me/.consensflow4/copies/demo/T-1"),
             in_copy,
             launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",

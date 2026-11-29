@@ -115,11 +115,37 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
     let changes = format!("What it changed so far: cf4 task diff {task}.");
     let ask_the_person = "cf4 say you \"<what you want of them>\"";
     match trouble {
-        Trouble::Silent => format!(
-            "Worker {worker} ended its turn on {task} without reporting a result or asking a \
-             question, after one reminder. {task} is still open: only its worker's own report \
-             marks it done. {changes} Write to it with: cf4 say {worker} \"<what to do>\"."
-        ),
+        Trouble::Silent { said_then, said_after } => {
+            let head = format!(
+                "Worker {worker} ended its turn on {task} without reporting a result or \
+                 asking a question, after one reminder."
+            );
+            let tail = format!(
+                "{task} is still open: only its worker's own report marks it done. {changes} \
+                 Write to it with: cf4 say {worker} \"<what to do>\"."
+            );
+            // The same words twice are said once.
+            let said_after = said_after.filter(|after| Some(*after) != *said_then);
+            let whose = "in its own words as its harness gave them (not a report, and not \
+                         the board's words)";
+            match (said_then, said_after) {
+                (None, None) => format!("{head} {tail}"),
+                (Some(then), None) => format!(
+                    "{head}\nWhat it said as its turn ended, {whose}:\n{}\n{tail}",
+                    quoted(then)
+                ),
+                (None, Some(after)) => format!(
+                    "{head}\nWhat it said after its reminder, {whose}:\n{}\n{tail}",
+                    quoted(after)
+                ),
+                (Some(then), Some(after)) => format!(
+                    "{head}\nWhat it said as its turn ended, {whose}:\n{}\nAfter its \
+                     reminder it said:\n{}\n{tail}",
+                    quoted(then),
+                    quoted(after)
+                ),
+            }
+        }
         Trouble::NotReached { why, gave_up } => {
             let what = if with.task_unread {
                 format!("{task} has not reached worker {worker}: {why}.")
@@ -165,6 +191,69 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             )
         }
     }
+}
+
+/// The most characters of what a worker said that are kept and passed on.
+pub const SAID_MOST: usize = 1000;
+
+/// What an agent said, as its harness handed it over, made fit to keep and to pass on in a
+/// note: with nothing in it that a terminal would act on (colours, titles, any control
+/// character but a new line), not longer than [`SAID_MOST`] characters and said to be cut
+/// when it was, and `None` when nothing is left.
+pub fn said_clean(text: &str) -> Option<String> {
+    let mut plain = String::with_capacity(text.len().min(4 * SAID_MOST));
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // An escape sequence goes whole: what follows the escape is part of it.
+            '\u{1b}' => match chars.next() {
+                // A control sequence: up to its final character.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // A string for the terminal (a title, a link): up to its end.
+                Some(']' | 'P' | '^' | '_') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' {
+                            chars.next_if_eq(&'\\');
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' => plain.push('\n'),
+            '\t' => plain.push(' '),
+            c if c.is_control() => {}
+            c => plain.push(c),
+        }
+    }
+    let plain = plain.trim();
+    if plain.is_empty() {
+        return None;
+    }
+    let all = plain.chars().count();
+    if all <= SAID_MOST {
+        return Some(plain.to_owned());
+    }
+    let kept: String = plain.chars().take(SAID_MOST).collect();
+    Some(format!("{}\n… (cut: {all} characters in all)", kept.trim_end()))
+}
+
+/// Words that are somebody's, set apart from the note they are in: each line marked, so
+/// that none of them stands as a line of the note's own.
+fn quoted(said: &str) -> String {
+    said.lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn nudge_body(task: &str) -> String {

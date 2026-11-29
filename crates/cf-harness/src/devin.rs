@@ -55,6 +55,7 @@ impl Harness for Devin {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
             briefed: false,
+            last_reply: None,
         }
     }
 }
@@ -73,6 +74,7 @@ mod tests {
             cwd: Path::new("/copies/demo/T-1"),
             in_copy,
             launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
             mcp: None,
             role_brief: "You are a worker.",
