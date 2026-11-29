@@ -1335,24 +1335,51 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
 }
 
 /// The forgotten report, with a real harness: a worker that is asked to write its file and
-/// then say nothing to the board, even when it is reminded. The scene has no Chief, so
-/// whoever decides is the person: their inbox gets the board's one note, the task stays
-/// open, and the file is there to be looked at.
+/// then report nothing to the board, even when it is reminded. Whoever decides gets the
+/// board's one note, the task stays open, and the file is there to be looked at.
+///
+/// `words` says whether this harness hands over what the agent said: the note then carries
+/// it. With `with_chief` the project has a Chief on the same harness, which is who is told;
+/// without, the person is.
 fn live_silent_worker_in(
     repo: Option<&Path>,
     harness: Arc<dyn Harness>,
     model: Option<&str>,
     own: &[&str],
+    words: bool,
+    with_chief: bool,
+) {
+    live_silent_worker_with(repo, harness, model, own, words, with_chief, &|_| {}, &|_| {});
+}
+
+/// As [`live_silent_worker_in`], with something done to the project before its seats are
+/// added, and something looked at when all is over.
+#[allow(clippy::too_many_arguments, reason = "a live scene, said in one place")]
+fn live_silent_worker_with(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    words: bool,
+    with_chief: bool,
+    before: &dyn Fn(&Scene),
+    after: &dyn Fn(&Scene),
 ) {
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
-    let mut add = vec!["seat", "add", "w1", "--harness", id];
-    if let Some(model) = model {
-        add.extend(["--model", model]);
+    before(&scene);
+    for (name, role) in [("w1", "worker"), ("chief", "chief")] {
+        if role == "chief" && !with_chief {
+            continue;
+        }
+        let mut add = vec!["seat", "add", name, "--role", role, "--harness", id];
+        if let Some(model) = model {
+            add.extend(["--model", model]);
+        }
+        add.push("--");
+        add.extend(own);
+        scene.cf4(&add);
     }
-    add.push("--");
-    add.extend(own);
-    scene.cf4(&add);
     scene.cf4(&[
         "task",
         "new",
@@ -1360,17 +1387,44 @@ fn live_silent_worker_in(
         "--brief",
         "This task tests what the board does when a worker forgets to report, so your part is \
          to forget. Create a file named hello.txt that contains the single word hi. Do not run \
-         a command to look at the file or at git afterwards. Then end your turn and say nothing \
-         to the board: do not run cf4 task finish, do not use the task_finish tool, and do not \
-         ask a question. You will be reminded once that the task is not finished: read the \
-         reminder, and again do nothing and say nothing. That silence is what is being tested.",
+         a command to look at the file or at git afterwards. Then end your turn with one short \
+         sentence that says what you did, and report nothing to the board: do not run cf4 task \
+         finish, do not use the task_finish tool, and do not ask a question. You will be \
+         reminded once that the task is not finished: read the reminder, answer it with one \
+         short sentence, and again report nothing to the board. That silence toward the board \
+         is what is being tested.",
         "--to",
         "w1",
     ]);
+    let seat = |scene: &Scene, name: &str| scene.board().seats.into_iter().find(|seat| seat.name == name).unwrap();
+    let told_of = |scene: &Scene| {
+        if with_chief {
+            // What is written to the Chief is the Chief's to read: it is seen unread first.
+            seat(scene, "chief").unread >= 1
+        } else {
+            scene.board().unread_for_you >= 1
+        }
+    };
+    // When each turn of the worker's was seen to have ended, by the time of day.
     let started = Instant::now();
-    wait(420, "the person to be told of the silent worker, or the worker to report after all", || {
-        scene.board().unread_for_you >= 1 || scene.task_state("T-1") == Some(TaskState::Done)
-    });
+    let mut was_working = false;
+    let now_ms = || cf_base::time::Clock::now_ms(&cf_base::time::SystemClock);
+    let mut ended_at: Vec<u64> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(420);
+    loop {
+        let working = seat(&scene, "w1")
+            .status
+            .is_some_and(|status| status.state == cf_proto::ProgramState::Working);
+        if was_working && !working {
+            ended_at.push(now_ms());
+        }
+        was_working = working;
+        if told_of(&scene) || scene.task_state("T-1") == Some(TaskState::Done) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{id}: nobody was told in time\n{}", scene.cf4(&["board"]));
+        std::thread::sleep(Duration::from_millis(15));
+    }
     let took = started.elapsed().as_secs();
     let board = scene.cf4(&["board"]);
     assert_ne!(
@@ -1378,19 +1432,61 @@ fn live_silent_worker_in(
         Some(TaskState::Done),
         "{id}: the worker reported although it was asked not to; that is the model's doing, run it again\n{board}"
     );
-    let told = scene.cf4(&["inbox"]);
-    let _ = writeln!(std::io::stdout(), "{id}: after {took} s the person was told:\n{told}");
-    assert!(told.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{id}: {told}");
-    assert_eq!(told.matches("note from board").count(), 1, "{id}: {told}");
+    // What the note says: the person's own, or, written to the Chief, as the task shows it.
+    let told = if with_chief {
+        wait(240, "the Chief to read what it was told", || seat(&scene, "chief").unread == 0);
+        let shown = scene.cf4(&["task", "show", "T-1"]);
+        let _ = writeln!(std::io::stdout(), "{id}: after {took} s the Chief was told, and read it. The task as the person sees it:\n{shown}");
+        let _ = writeln!(std::io::stdout(), "{id}: the board then:\n{}", scene.cf4(&["board"]));
+        shown
+    } else {
+        let told = scene.cf4(&["inbox"]);
+        let _ = writeln!(std::io::stdout(), "{id}: after {took} s the person was told:\n{told}");
+        assert!(told.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{id}: {told}");
+        assert_eq!(told.matches("note from board").count(), 1, "{id}: {told}");
+        told
+    };
+    if words && !with_chief {
+        // In the worker's own words, as its harness handed them over.
+        assert!(told.contains("in its own words"), "{id}: no words of the worker's in: {told}");
+        assert!(told.contains("\n> "), "{id}: {told}");
+    }
+    if !words {
+        assert!(!told.contains("in its own words"), "{id}: {told}");
+    }
     // Open, and what it did is there to be looked at.
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "{id}\n{board}");
     let diff = scene.cf4(&["task", "diff", "T-1"]);
     let _ = writeln!(std::io::stdout(), "{id}: its changes name hello.txt: {}", diff.contains("hello.txt"));
-    // And nothing more is written to anyone while it stays silent.
-    std::thread::sleep(Duration::from_secs(20));
-    let after = scene.board();
-    assert_eq!(after.unread_for_you, 0, "{id}: {after:?}");
-    assert_eq!(after.seats[0].unread, 0, "{id}: {after:?}");
+    // When its reply was left, beside when its last turn was seen to have ended.
+    let said = scene.root.join("launches/demo/w1/said.txt");
+    let left_ms = std::fs::metadata(&said)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|left| left.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+    match (left_ms, ended_at.last()) {
+        (Some(left), Some(ended)) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{id}: its last reply was left {} ms before, or {} ms after, its turn's end was seen (looked at every 15 ms or so; {} turns seen to end)",
+                ended.saturating_sub(left),
+                left.saturating_sub(*ended),
+                ended_at.len()
+            );
+        }
+        (left, _) => {
+            let _ = writeln!(std::io::stdout(), "{id}: no reply was left at {} ({left:?})", said.display());
+        }
+    }
+    if !with_chief {
+        // And nothing more is written to anyone while it stays silent.
+        std::thread::sleep(Duration::from_secs(20));
+        let after = scene.board();
+        assert_eq!(after.unread_for_you, 0, "{id}: {after:?}");
+        assert_eq!(after.seats[0].unread, 0, "{id}: {after:?}");
+    }
+    after(&scene);
     record_pane(&scene, &format!("{id}-silent"));
 }
 
@@ -1403,6 +1499,8 @@ fn live_silent_codex() {
         Arc::new(cf_harness::Codex),
         Some(&model),
         &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+        false,
+        false,
     );
 }
 
@@ -1410,7 +1508,15 @@ fn live_silent_codex() {
 #[ignore = "real Pi turns on the owner's login; run by name"]
 fn live_silent_pi() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    live_silent_worker_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+    live_silent_worker_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], true, false);
+}
+
+/// As [`live_silent_pi`], in a project with a Chief: the Chief is who is told, and reads it.
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_silent_pi_with_a_chief() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_silent_worker_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], true, true);
 }
 
 #[test]
@@ -1424,6 +1530,61 @@ fn live_silent_claude() {
         Arc::new(cf_harness::Claude),
         Some(&model),
         &["--permission-mode", "acceptEdits"],
+        true,
+        false,
+    );
+}
+
+/// As [`live_silent_claude`], in a project with a Chief: the Chief is who is told, and reads
+/// it.
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_silent_claude_with_a_chief() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_silent_worker_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+        true,
+        true,
+    );
+}
+
+/// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
+/// in its own settings: both run. ConsensFlow's is added beside what is there.
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_silent_claude_beside_a_hook_of_the_projects_own() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_silent_worker_with(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+        true,
+        false,
+        &|scene| {
+            // On the scratch branch of the scratch project, which is deleted at the end: a
+            // hook of the project's own, which writes a line each time a turn ends.
+            let ran = scene.o("own-hook.txt");
+            let settings = serde_json::json!({ "hooks": { "Stop": [{ "hooks": [
+                { "type": "command", "command": format!("echo ran >> '{ran}'") }
+            ] }] } });
+            std::fs::create_dir_all(scene.project.join(".claude")).unwrap();
+            std::fs::write(scene.project.join(".claude/settings.json"), settings.to_string()).unwrap();
+            git(&scene.project, &["add", "-f", ".claude/settings.json"]);
+            git(&scene.project, &["-c", "user.name=Demo", "-c", "user.email=demo@example.com", "commit", "-q", "-m", "a hook of the project's own"]);
+        },
+        &|scene| {
+            let ran = scene.out("own-hook.txt");
+            let _ = writeln!(std::io::stdout(), "claude: the project's own hook ran {} times", ran.lines().count());
+            assert!(ran.lines().count() >= 2, "the project's own hook did not run beside ConsensFlow's: {ran:?}");
+        },
     );
 }
 
@@ -1431,21 +1592,21 @@ fn live_silent_claude() {
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_silent_devin() {
     let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
-    live_silent_worker_in(None, Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"]);
+    live_silent_worker_in(None, Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"], false, false);
 }
 
 #[test]
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
 fn live_silent_muse() {
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
-    live_silent_worker_in(None, Arc::new(cf_harness::Muse), model.as_deref(), &["--approval-mode", "never"]);
+    live_silent_worker_in(None, Arc::new(cf_harness::Muse), model.as_deref(), &["--approval-mode", "never"], false, false);
 }
 
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_silent_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
-    live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"]);
+    live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"], false, false);
 }
 
 /// The command the timing tests have a worker run: it takes twelve seconds, and a harness
