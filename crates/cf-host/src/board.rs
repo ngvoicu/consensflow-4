@@ -522,9 +522,10 @@ impl BoardRuntime {
         )))
     }
 
-    /// A folder that can be a project: a folder, and a git repository with a commit. It is
-    /// written from the top, or from the person's home (`~`): a folder named any other way
-    /// would be looked for in the place this host happens to run in.
+    /// A folder that can be a project: a folder, and a git repository with a commit, of
+    /// which it is the top folder. It is written from the top, or from the person's home
+    /// (`~`): a folder named any other way would be looked for in the place this host
+    /// happens to run in.
     fn project_folder(&self, dir: &str) -> Result<String, BoardError> {
         let home = self.cfg.env.path("HOME");
         let dir = cf_base::paths::from_home(dir, home.as_deref())
@@ -544,6 +545,14 @@ impl BoardRuntime {
                 "{dir} is not a git repository with a commit; each task gets a copy made by git"
             ))
         })?;
+        // A copy is all of the repository, and what is lent, shown and merged is named from
+        // its top: a folder inside one is no project. Said with where the top is.
+        if let Ok(Some(top)) = cf_worktrees::git::below_the_top(Path::new(&dir)) {
+            return Err(refused(format!(
+                "{dir} is inside a git repository whose top folder is {top}; a project is the \
+                 top folder of its git repository: each task gets a copy of all of it. Add {top}"
+            )));
+        }
         Ok(dir)
     }
 

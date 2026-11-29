@@ -24,6 +24,10 @@ pub enum WorktreeError {
     /// submodule: git would record a link to it, and none of its files.
     #[error("its work holds a git repository of its own ({}): git would record only a link to it, and none of its files", .0.join(", "))]
     EmbeddedRepository(Vec<String>),
+    /// The project's folder is inside its git repository and is not the top of it. A copy
+    /// is all of the repository: what is lent, shown and merged is named from its top.
+    #[error("its folder is inside a git repository whose top folder is {0}; a project is the top folder of its git repository")]
+    NotTheTop(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -346,21 +350,49 @@ pub fn text_shown(bytes: &[u8]) -> String {
     }
 }
 
-/// What git is in the middle of in a checkout, when it is: a merge, a pick, a revert or a
-/// rebase that was begun and neither finished nor given up, or files left in conflict. A
-/// commit made then would finish it, or would hold the conflict's marks.
+/// What git is in the middle of in a checkout, when it is: a merge, a pick, a revert, a
+/// rebase or a mailbox of patches that was begun and neither finished nor given up, or
+/// files left in conflict. A commit made then would finish it, or would hold the
+/// conflict's marks; and what is still to do of it would be left out of the work.
+///
+/// Told apart as git's own `status` tells them: a mailbox and a rebase keep their state in
+/// one folder, with a file that says which; a series of picks or reverts of which one was
+/// settled and committed has no head of its own left, and still has its list of what is
+/// to do.
 pub fn half_done(checkout_dir: &Path) -> Result<Option<&'static str>, WorktreeError> {
     let own = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"])?;
     let own = Path::new(own.trim());
+    if own.join("rebase-apply").exists() {
+        return Ok(Some(if own.join("rebase-apply").join("applying").exists() {
+            "applying a mailbox of patches (git am)"
+        } else {
+            "a rebase"
+        }));
+    }
+    if own.join("rebase-merge").exists() {
+        return Ok(Some("a rebase"));
+    }
+    // Asked of git, not looked for as files: with refs kept in tables these are no files.
     for (name, what) in [
         ("MERGE_HEAD", "a merge"),
         ("CHERRY_PICK_HEAD", "a cherry-pick"),
         ("REVERT_HEAD", "a revert"),
-        ("rebase-merge", "a rebase"),
-        ("rebase-apply", "a rebase"),
     ] {
-        if own.join(name).exists() {
+        if run_git_text(checkout_dir, &["rev-parse", "-q", "--verify", name]).is_ok() {
             return Ok(Some(what));
+        }
+    }
+    // What is still to do of a series: its first line says which kind.
+    if let Ok(todo) = std::fs::read_to_string(own.join("sequencer").join("todo")) {
+        let next = todo
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .and_then(|line| line.split_whitespace().next());
+        match next {
+            Some("pick" | "p") => return Ok(Some("a cherry-pick of several commits")),
+            Some("revert" | "r") => return Ok(Some("a revert of several commits")),
+            _ => {}
         }
     }
     if !run_git(checkout_dir, &["ls-files", "--unmerged"])?.is_empty() {
@@ -369,12 +401,89 @@ pub fn half_done(checkout_dir: &Path) -> Result<Option<&'static str>, WorktreeEr
     Ok(None)
 }
 
+/// Where the top of the repository is, when `dir` is inside one and is not its top;
+/// `None` when it is the top.
+pub fn below_the_top(dir: &Path) -> Result<Option<String>, WorktreeError> {
+    // Git's own word of where `dir` is in its repository: nothing, at the top.
+    if run_git_text(dir, &["rev-parse", "--show-prefix"])?.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(run_git_text(dir, &["rev-parse", "--show-toplevel"])?.trim().to_owned()))
+}
+
+/// The paths under `names` (files, or folders with what is under them) that differ between
+/// two trees: there in one and not in the other, or other in each.
+pub fn differing_under(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    names: &[String],
+) -> Result<Vec<String>, WorktreeError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let named: Vec<String> = names
+        .iter()
+        .map(|name| format!(":(top,literal){}", name.trim_end_matches('/')))
+        .collect();
+    let mut args = vec![
+        "diff-tree",
+        "-r",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-relative",
+        "--ignore-submodules=none",
+        from,
+        to,
+        "--",
+    ];
+    args.extend(named.iter().map(String::as_str));
+    let raw = run_git(dir, &args)?;
+    Ok(raw
+        .split(|&b| b == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
+/// A tree as `tree` (a tree, or a commit's) with `paths` taken out of it. Made in an index
+/// of its own, which is removed again: no checkout's index, files or commits are touched.
+pub fn tree_without(dir: &Path, tree: &str, paths: &[String]) -> Result<String, WorktreeError> {
+    let own_index = run_git_text(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let beside = Path::new(&own_index).with_file_name(format!(
+        "cf4-shown-index-{}-{}",
+        std::process::id(),
+        NEXT_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let step = |args: &[&str]| -> Result<String, WorktreeError> {
+        let out = git_with_index(dir, &beside, args)?;
+        if out.success() {
+            Ok(said(&out.stdout))
+        } else {
+            Err(WorktreeError::Git {
+                cmd: format!("git {} (in an index of its own)", args[0]),
+                stderr: said(&out.stderr),
+            })
+        }
+    };
+    let made = step(&["read-tree", tree]).and_then(|_| {
+        let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        step(&args)?;
+        step(&["write-tree"])
+    });
+    let _ = std::fs::remove_file(&beside);
+    let _ = std::fs::remove_file(beside.with_extension("lock"));
+    made
+}
+
 /// Of `names` (files, or folders with what is under them), the files a tree holds.
 pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>, WorktreeError> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let mut args = vec!["ls-tree", "-r", "--name-only", "-z", tree, "--"];
+    let mut args = vec!["ls-tree", "-r", "--name-only", "-z", "--full-tree", tree, "--"];
     args.extend(names.iter().map(String::as_str));
     let raw = run_git(dir, &args)?;
     Ok(raw
@@ -394,7 +503,7 @@ pub fn sizes_in(
     if paths.is_empty() {
         return Ok(sizes);
     }
-    let mut args = vec!["ls-tree", "-r", "-l", "-z", tree, "--"];
+    let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", tree, "--"];
     args.extend(paths.iter().copied());
     let raw = run_git(dir, &args)?;
     // "<mode> blob <id> <size>\t<path>", each ended by a NUL.
@@ -634,43 +743,62 @@ pub fn merge_tree_dry_run(
     base_oid: &str,
     branch_oid: &str,
 ) -> Result<MergeDryRun, WorktreeError> {
-    // With `-z` git ends the merged tree's id, and each name after it, with a NUL. A merge
-    // driver of the project's may write lines of its own before git's answer, an object's
-    // id among them: none of that is NUL-ended, so the id is what stands right before the
-    // first NUL, as long as an id is, and is checked to be a tree.
+    // A merge driver of the project's runs inside this command and writes where git
+    // writes: whatever it likes, an object's id and a NUL among it. It runs before git
+    // gives its answer, so git's answer is what stands last, and nothing before it is
+    // taken for it.
+    //
+    // With `-z`, a merge that is clean ends in the merged tree's id and one NUL, and
+    // nothing after. One that conflicts goes on after the id: the names where it
+    // conflicts, each NUL-ended, an empty one, and git's own words.
     let out = git(
         repo_dir,
         &["merge-tree", "--write-tree", "--name-only", "-z", base_oid, branch_oid],
     )?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    let (head, rest) = stdout.split_once('\0').unwrap_or((stdout.as_str(), ""));
-    let tree_oid = head
-        .len()
-        .checked_sub(base_oid.len())
-        .and_then(|at| head.get(at..))
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        .filter(|id| {
-            run_git_text(repo_dir, &["cat-file", "-t", id]).is_ok_and(|kind| kind == "tree")
-        })
-        .map(str::to_owned);
-    match (out.code, tree_oid) {
-        (Some(0), Some(tree_oid)) => Ok(MergeDryRun::Clean { tree_oid }),
-        (Some(1), Some(_)) => {
-            // The names where it conflicts, each NUL-ended, up to an empty one.
-            let paths = rest
-                .split('\0')
-                .take_while(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect();
+    // The id a run of bytes ends in, when it ends in one and that is a tree.
+    let tree_at_the_end_of = |bytes: &[u8]| -> Option<String> {
+        let id = bytes.len().checked_sub(base_oid.len()).map(|at| &bytes[at..])?;
+        let id = std::str::from_utf8(id).ok()?;
+        (!id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && run_git_text(repo_dir, &["cat-file", "-t", id]).is_ok_and(|kind| kind == "tree"))
+        .then(|| id.to_owned())
+    };
+    let failed = || WorktreeError::Git {
+        cmd: format!("git merge-tree --write-tree {base_oid} {branch_oid}"),
+        stderr: said(&out.stderr),
+    };
+    match out.code {
+        Some(0) => out
+            .stdout
+            .strip_suffix(b"\0")
+            .and_then(tree_at_the_end_of)
+            .map(|tree_oid| MergeDryRun::Clean { tree_oid })
+            .ok_or_else(failed),
+        Some(1) => {
+            let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
+            // Git's id is the last thing there that ends in a tree's id; the names follow.
+            let mut paths: Vec<String> = fields
+                .iter()
+                .rposition(|field| tree_at_the_end_of(field).is_some())
+                .map(|at| {
+                    fields[at + 1..]
+                        .iter()
+                        .take_while(|name| !name.is_empty())
+                        .map(|name| String::from_utf8_lossy(name).into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // A conflict is one whatever could be read of where: it is never shown as none.
+            if paths.is_empty() {
+                paths.push("(git did not say in which files)".to_owned());
+            }
             Ok(MergeDryRun::Conflict {
                 paths,
-                details: stdout.replace('\0', "\n").trim().to_owned(),
+                details: String::from_utf8_lossy(&out.stdout).replace('\0', "\n").trim().to_owned(),
             })
         }
-        _ => Err(WorktreeError::Git {
-            cmd: format!("git merge-tree --write-tree {base_oid} {branch_oid}"),
-            stderr: said(&out.stderr),
-        }),
+        _ => Err(failed()),
     }
 }
 

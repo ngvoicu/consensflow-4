@@ -3228,6 +3228,22 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     }
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
 
+    // A folder inside a git repository is no project: a copy is all of the repository, and
+    // what is lent, shown and merged is named from its top. Said with where the top is.
+    let below = scene.project.join("docs");
+    std::fs::create_dir_all(&below).unwrap();
+    for refused in [
+        start(&below.to_string_lossy()),
+        asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None }),
+    ] {
+        let HostResponse::Error { message, .. } = refused else { panic!("{refused:?}") };
+        assert!(
+            message.contains("top folder of its git repository") && message.contains(&*scene.project.to_string_lossy()),
+            "{message}"
+        );
+    }
+    assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
+
     // `~` is the person's home folder, as it is everywhere: one slash after it or two.
     // With two, what follows was taken from the top of the disk.
     let home = scene.root.join("home");
