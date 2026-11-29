@@ -200,8 +200,11 @@ pub fn changes_between(dir: &Path, base: &str, tree: &str) -> Result<Vec<TreeCha
         dir,
         // And all of the repository, named from its top, wherever the project's folder
         // is in it and whatever `diff.relative` says: the merge is of all of it.
+        // Asked of git's own tree-comparing command, which is made to be read by programs
+        // and goes by none of the person's settings for how changes are shown to them.
         &[
-            "diff",
+            "diff-tree",
+            "-r",
             "--raw",
             "-z",
             "-M",
@@ -248,9 +251,13 @@ pub fn patch_between(
         .map(|path| format!(":(exclude,top,literal){path}"))
         .collect();
     let attributes = format!("--attr-source={tree}");
+    // Git's own tree-comparing command again, for the same reason: the patch is the same
+    // whatever the person has set for how changes are shown to them.
     let mut args = vec![
         attributes.as_str(),
-        "diff",
+        "diff-tree",
+        "-r",
+        "-p",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
