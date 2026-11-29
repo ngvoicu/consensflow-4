@@ -203,7 +203,19 @@ impl Line {
                      that holds {name} goes in quotes, or after --: cf4 {written} -- <text>"
                 ));
             }
+            // A switch takes no value. One written with one is most likely the beginning of
+            // a quoted text (`'--help=warnings now lists …'`): it is not run as the switch,
+            // and how to write it as text is said.
+            let no_value = |switch: &str| {
+                format!(
+                    "{switch} takes no value. If {word:?} is text, put it after --: cf4 \
+                     {written} -- <text>"
+                )
+            };
             if name == "--help" {
+                if joined.is_some() {
+                    return Err(no_value("--help"));
+                }
                 line.help = true;
                 continue;
             }
@@ -222,7 +234,7 @@ impl Line {
                 option
             } else if let Some(switch) = among(EVERYWHERE_SWITCHES).or(among(shape.switches)) {
                 if joined.is_some() {
-                    return Err(format!("{switch} takes no value"));
+                    return Err(no_value(switch));
                 }
                 if line.switches.contains(&switch) {
                     return Err(format!("{switch} is given twice"));
@@ -761,6 +773,20 @@ mod tests {
         ] {
             assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
         }
+        // A text in quotes that begins like the switch is not the switch: taken for it, the
+        // report printed help, and its task stayed open with nothing said.
+        for line in [
+            &["task", "finish", "--help=warnings now lists the new diagnostic"][..],
+            &["say", "w1", "--help=is broken"],
+            &["task", "finish", "--json=true is now supported"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("takes no value") && why.contains("after --"), "{line:?}: {why}");
+        }
+        assert_eq!(
+            call(&["task", "finish", "--", "--help=warnings now lists the new diagnostic"]),
+            BoardCall::TaskFinish { task_id: None, result: "--help=warnings now lists the new diagnostic".to_owned() }
+        );
         // A word of the text that is `-h` is a word.
         assert_eq!(
             call(&["say", "w1", "-h", "prints", "help"]),
