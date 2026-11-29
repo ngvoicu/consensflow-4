@@ -116,4 +116,29 @@ describe("the window's connection to the host", () => {
     await settle(40);
     expect(begun).toBe(3);
   });
+
+  it("is not connected to a host that went before its hello was answered", async () => {
+    // The shell begins handing on what the host says before it answers the hello: a host
+    // that ends in that moment is said to be gone first, and the hello's answer comes after.
+    let begun = 0;
+    const calls: ShellCalls = {
+      async connect(onMessage) {
+        begun += 1;
+        if (begun === 1) {
+          onMessage({ kind: "gone" });
+        }
+        return hello;
+      },
+      async request() {
+        return { kind: "pong" };
+      },
+    };
+    const link = new ShellLink(calls, 20);
+    await settle();
+    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped" });
+    // The try it had begun for that goes on, and connects.
+    await settle(60);
+    expect(link.state()).toMatchObject({ kind: "connected", since: 1 });
+    expect(begun).toBe(2);
+  });
 });

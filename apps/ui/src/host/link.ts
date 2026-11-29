@@ -72,17 +72,22 @@ export class ShellLink implements Link {
     // connection this link is on: said again, or by an older one, it starts no second try.
     this.tries += 1;
     const mine = this.tries;
-    let gone = false;
+    const connection = { gone: false };
     try {
       const hello = await this.shell.connect((message) => {
         if (message.kind === "gone") {
-          if (gone || mine !== this.tries) {
+          if (connection.gone || mine !== this.tries) {
             return;
           }
-          gone = true;
+          connection.gone = true;
         }
         this.heard(message);
       });
+      // The shell hands on what the host says before it answers the hello: a host that went
+      // in that moment was said to be gone first, and the next try is under way already.
+      if (connection.gone) {
+        return;
+      }
       this.since += 1;
       this.set({
         kind: "connected",
