@@ -371,7 +371,7 @@ impl BoardRuntime {
             }
             Some(project) => self
                 .worktrees(project)
-                .is_merged(Path::new(&project.dir), &mark.commit, &mark.branch)
+                .is_merged(&self.destination_of(project, mark.task_id), &mark.commit, &mark.branch)
                 .map_err(|e| e.to_string()),
         };
         // The accept removes the copy before it writes the task down: when the merge was
@@ -382,7 +382,7 @@ impl BoardRuntime {
             (Ok(true), Some(project), Ok(Some(copy))) if !Path::new(&copy.path).exists() => {
                 let gone = self
                     .worktrees(project)
-                    .remove_copy(Path::new(&project.dir), &copy)
+                    .remove_copy(&self.destination_of(project, mark.task_id), &copy)
                     .is_ok_and(|removed| removed.copy_is_gone());
                 // A removal that was itself cut short: the folder went, and git keeps
                 // something for the copy still. Kept, and said as that.
@@ -542,6 +542,17 @@ impl BoardRuntime {
         self.seats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The checkout a task's work begins from and is merged into: where its copy is made
+    /// from, what a look at it is compared with, and where an accept puts it.
+    ///
+    /// The one place that says so. Today it is the project's own folder, for every task.
+    /// With features (the `leads` spec), a task's is its feature's worktree, and only a
+    /// feature's is the project's folder: a task that is done, or merged into its feature,
+    /// has not landed on the project's branch by that.
+    fn destination_of(&self, project: &Project, _task_id: i64) -> PathBuf {
+        PathBuf::from(&project.dir)
     }
 
     fn worktrees(&self, project: &Project) -> WorktreeManager {
@@ -935,7 +946,8 @@ impl BoardRuntime {
                 let (task, copy) =
                     board.may_remove_copy(caller, project, Self::task_id(&task_id)?)?;
                 let worktrees = self.worktrees(project);
-                let project_dir = Path::new(&project.dir);
+                let destination = self.destination_of(project, task.id);
+                let project_dir = destination.as_path();
                 let outcome = if anyway {
                     worktrees.remove_copy_anyway(project_dir, &copy)
                 } else {
@@ -1026,7 +1038,7 @@ impl BoardRuntime {
                 // so the picture is of what an accept would do to the project.
                 let (look, diff) = self
                     .worktrees(project)
-                    .look(Path::new(&project.dir), &copy)
+                    .look(&self.destination_of(project, id), &copy)
                     .map_err(refused)?;
                 // The name is written down for whoever looks: accept merges the work they
                 // were shown, and no other. A caller that keeps the name itself (the
@@ -1174,15 +1186,16 @@ impl BoardRuntime {
         let (task, seat) = self.board.may_assign(caller, project, task_id, seat)?;
         let label = cf_proto::board::task_label(task.id);
         let worktrees = self.worktrees(project);
+        let destination = self.destination_of(project, task.id);
         let copy = worktrees
-            .create_copy(Path::new(&project.dir), &project.slug, &label, None)
+            .create_copy(&destination, &project.slug, &label, None)
             .map_err(|e| refused(format!("the copy for {label} could not be made: {e}")))?;
         self.board
             .assigned(caller, &task, &seat, &copy)
             .inspect_err(|_| {
                 // The copy was made for a task that was then not given: it goes again, so
                 // that its branch does not stand in the way of the next try.
-                worktrees.discard_new_copy(Path::new(&project.dir), &copy);
+                worktrees.discard_new_copy(&destination, &copy);
             })
     }
 
@@ -1246,7 +1259,7 @@ impl BoardRuntime {
             ))
         };
         let now = worktrees
-            .look_name(Path::new(&project.dir), &copy)
+            .look_name(&self.destination_of(project, task.id), &copy)
             .map_err(refused)?
             .name;
         let shown = match named {
@@ -1295,7 +1308,7 @@ impl BoardRuntime {
                 })
         };
         let outcome = worktrees.accept_copy_marked(
-            Path::new(&project.dir),
+            &self.destination_of(project, task.id),
             &copy,
             &task.title,
             Some(&shown),
@@ -1345,7 +1358,7 @@ impl BoardRuntime {
         let ended = task.assignee.is_none_or(|seat_id| self.end_pane(seat_id));
         let removed = if ended {
             worktrees
-                .remove_copy(Path::new(&project.dir), &copy)
+                .remove_copy(&self.destination_of(project, task.id), &copy)
                 .unwrap_or_else(|e| cf_proto::RemoveOutcome::Kept {
                     explanation: e.to_string(),
                     blocking_paths: Vec::new(),
@@ -1824,7 +1837,8 @@ impl BoardRuntime {
             .map_err(|e| e.to_string())?
             .ok_or("its task has no copy")?;
         let worktrees = self.worktrees(project);
-        let project_dir = Path::new(&project.dir);
+        let destination = self.destination_of(project, task.id);
+        let project_dir = destination.as_path();
         worktrees
             .remake_folder(project_dir, &copy)
             .map_err(|e| format!("its copy could not be made again: {e}"))?;
