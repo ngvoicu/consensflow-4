@@ -2327,6 +2327,61 @@ fn an_assignment_its_worker_never_reads_is_told_of_to_the_chief_once() {
 }
 
 #[test]
+fn a_worker_that_never_reads_its_reminder_is_told_of_once_and_not_as_unreached() {
+    let scene = Scene::new(Door::TypedLine);
+    let chief_read = a_chief_that_gives_one_task(&scene);
+    // It reads its task, writes the file, and ends its turn without a word. Its reminder
+    // is typed to it, and typed again, and it never reads.
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo hi > hello.txt", "true", "true", "true"],
+    );
+    scene.cf4(&["say", "chief", "Get hi written."]);
+
+    wait(30, "the Chief to be told its worker does not read", || notes_from_the_board(&chief_read()) >= 1);
+    let read = chief_read();
+    assert!(
+        read.contains("Worker w1, in the middle of T-1, has not read what was last written to it: it was told twice and has not read"),
+        "{read}"
+    );
+    // The task did reach it, and what it did is offered to be looked at.
+    assert!(!read.contains("has not reached"), "{read}");
+    assert!(read.contains("cf4 task diff T-1"), "{read}");
+    assert!(scene.cf4(&["task", "diff", "T-1"]).contains("hello.txt"));
+
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(notes_from_the_board(&chief_read()), 1, "{}", chief_read());
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+    assert_eq!(seat_shown(&scene, "w1").unread, 1, "its reminder, unread still");
+}
+
+#[test]
+fn a_worker_that_cannot_be_started_is_told_of_once_with_how_to_start_it() {
+    // Its harness ends as it starts, each time: not installed properly, or not signed in.
+    // No Chief here, so the person decides, and is told what the person can do.
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Dies,
+        briefed: true,
+    });
+    scene.seat("w1", "worker", &[]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    wait(20, "the person to be told the task did not reach its worker", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("T-1 has not reached worker w1: its harness ended at start 2 times in a row"), "{told}");
+    assert!(told.contains("Start it with: cf4 seat start w1"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+
+    // The person tries, as they were told to, and it ends again: they know, and are not
+    // written to a second time.
+    let _ = scene.cf4_raw(&["seat", "start", "w1"]);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(scene.board().unread_for_you, 0);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+}
+
+#[test]
 fn a_result_or_a_question_reaches_the_chief_with_nothing_added() {
     for (step, expected) in [
         ("cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'", "T-1 is done: hello.txt says hi"),

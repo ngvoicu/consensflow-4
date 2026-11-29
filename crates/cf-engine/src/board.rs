@@ -12,6 +12,7 @@ use cf_proto::{
 };
 use thiserror::Error;
 
+use crate::delivery::GaveUp;
 use crate::text;
 
 #[derive(Debug, Error)]
@@ -67,8 +68,9 @@ pub struct Board {
 pub enum Trouble<'a> {
     /// Its turn ended, after its one reminder, with no result reported and no question.
     Silent,
-    /// What was written to it did not reach it, and the board has stopped trying; why.
-    NotReached(&'a str),
+    /// What was written to it did not get to it, and the board has stopped trying: what the
+    /// board saw, and how it gave up, which says what would get it going again.
+    NotReached { why: &'a str, gave_up: GaveUp },
     /// Its terminal ended while the task was under way, with nothing waiting that would
     /// start it.
     TerminalEnded,
@@ -519,6 +521,14 @@ impl Board {
                     if task.assignee == Some(seat.id) && task.state == from_state {
                         self.ledger.task_set_state(task.id, TaskState::Working, now)?;
                     }
+                }
+            }
+            // What the Chief or the person wrote has got to it now: whatever was told of
+            // it before (that nothing got to it, say) is over, and what it does from here
+            // is told of anew. Reading the board's own lines changes nothing.
+            if messages.iter().any(|message| message.from != Party::Board) {
+                if let Some(task) = self.ledger.open_task_of(seat.id)? {
+                    self.ledger.task_set_told(task.id, false)?;
                 }
             }
         }
@@ -1008,7 +1018,13 @@ impl Board {
                 from: Party::Board,
                 task_id: Some(task.id),
                 kind: MessageKind::Note,
-                body: &text::trouble_body(&task_label(task.id), &seat.name, trouble, to == Party::Person),
+                body: &text::trouble_body(&text::TroubleWith {
+                    task: &task_label(task.id),
+                    worker: &seat.name,
+                    // Given and not yet read by its worker: the task itself did not arrive.
+                    task_unread: task.state == TaskState::Queued,
+                    for_the_person: to == Party::Person,
+                }, trouble),
                 reply_to: None,
             },
             self.now(),
@@ -1655,28 +1671,115 @@ mod tests {
         assert!(!demo.board.turn_ended(worker).unwrap());
     }
 
+    const NOT_READ: Trouble<'static> = Trouble::NotReached {
+        why: "it was told twice and has not read",
+        gave_up: GaveUp::NotRead,
+    };
+
     #[test]
     fn a_task_that_did_not_reach_its_worker_is_told_of_once_with_what_went_wrong() {
         let demo = demo();
         let task = given(&demo);
         let worker = seat_of(&demo.worker).id;
-        let why = "it was told twice and has not read";
-        assert!(demo.board.tell_of(worker, &Trouble::NotReached(why)).unwrap());
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].task_id, Some(task.id));
-        for part in ["T-1 has not reached worker w1", why, "cf4 say w1 ", "cf4 say you "] {
+        for part in [
+            "T-1 has not reached worker w1: it was told twice and has not read",
+            "cf4 say w1 ",
+            "cf4 say you ",
+        ] {
             assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
         }
-        // What only the person may run is not offered to the Chief.
-        assert!(!told[0].body.contains("cf4 screen") && !told[0].body.contains("cf4 seat start"));
+        // What only the person may run is not offered to the Chief. Nothing was changed
+        // by a worker that has not read: no changes are offered either.
+        for not in ["cf4 screen", "cf4 seat start", "cf4 task diff"] {
+            assert!(!told[0].body.contains(not), "{not:?} is in: {}", told[0].body);
+        }
 
         // Looked at again and again while it stays so: once is enough. Unread, it is not
         // reminded either.
-        assert!(!demo.board.tell_of(worker, &Trouble::NotReached(why)).unwrap());
+        assert!(!demo.board.tell_of(worker, &NOT_READ).unwrap());
         assert!(!demo.board.turn_ended(worker).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Queued);
+    }
+
+    #[test]
+    fn what_would_get_an_unreached_worker_going_is_said_as_it_is() {
+        // Told and not read: a newer line is told to it. Told and no turn begun, or its
+        // door stuck: nothing more is told until the person has had a hand in its terminal.
+        // Not started: the person starts it. The Chief is never offered what it cannot do.
+        for (gave_up, to_chief, not_to_chief) in [
+            (GaveUp::NotRead, "cf4 say w1 ", "until the person"),
+            (GaveUp::Stuck, "until the person has had a hand in its terminal", "cf4 say w1 "),
+            (GaveUp::NotStarted, "Only the person can start it", "cf4 say w1 "),
+        ] {
+            let demo = demo();
+            given(&demo);
+            let worker = seat_of(&demo.worker).id;
+            assert!(demo.board.tell_of(worker, &Trouble::NotReached { why: "what the board saw", gave_up }).unwrap());
+            let told = read(&demo, &demo.chief);
+            let body = &told[0].body;
+            assert!(body.contains("T-1 has not reached worker w1: what the board saw"), "{gave_up:?}: {body}");
+            assert!(body.contains(to_chief), "{gave_up:?}: {body}");
+            assert!(!body.contains(not_to_chief), "{gave_up:?}: {body}");
+            assert!(body.contains("cf4 say you "), "{gave_up:?}: {body}");
+            assert!(!body.contains("cf4 screen") && !body.contains("cf4 seat start"), "{gave_up:?}: {body}");
+        }
+    }
+
+    #[test]
+    fn a_worker_that_does_not_read_in_the_middle_of_its_task_is_not_said_to_be_unreached() {
+        // It read its task, worked, ended its turn silent, and never reads its reminder.
+        let demo = demo();
+        let task = given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1);
+        for part in [
+            "Worker w1, in the middle of T-1, has not read what was last written to it: \
+             it was told twice and has not read",
+            // The task did reach it, and it may have changed something.
+            "cf4 task diff T-1",
+            "cf4 say w1 ",
+        ] {
+            assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
+        }
+        assert!(!told[0].body.contains("has not reached"), "{}", told[0].body);
+
+        // It reads the reminder at last, a line of the board's own, and is silent: the
+        // Chief knows of this task already and is written nothing more.
+        assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
+        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(read(&demo, &demo.chief).is_empty());
+        assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
+    }
+
+    #[test]
+    fn a_worker_said_to_be_unreached_that_reads_late_and_forgets_is_told_of_as_silent() {
+        // The board gave up on its task getting to it, and the Chief was told so. Then it
+        // read after all. What the Chief was told is no longer so, and must not stand in
+        // the way of what comes next.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert_eq!(read(&demo, &demo.chief).len(), 1);
+
+        read(&demo, &demo.worker);
+        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(read(&demo, &demo.chief).is_empty());
+        read(&demo, &demo.worker);
+        assert!(demo.board.turn_ended(worker).unwrap());
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
+        assert!(!demo.board.turn_ended(worker).unwrap());
     }
 
     #[test]
@@ -1739,7 +1842,7 @@ mod tests {
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         read(&demo, &demo.chief);
         assert!(!demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
-        assert!(!demo.board.tell_of(worker, &Trouble::NotReached("anything")).unwrap());
+        assert!(!demo.board.tell_of(worker, &NOT_READ).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
     }
 

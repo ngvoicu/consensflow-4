@@ -9,6 +9,6 @@ pub mod text;
 pub mod unsent;
 
 pub use board::{Board, BoardError, Caller, Trouble};
-pub use delivery::{may_point, turn_ended, Hold, PaneFacts};
+pub use delivery::{may_point, turn_ended, GaveUp, Hold, PaneFacts};
 pub use telling::{Step, Telling, Way};
 pub use unsent::{is_report, UnsentInput};

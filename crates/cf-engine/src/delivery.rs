@@ -71,15 +71,29 @@ impl Hold {
     }
 }
 
+/// How the board stopped trying to get what is unread to a seat, told by what would get it
+/// going again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaveUp {
+    /// Told as often as the board tells, and not read. A newer line is told to it once more.
+    NotRead,
+    /// Told, and no turn began; or handed to its harness and not taken. Nothing more is
+    /// told until the person has had a hand in its terminal.
+    Stuck,
+    /// Its terminal could not be started. The person starts it.
+    NotStarted,
+}
+
 impl Hold {
-    /// Whether the board has stopped trying by itself: it told the pane, as often as it
-    /// does, and nothing came of it. The other reasons wait on the person, on work under
+    /// How the board stopped trying by itself, when it did: it told the pane, as often as
+    /// it does, and nothing came of it. The other reasons wait on the person, on work under
     /// way or on a moment passing, and end by themselves.
-    pub fn gave_up(self) -> bool {
-        matches!(
-            self,
-            Hold::ToldNotStarted | Hold::DoorNotTaken | Hold::ToldNotRead
-        )
+    pub fn gave_up(self) -> Option<GaveUp> {
+        match self {
+            Hold::ToldNotRead => Some(GaveUp::NotRead),
+            Hold::ToldNotStarted | Hold::DoorNotTaken => Some(GaveUp::Stuck),
+            _ => None,
+        }
     }
 }
 
@@ -133,8 +147,9 @@ mod tests {
         use ProgramState::{Blocked, Done, Idle, Working};
         assert!(turn_ended(Some(Working), Done));
         // What the board gave up on, and what only waits.
-        for hold in [Hold::ToldNotStarted, Hold::DoorNotTaken, Hold::ToldNotRead] {
-            assert!(hold.gave_up(), "{hold:?}");
+        assert_eq!(Hold::ToldNotRead.gave_up(), Some(GaveUp::NotRead));
+        for hold in [Hold::ToldNotStarted, Hold::DoorNotTaken] {
+            assert_eq!(hold.gave_up(), Some(GaveUp::Stuck), "{hold:?}");
         }
         for hold in [
             Hold::NoPane,
@@ -147,7 +162,7 @@ mod tests {
             Hold::PersonAtIt,
             Hold::ScreenOpen,
         ] {
-            assert!(!hold.gave_up(), "{hold:?}");
+            assert_eq!(hold.gave_up(), None, "{hold:?}");
         }
         // Codex at startup: idle, working for a second, idle again. No turn was run.
         assert!(!turn_ended(Some(Working), Idle));

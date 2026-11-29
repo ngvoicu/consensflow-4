@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::SystemClock;
-use cf_engine::{text, Board, BoardError, Caller, Hold, Step, Telling, Trouble, Way};
+use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
 use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
@@ -1001,7 +1001,7 @@ impl BoardRuntime {
     /// under way or on a moment passing are not this.
     fn tell_of_what_did_not_arrive(&self, seat_id: i64) {
         let newest = self.newest_unread(seat_id);
-        let why = {
+        let gave_up: Option<(String, GaveUp)> = {
             let slots = self.slots();
             let Some(slot) = slots.get(&seat_id) else {
                 return;
@@ -1010,16 +1010,19 @@ impl BoardRuntime {
                 Some(live) => live
                     .telling
                     .held(self.now_ms(), newest)
-                    .filter(|hold| hold.gave_up())
-                    .map(|hold| hold.reason().to_owned()),
-                None if slot.failed_starts >= START_TRIES => slot.start_error.clone(),
+                    .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
+                None if slot.failed_starts >= START_TRIES => slot
+                    .start_error
+                    .clone()
+                    .map(|why| (why, GaveUp::NotStarted)),
                 None => None,
             }
         };
-        let Some(why) = why else {
+        let Some((why, gave_up)) = gave_up else {
             return;
         };
-        if let Ok(true) = self.board.tell_of(seat_id, &Trouble::NotReached(&why)) {
+        let trouble = Trouble::NotReached { why: &why, gave_up };
+        if let Ok(true) = self.board.tell_of(seat_id, &trouble) {
             self.announce(seat_id);
         }
     }

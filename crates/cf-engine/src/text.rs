@@ -94,39 +94,74 @@ pub fn standing_task(
     text
 }
 
+/// Whose trouble a notice is about, and who reads it.
+pub struct TroubleWith<'a> {
+    pub task: &'a str,
+    pub worker: &'a str,
+    /// The task was given and its worker has not read it: the task itself did not arrive.
+    pub task_unread: bool,
+    /// The person reads this; else the Chief does.
+    pub for_the_person: bool,
+}
+
 /// What whoever decides on a task is told when its worker is not getting on. Each command
 /// named is one the reader may run: the Chief cannot look at a terminal or start a seat.
-pub fn trouble_body(task: &str, worker: &str, trouble: &crate::board::Trouble<'_>, for_the_person: bool) -> String {
+/// What is offered is what would help: a line to a worker whose terminal is stuck is not
+/// told to it, and is not offered.
+pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
     use crate::board::Trouble;
-    let write_to_it = format!("Write to it with: cf4 say {worker} \"<what to do>\".");
-    let the_person = "Only the person can look at its terminal or start it: cf4 say you \"<what you want of them>\".";
+    use crate::delivery::GaveUp;
+    let TroubleWith { task, worker, .. } = *with;
+    let changes = format!("What it changed so far: cf4 task diff {task}.");
+    let ask_the_person = "cf4 say you \"<what you want of them>\"";
     match trouble {
         Trouble::Silent => format!(
             "Worker {worker} ended its turn on {task} without reporting a result or asking a \
              question, after one reminder. {task} is still open: only its worker's own report \
-             marks it done. What it changed so far: cf4 task diff {task}. {write_to_it}"
+             marks it done. {changes} Write to it with: cf4 say {worker} \"<what to do>\"."
         ),
-        Trouble::NotReached(why) => {
-            let next = if for_the_person {
-                format!("Its terminal: cf4 screen {worker}.")
+        Trouble::NotReached { why, gave_up } => {
+            let what = if with.task_unread {
+                format!("{task} has not reached worker {worker}: {why}.")
             } else {
-                the_person.to_owned()
+                format!(
+                    "Worker {worker}, in the middle of {task}, has not read what was last \
+                     written to it: {why}. {changes}"
+                )
             };
-            format!(
-                "{task} has not reached worker {worker}: {why}. The board has stopped trying \
-                 by itself. To have it told once more, write to it: cf4 say {worker} \
-                 \"<text>\". {next}"
-            )
+            let next = match (gave_up, with.for_the_person) {
+                (GaveUp::NotRead, true) => format!(
+                    "A new line to it is told to it once more: cf4 say {worker} \"<text>\". \
+                     Its terminal: cf4 screen {worker}."
+                ),
+                (GaveUp::NotRead, false) => format!(
+                    "A new line to it is told to it once more: cf4 say {worker} \"<text>\". \
+                     Only the person can look at its terminal: {ask_the_person}."
+                ),
+                (GaveUp::Stuck, true) => format!(
+                    "Nothing more is told to it until you have had a hand in its terminal: \
+                     in the window, type there or press Enter. What it shows: cf4 screen {worker}."
+                ),
+                (GaveUp::Stuck, false) => format!(
+                    "Nothing more is told to it until the person has had a hand in its \
+                     terminal: {ask_the_person}."
+                ),
+                (GaveUp::NotStarted, true) => format!("Start it with: cf4 seat start {worker}."),
+                (GaveUp::NotStarted, false) => {
+                    format!("Only the person can start it: {ask_the_person}.")
+                }
+            };
+            format!("{what} The board has stopped trying by itself. {next}")
         }
         Trouble::TerminalEnded => {
-            let next = if for_the_person {
+            let next = if with.for_the_person {
                 format!("Start it again with: cf4 seat start {worker}.")
             } else {
-                the_person.to_owned()
+                format!("Only the person can start it: {ask_the_person}.")
             };
             format!(
                 "Worker {worker}'s terminal ended while {task} was under way, and nothing \
-                 waits that would start it. What it changed so far: cf4 task diff {task}. {next}"
+                 waits that would start it. {changes} {next}"
             )
         }
     }
