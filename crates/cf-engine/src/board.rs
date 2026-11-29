@@ -2573,9 +2573,9 @@ mod tests {
             "Worker w1's harness reported an error while it held T-1. This is the harness's own \
              error, not a question that waits for an answer.\nWhat the harness said with it (not a \
              report, and not the board's words):\n> API Error: 529 overloaded\nT-1 is still open: \
-             nothing was reported for it. What it changed so far: cf4 task diff T-1. What its \
-             terminal shows is the person's to look at: cf4 say you \"<what you want of them>\". \
-             Once the error is over, a line to it starts a turn: cf4 say w1 \"<what to do>\"."
+             nothing was reported for it. What its terminal shows is the person's to look at: \
+             cf4 say you \"<what you want of them>\". Once the error is over, a line to it starts \
+             a turn: cf4 say w1 \"<what to do>\"."
         );
         assert_eq!(demo.board.ledger().task(task.id).unwrap().unwrap().state, TaskState::Queued);
         // The Chief writes to it: a new round, and an error after that is told of again,
@@ -2584,6 +2584,13 @@ mod tests {
         assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
         let told = read(&demo, &demo.chief);
         assert!(told[0].body.starts_with("Worker w1's harness reported an error while it held T-1. This is the harness's own error, not a question that waits for an answer. T-1 is still open"), "{}", told[0].body);
+        // The worker has read its task by now (the Chief's line came with it): what it
+        // changed so far is offered.
+        assert!(!told[0].body.contains("cf4 task diff"), "not read yet: {}", told[0].body);
+        read(&demo, &demo.worker);
+        demo.board.say(&demo.chief, &demo.project, "w1", "And again.").unwrap();
+        assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
+        assert!(read(&demo, &demo.chief)[0].body.contains("What it changed so far: cf4 task diff T-1."));
         // A seat that holds no work under way is told of to nobody.
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "done").unwrap();

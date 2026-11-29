@@ -108,11 +108,11 @@ struct LivePane {
     /// ends and whenever the board tells the pane, so that nothing a harness fails to
     /// report can leave it set.
     read_this_turn: Option<Brought>,
-    /// Whether a turn is under way, and when the turn it is in, or was last in, began, by
-    /// the time of day: what the agent said counts for a turn only when it was left since
-    /// that turn began. A turn begins when work is reported after idle, done or nothing;
-    /// a question in the middle of it (it waits, then works again) is the same turn.
-    in_turn: bool,
+    /// When the turn it is in, or was last in, began, by the time of day: what the agent
+    /// said counts for a turn only when it was left since that turn began. Whether a turn
+    /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
+    /// reported after idle, done or nothing, and a question in the middle of it is the
+    /// same turn.
     turn_began_ms: Option<u64>,
 }
 
@@ -169,6 +169,10 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
         cf_process::tree::Ending::Unknown => false,
     }
 }
+
+/// How long a harness's own error stands before whoever decides is told of it: one that
+/// the harness gets over by itself (it tries again) is over well within this.
+const ERROR_STANDS: Duration = Duration::from_secs(2);
 
 /// The fewest characters of a work's name that name it.
 const SHOWN_NAME_LEAST: usize = 8;
@@ -1949,7 +1953,6 @@ impl BoardRuntime {
                 started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
                 last_reply: spec.last_reply,
                 read_this_turn: None,
-                in_turn: false,
                 turn_began_ms: None,
             },
             pane,
@@ -2014,19 +2017,18 @@ impl BoardRuntime {
             else {
                 return;
             };
-            let working = state == Some(ProgramState::Working);
             // A harness that asks the person something in the middle of a turn reports that
             // it waits, and that it works again once it is answered: the turn that asked
-            // goes on. Taken for a new turn, what the turn was brought was forgotten, and
-            // a second read brought the next message.
-            let waits = matches!(state, Some(ProgramState::Blocked | ProgramState::Error));
-            if working && !live.in_turn {
+            // goes on (the telling knows; see `Telling::in_turn`). Taken for a new turn, what
+            // the turn was brought was forgotten, and a second read brought the next message.
+            let was_in_turn = live.telling.in_turn();
+            let turn_ended = live.telling.status(self.now_ms(), state);
+            if live.telling.in_turn() && !was_in_turn {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
             }
-            live.in_turn = working || (waits && live.in_turn);
             errored = state == Some(ProgramState::Error);
-            if live.telling.status(self.now_ms(), state) {
+            if turn_ended {
                 live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
                 // rule. Done while this pane is still known to be the seat's: a report that
@@ -2064,18 +2066,44 @@ impl BoardRuntime {
         }
         // An error of the harness's own, with work under way: whoever decides on the task is
         // told, once for the round, and the task is left as it is. (A question that waits
-        // for the person is not an error: it waits, and nobody else is told.) The board's
-        // rule says whether there is work, and whether it was said already.
+        // for the person is not an error: it waits, and nobody else is told.) Not at the
+        // first report: a harness that tries again by itself a moment later has got over
+        // it, and a note of an error ahead of the worker's result would send whoever reads
+        // it after something that is over. It is told when the error still stands.
         if errored {
-            let _ = self.board.tell_of(
-                seat_id,
-                &Trouble::HarnessError {
-                    said: line.as_deref(),
-                },
-            );
+            self.rt
+                .spawn(Arc::clone(self).told_of_an_error_that_stands(seat_id, pane_id.to_owned(), line));
         }
         self.wake.notify_one();
         self.announce(seat_id);
+    }
+
+    /// Tells of a harness's own error once it has stood for a moment: the same terminal
+    /// still reports it. The board's rule says whether there is work under way, and whether
+    /// the round was told of already.
+    async fn told_of_an_error_that_stands(self: Arc<Self>, seat_id: i64, pane_id: String, said: Option<String>) {
+        tokio::time::sleep(ERROR_STANDS).await;
+        let stands = self
+            .slots()
+            .get(&seat_id)
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| {
+                live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error)
+            });
+        if !stands {
+            return;
+        }
+        let told = self.board.tell_of(
+            seat_id,
+            &Trouble::HarnessError {
+                said: said.as_deref(),
+            },
+        );
+        if let Ok(true) = told {
+            self.announce(seat_id);
+            // Whoever was written to is told in turn.
+            self.wake.notify_one();
+        }
     }
 
     /// The end of a turn whose reply was not there yet: looked for a little longer, outside
@@ -2102,7 +2130,7 @@ impl BoardRuntime {
             let still_its_turn_end = slots
                 .get(&seat_id)
                 .and_then(|slot| slot.live.as_ref())
-                .is_some_and(|live| live.pane_id == pane_id && !live.in_turn);
+                .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
             if !still_its_turn_end {
                 return;
             }

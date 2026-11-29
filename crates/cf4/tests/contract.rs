@@ -3817,6 +3817,34 @@ fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_fo
 }
 
 #[test]
+fn an_error_a_harness_gets_over_by_itself_is_not_told_of() {
+    // A harness reports an error, tries again by itself a moment later, and the worker
+    // finishes. Told of at the first report, the Chief had a note of an error, in a turn of
+    // its own, before the result (the second look, T-50).
+    let scene = Scene::new(Door::TypedLine);
+    let reads = format!("cf4 inbox >> {}", scene.o("chief-read.txt"));
+    scene.seat("chief", "chief", &[reads.as_str(); 3]);
+    let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; {}; sleep 0.5; {}; sleep 0.3; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
+            report("error"),
+            report("working")
+        )],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(20, "the Chief to read the result", || scene.out("chief-read.txt").contains("result from w1"));
+    // Longer than an error is given to pass: nothing more comes.
+    std::thread::sleep(Duration::from_secs(4));
+    let told = scene.out("chief-read.txt");
+    assert!(!told.contains("note from board") && !told.contains("reported an error"), "{told}");
+    assert_eq!(seat_shown(&scene, "chief").unread, 0);
+}
+
+#[test]
 fn a_harness_that_errors_before_it_reads_its_task_leaves_no_work_queued_with_nobody_told() {
     // The case the owner has seen: the task is given, the worker's harness fails before
     // it reads anything, and the task sits queued with nobody told.
@@ -3836,6 +3864,33 @@ fn a_harness_that_errors_before_it_reads_its_task_leaves_no_work_queued_with_nob
     // one note already.
     std::thread::sleep(Duration::from_secs(2));
     assert_eq!(seat_shown(&scene, "chief").unread, 0);
+}
+
+#[test]
+fn a_turn_that_ends_after_a_question_is_a_turn_that_ended() {
+    // The worker reads its task; its harness asks the person something; the person
+    // dismisses it, and the turn ends there: working, waiting, done. Taken as no turn's
+    // end, the worker was never reminded and nobody was told: the task sat open, with the
+    // seat shown as done and no reason given (the second look, T-50).
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief-read.txt"))]);
+    let asks = "printf '\\033]7501;state=blocked:app=standin\\007' > /dev/tty; sleep 0.5";
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox > /dev/null; {asks}"),
+            // Reminded, it reads the reminder and ends its turn again with nothing reported.
+            &format!("cf4 inbox > {}; {asks}", scene.o("reminded.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    wait(20, "the worker to be reminded", || scene.out("reminded.txt").contains("T-1 is not finished"));
+    // Silent again, after a question again: whoever decides is told, once.
+    wait(20, "the Chief to be told", || scene.out("chief-read.txt").contains("note from board"));
+    let told = scene.out("chief-read.txt");
+    assert!(told.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{told}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
 }
 
 #[test]

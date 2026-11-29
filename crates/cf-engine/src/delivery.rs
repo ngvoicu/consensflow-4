@@ -31,6 +31,8 @@ pub enum Hold {
     Silent,
     Working,
     Blocked,
+    /// Its harness reports an error of its own: not a question that waits for an answer.
+    Errored,
     Settling,
     UnsentInput,
     /// The person typed in the pane a moment ago.
@@ -69,6 +71,7 @@ impl Hold {
             Hold::Silent => "its harness reports nothing now",
             Hold::Working => "it is working",
             Hold::Blocked => "it waits for an answer in its terminal",
+            Hold::Errored => "its harness reports an error",
             Hold::Settling => "it has only just become idle",
             Hold::UnsentInput => {
                 "you have unsent text in its terminal; send it, or clear it and press Enter there"
@@ -113,12 +116,13 @@ impl Hold {
     }
 }
 
-/// Whether a status report ends a turn of the agent's.
+/// Whether a status report ends a turn of the agent's: `in_turn` says whether one was under
+/// way (it began with work, and went on through a question or an error in the middle).
 ///
 /// All six harnesses report `done` when a turn ends. Going from working back to idle is not
 /// a turn: Codex does it by itself each time it starts.
-pub fn turn_ended(before: Option<ProgramState>, now: ProgramState) -> bool {
-    before == Some(ProgramState::Working) && now == ProgramState::Done
+pub fn turn_ended(in_turn: bool, now: ProgramState) -> bool {
+    in_turn && now == ProgramState::Done
 }
 
 pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
@@ -131,7 +135,8 @@ pub fn may_point(facts: &PaneFacts) -> Result<(), Hold> {
     match facts.state {
         None => return Err(Hold::Silent),
         Some(ProgramState::Working) => return Err(Hold::Working),
-        Some(ProgramState::Blocked | ProgramState::Error) => return Err(Hold::Blocked),
+        Some(ProgramState::Blocked) => return Err(Hold::Blocked),
+        Some(ProgramState::Error) => return Err(Hold::Errored),
         Some(ProgramState::Idle | ProgramState::Done) => {}
     }
     if facts.unchanged_for_ms < facts.settle_ms {
@@ -160,8 +165,8 @@ mod tests {
 
     #[test]
     fn a_turn_ends_with_done_and_not_with_the_idle_a_harness_shows_while_it_starts() {
-        use ProgramState::{Blocked, Done, Idle, Working};
-        assert!(turn_ended(Some(Working), Done));
+        use ProgramState::{Blocked, Done, Error, Idle, Working};
+        assert!(turn_ended(true, Done));
         // What the board gave up on, and what only waits.
         assert_eq!(Hold::ToldNotRead.gave_up(), Some(GaveUp::NotRead));
         for hold in [Hold::ToldNotStarted, Hold::DoorNotTaken] {
@@ -173,6 +178,7 @@ mod tests {
             Hold::Silent,
             Hold::Working,
             Hold::Blocked,
+            Hold::Errored,
             Hold::Settling,
             Hold::UnsentInput,
             Hold::PersonAtIt,
@@ -181,12 +187,13 @@ mod tests {
             assert_eq!(hold.gave_up(), None, "{hold:?}");
         }
         // Codex at startup: idle, working for a second, idle again. No turn was run.
-        assert!(!turn_ended(Some(Working), Idle));
-        // A report that repeats, or follows anything but work, ends nothing.
-        assert!(!turn_ended(Some(Done), Done));
-        assert!(!turn_ended(Some(Idle), Done));
-        assert!(!turn_ended(Some(Blocked), Done));
-        assert!(!turn_ended(None, Done));
+        assert!(!turn_ended(true, Idle));
+        // With no turn under way, a report of its end ends nothing; nor does anything but
+        // that report.
+        assert!(!turn_ended(false, Done));
+        for state in [Idle, Working, Blocked, Error] {
+            assert!(!turn_ended(true, state), "{state:?}");
+        }
     }
 
     #[test]
@@ -222,7 +229,7 @@ mod tests {
             (PaneFacts { alive: false, ..idle() }, Hold::NoPane),
             (PaneFacts { state: Some(ProgramState::Working), ..idle() }, Hold::Working),
             (PaneFacts { state: Some(ProgramState::Blocked), ..idle() }, Hold::Blocked),
-            (PaneFacts { state: Some(ProgramState::Error), ..idle() }, Hold::Blocked),
+            (PaneFacts { state: Some(ProgramState::Error), ..idle() }, Hold::Errored),
             // Codex reports idle, works for a second, and reports idle again at startup.
             (PaneFacts { unchanged_for_ms: 300, ..idle() }, Hold::Settling),
             (PaneFacts { unsent_input: true, ..idle() }, Hold::UnsentInput),

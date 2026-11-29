@@ -89,6 +89,10 @@ pub struct Telling {
     way: Way,
     settle_ms: u64,
     idle_seen: bool,
+    /// A turn of the agent's is under way: it began when work was reported after idle,
+    /// done or nothing, and goes on through a question the harness asks in the middle of it
+    /// (it waits, then works again) and through an error it reports.
+    in_turn: bool,
     state: Option<ProgramState>,
     changed_at_ms: u64,
     draft: UnsentInput,
@@ -121,6 +125,7 @@ impl Telling {
             way,
             settle_ms,
             idle_seen: false,
+            in_turn: false,
             state: None,
             changed_at_ms: now_ms,
             draft: UnsentInput::default(),
@@ -166,7 +171,21 @@ impl Telling {
             }
             Some(ProgramState::Blocked | ProgramState::Error) | None => {}
         }
-        state.is_some_and(|now| turn_ended(before, now))
+        // A turn ends when its end is reported while it was under way, whatever came just
+        // before: also when the person dismissed a question the harness had asked, and the
+        // turn ended there (working, waiting, done).
+        let was_in_turn = self.in_turn;
+        self.in_turn = match state {
+            Some(ProgramState::Working) => true,
+            Some(ProgramState::Blocked | ProgramState::Error) => was_in_turn,
+            Some(ProgramState::Idle | ProgramState::Done) | None => false,
+        };
+        state.is_some_and(|now| turn_ended(was_in_turn, now))
+    }
+
+    /// Whether a turn of the agent's is under way: see the field.
+    pub fn in_turn(&self) -> bool {
+        self.in_turn
     }
 
     /// Keys the person typed into the pane.
@@ -473,6 +492,37 @@ mod tests {
         let mut telling = Telling::new(way, SETTLE, 0);
         telling.status(0, Some(Idle));
         telling
+    }
+
+    #[test]
+    fn a_turn_goes_on_through_a_question_and_ends_when_its_end_is_reported() {
+        use ProgramState::{Blocked, Done, Error, Idle, Working};
+        let ended = |reports: &[Option<ProgramState>]| {
+            let mut telling = Telling::new(Way::Typed { enter_after_ms: 50 }, 100, 0);
+            reports.iter().map(|state| telling.status(1, *state)).collect::<Vec<bool>>()
+        };
+        // Working, then done: the turn ended.
+        assert_eq!(ended(&[Some(Idle), Some(Working), Some(Done)]), [false, false, true]);
+        // A question in the middle, answered: the same turn, ended once.
+        assert_eq!(ended(&[Some(Working), Some(Blocked), Some(Working), Some(Done)]), [false, false, false, true]);
+        // A question the person dismissed, and the turn ended there.
+        assert_eq!(ended(&[Some(Working), Some(Blocked), Some(Done)]), [false, false, true]);
+        assert_eq!(ended(&[Some(Working), Some(Error), Some(Done)]), [false, false, true]);
+        // A question before any work (a trust prompt as it starts) is no turn, and its end none.
+        assert_eq!(ended(&[Some(Blocked), Some(Done)]), [false, false]);
+        assert_eq!(ended(&[Some(Blocked), Some(Idle), Some(Done)]), [false, false, false]);
+        // Codex as it starts: working for a moment, idle again. No turn; and a "done" after
+        // that ends none.
+        assert_eq!(ended(&[Some(Idle), Some(Working), Some(Idle), Some(Done)]), [false, false, false, false]);
+        // The report taken back in the middle: the turn is over, unreported.
+        assert_eq!(ended(&[Some(Working), None, Some(Done)]), [false, false, false]);
+        // Its end reported twice ends it once.
+        assert_eq!(ended(&[Some(Working), Some(Done), Some(Done)]), [false, true, false]);
+        let mut telling = Telling::new(Way::Typed { enter_after_ms: 50 }, 100, 0);
+        for (state, in_turn) in [(Working, true), (Blocked, true), (Working, true), (Error, true), (Done, false), (Blocked, false)] {
+            telling.status(1, Some(state));
+            assert_eq!(telling.in_turn(), in_turn, "{state:?}");
+        }
     }
 
     #[test]

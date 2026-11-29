@@ -219,8 +219,13 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                  you want of them>\"."
                     .to_owned()
             };
+            // A task its worker has not read yet has nothing changed in it to look at.
+            let changes = match with.unread {
+                Unread::Given => String::new(),
+                Unread::SentBack | Unread::Later => format!("{changes} "),
+            };
             let tail = format!(
-                "{task} is still open: nothing was reported for it. {changes} {look} Once \
+                "{task} is still open: nothing was reported for it. {changes}{look} Once \
                  the error is over, a line to it starts a turn: cf4 say {worker} \"<what to do>\"."
             );
             match said {
