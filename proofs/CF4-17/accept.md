@@ -95,7 +95,7 @@ An error a harness reports was held as a question is held: nothing typed to the 
 
 ## Live: a real Chief accepts
 
-`live_accept_<harness>`, at `748db96`, each on the first run: Claude Code 9 s, Pi 16 s, Codex 29 s, Devin 31 s, Muse Code 39 s, `agy` 19 s; none was refused for not having looked. **Not run again** since the look was rebuilt (`d0e7a32`, `f086219`): the command a Chief runs is the same, and what it is shown ends with the same line.
+`live_accept_<harness>`, at `748db96`, each on the first run: Claude Code 9 s, Pi 16 s, Codex 29 s, Devin 31 s, Muse Code 39 s, `agy` 19 s; none was refused for not having looked. Run again after the look was rebuilt twice, at `1f22203`, each on the first run: Claude Code 11 s, Codex 28 s, both by the name the diff ends with. The other four were not run again: the command a Chief runs is the same, and what it is shown ends with the same line.
 
 Settings files, by their times (names and times only; nothing read): `~/.claude.json` changed during the runs, as it does whenever this session, which is itself Claude Code, writes it. No other settings file of the six harnesses changed.
 
