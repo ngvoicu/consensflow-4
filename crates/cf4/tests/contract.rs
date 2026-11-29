@@ -1307,6 +1307,17 @@ fn live_worker_in(
         .collect();
     kept_by_git.sort();
     let _ = writeln!(std::io::stdout(), "{id}: git's folder for the finished copy holds {kept_by_git:?}");
+    // What the person was written through all of it: the two results, and no note of the
+    // board's own. A worker that reports is told of to nobody.
+    let written = scene.cf4(&["inbox"]);
+    let _ = writeln!(
+        std::io::stdout(),
+        "{id}: the person was written {} results and {} notes from the board",
+        written.matches("result from w1").count(),
+        written.matches("from board").count()
+    );
+    assert_eq!(written.matches("from board").count(), 0, "{id}: {written}");
+    assert_eq!(written.matches("result from w1").count(), 2, "{id}: {written}");
     let merged = scene.cf4(&["task", "accept", "T-1"]);
     let _ = writeln!(std::io::stdout(), "{id}: {merged}");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
