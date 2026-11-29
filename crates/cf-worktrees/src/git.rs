@@ -431,8 +431,13 @@ pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>,
     if names.is_empty() {
         return Ok(Vec::new());
     }
+    // Each as the name it is: one that begins with a colon is no instruction to git.
+    let named: Vec<String> = names
+        .iter()
+        .map(|name| format!(":(top,literal){}", name.trim_end_matches('/')))
+        .collect();
     let mut args = vec!["ls-tree", "-r", "--name-only", "-z", "--full-tree", tree, "--"];
-    args.extend(names.iter().map(String::as_str));
+    args.extend(named.iter().map(String::as_str));
     let raw = run_git(dir, &args)?;
     Ok(raw
         .split(|&b| b == 0)
@@ -441,8 +446,13 @@ pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>,
         .collect())
 }
 
-/// Each of `paths` that is a file in a tree: its path, how long it is, and its blob's id.
-pub fn blobs_in(dir: &Path, tree: &str, paths: &[&str]) -> Result<Vec<(String, u64, String)>, WorktreeError> {
+/// Each of `paths` that is a file or a link in a tree: its path, its mode (`120000` for a
+/// link), how long it is, and its blob's id.
+pub fn blobs_in(
+    dir: &Path,
+    tree: &str,
+    paths: &[&str],
+) -> Result<Vec<(String, String, u64, String)>, WorktreeError> {
     let mut blobs = Vec::new();
     // Asked for in turns: there may be more paths than one command takes.
     for some in paths.chunks(200) {
@@ -457,11 +467,11 @@ pub fn blobs_in(dir: &Path, tree: &str, paths: &[&str]) -> Result<Vec<(String, u
                 continue;
             };
             let mut words = head.split_whitespace();
-            if let (Some(_), Some("blob"), Some(id), Some(size)) =
+            if let (Some(mode), Some("blob"), Some(id), Some(size)) =
                 (words.next(), words.next(), words.next(), words.next())
             {
                 if let Ok(size) = size.parse() {
-                    blobs.push((path.to_owned(), size, id.to_owned()));
+                    blobs.push((path.to_owned(), mode.to_owned(), size, id.to_owned()));
                 }
             }
         }
@@ -957,35 +967,6 @@ pub fn paths_in_commits(
     head: &str,
 ) -> Result<Vec<String>, WorktreeError> {
     paths_in_commits_of(repo_dir, base, &[head.to_owned()])
-}
-
-/// Every path that a commit of the copy's own touched: the commits up to `head` that are
-/// neither in `base` nor in what the project has checked out (`ours`). A commit the
-/// project itself made, which the copy took by a fast-forward or a merge, is not the
-/// copy's; and a merge is asked what it has otherwise than every one of its parents, so
-/// that what it only brought in from the project is not its own either.
-pub fn paths_in_own_commits(
-    repo_dir: &Path,
-    base: &str,
-    ours: &str,
-    head: &str,
-) -> Result<Vec<String>, WorktreeError> {
-    let (not_base, not_ours) = (format!("^{base}"), format!("^{ours}"));
-    let commits = run_git_text(repo_dir, &["rev-list", head, &not_base, &not_ours])?;
-    let mut paths = Vec::new();
-    for commit in commits.lines().filter(|line| !line.is_empty()) {
-        let raw = run_git(
-            repo_dir,
-            &["diff-tree", "-r", "-c", "--root", "--no-commit-id", "--name-only", "-z", commit],
-        )?;
-        for path in raw.split(|&b| b == 0).filter(|path| !path.is_empty()) {
-            let path = String::from_utf8_lossy(path).into_owned();
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
-        }
-    }
-    Ok(paths)
 }
 
 /// As [`paths_in_commits`], for the commits after `base` up to any of `tips`. A tip git no
@@ -1484,17 +1465,24 @@ pub fn commit_landing(
     }
 }
 
-/// Whether `work` (a copy's last commit) is in what `branch` holds: as one of its own
-/// commits, or landed there by a commit of the board's that names it ([`LANDED`]), made
-/// since `since`.
-pub fn in_the_project(repo_dir: &Path, since: &str, branch: &str, work: &str) -> bool {
+/// Whether `work` (a copy's last commit) is in what `branch` holds now: as one of its own
+/// commits, or because merging it into the branch would change nothing there.
+///
+/// Not by a landing commit that names it ([`LANDED`] is for whoever reads the history):
+/// that says the work landed once. A landing that was taken back since leaves the work out
+/// of the project, and a copy removed for it would take the only copy of the work along.
+/// What cannot be merged without a conflict is not known to be in the project.
+pub fn in_the_project(repo_dir: &Path, branch: &str, work: &str) -> bool {
     if is_ancestor(repo_dir, work, branch) {
         return true;
     }
-    let named = format!("^{LANDED}{work}$");
-    let range = format!("{since}..{branch}");
-    run_git_text(repo_dir, &["log", "-1", "--format=%H", "--grep", &named, &range])
-        .is_ok_and(|found| !found.trim().is_empty())
+    let (Ok(ours), Ok(work)) = (rev_parse_ref(repo_dir, branch), rev_parse_ref(repo_dir, work)) else {
+        return false;
+    };
+    match (merge_tree_dry_run(repo_dir, &ours, &work), tree_of(repo_dir, &ours)) {
+        (Ok(MergeDryRun::Clean { tree_oid }), Ok(now)) => tree_oid == now,
+        _ => false,
+    }
 }
 
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the
