@@ -373,6 +373,8 @@ pub struct BoardRuntime {
     identities: Option<Identities>,
     /// When the processes of the seats in a turn were last written down.
     written_down: Mutex<Instant>,
+    /// Held by whoever is writing the seats' processes down: one at a time.
+    recording: Mutex<()>,
     /// Held by the one call that is changing the board. A change checks, then acts, with git
     /// in between: two at once would both pass the check. Starting a seat's terminal is such
     /// a change too: it is never under way while a task is being accepted.
@@ -455,6 +457,7 @@ impl BoardRuntime {
             programs: Mutex::new(SeatPrograms::default()),
             identities,
             written_down: Mutex::new(Instant::now()),
+            recording: Mutex::new(()),
             turn: Mutex::new(()),
             paused: Mutex::new(paused),
             wake: Notify::new(),
@@ -561,6 +564,28 @@ impl BoardRuntime {
     /// The host is ending every terminal: none of them ends by itself from here on.
     pub fn closing(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Every terminal was ended by this host as it stopped, with whatever it ends of what
+    /// they started. What it left running, it left on purpose (a program an accept kept a
+    /// copy for): nothing of theirs is for a later host to end.
+    pub fn closed(&self) {
+        let _ = self.board.ledger().seat_processes_forget_all();
+    }
+
+    /// A terminal of this seat's ended while this host ran, and the host has ended what it
+    /// ends of what the terminal started. What is written down of the seat's terminals is
+    /// for a terminal that **no** host saw end (a host that was killed): for this one it
+    /// is forgotten, unless another terminal of the seat's has been started since, whose
+    /// own it is too.
+    fn forget_what_was_written_down(&self, seat_id: i64) {
+        let has_another = self
+            .slots()
+            .get(&seat_id)
+            .is_some_and(|slot| slot.live.is_some());
+        if !has_another {
+            let _ = self.board.ledger().seat_processes_forget(seat_id);
+        }
     }
 
     /// Each change of a board as it happens: which board, the change's number, and whether
@@ -804,15 +829,25 @@ impl BoardRuntime {
             return None;
         }
         let folders = self.folders_of(seat_id);
+        // Those that were named only through one of theirs that still runs: a shell that
+        // is still there, or a server, whose jobs may be anybody's who called it. Said as
+        // that, and not as what the terminal itself left.
+        let through_one_that_runs: std::cell::RefCell<HashSet<u64>> = std::cell::RefCell::new(HashSet::new());
         let judge = || -> Option<(Vec<Identity>, Vec<Identity>)> {
             let live = identity::all()?;
-            let named = identity::theirs(
+            let named = identity::theirs_and_how(
                 &live,
                 &self.seen_of(seat_id, identities),
                 Some(identities.me),
                 &|its| folders.holds(its),
             );
-            Some((live, named))
+            let mut through = through_one_that_runs.borrow_mut();
+            for (its, how) in &named {
+                if *how == identity::How::ThroughOneThatRuns {
+                    through.insert(its.unique);
+                }
+            }
+            Some((live, named.into_iter().map(|(its, _)| its).collect()))
         };
         let ends = self.cfg.leftovers == Leftovers::End && identities.signals;
 
@@ -905,13 +940,30 @@ impl BoardRuntime {
             .into_iter()
             .filter(|id| !still_there.contains(id))
             .collect();
-        let (elsewhere, not_told) = (of(WorksIn::Elsewhere, true), of(WorksIn::NotTold, true));
+        let through = through_one_that_runs.borrow();
+        let (elsewhere, started_elsewhere): (Vec<u64>, Vec<u64>) = of(WorksIn::Elsewhere, true)
+            .into_iter()
+            .partition(|id| !through.contains(id));
+        let not_told = of(WorksIn::NotTold, true);
+        let (ended, ended_with): (Vec<u64>, Vec<u64>) =
+            ended.into_iter().partition(|id| !through.contains(id));
         let mut parts: Vec<String> = Vec::new();
-        if !ended.is_empty() {
-            parts.push(format!(
+        if !ended.is_empty() || !ended_with.is_empty() {
+            let mut said = format!(
                 "its terminal before this one left running in its copy, and it was ended: {}",
                 name(&ended)
-            ));
+            );
+            // What one of them that still ran had started there went with it: the board
+            // cannot tell a job such a one ran for the seat from one it ran for someone
+            // else in the same folder.
+            if !ended_with.is_empty() {
+                said.push_str(&format!(
+                    "{}with what it had started there: {}",
+                    if ended.is_empty() { "" } else { ", " },
+                    name(&ended_with)
+                ));
+            }
+            parts.push(said);
         }
         if !still_there.is_empty() {
             parts.push(if ends {
@@ -930,6 +982,12 @@ impl BoardRuntime {
             parts.push(format!(
                 "its terminal before this one left running outside its copies, and it is left alone: {}",
                 name(&elsewhere)
+            ));
+        }
+        if !started_elsewhere.is_empty() {
+            parts.push(format!(
+                "started outside its copies by something its terminal before this one left running, and left alone (it may be anybody's who called that): {}",
+                name(&started_elsewhere)
             ));
         }
         if !not_told.is_empty() {
@@ -962,6 +1020,12 @@ impl BoardRuntime {
         if seats.is_empty() {
             return;
         }
+        // One at a time: the processes are read before the rows, and a row another recorder
+        // wrote in between would be taken for one that names nothing and be forgotten.
+        let _one_at_a_time = self
+            .recording
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(live) = cf_process::identity::all() else {
             return;
         };
@@ -1964,6 +2028,7 @@ impl BoardRuntime {
         if self.programs().unknown.iter().any(|(seat, _)| *seat == seat_id) {
             gone = false;
         }
+        self.forget_what_was_written_down(seat_id);
         gone
     }
 
@@ -2638,7 +2703,11 @@ impl BoardRuntime {
         // A program that ended by itself may have left something running: that is ended
         // too, so that nothing of a terminal that is gone works on in the seat's copy.
         let me = Arc::clone(&self);
-        let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            me.end_leftovers(&pane);
+            me.forget_what_was_written_down(seat_id);
+        })
+        .await;
     }
 
     /// What a seat's harness reports now: its state, and the line of text it sent with it.

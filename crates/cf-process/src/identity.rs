@@ -338,6 +338,30 @@ pub fn theirs(
     not: Option<u64>,
     vouches: &dyn Fn(&Identity) -> bool,
 ) -> Vec<Identity> {
+    theirs_and_how(live, seen, not, vouches)
+        .into_iter()
+        .map(|(its, _)| its)
+        .collect()
+}
+
+/// How a process came to be named as theirs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// It was written down itself, or whoever started or forked it was and runs no more:
+    /// it comes from the terminal, with nobody in between who is still there.
+    Directly,
+    /// Only through one of theirs that still runs (a shell that is still there; or a
+    /// server, whose jobs may be anybody's who called it).
+    ThroughOneThatRuns,
+}
+
+/// As [`theirs`], with how each came to be named.
+pub fn theirs_and_how(
+    live: &[Identity],
+    seen: &[Seen],
+    not: Option<u64>,
+    vouches: &dyn Fn(&Identity) -> bool,
+) -> Vec<(Identity, How)> {
     use std::collections::{HashMap, HashSet};
     let running: HashMap<u64, &Identity> = live.iter().map(|p| (p.unique, p)).collect();
     // What was written down, but for whoever asks: by unique id, and by version.
@@ -350,7 +374,7 @@ pub fn theirs(
     for seen in seen.iter().filter(|seen| Some(seen.unique) != not) {
         by_version.entry(seen.version).or_default().push(seen.unique);
     }
-    let mut named: Vec<Identity> = Vec::new();
+    let mut named: Vec<(Identity, How)> = Vec::new();
     let mut named_ids: HashSet<u64> = HashSet::new();
     // Whether each running one of theirs vouches: asked once.
     let mut asked: HashMap<u64, bool> = HashMap::new();
@@ -362,11 +386,14 @@ pub fn theirs(
             }
             // Through `by`, which started or forked `p`: one that runs no more and was
             // written down; or one that runs, is theirs, and vouches.
+            let mut by_one_that_runs = false;
             let mut through = |by: u64| match running.get(&by) {
                 None => written.contains(&by),
                 Some(by) => {
-                    named_ids.contains(&by.unique)
-                        && *asked.entry(by.unique).or_insert_with(|| vouches(by))
+                    let vouched = named_ids.contains(&by.unique)
+                        && *asked.entry(by.unique).or_insert_with(|| vouches(by));
+                    by_one_that_runs |= vouched;
+                    vouched
                 }
             };
             // Whoever started or forked a process came before it: a unique id is counted
@@ -378,14 +405,22 @@ pub fn theirs(
                 let of_written = by_version.get(&p.forker_version).into_iter().flatten().copied();
                 let of_named = named
                     .iter()
-                    .filter(|by| by.version == p.forker_version)
-                    .map(|by| by.unique);
+                    .filter(|(by, _)| by.version == p.forker_version)
+                    .map(|(by, _)| by.unique);
                 let forkers: Vec<u64> = of_written.chain(of_named).collect();
                 forkers.into_iter().any(|by| came_from(by) && through(by))
             };
-            if written.contains(&p.unique) || started || forked() {
+            let itself = written.contains(&p.unique);
+            if itself || started || forked() {
                 named_ids.insert(p.unique);
-                named.push(*p);
+                // One that was written down itself comes from the terminal, whoever
+                // started it is doing now.
+                let how = if !itself && by_one_that_runs {
+                    How::ThroughOneThatRuns
+                } else {
+                    How::Directly
+                };
+                named.push((*p, how));
             }
         }
         if named.len() == before {
@@ -460,9 +495,25 @@ pub fn folder_of(its: &Identity) -> Folder {
     if end == 0 {
         return Folder::Unknown;
     }
-    {
+    let path = {
         use std::os::unix::ffi::OsStrExt;
-        Folder::In(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&path[..end])))
+        std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&path[..end]))
+    };
+    // The path is believed only when the folder at it is the folder the system means (its
+    // device and number, which stand first in the answer). A path longer than the answer
+    // has room for comes back as another path; a folder that was removed has none.
+    let (device, number) = (
+        u32::from_ne_bytes([info[0], info[1], info[2], info[3]]),
+        u64::from_ne_bytes([info[8], info[9], info[10], info[11], info[12], info[13], info[14], info[15]]),
+    );
+    let is_that_folder = std::fs::metadata(&path).is_ok_and(|found| {
+        use std::os::unix::fs::MetadataExt;
+        found.ino() == number && found.dev() == u64::from(device)
+    });
+    if is_that_folder {
+        Folder::In(path)
+    } else {
+        Folder::Unknown
     }
 }
 

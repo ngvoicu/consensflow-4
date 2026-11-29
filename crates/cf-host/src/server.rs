@@ -277,6 +277,10 @@ impl HostServer {
             board.closing();
         }
         self.panes.kill_all();
+        // Ended by the host itself: nothing of theirs is for a later host to end.
+        if let Some(board) = &board {
+            board.closed();
+        }
         let _ = std::fs::remove_file(&self.socket_path);
         Ok(())
     }

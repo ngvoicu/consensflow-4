@@ -5092,6 +5092,186 @@ fn what_ends_by_itself_while_it_is_looked_for_is_not_said_to_be_left_running() {
     assert!(!said.contains("outside its copies") && !said.contains("could not be told"), "{said}");
 }
 
+// From the second look at the ending (T-59, at `9d4f33a`): the reviewer's probes, taken
+// into the suite. The third is the case that look named as left: said here as it is.
+
+/// A build server's two scripts, in `out`: a client that starts the server in a session of
+/// its own and lives two seconds more (as a build's client does), and the server, which
+/// works in `$2` and, for each folder written into `out/request`, runs a job there and
+/// writes the job's number into `out/job.pid`.
+#[cfg(target_os = "macos")]
+fn a_build_server(out: &Path) -> (PathBuf, PathBuf) {
+    let server = out.join("server.sh");
+    std::fs::write(
+        &server,
+        "cd \"$2\"; echo $$ > \"$1/server.pid\"\n\
+         while :; do\n\
+           if [ -s \"$1/request\" ]; then d=$(cat \"$1/request\"); rm -f \"$1/request\"\n\
+             (cd \"$d\" && exec perl -e 'open(F,\">\",$ARGV[0]); print F $$; close F; sleep 600' \"$1/job.pid\") &\n\
+           fi\n\
+           sleep 0.1\n\
+         done\n",
+    )
+    .unwrap();
+    let client = out.join("client.sh");
+    std::fs::write(
+        &client,
+        "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh \"$1\" \"$2\" \"$3\" < /dev/null > /dev/null 2>&1 &\n\
+         sleep 2\n",
+    )
+    .unwrap();
+    (client, server)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn after_a_killed_host_a_server_that_works_elsewhere_is_left_with_the_jobs_it_runs_for_others() {
+    // The server w1's command started works in a folder of its own, and runs a job for w2
+    // in w2's copy. The host is killed with both seats at work. At Resume the server is
+    // w1's, and is left alone (it works outside w1's copies); w2's job is nobody's to end.
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let _ends = EndsItsOwn {
+        files: vec![out.join("server.pid"), out.join("job.pid")],
+        mark: out.to_string_lossy().into_owned(),
+    };
+    let (client, server) = a_build_server(&out);
+    let o = out.display();
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox > /dev/null; /bin/sh {} {} {o} {o}; sleep 600", client.display(), server.display()),
+            "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
+        ],
+    );
+    scene.seat(
+        "w2",
+        "worker",
+        &[
+            &format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600"),
+            "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Start", "--brief", "Build.", "--to", "w1"]);
+    wait(20, "the server to run", || number_in(&out.join("server.pid")).is_some());
+    let server_pid = number_in(&out.join("server.pid")).unwrap();
+    wait(10, "the server to be written down as w1's", || is_written_down_as(&scene, "w1", server_pid));
+    scene.cf4(&["task", "new", "Job", "--brief", "Run a job.", "--to", "w2"]);
+    wait(20, "w2's job to run", || number_in(&out.join("job.pid")).is_some());
+    let job = number_in(&out.join("job.pid")).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    scene.kill_host();
+    std::thread::sleep(Duration::from_secs(1));
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+    assert!(is_running(job), "w2's job, run by a server w1 started, was ended");
+    assert!(is_running(server_pid), "the server, which works in a folder of its own, was ended");
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!said.contains(&format!("(pid {job})")), "{said}");
+    assert!(said.contains("left running outside its copies") && said.contains(&format!("(pid {server_pid})")), "{said}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_server_inside_the_seats_own_copy_is_ended_with_what_it_started_there_and_that_is_said() {
+    // What is left, and named as left (T-59): a build server w1's command started works
+    // in w1's own copy; the person has it run a job there, and another in the project.
+    // After a killed host, the server is one of w1's leftovers in its copy and is ended;
+    // the job it ran in that copy goes with it, since nothing tells a job such a server
+    // ran for the seat from one it ran for someone else in the same folder. That is said
+    // as what it is. The job in the project is left alone, and is not said to be what
+    // w1's terminal left; a process of the person's own in the copy is left alone.
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let strange = out.join("stranger.pid");
+    let _ends = EndsItsOwn {
+        files: vec![out.join("server.pid"), out.join("job.pid"), out.join("job2.pid"), strange.clone()],
+        mark: out.to_string_lossy().into_owned(),
+    };
+    let (client, server) = a_build_server(&out);
+    let o = out.display();
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // The server works in the copy the command runs in: w1's own.
+            &format!("cf4 inbox > /dev/null; /bin/sh {} {} {o} \"$PWD\"; sleep 600", client.display(), server.display()),
+            "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--to", "w1"]);
+    wait(20, "the server to run", || number_in(&out.join("server.pid")).is_some());
+    let server_pid = number_in(&out.join("server.pid")).unwrap();
+    wait(10, "the server to be written down as w1's", || is_written_down_as(&scene, "w1", server_pid));
+    let copy = scene.root.join("copies").join("demo").join("T-1");
+    std::fs::write(out.join("request"), format!("{}\n", copy.display())).unwrap();
+    wait(10, "the person's job to run", || number_in(&out.join("job.pid")).is_some());
+    let job = number_in(&out.join("job.pid")).unwrap();
+    std::fs::write(out.join("request"), format!("{}\n", scene.project.display())).unwrap();
+    wait(10, "the person's second job to run", || number_in(&out.join("job.pid")).is_some_and(|n| n != job));
+    let job_in_project = number_in(&out.join("job.pid")).unwrap();
+    std::fs::write(out.join("job2.pid"), job_in_project.to_string()).unwrap();
+    std::fs::write(out.join("job.pid"), job.to_string()).unwrap();
+    let stranger = a_stranger_working_in(&copy, &strange, &out.join("a-stranger"));
+    // The host is killed before it has seen the jobs: they are the server's alone.
+    scene.kill_host();
+    std::thread::sleep(Duration::from_secs(1));
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(is_running(stranger), "the person's own process was ended: {said}");
+    assert!(is_running(job_in_project), "a job in the project was ended: {said}");
+    // The job in the project is not said to be what w1's terminal left.
+    let of_the_terminal = said.split("; ").find(|part| part.contains("left running outside its copies")).unwrap_or_default();
+    assert!(!of_the_terminal.contains(&format!("(pid {job_in_project})")), "{said}");
+    // The server was ended, as w1's own in its copy.
+    assert!(!is_running(server_pid), "{said}");
+    assert!(said.contains("it was ended") && said.contains(&format!("(pid {server_pid})")), "{said}");
+    // The named exception: the job it ran in that copy went with it, and that is said.
+    if !is_running(job) {
+        assert!(said.contains("with what it had started there") && said.contains(&format!("(pid {job})")), "{said}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn what_an_accept_kept_a_copy_for_is_not_ended_at_the_seats_next_start() {
+    // An ordinary start, with no host killed: w1's command leaves a program in T-1's copy
+    // (a preview for the person); the accept keeps the copy for it and says so; w1 is
+    // given T-2. What the host itself saw end, and ended as far as it ends things, is not
+    // for a later start to end: the preview runs on.
+    let scene = Scene::apart();
+    let left = scene.out.join("left.pid");
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.out.to_string_lossy().into_owned() };
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; {} < /dev/null > /dev/null 2>&1 & sleep 1.5; echo hi > hello.txt; cf4 task finish 'a preview is up'",
+                a_command_in_a_session_of_its_own(&left.to_string_lossy())
+            ),
+            "cf4 inbox > /dev/null; sleep 1; cf4 task finish 'second task done'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Preview", "--brief", "Leave a preview up.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let preview = number_in(&left).unwrap();
+    wait(10, "the preview to be written down as w1's", || is_written_down_as(&scene, "w1", preview));
+    let (_, accepted, _) = scene.accept_raw("T-1");
+    assert!(accepted.contains("Its copy was kept: a program is still working in it"), "{accepted}");
+    assert!(is_running(preview), "the accept ended it");
+    scene.cf4(&["task", "new", "Again", "--brief", "Something else.", "--to", "w1"]);
+    scene.wait_task("T-2", TaskState::Done);
+    assert!(is_running(preview), "what the accept kept T-1's copy for was ended at w1's next start");
+    assert_eq!(seat_shown(&scene, "w1").note, None);
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_host_that_only_lists_ends_nothing_and_says_what_it_found() {

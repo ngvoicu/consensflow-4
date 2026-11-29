@@ -1042,6 +1042,13 @@ impl Ledger {
         Ok(())
     }
 
+    /// Forgets what was written down of every seat's terminals: a host that ended them all
+    /// itself, as it stopped, leaves nothing of theirs for a later host to end.
+    pub fn seat_processes_forget_all(&self) -> Result<(), LedgerError> {
+        self.conn()?.execute("DELETE FROM seat_processes", [])?;
+        Ok(())
+    }
+
     /// Forgets these of a seat's rows, each by its unique id and version: they name
     /// nothing that runs any more.
     pub fn seat_processes_drop(
