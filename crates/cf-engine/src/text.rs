@@ -1,6 +1,8 @@
 //! The words the board itself writes to an agent. One place, so the command line and the
 //! MCP server say the same thing.
 
+use std::fmt::Write as _;
+
 use cf_proto::MessageKind;
 
 /// The one short line that tells a pane it has something to read. It is the only text the
@@ -251,6 +253,43 @@ fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person:
             format!("Only the person can start it: {ask_the_person}.")
         }
     }
+}
+
+/// What whoever asked for a task to be accepted is told when its merge is found made and
+/// the board had not written it down: they were never answered. The copy was kept, since
+/// nobody looked at what its terminal left.
+pub fn merged_unwritten_body(
+    task: &str,
+    commit: &str,
+    branch: &str,
+    copy: Option<&str>,
+    for_the_person: bool,
+) -> String {
+    let short: String = commit.chars().take(10).collect();
+    let mut out = format!(
+        "{task} is merged into the project ({short}, in {branch}). The merge was made and \
+         the board had not written it down, so you were not answered. {task} is finished now."
+    );
+    if let Some(copy) = copy {
+        let _ = write!(out, " Its copy was kept at {copy}: nothing there was looked at since.");
+        if for_the_person {
+            let _ = write!(out, " Remove it when you have looked: cf4 copy remove {task}");
+        } else {
+            out.push_str(" Removing it is the person's to ask.");
+        }
+    }
+    out
+}
+
+/// What whoever asked for a task to be accepted is told when nothing more was heard of the
+/// merge and the project cannot be read to look for it.
+pub fn merge_not_looked_for_body(task: &str, branch: &str, why: &str) -> String {
+    format!(
+        "{task} was being merged when nothing more was heard of it, and whether the merge \
+         was made could not be read from the project: {why}. {task} is left as it was. \
+         Accept it again when the project can be read: if its work is in {branch} already, \
+         that is only written down."
+    )
 }
 
 /// What whoever was told a seat was not reached is told when it reads after all: what was

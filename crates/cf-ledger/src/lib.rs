@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -23,7 +23,23 @@ const UPGRADES: &[(i64, &str)] = &[
     (7, TASK_SAID),
     (8, MESSAGE_SAID_UNREACHED),
     (9, TASK_SHOWN),
+    (10, ACCEPTING),
 ];
+
+/// A merge that is about to be made: written when every check of an accept has passed,
+/// taken away when the task is written down as accepted. One that is still here when the
+/// board opens is an accept nobody heard the end of: whether its commit is in its branch
+/// says whether the merge was made.
+const ACCEPTING: &str = "
+CREATE TABLE accepting (
+    task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    commit_id TEXT NOT NULL,
+    branch    TEXT NOT NULL,
+    asked_by  INTEGER NOT NULL,
+    told      INTEGER NOT NULL DEFAULT 0,
+    at_ms     INTEGER NOT NULL
+);
+";
 
 /// What of a task's work was last shown to whoever may accept it: the tree a look at its
 /// copy gave, for the person and for each seat that looked. Accept merges that tree and no
@@ -55,6 +71,31 @@ ALTER TABLE tasks ADD COLUMN said TEXT;
 /// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
 /// not getting on. Told once for each such time: the mark is kept here, where a terminal or
 /// a host started again finds it.
+/// A merge that was about to be made: see `accepting` in the layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepting {
+    pub task_id: i64,
+    /// The copy's commit that was going into the project.
+    pub commit: String,
+    /// The project's branch it was going into.
+    pub branch: String,
+    /// The seat that asked; `None` is the person.
+    pub asked_by: Option<i64>,
+    /// Somebody was told that it could not be looked for.
+    pub told: bool,
+}
+
+fn accepting_row(row: &Row<'_>) -> Raw<Accepting> {
+    let asked_by: i64 = row.get(3)?;
+    Ok(Ok(Accepting {
+        task_id: row.get(0)?,
+        commit: row.get(1)?,
+        branch: row.get(2)?,
+        asked_by: (asked_by != THE_PERSON).then_some(asked_by),
+        told: row.get::<_, i64>(4)? != 0,
+    }))
+}
+
 /// In `task_shown.reader`: the person, who holds no seat. Seats are numbered from 1.
 const THE_PERSON: i64 = 0;
 
@@ -162,6 +203,14 @@ CREATE TABLE task_shown (
     reader  INTEGER NOT NULL,
     tree    TEXT NOT NULL,
     PRIMARY KEY (task_id, reader)
+);
+CREATE TABLE accepting (
+    task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    commit_id TEXT NOT NULL,
+    branch    TEXT NOT NULL,
+    asked_by  INTEGER NOT NULL,
+    told      INTEGER NOT NULL DEFAULT 0,
+    at_ms     INTEGER NOT NULL
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
 CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
@@ -866,6 +915,59 @@ impl Ledger {
         Ok(())
     }
 
+    /// Writes down that a task's merge is about to be made: this commit into this branch,
+    /// asked for by this seat (`None`: the person). It takes the place of an earlier one.
+    pub fn accepting_set(
+        &self,
+        task_id: i64,
+        commit: &str,
+        branch: &str,
+        asked_by: Option<i64>,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO accepting (task_id, commit_id, branch, asked_by, told, at_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5)
+             ON CONFLICT (task_id) DO UPDATE SET commit_id = excluded.commit_id,
+                 branch = excluded.branch, asked_by = excluded.asked_by, told = 0,
+                 at_ms = excluded.at_ms",
+            params![task_id, commit, branch, asked_by.unwrap_or(THE_PERSON), now_ms as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Takes away what was written of a task's merge under way.
+    pub fn accepting_clear(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("DELETE FROM accepting WHERE task_id = ?1", [task_id])?;
+        Ok(())
+    }
+
+    /// Writes down that somebody was told a merge under way could not be looked for.
+    pub fn accepting_set_told(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("UPDATE accepting SET told = 1 WHERE task_id = ?1", [task_id])?;
+        Ok(())
+    }
+
+    /// Every merge that was about to be made and was never written down as made.
+    pub fn accepting_all(&self) -> Result<Vec<Accepting>, LedgerError> {
+        self.many(
+            "SELECT task_id, commit_id, branch, asked_by, told FROM accepting ORDER BY task_id",
+            [],
+            accepting_row,
+        )
+    }
+
+    /// The merge under way of one task, if one is written down.
+    pub fn accepting_of(&self, task_id: i64) -> Result<Option<Accepting>, LedgerError> {
+        self.one(
+            "SELECT task_id, commit_id, branch, asked_by, told FROM accepting WHERE task_id = ?1",
+            [task_id],
+            accepting_row,
+        )
+    }
+
     /// Writes down what of a task's work was shown to a reader: the tree their look gave.
     /// `seat` is the seat that looked; `None` is the person.
     pub fn task_set_shown(&self, task_id: i64, seat: Option<i64>, tree: &str) -> Result<(), LedgerError> {
@@ -1278,7 +1380,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1322,7 +1424,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1352,7 +1454,7 @@ mod tests {
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1399,7 +1501,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1429,7 +1531,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting;
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1462,7 +1564,7 @@ mod tests {
         ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; PRAGMA user_version = 6;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
 
@@ -1491,7 +1593,7 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; PRAGMA user_version = 7;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 7;")
             .unwrap();
         drop(old);
 
@@ -1532,7 +1634,7 @@ mod tests {
         assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; PRAGMA user_version = 8;")
+        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 8;")
             .unwrap();
         drop(old);
 
@@ -1563,7 +1665,7 @@ mod tests {
         assert_eq!(ledger.task_shown(task.id, Some(8)).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("DROP TABLE task_shown; PRAGMA user_version = 9;").unwrap();
+        old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; PRAGMA user_version = 9;").unwrap();
         drop(old);
 
         // It opens, the task is there as before, and nobody was shown its work.
@@ -1571,6 +1673,50 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
         assert_eq!(ledger.task_shown(task.id, None).unwrap(), None);
         ledger.task_set_shown(task.id, None, "tree-d").unwrap();
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_tenth_layout_gets_no_merge_under_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
+        let other = ledger.task_add(project.id, "More", "Do more.", 1).unwrap();
+        // One for a task, the last one written; taken away alone; told once.
+        assert!(ledger.accepting_all().unwrap().is_empty());
+        ledger.accepting_set(task.id, "c1", "main", None, 5).unwrap();
+        ledger.accepting_set_told(task.id).unwrap();
+        ledger.accepting_set(task.id, "c2", "main", Some(7), 6).unwrap();
+        ledger.accepting_set(other.id, "c3", "next", None, 7).unwrap();
+        let first = Accepting { task_id: task.id, commit: "c2".to_owned(), branch: "main".to_owned(), asked_by: Some(7), told: false };
+        let second = Accepting { task_id: other.id, commit: "c3".to_owned(), branch: "next".to_owned(), asked_by: None, told: false };
+        assert_eq!(ledger.accepting_all().unwrap(), [first.clone(), second.clone()]);
+        ledger.accepting_set_told(other.id).unwrap();
+        assert_eq!(ledger.accepting_of(other.id).unwrap(), Some(Accepting { told: true, ..second }));
+        ledger.accepting_clear(other.id).unwrap();
+        assert_eq!(ledger.accepting_all().unwrap(), [first]);
+        assert_eq!(ledger.accepting_of(other.id).unwrap(), None);
+        // A task that is withdrawn takes its own with it.
+        ledger.accepting_set(other.id, "c3", "next", None, 7).unwrap();
+        ledger.task_set_shown(other.id, None, "tree").unwrap();
+        ledger.task_withdraw(other.id).unwrap();
+        assert_eq!(ledger.task(other.id).unwrap(), None);
+        assert_eq!(ledger.accepting_of(other.id).unwrap(), None);
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DROP TABLE accepting; PRAGMA user_version = 10;").unwrap();
+        drop(old);
+
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
+        assert!(ledger.accepting_all().unwrap().is_empty());
+        ledger.accepting_set(task.id, "c1", "main", None, 5).unwrap();
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

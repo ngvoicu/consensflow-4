@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cf_base::time::Clock;
-use cf_ledger::{Ledger, LedgerError, Message, NewMessage, NewSeat, Party, Project, Seat, Task};
+use cf_ledger::{
+    Accepting, Ledger, LedgerError, Message, NewMessage, NewSeat, Party, Project, Seat, Task,
+};
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::SeatSpec;
 use cf_proto::{
@@ -61,6 +63,17 @@ impl Caller {
 pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
+}
+
+/// What became of a merge that was about to be made and was never written down as made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// Its commit is in its branch: the task is written down as accepted, its copy kept.
+    Accepted,
+    /// It is not: the merge was not made, and the task waits to be accepted as before.
+    NotMade,
+    /// The project could not be read: it stays written down, to be looked for again.
+    Unknown,
 }
 
 /// Why a worker is not getting on with its task, as whoever decides on the task is told.
@@ -980,10 +993,113 @@ impl Board {
     fn accepted_as_one(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
         self.ledger
             .task_set_state(task_id, TaskState::Finished, self.now())?;
+        // Written down as made: nothing of the merge is left to look for.
+        self.ledger.accepting_clear(task_id)?;
         if copy_removed {
             self.ledger.copy_remove(task_id)?;
         }
         self.reread(task_id)
+    }
+
+    /// Writes down that a task's merge is about to be made: this commit into this branch,
+    /// asked for by `caller`. Every check has passed by now. It is taken away when the task
+    /// is written down as accepted; one that is still there later is an accept nobody heard
+    /// the end of, and is settled by what the project holds ([`Board::settle_accepting`]).
+    pub fn accepting(
+        &self,
+        task_id: i64,
+        commit: &str,
+        branch: &str,
+        caller: &Caller,
+    ) -> Result<(), BoardError> {
+        let asked_by = match caller {
+            Caller::Seat(seat) => Some(seat.id),
+            Caller::Person => None,
+        };
+        self.ledger
+            .accepting_set(task_id, commit, branch, asked_by, self.now())?;
+        Ok(())
+    }
+
+    /// Settles a merge that was about to be made and was never written down as made, by
+    /// whether its commit is in its branch (`in_branch`; an `Err` is why the project could
+    /// not be read).
+    ///
+    /// In the branch: the merge was made. The task is written down as accepted, its copy
+    /// kept, since nobody looked at what its terminal left; and whoever asked is told, who
+    /// was never answered. Not in the branch: the merge was not made, and the task waits to
+    /// be accepted as before. Not readable: it stays written down, to be looked for again,
+    /// and whoever asked is told why, once.
+    pub fn settle_accepting(
+        &self,
+        mark: &Accepting,
+        in_branch: Result<bool, String>,
+    ) -> Result<Settled, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.settle_accepting_as_one(mark, in_branch))
+    }
+
+    fn settle_accepting_as_one(
+        &self,
+        mark: &Accepting,
+        in_branch: Result<bool, String>,
+    ) -> Result<Settled, BoardError> {
+        let Some(task) = self.ledger.task(mark.task_id)? else {
+            return Ok(Settled::NotMade);
+        };
+        // Whoever asked, if that seat is still on the board; the person otherwise.
+        let asked = match mark.asked_by {
+            Some(seat_id) => self.ledger.seat(seat_id)?.map(|seat| Party::Seat(seat.id)),
+            None => None,
+        };
+        let for_the_person = asked.is_none();
+        let label = task_label(task.id);
+        let note = |body: &str| {
+            self.ledger.message_add(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: asked.unwrap_or(Party::Person),
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body,
+                    reply_to: None,
+                },
+                self.now(),
+            )
+        };
+        match in_branch {
+            Ok(true) => {
+                // Only a task that still waits to be accepted: one that was written down
+                // meanwhile needs nothing but the mark gone.
+                if task.state == TaskState::Done {
+                    self.ledger
+                        .task_set_state(task.id, TaskState::Finished, self.now())?;
+                    let copy = self.ledger.copy_of(task.id)?;
+                    note(&text::merged_unwritten_body(
+                        &label,
+                        &mark.commit,
+                        &mark.branch,
+                        copy.as_ref().map(|copy| copy.path.as_str()),
+                        for_the_person,
+                    ))?;
+                }
+                self.ledger.accepting_clear(task.id)?;
+                Ok(Settled::Accepted)
+            }
+            Ok(false) => {
+                self.ledger.accepting_clear(task.id)?;
+                Ok(Settled::NotMade)
+            }
+            Err(why) => {
+                if !mark.told && task.state == TaskState::Done {
+                    note(&text::merge_not_looked_for_body(&label, &mark.branch, &why))?;
+                    self.ledger.accepting_set_told(task.id)?;
+                }
+                Ok(Settled::Unknown)
+            }
+        }
     }
 
     /// Sends a done task back to its seat with what to change.
@@ -1022,6 +1138,9 @@ impl Board {
         }
         let now = self.now();
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+        // Sent back, it is not being merged: a merge nobody heard the end of was not made,
+        // or the task would not be here to send back with its work still its own.
+        self.ledger.accepting_clear(task.id)?;
         self.new_round(task.id)?;
         self.ledger.message_add(
             &NewMessage {
@@ -2409,6 +2528,93 @@ mod tests {
             assert!(body.lines().any(|is| is == line), "{line:?} is not a line of: {body:?}");
         }
         assert!(!body.contains(['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}']), "{body:?}");
+    }
+
+    #[test]
+    fn a_merge_nobody_heard_the_end_of_is_settled_by_what_the_project_holds() {
+        // The board writes down a merge it is about to make. If the host stops between the
+        // merge and the task being written down as accepted, that is all that is left.
+        let reported = || {
+            let demo = demo();
+            let task = given(&demo);
+            read(&demo, &demo.worker);
+            demo.board.task_finish(&demo.worker, None, "done").unwrap();
+            read(&demo, &demo.chief);
+            demo.board
+                .accepting(task.id, "c0ffee1234567890", "main", &demo.chief)
+                .unwrap();
+            (demo, task)
+        };
+        let mark = |demo: &Demo, task: &Task| demo.board.ledger().accepting_of(task.id).unwrap();
+        let state = |demo: &Demo, task: &Task| demo.board.ledger().task(task.id).unwrap().unwrap().state;
+
+        // In its branch: the merge was made. The task is finished, its copy kept, and the
+        // Chief, who asked and was never answered, is told.
+        let (demo, task) = reported();
+        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true)).unwrap();
+        assert_eq!(settled, Settled::Accepted);
+        assert_eq!(state(&demo, &task), TaskState::Finished);
+        assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
+        assert_eq!(mark(&demo, &task), None);
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
+        assert_eq!(
+            told[0].body,
+            "T-1 is merged into the project (c0ffee1234, in main). The merge was made and the \
+             board had not written it down, so you were not answered. T-1 is finished now. Its \
+             copy was kept at /copies/demo/T-1: nothing there was looked at since. Removing it \
+             is the person's to ask."
+        );
+        assert!(read(&demo, &Caller::Person).is_empty());
+        // Asked again, it is said to be merged already.
+        let again = demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap_err();
+        assert!(again.to_string().contains("T-1 is finished: it was accepted and merged before"), "{again}");
+
+        // Not in its branch: the merge was not made. The task waits as before, and nobody
+        // is told anything.
+        let (demo, task) = reported();
+        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false)).unwrap();
+        assert_eq!(settled, Settled::NotMade);
+        assert_eq!(state(&demo, &task), TaskState::Done);
+        assert_eq!(mark(&demo, &task), None);
+        assert!(read(&demo, &demo.chief).is_empty() && read(&demo, &Caller::Person).is_empty());
+        demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap();
+
+        // The project cannot be read: it stays written down, and whoever asked is told
+        // why, once, however often it is looked for.
+        let (demo, task) = reported();
+        for _ in 0..2 {
+            let unread = Err("the project's folder is not there".to_owned());
+            let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), unread).unwrap();
+            assert_eq!(settled, Settled::Unknown);
+        }
+        assert_eq!(state(&demo, &task), TaskState::Done);
+        assert!(mark(&demo, &task).is_some());
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].body.contains("could not be read from the project: the project's folder is not there"), "{}", told[0].body);
+        // Found later, it is settled as any other.
+        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true)).unwrap();
+        assert_eq!((settled, state(&demo, &task)), (Settled::Accepted, TaskState::Finished));
+
+        // The person asked: the person is told, and how to remove the copy.
+        let (demo, task) = reported();
+        demo.board.accepting(task.id, "c0ffee1234567890", "main", &Caller::Person).unwrap();
+        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true)).unwrap();
+        let told = read(&demo, &Caller::Person);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].body.ends_with("Remove it when you have looked: cf4 copy remove T-1"), "{}", told[0].body);
+        assert!(read(&demo, &demo.chief).is_empty());
+
+        // Written down as accepted in the ordinary way, or sent back: nothing is left to
+        // look for.
+        let (demo, task) = reported();
+        demo.board.accepted(task.id, true).unwrap();
+        assert_eq!(mark(&demo, &task), None);
+        let (demo, task) = reported();
+        demo.board.rework(&demo.chief, &demo.project, task.id, "Say hello instead.").unwrap();
+        assert_eq!(mark(&demo, &task), None);
     }
 
     #[test]

@@ -3672,6 +3672,116 @@ fn accept_merges_the_work_it_names_whatever_the_board_showed_since() {
     assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "a later version\n");
 }
 
+// A merge nobody heard the end of. The board writes down a merge when every check has
+// passed, makes it, and then writes the task down as accepted. A host that stops between
+// the two leaves the work in the project and the task still waiting to be accepted.
+
+/// The scene's store, read while its host is stopped.
+fn store_of(scene: &Scene) -> cf_ledger::Ledger {
+    cf_ledger::Ledger::open(&scene.root.join("board.sqlite3")).unwrap()
+}
+
+fn started_again(scene: &mut Scene) {
+    scene.host = Host::start(
+        &scene.root,
+        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing },
+    );
+}
+
+#[test]
+fn a_merge_made_just_before_the_host_stopped_is_found_when_it_opens_again() {
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["inbox"]);
+    scene.cf4(&["task", "diff", "T-1"]);
+
+    // The host stops. What an accept does up to the moment it would have written the task
+    // down is done here as the host does it: the merge is written down, then made.
+    scene.host.stop();
+    let store = store_of(&scene);
+    let copy = store.copy_of(1).unwrap().unwrap();
+    let copies = cf_worktrees::WorktreeManager::new(scene.root.join("copies"));
+    let outcome = copies
+        .accept_copy_marked(&scene.project, &copy, "Say hi", None, &mut |merging| {
+            store.accepting_set(1, &merging.commit, &merging.branch, None, 0).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(outcome, cf_proto::AcceptOutcome::Merged { .. }), "{outcome:?}");
+    let merged = store.accepting_of(1).unwrap().unwrap();
+    assert_eq!(store.task(1).unwrap().unwrap().state, TaskState::Done);
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
+    drop(store);
+
+    // Opened again, the board finds the merge in the project and writes the task down. The
+    // person, who asked and was never answered, is told; the copy is kept.
+    started_again(&mut scene);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    let told = scene.cf4(&["inbox"]);
+    let short: String = merged.commit.chars().take(10).collect();
+    assert!(told.contains(&format!("T-1 is merged into the project ({short}, in ")), "{told}");
+    assert!(told.contains("the board had not written it down, so you were not answered"), "{told}");
+    assert!(told.contains("Remove it when you have looked: cf4 copy remove T-1"), "{told}");
+    assert_eq!(told.matches("is merged into the project").count(), 1, "{told}");
+    assert!(Path::new(&copy.path).is_dir());
+    // Asked again, it is said to be merged already; and the copy goes at the person's word.
+    let (ok, _, why) = scene.accept_raw("T-1");
+    assert!(!ok && why.contains("T-1 is finished: it was accepted and merged before"), "{why}");
+    assert!(scene.cf4(&["copy", "remove", "T-1"]).contains("removed"), "copy remove");
+    assert!(!Path::new(&copy.path).exists());
+
+    // Opened once more: nothing is left to find, and nothing is said twice.
+    scene.host.stop();
+    assert!(store_of(&scene).accepting_all().unwrap().is_empty());
+    started_again(&mut scene);
+    assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
+}
+
+#[test]
+fn a_merge_that_was_written_down_and_never_made_leaves_the_task_to_be_accepted() {
+    let mut scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["inbox"]);
+
+    // The host stops with the merge written down and not made: the copy's commit is there,
+    // the project is where it was.
+    scene.host.stop();
+    let store = store_of(&scene);
+    let copy = store.copy_of(1).unwrap().unwrap();
+    let project_before = git(&scene.project, &["rev-parse", "HEAD"]);
+    let branch = git(&scene.project, &["symbolic-ref", "--short", "HEAD"]);
+    git(Path::new(&copy.path), &["add", "hello.txt"]);
+    git(Path::new(&copy.path), &["commit", "-q", "-m", "T-1"]);
+    let commit = git(Path::new(&copy.path), &["rev-parse", "HEAD"]);
+    store.accepting_set(1, commit.trim(), branch.trim(), None, 0).unwrap();
+    drop(store);
+
+    // Opened again: the merge is not in the project, so it was not made. The task waits
+    // as before, nobody is told anything, and it is accepted in the ordinary way.
+    started_again(&mut scene);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+    assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), project_before);
+    assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
+    assert!(scene.accept("T-1").contains("T-1 is merged into the project"));
+
+    // An accept that ran its course leaves nothing written down; nor does one that was
+    // refused for a conflict.
+    scene.seat("w2", "worker", &["cf4 inbox > /dev/null; echo theirs > hello.txt; cf4 task finish 'changed it'"]);
+    scene.cf4(&["task", "new", "Change it", "--brief", "Change hello.txt.", "--to", "w2"]);
+    scene.wait_task("T-2", TaskState::Done);
+    std::fs::write(scene.project.join("hello.txt"), "ours\n").unwrap();
+    git(&scene.project, &["add", "hello.txt"]);
+    git(&scene.project, &["commit", "-q", "-m", "ours"]);
+    let (_, said, why) = scene.accept_raw("T-2");
+    assert!(format!("{said}{why}").contains("T-2 was not merged: it conflicts"), "{said}{why}");
+    scene.host.stop();
+    assert!(store_of(&scene).accepting_all().unwrap().is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn work_that_the_projects_commit_hook_changes_is_shown_again_before_it_is_merged() {

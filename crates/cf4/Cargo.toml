@@ -22,7 +22,9 @@ vt100.workspace = true
 [dev-dependencies]
 base64.workspace = true
 cf-harness.workspace = true
+cf-ledger.workspace = true
 cf-process.workspace = true
+cf-worktrees.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 

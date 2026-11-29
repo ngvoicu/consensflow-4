@@ -333,6 +333,21 @@ pub fn is_ancestor(repo_dir: &Path, ancestor_ref: &str, descendant_ref: &str) ->
     )
 }
 
+/// Whether `commit` is in the history of `of`: yes, no, or git could not say (a name it
+/// does not know, a folder that is no repository). "Could not say" is never "no".
+pub fn ancestry(repo_dir: &Path, commit: &str, of: &str) -> Result<bool, WorktreeError> {
+    let args = ["merge-base", "--is-ancestor", commit, of];
+    let out = git(repo_dir, &args)?;
+    match out.code {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(WorktreeError::Git {
+            cmd: format!("git {}", args.join(" ")),
+            stderr: said(&out.stderr),
+        }),
+    }
+}
+
 pub fn stage_individual_paths(dir: &Path, paths: &[String]) -> Result<(), WorktreeError> {
     if paths.is_empty() {
         return Ok(());

@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
-use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
+use cf_engine::{
+    text, Board, BoardError, Caller, GaveUp, Hold, Settled, Step, Telling, Trouble, Way,
+};
 use cf_harness::{DeliveryDoor, Harness, LastReply, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
@@ -275,7 +277,7 @@ impl BoardRuntime {
             .map(|harness| (harness.id(), Arc::clone(harness)))
             .collect();
         let (changed, _) = broadcast::channel(64);
-        Ok(Arc::new(Self {
+        let runtime = Self {
             board,
             cfg,
             socket_path: socket_path.to_path_buf(),
@@ -290,7 +292,52 @@ impl BoardRuntime {
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
             rt,
-        }))
+        };
+        // Before any seat is started and before anyone is answered: a task whose merge was
+        // made as the host last stopped is written down as accepted.
+        runtime.settle_accepting();
+        Ok(Arc::new(runtime))
+    }
+
+    /// Settles every merge that was written down as about to be made and never as made:
+    /// an accept nobody heard the end of, because the host stopped in the middle of it.
+    /// Done as the board opens, before any seat is started. Nothing here stops the open.
+    fn settle_accepting(&self) {
+        let Ok(marks) = self.board.ledger().accepting_all() else {
+            return;
+        };
+        for mark in marks {
+            self.settle(&mark);
+        }
+    }
+
+    /// As [`BoardRuntime::settle_accepting`], for one task, if anything is written down
+    /// for it.
+    fn settle_accepting_of(&self, task_id: i64) -> Option<Settled> {
+        let mark = self.board.ledger().accepting_of(task_id).ok()??;
+        self.settle(&mark)
+    }
+
+    /// Whether the merge was made is read from the project: its commit is in its branch,
+    /// or it is not. A project that cannot be read says neither.
+    fn settle(&self, mark: &cf_ledger::Accepting) -> Option<Settled> {
+        let ledger = self.board.ledger();
+        let project = ledger
+            .task(mark.task_id)
+            .ok()
+            .flatten()
+            .and_then(|task| ledger.project(task.project_id).ok().flatten());
+        let in_branch = match project {
+            None => Err("its project is no longer on the board".to_owned()),
+            Some(project) if !Path::new(&project.dir).is_dir() => {
+                Err(format!("its folder {} is not there", project.dir))
+            }
+            Some(project) => self
+                .worktrees(&project)
+                .is_merged(Path::new(&project.dir), &mark.commit, &mark.branch)
+                .map_err(|e| e.to_string()),
+        };
+        self.board.settle_accepting(mark, in_branch).ok()
     }
 
     /// The host is ending every terminal: none of them ends by itself from here on.
@@ -1059,26 +1106,55 @@ impl BoardRuntime {
                 shown
             }
         };
-        let outcome = worktrees
-            .accept_copy_shown(Path::new(&project.dir), &copy, &task.title, &shown)
-            .map_err(|e| match e {
-                // It was what was shown a moment ago, and the commit of it is not: the
-                // commit itself changed it, or something wrote there in that moment.
-                cf_worktrees::WorktreeError::ChangedSinceShown => refused(format!(
-                    "{label} was changed as it was committed: by a commit hook of the \
-                     project's, or by something that wrote into its copy at that moment. \
-                     Nothing was merged. Look at it as it is now: {look}. Accept merges what \
-                     you were shown."
-                )),
-                e => refused(format!("{label} could not be merged: {e}")),
-            })?;
-        if !matches!(outcome, AcceptOutcome::Merged { .. }) {
-            return Ok(BoardReply::Accept {
-                outcome,
-                copy: None,
-                task: self.board.task_view(&task)?,
-            });
-        }
+        // The merge is written down before it is made, when every check has passed: this
+        // commit, into this branch. If the host stops before the task is written down as
+        // accepted, that is what tells the merge was made when the board opens again.
+        let mut write_down = |merging: &cf_worktrees::Merging| {
+            self.board
+                .accepting(task.id, &merging.commit, &merging.branch, caller)
+                .map_err(|e| {
+                    cf_worktrees::WorktreeError::NotMerged(format!(
+                        "the board could not write down the merge it was about to make ({e})"
+                    ))
+                })
+        };
+        let outcome = worktrees.accept_copy_marked(
+            Path::new(&project.dir),
+            &copy,
+            &task.title,
+            Some(&shown),
+            &mut write_down,
+        );
+        let outcome = match outcome {
+            Ok(outcome @ AcceptOutcome::Merged { .. }) => outcome,
+            not_merged => {
+                // Nothing says it was merged. What was written down of a merge about to be
+                // made is settled now by what the project holds, not left for the next
+                // time the board opens; if the work is there after all, the task is
+                // written down and its terminal ended, as after any merge.
+                if self.settle_accepting_of(task.id) == Some(Settled::Accepted) {
+                    if let Some(seat_id) = task.assignee {
+                        self.end_pane(seat_id);
+                    }
+                }
+                return match not_merged {
+                    Ok(outcome) => Ok(BoardReply::Accept {
+                        outcome,
+                        copy: None,
+                        task: self.board.task_view(&task)?,
+                    }),
+                    // It was what was shown a moment ago, and the commit of it is not: the
+                    // commit itself changed it, or something wrote there in that moment.
+                    Err(cf_worktrees::WorktreeError::ChangedSinceShown) => Err(refused(format!(
+                        "{label} was changed as it was committed: by a commit hook of the \
+                         project's, or by something that wrote into its copy at that moment. \
+                         Nothing was merged. Look at it as it is now: {look}. Accept merges \
+                         what you were shown."
+                    ))),
+                    Err(e) => Err(refused(format!("{label} could not be merged: {e}"))),
+                };
+            }
+        };
         // The work is in the project: the seat's pane lived in the copy, and both go. The
         // copy is looked at only once everything the pane started has ended: a program on
         // its way out may still write there, and what it writes must be seen, not lost. No

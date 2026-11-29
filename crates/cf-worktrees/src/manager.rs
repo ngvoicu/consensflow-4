@@ -7,6 +7,15 @@ use cf_proto::{AcceptOutcome, FileChange, FileChangeKind, RemoveOutcome, Worktre
 use crate::carry;
 use crate::git::{self, MergeDryRun, WorktreeError};
 
+/// What an accept is about to put into the project, once every check has passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merging {
+    /// The copy's commit that goes in.
+    pub commit: String,
+    /// The project's branch it goes into: the one checked out.
+    pub branch: String,
+}
+
 pub struct WorktreeManager {
     copies_root: PathBuf,
     global_excludes: Option<PathBuf>,
@@ -323,7 +332,34 @@ impl WorktreeManager {
         record: &WorktreeRecord,
         task_title: &str,
     ) -> Result<AcceptOutcome, WorktreeError> {
-        self.accept(project_dir, record, task_title, None)
+        self.accept(project_dir, record, task_title, None, &mut |_| Ok(()))
+    }
+
+    /// As [`WorktreeManager::accept_copy_shown`] (or [`WorktreeManager::accept_copy`] with
+    /// nothing shown), and `before` is called once every check has passed and the one thing
+    /// left is to put the work into the project: with the very commit that goes in, and
+    /// the branch it goes into. Whoever keeps a board writes it down there: if nothing more
+    /// is heard of this accept, that commit in that branch is the proof the merge was made
+    /// ([`WorktreeManager::is_merged`]). When `before` fails, nothing is merged.
+    pub fn accept_copy_marked(
+        &self,
+        project_dir: &Path,
+        record: &WorktreeRecord,
+        task_title: &str,
+        shown: Option<&str>,
+        before: &mut dyn FnMut(&Merging) -> Result<(), WorktreeError>,
+    ) -> Result<AcceptOutcome, WorktreeError> {
+        self.accept(project_dir, record, task_title, shown, before)
+    }
+
+    /// Whether a commit is in a branch of the project: yes, no, or it could not be read.
+    pub fn is_merged(
+        &self,
+        project_dir: &Path,
+        commit: &str,
+        branch: &str,
+    ) -> Result<bool, WorktreeError> {
+        git::ancestry(project_dir, commit, &format!("refs/heads/{branch}"))
     }
 
     /// Accepts the work that was shown, and no other: `shown` is the tree a look at the copy
@@ -337,7 +373,7 @@ impl WorktreeManager {
         task_title: &str,
         shown: &str,
     ) -> Result<AcceptOutcome, WorktreeError> {
-        self.accept(project_dir, record, task_title, Some(shown))
+        self.accept(project_dir, record, task_title, Some(shown), &mut |_| Ok(()))
     }
 
     fn accept(
@@ -346,6 +382,7 @@ impl WorktreeManager {
         record: &WorktreeRecord,
         task_title: &str,
         shown: Option<&str>,
+        before: &mut dyn FnMut(&Merging) -> Result<(), WorktreeError>,
     ) -> Result<AcceptOutcome, WorktreeError> {
         let copy_path = Path::new(&record.path);
 
@@ -450,6 +487,13 @@ impl WorktreeManager {
                 actual: actual_head,
             });
         }
+
+        // 5a. Every check has passed: what is left is to put this commit into this branch,
+        // or to find it there. Said before it is done, so that it can be written down.
+        before(&Merging {
+            commit: copy_head.clone(),
+            branch: branch.clone(),
+        })?;
 
         // 6. The merge, of the very commit that was checked. The task's branch is not asked:
         // a worker may have left it for another branch or for no branch.
@@ -1299,6 +1343,67 @@ mod tests {
         let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &shown).unwrap();
         assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
         assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "as it was reviewed\nformatted by the hook\n");
+    }
+
+    #[test]
+    fn a_merge_is_said_before_it_is_made_and_is_found_in_the_branch_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        let project_before = git::rev_parse_head(&repo).unwrap();
+        fs::write(copy.join("new.txt"), "hello\n").unwrap();
+
+        // Whoever is told fails: nothing is merged, though the copy's commit is made.
+        let stopped = mgr.accept_copy_marked(&repo, &rec, "t", None, &mut |_| {
+            Err(WorktreeError::NotMerged("could not be written down".to_owned()))
+        });
+        assert!(matches!(stopped, Err(WorktreeError::NotMerged(_))), "{stopped:?}");
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), project_before);
+        let commit = git::rev_parse_head(copy).unwrap();
+        assert!(!mgr.is_merged(&repo, &commit, "main").unwrap());
+
+        // Told once, with the copy's own commit and the project's branch, while the
+        // project is still where it was.
+        let mut told = Vec::new();
+        let outcome = mgr
+            .accept_copy_marked(&repo, &rec, "t", None, &mut |merging| {
+                assert_eq!(git::rev_parse_head(&repo).unwrap(), project_before);
+                told.push(merging.clone());
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(told, [Merging { commit: commit.clone(), branch: "main".to_owned() }]);
+        // And it is in that branch: the proof, whatever is checked out later.
+        assert!(mgr.is_merged(&repo, &commit, "main").unwrap());
+        worker_git(&repo, &["checkout", "-q", "-b", "elsewhere", &project_before]);
+        assert!(mgr.is_merged(&repo, &commit, "main").unwrap());
+        assert!(!mgr.is_merged(&repo, &commit, "elsewhere").unwrap());
+        // What cannot be read is not "no".
+        assert!(mgr.is_merged(&repo, &commit, "no-such-branch").is_err());
+        assert!(mgr.is_merged(&repo, "0000000000000000000000000000000000000000", "main").is_err());
+        assert!(mgr.is_merged(&tmp.path().join("gone"), &commit, "main").is_err());
+        assert!(mgr.is_merged(tmp.path(), &commit, "main").is_err());
+
+        // A conflict is found before anything is said.
+        worker_git(&repo, &["checkout", "-q", "main"]);
+        let rec = mgr.create_copy(&repo, "demo", "T-2", None).unwrap();
+        fs::write(Path::new(&rec.path).join("app.txt"), "theirs\n").unwrap();
+        fs::write(repo.join("app.txt"), "ours\n").unwrap();
+        worker_git(&repo, &["commit", "-q", "-am", "ours"]);
+        let mut said = 0;
+        let outcome = mgr
+            .accept_copy_marked(&repo, &rec, "t", None, &mut |_| {
+                said += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Conflict { .. }), "{outcome:?}");
+        assert_eq!(said, 0);
     }
 
     #[test]
