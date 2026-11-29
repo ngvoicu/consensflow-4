@@ -116,6 +116,9 @@ pub fn board(view: &BoardView) -> String {
         if let Some(why) = &seat.held {
             let _ = write!(out, "  held: {why}");
         }
+        if let Some(note) = &seat.note {
+            let _ = write!(out, "  note: {note}");
+        }
         out.push('\n');
     }
     out.push_str("Tasks\n");
@@ -604,6 +607,7 @@ mod tests {
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         let seat = |running: bool| SeatView {
             stopped: false,
+            note: None,
             started_on: None,
             name: "w1".to_owned(),
             role: SeatRole::Worker,
@@ -676,6 +680,7 @@ mod tests {
     fn the_board_shows_each_seats_status_what_it_holds_and_why_it_is_held() {
         let seat = |name: &str, role, held: Option<&str>| SeatView {
             stopped: false,
+            note: None,
             started_on: None,
             name: name.to_owned(),
             role,

@@ -3,7 +3,7 @@
 //! Pi reports its status itself, takes a message through its own extension API with no key
 //! typed, and adds an MCP server for one session from the same extension.
 
-use crate::{
+use crate::{Conversation, Named, 
     DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, SeatLaunch, StatusSource,
 };
 
@@ -24,6 +24,11 @@ const FLAGS: &[Flag] = &[
         flag: "--approve",
         why: "only in a copy ConsensFlow made of the project: trusts the project's own Pi \
               files there for this one launch; nothing is saved",
+    },
+    Flag {
+        flag: "--session-id <a name the board made>",
+        why: "the session's name, given as it starts and again when the seat comes back to \
+              it; left out when the seat's own arguments say which session it is to be in",
     },
     Flag {
         flag: "--model <model>",
@@ -60,6 +65,22 @@ impl Harness for Pi {
         FLAGS
     }
 
+    /// By `pi --help`: the options that say which session it is to be in, or that none is
+    /// kept.
+    fn names_a_conversation(&self, own_args: &[String]) -> bool {
+        const NAMING: &[&str] = &[
+            "-c",
+            "--continue",
+            "-r",
+            "--resume",
+            "--session",
+            "--session-id",
+            "--fork",
+            "--no-session",
+        ];
+        crate::any_option(own_args, NAMING)
+    }
+
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
         let extension = seat.launch_dir.join("cf4-door.mjs");
         let door = seat.launch_dir.join("door.txt");
@@ -79,6 +100,15 @@ impl Harness for Pi {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // The conversation: Pi takes one name both to begin a session under and to come
+        // back to it ("existing session with the ID, creating it otherwise").
+        let named = match seat.conversation {
+            Some(Conversation::New { name } | Conversation::TakeUp { name }) => {
+                args.extend(["--session-id".to_owned(), name.to_owned()]);
+                Named::AsAsked
+            }
+            None => Named::NotKept,
+        };
         args.extend(seat.args.iter().cloned());
 
         let mut env = vec![
@@ -106,7 +136,7 @@ impl Harness for Pi {
         env.extend(seat.agent_env.iter().cloned());
 
         LaunchSpec {
-            conversation: crate::Named::NotKept,
+            conversation: named,
             program: "pi".to_owned(),
             args,
             env,

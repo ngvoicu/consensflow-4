@@ -6,7 +6,7 @@
 //! git worktree of the project, and Claude Code trusts a worktree of a project the person
 //! has trusted.
 
-use crate::{
+use crate::{Conversation, Named, 
     sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, SeatLaunch,
     StatusSource,
 };
@@ -34,6 +34,15 @@ const FLAGS: &[Flag] = &[
               turn. Left out when the seat's own arguments carry --settings: those are kept",
     },
     Flag {
+        flag: "--session-id <a name the board made>",
+        why: "the conversation's name, given as it starts, so that the seat comes back to it; \
+              left out when the seat's own arguments say which conversation it is to be in",
+    },
+    Flag {
+        flag: "--resume <that name>",
+        why: "in place of --session-id, when the seat comes back to its conversation",
+    },
+    Flag {
         flag: "--model <model>",
         why: "only when the seat names a model",
     },
@@ -51,6 +60,26 @@ impl Harness for Claude {
 
     fn flags(&self) -> &'static [Flag] {
         FLAGS
+    }
+
+    /// By `claude --help` (2.1): the options that say which conversation it is to be in, or
+    /// that it is none to come back to.
+    fn names_a_conversation(&self, own_args: &[String]) -> bool {
+        const NAMING: &[&str] = &[
+            "-c",
+            "--continue",
+            "-r",
+            "--resume",
+            "--session-id",
+            "--fork-session",
+            "--from-pr",
+            "--teleport",
+            "--cloud",
+            "--bg",
+            "--background",
+            "--no-session-persistence",
+        ];
+        crate::any_option(own_args, NAMING)
     }
 
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
@@ -115,10 +144,24 @@ impl Harness for Claude {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // The conversation: named as it starts, and taken up by that name later. Claude Code
+        // ends at once when asked to resume a name it has no conversation for (one that
+        // never had a turn; one it was kept from saving): the host then starts a new one.
+        let named = match seat.conversation {
+            Some(Conversation::New { name }) => {
+                args.extend(["--session-id".to_owned(), name.to_owned()]);
+                Named::AsAsked
+            }
+            Some(Conversation::TakeUp { name }) => {
+                args.extend(["--resume".to_owned(), name.to_owned()]);
+                Named::AsAsked
+            }
+            None => Named::NotKept,
+        };
         args.extend(seat.args.iter().cloned());
 
         LaunchSpec {
-            conversation: crate::Named::NotKept,
+            conversation: named,
             program: "claude".to_owned(),
             args,
             // Claude Code hands its own environment to the commands the agent runs.

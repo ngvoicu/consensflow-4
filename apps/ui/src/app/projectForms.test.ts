@@ -20,7 +20,7 @@ describe("a harness's arguments in a dialog", () => {
 });
 
 describe("a seat in a dialog", () => {
-  const seat: SeatView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null };
+  const seat: SeatView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null };
 
   it("is shown with what it runs on, and no model as an empty field", () => {
     expect(draftOf(seat)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever" });

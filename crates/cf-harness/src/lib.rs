@@ -158,6 +158,19 @@ pub enum LastReply {
     WithReport,
 }
 
+/// Whether any of a seat's own arguments is one of `options`, written alone or with its
+/// value after an equals sign. What follows a bare `--` is no option.
+pub(crate) fn any_option(own_args: &[String], options: &[&str]) -> bool {
+    own_args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| {
+            options
+                .iter()
+                .any(|option| arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('=')))
+        })
+}
+
 /// A word for a shell, taken as it is whatever is in it: a folder with a space in its name,
 /// as a home folder under "Application Support" has.
 pub fn sh_quoted(word: &str) -> String {
@@ -238,6 +251,68 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_and_pi_are_started_on_a_name_and_taken_up_by_it() {
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        let own = ["--effort".to_owned(), "low".to_owned()];
+        let launched = |harness: &dyn Harness, conversation: Option<Conversation<'_>>| {
+            harness.launch(&SeatLaunch {
+                conversation,
+                model: None,
+                args: &own,
+                cwd: Path::new("/work/demo"),
+                in_copy: false,
+                launch_dir: Path::new("/launch/chief"),
+                cf4: Path::new("/bin/cf4"),
+                agent_env: &[],
+                mcp: None,
+                role_brief: "You are the Chief.",
+            })
+        };
+        let with = |spec: &LaunchSpec, option: &str| {
+            spec.args.iter().position(|arg| arg == option).map(|at| spec.args[at + 1].clone())
+        };
+        for (harness, new_as, taken_up_as) in [
+            (&claude::Claude as &dyn Harness, "--session-id", "--resume"),
+            (&pi::Pi as &dyn Harness, "--session-id", "--session-id"),
+        ] {
+            let new = launched(harness, Some(Conversation::New { name }));
+            assert_eq!(with(&new, new_as).as_deref(), Some(name), "{}", harness.id());
+            assert_eq!(new.conversation, Named::AsAsked);
+            let again = launched(harness, Some(Conversation::TakeUp { name }));
+            assert_eq!(with(&again, taken_up_as).as_deref(), Some(name), "{}", harness.id());
+            assert_eq!(again.conversation, Named::AsAsked);
+            // The person's own arguments stay last.
+            assert_eq!(new.args[new.args.len() - 2..], own);
+            // Asked for none, it adds none, and none is kept.
+            let none = launched(harness, None);
+            assert!(!none.args.iter().any(|arg| arg == "--session-id" || arg == "--resume"));
+            assert_eq!(none.conversation, Named::NotKept);
+        }
+        // The four whose conversation is learnt after the launch keep none yet.
+        for harness in all().iter().filter(|harness| !["claude", "pi"].contains(&harness.id())) {
+            assert_eq!(launched(harness.as_ref(), Some(Conversation::New { name })).conversation, Named::NotKept, "{}", harness.id());
+        }
+    }
+
+    #[test]
+    fn a_seats_own_arguments_that_name_a_conversation_are_known_for_what_they_are() {
+        let args = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
+        let (claude, pi) = (claude::Claude, pi::Pi);
+        for own in [&["--resume", "abc"][..], &["-c"], &["--continue"], &["--session-id=abc"], &["--fork-session"], &["--from-pr"]] {
+            assert!(claude.names_a_conversation(&args(own)), "{own:?}");
+        }
+        for own in [&["--no-session"][..], &["--session", "abc"], &["--session-id", "abc"], &["-c"], &["--fork=abc"]] {
+            assert!(pi.names_a_conversation(&args(own)), "{own:?}");
+        }
+        // Another option, a value that looks like one, and what follows `--` are not.
+        for own in [&["--permission-mode", "acceptEdits"][..], &[], &["--", "--resume"], &["--resumed"]] {
+            assert!(!claude.names_a_conversation(&args(own)), "{own:?}");
+            assert!(!pi.names_a_conversation(&args(own)), "{own:?}");
+        }
+        assert!(!pi.names_a_conversation(&args(&["--thinking", "low"])));
+    }
+
+    #[test]
     fn everything_every_adapter_adds_to_a_launch_is_in_its_list_of_flags() {
         let mcp = McpServer {
             name: "cf-board".to_owned(),
@@ -254,20 +329,30 @@ mod tests {
         assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy"]);
         for harness in &harnesses {
             // The fullest launch: in a copy, with a model and the board's server, and none
-            // of the person's own arguments.
-            let spec = harness.launch(&SeatLaunch {
-                conversation: None,
-                model: Some("m"),
-                args: &[],
-                cwd: Path::new("/copies/demo/T-1"),
-                in_copy: true,
-                launch_dir: Path::new("/launch/w1"),
-                cf4: Path::new("/bin/cf4"),
-                agent_env: &agent_env,
-                mcp: Some(&mcp),
-                role_brief: "You are a worker.",
-            });
-            let additions = added(&spec, &agent_env);
+            // of the person's own arguments; once on a new conversation, once taking one up.
+            let mut additions = Vec::new();
+            for conversation in [
+                Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" },
+                Conversation::TakeUp { name: "0d6f4f3e-1111-4222-8333-444455556666" },
+            ] {
+                let spec = harness.launch(&SeatLaunch {
+                    conversation: Some(conversation),
+                    model: Some("m"),
+                    args: &[],
+                    cwd: Path::new("/copies/demo/T-1"),
+                    in_copy: true,
+                    launch_dir: Path::new("/launch/w1"),
+                    cf4: Path::new("/bin/cf4"),
+                    agent_env: &agent_env,
+                    mcp: Some(&mcp),
+                    role_brief: "You are a worker.",
+                });
+                for addition in added(&spec, &agent_env) {
+                    if !additions.contains(&addition) {
+                        additions.push(addition);
+                    }
+                }
+            }
             for addition in &additions {
                 assert!(
                     listed(harness.flags(), addition),

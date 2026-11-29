@@ -122,6 +122,11 @@ pub struct SeatView {
     /// next terminal is started on, and `status` is this one's.
     #[serde(default)]
     pub started_on: Option<String>,
+    /// Something its reader should know of the terminal that runs now, and that holds
+    /// nothing back: its conversation could not be taken up, and it was started on a new
+    /// one.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

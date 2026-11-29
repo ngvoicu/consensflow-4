@@ -134,6 +134,9 @@ enum Start {
     Blips,
     /// Takes the first line typed into it and not the Enter that follows.
     LosesEnter,
+    /// Ends at once when it is started to take a conversation up, as Claude Code does for
+    /// a name it has no conversation for; started on a new one, it starts.
+    CannotTakeUp,
 }
 
 struct Scripted {
@@ -170,6 +173,7 @@ impl Scripted {
                 "Dies" => Start::Dies,
                 "Blips" => Start::Blips,
                 "LosesEnter" => Start::LosesEnter,
+                "CannotTakeUp" => Start::CannotTakeUp,
                 other => panic!("no such start: {other}"),
             },
             briefed: briefed == "true",
@@ -223,6 +227,11 @@ impl Harness for Scripted {
             Start::Dies => env.push(("STANDIN_DIES".to_owned(), "1".to_owned())),
             Start::Blips => env.push(("STANDIN_BLIPS".to_owned(), "1".to_owned())),
             Start::LosesEnter => env.push(("STANDIN_LOSES_ENTER".to_owned(), "1".to_owned())),
+            Start::CannotTakeUp => {
+                if matches!(seat.conversation, Some(cf_harness::Conversation::TakeUp { .. })) {
+                    env.push(("STANDIN_DIES".to_owned(), "1".to_owned()));
+                }
+            }
         }
         let door = match self.door {
             Door::TypedLine => DeliveryDoor::TypedLine { enter_after_ms: 50 },
@@ -4488,6 +4497,41 @@ fn a_project_opens_paused_and_one_resume_brings_its_seats_back() {
     // Resumed once more, the worker that was in the middle goes on, and finishes.
     scene.cf4(&["project", "resume"]);
     scene.wait_task("T-3", TaskState::Done);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
+    // Claude Code ends at once when it is asked to resume a name it has no conversation
+    // for: one that never had a turn, or one it was kept from saving. The seat would sit
+    // there with "its harness ended as it started". It is started once more, on a new
+    // conversation, and its line says so.
+    let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let read = scene.o("chief-read.txt");
+    scene.seat("chief", "chief", &["cf4 inbox > /dev/null", &format!("cf4 inbox > {read}")]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "the Chief to have read", || seat_shown(&scene, "chief").unread == 0);
+
+    scene.kill_host();
+    scene.open_again(&harness);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "the Chief to read on a new conversation", || scene.out("chief-read.txt").contains("Are you there?"));
+
+    // Started on a name; taken up on it, which ended at once; started on another.
+    let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
+    let lines: Vec<&str> = started.lines().collect();
+    assert_eq!(lines.len(), 3, "{started}");
+    let first = lines[0].strip_prefix("new ").unwrap();
+    assert_eq!(lines[1], format!("taken up {first}"));
+    let second = lines[2].strip_prefix("new ").unwrap_or_else(|| panic!("{started}"));
+    assert_ne!(first, second);
+    // Said on its line, and nobody is told that a terminal ended or could not be started.
+    let chief = seat_shown(&scene, "chief");
+    assert!(chief.running, "{chief:?}");
+    assert_eq!(chief.note.as_deref(), Some("its conversation could not be taken up; it was started on a new one"));
+    assert!(scene.cf4(&["board"]).contains("note: its conversation could not be taken up"));
+    assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
 }
 
 // A merge nobody heard the end of. The board writes down a merge when every check has

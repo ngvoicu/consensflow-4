@@ -108,6 +108,12 @@ struct LivePane {
     /// ends and whenever the board tells the pane, so that nothing a harness fails to
     /// report can leave it set.
     read_this_turn: Option<Brought>,
+    /// The conversation this terminal was started to take up, by whose it is (a task's, or
+    /// the seat's own): `None` when it was started on a new one, or on none.
+    took_up: Option<Option<i64>>,
+    /// The new conversation this terminal was started on, to be written down once its
+    /// harness has reported idle: whose it is, the harness, and its name.
+    to_keep: Option<(Option<i64>, String, String)>,
     /// When the turn it is in, or was last in, began, by the time of day: what the agent
     /// said counts for a turn only when it was left since that turn began. Whether a turn
     /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
@@ -170,6 +176,10 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
     }
 }
 
+/// On the line of a seat whose terminal is on a new conversation because its own could not
+/// be taken up.
+const NEW_CONVERSATION: &str = "its conversation could not be taken up; it was started on a new one";
+
 /// How long a harness's own error stands before whoever decides is told of it: one that
 /// the harness gets over by itself (it tries again) is over well within this.
 const ERROR_STANDS: Duration = Duration::from_secs(2);
@@ -217,6 +227,12 @@ struct SeatSlot {
     told_kind: Option<GaveUp>,
     /// The newest message that was seen to wait for this seat: one after it is news.
     newest_seen: Option<i64>,
+    /// Its terminal was started to take its conversation up and ended at once: it is to be
+    /// started once more, on a new conversation.
+    start_as_new: bool,
+    /// What its reader should know of the terminal that runs now: it is on a new
+    /// conversation because its own could not be taken up.
+    note: Option<String>,
 
 }
 
@@ -1478,6 +1494,18 @@ impl BoardRuntime {
     /// One pass: every seat that has something unread is started, told, or left as it is.
     /// What to do is the telling's to say; this only does it.
     fn deliver(self: &Arc<Self>) {
+        // A seat whose terminal could not take its conversation up is started once more, on
+        // a new one: whether or not anything waits for it, and in a paused project too, for
+        // it is the same start the person asked for.
+        let again: Vec<i64> = self
+            .slots()
+            .iter()
+            .filter(|(_, slot)| slot.start_as_new && slot.live.is_none())
+            .map(|(seat_id, _)| *seat_id)
+            .collect();
+        for seat_id in again {
+            self.start_as_new(seat_id);
+        }
         let Ok(seats) = self.board.ledger().seats_with_unread() else {
             return;
         };
@@ -1493,6 +1521,28 @@ impl BoardRuntime {
                 self.start_for(seat_id);
             }
             self.tell_of_what_did_not_arrive(seat_id);
+        }
+    }
+
+    fn start_as_new(self: &Arc<Self>, seat_id: i64) {
+        // Not waited for: whoever holds the turn may be changing this seat, and the next
+        // pass comes in a moment.
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let wanted = self
+            .slots()
+            .get_mut(&seat_id)
+            .is_some_and(|slot| slot.live.is_none() && std::mem::take(&mut slot.start_as_new));
+        if !wanted {
+            return;
+        }
+        if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
+            if !seat.stopped && self.has_place(&seat) {
+                self.start_pane(&seat);
+            }
         }
     }
 
@@ -1945,14 +1995,15 @@ impl BoardRuntime {
             None => programs.unknown.push((seat.id, pane_id.clone())),
         }
         drop(programs);
-        // Its terminal is up: the conversation it is in is written down, where the harness
-        // is in the one the launch asked for. Kept in the store, for a host that comes
-        // after this one.
-        if spec.conversation == Named::AsAsked {
-            if let Some(Conversation::New { name } | Conversation::TakeUp { name }) = conversation {
-                let _ = ledger.conversation_set(seat.id, of_task, &seat.harness, name);
+        // The conversation it is started on is written down once its harness has got as far
+        // as idle, where the harness is in the one the launch asked for: one that ended as
+        // it started began no conversation to come back to.
+        let to_keep = match (spec.conversation, conversation) {
+            (Named::AsAsked, Some(Conversation::New { name })) => {
+                Some((of_task, seat.harness.clone(), name.to_owned()))
             }
-        }
+            _ => None,
+        };
         Ok((
             LivePane {
                 pane_id,
@@ -1964,6 +2015,10 @@ impl BoardRuntime {
                 started_on: (seat.harness.clone(), seat.model.clone(), seat.args.clone()),
                 last_reply: spec.last_reply,
                 read_this_turn: None,
+                to_keep,
+                took_up: (spec.conversation == Named::AsAsked
+                    && matches!(conversation, Some(Conversation::TakeUp { .. })))
+                .then_some(of_task),
                 turn_began_ms: None,
             },
             pane,
@@ -2034,6 +2089,16 @@ impl BoardRuntime {
             // the turn was brought was forgotten, and a second read brought the next message.
             let was_in_turn = live.telling.in_turn();
             let turn_ended = live.telling.status(self.now_ms(), state);
+            // Its harness is up: the conversation it was started on is one to come back to.
+            // Kept in the store, for a host that comes after this one.
+            if live.telling.idle_seen() {
+                if let Some((of_task, harness, name)) = live.to_keep.take() {
+                    let _ = self
+                        .board
+                        .ledger()
+                        .conversation_set(seat_id, of_task, &harness, &name);
+                }
+            }
             if live.telling.in_turn() && !was_in_turn {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
@@ -2161,6 +2226,23 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
+            // A terminal that was started to take a conversation up and ended before it got
+            // as far as idle could not take it up (the harness has no conversation by that
+            // name: it never had a turn, or was not saved). Not counted as a start that
+            // failed: the name is forgotten, and the seat is started once more, on a new
+            // conversation.
+            if let (Some(of_task), false) = (live.took_up, live.telling.idle_seen()) {
+                let _ = self.board.ledger().conversation_forget(seat_id, of_task);
+                slot.start_as_new = true;
+                slot.note = Some(NEW_CONVERSATION.to_owned());
+                slot.ended_pane = Some(live.pane_id);
+                drop(slots);
+                self.wake.notify_one();
+                self.announce(seat_id);
+                return;
+            }
+            // Whatever was said of the terminal that is gone is over.
+            slot.note = None;
             // A pane is started for a seat that has something to read. One that ended with
             // nothing read is counted, whether it got as far as idle or not.
             slot.failed_starts = if live.has_read {
@@ -2354,6 +2436,12 @@ impl BoardRuntime {
             held,
             stopped: seat.stopped,
             started_on: started_on.filter(|_| running),
+            // Of the terminal that runs now.
+            note: self
+                .slots()
+                .get(&seat.id)
+                .and_then(|slot| slot.note.clone())
+                .filter(|_| running),
         })
     }
 

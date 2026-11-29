@@ -13,7 +13,7 @@ const seat = (over: Partial<SeatView>): SeatView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null,
+  stopped: false, startedOn: null, note: null,
   ...over,
 });
 

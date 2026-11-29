@@ -35,4 +35,10 @@ stopped: boolean,
  * had one), when the seat was changed since: `harness` and `model` are then what its
  * next terminal is started on, and `status` is this one's.
  */
-startedOn: string | null, };
+startedOn: string | null, 
+/**
+ * Something its reader should know of the terminal that runs now, and that holds
+ * nothing back: its conversation could not be taken up, and it was started on a new
+ * one.
+ */
+note: string | null, };
