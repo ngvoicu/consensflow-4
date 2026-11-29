@@ -1,15 +1,15 @@
 # CF4-17 — Accept merges what was shown
 
-**What a look at a task shows is what an accept does to the project, and nothing else is merged. A look makes one object of the work and draws the diff and its name from it, compared with the same common history the merge uses, and bound to the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it looked at the first version and found it not ready; what they found is fixed here, and their second look is asked for.**
+**What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it twice and found it not ready both times; every finding over the bar is fixed here from a failing test, and their third look is asked for.**
 
-The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `141ff88`. Written by Claude Fable 5.2.
+The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `f086219`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a reviewer's own test; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                             # 423 pass, 47 ignored, no model called
+cargo test                                             # 433 pass, 47 ignored, no model called
 cargo test -p cf4 --test contract -- what_is_shown_is_what_the_accept_does      # the owner's case
 cargo test -p cf4 --test contract live_prompt_devin -- --ignored --nocapture --exact   # live, on your login
 ```
@@ -26,21 +26,23 @@ His second, the same day, after the first version of the fix: "Make the reviewed
 
 | He asked | What is so |
 |---|---|
-| The diff and its review ID from the same immutable Git snapshot | A look makes one commit object: the work's tree, with the commit it is compared with for its parent, and the task and the branch in its message. Nothing points at it; it changes nothing in the copy. Its id is the look's name. The files and the patch are read from that object's tree and its parent, never from the folder [test] |
-| Using the same merge base as Accept | The work is compared with the newest commit the copy and the project's checked-out commit both come from: what the merge goes by [test] |
+| The diff and its review ID from the same immutable Git snapshot | A look makes the work a commit (its tree, on the copy's own last commit), merges it into the commit the project has checked out as an accept would, and names one commit object: the merged tree, on the project's commit, with the task and the branch in its message. Nothing points at any of it; nothing in the copy or the project changes. The files and the patch are read from those objects, never from the folder [test] |
+| Using the same merge base as Accept | More than the same base: the same merge. What is shown is the difference between the project's commit and the merged tree, which is what the accept installs. (Shown against one common commit, a file the project had renamed since was shown under its old name, and with histories that cross a deletion was missing: T-49.) [test] |
 | Bound to the task and target branch | Both are in the snapshot: the same files under another task's number, or to go into another branch, have another name [test] |
 | His test | `what_is_shown_is_what_the_accept_does_to_the_project`: the Chief's diff says "Deleted policy.txt" and "-the policy"; accepted by that name, the file goes. It failed before, with nothing shown [test] |
-| If the reviewed inputs change, ask for another look | The accept names the commit it is about to merge the same way and compares: another tree, base, task or branch is refused with "look again", and nothing is merged. A task that is sent back is looked at afresh [test] |
+| If the reviewed inputs change, ask for another look | The accept names its own merge the same way and compares: other work, another commit of the project's, another task or another branch is refused with "look again", and nothing is merged. So the project moving on is a reason to look again, as the work changing is. A task that is sent back is looked at afresh [test] |
 | The same inbox message across a permission prompt | A turn begins when work is reported after idle, done or nothing; working again after a question is the same turn. The second read gives A again; B waits [test] [live: Devin and `agy`, ordinary approval, each on the first run] |
 | A harness error on an open task tells the Chief | One note naming the worker and the task, with what the harness said with its report; the task is left as it is. An approval prompt tells nobody [test] |
 
 ## How it holds
 
-- **What is compared is what is merged.** The copy's changes are committed; that very commit's tree, its common history with the project, the task and the branch are named and compared with what was shown. The folder is not read again after [test].
+- **What is compared is what is merged.** The copy's changes are committed and merged without touching the project; that very merge, on the project's commit, for the task and the branch, is named and compared with what was shown, and is then what the project is stepped onto. The folder is not read again after [test: `what_a_look_shows_is_what_the_accept_does_when_the_project_renamed_the_file_meanwhile`, `…_when_histories_cross` compare the look's list with `git diff` across the accept].
+- **Work that cannot be merged** is shown as what it changed, with a note of where it conflicts; an accept refuses it, as before.
+- **Git's own settings cannot hide a submodule that moved** (`ignore = all`, `diff.ignoreSubmodules`): every listing, in the look and in the accept, asks for all of them [test].
 - **What was shown is what was named,** whatever is written in the copy meanwhile: the picture is read from the look's own two objects [test].
 - **A rename names both files:** "README.md → manual.md", and the patch says "rename from" and "rename to" [test].
 - **A repository of its own inside the copy,** which the project does not declare as a submodule, would go in as a link to a commit the project does not have, with none of its files. It is said when it is looked at ("Note: A git repository of its own is inside the copy: vendor …") and refused by the accept [test].
-- **Files that are only lent to the copy** and were staged or committed there are named and not shown; the accept refuses them, as before [inf: the note is built with the picture; the refusal is tested].
+- **Files that are only lent to the copy** and were staged there (a worker's `git add -A`, where the project's own ignore file lets the name through) are named by the look and not shown. The accept refuses them by name before anything is committed, with how to unstage them; unstaged, the work goes in without them [test].
 - **Each reader's look is their own.** The person's is not the Chief's, nor one seat's another's [test].
 - **The window names what it draws.** It reads the changes again whenever the board changes, so the host writes nothing down from its reads. Work that takes the place of what was open is not accepted until the person presses "I have looked at them": also when a reading failed in between. With no changes on the screen, Accept lays them open and asks nothing of the board [test: the drawer is drawn and its buttons pressed].
 - **A commit hook of the project's** that rewrites a file as the copy is committed makes other work than was shown: refused once and said as what it is; merged after a second look [test].
@@ -55,9 +57,14 @@ His second, the same day, after the first version of the fix: "Make the reviewed
 | T-47 | GPT-6.2 Astra | accept and the reopen, at `748db96` | "Not ready: 11 findings block." Sorted by the step's bar by me. **One root, four findings, over the bar** (the picture compared with the task's first commit, not the merge's base; the name was the tree alone; the patch read from the folder between two readings; a rename hid the old name and a repository inside the copy went in as a link): rebuilt as above. **Over the bar:** a failed refresh in the window let other work pass as the first shown (fixed); a permission prompt lost the repeat read (fixed); a name given as a number was taken for none (fixed). **Fixed before it reported:** a removed copy said to be kept (`a4cb8f3`). **Wording:** "the merge was made" said of a task with nothing to merge; now "its work is in the project". **Fixed though not over the bar:** a staged-only draft made the accept fail once; the branch switched in the moment of the merge. **Left, for the owner's list:** a commit that reached the branch by hand and was reverted before the board opened finishes the task; a draft that is only staged is dropped from the copy's index by the accept; an accept in the middle of an unresolved merge commits the conflict markers, which the look shows [probe] |
 | T-48 | Claude Opus 5.5 | the repeat read, at `eaee1cf` | "Not ready: 1 finding blocks." A question inside a turn was taken for a new turn: the second read brought the next message, and a lost answer stayed lost; for Devin and `agy`, which ask before every `cf4 inbox`, one message a turn was one a read. Fixed. **Left, for the owner's list:** a first read that brought only the seat's place, then a message in the same turn: the place is said twice [probe] |
 
+| T-49 | GPT-6.2 Astra | accept again, at `141ff88` | "Not ready: 5 findings block." All eleven of T-47's no longer reproduce. **Over the bar:** the picture against one common commit was still not the merge (a rename on main; histories that cross): the look is now the merge itself. Git's submodule settings hid a moved dependency: every listing asks for all. A staged loan gave a refusal that repeated with a false reason: refused by name before anything is committed. **Wording, fixed:** a copy whose removal was itself cut short was said to be "kept at" a folder that was gone; the error note after a rework said nothing had been reported. **Left, for the owner's list:** a question between two error reports in one turn can bring the warning twice [probe] |
+| T-50 | Claude Opus 5.5 | the turn's rule again, at `141ff88` | "Not ready: 1 finding blocks." The repeat read holds across a question. An older rule it exposed: a turn that ends after a question the person dismissed (working, waiting, done) was no turn's end, so no reminder and no note: the task sat open with no reason shown. Fixed: whether a turn is under way is kept in one place, and its reported end ends it whatever came before. **Also fixed:** an error the harness gets over by itself is not told of (it is told when it still stands two seconds later); the seat's line says "its harness reports an error"; no diff is offered for a task not yet read. **Left, for the owner's list:** one note for a round, so a worker that went on after an error and then went quiet leaves "error" as the Chief's last word; a harness that never reports a turn's end is given the same message at every read [probe] |
+
 What held in T-47's look: changed work between look and accept refused; the rewriting hook; a rejecting hook and a dirty destination leave the project intact; person, window, worker and Chief looks stay separate; detached HEAD, sparse checkout, modes, symlinks, file-to-folder, CRLF, clean filters, ignored files and lent paths; the recorded branch found when another is checked out; a missing project or renamed branch keeps what was written down, with a reason.
 
-**Their second look is asked for** (both, on the board), and with it `a4cb8f3`'s removal of a copy as the board opens, which neither saw.
+What held in T-49's: a rewound or rebased main and a change of branch refuse the old name; ordinary submodule updates and removals; names the same across a change of user name, signing and commit template, in SHA-1 and SHA-256 repositories; looking leaves the index, refs and reflogs as they were; the window's reducer through a failed refresh; a number given for a name is refused. In T-50's: a question before any work begins no turn; the worker's words are measured from the turn's real start; the error note is sent once for a round, and each command it names is its reader's to run.
+
+**Their third look is asked for** (both, on the board).
 
 ## A read whose answer was lost
 
@@ -88,7 +95,7 @@ An error a harness reports was held as a question is held: nothing typed to the 
 
 ## Live: a real Chief accepts
 
-`live_accept_<harness>`, at `748db96`, each on the first run: Claude Code 9 s, Pi 16 s, Codex 29 s, Devin 31 s, Muse Code 39 s, `agy` 19 s; none was refused for not having looked. **Not run again** since the look was rebuilt (`d0e7a32`): the command a Chief runs is the same, and what it is shown ends with the same line.
+`live_accept_<harness>`, at `748db96`, each on the first run: Claude Code 9 s, Pi 16 s, Codex 29 s, Devin 31 s, Muse Code 39 s, `agy` 19 s; none was refused for not having looked. **Not run again** since the look was rebuilt (`d0e7a32`, `f086219`): the command a Chief runs is the same, and what it is shown ends with the same line.
 
 Settings files, by their times (names and times only; nothing read): `~/.claude.json` changed during the runs, as it does whenever this session, which is itself Claude Code, writes it. No other settings file of the six harnesses changed.
 
@@ -106,7 +113,8 @@ Two tests failed once on a machine at load 38 and pass alone: a time limit that 
 
 ## Not done, and not claimed
 
-- **The second look** by the two who looked first.
+- **The third look** by the two who looked twice.
+- **A look taken before the project moved on is no longer good:** after one task is accepted, the next is looked at again, though its own work is as it was. That is the price of naming the merge itself.
 - **A Chief that means not to look is not stopped:** `cf4 task diff T-1 > /dev/null && cf4 task accept T-1` merges work it did not read.
 - **May a Chief accept without the name?** Today yes: it merges what the board last showed it. The owner's to say whether it must always name the work.
 - **An old terminal's request that arrives after its replacement started** is refused: with "seats come back".
