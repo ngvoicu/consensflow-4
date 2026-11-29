@@ -198,7 +198,19 @@ pub fn changes_between(dir: &Path, base: &str, tree: &str) -> Result<Vec<TreeCha
     // `.gitmodules`, `diff.ignoreSubmodules`), a link that moved is a change, and is listed.
     let raw = run_git(
         dir,
-        &["diff", "--raw", "-z", "-M", "--no-ext-diff", "--ignore-submodules=none", base, tree],
+        // And all of the repository, named from its top, wherever the project's folder
+        // is in it and whatever `diff.relative` says: the merge is of all of it.
+        &[
+            "diff",
+            "--raw",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-relative",
+            "--ignore-submodules=none",
+            base,
+            tree,
+        ],
     )?;
     let mut parts = raw.split(|&b| b == 0).filter(|part| !part.is_empty());
     let mut out = Vec::new();
@@ -222,7 +234,9 @@ pub fn changes_between(dir: &Path, base: &str, tree: &str) -> Result<Vec<TreeCha
 }
 
 /// The patch from one tree to another, with a rename as one, and without `left_out`. Read
-/// from the two objects: the folder is not looked at.
+/// from the two objects: the folder is not looked at. How each file is shown (as text, or
+/// as "binary files differ") goes by the second tree's own `.gitattributes`: as the files
+/// will be shown once they are merged, not as an older checkout has it.
 pub fn patch_between(
     dir: &Path,
     base: &str,
@@ -233,11 +247,14 @@ pub fn patch_between(
         .iter()
         .map(|path| format!(":(exclude,top,literal){path}"))
         .collect();
+    let attributes = format!("--attr-source={tree}");
     let mut args = vec![
+        attributes.as_str(),
         "diff",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--no-relative",
         "--ignore-submodules=none",
         "-M",
         base,
@@ -246,33 +263,118 @@ pub fn patch_between(
         ":(top)",
     ];
     args.extend(excluded.iter().map(String::as_str));
-    Ok(text_shown(&run_git(dir, &args)?))
+    // A git that does not know `--attr-source` (before 2.40) goes by the checkout's.
+    let bytes = match run_git(dir, &args) {
+        Ok(bytes) => bytes,
+        Err(_) => run_git(dir, &args[1..])?,
+    };
+    Ok(patch_shown(&bytes))
 }
 
-/// Bytes as text for whoever reads a patch. What is UTF-8 is shown as it is. A byte that is
-/// not (a file in another encoding) is shown by its number, `\xE9`: one mark for every such
-/// byte would show two different lines as the same.
+/// A patch as text for whoever reads it, file by file. A file whose lines are UTF-8 is
+/// shown as it is. In one that holds a byte that is not (a file in another encoding), such
+/// a byte is shown by its number, `\xE9`, and a backslash that is in the file is doubled,
+/// with a line that says so: a byte and the four characters that spell it are then two
+/// different things on the page, as they are in the file.
+pub fn patch_shown(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    // Each file's part begins at a line that begins "diff --git ".
+    let mut starts: Vec<usize> = vec![0];
+    let mut at = 0;
+    while let Some(found) = find(&bytes[at..], b"\ndiff --git ") {
+        starts.push(at + found + 1);
+        at += found + 1;
+    }
+    starts.push(bytes.len());
+    for part in starts.windows(2).map(|pair| &bytes[pair[0]..pair[1]]) {
+        match std::str::from_utf8(part) {
+            Ok(text) => out.push_str(text),
+            Err(_) => {
+                let (first, rest) = match find(part, b"\n") {
+                    Some(end) => part.split_at(end + 1),
+                    None => (part, &part[part.len()..]),
+                };
+                out.push_str(&text_shown(first));
+                out.push_str(
+                    "# not UTF-8: a byte that is no text is shown as \\xNN, and a backslash as \\\\\n",
+                );
+                out.push_str(&text_shown(rest));
+            }
+        }
+    }
+    out
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Bytes that are not all UTF-8, as text: a byte that is none by its number, a backslash
+/// doubled, so that nothing in what is shown can be read two ways.
 pub fn text_shown(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     loop {
-        match std::str::from_utf8(rest) {
-            Ok(text) => {
-                out.push_str(text);
-                return out;
-            }
+        let (good, bad): (&str, &[u8]) = match std::str::from_utf8(rest) {
+            Ok(text) => (text, &[]),
             Err(error) => {
                 let (good, bad) = rest.split_at(error.valid_up_to());
                 // Checked just above: the bytes up to the error are UTF-8.
-                out.push_str(std::str::from_utf8(good).unwrap_or_default());
-                let wrong = error.error_len().unwrap_or(bad.len()).max(1);
-                for byte in &bad[..wrong.min(bad.len())] {
-                    let _ = write!(out, "\\x{byte:02X}");
-                }
-                rest = &bad[wrong.min(bad.len())..];
+                (std::str::from_utf8(good).unwrap_or_default(), bad)
             }
+        };
+        out.push_str(&good.replace('\\', "\\\\"));
+        if bad.is_empty() {
+            return out;
+        }
+        let wrong = std::str::from_utf8(bad)
+            .err()
+            .and_then(|error| error.error_len())
+            .unwrap_or(bad.len())
+            .clamp(1, bad.len());
+        for byte in &bad[..wrong] {
+            let _ = write!(out, "\\x{byte:02X}");
+        }
+        rest = &bad[wrong..];
+    }
+}
+
+/// What git is in the middle of in a checkout, when it is: a merge, a pick, a revert or a
+/// rebase that was begun and neither finished nor given up, or files left in conflict. A
+/// commit made then would finish it, or would hold the conflict's marks.
+pub fn half_done(checkout_dir: &Path) -> Result<Option<&'static str>, WorktreeError> {
+    let own = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"])?;
+    let own = Path::new(own.trim());
+    for (name, what) in [
+        ("MERGE_HEAD", "a merge"),
+        ("CHERRY_PICK_HEAD", "a cherry-pick"),
+        ("REVERT_HEAD", "a revert"),
+        ("rebase-merge", "a rebase"),
+        ("rebase-apply", "a rebase"),
+    ] {
+        if own.join(name).exists() {
+            return Ok(Some(what));
         }
     }
+    if !run_git(checkout_dir, &["ls-files", "--unmerged"])?.is_empty() {
+        return Ok(Some("a merge that left files in conflict"));
+    }
+    Ok(None)
+}
+
+/// Of `names` (files, or folders with what is under them), the files a tree holds.
+pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>, WorktreeError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["ls-tree", "-r", "--name-only", "-z", tree, "--"];
+    args.extend(names.iter().map(String::as_str));
+    let raw = run_git(dir, &args)?;
+    Ok(raw
+        .split(|&b| b == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect())
 }
 
 /// How large each of `paths` is in a tree, for those that are files there.
@@ -525,32 +627,37 @@ pub fn merge_tree_dry_run(
     base_oid: &str,
     branch_oid: &str,
 ) -> Result<MergeDryRun, WorktreeError> {
+    // With `-z` git ends the merged tree's id, and each name after it, with a NUL. A merge
+    // driver of the project's may write lines of its own before git's answer, an object's
+    // id among them: none of that is NUL-ended, so the id is what stands right before the
+    // first NUL, as long as an id is, and is checked to be a tree.
     let out = git(
         repo_dir,
-        &["merge-tree", "--write-tree", "--name-only", base_oid, branch_oid],
+        &["merge-tree", "--write-tree", "--name-only", "-z", base_oid, branch_oid],
     )?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    // Git's answer begins with the merged tree's id. A merge driver of the project's may
-    // have written lines of its own before it, as it worked: what stands before the first
-    // line that is an object's id is not git's answer.
-    let is_an_id = |line: &str| {
-        matches!(line.len(), 40 | 64) && line.bytes().all(|b| b.is_ascii_hexdigit())
-    };
-    let mut lines = stdout.lines().skip_while(|line| !is_an_id(line.trim()));
-    let tree_oid = lines.next().map(|line| line.trim().to_owned());
+    let (head, rest) = stdout.split_once('\0').unwrap_or((stdout.as_str(), ""));
+    let tree_oid = head
+        .len()
+        .checked_sub(base_oid.len())
+        .and_then(|at| head.get(at..))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter(|id| {
+            run_git_text(repo_dir, &["cat-file", "-t", id]).is_ok_and(|kind| kind == "tree")
+        })
+        .map(str::to_owned);
     match (out.code, tree_oid) {
         (Some(0), Some(tree_oid)) => Ok(MergeDryRun::Clean { tree_oid }),
         (Some(1), Some(_)) => {
-            let mut paths = Vec::new();
-            for line in lines {
-                if line.is_empty() {
-                    break;
-                }
-                paths.push(line.to_owned());
-            }
+            // The names where it conflicts, each NUL-ended, up to an empty one.
+            let paths = rest
+                .split('\0')
+                .take_while(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
             Ok(MergeDryRun::Conflict {
                 paths,
-                details: stdout.trim().to_owned(),
+                details: stdout.replace('\0', "\n").trim().to_owned(),
             })
         }
         _ => Err(WorktreeError::Git {
