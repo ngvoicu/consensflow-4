@@ -2,7 +2,7 @@
 
 **A project opens paused after the host was stopped or killed; one Resume brings back the Chief and each worker with unfinished work; a seat the person stopped stays stopped. On Claude Code, Pi and Codex a worker comes back to its own conversation: seen live through a host killed in the middle of the worker's command. Not built yet: the same on Devin, Muse Code and `agy`; ending what a killed host's terminal left running, which Codex and Devin need; Resume and Close in the window. Not looked at by a member who did not write it.**
 
-The third piece of step 6, under way. Run on 2026-11-29 on macOS 27.0.1, at `a00c99e` and the two commits after it. Written by Claude Fable 5.2.
+The third piece of step 6, under way. Run on 2026-11-29 on macOS 27.0.1, at `9d4f33a`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a script of mine, read-only unless it says otherwise; **[inf]** my inference.
 
@@ -26,7 +26,7 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 | One Resume brings back the Chief and each worker with unfinished work | `cf4 project resume`: the person's Start for each seat that has somewhere to work and that they did not stop. A worker in the middle of its task is written one line and reads its task with it [test] |
 | In their own conversations | On Claude Code, Pi and Codex [test] [live]. On the other three each start is still a new conversation |
 | A seat I stopped stays stopped | So [test] |
-| The old command is gone | Ended just before the worker's terminal is started again, when it is the seat's by what was written down while its terminal lived **and** works in a task's copy; the seat's line says what was ended, by its number [test] [live: Codex and Devin, 1 left after the kill and 0 once the worker was back]. On Claude Code, Pi, Muse Code and `agy` it goes with the host (0 left) [live] |
+| The old command is gone | Ended just before the worker's terminal is started again, **when the host is set to end** (the host program only lists for now: see "Looked at by another member"), and it is the seat's by what was written down while its terminal lived **and** works in a copy of a task that seat holds or held; the seat's line says what was ended, by its number [test] [live: Codex and Devin, 1 left after the kill and 0 once the worker was back]. On Claude Code, Pi, Muse Code and `agy` it goes with the host (0 left) [live] |
 | An unrelated session stays running | A process of someone else's working in the same copy runs on, and the seat's line names it as "not known to be its own, left alone" (its program's name and number; nothing more of its command line) [test]. With each of the six real harnesses nothing but the worker's own command was named, and nothing unnamed worked in its copy [live] |
 | Press Resume | `cf4 project resume` and `cf4 project close`; and in the window, Resume on the board's Paused line and Close in the bar [test] [seen against a real host through the dev page, with no seats]; not yet tried in the built app |
 
@@ -39,8 +39,10 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 - **Claude Code:** `--session-id <uuid>` as it starts, `--resume <uuid>` to come back. **Pi:** `--session-id <id>` both times. **Codex** names its own session; the board hears the name with the agent's first call and writes it down then; it is taken up with Codex's own `resume <thread>` [test] [live].
 - **What a seat's terminal runs is written down as the system tells it apart** (store layout 14): a unique id that is never given to another process while the machine stays up, and a version. The terminal's program as it starts (taken only if it names this host as its starter); then whatever is the seat's by the rule, and whatever is in the session of a program that still runs, at each report of the harness and four times a second through a turn [test]. One reading of every process takes about half a millisecond [probe].
 - **One rule says whose a running process is** (`cf_process::identity::theirs`): it is one that was written down, or whoever started or forked it is, however far down. Not a name, a folder, a command line, a terminal or a number. Whoever asks is never named [test].
-- **Ending** (`see_to_what_was_left`, just before a seat's terminal starts, and only while none of its terminals runs): what is the seat's by the rule and works under the task copies is asked to end by number **and** version together, which the system delivers to that very process or to nobody [test] [probe: a wrong version reaches nobody; a process that has started another program since is not reached by what was read]; everything named is written down first, so what was the seat's through a shell stays the seat's once the shell has gone [test]; after two seconds what is still there is ended without asking; what is there after that is said. **The seat is started whatever comes of it**, and its line says what was done.
-- **Left alone and said:** the seat's that works outside the task copies (the Chief's, in the project itself); and whatever works in the seat's copy and is not the seat's by the rule.
+- **Ending** (`see_to_what_was_left`, just before a seat's terminal starts, and only while none of its terminals runs): what is the seat's by the rule and works in a copy of a task this seat holds or held (not anywhere under the task copies: another seat's copy is another seat's) is asked to end by number **and** version together, which the system delivers to that very process or to nobody [test] [probe: a wrong version reaches nobody; a process that has started another program since is not reached by what was read]; everything named is written down first, so what was the seat's through a shell stays the seat's once the shell has gone [test]; after two seconds what is still there is ended without asking; what is there after that is said. **The seat is started whatever comes of it**, and its line says what was done.
+- **Who vouches:** one of the seat's that still **runs** vouches for what it starts only while it works in a folder of the seat's own (its copies; the project, for a Chief). A build server a seat's command started lives on in a folder of its own and runs other seats' jobs in their folders: the server is the seat's, the jobs are not [test].
+- **Where a process works** is read from the system for that very process (about twenty microseconds [probe]). One that ended by itself while it was looked for is not spoken of; one whose folder the system will not tell is said as that [test].
+- **Left alone and said, by the program's name and number and no more of its command line:** the seat's that works outside its copies (the Chief's, in the project itself; a server in a folder of its own); and whatever works in the seat's copy and is not the seat's by the rule.
 - **Where none of it can be trusted** (another system; a reading or a sending that fails its own check on a child of the host's own, as it opens), nothing is written down or ended, and it is listed.
 - **A conversation that cannot be taken up:** Claude Code ends at once when asked to resume a name it has no conversation for [probe: one that never had a turn: "No conversation found with session ID"]. A terminal that was started to take a conversation up and ended before it got as far as idle is started once more on a new conversation, and its line says so; it is not counted as a start that failed [test]. Pi takes up a conversation that never had a turn [probe].
 
@@ -66,7 +68,16 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 | Codex | 1 | 0 | "its terminal before this one left running in a task's copy, and it was ended: sleep 300.7328 (pid 55040)" |
 | Devin | 1 | 0 | "its terminal before this one left running in a task's copy, and it was ended: sleep 300.7564 (pid 36567)" |
 
-The host program ends by default since these runs; before them it only listed.
+These two runs were at `5f2c71c`, before the rework below; Codex was run again with ending on at `9d4f33a` (1 left, 0 at the end, "…left running in its copy, and it was ended: sleep 300.7721 (pid 60645)").
+
+**The host program only lists, and ends nothing** (`5bdd5f6`), until the ending has passed a look by a member who did not write it.
+
+## Looked at by another member
+
+| Task | By | Verdict |
+|---|---|---|
+| T-57 | Claude Opus 5.5 | the ending at `28fb398`: "Not ready: 2 findings block." A build server one seat started (Gradle's daemon, sccache's server) had another seat's job ended as the first seat's, at any start of the first seat, with default settings; and a process that ended by itself while it was looked for was said to be left running. **Both fixed from failing tests** (`9d4f33a`): who vouches, and where things are ended, as above; four outcomes for where a process works. What held in that look: unique ids and starters cannot name a stranger; a signal goes by number and version to the very process that was judged; it never runs while a terminal of the seat's is alive; the host is never named |
+| T-59 | Claude Opus 5.5 | the reworked ending at `9d4f33a`: asked for, not back yet |
 
 What these runs are, and are not: one command (`sleep`), one worker, small models, a scratch project. No harness started anything of its own that outlived its terminal here. Codex's own background server, which it shares between sessions, is never started or joined by a seat: the adapter always starts Codex with `--no-daemon` [test]. A harness that starts something of its own in other use would be named as that seat's if the seat's harness started it, and ended only if it also works in a task's copy.
 
@@ -88,9 +99,11 @@ Checked before any of the ending is built [probe: `leftover.sh`, `leftover2.sh`;
 - **macOS only.** On any other system nothing is written down and nothing is ended; Windows needs its own way (a Job Object).
 - **The Chief's leftovers** work in the project itself, which is not the board's: they are listed on its line and never ended.
 - **A command whose shell lived under a quarter of a second and was gone before any look** names nobody the board wrote down: it is the seat's by nothing. If it works in the seat's copy it is listed as "not known to be its own"; anywhere else it is not seen at all.
-- **What is written down grows** until the seat's next terminal starts with nothing of theirs running. Measured on the stand-in [test, run by name]: a turn of 16 s that started about 1200 processes wrote 637 rows; reading them back took 0.6 ms and one look at every process with the rule 1.7 ms. Not pruned, and not measured over a day of real builds.
+- **What is written down** is forgotten at the seat's next start when nothing of theirs runs, and, once there are more than 256 rows, whatever names nothing any more [test]. Measured on the stand-in [test, run by name]: a turn of 16 s that started about 1200 processes wrote 637 rows; reading them back took 0.6 ms and one look at every process with the rule 1.7 ms. Not pruned, and not measured over a day of real builds.
 - **The window** has the Paused line with Resume on the board and Close in the bar [test: `paused.test.tsx`; seen in a browser against a real host on a scratch home, through the dev page: a project that opened paused showed the line, Resume took it away, Close brought it back, and the host's own board said "Paused"]. That host had a project with no seats: **not yet tried in the built app, nor with seats that come back.** The seat's line (with what was ended) is shown as the note it already shows.
 - **An old terminal's request after its replacement started** is not refused yet.
 - **A read whose answer was lost, across a terminal or host that died.**
 - **Seen on the stand-in only:** the Chief coming back to its conversation (the live runs bring back a worker).
-- **Not yet looked at** by a member who did not write it: asked for (T-57 on the board).
+- **The ending has not passed a look yet** (T-57: not ready; T-59 asked for), and the host program only lists until it has.
+- **A server that works inside the seat's own copy** is one of the seat's leftovers there and is ended with them; a job it was running for someone else goes with it.
+- **The ending runs at every start of a seat that has something written down**, not only after a host was killed.
