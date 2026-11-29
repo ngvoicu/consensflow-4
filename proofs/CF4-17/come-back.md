@@ -93,4 +93,4 @@ Checked before any of the ending is built [probe: `leftover.sh`, `leftover2.sh`;
 - **An old terminal's request after its replacement started** is not refused yet.
 - **A read whose answer was lost, across a terminal or host that died.**
 - **Seen on the stand-in only:** the Chief coming back to its conversation (the live runs bring back a worker).
-- **Not looked at** by a member who did not write it. Asked for next.
+- **Not yet looked at** by a member who did not write it: asked for (T-57 on the board).

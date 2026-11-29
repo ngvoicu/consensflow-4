@@ -1,15 +1,15 @@
 # CF4-17 — Accept merges what was shown
 
-**What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it, accept five times. The turn's rule is "ready: nothing blocks" (T-52). Accept was "not ready" each time, five times: every earlier finding gone, and new ones from deeper corners of git each round; every one is fixed here from a failing test, and a sixth look is asked for. Accept has not yet passed an independent look.**
+**What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it, accept six times. The turn's rule is "ready: nothing blocks" (T-52). Accept was "not ready" each time, six times: every earlier finding gone, and new ones from deeper corners of git each round; every one is fixed here from a failing test, and a seventh look is asked for. Accept has not yet passed an independent look.**
 
-The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `080475c`. Written by Claude Fable 5.2.
+The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 on macOS 27.0.1, at `28fb398`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a reviewer's own test; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                             # 465 pass, 50 ignored, no model called
+cargo test                                             # 472 pass, 53 ignored, no model called
 cargo test -p cf4 --test contract -- what_is_shown_is_what_the_accept_does      # the owner's case
 cargo test -p cf4 --test contract live_prompt_devin -- --ignored --nocapture --exact   # live, on your login
 ```
@@ -71,7 +71,9 @@ What held in T-49's: a rewound or rebased main and a change of branch refuse the
 
 | T-54 | GPT-6.2 Astra | accept a fifth time, at `acd85d3` | "Not ready: 6 findings block." T-53's seven hold. **Fixed, each from a failing test** (`080475c`): a project that is a folder inside its repository was shown another file's size and a lent file's text (now refused: a project is the top folder of its git repository, said with where the top is); a driver that writes a tree's id and a NUL had it taken for the merge (git's answer is read from the end); a staged loan was shown when the project came to track that name (one rule for look and accept of what a loan is); a file taken away beside a loan was hidden with it and the look said "changed nothing yet" (loans are taken out of both trees first); a series of picks or reverts with one settled was accepted with the rest to do; a stopped `git am` was called a rebase [probe] |
 
-**A sixth look at accept is asked for** (on the board, T-55). The turn's rule needs none.
+| T-55 | GPT-6.2 Astra | accept a sixth time, at `080475c` | "Not ready: 5 findings block." T-54's six hold. Three classes were back for the third time, so each is **closed by its cause, by refusing more** (`28fb398`), each from a failing test: a merge driver's helper wrote a tree's id after git's answer (a driver is now run with what it writes sent to the error stream, and the answer is taken only when it is exactly git's; anything else is refused with the reason); a lent file's text came out under the name the project had renamed the file to (work that holds a loan is not drawn at all, and said to be so); a worker that only fast-forwarded to the project was refused for the project's own commit (only the copy's own commits count); the printed unstage command took a second file with it for a name like `[id].txt` (literal names); a series of picks whose pending subject was not UTF-8 looked finished (unfinished git work is found by the general check that goes by no list) [probe] |
+
+**A seventh look at accept is asked for** (on the board, T-56). The turn's rule needs none.
 
 ## A read whose answer was lost
 
@@ -120,7 +122,8 @@ Two tests failed once on a machine at load 38 and pass alone: a time limit that 
 
 ## Not done, and not claimed
 
-- **The sixth look** at accept: it has not passed one yet. Five looks, each with every earlier finding gone and new ones from deeper corners of git.
+- **The seventh look** at accept: it has not passed one yet. Six looks (11, 5, 7, 7, 6 and 5 findings), each with every earlier finding gone and new ones from deeper corners of git. After the sixth, the three classes that kept coming back were closed by refusing more, not by more cases.
+- **Refused now, with the reason shown, where it was handled before:** work whose merge runs a driver that writes into git's answer in a way that cannot be kept out; work that holds a lent file is not shown at all until the file is taken out; an accept while git has anything unfinished in the copy, a bisect included.
 - **A project must be the top folder of its git repository.** A folder inside one is refused with where the top is. Say if a project in a subfolder is needed: it is a piece of work of its own (what is lent, where a seat starts, what a look names).
 - **A look taken before the project moved on is no longer good:** after one task is accepted, the next is looked at again, though its own work is as it was. That is the price of naming the merge itself.
 - **A Chief that means not to look is not stopped:** `cf4 task diff T-1 > /dev/null && cf4 task accept T-1` merges work it did not read.
