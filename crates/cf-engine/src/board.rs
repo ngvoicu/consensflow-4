@@ -62,23 +62,6 @@ pub struct Board {
     clock: Arc<dyn Clock>,
 }
 
-/// A path with its `.` and `..` taken out as they are written, for a folder that is not
-/// there to be followed.
-fn without_dots(path: &Path) -> std::path::PathBuf {
-    use std::path::Component;
-    let mut out = std::path::PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 /// Why a worker is not getting on with its task, as whoever decides on the task is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trouble<'a> {
@@ -183,9 +166,9 @@ impl Board {
             )));
         }
         // The folder it leads to, and only that: as it is typed, `..` from inside a project
-        // still begins with that project's own path, and a link leads elsewhere. A folder
-        // that is not there is read as written, its `.` and `..` taken out first.
-        let leads_to = std::fs::canonicalize(asked).unwrap_or_else(|_| without_dots(asked));
+        // still begins with that project's own path, and a link leads elsewhere. It is
+        // followed as far as it exists; what is not there yet is read from there.
+        let leads_to = cf_base::paths::followed(asked);
         self.ledger
             .projects()?
             .into_iter()

@@ -102,13 +102,18 @@ fn not_done(reply: &BoardReply) -> bool {
 
 /// Which project a call is about, as the host is told it. With none named, the folder the
 /// person is in. A word with no path in it is a project's short name, as it is; a word that
-/// is written as a path (`.`, `./sub`, `sub/`, `~/work`, `/work/x`) is a folder, made whole
-/// from where the person is. The host is never left to read a folder's name from where it
+/// is written as a path (`.`, `./sub`, `sub/`, `/work/x`) is a folder, made whole from
+/// where the person is, and `~` is their home. The host is never left to read a folder's name from where it
 /// happens to run.
-fn project_named(named: Option<&str>, cwd: &Path) -> String {
+fn project_named(named: Option<&str>, cwd: &Path, home: Option<&Path>) -> String {
     let Some(named) = named else {
         return cwd.to_string_lossy().into_owned();
     };
+    // From the person's home: a shell leaves `~` as it is inside quotes, which a path with
+    // a space in it is written in. Joined to where the person is, it named their project.
+    if let Some(path) = cf_base::paths::from_home(named, home) {
+        return path.to_string_lossy().into_owned();
+    }
     let as_a_path = named == "." || named == ".." || named.contains(['/', '\\']);
     if as_a_path {
         cwd.join(named).to_string_lossy().into_owned()
@@ -180,7 +185,7 @@ pub fn run(
                 .and_then(|name| env.text(name))
                 .filter(|session| !session.is_empty())
                 .map(str::to_owned),
-            project: Some(project_named(invocation.project.as_deref(), cwd)),
+            project: Some(project_named(invocation.project.as_deref(), cwd, env.path("HOME").as_deref())),
         },
         Err(_) if env.text("CF4_SEAT").is_some() => {
             // An agent in a seat: its host runs, or it would not have been started. A harness

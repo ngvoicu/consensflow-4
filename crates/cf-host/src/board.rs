@@ -280,12 +280,8 @@ impl BoardRuntime {
     /// would be looked for in the place this host happens to run in.
     fn project_folder(&self, dir: &str) -> Result<String, BoardError> {
         let home = self.cfg.env.path("HOME");
-        let from_home = match (dir.strip_prefix("~/"), dir == "~", &home) {
-            (Some(rest), _, Some(home)) => Some(home.join(rest)),
-            (_, true, Some(home)) => Some(home.clone()),
-            _ => None,
-        };
-        let dir = from_home.map_or_else(|| dir.to_owned(), |path| path.to_string_lossy().into_owned());
+        let dir = cf_base::paths::from_home(dir, home.as_deref())
+            .map_or_else(|| dir.to_owned(), |path| path.to_string_lossy().into_owned());
         if !Path::new(&dir).is_absolute() {
             return Err(refused(format!(
                 "{dir} is not written from the top: name the project's folder by its whole \

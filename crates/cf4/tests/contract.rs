@@ -2003,6 +2003,59 @@ fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() 
     let gone = inner.join("no-such").join("..").join("..").join("also-gone");
     assert_eq!(from(&scene.root, &gone.to_string_lossy(), "the parent again"), "The description of demo is saved.\n");
     assert_eq!(described("modules").as_deref(), Some("for the inner"));
+
+    // A folder that is not there yet, under a link that is: the link is followed as far as
+    // the path exists, and what is missing is read from there. Not the project the link is
+    // written in.
+    assert_eq!(
+        from(&inner, "./to-third/not-built-yet", "the third, by a folder to come"),
+        "The description of third is saved.\n"
+    );
+    assert_eq!(described("third").as_deref(), Some("the third, by a folder to come"));
+    assert_eq!(described("modules").as_deref(), Some("for the inner"));
+}
+
+#[test]
+fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
+    // `~` reaches cf4 as it is when the path is in quotes, as a path with a space in it is.
+    // Joined to where the person is, it named whatever project they were in.
+    let scene = Scene::new(Door::TypedLine);
+    let home = scene.root.join("their home");
+    let docs = home.join("Team Docs");
+    a_repository(&docs);
+    scene.cf4(&["project", "add", &docs.to_string_lossy()]);
+    let describe = |folder: &str, text: &str| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", folder, "project", "describe", text])
+            .cwd(&scene.project)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        (done.success(), String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
+    };
+    let described = |slug: &str| {
+        scene
+            .cf4(&["project", "list"])
+            .lines()
+            .find(|line| line.starts_with(&format!("{slug}  ")))
+            .and_then(|line| line.split("  ").nth(3).map(str::to_owned))
+    };
+
+    for (folder, text) in [("~/Team Docs", "one"), ("~//Team Docs/", "two"), ("~/Team Docs/not-there-yet", "three")] {
+        let (ok, out, why) = describe(folder, text);
+        assert!(ok, "{folder}: {why}");
+        assert_eq!(out, "The description of Team Docs is saved.\n", "{folder}");
+        assert_eq!(described("team-docs").as_deref(), Some(text), "{folder}");
+    }
+    assert_eq!(described("demo"), None, "the project the person was in was written to");
+
+    // The home folder itself is no project, and one that is not under it is not found there.
+    for folder in ["~", "~/nothing here"] {
+        let (ok, _, why) = describe(folder, "nowhere");
+        assert!(!ok && why.contains("no project is at"), "{folder}: {why}");
+    }
+    assert_eq!(described("demo"), None);
 }
 
 #[test]
@@ -2038,13 +2091,19 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     }
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
 
-    // `~` is the person's home folder, as it is everywhere.
+    // `~` is the person's home folder, as it is everywhere: one slash after it or two.
+    // With two, what follows was taken from the top of the disk.
     let home = scene.root.join("home");
     a_repository(&home.join("fresh"));
-    let started = start("~/fresh");
+    let started = start("~//fresh");
     let HostResponse::Board { reply } = started else { panic!("{started:?}") };
     let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
+    a_repository(&home.join("second"));
+    let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: "~/second".to_owned(), name: None });
+    let HostResponse::Board { reply } = added else { panic!("{added:?}") };
+    let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
+    assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("second")).unwrap());
 }
 
 #[test]
