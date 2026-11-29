@@ -143,7 +143,44 @@ struct Scripted {
     says: Says,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+impl Scripted {
+    /// As words, for a host that runs as a process of its own to be told which stand-in.
+    fn words(&self) -> String {
+        format!("{:?} {:?} {} {:?}", self.door, self.start, self.briefed, self.says)
+    }
+
+    fn from_words(words: &str) -> Self {
+        let words: Vec<&str> = words.split(' ').collect();
+        let [door, start, briefed, says] = words[..] else {
+            panic!("not a stand-in: {words:?}");
+        };
+        Self {
+            door: match door {
+                "TypedLine" => Door::TypedLine,
+                "File" => Door::File,
+                "Command" => Door::Command,
+                other => panic!("no such door: {other}"),
+            },
+            start: match start {
+                "Normal" => Start::Normal,
+                "Silent" => Start::Silent,
+                "Dies" => Start::Dies,
+                "Blips" => Start::Blips,
+                "LosesEnter" => Start::LosesEnter,
+                other => panic!("no such start: {other}"),
+            },
+            briefed: briefed == "true",
+            says: match says {
+                "Nothing" => Says::Nothing,
+                "InAFile" => Says::InAFile,
+                "WithItsReport" => Says::WithItsReport,
+                other => panic!("no such way of saying: {other}"),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Says {
     Nothing,
     /// Left in a file as the turn ends, as Pi and Claude Code do.
@@ -250,17 +287,108 @@ impl Harness for Scripted {
 
 struct Host {
     socket: PathBuf,
-    shutdown: tokio::sync::watch::Sender<bool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// On a thread of this process: how it is asked to stop, and the thread.
+    here: Option<(tokio::sync::watch::Sender<bool>, std::thread::JoinHandle<()>)>,
+    /// A process of its own: its number, and the stand-in it runs. `None` once it is gone.
+    apart: Option<(u32, String)>,
+}
+
+/// What a host needs to run a board in `root`.
+fn board_config(root: &Path, harnesses: Vec<Arc<dyn Harness>>, env: Env) -> BoardConfig {
+    BoardConfig {
+        ledger_path: root.join("board.sqlite3"),
+        copies_root: root.join("copies"),
+        launches_root: root.join("launches"),
+        cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
+        env,
+        harnesses,
+    }
+}
+
+/// The environment a scene's seats are started in: no harness of the person's is found.
+fn scene_env(root: &Path) -> Env {
+    Env::from_pairs([
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("HOME", root.join("home").into_os_string()),
+    ])
+}
+
+/// Whether a process is there.
+fn is_running(pid: u32) -> bool {
+    Program::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .is_ok_and(|done| done.success())
+}
+
+/// The body of a host that runs as a process of its own: this test program, started again
+/// by [`Host::apart`] with where to run. A test can kill such a host outright, as a crash
+/// does, which a host on a thread of the test cannot be. Run by itself it does nothing.
+#[test]
+#[ignore = "the body of a host that other tests start as a process of its own"]
+fn the_host_as_a_process_of_its_own() {
+    let env = Env::from_process();
+    let Some(root) = env.path("CF4_TEST_HOST_ROOT") else {
+        return;
+    };
+    let harness = Scripted::from_words(env.text("CF4_TEST_HOST_HARNESS").expect("which stand-in"));
+    let server = HostServer::new(root.join("host.sock"))
+        .with_board(board_config(&root, vec![Arc::new(harness)], scene_env(&root)));
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async move {
+            server.run().await.unwrap();
+        });
 }
 
 impl Host {
     fn start(root: &Path, harness: Scripted) -> Self {
-        let env = Env::from_pairs([
-            ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
-            ("HOME", root.join("home").into_os_string()),
-        ]);
-        Self::start_with(root, Arc::new(harness), env)
+        Self::start_with(root, Arc::new(harness), scene_env(root))
+    }
+
+    /// A host that is a process of its own, as the app's is. It is this test program
+    /// started again as [`the_host_as_a_process_of_its_own`], and belongs to nobody: when
+    /// it is killed, nothing of the test is there to clean up after it, as after a crash.
+    fn apart(root: &Path, harness: &Scripted) -> Self {
+        let socket = root.join("host.sock");
+        let started = Program::new("/bin/sh")
+            .args([
+                "-c",
+                "\"$0\" the_host_as_a_process_of_its_own --exact --ignored --nocapture --test-threads=1 \
+                 < /dev/null >> \"$1\" 2>&1 & echo $!",
+            ])
+            .args([std::env::current_exe().unwrap(), root.join("host.log")])
+            .env("CF4_TEST_HOST_ROOT", root)
+            .env("CF4_TEST_HOST_HARNESS", harness.words())
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&started.stdout)
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("the host was not started: {started:?}"));
+        // The socket's file may be one a killed host left: the host is there when it answers.
+        wait(20, "the host to answer", || {
+            Program::new(env!("CARGO_BIN_EXE_cf4"))
+                .args(["harnesses"])
+                .env("CF4_SOCKET", &socket)
+                .output()
+                .is_ok_and(|done| done.success())
+        });
+        Self {
+            socket,
+            here: None,
+            apart: Some((pid, harness.words())),
+        }
+    }
+
+    /// Ends a host that is a process of its own as a crash does: at once, with nothing
+    /// run on its way out.
+    fn kill(&mut self) {
+        let (pid, _) = self.apart.take().expect("only a host that is a process of its own is killed");
+        let _ = Program::new("kill").args(["-9", &pid.to_string()]).output();
+        wait(10, "the killed host to be gone", || !is_running(pid));
     }
 
     fn start_with(root: &Path, harness: Arc<dyn Harness>, env: Env) -> Self {
@@ -270,14 +398,7 @@ impl Host {
     /// A host that knows several harnesses: a real one beside the stand-in, say.
     fn start_all(root: &Path, harnesses: Vec<Arc<dyn Harness>>, env: Env) -> Self {
         let socket = root.join("host.sock");
-        let server = HostServer::new(&socket).with_board(BoardConfig {
-            ledger_path: root.join("board.sqlite3"),
-            copies_root: root.join("copies"),
-            launches_root: root.join("launches"),
-            cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
-            env,
-            harnesses,
-        });
+        let server = HostServer::new(&socket).with_board(board_config(root, harnesses, env));
         let shutdown = server.shutdown_handle();
         let thread = std::thread::spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
@@ -291,15 +412,30 @@ impl Host {
         wait(5, "the host's socket", || socket.exists());
         Self {
             socket,
-            shutdown,
-            thread: Some(thread),
+            here: Some((shutdown, thread)),
+            apart: None,
         }
     }
 
     fn stop(&mut self) {
-        let _ = self.shutdown.send(true);
-        if let Some(thread) = self.thread.take() {
+        if let Some((shutdown, thread)) = self.here.take() {
+            let _ = shutdown.send(true);
             let _ = thread.join();
+        }
+        // A process of its own is asked to stop as the person asks it; one that does not
+        // is ended, so that no test leaves a host behind.
+        if let Some((pid, _)) = self.apart.take() {
+            let _ = Program::new(env!("CARGO_BIN_EXE_cf4"))
+                .args(["host", "stop"])
+                .env("CF4_SOCKET", &self.socket)
+                .output();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while is_running(pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if is_running(pid) {
+                let _ = Program::new("kill").args(["-9", &pid.to_string()]).output();
+            }
         }
     }
 }
@@ -399,6 +535,24 @@ impl Scene {
         Self::on(|root| Host::start(root, harness))
     }
 
+    /// A scene whose host is a process of its own: it can be killed outright and opened
+    /// again on the same store.
+    fn apart() -> Self {
+        let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+        Self::on(|root| Host::apart(root, &harness))
+    }
+
+    /// Kills the host as a crash does. The scene's folder, store and copies stay.
+    fn kill_host(&mut self) {
+        self.host.kill();
+    }
+
+    /// A new host, a process of its own, on the store the killed one left.
+    fn open_again(&mut self, harness: &Scripted) {
+        assert!(self.host.apart.is_none() && self.host.here.is_none(), "the host is still there");
+        self.host = Host::apart(&self.root, harness);
+    }
+
     fn on(host: impl FnOnce(&Path) -> Host) -> Self {
         Self::make(None, host)
     }
@@ -472,7 +626,6 @@ impl Scene {
         out
     }
 
-    /// Adds a seat whose stand-in runs one of `steps` on each turn.
     /// The person looks at a task's changes and accepts it: accept merges what was shown.
     fn accept(&self, id: &str) -> String {
         let _ = self.cf4_raw(&["task", "diff", id]);
@@ -485,6 +638,7 @@ impl Scene {
         self.cf4_raw(&["task", "accept", id])
     }
 
+    /// Adds a seat whose stand-in runs one of `steps` on each turn.
     fn seat(&self, name: &str, role: &str, steps: &[&str]) {
         let file = self.root.join(format!("{name}.steps"));
         std::fs::write(&file, steps.join("\n") + "\n").unwrap();
@@ -3840,6 +3994,72 @@ fn accept_merges_the_work_it_names_whatever_the_board_showed_since() {
     let HostResponse::Board { reply } = merged else { panic!("{merged:?}") };
     assert!(matches!(*reply, BoardReply::Accept { outcome: cf_proto::AcceptOutcome::Merged { .. }, .. }), "{reply:?}");
     assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "a later version\n");
+}
+
+// A host that is killed outright, as a crash kills it, and opened again on the same store.
+
+/// A command of the stand-in agent's that outlives its terminal as Codex's and Devin's
+/// do: it runs in a session of its own, with no terminal. It writes its number into `at`.
+fn a_command_in_a_session_of_its_own(at: &str) -> String {
+    format!("perl -MPOSIX -e 'POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; sleep 600' {at}")
+}
+
+fn number_in(file: &Path) -> Option<u32> {
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+/// Ends a process a test left running, at the test's end, if it is still the test's: its
+/// command line holds the scene's own folder.
+struct EndsItsOwn {
+    files: Vec<PathBuf>,
+    mark: String,
+}
+
+impl Drop for EndsItsOwn {
+    fn drop(&mut self) {
+        for pid in self.files.iter().filter_map(|file| number_in(file)) {
+            let named = Program::new("ps")
+                .args(["-o", "command=", "-p", &pid.to_string()])
+                .output()
+                .map(|done| String::from_utf8_lossy(&done.stdout).into_owned())
+                .unwrap_or_default();
+            if named.contains(&self.mark) {
+                let _ = Program::new("kill").args(["-9", &pid.to_string()]).output();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_host_killed_outright_takes_its_terminals_with_it_and_not_a_command_in_a_session_of_its_own() {
+    // What a crash leaves, as it was seen with real harnesses: the harness ends with its
+    // terminal; a command its agent was running in a session of its own goes on.
+    let mut scene = Scene::apart();
+    let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.out.to_string_lossy().into_owned() };
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; echo $$ > {}; {}",
+            own.display(),
+            a_command_in_a_session_of_its_own(&left.to_string_lossy())
+        )],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the agent's command to run", || number_in(&left).is_some());
+    let (standin, command) = (number_in(&own).unwrap(), number_in(&left).unwrap());
+    assert!(is_running(standin) && is_running(command));
+
+    scene.kill_host();
+    wait(10, "the stand-in to end with its terminal", || !is_running(standin));
+    assert!(is_running(command), "the command in a session of its own went with the host");
+
+    // Opened again on the same store: the board is as it was left.
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+    assert!(is_running(command));
 }
 
 // A merge nobody heard the end of. The board writes down a merge when every check has
