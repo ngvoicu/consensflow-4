@@ -2,6 +2,7 @@
 //! ([`Program`]), and the lock every start takes, a window's program in its terminal
 //! included ([`while_starting`]).
 
+pub mod identity;
 pub mod tree;
 
 use std::ffi::OsString;
