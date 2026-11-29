@@ -69,27 +69,88 @@ pub struct Invocation {
     pub command: Command,
 }
 
-/// Takes `--name value` out of the words, if it is there.
-fn option(words: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
-    let Some(at) = words.iter().position(|word| word == name) else {
-        return Ok(None);
-    };
-    if at + 1 >= words.len() {
-        return Err(format!("{name} needs a value"));
-    }
-    let value = words.remove(at + 1);
-    words.remove(at);
-    Ok(Some(value))
+/// The options that take a value, and the switches, of every command. A word that is none
+/// of these is a word: free text may hold anything.
+const VALUE_OPTIONS: &[&str] = &[
+    "--socket", "--project", "--name", "--role", "--harness", "--model", "--brief", "--to",
+];
+const SWITCHES: &[&str] = &["--json", "--watch", "--anyway"];
+
+/// A command line, read once from left to right. An option's value is the word after it,
+/// whatever that word looks like (`--brief "--json"` is a brief), or what follows its `=`.
+/// What comes after a bare `--` is never read as an option.
+struct Line {
+    options: Vec<(&'static str, String)>,
+    switches: Vec<&'static str>,
+    words: Vec<String>,
+    /// What came after `--`, when there was one.
+    after: Vec<String>,
 }
 
-/// Takes `--name` out of the words, and says whether it was there.
-fn switch(words: &mut Vec<String>, name: &str) -> bool {
-    match words.iter().position(|word| word == name) {
-        Some(at) => {
-            words.remove(at);
-            true
+impl Line {
+    fn read(args: &[String]) -> Result<Self, String> {
+        let (head, after) = match args.iter().position(|arg| arg == "--") {
+            Some(at) => (&args[..at], args[at + 1..].to_vec()),
+            None => (args, Vec::new()),
+        };
+        let mut line = Line {
+            options: Vec::new(),
+            switches: Vec::new(),
+            words: Vec::new(),
+            after,
+        };
+        let mut head = head.iter();
+        while let Some(word) = head.next() {
+            let (name, joined) = match word.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => (name, Some(value)),
+                _ => (word.as_str(), None),
+            };
+            if let Some(option) = VALUE_OPTIONS.iter().find(|option| **option == name) {
+                let value = match joined {
+                    Some(value) => value.to_owned(),
+                    None => head
+                        .next()
+                        .ok_or_else(|| format!("{option} needs a value"))?
+                        .clone(),
+                };
+                if line.options.iter().any(|(given, _)| given == option) {
+                    return Err(format!("{option} is given twice"));
+                }
+                line.options.push((option, value));
+            } else if let Some(switch) = SWITCHES.iter().find(|switch| **switch == name) {
+                if joined.is_some() {
+                    return Err(format!("{switch} takes no value"));
+                }
+                if !line.switches.contains(switch) {
+                    line.switches.push(switch);
+                }
+            } else {
+                line.words.push(word.clone());
+            }
         }
-        None => false,
+        Ok(line)
+    }
+
+    /// Takes an option's value, if the option was given.
+    fn option(&mut self, name: &str) -> Option<String> {
+        let at = self.options.iter().position(|(given, _)| *given == name)?;
+        Some(self.options.remove(at).1)
+    }
+
+    /// Takes a switch, and says whether it was given.
+    fn switch(&mut self, name: &str) -> bool {
+        match self.switches.iter().position(|given| *given == name) {
+            Some(at) => {
+                self.switches.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The words, with what came after `--`: all of it is what the command is about.
+    fn all(&self) -> Vec<String> {
+        [self.words.as_slice(), self.after.as_slice()].concat()
     }
 }
 
@@ -106,6 +167,7 @@ fn one<'a>(words: &'a [String], at: usize, what: &str) -> Result<&'a str, String
     words
         .get(at)
         .map(String::as_str)
+        .filter(|word| !word.is_empty())
         .ok_or_else(|| format!("{what} is missing"))
 }
 
@@ -114,68 +176,103 @@ fn looks_like_a_task(word: &str) -> bool {
     rest.is_some_and(|digits| !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
 }
 
-pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
-    // Everything after a bare `--` is taken as written.
-    let (head, tail) = match args.iter().position(|arg| arg == "--") {
-        Some(at) => (&args[..at], &args[at + 1..]),
-        None => (args, &args[args.len()..]),
-    };
-    let mut words: Vec<String> = head.to_vec();
-    let socket = option(&mut words, "--socket")?.map(PathBuf::from);
-    let project = option(&mut words, "--project")?;
-    let json = switch(&mut words, "--json");
+/// A command that takes just so many words takes no more: one left over was meant for
+/// something, and the command is not run without it.
+fn no_more(words: &[String], most: usize, written: &str) -> Result<(), String> {
+    match words.get(most) {
+        Some(extra) => Err(format!(
+            "cf4 {written} takes nothing more: {extra:?} would have been left unread"
+        )),
+        None => Ok(()),
+    }
+}
 
-    // What comes after `--` is read by the commands that take free words. Any other is
-    // refused rather than run without them: what was left unread was what was meant.
-    let tail_read = std::cell::Cell::new(false);
-    let tail_of = || {
-        tail_read.set(true);
-        tail
-    };
+pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
+    let mut line = Line::read(args)?;
+    let socket = line.option("--socket").map(PathBuf::from);
+    let project = line.option("--project");
+    let json = line.switch("--json");
+
     // The command as it was written, for what is said of it afterwards.
-    let written = words.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
-    let verb: Vec<&str> = words.iter().take(2).map(String::as_str).collect();
+    let written = line.words.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
+    // Its words, with what came after `--`. Two commands read what comes after `--` as
+    // something of its own (the harness's arguments of a seat) and say so.
+    let all = line.all();
+    let words = line.words.clone();
+    let after = line.after.clone();
+    let verb: Vec<&str> = all.iter().take(2).map(String::as_str).collect();
     let command = match verb.as_slice() {
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
-        ["mcp", ..] => Command::Mcp,
-        ["turn-said", ..] => Command::TurnSaid {
-            to: words.get(1).map(PathBuf::from),
-        },
-        ["host", "stop"] => Command::HostStop,
-        ["board" | "status", ..] => Command::Board {
-            watch: switch(&mut words, "--watch"),
-        },
-        ["screen", ..] => Command::Screen {
-            seat: one(&words, 1, "which seat")?.to_owned(),
-        },
-        ["inbox", ..] => Command::Call(BoardCall::Inbox),
+        // A harness's hook is never an error, whatever it is handed.
+        ["turn-said", ..] => {
+            return Ok(Invocation {
+                socket,
+                project,
+                json,
+                command: Command::TurnSaid {
+                    to: words.get(1).map(PathBuf::from),
+                },
+            })
+        }
+        ["mcp", ..] => {
+            no_more(&all, 1, "mcp")?;
+            Command::Mcp
+        }
+        ["host", "stop"] => {
+            no_more(&all, 2, &written)?;
+            Command::HostStop
+        }
+        ["board" | "status", ..] => {
+            no_more(&all, 1, verb[0])?;
+            Command::Board {
+                watch: line.switch("--watch"),
+            }
+        }
+        ["screen", ..] => {
+            no_more(&all, 2, "screen")?;
+            Command::Screen {
+                seat: one(&all, 1, "which seat")?.to_owned(),
+            }
+        }
+        ["inbox", ..] => {
+            no_more(&all, 1, "inbox")?;
+            Command::Call(BoardCall::Inbox)
+        }
         ["ask", ..] => Command::Call(BoardCall::Ask {
-            question: text_of(&[&words[1..], tail_of()].concat(), "the question")?,
+            question: text_of(&all[1..], "the question")?,
         }),
         ["say", ..] => Command::Call(BoardCall::Say {
-            to: one(&words, 1, "who to write to")?.to_owned(),
-            body: text_of(&[words.get(2..).unwrap_or(&[]), tail_of()].concat(), "the text")?,
+            to: one(&all, 1, "who to write to")?.to_owned(),
+            body: text_of(all.get(2..).unwrap_or(&[]), "the text")?,
         }),
         ["answer", ..] => Command::Call(BoardCall::Answer {
-            message_id: one(&words, 1, "which question (m-<n>)")?.to_owned(),
-            body: text_of(&[words.get(2..).unwrap_or(&[]), tail_of()].concat(), "the answer")?,
+            message_id: one(&all, 1, "which question (m-<n>)")?.to_owned(),
+            body: text_of(all.get(2..).unwrap_or(&[]), "the answer")?,
         }),
-        ["project", "list"] => Command::Call(BoardCall::ProjectList),
+        ["project", "list"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::ProjectList)
+        }
         ["project", "add"] => {
-            let name = option(&mut words, "--name")?;
+            let name = line.option("--name");
+            // One folder, before `--` or after it, as a script writes a path that may
+            // begin with a dash.
+            if all.len() > 3 {
+                return Err("project add takes one folder".to_owned());
+            }
             // From the person's home it goes as it is written, and the host reads it: a
             // shell leaves `~` as it is inside quotes, and joined to where the person is it
             // named a folder of that spelling there.
             let from_home = |dir: &str| dir == "~" || dir.starts_with("~/");
-            // The folder, before `--` or after it, as a script writes a path that may begin
-            // with a dash. One, and not ignored: left unread, the folder the person is in
-            // was added in its place.
-            let after = tail_of();
-            if words.len() + after.len() > 3 {
-                return Err("project add takes one folder".to_owned());
-            }
-            let dir = match words.get(2).or_else(|| after.first()) {
+            let dir = match all.get(2) {
                 None => cwd.to_path_buf(),
+                // A folder that was written and is empty is a script's variable with
+                // nothing in it: not the folder the person happens to be in.
+                Some(dir) if dir.trim().is_empty() => {
+                    return Err("the folder to add is empty; with no folder named, the \
+                                one you are in is added"
+                        .to_owned())
+                }
                 Some(dir) if from_home(dir) => PathBuf::from(dir),
                 Some(dir) => cwd.join(dir),
             };
@@ -185,103 +282,134 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["seat", "add"] => {
-            let role = match option(&mut words, "--role")?.as_deref() {
+            let role = match line.option("--role").as_deref() {
                 None | Some("worker") => SeatRole::Worker,
                 Some("chief") => SeatRole::Chief,
                 Some(other) => return Err(format!("a seat's role is chief or worker, not {other}")),
             };
-            let harness = option(&mut words, "--harness")?
+            let harness = line
+                .option("--harness")
                 .ok_or("say which harness the seat runs: --harness <harness>")?;
-            let model = option(&mut words, "--model")?;
+            let model = line.option("--model");
+            // What comes after `--` is the harness's own arguments for this seat.
+            no_more(&words, 3, &written)?;
             Command::Call(BoardCall::SeatAdd {
                 name: one(&words, 2, "the seat's name")?.to_owned(),
                 role,
                 harness,
                 model,
-                args: tail_of().to_vec(),
+                args: after,
             })
         }
         ["project", "rename"] => Command::Call(BoardCall::ProjectRename {
-            name: text_of(&[words.get(2..).unwrap_or(&[]), tail_of()].concat(), "the name")?,
+            name: text_of(all.get(2..).unwrap_or(&[]), "the name")?,
         }),
         // Empty takes the description away, so no text is not an error here.
         ["project", "describe"] => Command::Call(BoardCall::ProjectDescribe {
-            description: [words.get(2..).unwrap_or(&[]), tail_of()].concat().join(" "),
+            description: all.get(2..).unwrap_or(&[]).join(" "),
         }),
-        ["harnesses", ..] => Command::Call(BoardCall::Harnesses),
+        ["harnesses", ..] => {
+            no_more(&all, 1, "harnesses")?;
+            Command::Call(BoardCall::Harnesses)
+        }
         ["seat", "change"] => {
-            let harness = option(&mut words, "--harness")?
+            let harness = line
+                .option("--harness")
                 .ok_or("say which harness the seat runs: --harness <harness>")?;
-            let model = option(&mut words, "--model")?;
+            let model = line.option("--model");
+            no_more(&words, 3, &written)?;
             Command::Call(BoardCall::SeatChange {
                 name: one(&words, 2, "the seat's name")?.to_owned(),
                 harness,
                 model,
-                args: tail_of().to_vec(),
+                args: after,
             })
         }
-        ["seat", "stop"] => Command::Call(BoardCall::SeatStop {
-            name: one(&words, 2, "the seat's name")?.to_owned(),
-        }),
-        ["seat", "start"] => Command::Call(BoardCall::SeatStart {
-            name: one(&words, 2, "the seat's name")?.to_owned(),
-        }),
+        ["seat", "stop"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::SeatStop {
+                name: one(&all, 2, "the seat's name")?.to_owned(),
+            })
+        }
+        ["seat", "start"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::SeatStart {
+                name: one(&all, 2, "the seat's name")?.to_owned(),
+            })
+        }
         ["copy", "remove"] => {
-            let anyway = switch(&mut words, "--anyway");
+            let anyway = line.switch("--anyway");
+            no_more(&all, 3, &written)?;
             Command::Call(BoardCall::CopyRemove {
-                task_id: one(&words, 2, "the task, as T-<n>")?.to_owned(),
+                task_id: one(&all, 2, "the task, as T-<n>")?.to_owned(),
                 anyway,
             })
         }
         ["task", "new"] => {
-            let brief = option(&mut words, "--brief")?.unwrap_or_default();
-            let assignee = option(&mut words, "--to")?;
+            let brief = line.option("--brief").unwrap_or_default();
+            let assignee = line.option("--to");
             Command::Call(BoardCall::TaskNew {
-                title: text_of(&[words.get(2..).unwrap_or(&[]), tail_of()].concat(), "the title")?,
+                title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
                 brief,
                 assignee,
             })
         }
-        ["task", "assign"] => Command::Call(BoardCall::TaskAssign {
-            task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
-            seat: one(&words, 3, "which seat")?.to_owned(),
-        }),
+        ["task", "assign"] => {
+            no_more(&all, 4, &written)?;
+            Command::Call(BoardCall::TaskAssign {
+                task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
+                seat: one(&all, 3, "which seat")?.to_owned(),
+            })
+        }
         // With no task named, a seat's own.
-        ["task", "show"] => Command::Call(BoardCall::TaskShow {
-            task_id: words.get(2).map(|word| (*word).to_owned()),
-        }),
-        ["task", "diff"] => Command::Call(BoardCall::TaskDiff {
-            task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
-        }),
-        ["task", "accept"] => Command::Call(BoardCall::TaskAccept {
-            task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
-        }),
+        ["task", "show"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::TaskShow {
+                task_id: all.get(2).cloned(),
+            })
+        }
+        ["task", "diff"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::TaskDiff {
+                task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
+            })
+        }
+        ["task", "accept"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::TaskAccept {
+                task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
+            })
+        }
         ["task", "rework"] => Command::Call(BoardCall::TaskRework {
-            task_id: one(&words, 2, "which task (T-<n>)")?.to_owned(),
-            note: text_of(&[words.get(3..).unwrap_or(&[]), tail_of()].concat(), "what to change")?,
+            task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
+            note: text_of(all.get(3..).unwrap_or(&[]), "what to change")?,
         }),
         ["task", "finish"] => {
-            let rest = words.get(2..).unwrap_or(&[]);
+            let rest = all.get(2..).unwrap_or(&[]);
             // A task may be named first; without one it is the task the seat holds.
             let (task_id, rest) = match rest.split_first() {
-                Some((first, more)) if looks_like_a_task(first) && !(more.is_empty() && tail_of().is_empty()) => {
+                Some((first, more)) if looks_like_a_task(first) && !more.is_empty() => {
                     (Some(first.clone()), more)
                 }
                 _ => (None, rest),
             };
             Command::Call(BoardCall::TaskFinish {
                 task_id,
-                result: text_of(&[rest, tail_of()].concat(), "the result")?,
+                result: text_of(rest, "the result")?,
             })
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
-    // A harness's hook is never an error, whatever it is handed.
-    let is_hook = matches!(command, Command::TurnSaid { .. });
-    if !tail.is_empty() && !tail_read.get() && !is_hook {
+    // An option the command does not take was meant for something: the command is not run
+    // as if it had not been written.
+    if let Some(unread) = line
+        .options
+        .first()
+        .map(|(name, _)| *name)
+        .or_else(|| line.switches.first().copied())
+    {
         return Err(format!(
-            "cf4 {written} takes nothing after --: {:?} would have been left unread",
-            tail.join(" ")
+            "cf4 {written} takes no {unread}. To write {unread} as text, put it after --"
         ));
     }
     Ok(Invocation {
@@ -327,25 +455,87 @@ mod tests {
         for two in [&["project", "add", "/a", "--", "/b"][..], &["project", "add", "--", "/a", "/b"], &["project", "add", "/a", "/b"]] {
             assert_eq!(parsed(two).unwrap_err(), "project add takes one folder", "{two:?}");
         }
-        // A command that takes no free words says so, and is not run without them.
+        assert_eq!(parsed(&["project", "add", "--name", "Imported", "--", ""]).unwrap_err().split(';').next().unwrap(), "the folder to add is empty");
+        assert!(parsed(&["project", "add", "  "]).is_err());
+        // A command that takes just so many words is not run with one left over.
         for line in [
             &["project", "list", "--", "x"][..],
             &["board", "--", "x"],
-            &["inbox", "--", "x"],
+            &["inbox", "x"],
             &["seat", "stop", "w1", "--", "now"],
+            &["seat", "stop", "w1", "w2"],
             &["task", "accept", "T-1", "--", "anyway"],
+            &["task", "assign", "T-1", "w1", "w2"],
             &["host", "stop", "--", "x"],
         ] {
             let why = parsed(line).unwrap_err();
-            assert!(why.contains("takes nothing after --") && why.contains("left unread"), "{line:?}: {why}");
+            assert!(why.contains("takes nothing more") && why.contains("left unread"), "{line:?}: {why}");
         }
-        // Those that take free words take them as before.
+        // What comes after `--` is what the command is about, as before it: a script that
+        // puts `--` before a name is understood.
+        assert_eq!(call(&["seat", "stop", "--", "alpha"]), BoardCall::SeatStop { name: "alpha".to_owned() });
+        // Those that take free words take them as before, dashes and all.
         assert_eq!(
-            call(&["say", "w1", "--", "-v", "is", "a", "flag"]),
-            BoardCall::Say { to: "w1".to_owned(), body: "-v is a flag".to_owned() }
+            call(&["say", "w1", "--", "-v", "is", "a", "flag", "and", "so", "is", "--json"]),
+            BoardCall::Say { to: "w1".to_owned(), body: "-v is a flag and so is --json".to_owned() }
+        );
+        assert_eq!(
+            call(&["task", "finish", "Implemented", "--dry-run", "support"]),
+            BoardCall::TaskFinish { task_id: None, result: "Implemented --dry-run support".to_owned() }
         );
         // A harness's hook is never an error.
         assert!(matches!(parsed(&["turn-said", "/x", "--", "y"]).unwrap().command, Command::TurnSaid { .. }));
+    }
+
+    #[test]
+    fn an_option_is_read_as_it_is_written_or_the_command_is_not_run() {
+        // `--option=value` is the option, as `--option value` is: left as a word, the
+        // command ran on the project the person was in.
+        let stop = parsed(&["seat", "stop", "beta", "--project=docs"]).unwrap();
+        assert_eq!(stop.project.as_deref(), Some("docs"));
+        assert_eq!(stop.command, Command::Call(BoardCall::SeatStop { name: "beta".to_owned() }));
+        let describe = parsed(&["project", "describe", "release notes", "--project=docs"]).unwrap();
+        assert_eq!(describe.project.as_deref(), Some("docs"));
+        assert_eq!(
+            describe.command,
+            Command::Call(BoardCall::ProjectDescribe { description: "release notes".to_owned() })
+        );
+        assert_eq!(parsed(&["--socket=/tmp/a b.sock", "board"]).unwrap().socket, Some(PathBuf::from("/tmp/a b.sock")));
+
+        // An option's value is the word after it, whatever that word looks like: a brief
+        // about a flag is a brief, and what follows it is read as before.
+        let new = parsed(&["task", "new", "Document output", "--brief", "--json", "--to", "alpha"]).unwrap();
+        assert!(!new.json);
+        assert_eq!(
+            new.command,
+            Command::Call(BoardCall::TaskNew {
+                title: "Document output".to_owned(),
+                brief: "--json".to_owned(),
+                assignee: Some("alpha".to_owned()),
+            })
+        );
+        assert_eq!(
+            call(&["task", "new", "A", "--brief=--to", "--to=w1"]),
+            BoardCall::TaskNew { title: "A".to_owned(), brief: "--to".to_owned(), assignee: Some("w1".to_owned()) }
+        );
+
+        // An option the command does not take, one given twice, a switch with a value, an
+        // option with none: said, and the command is not run as if it had not been written.
+        for (line, says) in [
+            (&["say", "w1", "go", "--to", "the", "store"][..], "cf4 say w1 takes no --to"),
+            (&["seat", "stop", "w1", "--watch"], "takes no --watch"),
+            (&["inbox", "--anyway"], "takes no --anyway"),
+            (&["board", "--model", "x"], "takes no --model"),
+            (&["board", "--project", "a", "--project=b"], "--project is given twice"),
+            (&["board", "--json=1"], "--json takes no value"),
+            (&["task", "new", "A", "--brief"], "--brief needs a value"),
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains(says), "{line:?}: {why}");
+        }
+        // Where it is written does not matter, before the command or after it.
+        assert!(parsed(&["--json", "board", "--watch"]).unwrap().json);
+        assert_eq!(parsed(&["board", "--watch"]).unwrap().command, Command::Board { watch: true });
     }
 
     #[test]

@@ -324,7 +324,10 @@ pub fn said_clean(text: &str) -> Option<String> {
                 }
                 _ => {}
             },
-            '\n' => plain.push('\n'),
+            // Every character that ends a line ends it here, and is marked as the worker's
+            // with the rest: one that was kept as it is would begin a line of the note's
+            // own for a reader that breaks lines there.
+            '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => plain.push('\n'),
             '\t' => plain.push(' '),
             c if c.is_control() => {}
             c => plain.push(c),

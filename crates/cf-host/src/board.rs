@@ -634,8 +634,7 @@ impl BoardRuntime {
                 // Started now when it has somewhere to work: the Chief in the project's
                 // folder, a worker in the copy of the task it holds. A worker with no task
                 // is started when it is given one.
-                let has_place = seat.role == SeatRole::Chief
-                    || board.ledger().open_task_of(seat.id)?.is_some();
+                let has_place = self.has_place(&seat);
                 let mut failed = None;
                 if !has_pane && has_place {
                     // A worker in the middle of its task with nothing to read would sit in
@@ -1056,15 +1055,17 @@ impl BoardRuntime {
     /// under way or on a moment passing are not this.
     fn tell_of_what_did_not_arrive(&self, seat_id: i64) {
         let newest = self.newest_unread(seat_id);
+        let Ok(Some(seat)) = self.board.ledger().seat(seat_id) else {
+            return;
+        };
+        // A worker that holds no task reads what waits with its next task: that is how it
+        // is, nobody is at fault, and nothing anybody could run would change it.
+        if !self.has_place(&seat) {
+            return;
+        }
         // A seat the person stopped is never started by the board: what is written to it
         // waits, and whoever wrote hears of it.
-        let stopped = self
-            .board
-            .ledger()
-            .seat(seat_id)
-            .ok()
-            .flatten()
-            .is_some_and(|seat| seat.stopped);
+        let stopped = seat.stopped;
         let gave_up: Option<(String, GaveUp)> = {
             let mut slots = self.slots();
             let slot = slots.entry(seat_id).or_default();
@@ -1135,11 +1136,23 @@ impl BoardRuntime {
             return;
         }
         if let Ok(Some(seat)) = self.board.ledger().seat(seat_id) {
-            // A seat the person stopped is theirs to start again.
-            if !seat.stopped {
+            // A seat the person stopped is theirs to start again. A worker that holds no
+            // task has nowhere to be started: what waits for it is read with its next task.
+            if !seat.stopped && self.has_place(&seat) {
                 self.start_pane(&seat);
             }
         }
+    }
+
+    /// Whether a seat has somewhere to be started: the Chief in the project's folder, a
+    /// worker in the copy of the task it holds.
+    fn has_place(&self, seat: &Seat) -> bool {
+        seat.role == SeatRole::Chief
+            || self
+                .board
+                .ledger()
+                .open_task_of(seat.id)
+                .is_ok_and(|task| task.is_some())
     }
 
     /// Asks the seat's telling what to do now, and does it. Asking and writing happen in one
@@ -1716,6 +1729,10 @@ impl BoardRuntime {
                     }
                 })
             }
+        } else if !self.has_place(seat) {
+            // A worker with no task has no terminal, stopped or not, and nothing to run
+            // would bring one up.
+            Some("it holds no task; it reads what waits with its next task".to_owned())
         } else if seat.stopped {
             Some(if for_the_person {
                 format!("you stopped it; start it again with: cf4 seat start {}", seat.name)

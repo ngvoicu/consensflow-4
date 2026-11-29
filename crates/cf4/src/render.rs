@@ -353,8 +353,10 @@ pub fn reply(reply: &BoardReply) -> String {
         BoardReply::SeatStarted { seat, .. } if seat.running => {
             format!("{} is started.\n", seat.name)
         }
+        // Not up, and not for a start that failed: a worker that holds no task, which has
+        // nowhere to be started. Nothing it is written brings its terminal up; a task does.
         BoardReply::SeatStarted { seat, .. } => format!(
-            "{} is started: its terminal comes up when it has something to read.\n",
+            "{} is not stopped. It holds no task: its terminal comes up when it is given one.\n",
             seat.name
         ),
         BoardReply::Board { board: view } => board(view),
@@ -536,7 +538,7 @@ mod tests {
         };
         assert_eq!(started(true, None), "w1 is started.\n");
         assert_eq!(started(false, Some("no such folder")), "w1 could not be started: no such folder\n");
-        assert!(started(false, None).contains("comes up when it has something to read"));
+        assert!(started(false, None).contains("It holds no task: its terminal comes up when it is given one"));
 
         // A copy: removed, with its branch left; not there; kept, with the way on only where
         // the person's word would remove it.

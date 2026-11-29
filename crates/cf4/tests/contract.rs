@@ -2850,6 +2850,60 @@ fn a_chief_that_does_not_read_what_its_worker_reported_is_told_of_to_the_person_
 }
 
 #[test]
+fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
+    // No Chief: the person gives the work and decides.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
+            // Its next task, in a new terminal.
+            &format!("cf4 inbox > {}", scene.o("next.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["inbox"]);
+
+    // Something written to it while its task is reported and it is stopped stays unread;
+    // then its task is accepted, and it holds none.
+    scene.cf4(&["seat", "stop", "w1"]);
+    scene.cf4(&["say", "w1", "One more thing for next time."]);
+    wait(10, "the person to be told it is stopped", || scene.board().unread_for_you >= 1);
+    scene.cf4(&["inbox"]);
+    assert!(scene.cf4(&["task", "accept", "T-1"]).contains("T-1 is merged into the project"));
+
+    // Started by the person, it is no longer stopped, and it is not said to be started:
+    // a worker with no task has nowhere to be started.
+    assert_eq!(
+        scene.cf4(&["seat", "start", "w1"]),
+        "w1 is not stopped. It holds no task: its terminal comes up when it is given one.\n"
+    );
+    // A line to it now is refused, with where what it should know belongs.
+    let (ok, _, why) = scene.cf4_raw(&["say", "w1", "Thanks, that was it."]);
+    assert!(!ok && why.contains("w1 holds no task") && why.contains("cf4 task new"), "{why}");
+
+    // Whatever the person does, nothing is tried for it and nothing is said of it: no
+    // start offered that starts nothing, and no note after each thing the person does.
+    for _ in 0..4 {
+        scene.cf4(&["inbox"]);
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(scene.board().unread_for_you, 0);
+    }
+    let seat = seat_shown(&scene, "w1");
+    assert!(!seat.running);
+    assert_eq!(seat.unread, 1);
+    assert_eq!(seat.held.as_deref(), Some("it holds no task; it reads what waits with its next task"));
+
+    // With its next task it reads what waited, and gets on.
+    scene.cf4(&["task", "new", "Say bye", "--brief", "Write bye.", "--to", "w1"]);
+    wait(20, "it to read what waited", || !scene.out("next.txt").is_empty());
+    let next = scene.out("next.txt");
+    assert!(next.contains("One more thing for next time.") && next.contains("Say bye"), "{next}");
+}
+
+#[test]
 fn a_chief_that_reads_after_all_is_said_to_have_read() {
     let scene = Scene::new(Door::TypedLine);
     // Told twice, it does not read; written to once more, it does.
