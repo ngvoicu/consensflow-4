@@ -1613,15 +1613,26 @@ fn live_silent_claude_with_a_chief() {
 /// terminal is up. It is brought the first and told two more wait, answers it, and ends its
 /// turn; then the second; then the third. The person gets three answers, in order, and the
 /// Chief is seen to end at least three turns.
-fn live_chief_brought_one_at_a_time_in(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) {
+///
+/// `trust` gives the harness's own arguments that let the Chief work in the project's
+/// folder, which the harness has not seen, for this one launch.
+fn live_chief_brought_one_at_a_time_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    trust: &dyn Fn(&Path) -> Vec<String>,
+) {
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let trusted = trust(&scene.project);
     let mut add = vec!["seat", "add", "chief", "--role", "chief", "--harness", id];
     if let Some(model) = model {
         add.extend(["--model", model]);
     }
     add.push("--");
     add.extend(own);
+    add.extend(trusted.iter().map(String::as_str));
     scene.cf4(&add);
     let words = ["alpha", "beta", "gamma"];
     for word in words {
@@ -1669,14 +1680,26 @@ fn live_queue_claude() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = std::fs::canonicalize(repo).unwrap();
     let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
-    live_chief_brought_one_at_a_time_in(Some(&repo), Arc::new(cf_harness::Claude), Some(&model), &["--permission-mode", "acceptEdits"]);
+    live_chief_brought_one_at_a_time_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+        &|_| Vec::new(),
+    );
 }
 
 #[test]
 #[ignore = "real Pi turns on the owner's login; run by name"]
 fn live_queue_pi() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    live_chief_brought_one_at_a_time_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
+    live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Pi),
+        Some(&model),
+        &["--no-session", "--thinking", "low"],
+        &|_| Vec::new(),
+    );
 }
 
 #[test]
@@ -1688,6 +1711,12 @@ fn live_queue_codex() {
         Arc::new(cf_harness::Codex),
         Some(&model),
         &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+        &|project| {
+            vec![
+                "-c".to_owned(),
+                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
+            ]
+        },
     );
 }
 
@@ -1699,7 +1728,8 @@ fn live_queue_devin() {
         None,
         Arc::new(cf_harness::Devin),
         Some(&model),
-        &["--permission-mode", "dangerous", "--respect-workspace-trust", "false"],
+        &["--permission-mode", "dangerous"],
+        &|_| vec!["--respect-workspace-trust".to_owned(), "false".to_owned()],
     );
 }
 
@@ -1711,7 +1741,8 @@ fn live_queue_muse() {
         None,
         Arc::new(cf_harness::Muse),
         model.as_deref(),
-        &["--approval-mode", "never", "--trust-workspace"],
+        &["--approval-mode", "never"],
+        &|_| vec!["--trust-workspace".to_owned()],
     );
 }
 
@@ -1719,7 +1750,18 @@ fn live_queue_muse() {
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_queue_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
-    live_chief_brought_one_at_a_time_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"]);
+    live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &["--dangerously-skip-permissions"],
+        &|project| {
+            vec![
+                "--settings".to_owned(),
+                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+            ]
+        },
+    );
 }
 
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
