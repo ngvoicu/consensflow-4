@@ -114,12 +114,19 @@ pub struct LaunchSpec {
     /// Whether this launch put the seat's role text into the harness's own instructions. An
     /// agent that was not told so reads it with its first inbox.
     pub briefed: bool,
-    /// A file the harness leaves the agent's last reply in, each time a turn of the agent's
-    /// ends: its text, whole, put there in one move by something this launch added. `None`
-    /// where the harness has no way to do so that adds to the person's own setup, reads
-    /// none of it and switches nothing off; the board then says what happened without the
-    /// agent's words.
-    pub last_reply: Option<PathBuf>,
+    /// How the harness hands over what the agent said as a turn of the agent's ends. `None`
+    /// where it has no way to that adds to the person's own setup, reads none of it and
+    /// switches nothing off; the board then says what happened without the agent's words.
+    pub last_reply: Option<LastReply>,
+}
+
+/// Where the agent's last reply is found as a turn ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LastReply {
+    /// In this file: its text, whole, put there in one move by something this launch added.
+    File(PathBuf),
+    /// In the harness's own report that the turn ended, as that report's line of text.
+    WithReport,
 }
 
 /// A word for a shell, taken as it is whatever is in it: a folder with a space in its name,

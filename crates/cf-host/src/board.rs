@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
-use cf_harness::{DeliveryDoor, Harness, McpServer, SeatLaunch};
+use cf_harness::{DeliveryDoor, Harness, LastReply, McpServer, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::{parse_label, HarnessView};
@@ -86,8 +86,8 @@ struct LivePane {
     /// What it was started on: the seat's harness, model and arguments at that moment. A
     /// seat changed since runs this until its next start.
     started_on: (String, Option<String>, Vec<String>),
-    /// Where its harness leaves the agent's last reply as a turn ends, when it has a way to.
-    last_reply: Option<PathBuf>,
+    /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
+    last_reply: Option<LastReply>,
     /// Whether it reports work now, and when the turn it is in, or was last in, began, by
     /// the time of day: what the agent said counts for a turn only when it was left since
     /// that turn began.
@@ -1461,21 +1461,21 @@ impl BoardRuntime {
         // What was reported before this began to listen.
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
-            self.reported(seat_id, &pane_id, Some(root.state));
+            self.reported(seat_id, &pane_id, Some((root.state, root.msg)));
         }
         let mut alive = now.alive;
         while alive {
             match events.recv().await {
                 // With no root report, the harness has taken its report back.
                 Ok(PaneEvent::StatusChanged { root, .. }) => {
-                    self.reported(seat_id, &pane_id, root.map(|root| root.state));
+                    self.reported(seat_id, &pane_id, root.map(|root| (root.state, root.msg)));
                 }
                 Ok(PaneEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     alive = false;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let now = pane.snapshot();
-                    self.reported(seat_id, &pane_id, now.root_status.map(|root| root.state));
+                    self.reported(seat_id, &pane_id, now.root_status.map(|root| (root.state, root.msg)));
                     alive = now.alive;
                 }
                 Ok(_) => {}
@@ -1488,7 +1488,17 @@ impl BoardRuntime {
         let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
     }
 
-    fn reported(self: &Arc<Self>, seat_id: i64, pane_id: &str, state: Option<ProgramState>) {
+    /// What a seat's harness reports now: its state, and the line of text it sent with it.
+    fn reported(
+        self: &Arc<Self>,
+        seat_id: i64,
+        pane_id: &str,
+        report: Option<(ProgramState, Option<String>)>,
+    ) {
+        let (state, line) = match report {
+            Some((state, line)) => (Some(state), line),
+            None => (None, None),
+        };
         // A reply its harness has yet to hand over, and the turn it is awaited for.
         let mut awaited = None;
         {
@@ -1513,9 +1523,15 @@ impl BoardRuntime {
                     None => {
                         let _ = self.board.turn_ended(seat_id);
                     }
-                    // Its harness hands over what the agent said. Looked for only when
-                    // the board would write something of this turn's end.
-                    Some(path) if self.board.turn_end_counts(seat_id).unwrap_or(false) => {
+                    // What the agent said came with this very report: it is this turn's.
+                    Some(LastReply::WithReport) => {
+                        let _ = self.board.turn_ended_saying(seat_id, line.as_deref());
+                    }
+                    // Its harness leaves what the agent said in a file. Looked for only
+                    // when the board would write something of this turn's end.
+                    Some(LastReply::File(path))
+                        if self.board.turn_end_counts(seat_id).unwrap_or(false) =>
+                    {
                         match said_since(&path, live.turn_began_ms) {
                             Some(said) => {
                                 let _ = self.board.turn_ended_saying(seat_id, Some(&said));
@@ -1523,7 +1539,7 @@ impl BoardRuntime {
                             None => awaited = Some((path, live.turn_began_ms)),
                         }
                     }
-                    Some(_) => {}
+                    Some(LastReply::File(_)) => {}
                 }
             }
         }

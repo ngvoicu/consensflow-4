@@ -39,6 +39,12 @@ turn() {
   if [ -n "$step" ]; then sh -c "$step"; fi
   # What the agent said in this turn, handed over whole as the turn ends.
   if [ -n "$STANDIN_SAID" ] && [ -f "$SAY" ]; then mv "$SAY" "$STANDIN_SAID"; fi
+  if [ -n "$STANDIN_SAYS_WITH_REPORT" ] && [ -f "$SAY" ]; then
+    # With the report itself, as its line of text.
+    printf '\033]7501;state=done:app=standin:msg=%s\007' "$(base64 < "$SAY" | tr -d '\n')"
+    rm -f "$SAY"
+    return
+  fi
   report done
 }
 # Takes what is typed, a line at a time.
@@ -132,9 +138,18 @@ struct Scripted {
     start: Start,
     /// Whether the launch is taken to have handed the agent its place on the board.
     briefed: bool,
-    /// Whether the stand-in hands over what the agent said as a turn ends, as Pi and
-    /// Claude Code do: a step leaves its words in the file `$SAY` names.
-    says: bool,
+    /// Whether, and how, the stand-in hands over what the agent said as a turn ends: a
+    /// step leaves its words in the file `$SAY` names.
+    says: Says,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Says {
+    Nothing,
+    /// Left in a file as the turn ends, as Pi and Claude Code do.
+    InAFile,
+    /// Sent with its own report that the turn ended, as `agy` does.
+    WithItsReport,
 }
 
 impl Harness for Scripted {
@@ -202,10 +217,18 @@ impl Harness for Scripted {
                 }
             }
         };
-        let last_reply = self.says.then(|| seat.launch_dir.join("said.txt"));
-        if let Some(said) = &last_reply {
-            env.push(("STANDIN_SAID".to_owned(), said.to_string_lossy().into_owned()));
-        }
+        let last_reply = match self.says {
+            Says::Nothing => None,
+            Says::InAFile => {
+                let said = seat.launch_dir.join("said.txt");
+                env.push(("STANDIN_SAID".to_owned(), said.to_string_lossy().into_owned()));
+                Some(cf_harness::LastReply::File(said))
+            }
+            Says::WithItsReport => {
+                env.push(("STANDIN_SAYS_WITH_REPORT".to_owned(), "1".to_owned()));
+                Some(cf_harness::LastReply::WithReport)
+            }
+        };
         let mut args = vec![program.to_string_lossy().into_owned()];
         // The person's own arguments for the seat: here, the seat's steps file.
         args.extend(seat.args.iter().cloned());
@@ -343,7 +366,7 @@ impl Scene {
             door,
             start: Start::Normal,
             briefed: true,
-            says: false,
+            says: Says::Nothing,
         })
     }
 
@@ -353,7 +376,17 @@ impl Scene {
             door: Door::TypedLine,
             start: Start::Normal,
             briefed: true,
-            says: true,
+            says: Says::InAFile,
+        })
+    }
+
+    /// A scene whose stand-in sends what the agent said with its report of the turn's end.
+    fn saying_with_its_report() -> Self {
+        Self::with(Scripted {
+            door: Door::TypedLine,
+            start: Start::Normal,
+            briefed: true,
+            says: Says::WithItsReport,
         })
     }
 
@@ -781,7 +814,7 @@ fn a_seat_the_person_stopped_is_not_started_until_they_start_it_again() {
             door: Door::TypedLine,
             start: Start::Normal,
             briefed: true,
-            says: false,
+            says: Says::Nothing,
         },
     );
     std::thread::sleep(Duration::from_millis(1500));
@@ -1118,7 +1151,7 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
         door: Door::TypedLine,
         start: Start::Silent,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     scene.seat(
         "w1",
@@ -1149,7 +1182,7 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
             door: Door::TypedLine,
             start: Start::Normal,
             briefed: true,
-            says: false,
+            says: Says::Nothing,
         },
     );
     scene.wait_task("T-1", TaskState::Done);
@@ -1463,6 +1496,9 @@ fn live_silent_worker_with(
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "{id}\n{board}");
     let diff = scene.cf4(&["task", "diff", "T-1"]);
     let _ = writeln!(std::io::stdout(), "{id}: its changes name hello.txt: {}", diff.contains("hello.txt"));
+    // What its harness itself reported with the end of its last turn.
+    let reported = seat(&scene, "w1").status.map(|status| (status.state, status.msg));
+    let _ = writeln!(std::io::stdout(), "{id}: with the end of its turn its harness reported: {reported:?}");
     // When its reply was left, beside when its last turn was seen to have ended.
     let said = scene.root.join("launches/demo/w1/said.txt");
     let left_ms = std::fs::metadata(&said)
@@ -1611,7 +1647,8 @@ fn live_silent_muse() {
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_silent_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
-    live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"], false, false);
+    // `agy` sends the agent's last reply with its own report that the turn ended.
+    live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"], true, false);
 }
 
 /// The command the timing tests have a worker run: it takes twelve seconds, and a harness
@@ -2059,7 +2096,7 @@ fn a_harness_that_ends_at_start_is_tried_twice_and_again_only_when_the_person_ac
         door: Door::TypedLine,
         start: Start::Dies,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     scene.seat("w1", "worker", &["cf4 inbox > /dev/null"]);
     let starts = || {
@@ -2350,7 +2387,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
         door: Door::TypedLine,
         start: Start::Dies,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     let folder = scene.root.join("fresh");
     a_repository(&folder);
@@ -2600,7 +2637,7 @@ fn a_worker_that_cannot_be_started_is_told_of_once_with_how_to_start_it() {
         door: Door::TypedLine,
         start: Start::Dies,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     scene.seat("w1", "worker", &[]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
@@ -2654,6 +2691,28 @@ fn what_a_silent_worker_said_reaches_the_chief_in_its_own_words() {
     // One note, and the task as open as it was: what a worker says is no report.
     std::thread::sleep(Duration::from_millis(2500));
     assert_eq!(notes_from_the_board(&chief_read()), 1, "{}", chief_read());
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
+}
+
+#[test]
+fn what_a_harness_sends_with_its_report_of_the_turns_end_is_what_the_worker_said() {
+    // As `agy` does: no file, no hook; the reply is in the report that the turn ended.
+    let scene = Scene::saying_with_its_report();
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null; echo hi > hello.txt; printf 'I created hello.txt with the word hi.' > \"$SAY\"",
+            // A turn whose report carries no line says nothing, and nothing is made up.
+            "cf4 inbox > /dev/null",
+        ],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    wait(20, "the person to be told of the silent worker", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("in its own words as its harness gave them"), "{told}");
+    assert!(told.contains("> I created hello.txt with the word hi."), "{told}");
+    assert!(!told.contains("After its reminder"), "{told}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working));
 }
 
@@ -2813,7 +2872,7 @@ fn a_chief_that_cannot_be_started_for_what_its_worker_asks_is_told_of_to_the_per
         door: Door::TypedLine,
         start: Start::Dies,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     scene.seat("chief", "chief", &[]);
     scene.cf4(&["say", "chief", "Are you there?"]);
@@ -3019,7 +3078,7 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
         door: Door::TypedLine,
         start: Start::Normal,
         briefed: false,
-        says: false,
+        says: Says::Nothing,
     });
     unbriefed.seat("chief", "chief", &[]);
     unbriefed.seat(
@@ -3063,7 +3122,7 @@ fn a_seat_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_star
         door: Door::TypedLine,
         start: Start::Blips,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     scene.seat("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief.txt"))]);
     scene.seat(
@@ -3115,7 +3174,7 @@ fn a_typed_line_whose_enter_was_not_taken_gets_its_enter_again_and_not_the_line(
         door: Door::TypedLine,
         start: Start::LosesEnter,
         briefed: true,
-        says: false,
+        says: Says::Nothing,
     });
     scene.seat("w1", "worker", &["cf4 inbox && cf4 task finish done"]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
@@ -3333,7 +3392,7 @@ fn a_worker_whose_terminal_is_gone_in_the_middle_of_its_task_says_so_and_goes_on
             door: Door::TypedLine,
             start: Start::Normal,
             briefed: true,
-            says: false,
+            says: Says::Nothing,
         },
     );
     std::thread::sleep(Duration::from_millis(1500));

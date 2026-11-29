@@ -5,7 +5,7 @@
 //! the board's one line is typed. The agent reads the seat's role text with its first inbox,
 //! and reaches the board by the `cf4` command.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, SeatLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -52,7 +52,9 @@ impl Harness for Agy {
             // Starting, `agy` asks to sign in for a moment before it reports idle.
             status: StatusSource { settle_ms: 500 },
             briefed: false,
-            last_reply: None,
+            // `agy` sends the agent's last reply with its own report that the turn ended.
+            // (Its hook for the end of a turn is handed a transcript's path and no reply.)
+            last_reply: Some(LastReply::WithReport),
         }
     }
 }
@@ -76,6 +78,15 @@ mod tests {
             mcp: None,
             role_brief: "You are a worker.",
         })
+    }
+
+    #[test]
+    fn what_the_agent_said_is_taken_from_agys_own_report_and_nothing_is_added_for_it() {
+        // No hook, no file, no flag: the reply is in the report that the turn ended.
+        let spec = launch(true, None, &[]);
+        assert_eq!(spec.last_reply, Some(LastReply::WithReport));
+        assert!(spec.files.is_empty());
+        assert!(!spec.args.iter().any(|arg| arg.contains("hook")), "{:?}", spec.args);
     }
 
     #[test]

@@ -6,7 +6,10 @@
 //! git worktree of the project, and Claude Code trusts a worktree of a project the person
 //! has trusted.
 
-use crate::{sh_quoted, DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{
+    sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, SeatLaunch,
+    StatusSource,
+};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -97,8 +100,8 @@ impl Harness for Claude {
             .args
             .iter()
             .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-        let last_reply = (!own_settings).then(|| seat.launch_dir.join("said.txt"));
-        if let Some(said) = &last_reply {
+        let said = (!own_settings).then(|| seat.launch_dir.join("said.txt"));
+        if let Some(said) = &said {
             let command = format!(
                 "{} turn-said {}",
                 sh_quoted(&seat.cf4.to_string_lossy()),
@@ -123,7 +126,7 @@ impl Harness for Claude {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
             briefed: true,
-            last_reply,
+            last_reply: said.map(LastReply::File),
         }
     }
 }
@@ -205,7 +208,7 @@ mod tests {
                 "plan",
             ]
         );
-        assert_eq!(spec.last_reply.as_deref(), Some(Path::new("/launch/w1/said.txt")));
+        assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));
         assert_eq!(spec.files.len(), 1);
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();

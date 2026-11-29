@@ -3,7 +3,9 @@
 //! Pi reports its status itself, takes a message through its own extension API with no key
 //! typed, and adds an MCP server for one session from the same extension.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchFile, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{
+    DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, SeatLaunch, StatusSource,
+};
 
 const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
 
@@ -121,7 +123,7 @@ impl Harness for Pi {
             status: StatusSource { settle_ms: 500 },
             briefed: true,
             // Pi hands its extension the messages of a run as the run ends.
-            last_reply: Some(said),
+            last_reply: Some(LastReply::File(said)),
         }
     }
 }
@@ -168,7 +170,7 @@ mod tests {
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/cf4-door.mjs"));
         assert!(spec.files[0].contents.contains("pi.sendUserMessage"));
         // And where the same extension leaves what the agent said as its turn ended.
-        assert_eq!(spec.last_reply.as_deref(), Some(Path::new("/launch/w1/said.txt")));
+        assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));
         assert!(spec.env.contains(&("CF4_LAST_REPLY".to_owned(), "/launch/w1/said.txt".to_owned())));
         assert!(spec.files[0].contents.contains("process.env.CF4_LAST_REPLY"));
         assert_eq!(
