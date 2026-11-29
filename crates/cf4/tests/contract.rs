@@ -2368,7 +2368,7 @@ fn what_was_left(scene: &Scene, seat: &str, id: &str) -> String {
         .map(|row| identity::Seen { unique: row.unique, version: row.version })
         .collect();
     let live = identity::all().unwrap_or_default();
-    let named = identity::theirs(&live, &rows, None);
+    let named = identity::theirs(&live, &rows, None, &|_| true);
     let command = |pid: u32| -> String {
         cf_process::tree::command_of(pid).unwrap_or_default().chars().take(90).collect()
     };
@@ -4742,7 +4742,7 @@ fn running_and_written_down_as(scene: &Scene, seat: &str) -> Vec<u32> {
         .filter(|row| row.boot == boot)
         .map(|row| identity::Seen { unique: row.unique, version: row.version })
         .collect();
-    let mut named: Vec<u32> = identity::theirs(&identity::all().unwrap(), &seen, None)
+    let mut named: Vec<u32> = identity::theirs(&identity::all().unwrap(), &seen, None, &|_| true)
         .iter()
         .map(|p| p.pid)
         .collect();
@@ -4895,7 +4895,7 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_in_its_copy_and_leaves_a_st
     // And w1's line says what was ended and what was left alone, each by its number.
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
     assert!(
-        said.contains("left running in a task's copy, and it was ended") && said.contains(&format!("(pid {command})")),
+        said.contains("left running in its copy, and it was ended") && said.contains(&format!("(pid {command})")),
         "{said}"
     );
     assert!(
@@ -4970,6 +4970,126 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_ended_with_it_though_i
 
 #[cfg(target_os = "macos")]
 #[test]
+fn a_server_one_seat_started_does_not_get_another_seats_job_ended() {
+    // From the first look at the ending (T-57): a build server that a seat's command
+    // started lives on in a folder of its own, and runs the next caller's job in the
+    // caller's folder (Gradle's daemon, sccache's server). When the first seat was started
+    // again, the other seat's job was ended as the first seat's. A server that works
+    // outside the seat's own folders does not vouch for what it starts, and nothing is
+    // ended outside the seat's own copies.
+    let scene = Scene::new(Door::TypedLine);
+    let out = scene.out.clone();
+    let _ends = EndsItsOwn {
+        files: vec![out.join("server.pid"), out.join("job.pid")],
+        mark: out.to_string_lossy().into_owned(),
+    };
+    // The server: a session and a folder of its own; for each request, a job that works
+    // in the folder the request names.
+    let server = out.join("server.pl");
+    std::fs::write(
+        &server,
+        "use POSIX; POSIX::setsid(); my $home = $ARGV[0]; chdir($home);\n\
+         open(F, '>', \"$home/server.pid\"); print F $$; close F;\n\
+         while (1) {\n\
+           if (-e \"$home/request\") {\n\
+             open(R, '<', \"$home/request\"); my $dir = <R>; close R; chomp $dir; unlink \"$home/request\";\n\
+             my $pid = fork();\n\
+             if ($pid == 0) { chdir($dir); open(J, '>', \"$home/job.pid\"); print J $$; close J; sleep 600; exit 0; }\n\
+           }\n\
+           select(undef, undef, undef, 0.1);\n\
+         }\n",
+    )
+    .unwrap();
+    let (o, server) = (out.display(), server.display());
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            // Its command starts the server, which is seen and written down while the
+            // turn goes on, and then the task is finished.
+            &format!(
+                "cf4 inbox > /dev/null; perl {server} {o} < /dev/null > /dev/null 2>&1 & \
+                 while [ ! -s {o}/server.pid ]; do sleep 0.1; done; sleep 1.5; cf4 task finish 'served'"
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'again'",
+        ],
+    );
+    scene.seat(
+        "w2",
+        "worker",
+        &[&format!(
+            // It has the server run a job in its own copy, and waits for that job.
+            "cf4 inbox > /dev/null; pwd > {o}/request; while [ ! -s {o}/job.pid ]; do sleep 0.1; done; \
+             while kill -0 $(cat {o}/job.pid) 2> /dev/null; do sleep 0.2; done; echo ended > {o}/job-ended; \
+             cf4 task finish 'my job ended under me'"
+        )],
+    );
+    scene.cf4(&["task", "new", "Serve", "--brief", "Start it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let served = number_in(&out.join("server.pid")).unwrap();
+    wait(10, "the server to be written down as w1's", || is_written_down_as(&scene, "w1", served));
+    scene.cf4(&["task", "diff", "T-1"]);
+    scene.cf4(&["task", "accept", "T-1"]);
+    assert!(is_running(served), "the server went with w1's terminal");
+
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--to", "w2"]);
+    wait(20, "w2's job to run", || number_in(&out.join("job.pid")).is_some());
+    let job = number_in(&out.join("job.pid")).unwrap();
+
+    // w1 is started again, for another task: what its terminals left is looked for.
+    scene.cf4(&["task", "new", "Again", "--brief", "Once more.", "--to", "w1"]);
+    scene.wait_task("T-3", TaskState::Done);
+    assert!(is_running(job), "w2's job was ended as w1's");
+    assert!(!out.join("job-ended").exists());
+    assert!(is_running(served), "the server, which works in a folder of its own, was ended");
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+    // And nothing of w2's job is on w1's line: not its number, not its command line.
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!said.contains(&format!("(pid {job})")) && !said.contains("sleep 600"), "{said}");
+    assert!(!said.contains("it was ended"), "{said}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn what_ends_by_itself_while_it_is_looked_for_is_not_said_to_be_left_running() {
+    // From the first look at the ending (T-57): a leftover that runs short commands, as a
+    // build does. A command that had already ended by the time its folder was read was
+    // said to be "left running outside the task copies". It is not spoken of.
+    let mut scene = Scene::apart();
+    let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.out.to_string_lossy().into_owned() };
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $$ > {}; perl -MPOSIX -e 'POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; \
+                 while (1) {{ system(\"/bin/sleep 0.03\"); }}' {}",
+                own.display(),
+                left.display()
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the agent's command to run", || number_in(&left).is_some());
+    let (standin, command) = (number_in(&own).unwrap(), number_in(&left).unwrap());
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    scene.kill_host();
+    wait(10, "the stand-in to end with its terminal", || !is_running(standin));
+
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "the loop to be ended", || !is_running(command));
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(said.contains("it was ended") && said.contains(&format!("(pid {command})")), "{said}");
+    assert!(!said.contains("outside its copies") && !said.contains("could not be told"), "{said}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn a_host_that_only_lists_ends_nothing_and_says_what_it_found() {
     let mut scene = Scene::apart();
     let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
@@ -5039,7 +5159,7 @@ fn measure_what_is_written_down_through_a_turn_that_starts_many_processes() {
     let read = read.elapsed();
     let look = Instant::now();
     let live = identity::all().unwrap();
-    let named = identity::theirs(&live, &seen, None);
+    let named = identity::theirs(&live, &seen, None, &|_| true);
     let look = look.elapsed();
     let _ = writeln!(
         std::io::stdout(),

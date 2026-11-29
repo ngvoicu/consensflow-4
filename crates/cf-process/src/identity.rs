@@ -85,6 +85,14 @@ mod sys {
         pub fn proc_signal_with_audittoken(audittoken: *mut [u32; 8], sig: c_int) -> c_int;
     }
 
+    /// `PROC_PIDVNODEPATHINFO`: a process's working folder and root folder, each as what
+    /// the system says of the folder (`struct vnode_info`, 152 bytes) and its path
+    /// (`MAXPATHLEN`, 1024 bytes). (`sys/proc_info.h`, public.)
+    pub const PROC_PIDVNODEPATHINFO: c_int = 9;
+    pub const VNODE_INFO: usize = 152;
+    pub const PATH_MAX: usize = 1024;
+    pub const VNODE_PATH_INFO: usize = 2 * (VNODE_INFO + PATH_MAX);
+
     pub const ESRCH: c_int = 3;
     pub const SIGKILL: c_int = 9;
     pub const SIGTERM: c_int = 15;
@@ -303,48 +311,79 @@ const NEAR: u64 = 1 << 30;
 /// (`seen`): the rule that says whose a process is, for whoever writes them down and for
 /// whoever looks for what a terminal left.
 ///
-/// A process is theirs when it **is** one that was written down (its unique id is one of
-/// theirs: no other process has had it in this run of the machine); when whoever
-/// **started** it is one of them; when whoever **forked** it is one of them (it names a
-/// version one of them had, and came after it, near enough for the version to be of the
-/// same round); or when whoever started or forked it is itself theirs by this rule, and
-/// running. Nothing else: not a name, a folder, a command line, a terminal's name, a
-/// number.
+/// A process is theirs when:
+///
+/// 1. it **is** one that was written down (its unique id is one of theirs: no other
+///    process has had it in this run of the machine); or
+/// 2. whoever **started** or **forked** it is one that was written down and **runs no
+///    more** (for a forker: it names a version one of them had, and came after it, near
+///    enough for the version to be of the same round); or
+/// 3. whoever started or forked it **is running**, is itself theirs by this rule, and
+///    **vouches** for what it starts.
+///
+/// Nothing else: not a name, a command line, a terminal's name, a number.
+///
+/// `vouches` is asked of a running process that is theirs, and says whether what it starts
+/// is theirs too. It is what keeps a server out of the rule: a build server a terminal
+/// started lives on and runs the jobs of whoever calls it next, in the caller's folder;
+/// those jobs are the caller's. Whoever asks says which of theirs vouch (those that work
+/// in a folder of the asker's own); a process that runs no more is not asked.
 ///
 /// `not` is whoever asks, by its unique id: it is never named, and nothing is theirs
 /// through it. (A host that was started from inside what a terminal left would otherwise
 /// find itself, and every terminal it starts, among the leftovers.)
-pub fn theirs(live: &[Identity], seen: &[Seen], not: Option<u64>) -> Vec<Identity> {
+pub fn theirs(
+    live: &[Identity],
+    seen: &[Seen],
+    not: Option<u64>,
+    vouches: &dyn Fn(&Identity) -> bool,
+) -> Vec<Identity> {
     use std::collections::{HashMap, HashSet};
-    let forked_by = |versions: &HashMap<u32, Vec<u64>>, p: &Identity| {
-        versions.get(&p.forker_version).is_some_and(|forkers| {
-            forkers
-                .iter()
-                .any(|forker| *forker < p.unique && p.unique - forker < NEAR)
-        })
-    };
-    let mut uniques: HashSet<u64> = seen.iter().map(|seen| seen.unique).collect();
-    let mut versions: HashMap<u32, Vec<u64>> = HashMap::new();
-    for seen in seen {
-        versions.entry(seen.version).or_default().push(seen.unique);
-    }
-    if let Some(not) = not {
-        uniques.remove(&not);
-        for forkers in versions.values_mut() {
-            forkers.retain(|forker| *forker != not);
-        }
+    let running: HashMap<u64, &Identity> = live.iter().map(|p| (p.unique, p)).collect();
+    // What was written down, but for whoever asks: by unique id, and by version.
+    let written: HashSet<u64> = seen
+        .iter()
+        .map(|seen| seen.unique)
+        .filter(|unique| Some(*unique) != not)
+        .collect();
+    let mut by_version: HashMap<u32, Vec<u64>> = HashMap::new();
+    for seen in seen.iter().filter(|seen| Some(seen.unique) != not) {
+        by_version.entry(seen.version).or_default().push(seen.unique);
     }
     let mut named: Vec<Identity> = Vec::new();
     let mut named_ids: HashSet<u64> = HashSet::new();
+    // Whether each running one of theirs vouches: asked once.
+    let mut asked: HashMap<u64, bool> = HashMap::new();
     loop {
         let before = named.len();
         for p in live {
             if Some(p.unique) == not || named_ids.contains(&p.unique) {
                 continue;
             }
-            // Whoever started a process came before it: a unique id is counted up.
-            let started_by_one = p.starter < p.unique && uniques.contains(&p.starter);
-            if uniques.contains(&p.unique) || started_by_one || forked_by(&versions, p) {
+            // Through `by`, which started or forked `p`: one that runs no more and was
+            // written down; or one that runs, is theirs, and vouches.
+            let mut through = |by: u64| match running.get(&by) {
+                None => written.contains(&by),
+                Some(by) => {
+                    named_ids.contains(&by.unique)
+                        && *asked.entry(by.unique).or_insert_with(|| vouches(by))
+                }
+            };
+            // Whoever started or forked a process came before it: a unique id is counted
+            // up. A version is believed only from one that is near.
+            let came_from = |by: u64| by < p.unique && p.unique - by < NEAR;
+            let started = p.starter < p.unique && Some(p.starter) != not && through(p.starter);
+            let mut forked = || {
+                // By a version that was written down, or the version one of theirs has now.
+                let of_written = by_version.get(&p.forker_version).into_iter().flatten().copied();
+                let of_named = named
+                    .iter()
+                    .filter(|by| by.version == p.forker_version)
+                    .map(|by| by.unique);
+                let forkers: Vec<u64> = of_written.chain(of_named).collect();
+                forkers.into_iter().any(|by| came_from(by) && through(by))
+            };
+            if written.contains(&p.unique) || started || forked() {
                 named_ids.insert(p.unique);
                 named.push(*p);
             }
@@ -352,12 +391,84 @@ pub fn theirs(live: &[Identity], seen: &[Seen], not: Option<u64>) -> Vec<Identit
         if named.len() == before {
             return named;
         }
-        // What was just named vouches, as it is now, for what it started and forked.
-        for p in &named[before..] {
-            uniques.insert(p.unique);
-            versions.entry(p.version).or_default().push(p.unique);
-        }
     }
+}
+
+/// Of what was written down, what still matters: a process that runs, or one that a
+/// running process names as whoever started or forked it. The rest names nothing any
+/// more and never will (nothing can be started by a process that is gone), and can be
+/// forgotten.
+pub fn still_matter(live: &[Identity], seen: &[Seen]) -> Vec<Seen> {
+    use std::collections::HashSet;
+    let (mut uniques, mut starters, mut forkers) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for p in live {
+        uniques.insert(p.unique);
+        starters.insert(p.starter);
+        forkers.insert(p.forker_version);
+    }
+    seen.iter()
+        .filter(|seen| {
+            uniques.contains(&seen.unique)
+                || starters.contains(&seen.unique)
+                || forkers.contains(&seen.version)
+        })
+        .copied()
+        .collect()
+}
+
+/// Where a process works: its working folder, as the system has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Folder {
+    /// It works here.
+    In(std::path::PathBuf),
+    /// It runs no more: its number is nobody's, or another process's.
+    Gone,
+    /// It runs, and the system would not say where (another person's process).
+    Unknown,
+}
+
+/// The working folder of the very process `its` is: read between two readings of who has
+/// the number, so that a folder is never taken for the process when the number has passed
+/// to another. (`proc_pidinfo`, flavor 9, `PROC_PIDVNODEPATHINFO`, public: about twenty
+/// microseconds.)
+#[cfg(target_os = "macos")]
+pub fn folder_of(its: &Identity) -> Folder {
+    use std::ffi::{c_int, c_void};
+    let is_still = || of(its.pid).is_some_and(|now| now.unique == its.unique);
+    if !is_still() {
+        return Folder::Gone;
+    }
+    let mut info = vec![0_u8; sys::VNODE_PATH_INFO];
+    let (Ok(pid), Ok(size)) = (c_int::try_from(its.pid), c_int::try_from(info.len())) else {
+        return Folder::Unknown;
+    };
+    // SAFETY: `info` is alive for the call and is `size` bytes long, which is what the
+    // system is told; it writes at most that.
+    let wrote = unsafe {
+        sys::proc_pidinfo(pid, sys::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast::<c_void>(), size)
+    };
+    if !is_still() {
+        return Folder::Gone;
+    }
+    if wrote != size {
+        return Folder::Unknown;
+    }
+    // The working folder's path follows what the system says of the folder itself, and
+    // ends at a NUL.
+    let path = &info[sys::VNODE_INFO..sys::VNODE_INFO + sys::PATH_MAX];
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    if end == 0 {
+        return Folder::Unknown;
+    }
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Folder::In(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&path[..end])))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn folder_of(_its: &Identity) -> Folder {
+    Folder::Unknown
 }
 
 /// What names this run of the machine: unique ids and versions begin again when it is
@@ -453,13 +564,68 @@ mod tests {
             // The system's first process, which everything orphaned names as its parent.
             one(1, 1, 0, 1, 0),
         ];
-        let named: Vec<u32> = theirs(&live, &seen, None).iter().map(|p| p.pid).collect();
+        let named: Vec<u32> = theirs(&live, &seen, None, &|_| true).iter().map(|p| p.pid).collect();
         assert_eq!(named.len(), 5, "{named:?}");
         for pid in [10, 11, 12, 13, 14] {
             assert!(named.contains(&pid), "{pid} of {named:?}");
         }
         // Nothing written down: nothing is theirs.
-        assert!(theirs(&live, &[], None).is_empty());
+        assert!(theirs(&live, &[], None, &|_| true).is_empty());
+    }
+
+    #[test]
+    fn a_server_that_lives_on_does_not_make_the_jobs_it_runs_for_others_theirs() {
+        // A terminal's harness (100, gone) started a build server (200), which was seen
+        // and written down, and lives on. It runs a job (300) for someone else, in their
+        // folder; that job starts a compiler (310). The server works in a folder of its
+        // own and does not vouch: the job and the compiler are the caller's.
+        let seen = [Seen { unique: 100, version: 9 }, Seen { unique: 200, version: 20 }];
+        let server = one(20, 200, 100, 20, 9);
+        let job = one(30, 300, 200, 30, 20);
+        let compiler = one(31, 310, 300, 32, 30);
+        let live = [server, job, compiler];
+        let does_not_vouch = |its: &Identity| its.unique != 200;
+        assert_eq!(theirs(&live, &seen, None, &does_not_vouch), [server]);
+        // Were the server one that vouches (it works in the seat's own folder), they are.
+        assert_eq!(theirs(&live, &seen, None, &|_| true).len(), 3);
+        // A shell that was never written down, theirs through the harness that is gone,
+        // which vouches: what it started is theirs; if it does not vouch, it alone is.
+        let shell = one(40, 400, 100, 40, 9);
+        let command = one(41, 410, 400, 42, 40);
+        assert_eq!(theirs(&[shell, command], &seen, None, &|_| true), [shell, command]);
+        assert_eq!(theirs(&[shell, command], &seen, None, &|_| false), [shell]);
+        // What was started by one that was written down and runs no more is theirs,
+        // whatever anyone would vouch for: nobody is there to ask.
+        assert_eq!(theirs(&[job], &[Seen { unique: 200, version: 20 }], None, &|_| false), [job]);
+        // Forked by the server, with another starter since (it started another program
+        // after the server... which still runs): the server is asked all the same.
+        let forked = one(50, 500, 1, 52, 20);
+        assert!(theirs(&[server, forked], &seen, None, &does_not_vouch).iter().all(|p| p.unique != 500));
+        assert!(theirs(&[server, forked], &seen, None, &|_| true).contains(&forked));
+    }
+
+    #[test]
+    fn what_was_written_down_matters_while_it_runs_or_a_running_process_names_it() {
+        let seen = [
+            Seen { unique: 100, version: 9 },  // gone, and a running process names it as its starter
+            Seen { unique: 200, version: 20 }, // running
+            Seen { unique: 300, version: 30 }, // gone, and one names its version as its forker's
+            Seen { unique: 400, version: 40 }, // gone, and nothing names it
+        ];
+        let live = [one(20, 200, 100, 20, 9), one(60, 600, 1, 60, 30)];
+        assert_eq!(still_matter(&live, &seen), seen[..3]);
+        assert!(still_matter(&[], &seen).is_empty());
+    }
+
+    #[test]
+    fn where_a_process_works_is_read_for_that_very_process() {
+        let me = of(std::process::id()).unwrap();
+        let here = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(folder_of(&me), Folder::In(here));
+        // A number that is another process's by now, or nobody's: gone.
+        let not_me = Identity { unique: me.unique + 1, ..me };
+        assert_eq!(folder_of(&not_me), Folder::Gone);
+        assert_eq!(folder_of(&one(0x7fff_fff0, 1, 0, 1, 0)), Folder::Gone);
     }
 
     #[test]
@@ -472,10 +638,10 @@ mod tests {
         let older = one(21, 90, 1, 4, 9);
         // One that names it as its starter, and came before it: not so.
         let before = one(22, 95, 100, 5, 2);
-        assert!(theirs(&[far, older, before], &seen, None).is_empty());
+        assert!(theirs(&[far, older, before], &seen, None, &|_| true).is_empty());
         // Near, and after it: forked by it.
         let near = one(23, 100 + NEAR - 1, 1, 31, 9);
-        assert_eq!(theirs(&[near], &seen, None), [near]);
+        assert_eq!(theirs(&[near], &seen, None, &|_| true), [near]);
     }
 
     #[test]
@@ -486,11 +652,11 @@ mod tests {
         let leftover = one(11, 110, 100, 12, 9);
         let host = one(30, 300, 110, 40, 12);
         let its_terminal = one(31, 310, 300, 42, 40);
-        let named = theirs(&[leftover, host, its_terminal], &seen, Some(300));
+        let named = theirs(&[leftover, host, its_terminal], &seen, Some(300), &|_| true);
         assert_eq!(named, [leftover]);
         // And were the host itself written down by mistake, it vouches for nothing.
         let seen = [Seen { unique: 300, version: 40 }];
-        assert!(theirs(&[host, its_terminal], &seen, Some(300)).is_empty());
+        assert!(theirs(&[host, its_terminal], &seen, Some(300), &|_| true).is_empty());
     }
 
     #[test]
@@ -510,9 +676,9 @@ mod tests {
         // This program is theirs who wrote down whoever started it, and not theirs who
         // wrote down nobody of its line.
         let by_starter = [Seen { unique: me.starter, version: 0 }];
-        assert!(theirs(&all, &by_starter, None).contains(&me));
-        assert!(!theirs(&all, &[Seen { unique: u64::MAX - 1, version: 0 }], None).contains(&me));
-        assert!(!theirs(&all, &by_starter, Some(me.unique)).contains(&me));
+        assert!(theirs(&all, &by_starter, None, &|_| true).contains(&me));
+        assert!(!theirs(&all, &[Seen { unique: u64::MAX - 1, version: 0 }], None, &|_| true).contains(&me));
+        assert!(!theirs(&all, &by_starter, Some(me.unique), &|_| true).contains(&me));
     }
 
     #[test]

@@ -1042,6 +1042,27 @@ impl Ledger {
         Ok(())
     }
 
+    /// Forgets these of a seat's rows, each by its unique id and version: they name
+    /// nothing that runs any more.
+    pub fn seat_processes_drop(
+        &self,
+        seat_id: i64,
+        boot: &str,
+        gone: &[(u64, u32)],
+    ) -> Result<(), LedgerError> {
+        let conn = self.conn()?;
+        let all = conn.unchecked_transaction()?;
+        for (unique, version) in gone {
+            all.execute(
+                "DELETE FROM seat_processes
+                 WHERE seat_id = ?1 AND boot = ?2 AND unique_id = ?3 AND version = ?4",
+                params![seat_id, boot, unique.cast_signed(), i64::from(*version)],
+            )?;
+        }
+        all.commit()?;
+        Ok(())
+    }
+
     /// Forgets what was written down in any run of the machine but `boot`: the system's
     /// ids begin again with each run, so those rows name nothing that runs now.
     pub fn seat_processes_forget_other_runs(&self, boot: &str) -> Result<(), LedgerError> {
@@ -2008,6 +2029,10 @@ mod tests {
         ledger.seat_process_seen(seat.id, &seen(u64::MAX, 3)).unwrap();
         assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 3);
         assert!(ledger.seat_processes(seat.id).unwrap().contains(&seen(u64::MAX, 3)));
+        // Some of them named, to be forgotten: they go, and the rest stays.
+        ledger.seat_processes_drop(seat.id, "boot-1", &[(7, 2), (99, 1)]).unwrap();
+        assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 2);
+        ledger.seat_process_seen(seat.id, &seen(7, 2)).unwrap();
         // Another run of the machine: its rows go, and this run's stay.
         let earlier = SeenProcess { boot: "boot-0".to_owned(), pid: 4242, unique: 7, version: 1 };
         ledger.seat_process_seen(seat.id, &earlier).unwrap();
