@@ -16,6 +16,9 @@ pub enum WorktreeError {
     CarryLimit(String),
     #[error("{0}")]
     NotMerged(String),
+    /// The work in the copy is not what was shown to whoever accepts it.
+    #[error("its work has changed since it was shown")]
+    ChangedSinceShown,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -66,6 +69,74 @@ fn git(dir: &Path, args: &[&str]) -> std::io::Result<Finished> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
 }
+
+/// As [`git`], with an index of its own: what it stages touches nothing of the checkout's.
+fn git_with_index(dir: &Path, index: &Path, args: &[&str]) -> std::io::Result<Finished> {
+    Program::new("git")
+        .args(args.iter().copied())
+        .cwd(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_INDEX_FILE", index)
+        .output()
+}
+
+/// The tree of a commit.
+pub fn tree_of(dir: &Path, commit: &str) -> Result<String, WorktreeError> {
+    run_git_text(dir, &["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+}
+
+/// The tree the work in a checkout makes now: what is staged there, with each of `paths`
+/// laid on it as it is in the folder, exactly as `git add` of each and a commit would make
+/// it. Nothing of the checkout is changed: its own index, its files and its last commit
+/// stay as they are. The tree is made in a copy of the index, which is removed again.
+///
+/// Two looks at a checkout give the same tree when, and only when, a commit of each would
+/// hold the same files: that is what lets "what was shown" be compared with "what is
+/// merged".
+pub fn tree_with(dir: &Path, paths: &[String]) -> Result<String, WorktreeError> {
+    let own_index = run_git_text(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+    let beside = Path::new(&own_index).with_file_name(format!(
+        "cf4-shown-index-{}-{}",
+        std::process::id(),
+        NEXT_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    // The staged state as it is, when there is one; a checkout with no index yet has its
+    // last commit's.
+    let made = if Path::new(&own_index).is_file() {
+        std::fs::copy(&own_index, &beside).map(|_| ())
+    } else {
+        git_with_index(dir, &beside, &["read-tree", "HEAD"]).map(|_| ())
+    };
+    let tree = made.map_err(WorktreeError::from).and_then(|()| {
+        if !paths.is_empty() {
+            // One path at a time is named, as accept names them: never everything.
+            let mut args: Vec<&str> = vec!["add", "--"];
+            args.extend(paths.iter().map(String::as_str));
+            let out = git_with_index(dir, &beside, &args)?;
+            if !out.success() {
+                return Err(WorktreeError::Git {
+                    cmd: "git add -- <paths> (into an index of its own)".to_owned(),
+                    stderr: said(&out.stderr),
+                });
+            }
+        }
+        let out = git_with_index(dir, &beside, &["write-tree"])?;
+        if out.success() {
+            Ok(said(&out.stdout))
+        } else {
+            Err(WorktreeError::Git {
+                cmd: "git write-tree".to_owned(),
+                stderr: said(&out.stderr),
+            })
+        }
+    });
+    let _ = std::fs::remove_file(&beside);
+    // Git may leave a lock beside an index it was stopped over.
+    let _ = std::fs::remove_file(beside.with_extension("lock"));
+    tree
+}
+
+static NEXT_INDEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn said(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()

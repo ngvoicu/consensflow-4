@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -22,7 +22,20 @@ const UPGRADES: &[(i64, &str)] = &[
     (6, TASK_TOLD),
     (7, TASK_SAID),
     (8, MESSAGE_SAID_UNREACHED),
+    (9, TASK_SHOWN),
 ];
+
+/// What of a task's work was last shown to whoever may accept it: the tree a look at its
+/// copy gave, for the person and for each seat that looked. Accept merges that tree and no
+/// other: work that changed since the look is shown again first.
+const TASK_SHOWN: &str = "
+CREATE TABLE task_shown (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    reader  INTEGER NOT NULL,
+    tree    TEXT NOT NULL,
+    PRIMARY KEY (task_id, reader)
+);
+";
 
 /// Whether somebody was told that this message did not get to its seat. When it is read
 /// after all, they are told that as well: of this message, and of no other. A seat is
@@ -42,6 +55,9 @@ ALTER TABLE tasks ADD COLUMN said TEXT;
 /// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
 /// not getting on. Told once for each such time: the mark is kept here, where a terminal or
 /// a host started again finds it.
+/// In `task_shown.reader`: the person, who holds no seat. Seats are numbered from 1.
+const THE_PERSON: i64 = 0;
+
 /// In `tasks.told`: nobody was told of this round (0), or somebody was (1). A store that an
 /// earlier build wrote may hold 2 (told that it was not reached: told) or 3 (told so in a
 /// round that is over: not told); which message was not reached is kept with the message.
@@ -140,6 +156,12 @@ CREATE TABLE messages (
     created_at_ms INTEGER NOT NULL,
     read_at_ms    INTEGER,
     said_unreached INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE task_shown (
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    reader  INTEGER NOT NULL,
+    tree    TEXT NOT NULL,
+    PRIMARY KEY (task_id, reader)
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
 CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
@@ -844,6 +866,26 @@ impl Ledger {
         Ok(())
     }
 
+    /// Writes down what of a task's work was shown to a reader: the tree their look gave.
+    /// `seat` is the seat that looked; `None` is the person.
+    pub fn task_set_shown(&self, task_id: i64, seat: Option<i64>, tree: &str) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO task_shown (task_id, reader, tree) VALUES (?1, ?2, ?3)
+             ON CONFLICT (task_id, reader) DO UPDATE SET tree = excluded.tree",
+            params![task_id, seat.unwrap_or(THE_PERSON), tree],
+        )?;
+        Ok(())
+    }
+
+    /// The tree a reader was last shown of a task's work; `None` when they never looked.
+    pub fn task_shown(&self, task_id: i64, seat: Option<i64>) -> Result<Option<String>, LedgerError> {
+        self.one(
+            "SELECT tree FROM task_shown WHERE task_id = ?1 AND reader = ?2",
+            params![task_id, seat.unwrap_or(THE_PERSON)],
+            |row| Ok(Ok(row.get::<_, String>(0)?)),
+        )
+    }
+
     /// Writes down that somebody was told a message did not get to its seat, or that it
     /// did after all.
     pub fn message_set_said_unreached(&self, id: i64, said: bool) -> Result<(), LedgerError> {
@@ -1236,7 +1278,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1280,7 +1322,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1310,7 +1352,7 @@ mod tests {
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1357,7 +1399,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1387,7 +1429,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown;
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1420,7 +1462,7 @@ mod tests {
         ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; PRAGMA user_version = 6;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
 
@@ -1449,7 +1491,7 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; PRAGMA user_version = 7;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; PRAGMA user_version = 7;")
             .unwrap();
         drop(old);
 
@@ -1490,13 +1532,45 @@ mod tests {
         assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; PRAGMA user_version = 8;")
+        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; PRAGMA user_version = 8;")
             .unwrap();
         drop(old);
 
         // It opens, the message is there as before, and nobody was told of it.
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.message(message.id).unwrap(), Some(message));
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_ninth_layout_gets_tasks_nobody_was_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
+        // The person and a seat each have what they were shown, and the last look counts.
+        assert_eq!(ledger.task_shown(task.id, None).unwrap(), None);
+        ledger.task_set_shown(task.id, None, "tree-a").unwrap();
+        ledger.task_set_shown(task.id, Some(7), "tree-b").unwrap();
+        ledger.task_set_shown(task.id, None, "tree-c").unwrap();
+        assert_eq!(ledger.task_shown(task.id, None).unwrap().as_deref(), Some("tree-c"));
+        assert_eq!(ledger.task_shown(task.id, Some(7)).unwrap().as_deref(), Some("tree-b"));
+        assert_eq!(ledger.task_shown(task.id, Some(8)).unwrap(), None);
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DROP TABLE task_shown; PRAGMA user_version = 9;").unwrap();
+        drop(old);
+
+        // It opens, the task is there as before, and nobody was shown its work.
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
+        assert_eq!(ledger.task_shown(task.id, None).unwrap(), None);
+        ledger.task_set_shown(task.id, None, "tree-d").unwrap();
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

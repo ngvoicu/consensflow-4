@@ -17,7 +17,7 @@ Workers do the work, each in its own copy of the project, one task at a time.
 - When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on. You are brought one message at a time: act on it and end your turn, and you are brought the next.
 - To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
 - To see the seats and the tasks: cf4 board
-- When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\"
+- When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\". Accept merges what you were shown: look first, and look again if you are told the work changed since.
 - To answer a worker's question: cf4 answer <m-n> \"<answer>\"
 - To ask the person: cf4 ask \"<question>\". To tell the person something: cf4 say you \"<text>\"
 - If you have the board's tools (cf-board: inbox_read, board_show, task_new, task_assign, task_diff, task_accept, task_rework, answer, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.

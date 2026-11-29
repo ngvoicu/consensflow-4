@@ -38,7 +38,11 @@ export function TaskDrawer({
   // Open at first while the task waits to be accepted: its changes are what is looked at then.
   const [changesOpen, setChangesOpen] = useState(task.state === "done");
 
-  const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void) => {
+  // Accept merges the changes that were shown here. When the board refuses because the work
+  // changed since (or was never shown), the changes are read again and laid open, so that
+  // what is on the screen is what the next Accept merges.
+  const [looks, setLooks] = useState(0);
+  const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void, refused?: () => void) => {
     setBusy(true);
     setProblem(null);
     setSaid(null);
@@ -49,6 +53,7 @@ export function TaskDrawer({
       onChanged();
     } else {
       setProblem(answer.why);
+      refused?.();
     }
   };
   const removeCopy = (anyway: boolean) =>
@@ -120,11 +125,18 @@ export function TaskDrawer({
               className="primary-button"
               disabled={busy}
               onClick={() =>
-                void run({ call: "taskAccept", task_id: task.id }, (reply) => {
-                  if (reply.reply === "accept") {
-                    setSaid(acceptedAs(task.id, reply.outcome, reply.copy));
-                  }
-                })
+                void run(
+                  { call: "taskAccept", task_id: task.id },
+                  (reply) => {
+                    if (reply.reply === "accept") {
+                      setSaid(acceptedAs(task.id, reply.outcome, reply.copy));
+                    }
+                  },
+                  () => {
+                    setChangesOpen(true);
+                    setLooks((n) => n + 1);
+                  },
+                )
               }
             >
               Accept: merge it into the project
@@ -201,7 +213,7 @@ export function TaskDrawer({
               <span className="drawer-count">{task.copy.branch}</span>
             </summary>
             {/* Read when they are looked at, and again as the board changes. */}
-            {changesOpen ? <Changes bridge={bridge} project={project} taskId={task.id} asOf={board.change} /> : null}
+            {changesOpen ? <Changes bridge={bridge} project={project} taskId={task.id} asOf={board.change + looks} /> : null}
           </details>
         ) : null}
       </div>

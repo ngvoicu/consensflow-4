@@ -154,6 +154,14 @@ fn end_program(program: &cf_process::tree::Root) -> bool {
     }
 }
 
+/// Who a look at a task's work is written down for: the seat that looked, or the person.
+fn reader_of(caller: &Caller) -> Option<i64> {
+    match caller {
+        Caller::Seat(seat) => Some(seat.id),
+        Caller::Person => None,
+    }
+}
+
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {
         DeliveryDoor::TypedLine { enter_after_ms } => Way::Typed {
@@ -773,10 +781,22 @@ impl BoardRuntime {
                         copy.path
                     )));
                 }
-                let diff = self
-                    .worktrees(project)
-                    .diff_worktree(&copy)
-                    .map_err(refused)?;
+                // What is shown is written down for whoever looks: accept merges the work
+                // they were shown, and no other. The work's tree is taken before the
+                // picture of it and again after: a folder that is being written in the
+                // meantime gives a picture nobody can vouch for.
+                let worktrees = self.worktrees(project);
+                let before = worktrees.work_tree(&copy).map_err(refused)?;
+                let diff = worktrees.diff_worktree(&copy).map_err(refused)?;
+                let after = worktrees.work_tree(&copy).map_err(refused)?;
+                if before != after {
+                    return Err(refused(format!(
+                        "{task_id}'s files are being changed right now: look again in a moment"
+                    )));
+                }
+                board
+                    .ledger()
+                    .task_set_shown(id, reader_of(caller), &after)?;
                 Ok(BoardReply::Diff { diff })
             }
             BoardCall::TaskAccept { task_id } => {
@@ -950,9 +970,32 @@ impl BoardRuntime {
             )));
         }
         let worktrees = self.worktrees(project);
+        // Accept merges the work the caller was shown, and no other. A look comes first;
+        // and work that changed since the look (a command the worker left running, a turn
+        // it took since) is shown again before it is merged.
+        let look = format!("cf4 task diff {label}");
+        let Some(shown) = self.board.ledger().task_shown(task.id, reader_of(caller))? else {
+            return Err(refused(format!(
+                "{label}'s changes were not shown to you yet. Look at them first: {look}. \
+                 Accept merges what you were shown."
+            )));
+        };
+        let changed = || {
+            refused(format!(
+                "{label} has changed since you looked at it. Nothing was merged. Look again: \
+                 {look}. Accept merges what you were shown."
+            ))
+        };
+        if worktrees.work_tree(&copy).map_err(refused)? != shown {
+            return Err(changed());
+        }
         let outcome = worktrees
-            .accept_copy(Path::new(&project.dir), &copy, &task.title)
-            .map_err(|e| refused(format!("{label} could not be merged: {e}")))?;
+            .accept_copy_shown(Path::new(&project.dir), &copy, &task.title, &shown)
+            .map_err(|e| match e {
+                // It changed between this look and the commit: the same answer.
+                cf_worktrees::WorktreeError::ChangedSinceShown => changed(),
+                e => refused(format!("{label} could not be merged: {e}")),
+            })?;
         if !matches!(outcome, AcceptOutcome::Merged { .. }) {
             return Ok(BoardReply::Accept {
                 outcome,

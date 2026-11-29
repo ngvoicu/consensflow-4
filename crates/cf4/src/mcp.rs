@@ -96,8 +96,11 @@ fn tools(chief: bool) -> Value {
                 "required": ["task_id", "seat"]
             }
         },
-        task("task_diff", "See what a task changed."),
-        task("task_accept", "Merge a done task into the project."),
+        task("task_diff", "See what a task changed. Look before you accept."),
+        task(
+            "task_accept",
+            "Merge a done task into the project: the changes task_diff last showed you. If the work changed since, you are told to look again.",
+        ),
         {
             "name": "task_rework",
             "description": "Send a done task back to its worker with what to change.",

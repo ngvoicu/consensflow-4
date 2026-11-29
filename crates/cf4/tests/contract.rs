@@ -468,6 +468,18 @@ impl Scene {
     }
 
     /// Adds a seat whose stand-in runs one of `steps` on each turn.
+    /// The person looks at a task's changes and accepts it: accept merges what was shown.
+    fn accept(&self, id: &str) -> String {
+        let _ = self.cf4_raw(&["task", "diff", id]);
+        self.cf4(&["task", "accept", id])
+    }
+
+    /// As [`Scene::accept`], with the answer as it came, refused or not.
+    fn accept_raw(&self, id: &str) -> (bool, String, String) {
+        let _ = self.cf4_raw(&["task", "diff", id]);
+        self.cf4_raw(&["task", "accept", id])
+    }
+
     fn seat(&self, name: &str, role: &str, steps: &[&str]) {
         let file = self.root.join(format!("{name}.steps"));
         std::fs::write(&file, steps.join("\n") + "\n").unwrap();
@@ -544,7 +556,7 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
         &[
             "cf4 inbox && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
             // Accepts the moment it is told, while the worker's turn is still ending.
-            "cf4 inbox && cf4 task accept T-1",
+            "cf4 inbox && cf4 task diff T-1 > /dev/null && cf4 task accept T-1",
         ],
     );
     let seen = scene.o("worker-inbox.txt");
@@ -697,7 +709,7 @@ fn a_question_goes_up_its_answer_comes_back_and_the_person_accepts() {
     assert!(diff.starts_with("T-1 changed 1 file(s):"), "{diff}");
     assert!(diff.contains("hello.txt"), "{diff}");
 
-    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let merged = scene.accept("T-1");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
     assert!(merged.contains("Its copy is removed."), "{merged}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
@@ -981,7 +993,7 @@ fn a_seat_is_changed_and_runs_on_what_it_was_changed_to_from_its_next_start() {
     scene.cf4(&["task", "new", "One", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
     assert!(std::path::Path::new(&first).exists());
-    scene.cf4(&["task", "accept", "T-1"]);
+    scene.accept("T-1");
     wait(10, "its terminal to be ended with its task", || !seat_shown(&scene, "w1").running);
 
     // What it runs on is said whole, as when it was added: here, another steps file.
@@ -1208,7 +1220,7 @@ fn a_task_that_conflicts_with_the_project_is_not_merged_and_changes_nothing() {
 
     // A refusal is a failure to whoever ran the command: a script must not go on as if the
     // work were in.
-    let (ok, said, refused) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    let (ok, said, refused) = scene.accept_raw("T-1");
     assert!(!ok, "{said}");
     assert!(refused.contains("T-1 was not merged: it conflicts with the project in shared.txt"), "{refused}");
     assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), head);
@@ -1220,7 +1232,7 @@ fn a_task_that_conflicts_with_the_project_is_not_merged_and_changes_nothing() {
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
 
     // A task that is not on the board is refused by name.
-    let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-9"]);
+    let (ok, _, why) = scene.accept_raw("T-9");
     assert!(!ok);
     assert!(why.contains("T-9 is not on this board"), "{why}");
 }
@@ -1307,6 +1319,9 @@ fn live_worker_in(
         .collect();
     kept_by_git.sort();
     let _ = writeln!(std::io::stdout(), "{id}: git's folder for the finished copy holds {kept_by_git:?}");
+    // The work was changed since it was looked at: accept merges what was shown, so the
+    // person looks again.
+    assert!(scene.cf4(&["task", "diff", "T-1"]).contains("hello.txt"));
     // What the person was written through all of it: the two results, and no note of the
     // board's own. A worker that reports is told of to nobody.
     let written = scene.cf4(&["inbox"]);
@@ -1318,7 +1333,7 @@ fn live_worker_in(
     );
     assert_eq!(written.matches("from board").count(), 0, "{id}: {written}");
     assert_eq!(written.matches("result from w1").count(), 2, "{id}: {written}");
-    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let merged = scene.accept("T-1");
     let _ = writeln!(std::io::stdout(), "{id}: {merged}");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
     assert!(merged.contains("Its copy is removed."), "{id} left its copy kept: {merged}");
@@ -3080,7 +3095,7 @@ fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
     scene.cf4(&["say", "w1", "One more thing for next time."]);
     wait(10, "the person to be told it is stopped", || scene.board().unread_for_you >= 1);
     scene.cf4(&["inbox"]);
-    assert!(scene.cf4(&["task", "accept", "T-1"]).contains("T-1 is merged into the project"));
+    assert!(scene.accept("T-1").contains("T-1 is merged into the project"));
 
     // Started by the person, it is no longer stopped, and it is not said to be started:
     // a worker with no task has nowhere to be started.
@@ -3134,7 +3149,7 @@ fn a_line_written_just_before_an_accept_is_never_marked_read_unread() {
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
     scene.cf4(&["say", "w1", "One more thing about T-1."]);
-    assert!(scene.cf4(&["task", "accept", "T-1"]).contains("T-1 is merged into the project"));
+    assert!(scene.accept("T-1").contains("T-1 is merged into the project"));
 
     // Either it read the line in time, for real, or the line is still unread and waits:
     // never read by nobody.
@@ -3474,6 +3489,81 @@ fn a_worker_stopped_and_started_by_the_person_is_told_of_to_nobody() {
     assert!(scene.cf4(&["inbox"]).contains("T-1 is done"));
 }
 
+// Accept merges what was shown. Whoever accepts looked at the task's changes first, and
+// what is merged is the work that look showed: work that changed since is shown again.
+
+#[test]
+fn accept_merges_the_work_that_was_shown_and_shows_again_what_changed_since() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo 'the version that was reviewed' > note.txt; cf4 task finish 'wrote the note'"],
+    );
+    scene.cf4(&["task", "new", "Write a note", "--brief", "Write note.txt.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let project_before = git(&scene.project, &["rev-parse", "HEAD"]);
+
+    // The person looks: this is the work as it stands.
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("+the version that was reviewed"), "{shown}");
+    // Something writes the file again before the accept: a command the worker left
+    // running, as Codex and Devin leave one when their terminal is gone.
+    let copy = scene.root.join("copies/demo/T-1");
+    std::fs::write(copy.join("note.txt"), "a later version\n").unwrap();
+
+    // Accepted now, the later version landed in the project, and the answer said merged.
+    for _ in 0..2 {
+        let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
+        assert!(!ok, "{said}");
+        assert!(why.contains("T-1 has changed since you looked at it"), "{why}");
+        assert!(why.contains("Nothing was merged") && why.contains("cf4 task diff T-1"), "{why}");
+        assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), project_before);
+        assert!(!scene.project.join("note.txt").exists());
+        assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+    }
+
+    // Looked at again, the later version is what is shown; accepted, it is what is merged.
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("+a later version"), "{shown}");
+    assert!(scene.cf4(&["task", "accept", "T-1"]).contains("T-1 is merged into the project"));
+    assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "a later version\n");
+}
+
+#[test]
+fn accept_comes_after_a_look_and_each_readers_look_is_their_own() {
+    let scene = Scene::new(Door::TypedLine);
+    let chief = scene.o("chief.txt");
+    scene.seat(
+        "chief",
+        "chief",
+        &[
+            // Given the result, the Chief accepts without a look, and is told to look. On
+            // its next turn it looks, and accepts.
+            &format!("cf4 inbox > /dev/null; cf4 task accept T-1 > {chief} 2>&1; echo \"ended $?\" >> {chief}"),
+            &format!("cf4 inbox > /dev/null; cf4 task diff T-1 > /dev/null && cf4 task accept T-1 >> {chief} 2>&1"),
+        ],
+    );
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    wait(20, "the Chief to try to accept", || scene.out("chief.txt").contains("ended"));
+    let said = scene.out("chief.txt");
+    assert!(said.contains("T-1's changes were not shown to you yet"), "{said}");
+    assert!(said.contains("cf4 task diff T-1") && said.contains("ended 1"), "{said}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+
+    // The person has not looked either: the Chief's look, when it comes, is the Chief's.
+    let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok && why.contains("T-1's changes were not shown to you yet"), "{why}");
+
+    // The person writes to the Chief; on that turn it looks, and then accepts.
+    scene.cf4(&["say", "chief", "Look at it, then accept it."]);
+    scene.wait_task("T-1", TaskState::Finished);
+    assert!(scene.out("chief.txt").contains("T-1 is merged into the project"), "{}", scene.out("chief.txt"));
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
+}
+
 #[test]
 fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_session() {
     let scene = Scene::new(Door::Command);
@@ -3482,7 +3572,7 @@ fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_sess
         "chief",
         &[
             "cf4 inbox && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
-            "cf4 inbox && cf4 task accept T-1",
+            "cf4 inbox && cf4 task diff T-1 > /dev/null && cf4 task accept T-1",
         ],
     );
     scene.seat(
@@ -3636,7 +3726,7 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
 
-    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let merged = scene.accept("T-1");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
     assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
     // The copy was looked at only once everything in it had ended. What was written on the
@@ -3692,7 +3782,7 @@ fn a_kept_copy_whose_worker_left_its_branch(leave: &str) -> (Scene, PathBuf) {
     );
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
-    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let merged = scene.accept("T-1");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
     assert!(merged.contains("Its copy was kept") && merged.contains("kept.tmp"), "{merged}");
     assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
@@ -3978,7 +4068,7 @@ fn a_start_that_failed_is_not_held_against_a_seat_whose_task_was_accepted_since(
             // Chief touches the board from then on.
             &format!(
                 "cf4 inbox > /dev/null; while [ ! -e {go} ]; do sleep 0.1; done; \
-                 cf4 task accept T-1 > /dev/null"
+                 cf4 task diff T-1 > /dev/null; cf4 task accept T-1 > /dev/null"
             ),
         ],
     );
@@ -4050,7 +4140,7 @@ fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
     // The worker committed it, and the person has since taken the file out of the project,
     // so nothing there stands in the merge's way. The board still knows it was only lent.
     std::fs::remove_file(scene.project.join(".env.local")).unwrap();
-    let (ok, said, refused) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    let (ok, said, refused) = scene.accept_raw("T-1");
     assert!(!ok, "{said}");
     assert!(refused.contains("only lent to the copy: .env.local"), "{refused}");
     assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
@@ -4127,6 +4217,8 @@ fn a_task_accepted_from_three_sides_at_once_is_merged_once() {
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
 
+    // The person has looked at its changes; then accepts three times at once.
+    scene.cf4(&["task", "diff", "T-1"]);
     let accept = ["task", "accept", "T-1"].map(str::to_owned).to_vec();
     let ended = at_once(&scene, vec![accept.clone(), accept.clone(), accept]);
     let merged: Vec<&(bool, String)> = ended.iter().filter(|(ok, _)| *ok).collect();
@@ -4243,7 +4335,7 @@ fn a_seat_is_not_started_again_in_a_copy_that_is_being_accepted() {
 
     // Accepting ends the worker's terminal and removes its copy. While that is under way the
     // seat has something unread and no terminal: it must not be given a new one there.
-    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let merged = scene.accept("T-1");
     assert!(merged.contains("Its copy is removed"), "{merged}");
     std::thread::sleep(Duration::from_millis(1500));
     let starts = std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap();
@@ -4345,6 +4437,7 @@ fn a_task_is_not_accepted_while_a_terminal_is_being_started_for_its_seat() {
     // Accepting now would remove the copy from under the terminal that is about to run in
     // it. The accept waits for the start to be over.
     let copy = scene.root.join("copies/demo/T-1");
+    scene.cf4(&["task", "diff", "T-1"]);
     let accept = cf4_meanwhile(&scene, &["task", "accept", "T-1"]);
     std::thread::sleep(Duration::from_millis(800));
     assert!(!accept.is_finished(), "accepted in the middle of the start");
@@ -4459,7 +4552,7 @@ fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_seats_and_ends_with_it
     };
     wait(10, "the job that was left to be ended", || !running());
 
-    let merged = scene.cf4(&["task", "accept", "T-1"]);
+    let merged = scene.accept("T-1");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
     assert!(merged.contains("Its copy is removed"), "{merged}");
     assert!(!scene.root.join("copies/demo/T-1").exists());

@@ -21,7 +21,7 @@ For the Chief, and for you
   cf4 task assign <T-n> <seat>        give a task to a worker; its copy is made
   cf4 task show [T-n]
   cf4 task diff <T-n>                 what the task changed
-  cf4 task accept <T-n>               merge a done task into the project
+  cf4 task accept <T-n>               merge a done task into the project: what its diff last showed you
   cf4 task rework <T-n> \"<note>\"      send a done task back
 
 You only, from a terminal of your own

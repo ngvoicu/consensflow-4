@@ -302,11 +302,50 @@ impl WorktreeManager {
         })
     }
 
+    /// The tree that accepting the copy now would merge: its work as it stands, with every
+    /// change in the folder that is not lent. Looking changes nothing in the copy. It is what
+    /// a diff is the picture of: the same tree later means the same work.
+    pub fn work_tree(&self, record: &WorktreeRecord) -> Result<String, WorktreeError> {
+        let copy_path = Path::new(&record.path);
+        // The same paths accept stages, named the same way.
+        let to_stage: Vec<String> = git::status_porcelain_z(copy_path, false)?
+            .into_iter()
+            .filter(|e| !carry::is_carried(&e.path, &record.carried_paths))
+            .map(|e| e.path)
+            .collect();
+        git::tree_with(copy_path, &to_stage)
+    }
+
+    /// Accepts the copy's work as it is now, whatever was looked at before.
     pub fn accept_copy(
         &self,
         project_dir: &Path,
         record: &WorktreeRecord,
         task_title: &str,
+    ) -> Result<AcceptOutcome, WorktreeError> {
+        self.accept(project_dir, record, task_title, None)
+    }
+
+    /// Accepts the work that was shown, and no other: `shown` is the tree a look at the copy
+    /// gave ([`WorktreeManager::work_tree`]). The commit that is merged is the one whose
+    /// tree is compared with it, so what was shown is what is merged; work that changed
+    /// since is refused with [`WorktreeError::ChangedSinceShown`], and nothing is merged.
+    pub fn accept_copy_shown(
+        &self,
+        project_dir: &Path,
+        record: &WorktreeRecord,
+        task_title: &str,
+        shown: &str,
+    ) -> Result<AcceptOutcome, WorktreeError> {
+        self.accept(project_dir, record, task_title, Some(shown))
+    }
+
+    fn accept(
+        &self,
+        project_dir: &Path,
+        record: &WorktreeRecord,
+        task_title: &str,
+        shown: Option<&str>,
     ) -> Result<AcceptOutcome, WorktreeError> {
         let copy_path = Path::new(&record.path);
 
@@ -331,6 +370,15 @@ impl WorktreeManager {
         let branch = git::current_branch(project_dir)?;
         let expected_head = git::rev_parse_head(project_dir)?;
         let copy_head = git::rev_parse_head(copy_path)?;
+
+        // 2a. The commit that will be merged is this one. Its tree is the work: when a look
+        // at the work was what led to this accept, it must be the tree that look gave. The
+        // folder is not read again after this: what is compared here is what is merged.
+        if let Some(shown) = shown {
+            if git::tree_of(copy_path, &copy_head)? != shown {
+                return Err(WorktreeError::ChangedSinceShown);
+            }
+        }
 
         // 2b. Refuse work whose commits hold a carried path. Those files were lent to the
         // copy; they are private to the person and belong in no commit, whether or not they
@@ -1115,6 +1163,107 @@ mod tests {
         let removed = mgr.remove_copy(&repo, &rec).unwrap();
         assert_eq!(removed, RemoveOutcome::Removed { branch_left: None });
         assert!(!Path::new(&rec.path).exists());
+    }
+
+    #[test]
+    fn the_tree_a_look_gives_is_the_tree_accept_commits_and_looking_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let copies = tmp.path().join("copies");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(&copies);
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        let state = |copy: &Path| {
+            (
+                git::run_git_text(copy, &["status", "--porcelain=v1", "-z"]).unwrap(),
+                git::rev_parse_head(copy).unwrap(),
+                git::run_git_text(copy, &["ls-files", "--stage"]).unwrap(),
+            )
+        };
+
+        // Untouched, it is its last commit's tree.
+        let untouched = mgr.work_tree(&rec).unwrap();
+        assert_eq!(untouched, git::tree_of(copy, "HEAD").unwrap());
+
+        // A change, a new file, a file staged and then changed again, a file taken away:
+        // each makes another tree, and the same folder gives the same tree again.
+        fs::write(copy.join("app.txt"), "line1\nchanged\n").unwrap();
+        let changed = mgr.work_tree(&rec).unwrap();
+        assert_ne!(changed, untouched);
+        fs::write(copy.join("new.txt"), "hello\n").unwrap();
+        let with_new = mgr.work_tree(&rec).unwrap();
+        assert_ne!(with_new, changed);
+        fs::write(copy.join("staged.txt"), "one\n").unwrap();
+        worker_git(copy, &["add", "staged.txt"]);
+        fs::write(copy.join("staged.txt"), "two\n").unwrap();
+        let before = state(copy);
+        let shown = mgr.work_tree(&rec).unwrap();
+        assert_ne!(shown, with_new);
+        assert_eq!(mgr.work_tree(&rec).unwrap(), shown, "the same folder, the same tree");
+        // Looking changed nothing: what is staged, the files and the last commit are as
+        // they were, and nothing of the look is left in git's own folder.
+        assert_eq!(state(copy), before);
+        let own = git::run_git_text(copy, &["rev-parse", "--absolute-git-dir"]).unwrap();
+        let left: Vec<String> = fs::read_dir(&own)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("cf4-shown-index"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+
+        // Accepted as shown: the commit that is merged has that very tree.
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "update app", &shown).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(git::tree_of(copy, "HEAD").unwrap(), shown);
+        assert_eq!(fs::read_to_string(repo.join("staged.txt")).unwrap(), "two\n");
+        assert_eq!(fs::read_to_string(repo.join("new.txt")).unwrap(), "hello\n");
+    }
+
+    #[test]
+    fn accept_refuses_work_that_changed_since_it_was_shown_and_merges_nothing() {
+        // The Chief looked at one version. Something wrote the file again before the
+        // accept: a command the worker left running, the worker's next turn. What landed
+        // in the project was the later version, which nobody had looked at.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let copies = tmp.path().join("copies");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(&copies);
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        let project_before = git::rev_parse_head(&repo).unwrap();
+
+        fs::write(copy.join("app.txt"), "the version that was reviewed\n").unwrap();
+        let shown = mgr.work_tree(&rec).unwrap();
+        assert!(mgr.diff_worktree(&rec).unwrap().patch.contains("the version that was reviewed"));
+        fs::write(copy.join("app.txt"), "a later version\n").unwrap();
+
+        for _ in 0..2 {
+            let refused = mgr.accept_copy_shown(&repo, &rec, "update app", &shown);
+            assert!(matches!(refused, Err(WorktreeError::ChangedSinceShown)), "{refused:?}");
+            // Nothing was merged, and the project's file is as it was.
+            assert_eq!(git::rev_parse_head(&repo).unwrap(), project_before);
+            assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "line1\nline2\n");
+        }
+        // Looked at again, the later version is what is shown, and what is merged.
+        let shown_again = mgr.work_tree(&rec).unwrap();
+        assert_ne!(shown_again, shown);
+        assert!(mgr.diff_worktree(&rec).unwrap().patch.contains("a later version"));
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "update app", &shown_again).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "a later version\n");
+
+        // A new file made after the look, and a file taken away after it, are changes too.
+        let rec = mgr.create_copy(&repo, "demo", "T-2", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("app.txt"), "reviewed again\n").unwrap();
+        let shown = mgr.work_tree(&rec).unwrap();
+        fs::write(copy.join("sneaked.txt"), "not looked at\n").unwrap();
+        assert!(matches!(mgr.accept_copy_shown(&repo, &rec, "t", &shown), Err(WorktreeError::ChangedSinceShown)));
+        assert!(!repo.join("sneaked.txt").exists());
     }
 
     #[test]
