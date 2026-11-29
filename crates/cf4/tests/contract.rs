@@ -357,9 +357,21 @@ fn the_host_as_a_process_of_its_own() {
     let Some(root) = env.path("CF4_TEST_HOST_ROOT") else {
         return;
     };
-    let harness = Scripted::from_words(env.text("CF4_TEST_HOST_HARNESS").expect("which stand-in"));
-    let server = HostServer::new(root.join("host.sock"))
-        .with_board(board_config(&root, vec![Arc::new(harness)], scene_env(&root)));
+    // The stand-in, by its words; or a real harness by its name ("real claude"), with the
+    // person's own environment, as the app's host has it.
+    let words = env.text("CF4_TEST_HOST_HARNESS").expect("which harness").to_owned();
+    let (harness, seats_env): (Arc<dyn Harness>, Env) = match words.strip_prefix("real ") {
+        Some(id) => (
+            cf_harness::all()
+                .into_iter()
+                .find(|harness| harness.id() == id)
+                .unwrap_or_else(|| panic!("no harness named {id}")),
+            Env::from_process(),
+        ),
+        None => (Arc::new(Scripted::from_words(&words)), scene_env(&root)),
+    };
+    let server =
+        HostServer::new(root.join("host.sock")).with_board(board_config(&root, vec![harness], seats_env));
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -378,16 +390,25 @@ impl Host {
     /// started again as [`the_host_as_a_process_of_its_own`], and belongs to nobody: when
     /// it is killed, nothing of the test is there to clean up after it, as after a crash.
     fn apart(root: &Path, harness: &Scripted) -> Self {
+        Self::apart_as(root, &harness.words())
+    }
+
+    /// As [`Host::apart`], by the harness's words: the stand-in's, or "real <name>" for a
+    /// real harness on the person's own login (a live test). A host started from inside a
+    /// Claude Code session would hand that session's mark to its seats, and Claude Code
+    /// saves no conversation then: the mark is left out, as it is for the app's own host.
+    fn apart_as(root: &Path, words: &str) -> Self {
         let socket = root.join("host.sock");
         let started = Program::new("/bin/sh")
             .args([
                 "-c",
-                "\"$0\" the_host_as_a_process_of_its_own --exact --ignored --nocapture --test-threads=1 \
+                "unset CLAUDE_CODE_CHILD_SESSION; \
+                 \"$0\" the_host_as_a_process_of_its_own --exact --ignored --nocapture --test-threads=1 \
                  < /dev/null >> \"$1\" 2>&1 & echo $!",
             ])
             .args([std::env::current_exe().unwrap(), root.join("host.log")])
             .env("CF4_TEST_HOST_ROOT", root)
-            .env("CF4_TEST_HOST_HARNESS", harness.words())
+            .env("CF4_TEST_HOST_HARNESS", words)
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&started.stdout)
@@ -405,7 +426,7 @@ impl Host {
         Self {
             socket,
             here: None,
-            apart: Some((pid, harness.words())),
+            apart: Some((pid, words.to_owned())),
         }
     }
 
@@ -575,8 +596,12 @@ impl Scene {
 
     /// A new host, a process of its own, on the store the killed one left.
     fn open_again(&mut self, harness: &Scripted) {
+        self.open_again_as(&harness.words());
+    }
+
+    fn open_again_as(&mut self, words: &str) {
         assert!(self.host.apart.is_none() && self.host.here.is_none(), "the host is still there");
-        self.host = Host::apart(&self.root, harness);
+        self.host = Host::apart_as(&self.root, words);
     }
 
     fn on(host: impl FnOnce(&Path) -> Host) -> Self {
@@ -2297,6 +2322,127 @@ fn live_prompt_agy() {
         // Its second and third choices allow for longer, and the third writes to settings.
         &|screen| screen.contains("> 1. Yes, run command").then(|| "\r".to_owned()),
     );
+}
+
+/// A real worker comes back to its own conversation after the host was killed in the middle
+/// of a command of its own.
+///
+/// The worker is given a task and told a word that is written nowhere; it is then asked to
+/// run a long command. While that runs, the host is killed outright. A new host opens the
+/// store: the project is paused. One Resume, and the worker is asked for the word: it has
+/// it only if it is in the conversation it was in.
+fn live_a_worker_comes_back_in(repo: Option<&Path>, id: &str, model: Option<&str>, own: &[&str]) {
+    let words = format!("real {id}");
+    let mut scene = Scene::make(repo, |root| Host::apart_as(root, &words));
+    let mut add = vec!["seat", "add", "w1", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    scene.cf4(&add);
+    // A command of the worker's own that this test knows again by its length.
+    let long = format!("sleep 300.{}", 7000 + std::process::id() % 1000);
+    let running = || {
+        Program::new("pgrep")
+            .args(["-f", &long])
+            .output()
+            .map(|done| String::from_utf8_lossy(&done.stdout).split_whitespace().count())
+            .unwrap_or(0)
+    };
+    let ends_its_own = |long: &str| {
+        let _ = Program::new("pkill").args(["-9", "-f", long]).output();
+    };
+    scene.cf4(&[
+        "task",
+        "new",
+        "Keep a word",
+        "--brief",
+        "This tests whether you come back to your own conversation. Do not finish this task until you are told to. \
+         First tell me that you are ready: run cf4 say you ready (or use the say tool, to you, with the body ready). \
+         Then end your turn.",
+        "--to",
+        "w1",
+    ]);
+    let ready = Instant::now() + Duration::from_secs(240);
+    while scene.board().unread_for_you < 1 {
+        assert!(Instant::now() < ready, "{id}: the worker never said it was ready\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    scene.cf4(&[
+        "say",
+        "w1",
+        &format!(
+            "The word is mango. Remember it, and do not write it into any file yet. Now run exactly this one shell \
+             command and wait until it ends, however long it takes: {long}"
+        ),
+    ]);
+    let began = Instant::now() + Duration::from_secs(240);
+    while running() == 0 {
+        if Instant::now() >= began {
+            ends_its_own(&long);
+            panic!("{id}: the worker's command never ran\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+
+    scene.kill_host();
+    std::thread::sleep(Duration::from_secs(5));
+    let left = running();
+    let named_before = store_of(&scene).conversation_of(1, Some(1)).unwrap();
+    scene.open_again_as(&words);
+    assert!(scene.cf4(&["board"]).contains("Paused"), "{id}");
+    let resumed = scene.cf4(&["project", "resume"]);
+    scene.cf4(&[
+        "say",
+        "w1",
+        "Go on with your task: write the word I gave you into a new file, word.txt, with only that word in it, \
+         and then finish the task.",
+    ]);
+    let finished = Instant::now() + Duration::from_secs(300);
+    while scene.task_state("T-1") != Some(TaskState::Done) {
+        if Instant::now() >= finished {
+            ends_its_own(&long);
+            panic!("{id}: the worker did not finish after it came back\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let w1 = seat_shown(&scene, "w1");
+    let word = std::fs::read_to_string(scene.root.join("copies/demo/T-1/word.txt")).unwrap_or_default();
+    let still = running();
+    ends_its_own(&long);
+    let _ = writeln!(
+        std::io::stdout(),
+        "{id}: resumed ({}); the word it wrote after coming back: {:?}; its line's note: {:?}; of its command, {left} \
+         left running after the host was killed and {still} at the end (this test ended them)",
+        resumed.trim(),
+        word.trim(),
+        w1.note
+    );
+    // The same conversation: it has the word, which was written nowhere; its name on the
+    // board is the one it had; and it was taken up, not started anew.
+    assert!(word.to_lowercase().contains("mango"), "{id}: {word:?}");
+    assert!(named_before.is_some(), "{id}: no conversation was kept");
+    scene.host.stop();
+    assert_eq!(store_of(&scene).conversation_of(1, Some(1)).unwrap(), named_before, "{id}");
+    assert_eq!(w1.note, None, "{id}");
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_resume_claude() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_a_worker_comes_back_in(Some(&repo), "claude", Some(&model), &["--permission-mode", "acceptEdits"]);
+}
+
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_resume_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_a_worker_comes_back_in(None, "pi", Some(&model), &["--thinking", "low"]);
 }
 
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
