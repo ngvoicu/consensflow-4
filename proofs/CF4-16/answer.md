@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. Two more looks, at the rebuilt screens and at that fix, are asked for and not back.**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. The look at that fix came back ready; the look at the rebuilt screens is asked for and not back.**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
@@ -193,7 +193,7 @@ Each from a test that failed first.
 | 14 (T-29) | the same | the fix of check 13, against the reviewer's own runs; no search for more | Ready, with one wording note. Finished work no longer keeps a copy (three runs); unfinished work still does, each by its right name (five runs); a tag's unsaved message keeps it [probe] |
 | 15 (T-30) | Claude Opus 5.5 | the window's changes since check 5: Shift+Enter as a line feed, the words for what a seat and a copy came to, check 5's three notes | Ready: nothing blocks. Two cosmetic notes, below [probe] |
 | 16 (T-31) | Claude Opus 5.5 | the rebuilt screens at `d39782e`: what is sent into a pane, Show and Hide, the read-only rule, connecting again | asked; not back |
-| 17 (T-32) | GPT-6.2 Astra | the fix that a seat is never started outside its folder | asked; not back |
+| 17 (T-32) | GPT-6.2 Astra | the fix that a seat is never started outside its folder | Ready: nothing blocks. Start was refused for the worker and for the Chief, each with its reason, and worked once the folder was back; a start and an accept hold the same lock, so nothing of the board's moves the folder between the check and the start. Four notes, below [probe] |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 
@@ -211,6 +211,11 @@ Each look at removing a copy found rarer conditions than the one before: a worke
 - **From check 15:**
   - a newer window opened while an older host still runs says "the host was started and does not answer", and only then the real reason (the two are of different builds): the shell tries to start a host of its own first, which cannot take the home the old one holds;
   - for a moment, a seat that has something to read and no terminal yet is "Terminal closed" on its card's head and "Its terminal is not running" under it.
+- **From check 17** (states somebody else makes):
+  - a plain folder, another checkout or a link to a folder put at a copy's place is taken for the copy, and a worker would be started in it: the board checks that the place is a folder, not that it is the copy's own checkout;
+  - a folder moved by something else in the moment between the last check and the terminal's start could still end in the home folder (read in the code, not seen);
+  - a worker with a file the project lends, whose copy's place holds a plain file, is refused with "File exists (os error 17)" and no path: the lending fails before the folder is looked at;
+  - a Chief refused for a moved project loses its shown reason when the person does anything else on the board (every such act lets a failed start be tried again); the reason is back at the next try.
 - **Found by check 13 and not fixed, which I rank below the bar:**
   - a commit's message that reached no commit (signing failed after it was written) sits in a file every commit also writes, so it cannot be told from the last commit's own message without keeping ordinary copies. What is lost is the text of a message; the changes themselves keep the copy;
   - a commit somebody else published, fetched by address without a branch, and then replaced by them: the copy's `FETCH_HEAD` was its only name here. It is not the worker's work, and it can still be had by its id until git cleans up.
