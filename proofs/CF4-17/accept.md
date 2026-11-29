@@ -2,14 +2,14 @@
 
 **What a look at a task shows is what an accept does to the project, and nothing else is merged. A look merges the work as an accept would, in objects nothing points at, and shows the difference between the project as it is and that merge; its name is of that merge, the task and the branch. An accept names the work again and compares; anything else asks for another look. A merge made just before the host stopped is found when it opens again. A seat is given the same message again when it reads twice in a turn, also across a permission prompt. A harness's own error on an open task tells the Chief once. Two members who did not write it have looked at it, accept six times. The turn's rule is "ready: nothing blocks" (T-52). Accept was "not ready" each time, six times: every earlier finding gone, and new ones from deeper corners of git each round; every one is fixed here from a failing test, and a seventh look is asked for. Accept has not yet passed an independent look.**
 
-The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 and 30 on macOS 27.0.1, at `0eefa04`. Written by Claude Fable 5.2.
+The second piece of step 6; the first is in `answer.md`. Run on 2026-11-29 and 30 on macOS 27.0.1, at `f458526`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a reviewer's own test; **[inf]** my inference.
 
 ## Run it
 
 ```sh
-cargo test                                             # 480 pass, 54 ignored, no model called
+cargo test                                             # 485 pass, 54 ignored, no model called
 cargo test -p cf4 --test contract -- what_is_shown_is_what_the_accept_does      # the owner's case
 cargo test -p cf4 --test contract live_prompt_devin -- --ignored --nocapture --exact   # live, on your login
 ```
@@ -73,10 +73,23 @@ What held in T-49's: a rewound or rebased main and a change of branch refuse the
 
 | T-55 | GPT-6.2 Astra | accept a sixth time, at `080475c` | "Not ready: 5 findings block." T-54's six hold. Three classes were back for the third time, so each is **closed by its cause, by refusing more** (`28fb398`), each from a failing test: a merge driver's helper wrote a tree's id after git's answer (a driver is now run with what it writes sent to the error stream, and the answer is taken only when it is exactly git's; anything else is refused with the reason); a lent file's text came out under the name the project had renamed the file to (work that holds a loan is not drawn at all, and said to be so); a worker that only fast-forwarded to the project was refused for the project's own commit (only the copy's own commits count); the printed unstage command took a second file with it for a name like `[id].txt` (literal names); a series of picks whose pending subject was not UTF-8 looked finished (unfinished git work is found by the general check that goes by no list) [probe] |
 
-| T-56 | GPT-6.2 Astra | accept a seventh time, at `59abb08` | "Not ready: 8 findings block." T-55's five hold. **Five fixed, each from a failing test** (`0eefa04`): keeping a driver's output out of git's answer had changed what two drivers did (a line is now put before the person's command and nothing after, it is handed on as the bytes it is, and no driver is left out for its name; tested against git's own merge); an object's id was listed as a file in conflict; a saved branch description and a finished merge of notes were called unfinished (what is in git's folder is said as what was found); a conflicted update inside a worker's submodule left the project pointing at a commit only that copy had (work that moves a submodule is shown, said, and not merged). **Three not fixed, all about lent files:** a folder moved with `git mv` carried a lent file with it and it was merged; a merge driver's diagnostic printed a lent line; after the project published a lent file, a worker's edit to it was left out of the look. |
+| T-56 | GPT-6.2 Astra | accept a seventh time, at `59abb08` | "Not ready: 8 findings block." T-55's five hold. **Five fixed, each from a failing test** (`0eefa04`): keeping a driver's output out of git's answer had changed what two drivers did (a line is now put before the person's command and nothing after, it is handed on as the bytes it is, and no driver is left out for its name; tested against git's own merge); an object's id was listed as a file in conflict; a saved branch description and a finished merge of notes were called unfinished (what is in git's folder is said as what was found); a conflicted update inside a worker's submodule left the project pointing at a commit only that copy had (work that moves a submodule is shown, said, and not merged). **Three about lent files**, closed as far as can be promised (`f458526`, each from a failing test; see "Lent files" below): a folder moved with `git mv` carried a lent file with it and it was merged; a merge driver's diagnostic printed a lent line; after the project published a lent file, a worker's edit to it was left out of the look. |
 | T-58 | GPT-6.2 Astra | a new rule for lent files, attacked **before it was built** | "The rule fails: 11 cases", six of them with default settings and an ordinary action. No rule by name, by the file itself or by content can tell a private file from the worker's own in every case; and one case is not about lent files at all: **an accept merges the worker's own commits, so text that a commit added and a later one took away is in the project's history though the look, rightly, showed no change.** Not built. With the owner: whether an accepted task lands as one commit. |
 
-**Accept has not passed a look.** Seven looks: 11, 5, 7, 7, 6, 5 and 8 findings.
+**Accept has not passed a look.** Seven looks: 11, 5, 7, 7, 6, 5 and 8 findings. An eighth is not asked for yet: it would find again what is with the owner (below).
+
+## Lent files: what is promised, and what is not
+
+Files a project lends to each copy (`.worktreeinclude`: a local `.env`, say) are the person's own and belong in no commit. After four looks at them and an attack on a rule for them before it was built, this is what holds [test]:
+
+- **The board never stages a file under a lent name.** One the project has since published, and the copy took through the project's own commits, is the project's file from then on: its changes are the work's, and no cleanup removes it.
+- **The very bytes of a lent file anywhere in the work are refused and named,** and no merge is run for such work. Read as bytes by the board, through nothing of git's. Two files made apart with the same bytes are the same to the board, and the refusal says so. Nothing is deleted for a match.
+- **A lent file that is not as the project has it now** is said to be left out of the work, by its name.
+
+**Not promised:**
+
+- **Text made from a lent file** (a copy of `.env.local` with a line changed) is the worker's file as far as anyone can tell. It is staged, and **shown at the look**, which is where it has to be caught. ConsensFlow 3 has nothing here: its workers write in the project's own folder.
+- **What a commit of the copy's own added and a later one took away** is in no tree the look compares, and is in the history an accept merges. That is so for any content, not only lent files, and is with the owner: whether an accepted task lands as one commit.
 
 ## A read whose answer was lost
 
