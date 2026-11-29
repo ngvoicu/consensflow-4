@@ -43,7 +43,7 @@ function host(work: string) {
         if (state.unreadable) {
           return { kind: "error", code: "refused", message: "T-3's files are being changed right now: look again in a moment" };
         }
-        const diff = { taskId: "T-3", branch: "cf4/T-3", baseCommit: "abc", files: [{ path: "note.txt", kind: "added" as const }], patch: `+++ b/note.txt\n+work ${state.work[0]}` };
+        const diff = { taskId: "T-3", branch: "cf4/T-3", baseCommit: "abc", files: [{ path: "note.txt", kind: "added" as const }], patch: `+++ b/note.txt\n+work ${state.work[0]}`, notes: [] };
         return { kind: "board", reply: { reply: "diff", diff, shown: state.work } };
       }
       if (request.call.call === "taskAccept") {

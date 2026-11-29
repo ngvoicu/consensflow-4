@@ -19,6 +19,10 @@ pub enum WorktreeError {
     /// The work in the copy is not what was shown to whoever accepts it.
     #[error("its work has changed since it was shown")]
     ChangedSinceShown,
+    /// The work holds a git repository of its own that the project does not declare as a
+    /// submodule: git would record a link to it, and none of its files.
+    #[error("its work holds a git repository of its own ({}): git would record only a link to it, and none of its files", .0.join(", "))]
+    EmbeddedRepository(Vec<String>),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -73,11 +77,203 @@ fn git(dir: &Path, args: &[&str]) -> std::io::Result<Finished> {
 /// As [`git`], with an index of its own: what it stages touches nothing of the checkout's.
 fn git_with_index(dir: &Path, index: &Path, args: &[&str]) -> std::io::Result<Finished> {
     Program::new("git")
+        // Written whole: a checkout that splits its index would get another shared file
+        // beside its own for every look.
+        .args(["-c", "core.splitIndex=false"])
         .args(args.iter().copied())
         .cwd(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_INDEX_FILE", index)
         .output()
+}
+
+/// As [`run_git`], for a command that only looks: git is told to take none of the locks
+/// it takes when it can (a status refreshes the checkout's index that way).
+pub fn look_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeError> {
+    let out = Program::new("git")
+        .args(args.iter().copied())
+        .cwd(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .output()?;
+    if out.success() {
+        Ok(out.stdout)
+    } else {
+        Err(WorktreeError::Git {
+            cmd: format!("git {}", args.join(" ")),
+            stderr: said(&out.stderr),
+        })
+    }
+}
+
+/// The newest commit two commits both come from: what a merge of one into the other goes
+/// by. An error when they share no history.
+pub fn merge_base(repo_dir: &Path, one: &str, other: &str) -> Result<String, WorktreeError> {
+    run_git_text(repo_dir, &["merge-base", one, other])
+}
+
+/// One object for a look at a task's work: a commit that holds the work's tree, with the
+/// commit it is compared with for its one parent, and the task and the branch it would go
+/// into in its message. Nothing points at it, and it changes nothing. Its id is the look's
+/// name: the same tree, compared with the same commit, for the same task and branch, gives
+/// the same id whenever and wherever it is made, and anything else gives another.
+pub fn snapshot(
+    dir: &Path,
+    tree: &str,
+    base: &str,
+    task: &str,
+    into_branch: &str,
+) -> Result<String, WorktreeError> {
+    let message = format!("ConsensFlow 4: {task} as it was shown, to go into {into_branch}");
+    let args = [
+        // Never signed, by whatever the person's git is set to sign: a signature differs
+        // each time it is made.
+        "-c",
+        "commit.gpgsign=false",
+        "commit-tree",
+        tree,
+        "-p",
+        base,
+        "-m",
+        message.as_str(),
+    ];
+    let mut program = Program::new("git")
+        .args(args)
+        .cwd(dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    // The same author and the same moment every time: the id is of the work alone.
+    for who in ["AUTHOR", "COMMITTER"] {
+        program = program
+            .env(format!("GIT_{who}_NAME"), "ConsensFlow 4")
+            .env(format!("GIT_{who}_EMAIL"), "consensflow4@local")
+            .env(format!("GIT_{who}_DATE"), "1700000000 +0000");
+    }
+    let out = program.output()?;
+    if out.success() {
+        Ok(said(&out.stdout))
+    } else {
+        Err(WorktreeError::Git {
+            cmd: "git commit-tree".to_owned(),
+            stderr: said(&out.stderr),
+        })
+    }
+}
+
+/// One path that differs between two trees, as git's raw listing gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeChange {
+    /// Git's letter: `A` added, `D` deleted, `M` changed, `R` renamed, `C` copied, `T` its
+    /// kind changed.
+    pub status: char,
+    /// What kind of thing it is in the second tree: `160000` is a link to a commit of
+    /// another repository.
+    pub new_mode: String,
+    pub path: String,
+    /// For a rename or a copy, the name it had in the first tree.
+    pub from: Option<String>,
+}
+
+/// Every path that differs between two trees, with a rename seen as one. Read from the
+/// two objects: the folder is not looked at.
+pub fn changes_between(dir: &Path, base: &str, tree: &str) -> Result<Vec<TreeChange>, WorktreeError> {
+    let raw = run_git(dir, &["diff", "--raw", "-z", "-M", "--no-ext-diff", base, tree])?;
+    let mut parts = raw.split(|&b| b == 0).filter(|part| !part.is_empty());
+    let mut out = Vec::new();
+    while let Some(head) = parts.next() {
+        // ":100644 100644 <id> <id> M" or "... R100".
+        let head = String::from_utf8_lossy(head);
+        let mut words = head.trim_start_matches(':').split(' ');
+        let (_old_mode, new_mode) = (words.next(), words.next().unwrap_or_default().to_owned());
+        let status = words.nth(2).and_then(|word| word.chars().next()).unwrap_or('M');
+        let first = parts.next().map(|name| String::from_utf8_lossy(name).into_owned());
+        let (path, from) = if matches!(status, 'R' | 'C') {
+            (parts.next().map(|name| String::from_utf8_lossy(name).into_owned()), first)
+        } else {
+            (first, None)
+        };
+        if let Some(path) = path {
+            out.push(TreeChange { status, new_mode, path, from });
+        }
+    }
+    Ok(out)
+}
+
+/// The patch from one tree to another, with a rename as one, and without `left_out`. Read
+/// from the two objects: the folder is not looked at.
+pub fn patch_between(
+    dir: &Path,
+    base: &str,
+    tree: &str,
+    left_out: &[String],
+) -> Result<String, WorktreeError> {
+    let excluded: Vec<String> = left_out
+        .iter()
+        .map(|path| format!(":(exclude,top,literal){path}"))
+        .collect();
+    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, tree, "--", ":(top)"];
+    args.extend(excluded.iter().map(String::as_str));
+    let bytes = run_git(dir, &args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// How large each of `paths` is in a tree, for those that are files there.
+pub fn sizes_in(
+    dir: &Path,
+    tree: &str,
+    paths: &[&str],
+) -> Result<std::collections::HashMap<String, u64>, WorktreeError> {
+    let mut sizes = std::collections::HashMap::new();
+    if paths.is_empty() {
+        return Ok(sizes);
+    }
+    let mut args = vec!["ls-tree", "-r", "-l", "-z", tree, "--"];
+    args.extend(paths.iter().copied());
+    let raw = run_git(dir, &args)?;
+    // "<mode> blob <id> <size>\t<path>", each ended by a NUL.
+    for entry in raw.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((head, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if let Some(size) = head.split_whitespace().nth(3).and_then(|size| size.parse().ok()) {
+            sizes.insert(path.to_owned(), size);
+        }
+    }
+    Ok(sizes)
+}
+
+/// The folders a tree declares as submodules, in its `.gitmodules`. None when it has no
+/// such file.
+pub fn declared_submodules(dir: &Path, tree: &str) -> Vec<String> {
+    let listed = run_git_text(
+        dir,
+        &[
+            "config",
+            "--blob",
+            &format!("{tree}:.gitmodules"),
+            "--get-regexp",
+            r"^submodule\..*\.path$",
+        ],
+    )
+    .unwrap_or_default();
+    listed
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, path)| path.trim().to_owned()))
+        .collect()
+}
+
+/// Whether anything is staged that the last commit does not hold.
+pub fn anything_staged(dir: &Path) -> Result<bool, WorktreeError> {
+    let args = ["diff", "--cached", "--quiet"];
+    let out = git(dir, &args)?;
+    match out.code {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(WorktreeError::Git {
+            cmd: format!("git {}", args.join(" ")),
+            stderr: said(&out.stderr),
+        }),
+    }
 }
 
 /// The tree of a commit.
@@ -155,7 +351,7 @@ pub fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, WorktreeError> {
 }
 
 /// The largest new file whose content is shown in a diff.
-const MAX_NEW_FILE_SHOWN: u64 = 256 * 1024;
+pub const MAX_NEW_FILE_SHOWN: u64 = 256 * 1024;
 
 /// A file that is new and in no commit, as a patch that adds it. A file too large to read
 /// through is named with its size instead.
@@ -220,7 +416,19 @@ pub fn status_porcelain_z(
     if include_ignored {
         args.push("--ignored");
     }
-    let raw = run_git(dir, &args)?;
+    Ok(status_entries(&run_git(dir, &args)?))
+}
+
+/// As [`status_porcelain_z`] for a look: nothing of the checkout is written, not even the
+/// refreshing of its index that a status does when it can.
+pub fn status_for_a_look(dir: &Path) -> Result<Vec<StatusEntry>, WorktreeError> {
+    Ok(status_entries(&look_git(
+        dir,
+        &["status", "--porcelain=v1", "-z", "-uall"],
+    )?))
+}
+
+fn status_entries(raw: &[u8]) -> Vec<StatusEntry> {
     let mut entries = Vec::new();
     let mut iter = raw.split(|&b| b == 0);
     while let Some(rec) = iter.next() {
@@ -235,7 +443,7 @@ pub fn status_porcelain_z(
         }
         entries.push(StatusEntry { x, y, path });
     }
-    Ok(entries)
+    entries
 }
 
 pub fn merge_tree_dry_run(

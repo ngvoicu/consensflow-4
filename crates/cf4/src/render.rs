@@ -424,9 +424,15 @@ pub fn reply(reply: &BoardReply) -> String {
                 for file in &diff.files {
                     let _ = writeln!(out, "  {:?}  {}", file.kind, file.path);
                 }
-                let _ = write!(out, "\n{}", diff.patch);
                 out
             };
+            // What the patch does not show, said before it.
+            for note in &diff.notes {
+                let _ = writeln!(out, "Note: {note}");
+            }
+            if !diff.files.is_empty() {
+                let _ = write!(out, "\n{}", diff.patch);
+            }
             // The work as it was shown here has a name: accepted by it, it is what is
             // merged, whatever is written into the copy afterwards. It stands last, where
             // whoever read the changes has it at hand.

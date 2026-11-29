@@ -267,9 +267,12 @@ pub fn merged_unwritten_body(
     for_the_person: bool,
 ) -> String {
     let short: String = commit.chars().take(10).collect();
+    // Said as what was found, which is all that is known: its work is in that branch. (A
+    // task with nothing of its own to merge is found there too, and no merge was made.)
     let mut out = format!(
-        "{task} is merged into the project ({short}, in {branch}). The merge was made and \
-         the board had not written it down, so you were not answered. {task} is finished now."
+        "{task}'s work is in the project ({short}, in {branch}). It was being accepted when \
+         the board stopped hearing of it, and the board had not written that down, so you \
+         were not answered. {task} is finished now."
     );
     match copy {
         Some(copy) => {

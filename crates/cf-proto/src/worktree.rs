@@ -43,9 +43,15 @@ pub struct FileChange {
 pub struct WorktreeDiff {
     pub task_id: String,
     pub branch: String,
+    /// What the work is compared with: the newest commit the copy and the project's
+    /// checked-out commit both come from, which is what a merge goes by.
     pub base_commit: String,
     pub files: Vec<FileChange>,
     pub patch: String,
+    /// What whoever looks must know and the patch does not show: lent files that were
+    /// staged, a repository of its own inside the copy.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

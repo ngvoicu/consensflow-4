@@ -859,28 +859,27 @@ impl BoardRuntime {
                         copy.path
                     )));
                 }
-                // What is shown is written down for whoever looks: accept merges the work
-                // they were shown, and no other. The work's tree is taken before the
-                // picture of it and again after: a folder that is being written in the
-                // meantime gives a picture nobody can vouch for.
-                let worktrees = self.worktrees(project);
-                let before = worktrees.work_tree(&copy).map_err(refused)?;
-                let diff = worktrees.diff_worktree(&copy).map_err(refused)?;
-                let after = worktrees.work_tree(&copy).map_err(refused)?;
-                if before != after {
-                    return Err(refused(format!(
-                        "{task_id}'s files are being changed right now: look again in a moment"
-                    )));
-                }
-                // A caller that keeps the name itself (the window, which reads the changes
-                // again in the background) has nothing written down: what it was last sent
-                // is not what its person last read.
+                // One look: one object is made of the work, and the picture and the name
+                // are both read from it, so what is shown is what is named whatever is
+                // written in the copy meanwhile. It is compared with what a merge goes by,
+                // so the picture is of what an accept would do to the project.
+                let (look, diff) = self
+                    .worktrees(project)
+                    .look(Path::new(&project.dir), &copy)
+                    .map_err(refused)?;
+                // The name is written down for whoever looks: accept merges the work they
+                // were shown, and no other. A caller that keeps the name itself (the
+                // window, which reads the changes again in the background) has nothing
+                // written down: what it was last sent is not what its person last read.
                 if !kept_by_caller {
                     board
                         .ledger()
-                        .task_set_shown(id, reader_of(caller), &after)?;
+                        .task_set_shown(id, reader_of(caller), &look.name)?;
                 }
-                Ok(BoardReply::Diff { diff, shown: after })
+                Ok(BoardReply::Diff {
+                    diff,
+                    shown: look.name,
+                })
             }
             BoardCall::TaskAccept { task_id, shown } => {
                 self.accept(caller, project, Self::task_id(&task_id)?, shown.as_deref())
@@ -1084,7 +1083,10 @@ impl BoardRuntime {
                  {look}. Accept merges what you were shown."
             ))
         };
-        let now = worktrees.work_tree(&copy).map_err(refused)?;
+        let now = worktrees
+            .look_name(Path::new(&project.dir), &copy)
+            .map_err(refused)?
+            .name;
         let shown = match named {
             // The caller names the work it looked at: that is the work, whatever the board
             // showed anyone since. Named whole or by its first characters.
@@ -1163,6 +1165,12 @@ impl BoardRuntime {
                          Nothing was merged. Look at it as it is now: {look}. Accept merges \
                          what you were shown."
                     ))),
+                    Err(e @ cf_worktrees::WorktreeError::EmbeddedRepository(_)) => {
+                        Err(refused(format!(
+                            "{label} was not merged: {e}. Nothing in the project was changed. \
+                             Send it back with: cf4 task rework {label} \"<what to change>\""
+                        )))
+                    }
                     Err(e) => Err(refused(format!("{label} could not be merged: {e}"))),
                 };
             }

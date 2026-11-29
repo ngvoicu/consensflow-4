@@ -979,6 +979,14 @@ impl Ledger {
         Ok(())
     }
 
+    /// Forgets what every reader was shown of a task's work: it is sent back, and what
+    /// comes of it is looked at afresh.
+    pub fn task_shown_clear(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("DELETE FROM task_shown WHERE task_id = ?1", [task_id])?;
+        Ok(())
+    }
+
     /// The tree a reader was last shown of a task's work; `None` when they never looked.
     pub fn task_shown(&self, task_id: i64, seat: Option<i64>) -> Result<Option<String>, LedgerError> {
         self.one(

@@ -4137,10 +4137,10 @@ fn a_merge_made_just_before_the_host_stopped_is_found_when_it_opens_again() {
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
     let told = scene.cf4(&["inbox"]);
     let short: String = merged.commit.chars().take(10).collect();
-    assert!(told.contains(&format!("T-1 is merged into the project ({short}, in ")), "{told}");
-    assert!(told.contains("the board had not written it down, so you were not answered"), "{told}");
+    assert!(told.contains(&format!("T-1's work is in the project ({short}, in ")), "{told}");
+    assert!(told.contains("the board had not written that down, so you were not answered"), "{told}");
     assert!(told.contains("Remove it when you have looked: cf4 copy remove T-1"), "{told}");
-    assert_eq!(told.matches("is merged into the project").count(), 1, "{told}");
+    assert_eq!(told.matches("work is in the project").count(), 1, "{told}");
     assert!(Path::new(&copy.path).is_dir());
     // Asked again, it is said to be merged already; and the copy goes at the person's word.
     let (ok, _, why) = scene.accept_raw("T-1");
@@ -4186,7 +4186,7 @@ fn a_merge_made_with_its_copy_already_removed_is_found_and_no_copy_is_said_to_be
     started_again(&mut scene);
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("T-1 is merged into the project") && told.contains("T-1 is finished now"), "{told}");
+    assert!(told.contains("T-1's work is in the project") && told.contains("T-1 is finished now"), "{told}");
     assert!(!told.contains("was kept"), "{told}");
     assert!(told.contains("Its copy is removed."), "{told}");
     // The board has no copy for it any more, and offers none to remove.
@@ -4270,6 +4270,113 @@ fn work_that_the_projects_commit_hook_changes_is_shown_again_before_it_is_merged
         std::fs::read_to_string(scene.project.join("note.txt")).unwrap(),
         "as it was reviewed\nformatted by the hook\n"
     );
+}
+
+#[test]
+fn what_is_shown_is_what_the_accept_does_to_the_project() {
+    // The owner's case: main gains a file, the worker takes main into its copy and then
+    // deletes that file. The Chief must see the deletion before an accept can put it on
+    // main. Compared with the commit the task began from, there was nothing to see.
+    let scene = Scene::new(Door::TypedLine);
+    let (go, seen) = (scene.o("go"), scene.o("chief-diff.txt"));
+    scene.seat(
+        "chief",
+        "chief",
+        &[&format!("cf4 inbox > /dev/null; cf4 task diff T-1 > {seen} 2>&1")],
+    );
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; while [ ! -e {go} ]; do sleep 0.1; done; git merge -q main && rm policy.txt && \
+             echo 'a note' > note.txt; cf4 task finish 'wrote a note'"
+        )],
+    );
+    scene.cf4(&["task", "new", "Write a note", "--brief", "Write note.txt.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    std::fs::write(scene.project.join("policy.txt"), "the policy\n").unwrap();
+    git(&scene.project, &["add", "policy.txt"]);
+    git(&scene.project, &["commit", "-q", "-m", "a policy"]);
+    std::fs::write(&go, "").unwrap();
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The Chief, brought the result, looks: the deletion is there, by name and by line.
+    wait(20, "the Chief to have looked", || scene.out("chief-diff.txt").contains("cf4 task accept T-1 --shown"));
+    let chief_saw = scene.out("chief-diff.txt");
+    assert!(chief_saw.contains("Deleted  policy.txt"), "{chief_saw}");
+    assert!(chief_saw.contains("-the policy"), "{chief_saw}");
+    assert!(chief_saw.contains("Added  note.txt") && chief_saw.contains("+a note"), "{chief_saw}");
+    // What main itself did since the task began is not the task's work.
+    assert!(!chief_saw.contains("+the policy"), "{chief_saw}");
+
+    // The person sees the same, and what is accepted is what was shown: the file goes.
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("Deleted  policy.txt") && shown.contains("-the policy"), "{shown}");
+    assert_eq!(shown_in(&shown), shown_in(&chief_saw), "one work, one name, whoever looks");
+    assert!(scene.project.join("policy.txt").exists());
+    assert!(scene.cf4(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]).contains("T-1 is merged into the project"));
+    assert!(!scene.project.join("policy.txt").exists());
+    assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "a note\n");
+}
+
+#[test]
+fn a_look_is_good_for_its_own_task_and_round_and_for_no_other() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
+            // Sent back, it reports the same files again.
+            "cf4 inbox > /dev/null; cf4 task finish 'looked again: it stays as it is'",
+        ],
+    );
+    scene.seat("w2", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Say hi too", "--brief", "Write hi.", "--to", "w2"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+
+    // The same files in two tasks are two works: one's name does not accept the other.
+    let (one, two) = (shown_in(&scene.cf4(&["task", "diff", "T-1"])), shown_in(&scene.cf4(&["task", "diff", "T-2"])));
+    assert_ne!(one, two);
+    let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-2", "--shown", &one]);
+    assert!(!ok && why.contains("T-2 has changed since you looked at it"), "{why}");
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
+
+    // Sent back and reported again: the look at the round before is over, though the
+    // files are the same. With no name, the accept asks for a look.
+    // (Sent back, the task is queued at once: done again is its second report.)
+    scene.cf4(&["task", "rework", "T-1", "Look at it once more."]);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
+    scene.wait_task("T-1", TaskState::Done);
+    let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok && why.contains("T-1's changes were not shown to you yet"), "{why}");
+    assert!(scene.accept("T-1").contains("T-1 is merged into the project"));
+}
+
+#[test]
+fn a_repository_inside_a_copy_is_said_when_it_is_looked_at_and_is_not_merged() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; mkdir vendor && cd vendor && git init -q -b main && echo lib > lib.txt && git add lib.txt && \
+           git -c user.name=w -c user.email=w@example.com commit -q -m lib; cd ..; cf4 task finish 'vendored a library'"],
+    );
+    scene.cf4(&["task", "new", "Vendor it", "--brief", "Bring the library in.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let project_before = git(&scene.project, &["rev-parse", "HEAD"]);
+
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(shown.contains("Note: A git repository of its own is inside the copy: vendor."), "{shown}");
+    assert!(shown.contains("an accept refuses it"), "{shown}");
+    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
+    assert!(!ok, "{said}");
+    assert!(why.contains("T-1 was not merged: its work holds a git repository of its own (vendor)"), "{why}");
+    assert!(why.contains("cf4 task rework T-1"), "{why}");
+    assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), project_before);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
 }
 
 #[test]

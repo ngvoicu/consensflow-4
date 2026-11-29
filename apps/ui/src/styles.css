@@ -803,6 +803,8 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
   font-size: 12px;
 }
 .drawer-hint { font-size: 12px; color: var(--muted); }
+/* What a look says that its patch does not show: read before the changes. */
+.changes-note { margin: 0 0 8px; padding: 6px 8px; border-left: 2px solid var(--warn, #b7791f); font-size: 12px; line-height: 1.45; color: var(--text); background: color-mix(in srgb, var(--warn, #b7791f) 10%, transparent); }
 /* What the board answered to the last thing asked of it here. */
 .drawer-said {
   margin: 12px 0 0;

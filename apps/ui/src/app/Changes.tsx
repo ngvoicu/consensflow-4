@@ -70,11 +70,24 @@ export function Changes({ bridge, project, taskId, asOf, onWork }: { bridge: Bri
 
 /** A task's changes as they were read: its files, then the patch. */
 export function ChangesOf({ diff }: { diff: WorktreeDiff }) {
+  // What the patch does not show (lent files that were staged, a repository of its own
+  // inside the copy) is said first, whether or not anything else is changed.
+  const notes = diff.notes.map((note) => (
+    <p key={note} className="changes-note" role="note">
+      {note}
+    </p>
+  ));
   if (diff.files.length === 0) {
-    return <p className="drawer-hint">Nothing is changed in the copy yet.</p>;
+    return (
+      <>
+        {notes}
+        <p className="drawer-hint">Nothing is changed in the copy yet.</p>
+      </>
+    );
   }
   return (
     <>
+      {notes}
       <ul className="changed-files" aria-label={`${diff.files.length} file${diff.files.length === 1 ? "" : "s"} changed on ${diff.branch}`}>
         {diff.files.map((file) => (
           <li key={file.path} data-kind={file.kind}>

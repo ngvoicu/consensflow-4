@@ -1148,6 +1148,8 @@ impl Board {
         // Sent back, it is not being merged: a merge nobody heard the end of was not made,
         // or the task would not be here to send back with its work still its own.
         self.ledger.accepting_clear(task.id)?;
+        // And what was looked at was the round that is over: the next is looked at afresh.
+        self.ledger.task_shown_clear(task.id)?;
         self.new_round(task.id)?;
         self.ledger.message_add(
             &NewMessage {
@@ -2568,10 +2570,10 @@ mod tests {
         assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
         assert_eq!(
             told[0].body,
-            "T-1 is merged into the project (c0ffee1234, in main). The merge was made and the \
-             board had not written it down, so you were not answered. T-1 is finished now. Its \
-             copy was kept at /copies/demo/T-1: nothing there was looked at since. Removing it \
-             is the person's to ask."
+            "T-1's work is in the project (c0ffee1234, in main). It was being accepted when the \
+             board stopped hearing of it, and the board had not written that down, so you were \
+             not answered. T-1 is finished now. Its copy was kept at /copies/demo/T-1: nothing \
+             there was looked at since. Removing it is the person's to ask."
         );
         assert!(read(&demo, &Caller::Person).is_empty());
         // Asked again, it is said to be merged already.
