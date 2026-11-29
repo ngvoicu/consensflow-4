@@ -115,6 +115,9 @@ pub struct TroubleWith<'a> {
     pub unread: Unread,
     /// The person reads this; else the Chief does.
     pub for_the_person: bool,
+    /// The task was reported done before, in an earlier round, and sent back: what is said
+    /// of its reports is said of the round under way.
+    pub reported_before: bool,
 }
 
 /// What whoever decides on a task is told when its worker is not getting on. Each command
@@ -224,9 +227,16 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 Unread::Given => String::new(),
                 Unread::SentBack | Unread::Later => format!("{changes} "),
             };
+            // A task that was reported and sent back has a result already: what is missing
+            // is one since.
+            let reported = if with.reported_before {
+                "no new result has been reported since it was sent back"
+            } else {
+                "nothing was reported for it"
+            };
             let tail = format!(
-                "{task} is still open: nothing was reported for it. {changes}{look} Once \
-                 the error is over, a line to it starts a turn: cf4 say {worker} \"<what to do>\"."
+                "{task} is still open: {reported}. {changes}{look} Once the error is over, a \
+                 line to it starts a turn: cf4 say {worker} \"<what to do>\"."
             );
             match said {
                 Some(said) if !said.trim().is_empty() => format!(
@@ -295,7 +305,7 @@ pub fn merged_unwritten_body(
     task: &str,
     commit: &str,
     branch: &str,
-    copy: Option<&str>,
+    copy: &CopyFound<'_>,
     for_the_person: bool,
 ) -> String {
     let short: String = commit.chars().take(10).collect();
@@ -307,7 +317,7 @@ pub fn merged_unwritten_body(
          were not answered. {task} is finished now."
     );
     match copy {
-        Some(copy) => {
+        CopyFound::Kept(copy) => {
             let _ = write!(out, " Its copy was kept at {copy}: nothing there was looked at since.");
             if for_the_person {
                 let _ = write!(out, " Remove it when you have looked: cf4 copy remove {task}");
@@ -315,10 +325,34 @@ pub fn merged_unwritten_body(
                 out.push_str(" Removing it is the person's to ask.");
             }
         }
+        // Its removal was under way when it stopped: the folder went, and git has not let
+        // go of everything it kept for the copy. Said as that, not as a copy that is there.
+        CopyFound::KeptWithNoFolder(copy) => {
+            let _ = write!(
+                out,
+                " Its copy's folder ({copy}) is gone, and git still keeps something for the copy."
+            );
+            if for_the_person {
+                let _ = write!(out, " What, and how to let it go: cf4 copy remove {task}");
+            } else {
+                out.push_str(" Letting it go is the person's to ask.");
+            }
+        }
         // The copy had gone before the board stopped hearing of the accept.
-        None => out.push_str(" Its copy is removed."),
+        CopyFound::Gone => out.push_str(" Its copy is removed."),
     }
     out
+}
+
+/// What was found of a task's copy when its merge was found made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFound<'a> {
+    /// Its folder is there, and is kept.
+    Kept(&'a str),
+    /// Its folder is not there, and git still keeps something for it.
+    KeptWithNoFolder(&'a str),
+    /// Nothing is left of it, and the board lists none.
+    Gone,
 }
 
 /// What whoever asked for a task to be accepted is told when nothing more was heard of the

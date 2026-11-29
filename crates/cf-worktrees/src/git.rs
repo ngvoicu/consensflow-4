@@ -112,11 +112,11 @@ pub fn merge_base(repo_dir: &Path, one: &str, other: &str) -> Result<String, Wor
     run_git_text(repo_dir, &["merge-base", one, other])
 }
 
-/// One object for a look at a task's work: a commit that holds the work's tree, with the
-/// commit it is compared with for its one parent, and the task and the branch it would go
-/// into in its message. Nothing points at it, and it changes nothing. Its id is the look's
-/// name: the same tree, compared with the same commit, for the same task and branch, gives
-/// the same id whenever and wherever it is made, and anything else gives another.
+/// One object for a look at a task's work: a commit that holds a tree, with one commit for
+/// its parent, and the task and the branch it would go into in its message. Nothing points
+/// at it, and it changes nothing. Its id is the look's name: the same tree, on the same
+/// commit, for the same task and branch, gives the same id whenever and wherever it is
+/// made, and anything else gives another.
 pub fn snapshot(
     dir: &Path,
     tree: &str,
@@ -124,18 +124,35 @@ pub fn snapshot(
     task: &str,
     into_branch: &str,
 ) -> Result<String, WorktreeError> {
-    let message = format!("ConsensFlow 4: {task} as it was shown, to go into {into_branch}");
+    object_of(
+        dir,
+        tree,
+        base,
+        &format!("ConsensFlow 4: {task} as it was shown, to go into {into_branch}"),
+    )
+}
+
+/// The work of a copy as a commit: its tree, on the copy's last commit, as the commit an
+/// accept makes of it will be. Nothing points at it. It is what a look merges to see what
+/// an accept would do: the same tree with the same history merges the same way.
+pub fn work_commit(dir: &Path, tree: &str, on: &str) -> Result<String, WorktreeError> {
+    object_of(dir, tree, on, "ConsensFlow 4: the work as it stands")
+}
+
+fn object_of(dir: &Path, tree: &str, base: &str, message: &str) -> Result<String, WorktreeError> {
     let args = [
         // Never signed, by whatever the person's git is set to sign: a signature differs
-        // each time it is made.
+        // each time it is made. And written the same whatever encoding their commits take.
         "-c",
         "commit.gpgsign=false",
+        "-c",
+        "i18n.commitEncoding=UTF-8",
         "commit-tree",
         tree,
         "-p",
         base,
         "-m",
-        message.as_str(),
+        message,
     ];
     let mut program = Program::new("git")
         .args(args)
@@ -176,7 +193,12 @@ pub struct TreeChange {
 /// Every path that differs between two trees, with a rename seen as one. Read from the
 /// two objects: the folder is not looked at.
 pub fn changes_between(dir: &Path, base: &str, tree: &str) -> Result<Vec<TreeChange>, WorktreeError> {
-    let raw = run_git(dir, &["diff", "--raw", "-z", "-M", "--no-ext-diff", base, tree])?;
+    // Whatever the project's settings say of its submodules (`ignore = all` in its
+    // `.gitmodules`, `diff.ignoreSubmodules`), a link that moved is a change, and is listed.
+    let raw = run_git(
+        dir,
+        &["diff", "--raw", "-z", "-M", "--no-ext-diff", "--ignore-submodules=none", base, tree],
+    )?;
     let mut parts = raw.split(|&b| b == 0).filter(|part| !part.is_empty());
     let mut out = Vec::new();
     while let Some(head) = parts.next() {
@@ -210,7 +232,18 @@ pub fn patch_between(
         .iter()
         .map(|path| format!(":(exclude,top,literal){path}"))
         .collect();
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M", base, tree, "--", ":(top)"];
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "-M",
+        base,
+        tree,
+        "--",
+        ":(top)",
+    ];
     args.extend(excluded.iter().map(String::as_str));
     let bytes = run_git(dir, &args)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -262,9 +295,24 @@ pub fn declared_submodules(dir: &Path, tree: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every path that is staged otherwise than the last commit has it.
+pub fn staged_paths(dir: &Path) -> Result<Vec<String>, WorktreeError> {
+    let raw = run_git(
+        dir,
+        &["diff", "--cached", "--name-only", "-z", "--no-renames", "--ignore-submodules=none"],
+    )?;
+    Ok(raw
+        .split(|&b| b == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
 /// Whether anything is staged that the last commit does not hold.
 pub fn anything_staged(dir: &Path) -> Result<bool, WorktreeError> {
-    let args = ["diff", "--cached", "--quiet"];
+    // A submodule's link that is staged at another commit is something staged, whatever
+    // the project tells git to hide of its submodules.
+    let args = ["diff", "--cached", "--quiet", "--ignore-submodules=none"];
     let out = git(dir, &args)?;
     match out.code {
         Some(0) => Ok(false),
@@ -412,7 +460,7 @@ pub fn status_porcelain_z(
     dir: &Path,
     include_ignored: bool,
 ) -> Result<Vec<StatusEntry>, WorktreeError> {
-    let mut args = vec!["status", "--porcelain=v1", "-z", "-uall"];
+    let mut args = vec!["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"];
     if include_ignored {
         args.push("--ignored");
     }
@@ -424,7 +472,7 @@ pub fn status_porcelain_z(
 pub fn status_for_a_look(dir: &Path) -> Result<Vec<StatusEntry>, WorktreeError> {
     Ok(status_entries(&look_git(
         dir,
-        &["status", "--porcelain=v1", "-z", "-uall"],
+        &["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"],
     )?))
 }
 

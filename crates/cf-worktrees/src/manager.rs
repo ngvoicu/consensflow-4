@@ -17,16 +17,21 @@ pub struct Merging {
     pub branch: String,
 }
 
-/// A task's work as one look found it.
+/// A task's work as one look found it, and what an accept would make of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Look {
     /// The tree a commit of the copy would hold now.
     pub tree: String,
-    /// What it is compared with, and what a merge goes by: the newest commit the copy and
-    /// the project's checked-out commit both come from.
-    pub base: String,
-    /// The name of the look: of that tree, that base, the task and the branch it would go
-    /// into. Given with an accept, it is what is merged.
+    /// The copy's last commit: the history the work comes with.
+    pub copy_head: String,
+    /// The commit the project has checked out: what the work would be merged into.
+    pub ours: String,
+    /// The tree the merge would make; `None` when the two conflict.
+    pub merged: Option<String>,
+    /// Where they conflict.
+    pub conflicts: Vec<String>,
+    /// The name of the look: of that merge, on the project's commit, for the task and the
+    /// branch it would go into. Given with an accept, it is what is merged.
     pub name: String,
 }
 
@@ -277,18 +282,19 @@ impl WorktreeManager {
         Ok(())
     }
 
-    /// A look at a task's work: one object made of it, and everything said of the work
-    /// drawn from that object.
+    /// A look at a task's work: what an accept would do to the project now, and its name.
     ///
     /// The work is the tree a commit of the copy would hold now: what is staged, what is
-    /// not, new files, files taken away, renames, without what is lent. It is compared with
-    /// the newest commit the copy and the project's checked-out commit both come from:
-    /// what a merge goes by, so the picture is of what an accept would do to the project.
-    /// (Compared with the commit the task began from, a file the project gained since,
-    /// which the worker took in and then removed, was nowhere to be seen, and the accept
-    /// deleted it.) The look's name is the id of one commit object that holds that tree
-    /// with that commit for its parent, the task and the branch it would go into: given
-    /// with an accept, it is what is merged. Looking changes nothing in the copy.
+    /// not, new files, files taken away, renames, without what is lent. It is merged, as
+    /// an accept would merge it, into the commit the project has checked out: with the
+    /// copy's own history, in objects that nothing points at, with nothing in the project
+    /// or the copy changed. What is shown is the difference between the project as it is
+    /// and that merge: what the accept would change there, and nothing else. (Compared with
+    /// a commit the two have in common, the picture was not that: a file the project had
+    /// renamed since was shown under its old name, and with histories that cross a deletion
+    /// was missing.) The look's name is the id of one commit object: the merged tree, on the
+    /// project's commit, with the task and the branch it would go into. Given with an
+    /// accept, that is what is merged.
     pub fn look_name(
         &self,
         project_dir: &Path,
@@ -302,31 +308,39 @@ impl WorktreeManager {
             .map(|e| e.path)
             .collect();
         let tree = git::tree_with(copy_path, &to_stage)?;
-        let base = git::merge_base(
-            project_dir,
-            &git::rev_parse_head(project_dir)?,
-            &git::rev_parse_head(copy_path)?,
-        )?;
-        let name = Self::name_of(project_dir, record, &tree, &base)?;
-        Ok(Look { tree, base, name })
-    }
-
-    /// The name of a tree compared with a base, for this task, to go into the branch the
-    /// project has checked out now.
-    fn name_of(
-        project_dir: &Path,
-        record: &WorktreeRecord,
-        tree: &str,
-        base: &str,
-    ) -> Result<String, WorktreeError> {
+        let copy_head = git::rev_parse_head(copy_path)?;
+        let ours = git::rev_parse_head(project_dir)?;
+        let work = git::work_commit(copy_path, &tree, &copy_head)?;
+        let (merged, conflicts) = match git::merge_tree_dry_run(project_dir, &ours, &work)? {
+            MergeDryRun::Clean { tree_oid } => (Some(tree_oid), Vec::new()),
+            MergeDryRun::Conflict { paths, .. } => (None, paths),
+        };
         // With no branch checked out an accept is refused; a look still has a name.
         let branch = git::current_branch(project_dir).unwrap_or_else(|_| "no branch".to_owned());
-        git::snapshot(Path::new(&record.path), tree, base, &record.task_id, &branch)
+        let name = match &merged {
+            Some(merged) => git::snapshot(copy_path, merged, &ours, &record.task_id, &branch)?,
+            // What cannot be merged is named by the work itself: an accept refuses it.
+            None => git::snapshot(
+                copy_path,
+                &tree,
+                &ours,
+                &record.task_id,
+                &format!("{branch}, with which it conflicts"),
+            )?,
+        };
+        Ok(Look {
+            tree,
+            copy_head,
+            ours,
+            merged,
+            conflicts,
+            name,
+        })
     }
 
-    /// Git repositories of their own that the work holds and the project does not declare
-    /// as submodules: git records a link to such a one, and none of its files.
-    fn embedded(copy_path: &Path, tree: &str, changes: &[git::TreeChange]) -> Vec<String> {
+    /// Git repositories of their own that a change brings and `tree` does not declare as
+    /// submodules: git records a link to such a one, and none of its files.
+    fn embedded(dir: &Path, tree: &str, changes: &[git::TreeChange]) -> Vec<String> {
         let links: Vec<&git::TreeChange> = changes
             .iter()
             .filter(|change| change.new_mode == "160000" && change.status != 'D')
@@ -334,7 +348,7 @@ impl WorktreeManager {
         if links.is_empty() {
             return Vec::new();
         }
-        let declared = git::declared_submodules(copy_path, tree);
+        let declared = git::declared_submodules(dir, tree);
         links
             .into_iter()
             .filter(|change| !declared.contains(&change.path))
@@ -352,7 +366,24 @@ impl WorktreeManager {
     ) -> Result<(Look, WorktreeDiff), WorktreeError> {
         let copy_path = Path::new(&record.path);
         let look = self.look_name(project_dir, record)?;
-        let changes = git::changes_between(copy_path, &look.base, &look.tree)?;
+        let mut notes = Vec::new();
+        // What the accept would change in the project: from the project's commit to the
+        // merge. Work that cannot be merged is shown as what it changed since the two last
+        // had a commit in common, and said to conflict.
+        let (from, to) = match &look.merged {
+            Some(merged) => (look.ours.clone(), merged.clone()),
+            None => {
+                notes.push(format!(
+                    "It conflicts with the project in {}. An accept is refused until it is sent back and the conflict is settled; what is shown is what the work itself changed.",
+                    look.conflicts.join(", ")
+                ));
+                (
+                    git::merge_base(project_dir, &look.ours, &look.copy_head)?,
+                    look.tree.clone(),
+                )
+            }
+        };
+        let changes = git::changes_between(copy_path, &from, &to)?;
         let is_lent = |change: &git::TreeChange| {
             carry::is_carried(&change.path, &record.carried_paths)
                 || change
@@ -360,7 +391,6 @@ impl WorktreeManager {
                     .as_ref()
                     .is_some_and(|from| carry::is_carried(from, &record.carried_paths))
         };
-        let mut notes = Vec::new();
         // What is lent to the copy is the person's own: if the worker staged or committed
         // it, it is named, and its content is not shown to whoever looks.
         let mut left_out: Vec<String> = Vec::new();
@@ -374,7 +404,7 @@ impl WorktreeManager {
                 left_out.join(", ")
             ));
         }
-        let embedded = Self::embedded(copy_path, &look.tree, &changes);
+        let embedded = Self::embedded(copy_path, &to, &changes);
         if !embedded.is_empty() {
             notes.push(format!(
                 "A git repository of its own is inside the copy: {}. Git would record only a link to it, and none of its files: an accept refuses it.",
@@ -387,7 +417,7 @@ impl WorktreeManager {
             .filter(|change| change.status == 'A' && change.new_mode != "160000" && !is_lent(change))
             .map(|change| change.path.as_str())
             .collect();
-        let sizes = git::sizes_in(copy_path, &look.tree, &added)?;
+        let sizes = git::sizes_in(copy_path, &to, &added)?;
         let mut too_large: Vec<(&str, u64)> = added
             .iter()
             .filter_map(|path| sizes.get(*path).map(|size| (*path, *size)))
@@ -395,7 +425,7 @@ impl WorktreeManager {
             .collect();
         too_large.sort_unstable();
         left_out.extend(too_large.iter().map(|(path, _)| (*path).to_owned()));
-        let mut patch = git::patch_between(copy_path, &look.base, &look.tree, &left_out)?;
+        let mut patch = git::patch_between(copy_path, &from, &to, &left_out)?;
         for (path, size) in too_large {
             let _ = writeln!(patch, "new file {path}: {size} bytes, too large to show here");
         }
@@ -419,7 +449,7 @@ impl WorktreeManager {
         let diff = WorktreeDiff {
             task_id: record.task_id.clone(),
             branch: record.branch.clone(),
-            base_commit: look.base.clone(),
+            base_commit: from,
             files,
             patch,
             notes,
@@ -506,6 +536,24 @@ impl WorktreeManager {
             .map(|e| e.path)
             .collect();
 
+        // What is only lent to the copy and was staged there (a worker's `git add -A`, where
+        // the project's own ignore file lets the name through) would be committed with the
+        // work, or sit staged for ever while the work beside it is refused. Said as what it
+        // is, before anything is committed.
+        let staged_loans: Vec<String> = git::staged_paths(copy_path)?
+            .into_iter()
+            .filter(|path| carry::is_carried(path, &record.carried_paths))
+            .collect();
+        if !staged_loans.is_empty() {
+            return Ok(AcceptOutcome::CarriedPathsCommitted {
+                message: format!(
+                    "files that are only lent to the copy are staged there, and would be committed with its work: {}. Nothing was committed. They are taken out of what is staged with: git rm --cached -- <file>",
+                    staged_loans.join(", ")
+                ),
+                paths: staged_loans,
+            });
+        }
+
         let committed_leftovers = if to_stage.is_empty() {
             false
         } else {
@@ -525,26 +573,6 @@ impl WorktreeManager {
         let branch = git::current_branch(project_dir)?;
         let expected_head = git::rev_parse_head(project_dir)?;
         let copy_head = git::rev_parse_head(copy_path)?;
-
-        // 2a. The commit that will be merged is this one. Its tree is the work, and what a
-        // merge goes by is the newest commit it shares with the project's: when a look at
-        // the work was what led to this accept, those two, the task and the branch must
-        // give the name that look gave. The folder is not read again after this: what is
-        // compared here is what is merged.
-        let work = git::tree_of(copy_path, &copy_head)?;
-        let base = git::merge_base(project_dir, &expected_head, &copy_head)?;
-        if let Some(shown) = shown {
-            if git::snapshot(copy_path, &work, &base, &record.task_id, &branch)? != shown {
-                return Err(WorktreeError::ChangedSinceShown);
-            }
-        }
-        // A repository of its own inside the work would go in as a link to a commit the
-        // project does not have, and none of its files: refused, whatever was shown.
-        let embedded =
-            Self::embedded(copy_path, &work, &git::changes_between(copy_path, &base, &work)?);
-        if !embedded.is_empty() {
-            return Err(WorktreeError::EmbeddedRepository(embedded));
-        }
 
         // 2b. Refuse work whose commits hold a carried path. Those files were lent to the
         // copy; they are private to the person and belong in no commit, whether or not they
@@ -576,6 +604,29 @@ impl WorktreeManager {
                 });
             }
         };
+
+        // 3a. What the accept would do to the project is this merge, on this commit of the
+        // project's, for this task and branch: when a look was what led here, that is the
+        // name the look gave. The folder is not read again: what is compared here is what is
+        // merged. Anything else (the work, the project, the branch) changed since the look.
+        if let Some(shown) = shown {
+            let name =
+                git::snapshot(copy_path, &merged_tree, &expected_head, &record.task_id, &branch)?;
+            if name != shown {
+                return Err(WorktreeError::ChangedSinceShown);
+            }
+        }
+        // A repository of its own that the merge would bring in would go in as a link to a
+        // commit the project does not have, and none of its files: refused, whatever was
+        // shown.
+        let embedded = Self::embedded(
+            project_dir,
+            &merged_tree,
+            &git::changes_between(project_dir, &expected_head, &merged_tree)?,
+        );
+        if !embedded.is_empty() {
+            return Err(WorktreeError::EmbeddedRepository(embedded));
+        }
 
         // 4. Refuse if merging would overwrite any untracked or ignored file in the project folder.
         let merge_touched: HashSet<String> =
@@ -1370,8 +1421,10 @@ mod tests {
         // from; and the look's name is none of the two.
         let first = mgr.look_name(&repo, &rec).unwrap();
         assert_eq!(first.tree, git::tree_of(copy, "HEAD").unwrap());
-        assert_eq!(first.base, rec.base_commit);
-        assert!(first.name != first.tree && first.name != first.base);
+        assert_eq!(first.ours, git::rev_parse_head(&repo).unwrap());
+        // Nothing to merge: the merge is the project as it is.
+        assert_eq!(first.merged.as_deref(), Some(git::tree_of(&repo, "HEAD").unwrap().as_str()));
+        assert!(first.name != first.tree && first.name != first.ours);
         let untouched = first.name;
 
         // A change, a new file, a file staged and then changed again, a file taken away:
@@ -1438,6 +1491,201 @@ mod tests {
         assert!(!diff.patch.contains("+the policy"), "{}", diff.patch);
     }
 
+    /// What an accept did to the project, as git says it: every path that differs between
+    /// the project's commit before and after, with its letter.
+    fn done_to_the_project(repo: &Path, before: &str) -> Vec<(char, String)> {
+        let after = git::rev_parse_head(repo).unwrap();
+        let mut done: Vec<(char, String)> = git::changes_between(repo, before, &after)
+            .unwrap()
+            .into_iter()
+            .map(|change| (change.status, change.path))
+            .collect();
+        done.sort();
+        done
+    }
+
+    /// What a look said the accept would do, in the same form.
+    fn shown_to_be_done(mgr: &WorktreeManager, repo: &Path, rec: &WorktreeRecord) -> Vec<(char, String)> {
+        let mut shown: Vec<(char, String)> = mgr
+            .diff_worktree(repo, rec)
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| {
+                let letter = match file.kind {
+                    FileChangeKind::Added | FileChangeKind::Untracked => 'A',
+                    FileChangeKind::Deleted => 'D',
+                    FileChangeKind::Renamed => 'R',
+                    FileChangeKind::Modified => 'M',
+                };
+                // A rename is shown as "old → new"; git's own listing names the new.
+                let path = file.path.rsplit(" → ").next().unwrap().to_owned();
+                (letter, path)
+            })
+            .collect();
+        shown.sort();
+        shown
+    }
+
+    #[test]
+    fn what_a_look_shows_is_what_the_accept_does_when_the_project_renamed_the_file_meanwhile() {
+        // The project renamed README.md since the task began; the worker edited README.md.
+        // A merge follows the rename: the accept edits the file under its new name. Shown
+        // against the common history, the picture was of an edit to a file the project no
+        // longer has (the second look, T-49).
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        worker_git(&repo, &["mv", "README.md", "release-notes.md"]);
+        worker_git(&repo, &["commit", "-q", "-m", "renamed"]);
+        fs::write(Path::new(&rec.path).join("README.md"), "# demo\nwith a line more\n").unwrap();
+
+        let before = git::rev_parse_head(&repo).unwrap();
+        let shown = shown_to_be_done(&mgr, &repo, &rec);
+        assert_eq!(shown, [('M', "release-notes.md".to_owned())], "the picture");
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(done_to_the_project(&repo, &before), shown);
+    }
+
+    #[test]
+    fn what_a_look_shows_is_what_the_accept_does_when_histories_cross() {
+        // The project and the worker each merged the same two branches by themselves: the
+        // two have more than one newest commit in common. The worker then deleted both
+        // branches' files. Against one of those commits, one deletion was shown; the accept
+        // made two (T-49).
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        for (branch, file) in [("l", "left"), ("r", "right")] {
+            worker_git(&repo, &["checkout", "-q", "-b", branch, "main"]);
+            fs::write(repo.join(file), format!("{file}\n")).unwrap();
+            worker_git(&repo, &["add", file]);
+            worker_git(&repo, &["commit", "-q", "-m", file]);
+        }
+        worker_git(&repo, &["checkout", "-q", "main"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        worker_git(&repo, &["merge", "-q", "--no-ff", "-m", "both, in the project", "l", "r"]);
+        worker_git(copy, &["merge", "-q", "--no-ff", "-m", "both, in the copy", "l", "r"]);
+        fs::remove_file(copy.join("left")).unwrap();
+        fs::remove_file(copy.join("right")).unwrap();
+
+        let before = git::rev_parse_head(&repo).unwrap();
+        let shown = shown_to_be_done(&mgr, &repo, &rec);
+        assert_eq!(shown, [('D', "left".to_owned()), ('D', "right".to_owned())], "the picture");
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        assert_eq!(done_to_the_project(&repo, &before), shown);
+    }
+
+    #[test]
+    fn a_submodule_that_moved_is_shown_whatever_git_is_set_to_hide() {
+        // A project may tell git not to show its submodules as changed (`ignore = all` in
+        // its `.gitmodules`, `diff.ignoreSubmodules`). A dependency moved to another commit
+        // was then "changed nothing yet", and the accept moved it (T-49).
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, dep) = (tmp.path().join("repo"), tmp.path().join("dep"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&dep).unwrap();
+        init_repo(&repo);
+        init_repo(&dep);
+        let first = git::rev_parse_head(&dep).unwrap();
+        fs::write(dep.join("more.txt"), "more\n").unwrap();
+        worker_git(&dep, &["add", "more.txt"]);
+        worker_git(&dep, &["commit", "-q", "-m", "more"]);
+        let second = git::rev_parse_head(&dep).unwrap();
+        // The project declares the dependency, at its first commit, and hides its changes.
+        fs::write(
+            repo.join(".gitmodules"),
+            format!("[submodule \"dep\"]\n\tpath = dep\n\turl = {}\n\tignore = all\n", dep.display()),
+        )
+        .unwrap();
+        worker_git(&repo, &["add", ".gitmodules"]);
+        worker_git(&repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{first},dep")]);
+        worker_git(&repo, &["commit", "-q", "-m", "a dependency"]);
+        worker_git(&repo, &["config", "diff.ignoreSubmodules", "all"]);
+
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        // The worker moves it to its second commit.
+        worker_git(copy, &["update-index", "--cacheinfo", &format!("160000,{second},dep")]);
+
+        let (look, diff) = mgr.look(&repo, &rec).unwrap();
+        let named: Vec<(&str, FileChangeKind)> = diff.files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        assert_eq!(named, [("dep", FileChangeKind::Modified)], "{}", diff.patch);
+        assert!(diff.patch.contains(&second), "{}", diff.patch);
+        // A declared submodule that moves is ordinary work: no note, and it is merged.
+        assert!(diff.notes.is_empty(), "{:?}", diff.notes);
+        let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+        assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{outcome:?}");
+        let now = git::run_git_text(&repo, &["rev-parse", "HEAD:dep"]).unwrap();
+        assert_eq!(now, second);
+    }
+
+    #[test]
+    fn a_lent_file_that_was_staged_is_refused_for_what_it_is_and_nothing_is_committed() {
+        // The project lends `.env.local`, and its own `.gitignore` un-ignores it: a worker's
+        // `git add -A` stages the loan. The accept said a hook had changed the work "as it
+        // was committed", though nothing was committed, and looking again gave the same
+        // name and the same refusal (T-49).
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "!.env.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), ".env.local\n").unwrap();
+        git::stage_individual_paths(&repo, &[".gitignore".into(), ".worktreeinclude".into()]).unwrap();
+        git::commit_staged(&repo, "lend it").unwrap();
+        fs::write(repo.join(".env.local"), "SECRET_TOKEN=12345\n").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+
+        for with_work in [false, true] {
+            let task = if with_work { "T-2" } else { "T-1" };
+            let rec = mgr.create_copy(&repo, "demo", task, None).unwrap();
+            let copy = Path::new(&rec.path);
+            assert!(rec.carried_paths.contains(&".env.local".to_owned()));
+            if with_work {
+                fs::write(copy.join("feature.txt"), "code\n").unwrap();
+            }
+            worker_git(copy, &["add", "-A"]);
+            let head_before = git::rev_parse_head(copy).unwrap();
+            let project_before = git::rev_parse_head(&repo).unwrap();
+
+            // The look names the loan and does not show it.
+            let (look, diff) = mgr.look(&repo, &rec).unwrap();
+            assert!(diff.notes.iter().any(|note| note.contains(".env.local")), "{:?}", diff.notes);
+            assert!(!diff.patch.contains("SECRET_TOKEN"), "{}", diff.patch);
+            // The accept says what is in the way, by its name, and commits nothing: not the
+            // loan, and not the work beside it.
+            for _ in 0..2 {
+                let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+                let AcceptOutcome::CarriedPathsCommitted { message, paths } = outcome else {
+                    panic!("{task}: {outcome:?}");
+                };
+                assert_eq!(paths, [".env.local"], "{task}");
+                assert!(message.contains("staged"), "{task}: {message}");
+                assert_eq!(git::rev_parse_head(copy).unwrap(), head_before, "{task}: nothing committed");
+                assert_eq!(git::rev_parse_head(&repo).unwrap(), project_before, "{task}");
+            }
+            // Unstaged, the work is looked at again and goes in without the loan.
+            worker_git(copy, &["rm", "-q", "--cached", ".env.local"]);
+            let look = mgr.look_name(&repo, &rec).unwrap();
+            let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+            assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{task}: {outcome:?}");
+            assert!(!git::is_tracked(&repo, ".env.local"));
+            assert_eq!(git::is_tracked(&repo, "feature.txt"), with_work);
+        }
+    }
+
     #[test]
     fn a_look_is_of_one_task_one_base_and_one_branch_and_passes_for_no_other() {
         // The same files, reached another way, are not the work that was shown: from
@@ -1460,7 +1708,8 @@ mod tests {
 
         let (one, two) = (mgr.look_name(&repo, &first).unwrap(), mgr.look_name(&repo, &second).unwrap());
         assert_eq!(one.tree, two.tree, "the same files");
-        assert_ne!(one.base, two.base);
+        // Merged into the project, they are not the same: one leaves the rule, one takes it.
+        assert_ne!(one.merged, two.merged);
         assert_ne!(one.name, two.name);
         // T-1's look shows no rule; given for T-2, whose accept would delete it: refused.
         assert!(!mgr.diff_worktree(&repo, &first).unwrap().patch.contains("the rule"));
@@ -1473,7 +1722,7 @@ mod tests {
         fs::remove_file(Path::new(&third.path).join("rule.txt")).unwrap();
         fs::write(Path::new(&third.path).join("note.txt"), "a note\n").unwrap();
         let three = mgr.look_name(&repo, &third).unwrap();
-        assert_eq!((three.tree.as_str(), three.base.as_str()), (two.tree.as_str(), two.base.as_str()));
+        assert_eq!((&three.tree, &three.merged, &three.ours), (&two.tree, &two.merged, &two.ours));
         assert_ne!(three.name, two.name);
 
         // The project on another branch: the same work would go somewhere else.
@@ -1512,12 +1761,13 @@ mod tests {
         // very patch again: it was drawn from them.
         fs::write(copy.join("app.txt"), "written after the look\n").unwrap();
         fs::remove_file(copy.join("new.txt")).unwrap();
-        assert_eq!(diff.patch, git::patch_between(copy, &look.base, &look.tree, &[]).unwrap());
+        let merged = look.merged.clone().unwrap();
+        assert_eq!(diff.patch, git::patch_between(copy, &look.ours, &merged, &[]).unwrap());
         assert!(diff.patch.contains("+as it is") && diff.patch.contains("+new"), "{}", diff.patch);
         assert!(!diff.patch.contains("staged") && !diff.patch.contains("written after"), "{}", diff.patch);
         let kinds: Vec<(&str, FileChangeKind)> = diff.files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
         assert_eq!(kinds, [("app.txt", FileChangeKind::Modified), ("new.txt", FileChangeKind::Added)]);
-        assert_eq!(diff.base_commit, look.base);
+        assert_eq!(diff.base_commit, look.ours);
         assert!(diff.notes.is_empty(), "{:?}", diff.notes);
     }
 

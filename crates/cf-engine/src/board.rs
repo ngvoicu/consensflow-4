@@ -65,6 +65,19 @@ pub struct Board {
     clock: Arc<dyn Clock>,
 }
 
+/// What is left of a task's copy when its merge is found made: the host looks, the board
+/// says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyLeft {
+    /// Its folder is there: kept, since nobody looked at what its terminal left.
+    ItsFolder,
+    /// Its folder is not there, and git still keeps something for the copy: its removal was
+    /// under way. Kept on the board, and said as what it is.
+    NoFolder,
+    /// Nothing: the accept had removed it. The board lists none.
+    Nothing,
+}
+
 /// What became of a merge that was about to be made and was never written down as made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settled {
@@ -1051,18 +1064,18 @@ impl Board {
         &self,
         mark: &Accepting,
         in_branch: Result<bool, String>,
-        copy_gone: bool,
+        copy: CopyLeft,
     ) -> Result<Settled, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger
-            .atomic(|| self.settle_accepting_as_one(mark, in_branch, copy_gone))
+            .atomic(|| self.settle_accepting_as_one(mark, in_branch, copy))
     }
 
     fn settle_accepting_as_one(
         &self,
         mark: &Accepting,
         in_branch: Result<bool, String>,
-        copy_gone: bool,
+        copy_left: CopyLeft,
     ) -> Result<Settled, BoardError> {
         let Some(task) = self.ledger.task(mark.task_id)? else {
             return Ok(Settled::NotMade);
@@ -1096,15 +1109,22 @@ impl Board {
                     self.ledger
                         .task_set_state(task.id, TaskState::Finished, self.now())?;
                     self.ledger.conversations_forget_for_task(task.id)?;
-                    if copy_gone {
+                    if copy_left == CopyLeft::Nothing {
                         self.ledger.copy_remove(task.id)?;
                     }
                     let copy = self.ledger.copy_of(task.id)?;
+                    let found = match (&copy, copy_left) {
+                        (Some(copy), CopyLeft::ItsFolder) => text::CopyFound::Kept(&copy.path),
+                        (Some(copy), CopyLeft::NoFolder) => {
+                            text::CopyFound::KeptWithNoFolder(&copy.path)
+                        }
+                        _ => text::CopyFound::Gone,
+                    };
                     note(&text::merged_unwritten_body(
                         &label,
                         &mark.commit,
                         &mark.branch,
-                        copy.as_ref().map(|copy| copy.path.as_str()),
+                        &found,
                         for_the_person,
                     ))?;
                 }
@@ -1375,6 +1395,7 @@ impl Board {
                         _ => text::Unread::Later,
                     },
                     for_the_person: to == Party::Person,
+                    reported_before: task.result.is_some(),
                 }, trouble),
                 reply_to: None,
             },
@@ -2596,6 +2617,13 @@ mod tests {
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         read(&demo, &demo.chief);
         assert!(!demo.board.tell_of(worker, &error).unwrap());
+        // Sent back after a result, and its harness errors before it reads that: the note
+        // does not say that nothing was reported, when a result was.
+        demo.board.rework(&demo.chief, &demo.project, task.id, "Say hello instead.").unwrap();
+        assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
+        let told = read(&demo, &demo.chief);
+        assert!(told[0].body.contains("T-1 is still open: no new result has been reported since it was sent back."), "{}", told[0].body);
+        assert!(!told[0].body.contains("nothing was reported"), "{}", told[0].body);
         assert!(!demo.board.tell_of(seat_of(&demo.chief).id, &error).unwrap());
     }
 
@@ -2620,7 +2648,7 @@ mod tests {
         // In its branch: the merge was made. The task is finished, its copy kept, and the
         // Chief, who asked and was never answered, is told.
         let (demo, task) = reported();
-        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), false).unwrap();
+        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::ItsFolder).unwrap();
         assert_eq!(settled, Settled::Accepted);
         assert_eq!(state(&demo, &task), TaskState::Finished);
         assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
@@ -2643,7 +2671,7 @@ mod tests {
         // Not in its branch: the merge was not made. The task waits as before, and nobody
         // is told anything.
         let (demo, task) = reported();
-        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false), false).unwrap();
+        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false), CopyLeft::ItsFolder).unwrap();
         assert_eq!(settled, Settled::NotMade);
         assert_eq!(state(&demo, &task), TaskState::Done);
         assert_eq!(mark(&demo, &task), None);
@@ -2655,7 +2683,7 @@ mod tests {
         let (demo, task) = reported();
         for _ in 0..2 {
             let unread = Err("the project's folder is not there".to_owned());
-            let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), unread, false).unwrap();
+            let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), unread, CopyLeft::ItsFolder).unwrap();
             assert_eq!(settled, Settled::Unknown);
         }
         assert_eq!(state(&demo, &task), TaskState::Done);
@@ -2664,13 +2692,13 @@ mod tests {
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].body.contains("could not be read from the project: the project's folder is not there"), "{}", told[0].body);
         // Found later, it is settled as any other.
-        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), false).unwrap();
+        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::ItsFolder).unwrap();
         assert_eq!((settled, state(&demo, &task)), (Settled::Accepted, TaskState::Finished));
 
         // The person asked: the person is told, and how to remove the copy.
         let (demo, task) = reported();
         demo.board.accepting(task.id, "c0ffee1234567890", "main", &Caller::Person).unwrap();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), false).unwrap();
+        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::ItsFolder).unwrap();
         let told = read(&demo, &Caller::Person);
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].body.ends_with("Remove it when you have looked: cf4 copy remove T-1"), "{}", told[0].body);
@@ -2678,14 +2706,25 @@ mod tests {
 
         // Its copy had been removed already: the board lists none, and says so.
         let (demo, task) = reported();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), true).unwrap();
+        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::Nothing).unwrap();
         assert_eq!(state(&demo, &task), TaskState::Finished);
         assert!(demo.board.ledger().copy_of(task.id).unwrap().is_none());
         let told = read(&demo, &demo.chief);
         assert!(told[0].body.ends_with("T-1 is finished now. Its copy is removed."), "{}", told[0].body);
+        // Its folder gone and git not done with it: kept on the board, and said as that.
+        let (demo, task) = reported();
+        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::NoFolder).unwrap();
+        assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
+        let told = read(&demo, &demo.chief);
+        assert!(
+            told[0].body.ends_with("T-1 is finished now. Its copy's folder (/copies/demo/T-1) is gone, and git still keeps something for the copy. Letting it go is the person's to ask."),
+            "{}",
+            told[0].body
+        );
+        assert!(!told[0].body.contains("was kept at"), "{}", told[0].body);
         // A merge that was not made leaves the copy on the board, whatever is said of it.
         let (demo, task) = reported();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false), true).unwrap();
+        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false), CopyLeft::Nothing).unwrap();
         assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
 
         // Written down as accepted in the ordinary way, or sent back: nothing is left to

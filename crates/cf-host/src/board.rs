@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::{
-    text, Board, BoardError, Caller, GaveUp, Hold, Settled, Step, Telling, Trouble, Way,
+    text, Board, BoardError, Caller, CopyLeft, GaveUp, Hold, Settled, Step, Telling, Trouble, Way,
 };
 use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, Named, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
@@ -359,14 +359,24 @@ impl BoardRuntime {
         // made and nothing is at the copy's place, the copy went then. What git still
         // keeps of it is tidied as a removal does, and the board lists no copy. A folder
         // that is there is kept: nobody looked at what its terminal left.
-        let copy_gone = match (&in_branch, &project, ledger.copy_of(mark.task_id)) {
-            (Ok(true), Some(project), Ok(Some(copy))) if !Path::new(&copy.path).exists() => self
-                .worktrees(project)
-                .remove_copy(Path::new(&project.dir), &copy)
-                .is_ok_and(|removed| removed.copy_is_gone()),
-            _ => false,
+        let copy_left = match (&in_branch, &project, ledger.copy_of(mark.task_id)) {
+            (Ok(true), Some(project), Ok(Some(copy))) if !Path::new(&copy.path).exists() => {
+                let gone = self
+                    .worktrees(project)
+                    .remove_copy(Path::new(&project.dir), &copy)
+                    .is_ok_and(|removed| removed.copy_is_gone());
+                // A removal that was itself cut short: the folder went, and git keeps
+                // something for the copy still. Kept, and said as that.
+                if gone {
+                    CopyLeft::Nothing
+                } else {
+                    CopyLeft::NoFolder
+                }
+            }
+            (Ok(true), _, Ok(None)) => CopyLeft::Nothing,
+            _ => CopyLeft::ItsFolder,
         };
-        self.board.settle_accepting(mark, in_branch, copy_gone).ok()
+        self.board.settle_accepting(mark, in_branch, copy_left).ok()
     }
 
     /// A project as it is shown to `caller`, with whether it is paused.
@@ -1202,8 +1212,9 @@ impl BoardRuntime {
         let look = format!("cf4 task diff {label}");
         let changed = || {
             refused(format!(
-                "{label} has changed since you looked at it. Nothing was merged. Look again: \
-                 {look}. Accept merges what you were shown."
+                "{label} has changed since you looked at it, or the project it would go \
+                 into has. Nothing was merged. Look again: {look}. Accept merges what you \
+                 were shown."
             ))
         };
         let now = worktrees
