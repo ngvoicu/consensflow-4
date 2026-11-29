@@ -46,6 +46,10 @@ async fn main() -> ExitCode {
         cf4,
         env,
         harnesses: cf_harness::all(),
+        // Until it has been seen, with each real harness, that what is named as a seat's
+        // after a killed host is the agent's own commands and nothing a harness keeps for
+        // more than one seat, what is found is listed on the seat's line and not ended.
+        leftovers: cf_host::Leftovers::ListOnly,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
     // the panes' programs started, before it goes.

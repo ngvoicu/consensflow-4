@@ -70,6 +70,20 @@ pub struct BoardConfig {
     pub cf4: PathBuf,
     pub env: Env,
     pub harnesses: Vec<Arc<dyn Harness>>,
+    /// What is done about what a seat's earlier terminals left running.
+    pub leftovers: Leftovers,
+}
+
+/// What is done, just before a seat's terminal starts, about what its earlier terminals
+/// left running: the terminals of a host that was killed, most of all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Leftovers {
+    /// What is the seat's, by what was written down while its terminals lived, and works
+    /// in a task's copy is ended. Everything else is left alone and said.
+    #[default]
+    End,
+    /// Nothing is ended. What was found is said on the seat's line.
+    ListOnly,
 }
 
 /// What a read brought a seat: kept while its turn goes on, and given again if it asks
@@ -123,6 +137,9 @@ struct LivePane {
     /// reported after idle, done or nothing, and a question in the middle of it is the
     /// same turn.
     turn_began_ms: Option<u64>,
+    /// What was done, as this terminal was started, about what the seat's terminals before
+    /// it left running; said on the seat's line while this one runs.
+    left: Option<String>,
 }
 
 /// How often, and how long apart, a reply that was not there as a turn ended is looked for
@@ -177,6 +194,9 @@ struct SeatProgram {
 struct Identities {
     boot: String,
     me: u64,
+    /// A signal sent by number and version reaches that process and no other here: tried
+    /// on a child of the host's own. Without it nothing is ended, only listed.
+    signals: bool,
 }
 
 impl Identities {
@@ -189,7 +209,38 @@ impl Identities {
         Some(Self {
             boot: cf_process::identity::boot()?,
             me: cf_process::identity::of(std::process::id())?.unique,
+            signals: cf_process::identity::signals_work(),
         })
+    }
+}
+
+/// How long what a seat's earlier terminals left is given to end when asked, before it is
+/// ended without asking; how often it is looked for meanwhile; and how many looks after
+/// that before it is said to be still there.
+const LEFT_GRACE: Duration = Duration::from_secs(2);
+const LEFT_LOOK: Duration = Duration::from_millis(100);
+const LEFT_LAST_LOOKS: u32 = 20;
+
+/// A process as it is said to the person: what it was started as, cut short, and its
+/// number. Said only: nothing is anyone's, and nothing is ended, on a name.
+fn said_of(pid: u32, whole: bool) -> String {
+    let command = cf_process::tree::command_of(pid).unwrap_or_default();
+    let shown: String = if whole {
+        command.chars().take(60).collect()
+    } else {
+        // Of a process that is not known to be the seat's, the program's name and no more:
+        // what it was handed on its command line is its own.
+        command
+            .split_whitespace()
+            .next()
+            .and_then(|program| program.rsplit('/').next())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if shown.is_empty() {
+        format!("pid {pid}")
+    } else {
+        format!("{shown} (pid {pid})")
     }
 }
 
@@ -606,6 +657,183 @@ impl BoardRuntime {
         Some(cf_process::identity::theirs(&live, &seen, Some(identities.me)))
     }
 
+    /// Writes these down as a seat's, each once.
+    fn write_down(
+        &self,
+        seat_id: i64,
+        identities: &Identities,
+        theirs: &[cf_process::identity::Identity],
+    ) {
+        for one in theirs {
+            if one.unique != identities.me {
+                let _ = self.board.ledger().seat_process_seen(
+                    seat_id,
+                    &cf_ledger::SeenProcess {
+                        boot: identities.boot.clone(),
+                        pid: one.pid,
+                        unique: one.unique,
+                        version: one.version,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Sees to what a seat's earlier terminals left running, just before its next one is
+    /// started: the terminals of a host that was killed, most of all. Returns what there
+    /// is to say of it on the seat's line.
+    ///
+    /// The owner, 2026-11-29: "end a surviving process only when ownership is established,
+    /// leave unrelated processes alone, and surface uncertainty to the person."
+    ///
+    /// - **Whose:** by [`cf_process::identity::theirs`] and what was written down while
+    ///   the terminals lived. Not by a name, a folder, a command line or a number.
+    /// - **Ended:** what is the seat's **and** works in a folder under the task copies,
+    ///   which are the board's own. The seat's that works anywhere else (in the project
+    ///   itself, say) is left alone and said; so is whatever works in the seat's copy and
+    ///   is not known to be the seat's.
+    /// - **How:** each is asked by its number and version together, as the read that
+    ///   judged it gave them; the system reaches that very process or nobody. Everything
+    ///   named is written down before anything is asked, so that what was the seat's
+    ///   through a shell is still the seat's once the shell has gone. It is looked for
+    ///   again, read and judged afresh each time; what is still there after
+    ///   [`LEFT_GRACE`] is ended without asking; what is there after that is said.
+    /// - **Never** while a terminal of the seat's runs, and never the host.
+    ///
+    /// The seat is started whatever comes of this.
+    fn see_to_what_was_left(&self, seat_id: i64, copy: Option<&Path>) -> Option<String> {
+        use cf_process::identity::{self, Identity, Sent};
+        let identities = self.identities.as_ref()?;
+        let runs = self
+            .programs()
+            .known
+            .iter()
+            .filter(|known| known.seat_id == seat_id)
+            .filter_map(|known| known.identity)
+            .any(|its| identity::of(its.pid).is_some_and(|now| now.unique == its.unique));
+        if runs || self.seen_of(seat_id, identities).is_empty() {
+            return None;
+        }
+        let judge = || -> Option<Vec<Identity>> {
+            let live = identity::all()?;
+            Some(identity::theirs(
+                &live,
+                &self.seen_of(seat_id, identities),
+                Some(identities.me),
+            ))
+        };
+        let is_still = |its: &Identity| identity::of(its.pid).is_some_and(|now| now.unique == its.unique);
+        let ends = self.cfg.leftovers == Leftovers::End && identities.signals;
+
+        // By unique id: how each is said, and whether it works under the task copies, as
+        // read right after the read that judged it.
+        let mut said: HashMap<u64, String> = HashMap::new();
+        let mut under_copies: HashMap<u64, bool> = HashMap::new();
+        let (mut found, mut elsewhere): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+        let mut asked: HashSet<u64> = HashSet::new();
+        let began = Instant::now();
+        let mut last_looks = 0;
+        let still_there: Vec<u64> = loop {
+            let Some(named) = judge() else {
+                break Vec::new();
+            };
+            self.write_down(seat_id, identities, &named);
+            let new: Vec<&Identity> = named
+                .iter()
+                .filter(|its| !under_copies.contains_key(&its.unique))
+                .collect();
+            if !new.is_empty() {
+                let working = cf_process::tree::working_in(&self.cfg.copies_root);
+                for its in new {
+                    // The folder was read after the process: it is this process's only if
+                    // the number is still its own.
+                    let there = working.as_ref().is_some_and(|pids| pids.contains(&its.pid))
+                        && is_still(its);
+                    said.insert(its.unique, said_of(its.pid, true));
+                    under_copies.insert(its.unique, there);
+                    if there {
+                        found.push(its.unique);
+                    } else {
+                        elsewhere.push(its.unique);
+                    }
+                }
+            }
+            let to_end: Vec<Identity> = named
+                .into_iter()
+                .filter(|its| under_copies.get(&its.unique) == Some(&true))
+                .collect();
+            let past = began.elapsed() >= LEFT_GRACE;
+            if to_end.is_empty() || !ends || (past && last_looks >= LEFT_LAST_LOOKS) {
+                break to_end.iter().map(|its| its.unique).collect();
+            }
+            for its in &to_end {
+                if !asked.contains(&its.unique) {
+                    if identity::ask_to_end(its) == Sent::Delivered {
+                        asked.insert(its.unique);
+                    }
+                } else if past {
+                    let _ = identity::end_now(its);
+                }
+            }
+            if past {
+                last_looks += 1;
+            }
+            std::thread::sleep(LEFT_LOOK);
+        };
+
+        // Whatever works in the seat's copy now and is not the seat's by any of that.
+        let theirs_now: Vec<u32> = judge().unwrap_or_default().iter().map(|its| its.pid).collect();
+        let me = std::process::id();
+        let strangers: Vec<String> = copy
+            .and_then(cf_process::tree::working_in)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|pid| *pid != me && !theirs_now.contains(pid))
+            .map(|pid| said_of(pid, false))
+            .collect();
+
+        let name = |ids: &[u64]| -> String {
+            ids.iter()
+                .filter_map(|id| said.get(id).cloned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let ended: Vec<u64> = found.iter().copied().filter(|id| !still_there.contains(id)).collect();
+        let mut parts: Vec<String> = Vec::new();
+        if !ended.is_empty() {
+            parts.push(format!(
+                "its terminal before this one left running in a task's copy, and it was ended: {}",
+                name(&ended)
+            ));
+        }
+        if !still_there.is_empty() {
+            parts.push(if ends {
+                format!(
+                    "its terminal before this one left running in a task's copy, and it could not be ended: {}",
+                    name(&still_there)
+                )
+            } else {
+                format!(
+                    "its terminal before this one left running in a task's copy, and nothing is ended here, only listed: {}",
+                    name(&still_there)
+                )
+            });
+        }
+        if !elsewhere.is_empty() {
+            parts.push(format!(
+                "its terminal before this one left running outside the task copies, and it is left alone: {}",
+                name(&elsewhere)
+            ));
+        }
+        if !strangers.is_empty() {
+            parts.push(format!(
+                "working in its copy and not known to be its own, left alone: {}",
+                strangers.join(", ")
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
     /// Writes down the processes of these seats' terminals as the system tells them apart
     /// now: each that is theirs by what is already written down, and each in the session of
     /// a terminal's program that is still running. A host that comes after this one, should
@@ -620,7 +848,6 @@ impl BoardRuntime {
         let Some(live) = cf_process::identity::all() else {
             return;
         };
-        let ledger = self.board.ledger();
         for seat_id in seats {
             let seen = self.seen_of(*seat_id, identities);
             // With nothing written down for its program, nothing vouches for anything.
@@ -638,23 +865,14 @@ impl BoardRuntime {
             for leader in &leaders {
                 theirs.extend(cf_process::identity::in_session_of(leader));
             }
-            for one in theirs {
-                let row = cf_process::identity::Seen {
+            // Those the store does not hold yet.
+            theirs.retain(|one| {
+                !seen.contains(&cf_process::identity::Seen {
                     unique: one.unique,
                     version: one.version,
-                };
-                if one.unique != identities.me && !seen.contains(&row) {
-                    let _ = ledger.seat_process_seen(
-                        *seat_id,
-                        &cf_ledger::SeenProcess {
-                            boot: identities.boot.clone(),
-                            pid: one.pid,
-                            unique: one.unique,
-                            version: one.version,
-                        },
-                    );
-                }
-            }
+                })
+            });
+            self.write_down(*seat_id, identities, &theirs);
         }
     }
 
@@ -2167,6 +2385,9 @@ impl BoardRuntime {
         config.env = spec.env;
         // The program is written down as a seat's in the same moment it is started: nobody
         // who asks whose a caller is gets an answer while it is half done.
+        // What the seat's earlier terminals left running is seen to first: see
+        // [`BoardRuntime::see_to_what_was_left`]. The seat is started whatever comes of it.
+        let left = self.see_to_what_was_left(seat.id, place.in_copy.then_some(cwd.as_path()));
         // What was written down of the seat's earlier terminals is forgotten when nothing
         // of theirs is running; while something is, it stays, and this terminal's is added.
         if self.running_of(seat.id).is_some_and(|running| running.is_empty()) {
@@ -2235,6 +2456,7 @@ impl BoardRuntime {
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),
                 turn_began_ms: None,
+                left,
             },
             pane,
         ))
@@ -2657,12 +2879,22 @@ impl BoardRuntime {
             held,
             stopped: seat.stopped,
             started_on: started_on.filter(|_| running),
-            // Of the terminal that runs now.
+            // Of the terminal that runs now: how it came to be on the conversation it is
+            // on, and what was done about what the terminals before it left running.
             note: self
                 .slots()
                 .get(&seat.id)
-                .and_then(|slot| slot.note.clone())
-                .filter(|_| running),
+                .map(|slot| {
+                    let said: Vec<String> = [
+                        slot.note.clone(),
+                        slot.live.as_ref().and_then(|live| live.left.clone()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    said.join("; ")
+                })
+                .filter(|said| running && !said.is_empty()),
         })
     }
 

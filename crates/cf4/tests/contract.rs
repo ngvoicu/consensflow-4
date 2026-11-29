@@ -334,6 +334,7 @@ fn board_config(root: &Path, harnesses: Vec<Arc<dyn Harness>>, env: Env) -> Boar
         cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
         env,
         harnesses,
+        leftovers: cf_host::Leftovers::End,
     }
 }
 
@@ -376,8 +377,12 @@ fn the_host_as_a_process_of_its_own() {
         ),
         None => (Arc::new(Scripted::from_words(&words)), scene_env(&root)),
     };
-    let server =
-        HostServer::new(root.join("host.sock")).with_board(board_config(&root, vec![harness], seats_env));
+    let mut config = board_config(&root, vec![harness], seats_env);
+    // A test can have a host that only lists what a killed host's terminals left.
+    if env.text("CF4_TEST_LEFTOVERS") == Some("list") {
+        config.leftovers = cf_host::Leftovers::ListOnly;
+    }
+    let server = HostServer::new(root.join("host.sock")).with_board(config);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -404,6 +409,13 @@ impl Host {
     /// Claude Code session would hand that session's mark to its seats, and Claude Code
     /// saves no conversation then: the mark is left out, as it is for the app's own host.
     fn apart_as(root: &Path, words: &str) -> Self {
+        Self::apart_with(root, words, false)
+    }
+
+    /// As [`Host::apart_as`]; with `only_lists`, a host that ends nothing of what a killed
+    /// host's terminals left and says what it found. Said to that host alone, in its own
+    /// environment: the hosts of other tests are started at the same time.
+    fn apart_with(root: &Path, words: &str, only_lists: bool) -> Self {
         let socket = root.join("host.sock");
         let started = Program::new("/bin/sh")
             .args([
@@ -415,6 +427,7 @@ impl Host {
             .args([std::env::current_exe().unwrap(), root.join("host.log")])
             .env("CF4_TEST_HOST_ROOT", root)
             .env("CF4_TEST_HOST_HARNESS", words)
+            .env("CF4_TEST_LEFTOVERS", if only_lists { "list" } else { "end" })
             .output()
             .unwrap();
         let pid: u32 = String::from_utf8_lossy(&started.stdout)
@@ -608,6 +621,13 @@ impl Scene {
     fn open_again_as(&mut self, words: &str) {
         assert!(self.host.apart.is_none() && self.host.here.is_none(), "the host is still there");
         self.host = Host::apart_as(&self.root, words);
+    }
+
+    /// As [`Scene::open_again`], with a host that only lists what the killed one's
+    /// terminals left.
+    fn open_again_only_listing(&mut self, harness: &Scripted) {
+        assert!(self.host.apart.is_none() && self.host.here.is_none(), "the host is still there");
+        self.host = Host::apart_with(&self.root, &harness.words(), true);
     }
 
     fn on(host: impl FnOnce(&Path) -> Host) -> Self {
@@ -4640,13 +4660,7 @@ fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_str
     // Someone else's process, working in the very folder the task's copy is: the person's
     // own, say, started from a terminal of theirs.
     let copy = scene.root.join("copies").join("demo").join("T-1");
-    let started = Program::new("/bin/sh")
-        .args(["-c", "cd \"$0\"; perl -e 'sleep 600' \"$1\" < /dev/null > /dev/null 2>&1 & echo $!"])
-        .args([copy.as_os_str(), scene.out.join("a-stranger").as_os_str()])
-        .output()
-        .unwrap();
-    std::fs::write(&strange, &started.stdout).unwrap();
-    let stranger = number_in(&strange).expect("the stranger's number");
+    let stranger = a_stranger_working_in(&copy, &strange, &scene.out.join("a-stranger"));
     assert!(is_running(standin) && is_running(command) && is_running(stranger));
 
     // Written down while the host lives: at each report of the harness, and four times a
@@ -4654,14 +4668,8 @@ fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_str
     // (the shell is the stand-in's child); once the command itself is in the store, it is
     // the seat's with the shell gone. That is what is waited for: the stand-in's shell
     // ends with the terminal, as a real harness's does not always.
-    let its_number_is_written_down = |scene: &Scene| {
-        let store = store_of(scene);
-        let project = store.projects().unwrap().remove(0);
-        let seat = store.seat_by_name(project.id, "w1").unwrap().unwrap();
-        store.seat_processes(seat.id).unwrap().iter().any(|row| row.pid == command)
-    };
     assert!(running_and_written_down_as(&scene, "w1").contains(&command), "by its shell, at once");
-    wait(10, "the command to be written down as w1's", || its_number_is_written_down(&scene));
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
     let while_it_lived = running_and_written_down_as(&scene, "w1");
     assert!(while_it_lived.contains(&standin), "{while_it_lived:?}");
     assert!(!while_it_lived.contains(&stranger), "{while_it_lived:?}");
@@ -4680,6 +4688,201 @@ fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_str
     scene.open_again(&STAND_IN);
     assert_eq!(running_and_written_down_as(&scene, "w1"), [command]);
     assert!(is_running(command) && is_running(stranger));
+}
+
+/// Whether the store holds a process of this number as one of a seat's terminals'.
+#[cfg(target_os = "macos")]
+fn is_written_down_as(scene: &Scene, seat: &str, pid: u32) -> bool {
+    let store = store_of(scene);
+    let project = store.projects().unwrap().remove(0);
+    let seat = store.seat_by_name(project.id, seat).unwrap().unwrap();
+    store.seat_processes(seat.id).unwrap().iter().any(|row| row.pid == pid)
+}
+
+/// Someone else's process, working in `folder`: the person's own, say, started from a
+/// terminal of theirs. Its number is written into `at`.
+#[cfg(target_os = "macos")]
+fn a_stranger_working_in(folder: &Path, at: &Path, mark: &Path) -> u32 {
+    let started = Program::new("/bin/sh")
+        .args(["-c", "cd \"$0\"; perl -e 'sleep 600' \"$1\" < /dev/null > /dev/null 2>&1 & echo $!"])
+        .args([folder.as_os_str(), mark.as_os_str()])
+        .output()
+        .unwrap();
+    std::fs::write(at, &started.stdout).unwrap();
+    number_in(at).expect("the stranger's number")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_resume_ends_what_the_killed_hosts_terminal_left_in_its_copy_and_leaves_a_stranger_there() {
+    // The owner, 2026-11-29: "kill the host while a worker command is running, reopen,
+    // press Resume, and show that the worker continues the same task in the same
+    // conversation, its old command is gone, and an unrelated process in the same folder
+    // is still running."
+    let mut scene = Scene::apart();
+    let (own, left, strange) =
+        (scene.out.join("standin.pid"), scene.out.join("left.pid"), scene.out.join("stranger.pid"));
+    let _ends = EndsItsOwn {
+        files: vec![left.clone(), strange.clone()],
+        mark: scene.out.to_string_lossy().into_owned(),
+    };
+    let w1_read = scene.o("w1-read.txt");
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $$ > {}; {}",
+                own.display(),
+                a_command_in_a_session_of_its_own(&left.to_string_lossy())
+            ),
+            &format!("cf4 inbox > {w1_read}; echo hi > hello.txt; cf4 task finish 'done after coming back'"),
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the agent's command to run", || number_in(&left).is_some());
+    let (standin, command) = (number_in(&own).unwrap(), number_in(&left).unwrap());
+    let copy = scene.root.join("copies").join("demo").join("T-1");
+    let stranger = a_stranger_working_in(&copy, &strange, &scene.out.join("a-stranger"));
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+
+    scene.kill_host();
+    wait(10, "the stand-in to end with its terminal", || !is_running(standin));
+    assert!(is_running(command) && is_running(stranger));
+
+    // Opened again: paused, and nothing is ended by opening.
+    scene.open_again(&STAND_IN);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(is_running(command) && is_running(stranger));
+
+    // Resume: the old command is gone before the worker's terminal is back; the stranger
+    // in the same folder runs on; and the worker goes on with the same task.
+    let resumed = scene.cf4(&["project", "resume"]);
+    assert!(resumed.contains("w1"), "{resumed}");
+    wait(20, "the old command to be ended", || !is_running(command));
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
+    assert!(is_running(stranger), "the stranger was ended");
+    // In the same conversation: started on a name, and taken up on that same name.
+    let started = std::fs::read_to_string(scene.root.join("w1.steps.conversations")).unwrap();
+    let lines: Vec<&str> = started.lines().collect();
+    assert_eq!(lines.len(), 2, "{started}");
+    let (first, again) = (lines[0].strip_prefix("new ").unwrap(), lines[1].strip_prefix("taken up ").unwrap());
+    assert!(!first.is_empty() && first == again, "{started}");
+
+    // And w1's line says what was ended and what was left alone, each by its number.
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(
+        said.contains("left running in a task's copy, and it was ended") && said.contains(&format!("(pid {command})")),
+        "{said}"
+    );
+    assert!(
+        said.contains("not known to be its own, left alone") && said.contains(&format!("perl (pid {stranger})")),
+        "{said}"
+    );
+    // Of the stranger, the program's name and no more of its command line.
+    assert!(!said.contains("a-stranger"), "{said}");
+    assert!(scene.cf4(&["board"]).contains(&format!("(pid {command})")));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn what_a_left_shell_started_after_the_host_was_killed_is_ended_with_it_though_it_will_not_be_asked() {
+    // A shell the worker's agent ran in a session of its own; it starts a command only
+    // after the host is gone, so no host ever saw that command, and the command takes no
+    // asking (it ignores TERM). At Resume the shell ends when asked, and the command would
+    // then be nobody's: it is written down, as the seat's through its shell, before
+    // anything is asked, and is ended without asking a moment later.
+    let mut scene = Scene::apart();
+    let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
+    let (shell_at, go) = (scene.out.join("left.pid.shell"), scene.out.join("left.pid.go"));
+    let _ends = EndsItsOwn {
+        files: vec![left.clone(), shell_at.clone()],
+        mark: scene.out.to_string_lossy().into_owned(),
+    };
+    let script = scene.out.join("stubborn.sh");
+    std::fs::write(
+        &script,
+        "echo $$ > \"$1.shell\"\n\
+         while [ ! -e \"$1.go\" ]; do sleep 0.1; done\n\
+         perl -e '$SIG{TERM}=\"IGNORE\"; open(F,\">\",$ARGV[0]); print F $$; close F; sleep 600' \"$1\"\n\
+         :\n",
+    )
+    .unwrap();
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $$ > {}; perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh {} {}",
+                own.display(),
+                script.display(),
+                left.display()
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the agent's shell to run", || number_in(&shell_at).is_some());
+    let (standin, shell) = (number_in(&own).unwrap(), number_in(&shell_at).unwrap());
+    wait(10, "the shell to be written down as w1's", || is_written_down_as(&scene, "w1", shell));
+
+    scene.kill_host();
+    wait(10, "the stand-in to end with its terminal", || !is_running(standin));
+    // Only now does the shell start its command: no host is there to see it.
+    std::fs::write(&go, "").unwrap();
+    wait(10, "the command to run", || number_in(&left).is_some());
+    let command = number_in(&left).unwrap();
+    assert!(is_running(shell) && is_running(command));
+    assert!(!is_written_down_as(&scene, "w1", command));
+
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "the shell and its command to be ended", || !is_running(shell) && !is_running(command));
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(said.contains("and it was ended"), "{said}");
+    assert!(said.contains(&format!("(pid {shell})")) && said.contains(&format!("(pid {command})")), "{said}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_host_that_only_lists_ends_nothing_and_says_what_it_found() {
+    let mut scene = Scene::apart();
+    let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.out.to_string_lossy().into_owned() };
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $$ > {}; {}",
+                own.display(),
+                a_command_in_a_session_of_its_own(&left.to_string_lossy())
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the agent's command to run", || number_in(&left).is_some());
+    let (standin, command) = (number_in(&own).unwrap(), number_in(&left).unwrap());
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    scene.kill_host();
+    wait(10, "the stand-in to end with its terminal", || !is_running(standin));
+
+    // The host that comes after it only lists.
+    scene.open_again_only_listing(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(is_running(command), "a host that only lists ended it");
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(
+        said.contains("nothing is ended here, only listed") && said.contains(&format!("(pid {command})")),
+        "{said}"
+    );
 }
 
 const STAND_IN: Scripted = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };

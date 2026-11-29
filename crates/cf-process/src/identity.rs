@@ -17,8 +17,13 @@
 //!
 //! So a process is known to have come from a terminal's program when it names, as its
 //! starter or its forker, an identity that was written down while that program lived:
-//! [`theirs`] is that rule, the one place it is written. This module only reads. It ends
-//! nothing.
+//! [`theirs`] is that rule, the one place it is written.
+//!
+//! A process is asked to end, or ended, by its number **and** its version together
+//! ([`ask_to_end`], [`end_now`]): the system delivers the signal only while both are that
+//! process's own. A number that has passed to another process, or a process that has
+//! since started another program, is not reached: whoever signals reads again and judges
+//! again. Nothing here chooses whom to signal.
 //!
 //! Read with `proc_pidinfo` and its flavor 17 (`PROC_PIDUNIQIDENTIFIERINFO`), which the
 //! system's headers keep private; its layout is from Apple's published kernel source, and
@@ -72,7 +77,109 @@ mod sys {
         /// The number of every process, written into `buffer`; how many there are, when
         /// asked with no buffer. (`libproc.h`, public.)
         pub fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+
+        /// Sends a signal to the process a token names: its number in the sixth of the
+        /// token's eight words, its version in the eighth. Nought when it was sent, else
+        /// the system's error number (`ESRCH`, 3: no process has that number and version).
+        /// (`libproc.h`, public.)
+        pub fn proc_signal_with_audittoken(audittoken: *mut [u32; 8], sig: c_int) -> c_int;
     }
+
+    pub const ESRCH: c_int = 3;
+    pub const SIGKILL: c_int = 9;
+    pub const SIGTERM: c_int = 15;
+}
+
+/// How a signal sent to one process, by its number and version, went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// The system delivered it to that very process.
+    Delivered,
+    /// No process has that number and version now: it has ended, or has started another
+    /// program since it was read, or the number is another process's.
+    NotThere,
+    /// The system refused, or this system has no such sending.
+    Refused,
+}
+
+#[cfg(target_os = "macos")]
+fn send(its: &Identity, signal: std::ffi::c_int) -> Sent {
+    // Never the system's first processes, and never this program.
+    if its.pid <= 1 || its.pid == std::process::id() {
+        return Sent::Refused;
+    }
+    let mut token: [u32; 8] = [0, 0, 0, 0, 0, its.pid, 0, its.version];
+    // SAFETY: the token is eight words of this function's own, alive for the call; the
+    // system only reads it.
+    match unsafe { sys::proc_signal_with_audittoken(&raw mut token, signal) } {
+        0 => Sent::Delivered,
+        sys::ESRCH => Sent::NotThere,
+        _ => Sent::Refused,
+    }
+}
+
+/// Asks the process with this number and version to end (`TERM`).
+#[cfg(target_os = "macos")]
+pub fn ask_to_end(its: &Identity) -> Sent {
+    send(its, sys::SIGTERM)
+}
+
+/// Ends the process with this number and version without asking (`KILL`).
+#[cfg(target_os = "macos")]
+pub fn end_now(its: &Identity) -> Sent {
+    send(its, sys::SIGKILL)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ask_to_end(_its: &Identity) -> Sent {
+    Sent::Refused
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn end_now(_its: &Identity) -> Sent {
+    Sent::Refused
+}
+
+/// Whether the sending can be trusted here: tried on a child of this program's own. With
+/// another version than its own the child must not be reached; with its own it must end.
+#[cfg(target_os = "macos")]
+pub fn signals_work() -> bool {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a child of this program's own, to try the sending on"
+    )]
+    let child = crate::while_starting(|| {
+        std::process::Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let works = of(child.id()).is_some_and(|its| {
+        let another = Identity {
+            version: its.version.wrapping_add(1),
+            ..its
+        };
+        let spared = ask_to_end(&another) == Sent::NotThere
+            && matches!(child.try_wait(), Ok(None))
+            && of(its.pid).is_some_and(|now| now.unique == its.unique);
+        spared && ask_to_end(&its) == Sent::Delivered
+    });
+    if !works {
+        let _ = child.kill();
+    }
+    // Ended by the signal it was sent, and by nothing else.
+    let ended = child.wait();
+    works && ended.is_ok_and(|status| !status.success())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn signals_work() -> bool {
+    false
 }
 
 /// The identity of the process with this number now; `None` when there is none, when it is
@@ -406,6 +513,41 @@ mod tests {
         assert!(theirs(&all, &by_starter, None).contains(&me));
         assert!(!theirs(&all, &[Seen { unique: u64::MAX - 1, version: 0 }], None).contains(&me));
         assert!(!theirs(&all, &by_starter, Some(me.unique)).contains(&me));
+    }
+
+    #[test]
+    fn a_signal_reaches_a_process_only_by_its_own_number_and_version() {
+        assert!(signals_work());
+        // A process that has started another program since it was read is not reached by
+        // what was read: whoever signals reads again.
+        let file = std::env::temp_dir().join(format!("cf4-identity-signal-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let script = format!("echo $$ > {}; sleep 0.4; exec /bin/sleep 20", file.display());
+        let run = std::thread::spawn(move || crate::Program::new("/bin/sh").args(["-c", &script]).output());
+        let number = || -> Option<u32> { std::fs::read_to_string(&file).ok()?.trim().parse().ok() };
+        let mut as_shell = None;
+        for _ in 0..200 {
+            as_shell = number().and_then(of);
+            if as_shell.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let as_shell = as_shell.expect("the shell was not read");
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        assert_eq!(ask_to_end(&as_shell), Sent::NotThere);
+        let as_sleep = of(as_shell.pid).expect("it runs on, as another program");
+        assert_eq!(as_sleep.unique, as_shell.unique);
+        assert_eq!(end_now(&as_sleep), Sent::Delivered);
+        let done = run.join().unwrap().unwrap();
+        assert!(!done.success(), "it was not ended");
+        // Gone: nothing has its unique id now, and a signal by what was read reaches nobody.
+        assert_ne!(of(as_sleep.pid).map(|now| now.unique), Some(as_sleep.unique));
+        assert_eq!(end_now(&as_sleep), Sent::NotThere);
+        // Never this program, never the system's first process.
+        assert_eq!(ask_to_end(&of(std::process::id()).unwrap()), Sent::Refused);
+        assert_eq!(ask_to_end(&one(1, 1, 0, 1, 0)), Sent::Refused);
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

@@ -462,6 +462,26 @@ fn signal(name: &str, all: &[Listed], chosen: &[Listed], me: u32) {
     let _ = Program::new("kill").arg(format!("-{name}")).args(pids).output();
 }
 
+/// What a process was started as, for whoever is told of it: its command line, on one
+/// line. Shown and never gone by: nothing is anyone's, and nothing is ended, on a name.
+#[cfg(unix)]
+pub fn command_of(pid: u32) -> Option<String> {
+    let done = Program::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&done.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!line.is_empty()).then_some(line)
+}
+
+#[cfg(not(unix))]
+pub fn command_of(_pid: u32) -> Option<String> {
+    None
+}
+
 /// The processes whose working folder is `dir` or inside it, this program left out. `None`
 /// when that cannot be told. This asks nothing about who started them: it is for whoever is
 /// about to remove the folder, as a look of its own beside everything known about trees.
