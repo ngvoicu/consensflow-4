@@ -264,6 +264,11 @@ impl Host {
     }
 
     fn start_with(root: &Path, harness: Arc<dyn Harness>, env: Env) -> Self {
+        Self::start_all(root, vec![harness], env)
+    }
+
+    /// A host that knows several harnesses: a real one beside the stand-in, say.
+    fn start_all(root: &Path, harnesses: Vec<Arc<dyn Harness>>, env: Env) -> Self {
         let socket = root.join("host.sock");
         let server = HostServer::new(&socket).with_board(BoardConfig {
             ledger_path: root.join("board.sqlite3"),
@@ -271,7 +276,7 @@ impl Host {
             launches_root: root.join("launches"),
             cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
             env,
-            harnesses: vec![harness],
+            harnesses,
         });
         let shutdown = server.shutdown_handle();
         let thread = std::thread::spawn(move || {
@@ -1775,6 +1780,157 @@ fn live_queue_muse() {
 fn live_queue_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
     live_chief_brought_one_at_a_time_in(
+        None,
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &["--dangerously-skip-permissions"],
+        &|project| {
+            vec![
+                "--settings".to_owned(),
+                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+            ]
+        },
+    );
+}
+
+/// A real Chief accepts a worker's result: it is brought the result, looks at what was
+/// changed, and merges it. Accept merges what was shown, so a Chief that did not look, or
+/// could not find how to accept what it looked at, would leave the task waiting.
+///
+/// The worker is the stand-in: what is tried here is the Chief.
+fn live_chief_accepts_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    trust: &dyn Fn(&Path) -> Vec<String>,
+) {
+    let id = harness.id();
+    let stand_in: Arc<dyn Harness> = Arc::new(Scripted {
+        door: Door::TypedLine,
+        start: Start::Normal,
+        briefed: true,
+        says: Says::Nothing,
+    });
+    let scene = Scene::make(repo, |root| Host::start_all(root, vec![harness, stand_in], Env::from_process()));
+    let trusted = trust(&scene.project);
+    let mut add = vec!["seat", "add", "chief", "--role", "chief", "--harness", id];
+    if let Some(model) = model {
+        add.extend(["--model", model]);
+    }
+    add.push("--");
+    add.extend(own);
+    add.extend(trusted.iter().map(String::as_str));
+    scene.cf4(&add);
+    // What a person would write, and no more: nothing here says how to accept.
+    scene.cf4(&[
+        "say",
+        "chief",
+        "A worker, w1, is about to report task T-1: it is to write the single word hi into a new file, \
+         hello.txt. When its result is brought to you, look at what it changed, and accept it if \
+         that is what it did. Do nothing else, and then end your turn.",
+    ]);
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi'"],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write the single word hi into hello.txt.", "--to", "w1"]);
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(300);
+    while scene.task_state("T-1") != Some(TaskState::Finished) {
+        assert!(
+            Instant::now() < deadline,
+            "{id}: the Chief did not accept T-1\n{}\n{:?}",
+            scene.cf4(&["board"]),
+            scene.cf4_raw(&["screen", "chief"])
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n", "{id}");
+    let (_, screen, _) = scene.cf4_raw(&["screen", "chief"]);
+    let _ = writeln!(
+        std::io::stdout(),
+        "{id}: the Chief accepted T-1 after {} s; its screen shows the work named with --shown: {}; \
+         shows a refusal for not having looked: {}",
+        began.elapsed().as_secs(),
+        screen.contains("--shown"),
+        screen.contains("were not shown to you yet")
+    );
+    record_pane(&scene, &format!("{id}-accept"));
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_accept_claude() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_chief_accepts_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+        &|_| Vec::new(),
+    );
+}
+
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_accept_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_chief_accepts_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], &|_| Vec::new());
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_accept_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    live_chief_accepts_in(
+        None,
+        Arc::new(cf_harness::Codex),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+        &|project| {
+            vec![
+                "-c".to_owned(),
+                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
+            ]
+        },
+    );
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_accept_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_chief_accepts_in(
+        None,
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &["--permission-mode", "dangerous"],
+        &|_| vec!["--respect-workspace-trust".to_owned(), "false".to_owned()],
+    );
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_accept_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_chief_accepts_in(
+        None,
+        Arc::new(cf_harness::Muse),
+        model.as_deref(),
+        &["--approval-mode", "never"],
+        &|_| vec!["--trust-workspace".to_owned()],
+    );
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_accept_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    live_chief_accepts_in(
         None,
         Arc::new(cf_harness::Agy),
         Some(&model),
