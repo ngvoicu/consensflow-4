@@ -186,10 +186,7 @@ struct SeatSlot {
     told_kind: Option<GaveUp>,
     /// The newest message that was seen to wait for this seat: one after it is news.
     newest_seen: Option<i64>,
-    /// Somebody was told so of this seat while it held no work under way, and it has not
-    /// read since: when it reads, they are told that as well. (Of a worker with work under
-    /// way, the board keeps this with the task.)
-    owed_a_word_when_it_reads: bool,
+
 }
 
 pub struct BoardRuntime {
@@ -828,16 +825,15 @@ impl BoardRuntime {
                 }
                 // An agent whose harness could not be handed its place at launch reads it
                 // with the first inbox of its pane.
-                let mut read_after_all = false;
                 let brief = match caller {
                     Caller::Seat(seat) => self
                         .slots()
                         .get_mut(&seat.id)
                         .and_then(|slot| {
-                            // It read: whatever was said of it not being reached is over,
-                            // and whoever was told is told that as well.
+                            // It read: whatever was said of it not being reached is over.
+                            // (Whoever was told hears of it from the board, when the
+                            // message that had not arrived is the one read.)
                             slot.told_unread = false;
-                            read_after_all = std::mem::take(&mut slot.owed_a_word_when_it_reads);
                             slot.live.as_mut()
                         })
                         .and_then(|live| {
@@ -850,11 +846,6 @@ impl BoardRuntime {
                         }),
                     Caller::Person => None,
                 };
-                if let (true, Caller::Seat(seat)) = (read_after_all, caller) {
-                    // Somebody was told this seat was not reached while it held no work
-                    // under way, and it has read now: they are told that as well.
-                    board.seat_read_after_all(seat.id)?;
-                }
                 // A pane that was not there when its seat's task was read is told the task
                 // as it stands, once, beside what it reads now: a harness started again
                 // remembers nothing of it.
@@ -1094,27 +1085,21 @@ impl BoardRuntime {
         self.board.next_unread(seat_id).ok().flatten()
     }
 
-    /// Looks whether something more was written to a seat since the last pass. That is a
-    /// new reason to tell it of what it is to be brought next. And where it was told and
-    /// did not read, a line from whoever leads it is a new try: if that comes to nothing
-    /// too, it is said again. What others write behind it (a worker's result that waits
-    /// at a Chief that does not read) is not: one note, however many wait.
+    /// Looks whether whoever leads a seat wrote to it since the last pass: the person, or the
+    /// Chief to a worker. That is a new try at a seat that was told and did not read: it is
+    /// told again of what waits at its head, and if that comes to nothing too, it is said
+    /// again. What others write behind an unread message is not a new try: a Chief that
+    /// does not read is not typed to again for each result that arrives, at a turn each,
+    /// and the person is told of it once, however many wait.
     fn more_may_have_arrived(&self, seat_id: i64) {
         let newest = self.newest_unread(seat_id);
-        let arrived = {
+        {
             let mut slots = self.slots();
             let slot = slots.entry(seat_id).or_default();
             if newest <= slot.newest_seen {
                 return;
             }
             slot.newest_seen = newest;
-            if let Some(live) = slot.live.as_mut() {
-                live.telling.more_arrived();
-            }
-            slot.told_kind == Some(GaveUp::NotRead)
-        };
-        if !arrived {
-            return;
         }
         let ledger = self.board.ledger();
         let from_who_leads_it = newest
@@ -1128,8 +1113,14 @@ impl BoardRuntime {
                     .is_some_and(|writer| writer.role == SeatRole::Chief),
                 cf_ledger::Party::Board => false,
             });
-        if from_who_leads_it {
-            if let Some(slot) = self.slots().get_mut(&seat_id) {
+        if !from_who_leads_it {
+            return;
+        }
+        if let Some(slot) = self.slots().get_mut(&seat_id) {
+            if let Some(live) = slot.live.as_mut() {
+                live.telling.more_arrived();
+            }
+            if slot.told_kind == Some(GaveUp::NotRead) {
                 slot.told_unread = false;
             }
         }
@@ -1189,7 +1180,16 @@ impl BoardRuntime {
                 None => None,
             };
             match gave_up {
-                None => None,
+                // A terminal that was stuck and is no longer (the person had a hand in it,
+                // or its harness got going): that spell is over, and if it sticks again
+                // that is said again.
+                None => {
+                    if slot.told_kind == Some(GaveUp::Stuck) {
+                        slot.told_unread = false;
+                        slot.told_kind = None;
+                    }
+                    None
+                }
                 // Said once for each such spell, however much more is written to it
                 // meanwhile: a line that changes nothing brings no second note, and what
                 // waits behind an unread message does not bring one each. A spell ends
@@ -1211,11 +1211,7 @@ impl BoardRuntime {
                 .tell_of(seat_id, &Trouble::NotReached { why: &why, gave_up })
         } else {
             // The Chief, or a worker that holds no work under way.
-            let written = self.board.tell_of_seat(seat_id, &why, gave_up);
-            if let (Ok(true), Some(slot)) = (&written, self.slots().get_mut(&seat_id)) {
-                slot.owed_a_word_when_it_reads = true;
-            }
-            written
+            self.board.tell_of_seat(seat_id, &why, gave_up)
         };
         if let Ok(true) = written {
             self.announce(seat_id);

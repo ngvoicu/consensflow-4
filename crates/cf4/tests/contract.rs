@@ -3237,6 +3237,17 @@ fn a_chief_that_does_not_read_is_told_of_once_however_many_results_wait() {
     assert_eq!(seat_shown(&scene, "chief").unread, 4);
     let written = scene.cf4(&["inbox"]);
     assert_eq!(written.matches("has not read").count(), 0, "{written}");
+    // And its terminal was not typed into again for each of them: told, and once more,
+    // of what the person wrote; a result that arrives behind that is no new try. (Two
+    // more lines for each would be six turns of a Chief that does not read.)
+    let turns = std::fs::read_to_string(scene.root.join("chief.steps.how")).unwrap_or_default();
+    assert_eq!(turns.lines().count(), 2, "{turns:?}");
+
+    // The person writes to it: a new try. It is told again, and once more.
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    wait(30, "the Chief to be told again", || {
+        std::fs::read_to_string(scene.root.join("chief.steps.how")).unwrap_or_default().lines().count() == 4
+    });
 }
 
 #[test]

@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -21,7 +21,16 @@ const UPGRADES: &[(i64, &str)] = &[
     (5, PROJECT_DESCRIPTION),
     (6, TASK_TOLD),
     (7, TASK_SAID),
+    (8, MESSAGE_SAID_UNREACHED),
 ];
+
+/// Whether somebody was told that this message did not get to its seat. When it is read
+/// after all, they are told that as well: of this message, and of no other. A seat is
+/// brought one message at a time, and the one it reads next need not be the one that did
+/// not arrive.
+const MESSAGE_SAID_UNREACHED: &str = "
+ALTER TABLE messages ADD COLUMN said_unreached INTEGER NOT NULL DEFAULT 0;
+";
 
 /// What a worker said as its turn ended with its task unfinished and nothing reported, as
 /// its harness handed it over: kept until whoever decides on the task is told, so that
@@ -33,12 +42,10 @@ ALTER TABLE tasks ADD COLUMN said TEXT;
 /// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
 /// not getting on. Told once for each such time: the mark is kept here, where a terminal or
 /// a host started again finds it.
-/// In `tasks.told`: nobody was told (0); told that its worker is not getting on (1); told
-/// that what was written to its worker did not get to it (2); told so in a round that is
-/// over, and the worker has not read since (3): nobody need be told again of that round,
-/// and whoever was told still hears of it when the worker reads.
-const TOLD_UNREACHED: i64 = 2;
-const WAS_TOLD_UNREACHED: i64 = 3;
+/// In `tasks.told`: nobody was told of this round (0), or somebody was (1). A store that an
+/// earlier build wrote may hold 2 (told that it was not reached: told) or 3 (told so in a
+/// round that is over: not told); which message was not reached is kept with the message.
+const TOLD_AS_NOT_REACHED: i64 = 2;
 
 const TASK_TOLD: &str = "
 ALTER TABLE tasks ADD COLUMN told INTEGER NOT NULL DEFAULT 0;
@@ -131,7 +138,8 @@ CREATE TABLE messages (
     body          TEXT NOT NULL,
     reply_to      INTEGER REFERENCES messages(id),
     created_at_ms INTEGER NOT NULL,
-    read_at_ms    INTEGER
+    read_at_ms    INTEGER,
+    said_unreached INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
 CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
@@ -205,10 +213,6 @@ pub struct Task {
     /// getting on: silent after its reminder, not reached by what was written to it, or
     /// its terminal ended.
     pub told: bool,
-    /// Whether they were told that what was written to its worker did not get to it, in
-    /// this round or one before, and the worker has not read since: when it reads after
-    /// all, they are told that as well.
-    pub unreached: bool,
     /// What its worker said as its turn ended with nothing reported, where its harness
     /// hands that over; none once the worker has reported, asked, or been written to.
     pub said: Option<String>,
@@ -235,6 +239,8 @@ pub struct Message {
     pub created_at_ms: u64,
     /// When its seat read it: the receipt.
     pub read_at_ms: Option<u64>,
+    /// Whether somebody was told that it did not get to its seat.
+    pub said_unreached: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -369,7 +375,7 @@ const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str = "id, project_id, title, brief, state, assignee, result, nudged, told, said";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
-                            reply_to, created_at_ms, read_at_ms";
+                            reply_to, created_at_ms, read_at_ms, said_unreached";
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
@@ -421,8 +427,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         assignee,
         result,
         nudged: nudged != 0,
-        told: told == 1 || told == TOLD_UNREACHED,
-        unreached: told == TOLD_UNREACHED || told == WAS_TOLD_UNREACHED,
+        told: told == 1 || told == TOLD_AS_NOT_REACHED,
         said,
     }))
 }
@@ -434,6 +439,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let kind: String = row.get(6)?;
     let created: i64 = row.get(9)?;
     let read: Option<i64> = row.get(10)?;
+    let said_unreached: i64 = row.get(11)?;
     let (id, project_id, task_id, body, reply_to) =
         (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_seat, from_board != 0) {
@@ -452,6 +458,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
         reply_to,
         created_at_ms: from_ms(created),
         read_at_ms: read.map(from_ms),
+        said_unreached: said_unreached != 0,
     }))
 }
 
@@ -750,7 +757,6 @@ impl Ledger {
             result: None,
             nudged: false,
             told: false,
-            unreached: false,
             said: None,
         })
     }
@@ -838,22 +844,12 @@ impl Ledger {
         Ok(())
     }
 
-    /// A new round for a task: nobody was told of it yet. That its worker was not reached
-    /// and has not read since stays known.
-    pub fn task_told_new_round(&self, id: i64) -> Result<(), LedgerError> {
+    /// Writes down that somebody was told a message did not get to its seat, or that it
+    /// did after all.
+    pub fn message_set_said_unreached(&self, id: i64, said: bool) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE tasks SET told = CASE WHEN told IN (?2, ?3) THEN ?3 ELSE 0 END WHERE id = ?1",
-            params![id, TOLD_UNREACHED, WAS_TOLD_UNREACHED],
-        )?;
-        Ok(())
-    }
-
-    /// Writes down that whoever decides on a task was told that what was written to its
-    /// worker did not get to it.
-    pub fn task_set_unreached(&self, id: i64) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE tasks SET told = ?2 WHERE id = ?1",
-            params![id, TOLD_UNREACHED],
+            "UPDATE messages SET said_unreached = ?2 WHERE id = ?1",
+            params![id, i64::from(said)],
         )?;
         Ok(())
     }
@@ -966,6 +962,7 @@ impl Ledger {
             reply_to: new.reply_to,
             created_at_ms: now_ms,
             read_at_ms: None,
+            said_unreached: false,
         })
     }
 
@@ -1239,7 +1236,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
              PRAGMA user_version = 1;",
         )
         .unwrap();
@@ -1283,7 +1280,7 @@ mod tests {
              ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -1313,7 +1310,7 @@ mod tests {
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
              PRAGMA user_version = 3;",
         )
             .unwrap();
@@ -1360,7 +1357,7 @@ mod tests {
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -1390,7 +1387,7 @@ mod tests {
         let old = Connection::open(&path).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said;
+             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached;
              PRAGMA user_version = 5;",
         )
         .unwrap();
@@ -1417,33 +1414,13 @@ mod tests {
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
         ledger.task_set_told(task.id, true).unwrap();
-        let told = ledger.task(task.id).unwrap().unwrap();
-        assert!(told.told && !told.unreached);
-        // Told that it was not reached is told too, and says which.
-        ledger.task_set_unreached(task.id).unwrap();
-        let told = ledger.task(task.id).unwrap().unwrap();
-        assert!(told.told && told.unreached);
-        // A new round: nobody was told of it yet, and that it was not reached stays known
-        // until it reads; told again in the new round, it is told again.
-        ledger.task_told_new_round(task.id).unwrap();
-        let told = ledger.task(task.id).unwrap().unwrap();
-        assert!(!told.told && told.unreached);
-        ledger.task_told_new_round(task.id).unwrap();
-        assert!(ledger.task(task.id).unwrap().unwrap().unreached);
-        ledger.task_set_unreached(task.id).unwrap();
         assert!(ledger.task(task.id).unwrap().unwrap().told);
         ledger.task_set_told(task.id, false).unwrap();
-        let told = ledger.task(task.id).unwrap().unwrap();
-        assert!(!told.told && !told.unreached);
-        // A new round after anything else that was told leaves nothing.
-        ledger.task_set_told(task.id, true).unwrap();
-        ledger.task_told_new_round(task.id).unwrap();
-        let told = ledger.task(task.id).unwrap().unwrap();
-        assert!(!told.told && !told.unreached);
+        assert!(!ledger.task(task.id).unwrap().unwrap().told);
         ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; PRAGMA user_version = 6;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
 
@@ -1472,13 +1449,54 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; PRAGMA user_version = 7;")
+        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; PRAGMA user_version = 7;")
             .unwrap();
         drop(old);
 
         // It opens, the task is there as before with what was told of it, and nothing said.
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.task(task.id).unwrap(), Some(Task { told: true, said: None, ..task }));
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_store_of_the_eighth_layout_gets_messages_nobody_was_told_of() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let message = ledger
+            .message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Note,
+                    body: "a note",
+                    reply_to: None,
+                },
+                1,
+            )
+            .unwrap();
+        assert!(!message.said_unreached);
+        ledger.message_set_said_unreached(message.id, true).unwrap();
+        assert!(ledger.message(message.id).unwrap().unwrap().said_unreached);
+        ledger.message_set_said_unreached(message.id, false).unwrap();
+        assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; PRAGMA user_version = 8;")
+            .unwrap();
+        drop(old);
+
+        // It opens, the message is there as before, and nobody was told of it.
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.message(message.id).unwrap(), Some(message));
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

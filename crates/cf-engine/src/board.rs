@@ -586,16 +586,21 @@ impl Board {
                     }
                 }
             }
-            // Somebody was told that what is unread did not get to this worker, and it has
-            // read now: they are told that as well, so that nobody looks into what is over,
-            // and what the worker does from here is told of anew. Anything else that was
-            // told of a task stands until a new round.
-            if seat.role == SeatRole::Worker && !messages.is_empty() {
-                if let Some(task) = self.ledger.open_task_of(seat.id)? {
-                    if task.unreached {
-                        self.read_after_all(seat, Some(&task))?;
-                        self.ledger.task_set_told(task.id, false)?;
-                    }
+            // Somebody was told that this very message did not get to the seat, and it is
+            // read now: they are told that as well, so that nobody looks into what is over.
+            // Said of the message that had not arrived, and of no other: a seat is brought
+            // one message at a time, and what it reads first may be the person's line that
+            // went ahead, with the one that did not arrive still waiting.
+            for message in messages.iter().filter(|message| message.said_unreached) {
+                self.ledger.message_set_said_unreached(message.id, false)?;
+                let task = match seat.role {
+                    SeatRole::Worker => self.ledger.open_task_of(seat.id)?,
+                    SeatRole::Chief => None,
+                };
+                self.read_after_all(seat, task.as_ref())?;
+                // What its worker does from here is told of anew.
+                if let Some(task) = task {
+                    self.ledger.task_set_told(task.id, false)?;
                 }
             }
         }
@@ -1128,6 +1133,7 @@ impl Board {
                     .chief(seat.project_id)?
                     .map_or(Party::Person, |chief| Party::Seat(chief.id)),
             };
+            self.mark_what_did_not_arrive(seat.id)?;
             self.ledger.message_add(
                 &NewMessage {
                     project_id: seat.project_id,
@@ -1150,13 +1156,13 @@ impl Board {
         })
     }
 
-    /// A seat that somebody was told had not been reached has read after all: they are
-    /// told that too. For a seat with no work under way, whoever told of it calls this.
-    pub fn seat_read_after_all(&self, seat_id: i64) -> Result<(), BoardError> {
-        self.ledger.atomic(|| match self.ledger.seat(seat_id)? {
-            Some(seat) => self.read_after_all(&seat, None),
-            None => Ok(()),
-        })
+    /// The message that did not get to a seat is the one it is to be brought next: it is
+    /// marked, so that whoever is told now is told again when that message is read.
+    fn mark_what_did_not_arrive(&self, seat_id: i64) -> Result<(), BoardError> {
+        if let Some(head) = self.next_unread(seat_id)? {
+            self.ledger.message_set_said_unreached(head, true)?;
+        }
+        Ok(())
     }
 
     fn read_after_all(&self, seat: &Seat, task: Option<&Task>) -> Result<(), BoardError> {
@@ -1197,10 +1203,9 @@ impl Board {
         }
         let chief = self.ledger.chief(seat.project_id)?;
         let to = chief.map_or(Party::Person, |chief| Party::Seat(chief.id));
+        self.ledger.task_set_told(task.id, true)?;
         if matches!(trouble, Trouble::NotReached { .. }) {
-            self.ledger.task_set_unreached(task.id)?;
-        } else {
-            self.ledger.task_set_told(task.id, true)?;
+            self.mark_what_did_not_arrive(seat.id)?;
         }
         self.ledger.message_add(
             &NewMessage {
@@ -1232,9 +1237,9 @@ impl Board {
     /// back or answered: a new round. It may be reminded once more, and told of once more.
     fn new_round(&self, task_id: i64) -> Result<(), BoardError> {
         self.ledger.task_set_nudged(task_id, false)?;
-        // Nobody was told of this round yet. That the worker was not reached, if it was
-        // not, stays known until it reads: whoever was told hears of it then.
-        self.ledger.task_told_new_round(task_id)?;
+        // Nobody was told of this round yet. A message that was said not to have arrived
+        // stays marked so until it is read: whoever was told hears of it then.
+        self.ledger.task_set_told(task_id, false)?;
         self.ledger.task_set_said(task_id, None)?;
         Ok(())
     }
@@ -2352,6 +2357,54 @@ mod tests {
             assert!(body.lines().any(|is| is == line), "{line:?} is not a line of: {body:?}");
         }
         assert!(!body.contains(['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}']), "{body:?}");
+    }
+
+    #[test]
+    fn read_after_all_is_said_of_the_message_that_had_not_arrived_and_of_no_other() {
+        // w1 is at work; the Chief writes it a line, which does not get to it, and the
+        // Chief is told so. Then the person writes to w1, and that goes ahead. w1 reads
+        // one message: the person's. The Chief's line still waits.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
+        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert_eq!(read(&demo, &demo.chief).len(), 1);
+        demo.board.say(&Caller::Person, &demo.project, "w1", "Hello from the person.").unwrap();
+
+        let brought = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(brought[0].body, "Hello from the person.");
+        assert_eq!(demo.board.waiting_for(worker).unwrap(), 1);
+        // Nothing is said to have been read that was not.
+        assert!(read(&demo, &demo.chief).is_empty());
+
+        // The Chief's line is brought, and read: now it is said, once.
+        let brought = demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        assert_eq!(brought[0].body, "Use tabs.");
+        let over = read(&demo, &demo.chief);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        assert!(read(&demo, &demo.chief).is_empty());
+    }
+
+    #[test]
+    fn a_chief_is_said_to_have_read_when_it_reads_what_had_not_arrived() {
+        // A worker's line waits at a Chief that does not read, and the person is told.
+        // The person writes to the Chief; that goes ahead, and the Chief reads it. What
+        // had not arrived still waits: nothing is said until that is read.
+        let demo = demo();
+        let chief = seat_of(&demo.chief).id;
+        demo.board.say(&demo.worker, &demo.project, "chief", "A worker's line.").unwrap();
+        assert!(demo.board.tell_of_seat(chief, "it was told twice and has not read", GaveUp::NotRead).unwrap());
+        assert_eq!(read(&demo, &Caller::Person).len(), 1);
+        demo.board.say(&Caller::Person, &demo.project, "chief", "Are you there?").unwrap();
+        assert_eq!(demo.board.inbox(&demo.chief, &demo.project).unwrap()[0].body, "Are you there?");
+        assert!(read(&demo, &Caller::Person).is_empty());
+        assert_eq!(demo.board.inbox(&demo.chief, &demo.project).unwrap()[0].body, "A worker's line.");
+        let over = read(&demo, &Caller::Person);
+        assert_eq!(over.len(), 1);
+        assert!(over[0].body.contains("The Chief (chief) has now read what had not got to it"), "{}", over[0].body);
     }
 
     #[test]
