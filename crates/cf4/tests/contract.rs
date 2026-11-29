@@ -1841,6 +1841,99 @@ fn a_project_named_by_its_short_name_is_that_project_whatever_folders_there_are(
 }
 
 #[test]
+fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() {
+    // A project inside another, and `..` from inside it: the folder asked for is the
+    // parent's, though as it is typed it begins with the inner project's own path. A link
+    // inside a project that leads into a third project names the third.
+    let scene = Scene::new(Door::TypedLine);
+    let inner = scene.project.join("modules");
+    a_repository(&inner);
+    scene.cf4(&["project", "add", &inner.to_string_lossy()]);
+    let third = scene.root.join("third");
+    a_repository(&third);
+    scene.cf4(&["project", "add", &third.to_string_lossy()]);
+    std::os::unix::fs::symlink(&third, inner.join("to-third")).unwrap();
+    let from = |cwd: &Path, folder: &str, text: &str| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", folder, "project", "describe", text])
+            .cwd(cwd)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        assert!(done.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    let described = |slug: &str| {
+        scene
+            .cf4(&["project", "list"])
+            .lines()
+            .find(|line| line.starts_with(&format!("{slug}  ")))
+            .and_then(|line| line.split("  ").nth(3).map(str::to_owned))
+    };
+
+    assert_eq!(from(&inner, "..", "for the parent"), "The description of demo is saved.\n");
+    assert_eq!(described("demo").as_deref(), Some("for the parent"));
+    assert_eq!(described("modules"), None);
+
+    assert_eq!(from(&inner, "./to-third", "for the third"), "The description of third is saved.\n");
+    assert_eq!(described("third").as_deref(), Some("for the third"));
+    assert_eq!(described("modules"), None);
+
+    // The inner project is still itself, by `.` and by a folder of its own.
+    std::fs::create_dir_all(inner.join("src")).unwrap();
+    assert_eq!(from(&inner.join("src"), ".", "for the inner"), "The description of modules is saved.\n");
+    assert_eq!(described("modules").as_deref(), Some("for the inner"));
+    assert_eq!(described("demo").as_deref(), Some("for the parent"));
+
+    // A folder that is not there is read as it is written, its `..` taken out first.
+    let gone = inner.join("no-such").join("..").join("..").join("also-gone");
+    assert_eq!(from(&scene.root, &gone.to_string_lossy(), "the parent again"), "The description of demo is saved.\n");
+    assert_eq!(described("modules").as_deref(), Some("for the inner"));
+}
+
+#[test]
+fn a_projects_folder_is_never_read_from_where_the_host_runs() {
+    // The window passes on what the person typed. A folder that is not written from the
+    // top would be looked for in the place the host happens to run in.
+    let scene = Scene::new(Door::TypedLine);
+    let steps = scene.root.join("fresh.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
+    let start = |dir: &str| {
+        asked(
+            &scene,
+            cf_proto::BoardCall::ProjectStart {
+                dir: dir.to_owned(),
+                name: None,
+                seats: vec![cf_proto::board::SeatSpec {
+                    name: "chief".to_owned(),
+                    role: cf_proto::SeatRole::Chief,
+                    harness: "scripted".to_owned(),
+                    model: None,
+                    args: vec![steps.to_string_lossy().into_owned()],
+                }],
+            },
+        )
+    };
+    // This crate's own folder, as the host would find it from where it runs: `.` and `src`.
+    for relative in [".", "src", "../cf4"] {
+        let refused = start(relative);
+        let HostResponse::Error { message, .. } = refused else { panic!("{relative}: {refused:?}") };
+        assert!(message.contains("written from the top"), "{relative}: {message}");
+        let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: relative.to_owned(), name: None });
+        assert!(matches!(added, HostResponse::Error { .. }), "{relative}: {added:?}");
+    }
+    assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
+
+    // `~` is the person's home folder, as it is everywhere.
+    let home = scene.root.join("home");
+    a_repository(&home.join("fresh"));
+    let started = start("~/fresh");
+    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
+    assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
+}
+
+#[test]
 fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
     // A new project's Chief has nothing to read, so nothing starts it a second time: one
     // start that ends at once is all there is, and the seat must not sit there with no

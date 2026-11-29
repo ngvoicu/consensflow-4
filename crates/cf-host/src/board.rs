@@ -266,9 +266,24 @@ impl BoardRuntime {
         )))
     }
 
-    /// A folder that can be a project: a folder, and a git repository with a commit.
-    fn project_folder(dir: &str) -> Result<String, BoardError> {
-        let dir = resolved(dir);
+    /// A folder that can be a project: a folder, and a git repository with a commit. It is
+    /// written from the top, or from the person's home (`~`): a folder named any other way
+    /// would be looked for in the place this host happens to run in.
+    fn project_folder(&self, dir: &str) -> Result<String, BoardError> {
+        let home = self.cfg.env.path("HOME");
+        let from_home = match (dir.strip_prefix("~/"), dir == "~", &home) {
+            (Some(rest), _, Some(home)) => Some(home.join(rest)),
+            (_, true, Some(home)) => Some(home.clone()),
+            _ => None,
+        };
+        let dir = from_home.map_or_else(|| dir.to_owned(), |path| path.to_string_lossy().into_owned());
+        if !Path::new(&dir).is_absolute() {
+            return Err(refused(format!(
+                "{dir} is not written from the top: name the project's folder by its whole \
+                 path, like /Users/you/work/project or ~/work/project"
+            )));
+        }
+        let dir = resolved(&dir);
         if !Path::new(&dir).is_dir() {
             return Err(refused(format!("{dir} is not a folder")));
         }
@@ -389,7 +404,7 @@ impl BoardRuntime {
         }
         match call {
             BoardCall::ProjectAdd { dir, name } => {
-                let dir = Self::project_folder(&dir)?;
+                let dir = self.project_folder(&dir)?;
                 let project = self.board.project_add(&caller, &dir, name.as_deref())?;
                 self.touched_in_the_list(&project);
                 Ok(BoardReply::Project {
@@ -397,7 +412,7 @@ impl BoardRuntime {
                 })
             }
             BoardCall::ProjectStart { dir, name, seats } => {
-                let dir = Self::project_folder(&dir)?;
+                let dir = self.project_folder(&dir)?;
                 for seat in &seats {
                     self.known_harness(&seat.harness)?;
                 }

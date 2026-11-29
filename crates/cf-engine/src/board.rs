@@ -62,6 +62,23 @@ pub struct Board {
     clock: Arc<dyn Clock>,
 }
 
+/// A path with its `.` and `..` taken out as they are written, for a folder that is not
+/// there to be followed.
+fn without_dots(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The most characters in a project's name, and in what the person writes of it.
 const NAME_MOST: usize = 100;
 const DESCRIPTION_MOST: usize = 200;
@@ -153,11 +170,14 @@ impl Board {
                  folder is named by its path."
             )));
         }
-        let resolved = std::fs::canonicalize(asked).unwrap_or_else(|_| asked.to_path_buf());
+        // The folder it leads to, and only that: as it is typed, `..` from inside a project
+        // still begins with that project's own path, and a link leads elsewhere. A folder
+        // that is not there is read as written, its `.` and `..` taken out first.
+        let leads_to = std::fs::canonicalize(asked).unwrap_or_else(|_| without_dots(asked));
         self.ledger
             .projects()?
             .into_iter()
-            .filter(|project| resolved.starts_with(&project.dir) || asked.starts_with(&project.dir))
+            .filter(|project| leads_to.starts_with(&project.dir))
             .max_by_key(|project| project.dir.len())
             .ok_or_else(|| {
                 BoardError::NotFound(format!(
