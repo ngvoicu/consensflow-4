@@ -10,7 +10,7 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 343 pass, 29 ignored, no model called
+cargo test                         # 373 pass, 32 ignored, no model called
 (cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 169 pass, 2 more with a built host
 ```
 
@@ -199,6 +199,8 @@ Check 19 found one more in the first fix, and it is fixed from a test that faile
 
 Check 20 found three more ways a written folder named another place, and check 21 two more. All five came from one thing: **a folder that is not there was guessed at from how it is written.** That is gone. A folder names a project only if it is there, and then by where the system says it leads; one that is not there is refused ("no folder is at …") and nothing is written, whether it is a folder a build has yet to make, a link whose end was cleaned away, or a path that crosses a file. `~` is the person's home whoever reads it, `cf4` included, for `--project` and for `project add` alike, since a shell leaves it as it is inside quotes; and whatever follows `~/` is under the home, however many slashes [test].
 
+Checks 22 and 23 found the same class one layer up, in how `cf4` reads what is typed: a file taken for a folder; and a command line read by taking pieces out of it wherever they stood, so that what nobody took was dropped (`--project=docs`, the folder after `--`) and what looked like an option was taken for one (`--brief "--json"`). **The command line is now read once, from left to right.** An option is `--option value` or `--option=value`, and its value is the word after it whatever that word looks like. An option is one only for the commands that take it; elsewhere it is a word, so what an agent writes of another command's option goes out whole. A word left over, an option given twice and an empty folder are said, and the command is not run. One of the command's own options with text on both sides of it is asked about and not guessed [test].
+
 ## What the window types, and why it took care
 
 The board takes every byte the window sends into a terminal for your own typing: it keeps its hands off for ten seconds, and counts the text as a draft it must never send. So this part is delivery code.
@@ -249,7 +251,9 @@ Each from a test that failed first.
 | 19 (T-34) | the same | the fixes of check 18 | Not ready: one finding blocks, fixed. All four of check 18 are confirmed fixed in the reviewer's own runs. Found: `--project ..` from inside a project that lies in another described the inner one, and so did a link leading into a third [probe] |
 | 20 (T-35) | the same | the fix of check 19 | Not ready: three findings block, fixed. Both of check 19's reproductions are confirmed fixed. Found: a folder not there yet under a link named the project the link is written in; `~/…` in quotes reached `cf4` as it is and named the project the person was in; `~//…` at creation was read from the top of the disk [probe] |
 | 21 (T-36) | the same | the fix of check 20 | Not ready: two findings block, fixed. All three of check 20's reproductions are confirmed fixed. Found: a link whose end was cleaned away (a build's output), and a path that crosses a file, each still named the project it is written in [probe] |
-| 22 (T-38) | the same | the fix of check 21 | asked; not back |
+| 22 (T-38) | the same | the fix of check 21 | Not ready: two findings block, fixed. Both of check 21's reproductions are confirmed fixed. Found: a file, or a link to one, was taken for a folder and named the project the file is in; `cf4 project add -- <folder>` dropped the folder and added the one the person was in [probe] |
+| 23 (T-40) | the same | the fix of check 22 | Not ready: three findings block, fixed. Both of check 22's reproductions are confirmed fixed. Found, in how `cf4` reads its command line: `--project=docs` was left as a word, and a seat of the wrong project was stopped; `--brief "--json"` was taken for the switch, and the task lost its brief and whom it was for; an empty folder added the one the person was in [probe] |
+| 24 (T-42) | the same | the command line as it is read now | asked; not back |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 
