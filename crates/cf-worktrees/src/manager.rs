@@ -354,13 +354,16 @@ impl WorktreeManager {
     fn loans_held(
         copy_path: &Path,
         record: &WorktreeRecord,
+        ours: &str,
         copy_head: &str,
         tree: &str,
     ) -> Result<(Vec<String>, Vec<String>), WorktreeError> {
         if record.carried_paths.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let in_commits = git::paths_in_commits(copy_path, &record.base_commit, copy_head)?
+        // The copy's own commits: what the project itself committed, and the copy took,
+        // is not held against it.
+        let in_commits = git::paths_in_own_commits(copy_path, &record.base_commit, ours, copy_head)?
             .into_iter()
             .filter(|path| carry::is_carried(path, &record.carried_paths))
             .collect();
@@ -428,40 +431,52 @@ impl WorktreeManager {
                 )
             }
         };
-        // A merge, a pick or a rebase that was begun in the copy and not finished: a commit
-        // there would finish it, or hold a conflict's marks. Said, and no accept offered.
+        // Something git has unfinished in the copy (a merge, a pick, a rebase, patches
+        // being applied): a commit there would finish it, or hold a conflict's marks.
+        // Said, and no accept offered.
         let mut conflicts = look.conflicts.clone();
         if let Some(what) = git::half_done(Path::new(&record.path))? {
             notes.push(format!(
-                "Git is in the middle of {what} in the copy. An accept is refused until that is finished or given up there; what is shown is the work as it stands."
+                "Git has unfinished work in the copy: {what}. An accept is refused until it is finished or given up there; what is shown is the work as it stands."
             ));
-            conflicts.push(format!("(git is in the middle of {what} in the copy)"));
+            conflicts.push(format!("(git has unfinished work in the copy: {what})"));
         }
-        // What is lent to the copy is the person's own. A loan its work holds (staged, or
-        // in a commit of its own) is named, and nothing of it is shown to whoever looks:
-        // by the accept's own rule of what a loan is, not by what the merged picture calls
-        // the change. They are taken out of both trees before anything is listed or
-        // drawn, so that the list and the patch are of the same two trees, and git pairs
-        // nothing with a loan: a file that was taken away beside one is shown as gone.
-        let (in_commits, staged) =
-            Self::loans_held(Path::new(&record.path), record, &look.copy_head, &look.tree)?;
-        let mut hidden: Vec<String> = in_commits;
-        hidden.extend(staged);
-        hidden.sort();
-        hidden.dedup();
-        let (shown_from, shown_to) = if hidden.is_empty() {
-            (from.clone(), to.clone())
-        } else {
+        // What is lent to the copy is the person's own. Work that holds a loan (staged, or
+        // in a commit of its own), by the accept's own rule of what a loan is, is not
+        // drawn at all: git carries a file's text wherever a merge takes it (to another
+        // name, when the project renamed the file meanwhile), so leaving a name out of the
+        // picture does not leave its text out. The loans are named, an accept refuses the
+        // work, and it is sent back to have them taken out.
+        let (in_commits, staged) = Self::loans_held(
+            Path::new(&record.path),
+            record,
+            &look.ours,
+            &look.copy_head,
+            &look.tree,
+        )?;
+        let mut held: Vec<String> = in_commits;
+        held.extend(staged);
+        held.sort();
+        held.dedup();
+        if !held.is_empty() {
             notes.push(format!(
-                "Files that are only lent to the copy are staged or committed there and are not shown: {}. An accept refuses work that holds them.",
-                hidden.join(", ")
+                "Its work holds files that are only lent to the copy: {}. They are the person's own and belong in no commit. Nothing of the work is shown, and an accept refuses it, until they are taken out of it.",
+                held.join(", ")
             ));
             conflicts.push("(files that are only lent to the copy are in its work)".to_owned());
-            (
-                git::tree_without(project_dir, &from, &hidden)?,
-                git::tree_without(project_dir, &to, &hidden)?,
-            )
-        };
+            let diff = WorktreeDiff {
+                task_id: record.task_id.clone(),
+                branch: record.branch.clone(),
+                base_commit: from,
+                files: Vec::new(),
+                patch: String::new(),
+                notes,
+                conflicts,
+                withheld: true,
+            };
+            return Ok((look, diff));
+        }
+        let (shown_from, shown_to) = (from.clone(), to.clone());
         let changes = git::changes_between(project_dir, &shown_from, &shown_to)?;
         let mut left_out: Vec<String> = Vec::new();
         let embedded = Self::embedded(project_dir, &to, &changes);
@@ -513,6 +528,7 @@ impl WorktreeManager {
             patch,
             notes,
             conflicts,
+            withheld: false,
         };
         Ok((look, diff))
     }
@@ -593,7 +609,7 @@ impl WorktreeManager {
         // would finish it for them, or commit a conflict's marks. Nothing is done there.
         if let Some(what) = git::half_done(copy_path)? {
             return Err(WorktreeError::NotMerged(format!(
-                "git is in the middle of {what} in its copy; that is finished or given up there first. Nothing was committed"
+                "git has unfinished work in its copy: {what}. It is finished or given up there first; nothing was committed"
             )));
         }
 
@@ -615,6 +631,7 @@ impl WorktreeManager {
         let (in_commits, staged_loans) = Self::loans_held(
             copy_path,
             record,
+            &git::rev_parse_head(project_dir)?,
             &head_now,
             &git::tree_with(copy_path, &to_stage)?,
         )?;
@@ -630,7 +647,7 @@ impl WorktreeManager {
         if !staged_loans.is_empty() {
             return Ok(AcceptOutcome::CarriedPathsCommitted {
                 message: format!(
-                    "files that are only lent to the copy are staged there, and would be committed with its work: {}. Nothing was committed. They are taken out of what is staged, and left as they are in the folder, with: git restore --staged -- <file>",
+                    "files that are only lent to the copy are staged there, and would be committed with its work: {}. Nothing was committed. They are taken out of what is staged, and left as they are in the folder, with: git --literal-pathspecs restore --staged -- <file>",
                     staged_loans.join(", ")
                 ),
                 paths: staged_loans,
@@ -660,8 +677,9 @@ impl WorktreeManager {
         // still sit in the project folder. Every commit is looked at, not only the last tree:
         // a commit that added one and a later commit that took it out again still bring it
         // into the project's history.
+        // By the same rule as before anything was committed: the copy's own commits.
         let committed: Vec<String> =
-            git::paths_in_commits(copy_path, &record.base_commit, &copy_head)?
+            git::paths_in_own_commits(copy_path, &record.base_commit, &expected_head, &copy_head)?
                 .into_iter()
                 .filter(|path| carry::is_carried(path, &record.carried_paths))
                 .collect();
@@ -1849,7 +1867,9 @@ mod tests {
         let AcceptOutcome::CarriedPathsCommitted { message, .. } = mgr.accept_copy(&repo, &rec, "t").unwrap() else {
             panic!("not refused");
         };
-        assert!(message.contains("git restore --staged -- <file>"), "{message}");
+        // With literal names: a file called `[id].txt` or `:notes` is that file, and not a
+        // pattern that also takes `i.txt` out of what is staged (T-55).
+        assert!(message.contains("git --literal-pathspecs restore --staged -- <file>"), "{message}");
         worker_git(copy, &["restore", "--staged", "--", ".env.local"]);
         assert_eq!(fs::read_to_string(copy.join(".env.local")).unwrap(), "SECRET_TOKEN=12345\nMORE=1\n");
         assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
@@ -1992,16 +2012,10 @@ mod tests {
         let diff = mgr.diff_worktree(&repo, &rec).unwrap();
         assert!(!diff.patch.contains("unpublished"), "{}", diff.patch);
         assert!(diff.notes.iter().any(|note| note.contains(".env.local")), "{:?}", diff.notes);
-        assert!(diff.files.iter().all(|file| !file.path.contains(".env.local")), "{:?}", diff.files);
-        // The tracked file that was taken away is shown as gone, in the list and in the
-        // patch alike: hidden with the loan it was paired with, the list was empty and
-        // the look said "has changed nothing yet".
-        assert!(
-            diff.files.iter().any(|file| file.path == "template.local.txt" && file.kind == FileChangeKind::Deleted),
-            "{:?}",
-            diff.files
-        );
-        assert!(diff.patch.contains("-TOKEN=") && diff.patch.contains("deleted file"), "{}", diff.patch);
+        // Nothing of work that holds a loan is drawn, and it is said to be so: the look
+        // does not say "has changed nothing yet" of work it will not show (T-54), and a
+        // file's text cannot come out under another name (T-55).
+        assert!(diff.withheld && diff.files.is_empty() && diff.patch.is_empty(), "{diff:?}");
         // And no accept is offered for work that an accept refuses.
         assert!(!diff.conflicts.is_empty(), "an accept is offered");
         assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::CarriedPathsCommitted { .. }));
@@ -2011,12 +2025,16 @@ mod tests {
 
     #[test]
     fn what_a_merge_driver_writes_before_gits_answer_is_never_taken_for_it() {
-        // A driver that writes a tree's id and a NUL (its own log, with `-z`), and one that
-        // writes a NUL-ended line of progress: git's answer is what stands last.
+        // A driver that writes a tree's id and a NUL (its own log, with `-z`), one that
+        // writes a NUL-ended line of progress, and ones that leave a helper writing after
+        // git has given its answer (T-55): none of it is where git's answer is read, because
+        // a driver is run with what it writes sent to the error stream.
         for (noise, what) in [
-            ("git log -1 -z --format=%T", "a tree's id and a NUL"),
-            ("printf 'merging\\0'", "a NUL-ended line"),
-            ("git rev-parse 'HEAD^{tree}'", "a tree's id on a line"),
+            ("git log -1 -z --format=%T;", "a tree's id and a NUL"),
+            ("printf 'merging\\0';", "a NUL-ended line"),
+            ("git rev-parse 'HEAD^{tree}';", "a tree's id on a line"),
+            ("( sleep 0.3; git log -1 -z --format=%T ) &", "a tree's id and a NUL, after git's answer"),
+            ("( sleep 0.3; echo logged ) &", "a line, after git's answer"),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let repo = tmp.path().join("repo");
@@ -2026,7 +2044,7 @@ mod tests {
             fs::write(repo.join(".gitattributes"), "app.txt merge=noisy\n").unwrap();
             worker_git(&repo, &["add", "app.txt", ".gitattributes"]);
             worker_git(&repo, &["commit", "-q", "-m", "a driver"]);
-            let driver = format!("{noise}; git merge-file -q --union %A %O %B");
+            let driver = format!("{noise} git merge-file -q --union %A %O %B");
             worker_git(&repo, &["config", "merge.noisy.driver", &driver]);
             let mgr = WorktreeManager::new(tmp.path().join("copies"));
             let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
@@ -2076,9 +2094,9 @@ mod tests {
         let diff = mgr.diff_worktree(&repo, &rec).unwrap();
         assert!(!diff.patch.contains("unpublished"), "{}", diff.patch);
         assert!(diff.notes.iter().any(|note| note.contains("editorial.txt")), "{:?}", diff.notes);
-        assert!(diff.files.iter().all(|file| !file.path.contains("editorial.txt")), "{:?}", diff.files);
-        // The work beside it is shown.
-        assert!(diff.patch.contains("+the work"), "{}", diff.patch);
+        // Nothing of it is drawn, the work beside the loan included, until the loan is
+        // taken out of it.
+        assert!(diff.withheld && diff.files.is_empty() && diff.patch.is_empty(), "{diff:?}");
         assert!(!diff.conflicts.is_empty(), "an accept is offered");
         let refused = mgr.accept_copy(&repo, &rec, "t").unwrap();
         assert!(
@@ -2108,7 +2126,14 @@ mod tests {
                 worker_git(copy, &["commit", "-q", "-am", "theirs"]);
                 fs::write(copy.join("more.txt"), "more\n").unwrap();
                 worker_git(copy, &["add", "more.txt"]);
-                worker_git(copy, &["commit", "-q", "-m", "more"]);
+                // Its subject is in another encoding than UTF-8 (T-55): the list of what is
+                // still to do could not be read as text, and the series looked finished.
+                let subject = tmp.path().join("subject.txt");
+                fs::write(&subject, b"caf\xe9 more\n").unwrap();
+                worker_git(
+                    copy,
+                    &["-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "-F", &subject.to_string_lossy()],
+                );
                 let second = git::rev_parse_head(copy).unwrap();
                 let first = git::run_git_text(copy, &["rev-parse", "HEAD^"]).unwrap();
                 worker_git(copy, &["checkout", "-q", &rec.branch]);
@@ -2146,6 +2171,138 @@ mod tests {
                 "{way}: {refused:?}"
             );
             assert_eq!(git::rev_parse_head(copy).unwrap(), head, "{way}");
+        }
+    }
+
+    // The sixth look (T-55).
+
+    #[test]
+    fn an_answer_that_is_not_gits_alone_is_refused_and_nothing_is_merged() {
+        // A driver that could not be kept out of git's answer (its name cannot be given as
+        // an option) and writes into it: which of what is there is git's cannot be told.
+        // The merge is not read, it is said why, and nothing is merged.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join("app.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "app.txt merge=noisy=1\n").unwrap();
+        worker_git(&repo, &["add", "app.txt", ".gitattributes"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a driver"]);
+        worker_git(
+            &repo,
+            &["config", "merge.noisy=1.driver", "git rev-parse 'HEAD^{tree}'; git merge-file -q --union %A %O %B"],
+        );
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        fs::write(repo.join("app.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        worker_git(&repo, &["commit", "-q", "-am", "the project's line"]);
+        fs::write(Path::new(&rec.path).join("app.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+
+        let before = git::rev_parse_head(&repo).unwrap();
+        let looked = mgr.look(&repo, &rec);
+        assert!(
+            matches!(&looked, Err(WorktreeError::Git { stderr, .. }) if stderr.contains("wrote into git's answer")),
+            "{looked:?}"
+        );
+        let accepted = mgr.accept_copy(&repo, &rec, "t");
+        assert!(
+            matches!(&accepted, Err(WorktreeError::Git { stderr, .. }) if stderr.contains("nothing was merged")),
+            "{accepted:?}"
+        );
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
+        assert_eq!(fs::read_to_string(repo.join("app.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    }
+
+    #[test]
+    fn nothing_of_work_that_holds_a_loan_is_drawn_wherever_a_merge_would_carry_its_text() {
+        // The project came to track `editorial.txt`; the worker took that, and staged an
+        // unpublished text in its place; the project then renamed the file. The merge
+        // carries the worker's text to the new name, where a look printed it, having said
+        // the old name was left out. Work that holds a loan is not drawn at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "editorial.txt\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "editorial.txt\n").unwrap();
+        worker_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+        worker_git(&repo, &["commit", "-q", "-m", "lend it"]);
+        fs::write(repo.join("editorial.txt"), "a draft of the person's\n").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert!(rec.carried_paths.contains(&"editorial.txt".to_owned()), "{:?}", rec.carried_paths);
+        // The project publishes a version of it.
+        fs::write(repo.join(".gitignore"), "").unwrap();
+        fs::write(repo.join("editorial.txt"), "the public version\nwith a second line\nand a third\n").unwrap();
+        worker_git(&repo, &["add", ".gitignore", "editorial.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "publish it"]);
+        // The worker takes that, writes an unpublished text in its place, and stages all.
+        worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
+        fs::write(copy.join("editorial.txt"), "the public version\nwith an unpublished paragraph\nand a third\n").unwrap();
+        fs::write(copy.join("app.txt"), "line1\nthe work\n").unwrap();
+        worker_git(copy, &["add", "-A"]);
+        // The project renames the file.
+        worker_git(&repo, &["mv", "editorial.txt", "guide.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "renamed"]);
+
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(!diff.patch.contains("unpublished"), "{}", diff.patch);
+        assert!(diff.withheld && diff.files.is_empty() && diff.patch.is_empty(), "{diff:?}");
+        assert!(diff.notes.iter().any(|note| note.contains("editorial.txt")), "{:?}", diff.notes);
+        assert!(!diff.conflicts.is_empty(), "an accept is offered");
+        let project_before = git::rev_parse_head(&repo).unwrap();
+        let refused = mgr.accept_copy(&repo, &rec, "t").unwrap();
+        assert!(matches!(&refused, AcceptOutcome::CarriedPathsCommitted { .. }), "{refused:?}");
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), project_before);
+    }
+
+    #[test]
+    fn what_the_project_itself_committed_is_not_held_against_the_worker_who_took_it() {
+        // The project published a file that had been lent; the worker took the project's
+        // commits (a fast-forward, or a merge) and changed something else. The accept
+        // refused it for "its commits hold files under names that are only lent": they
+        // were the project's own commits.
+        for way in ["a fast-forward", "a merge"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            fs::create_dir_all(&repo).unwrap();
+            init_repo(&repo);
+            fs::write(repo.join(".gitignore"), "editorial.txt\n").unwrap();
+            fs::write(repo.join(".worktreeinclude"), "editorial.txt\n").unwrap();
+            worker_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+            worker_git(&repo, &["commit", "-q", "-m", "lend it"]);
+            fs::write(repo.join("editorial.txt"), "a draft of the person's\n").unwrap();
+            let mgr = WorktreeManager::new(tmp.path().join("copies"));
+            let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+            let copy = Path::new(&rec.path);
+            if way == "a merge" {
+                // Work of its own first, so that taking the project's commits is a merge.
+                fs::write(copy.join("app.txt"), "line1\nthe work\n").unwrap();
+                worker_git(copy, &["commit", "-q", "-am", "the work"]);
+            }
+            fs::write(repo.join(".gitignore"), "").unwrap();
+            fs::write(repo.join("editorial.txt"), "the public version\n").unwrap();
+            worker_git(&repo, &["add", ".gitignore", "editorial.txt"]);
+            worker_git(&repo, &["commit", "-q", "-m", "publish it"]);
+            if way == "a merge" {
+                worker_git(copy, &["merge", "-q", "--no-edit", "main"]);
+            } else {
+                worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
+            }
+            fs::write(copy.join("README.md"), "# demo, read again\n").unwrap();
+
+            let before = git::rev_parse_head(&repo).unwrap();
+            let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+            assert!(!diff.withheld && diff.conflicts.is_empty(), "{way}: {diff:?}");
+            let shown = shown_to_be_done(&mgr, &repo, &rec);
+            assert!(shown.contains(&('M', "README.md".to_owned())), "{way}: {shown:?}");
+            assert!(shown.iter().all(|(_, path)| path != "editorial.txt"), "{way}: {shown:?}");
+            let look = mgr.look_name(&repo, &rec).unwrap();
+            let outcome = mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap();
+            assert!(matches!(outcome, AcceptOutcome::Merged { .. }), "{way}: {outcome:?}");
+            assert_eq!(done_to_the_project(&repo, &before), shown, "{way}");
         }
     }
 
@@ -2216,11 +2373,11 @@ mod tests {
             let project_before = git::rev_parse_head(&repo).unwrap();
 
             let (look, diff) = mgr.look(&repo, &rec).unwrap();
-            assert!(diff.notes.iter().any(|note| note.contains("in the middle of a merge")), "{task}: {:?}", diff.notes);
+            assert!(diff.notes.iter().any(|note| note.contains("unfinished work") && note.contains("a merge")), "{task}: {:?}", diff.notes);
             assert!(!diff.conflicts.is_empty(), "{task}: an accept is offered");
             let refused = mgr.accept_copy_shown(&repo, &rec, "t", &look.name);
             assert!(
-                matches!(&refused, Err(WorktreeError::NotMerged(why)) if why.contains("in the middle of a merge")),
+                matches!(&refused, Err(WorktreeError::NotMerged(why)) if why.contains("unfinished work") && why.contains("a merge")),
                 "{task}: {refused:?}"
             );
             // Nothing was committed or staged for the worker, and the project is as it was.
@@ -5008,7 +5165,7 @@ mod tests {
         // for the worker. And its draft is safe from a removal either way.
         let refused = mgr.accept_copy(&repo, &rec, "feature");
         assert!(
-            matches!(&refused, Err(WorktreeError::NotMerged(why)) if why.contains("in the middle of a merge")),
+            matches!(&refused, Err(WorktreeError::NotMerged(why)) if why.contains("unfinished work") && why.contains("a merge")),
             "{refused:?}"
         );
 

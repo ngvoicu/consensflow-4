@@ -350,55 +350,27 @@ pub fn text_shown(bytes: &[u8]) -> String {
     }
 }
 
-/// What git is in the middle of in a checkout, when it is: a merge, a pick, a revert, a
-/// rebase or a mailbox of patches that was begun and neither finished nor given up, or
-/// files left in conflict. A commit made then would finish it, or would hold the
-/// conflict's marks; and what is still to do of it would be left out of the work.
+/// What git has unfinished in a checkout, in words; `None` when there is nothing. A commit
+/// made then would finish it for whoever began it, or hold a conflict's marks, and what is
+/// still to do of it would be left out of the work.
 ///
-/// Told apart as git's own `status` tells them: a mailbox and a rebase keep their state in
-/// one folder, with a file that says which; a series of picks or reverts of which one was
-/// settled and committed has no head of its own left, and still has its list of what is
-/// to do.
-pub fn half_done(checkout_dir: &Path) -> Result<Option<&'static str>, WorktreeError> {
-    let own = run_git_text(checkout_dir, &["rev-parse", "--absolute-git-dir"])?;
-    let own = Path::new(own.trim());
-    if own.join("rebase-apply").exists() {
-        return Ok(Some(if own.join("rebase-apply").join("applying").exists() {
-            "applying a mailbox of patches (git am)"
-        } else {
-            "a rebase"
-        }));
-    }
-    if own.join("rebase-merge").exists() {
-        return Ok(Some("a rebase"));
-    }
-    // Asked of git, not looked for as files: with refs kept in tables these are no files.
-    for (name, what) in [
-        ("MERGE_HEAD", "a merge"),
-        ("CHERRY_PICK_HEAD", "a cherry-pick"),
-        ("REVERT_HEAD", "a revert"),
-    ] {
-        if run_git_text(checkout_dir, &["rev-parse", "-q", "--verify", name]).is_ok() {
-            return Ok(Some(what));
-        }
-    }
-    // What is still to do of a series: its first line says which kind.
-    if let Ok(todo) = std::fs::read_to_string(own.join("sequencer").join("todo")) {
-        let next = todo
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with('#'))
-            .and_then(|line| line.split_whitespace().next());
-        match next {
-            Some("pick" | "p") => return Ok(Some("a cherry-pick of several commits")),
-            Some("revert" | "r") => return Ok(Some("a revert of several commits")),
-            _ => {}
-        }
-    }
+/// It goes by no list of the things git can be in the middle of: three looks in a row
+/// found one more that a list had missed (a merge left pending, a series of picks with one
+/// settled, a list of what is to do that could not be read as text). Whatever git keeps
+/// for the checkout beyond what a quiet one has counts ([`unfinished_work`]), and so do
+/// files left in conflict.
+pub fn half_done(checkout_dir: &Path) -> Result<Option<String>, WorktreeError> {
+    let mut what = unfinished_work(checkout_dir)?;
     if !run_git(checkout_dir, &["ls-files", "--unmerged"])?.is_empty() {
-        return Ok(Some("a merge that left files in conflict"));
+        what.push("files left in conflict".to_owned());
     }
-    Ok(None)
+    Ok((!what.is_empty()).then(|| what.join(", ")))
+}
+
+/// Whether `dir` is a folder with a checkout in it: not git's own folder, and not a
+/// repository that has no checked-out files.
+pub fn is_checkout(dir: &Path) -> bool {
+    run_git_text(dir, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|said| said.trim() == "true")
 }
 
 /// Where the top of the repository is, when `dir` is inside one and is not its top;
@@ -445,37 +417,6 @@ pub fn differing_under(
         .filter(|path| !path.is_empty())
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect())
-}
-
-/// A tree as `tree` (a tree, or a commit's) with `paths` taken out of it. Made in an index
-/// of its own, which is removed again: no checkout's index, files or commits are touched.
-pub fn tree_without(dir: &Path, tree: &str, paths: &[String]) -> Result<String, WorktreeError> {
-    let own_index = run_git_text(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-    let beside = Path::new(&own_index).with_file_name(format!(
-        "cf4-shown-index-{}-{}",
-        std::process::id(),
-        NEXT_INDEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let step = |args: &[&str]| -> Result<String, WorktreeError> {
-        let out = git_with_index(dir, &beside, args)?;
-        if out.success() {
-            Ok(said(&out.stdout))
-        } else {
-            Err(WorktreeError::Git {
-                cmd: format!("git {} (in an index of its own)", args[0]),
-                stderr: said(&out.stderr),
-            })
-        }
-    };
-    let made = step(&["read-tree", tree]).and_then(|_| {
-        let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        step(&args)?;
-        step(&["write-tree"])
-    });
-    let _ = std::fs::remove_file(&beside);
-    let _ = std::fs::remove_file(beside.with_extension("lock"));
-    made
 }
 
 /// Of `names` (files, or folders with what is under them), the files a tree holds.
@@ -738,57 +679,81 @@ fn status_entries(raw: &[u8]) -> Vec<StatusEntry> {
     entries
 }
 
+/// The project's merge drivers, each as an option that runs it with whatever it writes
+/// sent to the error stream.
+///
+/// A merge driver runs inside git's own merge and writes where git writes. Three looks in
+/// a row found a way for what one writes to be taken for git's answer: before it, with a
+/// NUL, and after it from a helper left running. So nothing a driver writes is where the
+/// answer is read: for this one command the driver is the person's own, run in a group
+/// whose output is the error stream. What it does to the files it merges is unchanged.
+fn drivers_kept_out_of_the_answer(repo_dir: &Path) -> Vec<String> {
+    let Ok(raw) = run_git(repo_dir, &["config", "-z", "--get-regexp", r"^merge\..*\.driver$"]) else {
+        // None is set: git ends badly when nothing matches.
+        return Vec::new();
+    };
+    let mut options = Vec::new();
+    // Each is "<key>\n<value>" and ended by a NUL.
+    for entry in raw.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let Some((key, command)) = entry.split_once('\n') else {
+            continue;
+        };
+        // A name with `=` in it cannot be given as an option: left as it is, and if it
+        // writes into the answer the answer is refused.
+        if key.contains('=') || command.trim().is_empty() {
+            continue;
+        }
+        options.push("-c".to_owned());
+        options.push(format!("{key}={{ {command}\n}} 1>&2"));
+    }
+    options
+}
+
 pub fn merge_tree_dry_run(
     repo_dir: &Path,
     base_oid: &str,
     branch_oid: &str,
 ) -> Result<MergeDryRun, WorktreeError> {
-    // A merge driver of the project's runs inside this command and writes where git
-    // writes: whatever it likes, an object's id and a NUL among it. It runs before git
-    // gives its answer, so git's answer is what stands last, and nothing before it is
-    // taken for it.
-    //
-    // With `-z`, a merge that is clean ends in the merged tree's id and one NUL, and
-    // nothing after. One that conflicts goes on after the id: the names where it
-    // conflicts, each NUL-ended, an empty one, and git's own words.
-    let out = git(
-        repo_dir,
-        &["merge-tree", "--write-tree", "--name-only", "-z", base_oid, branch_oid],
-    )?;
-    // The id a run of bytes ends in, when it ends in one and that is a tree.
-    let tree_at_the_end_of = |bytes: &[u8]| -> Option<String> {
-        let id = bytes.len().checked_sub(base_oid.len()).map(|at| &bytes[at..])?;
+    let mut args = drivers_kept_out_of_the_answer(repo_dir);
+    args.extend(
+        ["merge-tree", "--write-tree", "--name-only", "-z", base_oid, branch_oid].map(str::to_owned),
+    );
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git(repo_dir, &args)?;
+    // With `-z`, a merge that is clean answers with the merged tree's id and one NUL, and
+    // nothing else. One that conflicts goes on: the names where it conflicts, each
+    // NUL-ended, an empty one, and git's own words. The answer is taken only when it is
+    // exactly that: anything else there was written by something that is not git, and
+    // which of it is the answer cannot be told.
+    let is_a_tree = |id: &[u8]| -> Option<String> {
         let id = std::str::from_utf8(id).ok()?;
-        (!id.is_empty()
+        (id.len() == base_oid.len()
             && id.bytes().all(|b| b.is_ascii_hexdigit())
             && run_git_text(repo_dir, &["cat-file", "-t", id]).is_ok_and(|kind| kind == "tree"))
         .then(|| id.to_owned())
     };
-    let failed = || WorktreeError::Git {
-        cmd: format!("git merge-tree --write-tree {base_oid} {branch_oid}"),
-        stderr: said(&out.stderr),
+    let cmd = format!("git merge-tree --write-tree {base_oid} {branch_oid}");
+    let not_gits_alone = || WorktreeError::Git {
+        cmd: cmd.clone(),
+        stderr: "something beside git wrote into git's answer (a merge driver of the project's that writes to its output), so the merge could not be read; nothing was merged".to_owned(),
     };
     match out.code {
         Some(0) => out
             .stdout
             .strip_suffix(b"\0")
-            .and_then(tree_at_the_end_of)
+            .and_then(is_a_tree)
             .map(|tree_oid| MergeDryRun::Clean { tree_oid })
-            .ok_or_else(failed),
+            .ok_or_else(not_gits_alone),
         Some(1) => {
-            let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
-            // Git's id is the last thing there that ends in a tree's id; the names follow.
-            let mut paths: Vec<String> = fields
-                .iter()
-                .rposition(|field| tree_at_the_end_of(field).is_some())
-                .map(|at| {
-                    fields[at + 1..]
-                        .iter()
-                        .take_while(|name| !name.is_empty())
-                        .map(|name| String::from_utf8_lossy(name).into_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut fields = out.stdout.split(|&b| b == 0);
+            let mut paths: Vec<String> = Vec::new();
+            if fields.next().and_then(is_a_tree).is_some() {
+                paths = fields
+                    .take_while(|name| !name.is_empty())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .collect();
+            }
             // A conflict is one whatever could be read of where: it is never shown as none.
             if paths.is_empty() {
                 paths.push("(git did not say in which files)".to_owned());
@@ -798,7 +763,10 @@ pub fn merge_tree_dry_run(
                 details: String::from_utf8_lossy(&out.stdout).replace('\0', "\n").trim().to_owned(),
             })
         }
-        _ => Err(failed()),
+        _ => Err(WorktreeError::Git {
+            cmd,
+            stderr: said(&out.stderr),
+        }),
     }
 }
 
@@ -927,6 +895,35 @@ pub fn paths_in_commits(
     head: &str,
 ) -> Result<Vec<String>, WorktreeError> {
     paths_in_commits_of(repo_dir, base, &[head.to_owned()])
+}
+
+/// Every path that a commit of the copy's own touched: the commits up to `head` that are
+/// neither in `base` nor in what the project has checked out (`ours`). A commit the
+/// project itself made, which the copy took by a fast-forward or a merge, is not the
+/// copy's; and a merge is asked what it has otherwise than every one of its parents, so
+/// that what it only brought in from the project is not its own either.
+pub fn paths_in_own_commits(
+    repo_dir: &Path,
+    base: &str,
+    ours: &str,
+    head: &str,
+) -> Result<Vec<String>, WorktreeError> {
+    let (not_base, not_ours) = (format!("^{base}"), format!("^{ours}"));
+    let commits = run_git_text(repo_dir, &["rev-list", head, &not_base, &not_ours])?;
+    let mut paths = Vec::new();
+    for commit in commits.lines().filter(|line| !line.is_empty()) {
+        let raw = run_git(
+            repo_dir,
+            &["diff-tree", "-r", "-c", "--root", "--no-commit-id", "--name-only", "-z", commit],
+        )?;
+        for path in raw.split(|&b| b == 0).filter(|path| !path.is_empty()) {
+            let path = String::from_utf8_lossy(path).into_owned();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
 }
 
 /// As [`paths_in_commits`], for the commits after `base` up to any of `tips`. A tip git no
@@ -1211,7 +1208,9 @@ pub fn unfinished_work(checkout_dir: &Path) -> Result<Vec<String>, WorktreeError
     for name in names {
         let quiet = QUIET.contains(&name.as_str())
             || name.starts_with("fsmonitor")
-            || name.starts_with("sharedindex.");
+            || name.starts_with("sharedindex.")
+            // The index of its own that a look at the copy makes its tree in, for a moment.
+            || name.starts_with("cf4-shown-index-");
         if !quiet {
             note(in_words(&name, own));
         }

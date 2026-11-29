@@ -286,24 +286,34 @@ describe("what a task changed", () => {
   });
 
   it("lists the files, then the patch line by line", () => {
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: [], conflicts: [] }} />);
+    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: [], conflicts: [], withheld: false }} />);
     expect(texts(page, ".changed-files li")).toEqual(["addeda.txt"]);
     expect([...page.querySelectorAll(".patch-line")].map((line) => line.getAttribute("data-line"))).toEqual(["file", "added"]);
   });
 
   it("says first what the patch does not show", () => {
     const note = "A git repository of its own is inside the copy: vendor. Git would record only a link to it, and none of its files: an accept refuses it.";
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "vendor", kind: "added" }], patch: "+Subproject commit 0123", notes: [note], conflicts: [] }} />);
+    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "vendor", kind: "added" }], patch: "+Subproject commit 0123", notes: [note], conflicts: [], withheld: false }} />);
     expect(texts(page, ".changes-note")).toEqual([note]);
     expect(page.body.firstElementChild?.className).toBe("changes-note");
     // And when nothing else is changed.
-    const bare = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: [] }} />);
+    const bare = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: [], withheld: false }} />);
     expect(texts(bare, ".changes-note")).toEqual([note]);
   });
 
   it("says so when nothing is changed yet", () => {
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [], conflicts: [] }} />);
+    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [], conflicts: [], withheld: false }} />);
     expect(text(page.body)).toBe("Nothing is changed in the copy yet.");
+  });
+
+  it("says that the changes are not shown, and why, of work that is not drawn", () => {
+    // Work that holds a file only lent to its copy: not drawn, which is another thing
+    // than nothing being changed.
+    const note = "Its work holds files that are only lent to the copy: .env.local.";
+    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: ["(files that are only lent to the copy are in its work)"], withheld: true }} />);
+    expect(texts(page, ".changes-note")).toEqual([note]);
+    expect(text(page.body)).toContain("Its changes are not shown.");
+    expect(text(page.body)).not.toContain("Nothing is changed");
   });
 });
 

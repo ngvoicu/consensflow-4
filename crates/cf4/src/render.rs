@@ -453,7 +453,10 @@ pub fn reply(reply: &BoardReply) -> String {
             out + &read
         }
         BoardReply::Diff { diff, shown } => {
-            let mut out = if diff.files.is_empty() {
+            let mut out = if diff.withheld {
+                // Not drawn, which is another thing than nothing being changed.
+                format!("{}'s changes are not shown.\n", diff.task_id)
+            } else if diff.files.is_empty() {
                 format!("{} has changed nothing yet.\n", diff.task_id)
             } else {
                 let mut out = format!("{} changed {} file(s):\n", diff.task_id, diff.files.len());

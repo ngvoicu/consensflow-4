@@ -3379,6 +3379,11 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
         );
     }
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
+    // Git's own folder is no project either.
+    let gits_own = scene.project.join(".git");
+    let refused = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: gits_own.to_string_lossy().into_owned(), name: None });
+    let HostResponse::Error { message, .. } = refused else { panic!("{refused:?}") };
+    assert!(message.contains("git's own folder"), "{message}");
 
     // `~` is the person's home folder, as it is everywhere: one slash after it or two.
     // With two, what follows was taken from the top of the disk.

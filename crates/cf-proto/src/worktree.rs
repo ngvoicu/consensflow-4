@@ -56,6 +56,11 @@ pub struct WorktreeDiff {
     /// is shown is then what the work itself changed, and an accept is refused.
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// Nothing of the work is drawn: it holds files that are only lent to its copy, and a
+    /// merge may carry their text anywhere. `files` and `patch` are empty for that reason,
+    /// not because nothing was changed; `notes` says which files.
+    #[serde(default)]
+    pub withheld: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

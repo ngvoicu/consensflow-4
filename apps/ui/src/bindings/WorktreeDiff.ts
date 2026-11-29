@@ -16,4 +16,10 @@ notes: Array<string>,
  * Where the work conflicts with the project, when it cannot be merged as it is: what
  * is shown is then what the work itself changed, and an accept is refused.
  */
-conflicts: Array<string>, };
+conflicts: Array<string>, 
+/**
+ * Nothing of the work is drawn: it holds files that are only lent to its copy, and a
+ * merge may carry their text anywhere. `files` and `patch` are empty for that reason,
+ * not because nothing was changed; `notes` says which files.
+ */
+withheld: boolean, };

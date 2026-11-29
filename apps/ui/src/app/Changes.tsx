@@ -77,6 +77,15 @@ export function ChangesOf({ diff }: { diff: WorktreeDiff }) {
       {note}
     </p>
   ));
+  if (diff.withheld) {
+    // Not drawn, which is another thing than nothing being changed: the notes say why.
+    return (
+      <>
+        {notes}
+        <p className="drawer-hint">Its changes are not shown.</p>
+      </>
+    );
+  }
   if (diff.files.length === 0) {
     return (
       <>

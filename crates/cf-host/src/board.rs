@@ -596,6 +596,14 @@ impl BoardRuntime {
                 "{dir} is not a git repository with a commit; each task gets a copy made by git"
             ))
         })?;
+        // Git's own folder, or a repository with no checked-out files, answers for a commit
+        // too and is no place to work in.
+        if !cf_worktrees::git::is_checkout(Path::new(&dir)) {
+            return Err(refused(format!(
+                "{dir} is git's own folder, or a repository with no checked-out files; a \
+                 project is a folder with a checkout of its repository"
+            )));
+        }
         // A copy is all of the repository, and what is lent, shown and merged is named from
         // its top: a folder inside one is no project. Said with where the top is.
         if let Ok(Some(top)) = cf_worktrees::git::below_the_top(Path::new(&dir)) {
