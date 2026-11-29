@@ -9,14 +9,14 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 ## Run it
 
 ```sh
-cargo test                                             # 393 pass, 38 ignored, no model called
+cargo test                                             # 408 pass, 44 ignored, no model called
 cargo test -p cf4 --test contract -- a_worker_that_forgets_to_report      # the owner's first case
 cargo test -p cf4 --test contract live_silent_claude -- --ignored --nocapture --exact   # live, on your login
 ```
 
 The last one starts a real Claude Code worker in a scratch project, asks it to write a file and report nothing, and prints the note the board wrote. Put `pi`, `agy`, `codex`, `devin` or `muse` for `claude`. A small model sometimes reports although asked not to; the test says so and is run again.
 
-The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 393 now, and passed three times in a row at `384d70e`.
+The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it was 393 at `384d70e` (three times in a row), and is 408 at `8b0aec8` (three times in a row) with the next piece, `accept.md`.
 
 ## What the owner asked for, and what is so
 
@@ -133,7 +133,7 @@ The owner, 2026-11-29: "we need to hold results from the board to the chief unti
 |---|---|
 | Hold until the Chief is free | So before, and still: nothing is brought to a seat that is at work, that waits for an answer in its terminal, or that the person is typing in [test] |
 | Queue them up | So before, and still: what is written waits in the store, in order, and is there after a restart [test] |
-| Bring them one by one | New. A read gives a seat the one message at the head of what waits for it and says how many more wait ("2 more wait for you: end your turn, and you are brought the next"). It is brought the next when its turn has ended. A second read in the same turn brings nothing more [test] [live] |
+| Bring them one by one | New. A read gives a seat the one message at the head of what waits for it and says how many more wait ("2 more wait for you: end your turn, and you are brought the next"). It is brought the next when its turn has ended. A second read in the same turn brings that same message again, said to be the same, and no other: an answer lost on its way is not a message lost (`accept.md`) [test] [live] |
 
 - **For every seat,** as in ConsensFlow 3, not the Chief alone. The person still reads everything written to them at once.
 - **The order:** a worker's task first (given or sent back), which is the work itself; then what the person wrote; then the rest. Each as it came. The person's line going ahead is my choice, and the owner's to change.
@@ -144,7 +144,7 @@ The owner, 2026-11-29: "we need to hold results from the board to the chief unti
 
 Seen live at `7583d6c`, each on the first run: a real Chief written three lines back to back answered them in order, a turn each, on all six harnesses (`live_queue_<harness>`); an ordinary task ran on all six. At `55de515`, with the review's fix, each on the first run: the forgotten report on all six (Codex and Pi too, whose small models had often reported anyway), one message a turn on Claude Code and Codex, an ordinary task on Claude Code, Codex and Pi. The rows after `agy`'s there ran with the next commit's one change on disk (which task "it has read now" names).
 
-Tests: `a_seat_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait`, `what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everything`, `a_worker_with_more_waiting_is_not_reminded_until_it_has_read_it_all` (engine); `a_seat_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number` (telling); `what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order`, `a_seat_that_reads_twice_in_one_turn_is_brought_nothing_more_for_that_turn`, `what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited`, `a_chief_that_does_not_read_is_told_of_once_however_many_results_wait` (contract). The first and the second-read test were seen to fail with their rule taken out.
+Tests: `a_seat_is_brought_one_message_at_a_time_oldest_first_and_the_rest_wait`, `what_the_person_wrote_goes_ahead_of_what_waited_and_a_task_ahead_of_everything`, `a_worker_with_more_waiting_is_not_reminded_until_it_has_read_it_all` (engine); `a_seat_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number` (telling); `what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order`, `a_seat_that_reads_twice_in_one_turn_is_brought_the_same_message_and_no_other`, `what_the_person_writes_to_the_chief_is_brought_ahead_of_what_waited`, `a_chief_that_does_not_read_is_told_of_once_however_many_results_wait` (contract). The first and the second-read test were seen to fail with their rule taken out.
 
 ## Three things that changed and that the owner will meet
 
@@ -163,4 +163,4 @@ The note was looked at in the window against a real host (`agy`): "For you" coun
 - **Seen with one harness only:** a real Chief reading its note, and a hook beside another, both on Claude Code. The other hook was a project's own, not the person's own settings.
 - **From the last look, not seen to happen:** a seat's call is checked against the seat having a terminal, not against the terminal it came from; and a line written to a worker just before its task is accepted waits for its next task without its writer being told.
 - **Settings files, by their times** (names and times only; nothing was read). `~/.claude.json` changed its time through the day: this session is itself Claude Code and writes that file, and it also moved during runs that started only Codex. `~/.codex/config.toml` changed its time once, at 15:17:02: none of these runs started Codex between 15:08 and 15:38, and the Codex reviewer on the owner's ConsensFlow 3 board was at work on T-36 then. No other settings file of the six harnesses changed its time between 14:58 and the end.
-- **Seen with the stand-in only, not with a real harness:** the person's line going ahead of what waited, and a second read in one turn bringing nothing more.
+- **Seen with the stand-in only, not with a real harness:** the person's line going ahead of what waited, and a second read in one turn bringing the same message again.
