@@ -1013,6 +1013,64 @@ impl Board {
         })
     }
 
+    /// Whether a seat holds work under way: a worker whose task is given, being worked on
+    /// or waiting for an answer. Such a seat is told of by its task, once for each round.
+    pub fn work_under_way(&self, seat_id: i64) -> Result<bool, BoardError> {
+        let Some(seat) = self.ledger.seat(seat_id)? else {
+            return Ok(false);
+        };
+        Ok(seat.role == SeatRole::Worker
+            && self.ledger.open_task_of(seat.id)?.is_some_and(|task| {
+                matches!(
+                    task.state,
+                    TaskState::Queued | TaskState::Working | TaskState::Waiting
+                )
+            }))
+    }
+
+    /// What was written to a seat that holds no work under way did not get to it, and the
+    /// board has stopped trying: the person is told of the Chief, since whatever its
+    /// workers report waits there; the Chief (the person where there is none) of a worker.
+    /// One note each time it is called: whoever calls keeps it to once for each message
+    /// that did not arrive. Nothing for a seat with work under way, which is told of by
+    /// its task.
+    pub fn tell_of_seat(&self, seat_id: i64, why: &str, gave_up: GaveUp) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(seat) = self.ledger.seat(seat_id)? else {
+                return Ok(false);
+            };
+            if self.work_under_way(seat.id)? {
+                return Ok(false);
+            }
+            let to = match seat.role {
+                SeatRole::Chief => Party::Person,
+                SeatRole::Worker => self
+                    .ledger
+                    .chief(seat.project_id)?
+                    .map_or(Party::Person, |chief| Party::Seat(chief.id)),
+            };
+            self.ledger.message_add(
+                &NewMessage {
+                    project_id: seat.project_id,
+                    to,
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Note,
+                    body: &text::unread_body(
+                        &seat.name,
+                        seat.role == SeatRole::Chief,
+                        why,
+                        gave_up,
+                        to == Party::Person,
+                    ),
+                    reply_to: None,
+                },
+                self.now(),
+            )?;
+            Ok(true)
+        })
+    }
+
     fn tell_of_task(&self, seat: &Seat, task: &Task, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
         // Work under way: a task reported done waits for whoever decides, not for its worker.
         let under_way = matches!(
@@ -2042,6 +2100,48 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
         assert!(!demo.board.turn_ended(worker).unwrap());
+    }
+
+    #[test]
+    fn a_chief_that_does_not_read_is_told_of_to_the_person() {
+        // A worker's result waits at a Chief whose terminal took nothing: everything
+        // stands still, and only the person can do something about it.
+        let demo = demo();
+        let chief = seat_of(&demo.chief).id;
+        let worker = seat_of(&demo.worker).id;
+        assert!(!demo.board.work_under_way(chief).unwrap());
+        for (gave_up, says, not) in [
+            (GaveUp::NotRead, "cf4 say chief ", "cf4 seat start"),
+            (GaveUp::Stuck, "until you have had a hand in its terminal", "cf4 say chief "),
+            (GaveUp::NotStarted, "Start it with: cf4 seat start chief", "cf4 say chief "),
+        ] {
+            assert!(demo.board.tell_of_seat(chief, "what the board saw", gave_up).unwrap());
+            let told = read(&demo, &Caller::Person);
+            assert_eq!(told.len(), 1, "{gave_up:?}");
+            assert_eq!((told[0].kind, told[0].from, told[0].task_id), (MessageKind::Note, Party::Board, None));
+            let body = &told[0].body;
+            assert!(body.contains("The Chief (chief) has not read what was last written to it: what the board saw"), "{body}");
+            assert!(body.contains(says), "{gave_up:?}: {body}");
+            assert!(!body.contains(not), "{gave_up:?}: {body}");
+        }
+        // The Chief itself is written nothing of it.
+        assert!(read(&demo, &demo.chief).is_empty());
+
+        // A worker that holds no task and does not read what the Chief wrote: the Chief
+        // is told, with what the Chief can do.
+        assert!(!demo.board.work_under_way(worker).unwrap());
+        assert!(demo.board.tell_of_seat(worker, "it was told twice and has not read", GaveUp::NotRead).unwrap());
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].body.contains("Worker w1 has not read what was last written to it: it was told twice and has not read"), "{}", told[0].body);
+        assert!(told[0].body.contains("cf4 say you "), "{}", told[0].body);
+        assert!(!told[0].body.contains("cf4 screen"), "{}", told[0].body);
+
+        // A worker in the middle of its task is told of by its task, and not this way.
+        given(&demo);
+        assert!(demo.board.work_under_way(worker).unwrap());
+        assert!(!demo.board.tell_of_seat(worker, "anything", GaveUp::NotRead).unwrap());
+        assert!(read(&demo, &demo.chief).is_empty());
     }
 
     #[test]

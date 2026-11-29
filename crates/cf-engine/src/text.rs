@@ -110,7 +110,6 @@ pub struct TroubleWith<'a> {
 /// told to it, and is not offered.
 pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
     use crate::board::Trouble;
-    use crate::delivery::GaveUp;
     let TroubleWith { task, worker, .. } = *with;
     let changes = format!("What it changed so far: cf4 task diff {task}.");
     let ask_the_person = "cf4 say you \"<what you want of them>\"";
@@ -155,28 +154,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                      written to it: {why}. {changes}"
                 )
             };
-            let next = match (gave_up, with.for_the_person) {
-                (GaveUp::NotRead, true) => format!(
-                    "A new line to it is told to it once more: cf4 say {worker} \"<text>\". \
-                     Its terminal: cf4 screen {worker}."
-                ),
-                (GaveUp::NotRead, false) => format!(
-                    "A new line to it is told to it once more: cf4 say {worker} \"<text>\". \
-                     Only the person can look at its terminal: {ask_the_person}."
-                ),
-                (GaveUp::Stuck, true) => format!(
-                    "Nothing more is told to it until you have had a hand in its terminal: \
-                     in the window, type there or press Enter. What it shows: cf4 screen {worker}."
-                ),
-                (GaveUp::Stuck, false) => format!(
-                    "Nothing more is told to it until the person has had a hand in its \
-                     terminal: {ask_the_person}."
-                ),
-                (GaveUp::NotStarted, true) => format!("Start it with: cf4 seat start {worker}."),
-                (GaveUp::NotStarted, false) => {
-                    format!("Only the person can start it: {ask_the_person}.")
-                }
-            };
+            let next = what_would_help(worker, *gave_up, with.for_the_person);
             format!("{what} The board has stopped trying by itself. {next}")
         }
         Trouble::TerminalEnded => {
@@ -191,6 +169,62 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             )
         }
     }
+}
+
+/// What would get a seat going that the board has stopped trying to reach, as its reader
+/// may do it: a new line is told to a seat that was told and did not read; when no turn
+/// began, or its harness did not take the message, nothing more is told until the person
+/// has had a hand in its terminal; one that could not be started, the person starts.
+fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person: bool) -> String {
+    use crate::delivery::GaveUp;
+    let ask_the_person = "cf4 say you \"<what you want of them>\"";
+    match (gave_up, for_the_person) {
+        (GaveUp::NotRead, true) => format!(
+            "A new line to it is told to it once more: cf4 say {seat} \"<text>\". Its \
+             terminal: cf4 screen {seat}."
+        ),
+        (GaveUp::NotRead, false) => format!(
+            "A new line to it is told to it once more: cf4 say {seat} \"<text>\". Only the \
+             person can look at its terminal: {ask_the_person}."
+        ),
+        (GaveUp::Stuck, true) => format!(
+            "Nothing more is told to it until you have had a hand in its terminal: in the \
+             window, type there or press Enter. What it shows: cf4 screen {seat}."
+        ),
+        (GaveUp::Stuck, false) => format!(
+            "Nothing more is told to it until the person has had a hand in its terminal: \
+             {ask_the_person}."
+        ),
+        (GaveUp::NotStarted, true) => format!("Start it with: cf4 seat start {seat}."),
+        (GaveUp::NotStarted, false) => format!("Only the person can start it: {ask_the_person}."),
+    }
+}
+
+/// What is said of a seat that holds no work under way and has not read what was written
+/// to it: of the Chief to the person, since whatever its workers report waits there; of a
+/// worker to whoever leads it.
+pub fn unread_body(
+    seat: &str,
+    is_chief: bool,
+    why: &str,
+    gave_up: crate::delivery::GaveUp,
+    for_the_person: bool,
+) -> String {
+    let who = if is_chief {
+        format!("The Chief ({seat})")
+    } else {
+        format!("Worker {seat}")
+    };
+    let waits = if is_chief {
+        " What its workers report waits there until it reads."
+    } else {
+        ""
+    };
+    format!(
+        "{who} has not read what was last written to it: {why}.{waits} The board has stopped \
+         trying by itself. {}",
+        what_would_help(seat, gave_up, for_the_person)
+    )
 }
 
 /// The most characters of what a worker said that are kept and passed on.

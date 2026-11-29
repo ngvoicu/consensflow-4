@@ -2751,6 +2751,54 @@ fn the_hooks_command_leaves_the_reply_whole_says_nothing_and_is_never_an_error()
 }
 
 #[test]
+fn a_chief_that_does_not_read_what_its_worker_reported_is_told_of_to_the_person_once() {
+    let scene = Scene::new(Door::TypedLine);
+    // It takes each line typed to it and runs a turn, and never reads.
+    scene.seat("chief", "chief", &["true", "true", "true", "true", "true", "true"]);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The result waits at the Chief. The board tells it, tells it again, and stops: the
+    // person is told, with what the person can do.
+    wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("The Chief (chief) has not read what was last written to it: it was told twice and has not read"), "{told}");
+    assert!(told.contains("What its workers report waits there"), "{told}");
+    assert!(told.contains("cf4 say chief ") && told.contains("cf4 screen chief"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(scene.board().unread_for_you, 0);
+    // The result is the Chief's still, and the task is as its worker reported it.
+    assert_eq!(seat_shown(&scene, "chief").unread, 1);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+
+    // Written to as the note says: it is told once more, does not read, and the person is
+    // told once more, for this time.
+    scene.cf4(&["say", "chief", "Your worker has reported."]);
+    wait(30, "the person to be told once more", || scene.board().unread_for_you >= 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(scene.board().unread_for_you, 1);
+}
+
+#[test]
+fn a_chief_that_cannot_be_started_for_what_its_worker_asks_is_told_of_to_the_person() {
+    let scene = Scene::with(Scripted {
+        door: Door::TypedLine,
+        start: Start::Dies,
+        briefed: true,
+        says: false,
+    });
+    scene.seat("chief", "chief", &[]);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    wait(20, "the person to be told the Chief could not be started", || scene.board().unread_for_you >= 1);
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("The Chief (chief) has not read what was last written to it: its harness ended at start 2 times in a row"), "{told}");
+    assert!(told.contains("Start it with: cf4 seat start chief"), "{told}");
+    assert_eq!(told.matches("note from board").count(), 1, "{told}");
+}
+
+#[test]
 fn a_result_or_a_question_reaches_the_chief_with_nothing_added() {
     for (step, expected) in [
         ("cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'", "T-1 is done: hello.txt says hi"),

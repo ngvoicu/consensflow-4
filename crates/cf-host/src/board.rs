@@ -170,6 +170,9 @@ struct SeatSlot {
     ended_pane: Option<String>,
     failed_starts: u32,
     start_error: Option<String>,
+    /// Somebody was told that what is unread did not get to this seat, which holds no work
+    /// under way: told once, until the seat reads, is being told again, or is started.
+    told_unread: bool,
 }
 
 pub struct BoardRuntime {
@@ -765,7 +768,11 @@ impl BoardRuntime {
                     Caller::Seat(seat) => self
                         .slots()
                         .get_mut(&seat.id)
-                        .and_then(|slot| slot.live.as_mut())
+                        .and_then(|slot| {
+                            // It read: whatever was said of it not being reached is over.
+                            slot.told_unread = false;
+                            slot.live.as_mut()
+                        })
                         .and_then(|live| {
                             // The agent's own read is the receipt of what its pane was told.
                             live.telling.read();
@@ -1052,11 +1059,34 @@ impl BoardRuntime {
             }
         };
         let Some((why, gave_up)) = gave_up else {
+            // It is being told, or waits on something that ends by itself: whatever was
+            // said of it not being reached is over.
+            if let Some(slot) = self.slots().get_mut(&seat_id) {
+                slot.told_unread = false;
+            }
             return;
         };
-        let trouble = Trouble::NotReached { why: &why, gave_up };
-        if let Ok(true) = self.board.tell_of(seat_id, &trouble) {
-            self.announce(seat_id);
+        if self.board.work_under_way(seat_id).unwrap_or(false) {
+            // Told of by its task, once for each round: the mark is with the task.
+            let trouble = Trouble::NotReached { why: &why, gave_up };
+            if let Ok(true) = self.board.tell_of(seat_id, &trouble) {
+                self.announce(seat_id);
+            }
+            return;
+        }
+        // The Chief, or a worker that holds no work under way: once, however much more is
+        // written to it meanwhile, until it reads, is being told again, or is started. What
+        // a terminal was told is this host's to know, and so is this.
+        let first = self
+            .slots()
+            .get_mut(&seat_id)
+            .is_some_and(|slot| !std::mem::replace(&mut slot.told_unread, true));
+        if first {
+            if let Ok(true) = self.board.tell_of_seat(seat_id, &why, gave_up) {
+                self.announce(seat_id);
+                // Whoever was written to is told in turn.
+                self.wake.notify_one();
+            }
         }
     }
 
@@ -1268,6 +1298,7 @@ impl BoardRuntime {
                     self.panes.kill(&old);
                 }
                 slot.start_error = None;
+                slot.told_unread = false;
                 slot.live = Some(live);
                 drop(slots);
                 self.rt.spawn(Arc::clone(self).watch(seat.id, pane));
