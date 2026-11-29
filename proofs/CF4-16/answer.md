@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. Two more looks, at the rebuilt screens and at that fix, both came back ready.**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. Two more looks, at the rebuilt screens and at that fix, both came back ready. Eight more looks (checks 18 to 25), at the project things the host gained and at how `cf4` reads a folder and a command line, found nineteen more over the bar, each fixed from a test that failed first; the last of them was the last look at the command line for this step. Looking at the window again on 2026-11-29 found one more, fixed: its inbox could mark messages read that it then did not show.**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
@@ -10,13 +10,13 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 377 pass, 32 ignored, no model called
-(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 169 pass, 2 more with a built host
+cargo test                         # 379 pass, 32 ignored, no model called
+(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 175 pass, 2 more with a built host
 ```
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. The eye on the worker's row shows its terminal beside the Chief's. When the task is Done, click it, look at Changes, accept it; the Done column is at the board's right, so drag the divider or scroll the board sideways. Closing the window ends the demo.
 
-The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; with them and the fixes of checks 18 and 19 it is 323, and the window's 171 with a built host. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
+The Rust suite passed ten times in a row, 303 tests each, on `325f2a1`, before the project things; it is 379 now, and passed five times in a row at `b75c1c2`; the window's is 177 with a built host. The script was run again at `e9204ba` with `agy`, through to the window with its board and the Chief at work. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
 
 ## What the owner decided, and what is still his
 
@@ -259,6 +259,10 @@ Each from a test that failed first.
 | 25 (T-44) | the same | its probes of check 24 again, at `b8cc397` | Not ready: one finding blocks, fixed. All three of check 24's reproductions are confirmed fixed, and its owner's-list probes hold. Found: a report in quotes that begins `--help=…` printed help and left its task open with nothing said. A switch written with a value is never run as the switch, and the message says how to write it as text. This was the last look at the command line for this step [probe] |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
+
+## Found by looking at the window again (2026-11-29)
+
+Opening the inbox in the development page said "Nothing new for you" over a note that was waiting, and the note was gone: marked read, and shown nowhere. The dialog read the inbox from its own drawing; the development page draws a dialog twice, the first answer was dropped with the first drawing, and the second read found nothing left. The app draws once, so there it took shutting the dialog in the moment before the answer came. The inbox is now read once, where its answer is never dropped (`InboxRead`, `apps/ui/src/state/inboxRead.ts`), and what was read is shown whatever happened to the dialog meanwhile [test]. Seen after the fix, against a real host: a note of several lines in "For you" and in the inbox, each line on its own; and Start on a worker that holds no task, which then reads "Ready for a task" [live].
 
 ## Not done
 

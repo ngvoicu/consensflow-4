@@ -1,6 +1,6 @@
 # CF4-17 — The handoff between the Chief and the workers
 
-**The host owns the handoff. When the Chief gives work, the worker gets it, or the Chief hears that it did not. When a worker stops, the Chief can tell what happened even if the worker forgot a `cf4` command: it gets one note naming the worker and the task, with the worker's own words on Claude Code, Pi and `agy`. Only a worker's own report marks a task done. Seen live on all six harnesses. Another model looked at it four times and found three faults over the bar and nine more worth fixing; all are fixed but two, which belong to the next two pieces. Its last look: ready, nothing blocks.**
+**The host owns the handoff. When the Chief gives work, the worker gets it, or the Chief hears that it did not. When a worker stops, the Chief can tell what happened even if the worker forgot a `cf4` command: it gets one note naming the worker and the task, with the worker's own words on Claude Code and Pi, and the first line of them on `agy`. Only a worker's own report marks a task done. Seen live on all six harnesses. Another model looked at it four times and found three faults over the bar and nine more worth fixing; all are fixed but two, which belong to the next two pieces. Its last look: ready, nothing blocks.**
 
 This is the first piece of step 6, not the whole step. Run on 2026-11-29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code); written by Claude Fable 5.2.
 
@@ -9,14 +9,14 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 ## Run it
 
 ```sh
-cargo test                                             # 377 pass, 32 ignored, no model called
+cargo test                                             # 379 pass, 32 ignored, no model called
 cargo test -p cf4 --test contract -- a_worker_that_forgets_to_report      # the owner's first case
 cargo test -p cf4 --test contract live_silent_claude -- --ignored --nocapture --exact   # live, on your login
 ```
 
 The last one starts a real Claude Code worker in a scratch project, asks it to write a file and report nothing, and prints the note the board wrote. Put `pi`, `agy`, `codex`, `devin` or `muse` for `claude`. A small model sometimes reports although asked not to; the test says so and is run again.
 
-The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 377 at the last commit.
+The Rust suite passed eight times in a row at `03ad79c` (359 tests each) and five times at `69ef1c1` (367 each); it is 379 now, and passed five times in a row at `b75c1c2`.
 
 ## What the owner asked for, and what is so
 
@@ -26,7 +26,7 @@ His text of 2026-11-29, and his bar for it the same day: "the integration betwee
 |---|---|
 | Chief to worker: track the assignment until the worker reads it; if delivery stalls after the retries, one actionable notice in the Chief's inbox | One note when the board has stopped trying: the worker was told twice and has not read, was told and no turn began, could not be started, or was stopped by the person. It says which task did not reach which worker, why, and what would help in that case [test] |
 | Worker to Chief: a result or a question the worker reported is the message, and nothing is added | So [test] [live: an ordinary task on all six, two results and no note of the board's] |
-| If it reported neither: its final response where the harness exposes it reliably, else a factual notice | The worker is reminded once, as before. Silent again, the Chief gets one note. On Claude Code, Pi and `agy` it carries what the worker said; on Codex, Devin and Muse Code it is the plain note [test] [live] |
+| If it reported neither: its final response where the harness exposes it reliably, else a factual notice | The worker is reminded once, as before. Silent again, the Chief gets one note. On Claude Code and Pi it carries what the worker said, on `agy` the first line of it; on Codex, Devin and Muse Code it is the plain note [test] [live] |
 | Keep the task open; only an explicit completion report marks it done | So. Nothing but `cf4 task finish` moves a task to done [test] [probe: both looks searched for another way and found none] |
 | Structured harness events and board records; no terminal text read, no draft interrupted | The words come from Pi's extension event, Claude Code's hook payload and `agy`'s own status report. Nothing is read off a screen. A note is a message like any other and is held while the person types [test] |
 | Exactly one update identifying the task | One for each round: until the worker reports or asks, the task is sent back or answered, or the Chief or the person writes to the worker [test] |
@@ -49,13 +49,13 @@ A note names only what its reader may run. The Chief is never offered `cf4 scree
 
 ## The six harnesses
 
-"Words" means the note carries what the worker said as its turn ended; "plain" means the note without them. Every row was seen live at `b8cc397`, the last commit that changed what a harness runs, unless it says otherwise.
+"Words" means the note carries what the worker said as its turn ended; "plain" means the note without them. Every row was seen live at `b8cc397` unless it says otherwise. The rows after Claude Code's ran with the next commit's one change already on disk (a switch written with a value is refused); `agy` was run once more at `b75c1c2`, the last commit that changed anything a harness runs.
 
 | Harness | The Chief gets | How the words come | Seen live |
 |---|---|---|---|
 | Claude Code | words | one hook for the launch (`--settings`), which Claude Code hands the agent's last reply | yes, first run. Also with a real Chief, who read the note; and in a project that has an end-of-turn hook of its own, which ran both times beside ConsensFlow's |
 | Pi | words | the extension ConsensFlow already loads; Pi hands it the run's messages as the run ends | yes, first run. Its small model often reports the task although asked not to, and the case is then not reached: at `e64bd2c` it took seven runs |
-| `agy` | words | its own report that the turn ended carries the agent's last reply as one line | yes, first run; three runs with the words in all |
+| `agy` | the first line | its own report that the turn ended carries the first line of the agent's last reply: asked for five lines, it replied with five and reported the first. The note says "the first line" | yes, first run, at `b8cc397` and again at `b75c1c2` with that wording; five runs in all |
 | Codex | plain | none: its report carries no line | at `e64bd2c`, third run, and at `d8a0b00`, first run. At `b8cc397` its model reported the task in each of six runs, so the case was not reached; an ordinary Codex task ran there |
 | Devin | plain | none: its report says "Devin finished" | yes, first run |
 | Muse Code | plain | none: its report carries no line | yes, first run |
@@ -81,9 +81,10 @@ What was looked at for the other three and not used:
 
 ## What makes the words safe to pass on
 
+- **A line is not passed off as the whole.** Where a harness hands over only the first line of what was said (`agy`), the note says so [test] [live].
 - **They are that turn's.** A reply in a file counts only if it was left since the turn began; what an earlier turn left is never passed off as a later one's. One that is not there yet is looked for up to 1.5 seconds, outside everything the host holds; without it the note is the plain one. On Claude Code the reply was there 23 to 79 ms before the turn's end was seen, in four runs; on Pi 49 ms, in one (a second Pi run could not be timed: the test saw one of its two turns end) [live]. `agy`'s comes with the report itself [test].
 - **They cannot pass for the board's.** Each line is marked `> `, every character that ends a line ends it, and the note says they are the worker's words and no report [test].
-- **They do nothing to a terminal.** Colours, titles and every control character are taken out; they are cut at a thousand characters and said to be cut [test].
+- **They do nothing to a terminal.** Colours, titles and every control character are taken out; they are cut at a thousand characters and said to be cut, with how long they were when that is known [test].
 - **The hook cannot hold a turn up.** `cf4 turn-said` asks no host, prints nothing and is never an error, whatever it is handed. Pi's handler leaves nothing for a run that was stopped or failed, and swallows its own errors [test].
 - **Nothing of the person's is read or changed.** Claude Code's hook is left out when the seat's own arguments carry `--settings`: theirs is kept [test].
 - **They are forgotten with their round:** a report, a question, or a line from the Chief or the person [test].
@@ -120,6 +121,15 @@ The first two, the Chief running what its note names, the late reader and the st
 | T-39 | the same | the fixes, the worker's words, and the Chief that does not read, at `69ef1c1` | Not ready: one finding blocks. A line to a worker whose task was accepted: a start was offered that starts nothing, and the note came back after everything the person did. Fixed. Its T-37 findings are confirmed fixed. Two more: the worker's words could step out of their marks at a line separator (fixed); a Chief that does not read is told of once for each new message (left: bringing the Chief one message at a time settles it). Nothing found that moves a task but its worker's report, that passes an earlier turn's words, or that lets the hook hold a turn up [probe] |
 | T-41 | the same | the fixes of T-39 and `agy`'s way, at `55190b7` | Not ready: one finding blocks. A line written to a worker just before its task was accepted was marked read and never seen: the worker's read waited for the board while the accept ended its terminal, and was carried out after. Fixed: a seat's call from a terminal that is gone is not carried out, and the line is read with the worker's next task (the test fails three runs in three without it). Its T-39 probes all hold. Two more, both fixed: a status report longer than 8192 bytes was dropped whole and the seat shown at work for good; an answer to a worker whose task is finished was kept for its next task. The words `agy` sends cannot be another turn's [probe] |
 | T-43 | the same | its T-41 probes again, at `b8cc397` | **Ready: nothing blocks.** Every T-41 reproduction is fixed, and T-39's still are. Refusing a seat's call from a terminal that is gone gets in the way of nothing a seat ordinarily does: its last `cf4 task finish` and a call through the board's MCP server come from a live terminal. Two for the owner's list, neither seen to happen: the check is by seat, not by terminal (a terminal that ends while its call waits, and a new one started before that call gets the board's turn); a line written just before an accept waits for the worker's next task and its writer hears nothing [probe] |
+
+## Two things that changed and that the owner will meet
+
+- **A line to a worker that holds no task is refused,** with where it belongs (its next task). In ConsensFlow 3 a member can be written to between tasks; here a worker has a terminal only while it holds a task.
+- **A report that holds a bare `--word` outside quotes is refused,** with the fix in the message (`cf4 task finish -- <text>`). It used to go through, sometimes without the word.
+
+## In the window
+
+The note was looked at in the window against a real host (`agy`): "For you" counts it, and the inbox shows it with each line on its own. That look found the inbox could mark messages read without showing them; it is fixed (`proofs/CF4-16/answer.md`). The app itself was built and the demo script run at `e9204ba`.
 
 ## Not done
 
