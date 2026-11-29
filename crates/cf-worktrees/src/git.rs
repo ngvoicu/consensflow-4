@@ -441,6 +441,34 @@ pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>,
         .collect())
 }
 
+/// Each of `paths` that is a file in a tree: its path, how long it is, and its blob's id.
+pub fn blobs_in(dir: &Path, tree: &str, paths: &[&str]) -> Result<Vec<(String, u64, String)>, WorktreeError> {
+    let mut blobs = Vec::new();
+    // Asked for in turns: there may be more paths than one command takes.
+    for some in paths.chunks(200) {
+        let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", tree, "--"];
+        let named: Vec<String> = some.iter().map(|path| format!(":(top,literal){path}")).collect();
+        args.extend(named.iter().map(String::as_str));
+        let raw = run_git(dir, &args)?;
+        // "<mode> blob <id> <size>\t<path>", each ended by a NUL.
+        for entry in raw.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
+            let entry = String::from_utf8_lossy(entry);
+            let Some((head, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            let mut words = head.split_whitespace();
+            if let (Some(_), Some("blob"), Some(id), Some(size)) =
+                (words.next(), words.next(), words.next(), words.next())
+            {
+                if let Ok(size) = size.parse() {
+                    blobs.push((path.to_owned(), size, id.to_owned()));
+                }
+            }
+        }
+    }
+    Ok(blobs)
+}
+
 /// How large each of `paths` is in a tree, for those that are files there.
 pub fn sizes_in(
     dir: &Path,
