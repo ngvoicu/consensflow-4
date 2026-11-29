@@ -3393,7 +3393,7 @@ fn what_waits_for_a_busy_chief_is_brought_one_message_a_turn_in_order() {
 }
 
 #[test]
-fn a_seat_that_reads_twice_in_one_turn_is_brought_nothing_more_for_that_turn() {
+fn a_seat_that_reads_twice_in_one_turn_is_brought_the_same_message_and_no_other() {
     // An agent that reads until nothing is left would have the lot in one turn.
     let scene = Scene::new(Door::TypedLine);
     three_things_wait_for_a_busy_chief(&scene, "cf4 inbox; echo '-- again'; cf4 inbox");
