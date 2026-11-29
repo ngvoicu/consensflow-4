@@ -1,6 +1,6 @@
 # CF4-16 — The window
 
-**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. The look at that fix came back ready; the look at the rebuilt screens is asked for and not back.**
+**ConsensFlow 4 has a window: a desktop app that shows a project's board and its seats' real terminals, and does from there what `cf4` does. It is drawn as ConsensFlow 3's window is, by the owner's decision. Two other models checked the window and the host under it in fifteen looks before that decision and found twenty-eight faults over the bar by their count: twenty-six are fixed and were looked at again, two I rank below the bar. Clicking through the rebuilt window against a real host then found one more in the host, which is fixed: a seat whose folder was not a folder was started in the person's home folder. Two more looks, at the rebuilt screens and at that fix, both came back ready.**
 
 Run on 2026-11-28 and 29 on macOS 27.0. Checked by Claude Opus 5.5 (Claude Code) and GPT-6.2 Astra (Codex); written by Claude Fable 5.2.
 
@@ -11,12 +11,12 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
 cargo test                         # 303 pass, 23 ignored, no model called
-(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 144 pass, 2 more with a built host
+(cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 151 pass, 2 more with a built host
 ```
 
 The script builds everything, starts a Chief and a worker on a small model in a scratch folder, and opens the window. The eye on the worker's row shows its terminal beside the Chief's. When the task is Done, click it, look at Changes, accept it; the Done column is at the board's right, so drag the divider or scroll the board sideways. Closing the window ends the demo.
 
-On `d39782e` the Rust suite passed twice, 303 tests each, and the window's 146 with a built host. Ten runs in a row, and one with only 256 open files allowed, were on `f2633e2`, before the rebuild.
+On the code as it stands the Rust suite passed ten times in a row, 303 tests each (`325f2a1`; nothing in Rust changed after it), and the window's 153 with a built host. One run with only 256 open files allowed was on `f2633e2`, before the rebuild.
 
 ## What the owner decided, and what is still his
 
@@ -58,6 +58,9 @@ On `d39782e` unless a row says otherwise. **The app** is the real window, opened
 | The eye on a worker's row shows its terminal at the right of the Chief's, brings it into view and gives it the keyboard; Hide takes it out; shown again it has its whole history | the pages [live] |
 | Ctrl+Tab goes from card to card and round, the row moving with it; the map marks what is in view and which is typed into | the pages [live] |
 | A key typed into a worker's read-only card does not reach its prompt | the pages, Codex [live] |
+| "hi" typed into the Chief's terminal while the row rested on a worker's card: the Chief's prompt took it and the row stayed where it was | the pages, real keys, Codex [live] (`325f2a1`) |
+| That draft left unsent held a message for the Chief: its card said "Held: you have unsent text in its terminal; send it, or clear it and press Enter there" and "1 unread"; Shift+Enter made a second line in the draft and sent nothing; the draft deleted, the hold went, the Chief was told, read, and answered | the pages; `cf4 say`, then the card watched [live] (`325f2a1`) |
+| A worker's switch turned on: a key reached its prompt. Turned off again: the next key did not | the pages, Codex [live] (`325f2a1`) |
 | A task made in the New task dialog and given to a worker is on the board at once, and its worker starts | the pages [live] |
 | Stop on a worker's card in the middle of a command, asked twice: its terminal ends, row and card say "Stopped by you", Start on the row starts it and it is told to read | the pages; `window-seat-stopped.png` [live] |
 | Accept in the drawer: "T-1 is merged into the project (…). Its copy is removed." | the pages; the changes shown first [live] |
@@ -66,8 +69,9 @@ On `d39782e` unless a row says otherwise. **The app** is the real window, opened
 | A worker whose copy's place is taken by a plain file: Start is refused, row and card say "its copy's folder, …, is not a folder", once; the folder put back, Start starts it in its copy | the pages; `window-start-failed.png`; the harness's own line names the copy's folder [live] |
 | The host stopped and started again under the open window, twice: the window reads the board again by itself | the pages [live], after the fix of the dev bridge below |
 | The divider moved by the arrow keys and by the pointer; the share is kept | the pages |
+| The app opened on a home with no project says how to add one; a project, a seat and a task added from the command line while it was open appeared in it, the task nobody holds on a row of its own | the app, captured before and after [live] (the last commit) |
 
-No harness settings file of mine changed. `~/.codex/config.toml` got a newer time at 13:31:57 on 2026-11-29: another Codex session, started from a shell on this machine at 13:31:45 and not by this host, was running; a scratch Codex seat started alone by this host afterwards, with the same arguments, left the file's time as it was. `~/.claude.json` is rewritten by Claude Code as it runs.
+**The harnesses' settings files.** `~/.codex/config.toml` got a newer time at 13:31:57 on 2026-11-29. Another Codex session, started from a shell on this machine at 13:31:45 and not by this host, was running then; a scratch Codex Chief started alone by this host afterwards left the file's time as it was, and so did the later run of typing. That does not cover the worker that ran in the home folder at 13:18: a write then would be hidden behind the later time. What speaks against one: that worker was not asked whether it trusts the folder (it went straight to work), and answering that question is when Codex writes a folder into that file. The file does name the home folder; I counted the line and read nothing else of it, and cannot say since when. `~/.claude.json` is rewritten by Claude Code as it runs.
 
 ### Before the rebuild
 
@@ -135,8 +139,10 @@ Two more, found here and not by a reviewer:
 
 Found after the owner's answer, clicking through the rebuilt window against a real host. Each fixed from a test that failed first.
 
-- **A seat whose folder was not a folder was started in the person's home folder.** I had put a plain file where a stopped worker's copy folder was, and pressed Start: its harness came up in `~`, with whatever it may do without asking. The library that opens a terminal starts a program in the home folder when the folder it is given is not one, and says nothing. A Chief whose project folder was moved was started there the same way, and moving a project's folder is an ordinary thing to do. A pane is now started in the folder it was given or not at all, the board checks the seat's place before it starts anything, and the seat shows the reason [test] [live]. I stopped that worker before it wrote anything; nothing was written in the home folder.
+- **A seat whose folder was not a folder was started in the person's home folder.** I had put a plain file where a stopped worker's copy folder was, and pressed Start: its harness came up in `~`, with whatever it may do without asking. The library that opens a terminal starts a program in the home folder when the folder it is given is not one, and says nothing. A Chief whose project folder was moved was started there the same way, and moving a project's folder is an ordinary thing to do. A pane is now started in the folder it was given or not at all, the board checks the seat's place before it starts anything, and the seat shows the reason [test] [live]. That test worker ran in the owner's home folder from 13:18 to 13:19 on 2026-11-29 and was stopped while it still waited in the `sleep` its task began with. What I checked afterwards: no file in the top of the home folder has a change time from 13:17:30 to 13:20:30, none was made there in that time, and the file it was to write is not there. Codex keeps its own records of every session under `~/.codex`, as for any run.
 - **A task's changes, asked for when its copy is not at its place, said "I/O error: No such file or directory (os error 2)".** They say where the copy was looked for [test] [live].
+- **A host that went before its hello was answered was marked connected** until the next try, 1.5 seconds later (check 16's note). The window's shell hands on what the host says before it answers the hello. Such a try is now left as gone [test].
+- **A project added while the window was open did not appear in it.** The window with no project says "run: cf4 project add", and then went on saying "None yet": it asked for the list once. It asks again when the host announces a board it does not list [test] [live].
 - **The window connected again more than once for one lost host.** Said twice that a connection was gone, it began two tries, and each try that found no host could be told so again. One try for each lost connection now, and an older connection's late word takes nothing down [test].
 - **The dev bridge (development only) multiplied those tries.** It told every page the host was gone for each failed try and for a connection it had replaced itself, and never ended a page's stream of events; after a host restart the browser had no connection left for the page, which sat at "Reading the board…". Each connection ends only what was asked on it, and a page's stream ends when the host is gone [test] [live].
 
@@ -192,7 +198,7 @@ Each from a test that failed first.
 | 13 (T-28) | the same | the fix of check 12: anything git keeps beyond a quiet checkout | Not ready. Its four cases are confirmed; three found: the rule kept clean copies after finished work; a message that reached no tag or commit; a fetched commit on no branch [probe] |
 | 14 (T-29) | the same | the fix of check 13, against the reviewer's own runs; no search for more | Ready, with one wording note. Finished work no longer keeps a copy (three runs); unfinished work still does, each by its right name (five runs); a tag's unsaved message keeps it [probe] |
 | 15 (T-30) | Claude Opus 5.5 | the window's changes since check 5: Shift+Enter as a line feed, the words for what a seat and a copy came to, check 5's three notes | Ready: nothing blocks. Two cosmetic notes, below [probe] |
-| 16 (T-31) | Claude Opus 5.5 | the rebuilt screens at `d39782e`: what is sent into a pane, Show and Hide, the read-only rule, connecting again | asked; not back |
+| 16 (T-31) | Claude Opus 5.5 | the rebuilt screens at `d39782e`: what is sent into a pane, Show and Hide, the read-only rule, connecting again | Ready: nothing blocks. Nothing sends bytes the person did not type; no pane is left shown without its card; a read-only terminal takes no key, paste or Shift+Enter; the window does not stay on a gone host's board. One note, done: a host that goes before its hello is answered was marked connected for 1.5 s [probe] |
 | 17 (T-32) | GPT-6.2 Astra | the fix that a seat is never started outside its folder | Ready: nothing blocks. Start was refused for the worker and for the Chief, each with its reason, and worked once the folder was back; a start and an accept hold the same lock, so nothing of the board's moves the folder between the check and the start. Four notes, below [probe] |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.

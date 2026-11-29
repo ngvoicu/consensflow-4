@@ -5,6 +5,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { BoardWatch } from "../state/boardWatch";
+import { ProjectsWatch } from "../state/projectsWatch";
 import { stoppedOrStartedBut } from "./words";
 
 /** The connection as it stands, followed as it changes. */
@@ -15,32 +16,30 @@ export function useLinkState(link: Link): LinkState {
   );
 }
 
-/** The projects on this host. Asked for when connected, and again when asked to. */
+/**
+ * The projects on this host, kept as the host has them: asked for when connected, and again
+ * when a board is announced that is not among them (a project added while the window is
+ * open).
+ */
 export function useProjects(link: Link, since: number | null) {
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const [asked, setAsked] = useState(0);
   useEffect(() => {
     if (since === null) {
       return;
     }
-    let current = true;
-    void ask(link, null, { call: "projectList" }).then((answer) => {
-      if (!current) {
-        return;
-      }
-      if (answer.ok && answer.reply.reply === "projects") {
-        setProjects(answer.reply.projects);
+    const watching = new ProjectsWatch({
+      bridge: link,
+      onProjects: (list) => {
+        setProjects(list);
         setProblem(null);
-      } else {
-        setProblem(answer.ok ? "the host answered something else" : answer.why);
-      }
+      },
+      onProblem: setProblem,
     });
-    return () => {
-      current = false;
-    };
-  }, [link, since, asked]);
-  return { projects, problem, again: () => setAsked((n) => n + 1) };
+    watching.start();
+    return () => watching.stop();
+  }, [link, since]);
+  return { projects, problem };
 }
 
 /** One project's board, kept as the host has it. */
