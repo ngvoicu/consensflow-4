@@ -1,8 +1,8 @@
 # CF4-17 — Seats come back
 
-**A project opens paused after the host was stopped or killed; one Resume brings back the Chief and each worker with unfinished work; a seat the person stopped stays stopped. On Claude Code and Pi a worker comes back to its own conversation: seen live through a host killed in the middle of the worker's command. Not built yet: the same on Codex, Devin, Muse Code and `agy`; ending what a killed host's terminal left running, which Codex and Devin need; Resume and Close in the window. Not looked at by a member who did not write it.**
+**A project opens paused after the host was stopped or killed; one Resume brings back the Chief and each worker with unfinished work; a seat the person stopped stays stopped. On Claude Code, Pi and Codex a worker comes back to its own conversation: seen live through a host killed in the middle of the worker's command. Not built yet: the same on Devin, Muse Code and `agy`; ending what a killed host's terminal left running, which Codex and Devin need; Resume and Close in the window. Not looked at by a member who did not write it.**
 
-The third piece of step 6, under way. Run on 2026-11-29 on macOS 27.0.1, at `faa79d5`. Written by Claude Fable 5.2.
+The third piece of step 6, under way. Run on 2026-11-29 on macOS 27.0.1, at `0d8b557`. Written by Claude Fable 5.2.
 
 Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the owner's login; **[probe]** a script of mine, read-only unless it says otherwise; **[inf]** my inference.
 
@@ -23,9 +23,9 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 |---|---|
 | Projects reopen paused | Every project the store holds when a host opens it is paused for that run: no seat is started for what is unread, nobody is told that a seat was not reached, and the board and each seat's line say so [test] |
 | One Resume brings back the Chief and each worker with unfinished work | `cf4 project resume`: the person's Start for each seat that has somewhere to work and that they did not stop. A worker in the middle of its task is written one line and reads its task with it [test] |
-| In their own conversations | On Claude Code and Pi [test] [live]. On the other four each start is still a new conversation |
+| In their own conversations | On Claude Code, Pi and Codex [test] [live]. On the other three each start is still a new conversation |
 | A seat I stopped stays stopped | So [test] |
-| The old command is gone | On Claude Code and Pi it goes with the host (0 left, each run) [live]. On Codex and Devin it is left running, and nothing ends it yet |
+| The old command is gone | On Claude Code and Pi it goes with the host (0 left, each run) [live]. On Codex it was still running after the host was killed and after the worker had come back [live]; on Devin it is left too [probe]. Nothing ends it yet |
 | An unrelated session stays running | Nothing ends any process yet, so nothing unrelated is touched. To be shown when the ender is built |
 | Press Resume | `cf4 project resume` and `cf4 project close`. The window has no such button yet |
 
@@ -35,17 +35,18 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 - **Close** ends the project's terminals and pauses it. No seat is marked as stopped, and nobody is told that a terminal ended in the middle of a task [test].
 - **The conversation** a launch is to be in is given to its harness's adapter: a new one under a name the host made, or an earlier one to take up. Its name is written down (store layout 12) once the harness has reported idle: the seat's own for the Chief, the task's for a worker; forgotten when the task is accepted and when the seat is changed [test].
 - **A seat whose own arguments already say which conversation** (Claude Code's `--resume`, `--continue`, `--session-id` …; Pi's `--no-session`, `--session` …, each list from the harness's own `--help`) gets none added [test].
-- **Claude Code:** `--session-id <uuid>` as it starts, `--resume <uuid>` to come back. **Pi:** `--session-id <id>` both times [test] [live].
+- **Claude Code:** `--session-id <uuid>` as it starts, `--resume <uuid>` to come back. **Pi:** `--session-id <id>` both times. **Codex** names its own session; the board hears the name with the agent's first call and writes it down then; it is taken up with Codex's own `resume <thread>` [test] [live].
 - **A conversation that cannot be taken up:** Claude Code ends at once when asked to resume a name it has no conversation for [probe: one that never had a turn: "No conversation found with session ID"]. A terminal that was started to take a conversation up and ended before it got as far as idle is started once more on a new conversation, and its line says so; it is not counted as a start that failed [test]. Pi takes up a conversation that never had a turn [probe].
 
 ## Live: a real worker through a killed host
 
-`live_resume_<harness>`, at `faa79d5`, each on the first run. The worker is told a word that is written nowhere and asked to run a long command; the host (a process of its own) is killed while it runs; a new host opens the store, paused; one Resume; the worker is asked to write the word.
+`live_resume_<harness>`, Pi and Claude Code at `faa79d5`, Codex at `0d8b557`, each on the first run. The worker is told a word that is written nowhere and asked to run a long command; the host (a process of its own) is killed while it runs; a new host opens the store, paused; one Resume; the worker is asked to write the word.
 
 | Harness | The word after it came back | Taken up, or started anew | Of its command, left after the host was killed |
 |---|---|---|---|
 | Pi | mango | taken up | 0 |
 | Claude Code | mango | taken up | 0 |
+| Codex | mango | taken up | 1, still running when the worker had finished; the test ended it |
 
 Settings files, by their times (names and times only; nothing read): `~/.claude.json` changed during the runs, as it does whenever this session, which is itself Claude Code, writes it. No other settings file of the six harnesses changed.
 
@@ -60,7 +61,7 @@ Checked before any of the ending is built [probe: `leftover.sh`, `leftover2.sh`;
 
 ## Not done
 
-- **Codex, Devin, Muse Code, `agy`:** each start is a new conversation. Their names are learnt after the launch, each its own way (probed on 2026-11-29; in the spec).
+- **Devin, Muse Code, `agy`:** each start is a new conversation. Their names are learnt after the launch, each its own way (probed on 2026-11-29; in the spec).
 - **Ending what a killed host left,** and with it "an unrelated session stays running" and "uncertain: left alone, paused, reason shown".
 - **The window:** no Resume, no Close, no "paused".
 - **An old terminal's request after its replacement started** is not refused yet.
