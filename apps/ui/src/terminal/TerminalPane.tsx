@@ -3,31 +3,8 @@ import { Terminal } from "@xterm/xterm";
 import { useEffect, useRef } from "react";
 import type { Bridge } from "../host/bridge";
 import { PaneSession } from "./paneSession";
+import { drawDimWords, pageTheme, TERMINAL_FONT } from "./look";
 import { sendOnlyThePersonsInput, sentInstead } from "./personsInput";
-
-const THEME = {
-  background: "#09090b",
-  foreground: "#e4e4e7",
-  cursor: "#a5b4fc",
-  cursorAccent: "#09090b",
-  selectionBackground: "#3730a3",
-  black: "#18181b",
-  red: "#f87171",
-  green: "#4ade80",
-  yellow: "#fbbf24",
-  blue: "#93c5fd",
-  magenta: "#c4b5fd",
-  cyan: "#67e8f9",
-  white: "#d4d4d8",
-  brightBlack: "#71717a",
-  brightRed: "#fca5a5",
-  brightGreen: "#86efac",
-  brightYellow: "#fde68a",
-  brightBlue: "#bfdbfe",
-  brightMagenta: "#ddd6fe",
-  brightCyan: "#a5f3fc",
-  brightWhite: "#fafafa",
-};
 
 export interface TerminalPaneProps {
   bridge: Bridge;
@@ -57,12 +34,19 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
     if (!element) {
       return;
     }
+    const colours = pageTheme(element.ownerDocument);
     const terminal = new Terminal({
-      fontFamily: '"Geist Mono", ui-monospace, "SF Mono", Menlo, monospace',
-      fontSize: 13,
-      lineHeight: 1.25,
-      theme: THEME,
+      // The system's own monospace: a program's drawing needs its cell widths and box glyphs.
+      fontFamily: TERMINAL_FONT,
+      fontSize: 12,
+      lineHeight: 1.16,
+      theme: colours,
+      // A program's words, in any colour on any background it asks for, are drawn at 4.5 to 1
+      // at least: the palette is bright for words on the well, which no colour can be and
+      // still be dark enough under light words. Dim words are the page's (`drawDimWords`).
+      minimumContrastRatio: 4.5,
       cursorBlink: true,
+      cursorStyle: "bar",
       scrollback: 10000,
       macOptionIsMeta: true,
     });
@@ -71,6 +55,7 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
     const fit = new FitAddon();
     terminal.loadAddon(fit);
     terminal.open(element);
+    drawDimWords(element.ownerDocument, colours);
 
     const shown = new PaneSession({
       bridge,
@@ -147,5 +132,5 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
     }
   }, [readOnly]);
 
-  return <div ref={holder} className="terminal-holder h-full w-full overflow-hidden" />;
+  return <div ref={holder} className="terminal-host" />;
 }

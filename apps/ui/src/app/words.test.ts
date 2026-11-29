@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SeatView } from "../bindings/SeatView";
-import { acceptedAs, COLUMNS, copyGoneAs, notRunningWords, seatNow, stoppedOrStartedBut } from "./words";
+import { acceptedAs, COLUMNS, copyGoneAs, notRunningWords, seatLine, seatNow, stoppedOrStartedBut, unsaid } from "./words";
 
 const seat = (over: Partial<SeatView>): SeatView => ({
   name: "w1",
@@ -52,6 +52,9 @@ describe("what the window says of a copy and of a seat it was asked to change", 
     const gone = "its terminal is gone while T-1 is under way; start it again with: cf4 seat start w1";
     expect(off({ held: gone })).toEqual(["Its terminal is not running.", gone]);
     expect(off({ held: "no such folder" })).toEqual(["Its terminal is not running.", "no such folder"]);
+    // A worker with no task has nowhere to work: that is said, not that a message would start it.
+    expect(notRunningWords(seat({ running: false, paneId: null }), false)).toEqual(["It holds no task.", "Its terminal is started when it is given one."]);
+    expect(notRunningWords(seat({ running: false, paneId: null, role: "chief" }), false)[0]).toBe("Its terminal is not running.");
   });
 
   it("says when a start failed, and when a stop could not end everything", () => {
@@ -67,21 +70,57 @@ describe("what the window says of a copy and of a seat it was asked to change", 
   });
 });
 
+describe("what is said once", () => {
+  it("leaves out a failed start's reason where the seat's own line says it already", () => {
+    const why = "its copy's folder, /copies/T-3, is not a folder";
+    expect(unsaid(`it could not be started: ${why}`, seat({ running: false, held: why }))).toBeNull();
+    // Until the board says it of the seat, or when it says something else, it is said.
+    expect(unsaid(`it could not be started: ${why}`, seat({ running: false }))).toBe(`it could not be started: ${why}`);
+    expect(unsaid("it is stopped, but not everything its terminal started is seen to be gone", seat({ running: false, held: why }))).not.toBeNull();
+    expect(unsaid(null, seat({ held: why }))).toBeNull();
+  });
+});
+
 describe("the window's words", () => {
   it("has a column for every state a task can be in, in the board's order", () => {
     expect(COLUMNS.map((column) => column.state)).toEqual(["backlog", "queued", "working", "waiting", "done", "finished"]);
   });
 
   it("says what a seat is doing from what its harness reports, and nothing it does not", () => {
-    expect(seatNow(seat({ running: false })).text).toBe("not running");
-    expect(seatNow(seat({ running: false, stopped: true })).text).toBe("stopped by you");
-    expect(seatNow(seat({})).text).toBe("reports nothing");
-    expect(seatNow(seat({ status: { state: "working", msg: "Reading board inbox" } })).text).toBe("working: Reading board inbox");
+    expect(seatNow(seat({})).text).toBe("Reports nothing");
+    expect(seatNow(seat({ status: { state: "working", msg: "Reading board inbox" } })).text).toBe("Working: Reading board inbox");
+    expect(seatNow(seat({ status: { state: "working" } })).text).toBe("Working");
     expect(seatNow(seat({ status: { state: "blocked", kind: "permission", msg: "approve Bash: ls" } }))).toEqual({
-      text: "waits for you: approve Bash: ls",
-      tone: "warn",
+      text: "Waiting for you: approve Bash: ls",
+      lamp: "waiting",
     });
-    expect(seatNow(seat({ status: { state: "done" } })).text).toBe("turn ended");
+    expect(seatNow(seat({ status: { state: "error", msg: "rate limit" } }))).toEqual({ text: "Error: rate limit", lamp: "out" });
+    expect(seatNow(seat({ status: { state: "done" } }))).toEqual({ text: "Turn ended", lamp: "idle" });
+    expect(seatNow(seat({ status: { state: "idle" } }))).toEqual({ text: "Idle", lamp: "idle" });
+  });
+
+  it("says of a seat with no terminal whether it was stopped, is free, or lost its terminal", () => {
+    const off = { running: false, paneId: null };
+    expect(seatNow(seat({ ...off, stopped: true }))).toEqual({ text: "Stopped by you", lamp: "closed" });
+    // A worker that holds no task has no terminal, and wants none.
+    expect(seatNow(seat(off), false)).toEqual({ text: "Ready for a task", lamp: "closed" });
+    expect(seatNow(seat({ ...off, stopped: true }), false).text).toBe("Stopped by you");
+    // With a task in hand, or the Chief: its terminal is what is missing.
+    expect(seatNow(seat(off), true)).toEqual({ text: "Terminal closed", lamp: "closed" });
+    expect(seatNow(seat({ ...off, role: "chief" }), false).text).toBe("Terminal closed");
+  });
+
+  it("lights a lamp for each thing a seat can be doing", () => {
+    expect(seatNow(seat({})).lamp).toBe("unknown");
+    expect(seatNow(seat({ status: { state: "working" } })).lamp).toBe("working");
+  });
+
+  it("names a harness as its maker does, and one it does not know as it is given", () => {
+    expect(seatLine(seat({ harness: "claude", model: "opus" }))).toBe("Claude Code · opus");
+    expect(seatLine(seat({ harness: "codex", model: null }))).toBe("Codex");
+    expect(seatLine(seat({ harness: "muse", model: "m" }))).toBe("Muse Code · m");
+    expect(seatLine(seat({ harness: "agy", model: null }))).toBe("agy");
+    expect(seatLine(seat({ harness: "newone", model: null }))).toBe("newone");
   });
 
   it("says what accepting came to, the copy that was kept and why included", () => {

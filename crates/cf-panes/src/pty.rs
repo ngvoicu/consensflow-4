@@ -31,6 +31,10 @@ pub enum PaneError {
     Resize(String),
     #[error("pane is already closed")]
     Closed,
+    /// The folder a pane was to be started in is not one. Never started elsewhere: the
+    /// library that opens the terminal would start the program in the person's home folder.
+    #[error("{0} is not a folder")]
+    NotAFolder(String),
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +135,11 @@ pub struct PaneHandle {
 
 impl PaneHandle {
     pub fn spawn(config: PaneConfig) -> Result<Self, PaneError> {
+        // Where it was told, or not at all: given a folder that is not one, the library
+        // below starts the program in the person's home folder and says nothing.
+        if !std::path::Path::new(&config.cwd).is_dir() {
+            return Err(PaneError::NotAFolder(config.cwd));
+        }
         let pty_system = native_pty_system();
         let size = PtySize {
             rows: config.rows.max(4),
@@ -561,6 +570,31 @@ IFS= read -r go
     /// Whether the pane's program ended within the time. The pane itself is asked, not its
     /// events: a short program can end before anyone has begun to listen, and an event that
     /// was sent to nobody is never seen.
+    /// The library that opens the terminal starts a program in the person's home folder when
+    /// the folder it was given is not one. A pane is started where it was told, or not at all.
+    #[tokio::test]
+    async fn is_started_in_the_folder_it_was_given_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a_file = tmp.path().join("a-file");
+        std::fs::write(&a_file, "in the way").unwrap();
+        let nothing = tmp.path().join("gone");
+        for not_a_folder in [&a_file, &nothing] {
+            let mut cfg = PaneConfig::new("/bin/sh", not_a_folder.to_string_lossy().to_string());
+            cfg.args = vec!["-c".to_owned(), "pwd".to_owned()];
+            match PaneHandle::spawn(cfg) {
+                Err(PaneError::NotAFolder(named)) => {
+                    assert_eq!(named, not_a_folder.to_string_lossy());
+                }
+                Err(other) => panic!("{other}"),
+                Ok(pane) => {
+                    ended_within(&pane, Duration::from_secs(5)).await;
+                    let said = pane.replay_since(None);
+                    panic!("it was started in {}", String::from_utf8_lossy(&said.bytes).trim());
+                }
+            }
+        }
+    }
+
     async fn ended_within(pane: &PaneHandle, limit: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + limit;
         while pane.snapshot().alive {

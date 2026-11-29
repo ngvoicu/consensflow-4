@@ -16,29 +16,36 @@ export const COLUMNS: Array<{ state: TaskState; title: string }> = [
   { state: "finished", title: "Finished" },
 ];
 
-export type Tone = "good" | "warn" | "bad" | "brand" | "quiet";
+/** How a seat's lamp is lit. `closed` is a seat with no terminal. */
+export type Lamp = "working" | "waiting" | "idle" | "unknown" | "out" | "closed";
 
-/** What a seat is doing now, in a few words, and how loud to say it. */
-export function seatNow(seat: SeatView): { text: string; tone: Tone } {
+/**
+ * What a seat is doing now, in a few words, and how its lamp is lit. `holdsTask` is whether
+ * a worker has a task in hand: one that has none has no terminal, and wants none.
+ */
+export function seatNow(seat: SeatView, holdsTask = true): { text: string; lamp: Lamp } {
   if (!seat.running) {
-    return { text: seat.stopped ? "stopped by you" : "not running", tone: "quiet" };
+    if (seat.stopped) {
+      return { text: "Stopped by you", lamp: "closed" };
+    }
+    return { text: seat.role === "worker" && !holdsTask ? "Ready for a task" : "Terminal closed", lamp: "closed" };
   }
   const status = seat.status;
   if (!status) {
-    return { text: "reports nothing", tone: "warn" };
+    return { text: "Reports nothing", lamp: "unknown" };
   }
   const said = status.msg ? `: ${status.msg}` : "";
   switch (status.state) {
     case "working":
-      return { text: `working${said}`, tone: "brand" };
+      return { text: `Working${said}`, lamp: "working" };
     case "blocked":
-      return { text: `waits for you${said}`, tone: "warn" };
+      return { text: `Waiting for you${said}`, lamp: "waiting" };
     case "error":
-      return { text: `error${said}`, tone: "bad" };
+      return { text: `Error${said}`, lamp: "out" };
     case "done":
-      return { text: "turn ended", tone: "good" };
+      return { text: "Turn ended", lamp: "idle" };
     case "idle":
-      return { text: "idle", tone: "good" };
+      return { text: "Idle", lamp: "idle" };
   }
 }
 
@@ -67,11 +74,15 @@ export function copyGoneAs(task: string, outcome: Exclude<RemoveOutcome, { reaso
  * The two lines under a seat whose terminal is not running: what it is, and what it waits
  * for. The board's own reason, when it gives one, is what it waits for: a seat whose
  * terminal is gone in the middle of its task, or could not be started, is not started "when
- * there is something for it to read".
+ * there is something for it to read". `holdsTask` is whether a worker has a task in hand.
  */
-export function notRunningWords(seat: SeatView): [string, string] {
+export function notRunningWords(seat: SeatView, holdsTask = true): [string, string] {
   if (seat.stopped) {
     return ["You stopped it.", "It is not started for a message until you start it."];
+  }
+  if (seat.role === "worker" && !holdsTask) {
+    // A worker works in the copy of the task it holds: with no task it has nowhere to be.
+    return ["It holds no task.", seat.held ?? "Its terminal is started when it is given one."];
   }
   return ["Its terminal is not running.", seat.held ?? "It is started when there is something for it to read."];
 }
@@ -118,7 +129,22 @@ export function acceptedAs(task: string, outcome: AcceptOutcome, copy: RemoveOut
   }
 }
 
-/** A seat as one line: who it is and what it runs. */
+/** The harnesses by the names their makers give them; one not listed is shown as it is given. */
+const HARNESSES: Record<string, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", devin: "Devin", muse: "Muse Code" };
+
+export function harnessName(harness: string): string {
+  return HARNESSES[harness] ?? harness;
+}
+
+/** What a seat runs on, as one line: its harness and its model. */
 export function seatLine(seat: SeatView): string {
-  return [seat.harness, seat.model].filter(Boolean).join(" · ");
+  return [harnessName(seat.harness), seat.model].filter(Boolean).join(" · ");
+}
+
+/**
+ * What a stop or a start came to, when the seat's own line does not say it already: a start
+ * that failed is the board's reason for the seat from then on, and is said once.
+ */
+export function unsaid(problem: string | null, seat: SeatView): string | null {
+  return problem !== null && seat.held !== null && problem.includes(seat.held) ? null : problem;
 }

@@ -2,8 +2,10 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { ProjectView } from "../bindings/ProjectView";
 import { ask } from "../host/board";
+import type { Bridge } from "../host/bridge";
 import type { Link, LinkState } from "../host/link";
 import { BoardWatch } from "../state/boardWatch";
+import { stoppedOrStartedBut } from "./words";
 
 /** The connection as it stands, followed as it changes. */
 export function useLinkState(link: Link): LinkState {
@@ -69,4 +71,22 @@ export function useBoard(link: Link, project: string | null, since: number | nul
     };
   }, [link, project, since]);
   return { board, problem, refresh: () => watch.current?.refresh() };
+}
+
+/**
+ * Stopping and starting a seat, and what came of it when it is not simply done: a start that
+ * failed, a stop that could not end everything.
+ */
+export function useStopStart(bridge: Bridge, project: string, seat: string, onChanged: () => void) {
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const stopOrStart = async (call: "seatStop" | "seatStart") => {
+    setBusy(true);
+    setProblem(null);
+    const answer = await ask(bridge, project, { call, name: seat });
+    setBusy(false);
+    setProblem(answer.ok ? stoppedOrStartedBut(answer.reply) : answer.why);
+    onChanged();
+  };
+  return { problem, busy, stopOrStart };
 }

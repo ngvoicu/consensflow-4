@@ -10,8 +10,9 @@ async function start(): Promise<void> {
   if (!root) {
     return;
   }
-  // A terminal measures its letters when it is opened: the fonts are there first.
-  await Promise.all([document.fonts.load('13px "Geist Mono"'), document.fonts.load('14px "Geist"')]).catch(() => undefined);
+  // The page's own two faces are there before it is drawn. A terminal is drawn in the
+  // system's monospace, which needs no loading.
+  await Promise.all([document.fonts.load('11px "Geist Mono"'), document.fonts.load('13px "Geist"')]).catch(() => undefined);
   if (insideTheShell()) {
     createRoot(root).render(
       <StrictMode>
@@ -22,7 +23,7 @@ async function start(): Promise<void> {
   }
   // Everything below is for development and is left out of the window that is built.
   if (!import.meta.env.DEV) {
-    createRoot(root).render(<p style={{ padding: 24 }}>These pages are the ConsensFlow 4 window's; they are opened by the app.</p>);
+    createRoot(root).render(<p className="board-empty">These pages are the ConsensFlow 4 window's; they are opened by the app.</p>);
     return;
   }
   // In development the dev server can be asked to reach a real host (CF4_DEV_BRIDGE=1).

@@ -32,10 +32,15 @@ export function devShell(word: string): ShellCalls {
         }
         const text = new TextDecoder();
         let buffered = "";
+        // The bridge says the host is gone and then ends the stream; a stream that ends
+        // without the word (the dev server itself stopped) means the same.
+        let told = false;
         for (;;) {
           const { value, done } = await reader.read();
           if (done) {
-            onMessage({ kind: "gone" });
+            if (!told) {
+              onMessage({ kind: "gone" });
+            }
             return;
           }
           buffered += text.decode(value, { stream: true });
@@ -45,7 +50,9 @@ export function devShell(word: string): ShellCalls {
             buffered = buffered.slice(end + 1);
             end = buffered.indexOf("\n");
             if (line !== "") {
-              onMessage(JSON.parse(line) as Message);
+              const message = JSON.parse(line) as Message;
+              told ||= message.kind === "gone";
+              onMessage(message);
             }
           }
         }

@@ -32,6 +32,7 @@ export class ShellLink implements Link {
   private readonly retryMs: number;
   private current: LinkState = { kind: "connecting" };
   private since = 0;
+  private tries = 0;
   private readonly stateListeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: HostEvent) => void>();
 
@@ -67,8 +68,21 @@ export class ShellLink implements Link {
   }
 
   private async connect(): Promise<void> {
+    // Each try has its number. A connection's going is heard once, and only from the
+    // connection this link is on: said again, or by an older one, it starts no second try.
+    this.tries += 1;
+    const mine = this.tries;
+    let gone = false;
     try {
-      const hello = await this.shell.connect((message) => this.heard(message));
+      const hello = await this.shell.connect((message) => {
+        if (message.kind === "gone") {
+          if (gone || mine !== this.tries) {
+            return;
+          }
+          gone = true;
+        }
+        this.heard(message);
+      });
       this.since += 1;
       this.set({
         kind: "connected",

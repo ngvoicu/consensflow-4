@@ -1,151 +1,252 @@
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { SeatView } from "../bindings/SeatView";
-import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
-import { Button, Chip, Dot } from "./parts";
-import { notRunningWords, seatLine, seatNow, stoppedOrStartedBut } from "./words";
+import { DockStrip } from "./dockStrip";
+import { useStopStart } from "./hooks";
+import { holdsTask } from "./lanes";
+import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
+import { notRunningWords, seatLine, seatNow, unsaid } from "./words";
 
-/** The Chief's terminal, and beside it the terminal of the member that is being looked at. */
+/** Gives a card's terminal the keyboard, without the browser moving the row to it. */
+function giveKeyboard(card: HTMLElement): void {
+  card.querySelector<HTMLElement>(".xterm-helper-textarea")?.focus({ preventScroll: true });
+}
+
+/**
+ * The terminals: the Chief's card first, then each worker's terminal the person asked to
+ * see, in the order they asked. A terminal shown opens at the right end of the row, comes
+ * into view and takes the keyboard; nothing already there changes size or place.
+ */
 export function Dock({
   bridge,
   board,
   since,
   shown,
-  onShow,
+  reveal,
+  folded,
+  onFold,
+  onHide,
   onChanged,
 }: {
   bridge: Bridge;
   board: BoardView;
   since: number;
-  shown: string | null;
-  onShow: (seat: string) => void;
+  /** The workers whose terminals are shown, in the order they were asked for. */
+  shown: string[];
+  /** The seat whose card is to be brought into view, and a number that counts each asking. */
+  reveal: { seat: string; n: number } | null;
+  folded: boolean;
+  onFold: () => void;
+  onHide: (seat: string) => void;
   onChanged: () => void;
 }) {
   const project = board.project.slug;
   const chief = board.seats.find((seat) => seat.role === "chief");
-  const members = board.seats.filter((seat) => seat.role !== "chief");
-  const member = members.find((seat) => seat.name === shown) ?? members.find((seat) => seat.running) ?? members[0];
+  const members = shown.map((name) => board.seats.find((seat) => seat.name === name && seat.role !== "chief")).filter((seat): seat is SeatView => seat !== undefined);
+  const cards = chief ? [chief, ...members] : members;
+  const stage = useRef<HTMLElement>(null);
+  const map = useRef<HTMLElement>(null);
+  const strip = useRef<DockStrip | null>(null);
+  // The terminal lit is the one typed into: the one last shown, until the keyboard goes into
+  // another's.
+  const [lit, setLit] = useState<string | null>(chief?.name ?? null);
+
+  useEffect(() => {
+    if (!stage.current) {
+      return;
+    }
+    const made = new DockStrip(stage.current, map.current, giveKeyboard);
+    strip.current = made;
+    return () => {
+      made.end();
+      strip.current = null;
+    };
+  }, []);
+
+  const names = cards.map((seat) => seat.name).join("\n");
+  const cardOf = (seat: string) => stage.current?.querySelector<HTMLElement>(`:scope > .terminal-card[data-seat="${CSS.escape(seat)}"]`) ?? null;
+  // The map follows the row: which cards are in it, in its order.
+  useLayoutEffect(() => {
+    strip.current?.update(
+      cards.flatMap((seat) => {
+        const card = cardOf(seat.name);
+        return card ? [{ card, name: seat.role === "chief" ? "the Chief of Staff" : `@${seat.name}`, label: seat.role === "chief" ? "Chief" : seat.name }] : [];
+      }),
+    );
+    // The cards are named by `names`; the rest is read from the page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [names]);
+  // And what each card says: its lamp, and which is lit.
+  useEffect(() => {
+    strip.current?.redraw();
+  });
+  // A terminal the person asked to see is brought into view, and takes the keyboard.
+  useEffect(() => {
+    if (!reveal) {
+      return;
+    }
+    const seat = reveal.seat;
+    setLit(seat);
+    // In the frame after: its terminal is in the page by then, and has the field the
+    // keyboard goes into.
+    const frame = requestAnimationFrame(() => {
+      const card = cardOf(seat);
+      if (card) {
+        strip.current?.go(card);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+    // Once for each asking, which `n` counts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reveal?.n]);
+
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 gap-2 p-2">
-      {chief ? (
-        <div className="flex min-w-0 flex-[1.4] flex-col">
-          <SeatTerminal bridge={bridge} project={project} seat={chief} since={since} canType title="Chief of Staff" onChanged={onChanged} />
-        </div>
-      ) : null}
-      {member ? (
-        <div className="flex min-w-0 flex-1 flex-col">
-          {members.length > 1 ? (
-            <div className="mb-1 flex gap-1 overflow-x-auto">
-              {members.map((seat) => (
-                <button
-                  key={seat.name}
-                  type="button"
-                  onClick={() => onShow(seat.name)}
-                  className={`flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-xs ${seat.name === member.name ? "border-brand-line bg-brand-deep text-brand" : "border-line text-muted hover:text-soft"}`}
-                >
-                  <Dot tone={seatNow(seat).tone} />
-                  {seat.name}
-                </button>
-              ))}
-            </div>
-          ) : null}
-          <SeatTerminal key={member.name} bridge={bridge} project={project} seat={member} since={since} canType={false} title={`@${member.name}`} onChanged={onChanged} />
-        </div>
-      ) : null}
-      {!chief && !member ? <div className="m-auto text-sm text-muted">This project has no seats yet.</div> : null}
-    </div>
+    <aside className="dock" aria-label="Terminal dock">
+      <div className="panel-head dock-head">
+        <nav className="dock-map" ref={map} aria-label="Terminals in the dock" />
+        <h2 className="dock-title">Terminals</h2>
+        <FoldButton pressed={!folded} what="terminals" to="right" onClick={onFold} />
+      </div>
+      <section className="stage" ref={stage} aria-label="Terminals">
+        {cards.map((seat) => (
+          <TerminalCard
+            key={seat.name}
+            bridge={bridge}
+            project={project}
+            seat={seat}
+            inHand={seat.role === "chief" || holdsTask(board, seat)}
+            since={since}
+            lit={lit === seat.name}
+            onKeys={() => setLit(seat.name)}
+            onHide={() => onHide(seat.name)}
+            onChanged={onChanged}
+          />
+        ))}
+        {cards.length === 0 ? <p className="stage-empty">This project has no Chief of Staff yet. Add one with: cf4 seat add chief --role chief --harness …</p> : null}
+      </section>
+    </aside>
   );
 }
 
-/** One seat's terminal with its heading: who it is, what it reports, what holds it. */
-function SeatTerminal({
+/** One seat's terminal in its card: who it is, what it reports, what holds it, and its buttons. */
+export function TerminalCard({
   bridge,
   project,
   seat,
+  inHand,
   since,
-  canType,
-  title,
+  lit,
+  onKeys,
+  onHide,
   onChanged,
 }: {
   bridge: Bridge;
   project: string;
   seat: SeatView;
+  /** Whether it has somewhere to work: the Chief always, a worker with a task in hand. */
+  inHand: boolean;
   since: number;
-  canType: boolean;
-  title: string;
+  lit: boolean;
+  /** The keyboard went into this card. */
+  onKeys: () => void;
+  onHide: () => void;
   onChanged: () => void;
 }) {
-  // A member's terminal is looked at, not typed into, until the person opens it for typing:
-  // to answer a question it shows, or to press a key where a line would not start.
-  const [typing, setTyping] = useState(canType);
+  const isChief = seat.role === "chief";
+  // A worker's terminal is looked at, not typed into, until the person opens it for typing:
+  // to answer a question it shows, or to press a key where a line would not start. The
+  // board's own messages do not come through here: the host writes them into the terminal.
+  const [typing, setTyping] = useState(isChief);
   const [notSent, setNotSent] = useState<string | null>(null);
   // Stopping ends the terminal and whatever it is doing: asked twice.
   const [stopping, setStopping] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
-  const now = seatNow(seat);
-  const stopOrStart = async (call: "seatStop" | "seatStart") => {
-    setStopping(false);
-    setProblem(null);
-    const answer = await ask(bridge, project, { call, name: seat.name });
-    // What came of it, when it is not simply done: a start that failed, a stop that could
-    // not end everything.
-    setProblem(answer.ok ? stoppedOrStartedBut(answer.reply) : answer.why);
-    onChanged();
-  };
+  const { problem, busy, stopOrStart } = useStopStart(bridge, project, seat.name, onChanged);
+  const now = seatNow(seat, inHand);
+  const [what, why] = notRunningWords(seat, inHand);
+  const title = isChief ? "Chief of Staff" : `@${seat.name}`;
   return (
-    <section className={`flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border bg-canvas ${typing && !canType ? "border-warn/50" : "border-line"}`}>
-      <header className="flex items-center gap-2 border-b border-line bg-raised px-3 py-2">
-        <Dot tone={now.tone} pulse={seat.status?.state === "working"} />
-        <span className="shrink-0 whitespace-nowrap font-semibold">{title}</span>
-        <span className="min-w-0 truncate font-mono text-xs text-muted">{seatLine(seat)}</span>
-        <span className="ml-auto flex shrink-0 items-center gap-1.5">
-          {seat.unread > 0 ? <Chip tone="brand">{seat.unread} unread</Chip> : null}
-          {canType ? (
-            <Chip title="What you type here goes to this terminal">you type here</Chip>
-          ) : (
-            <Button kind={typing ? "danger" : "plain"} onClick={() => setTyping((was) => !was)} title="A member's terminal takes your keys only while this is on">
-              {typing ? "typing: on" : "read only"}
-            </Button>
+    <article
+      className="terminal-card"
+      data-role={seat.role}
+      data-seat={seat.name}
+      data-focused={lit ? "true" : undefined}
+      data-typing={!isChief && typing ? "open" : undefined}
+      aria-label={`${title}'s terminal`}
+      onFocusCapture={onKeys}
+    >
+      <header className="terminal-head">
+        <Lamp state={now.lamp} />
+        <span className="terminal-name">{title}</span>
+        <span className="terminal-tools">
+          {seat.unread > 0 ? (
+            <span className="terminal-chip" data-tone="unread" title="Messages it has not read">
+              {seat.unread} unread
+            </span>
+          ) : null}
+          {isChief ? null : (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={typing}
+              className="quiet-button typing-switch"
+              title="A worker's terminal takes your keys only while this is on. The board's messages reach it either way."
+              onClick={() => setTyping((was) => !was)}
+            >
+              {typing ? "Typing: on" : "Read only"}
+            </button>
           )}
           {seat.running ? (
             stopping ? (
               <>
-                <Button kind="danger" onClick={() => void stopOrStart("seatStop")} title="Its terminal is ended, with whatever it is doing now">
+                <button
+                  type="button"
+                  className="danger-button"
+                  disabled={busy}
+                  title="Its terminal is ended, with whatever it is doing now"
+                  onClick={() => {
+                    setStopping(false);
+                    void stopOrStart("seatStop");
+                  }}
+                >
                   Yes, stop it
-                </Button>
-                <Button onClick={() => setStopping(false)}>No</Button>
+                </button>
+                <button type="button" className="quiet-button" onClick={() => setStopping(false)}>
+                  No
+                </button>
               </>
             ) : (
-              <Button onClick={() => setStopping(true)} title="End its terminal; it is not started again until you start it">
+              <button type="button" className="quiet-button" title="End its terminal; it is not started again until you start it" onClick={() => setStopping(true)}>
                 Stop
-              </Button>
+              </button>
             )
           ) : null}
+          {isChief ? null : <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide ${title}'s terminal`} onClick={onHide} />}
         </span>
+        <div className="terminal-about">
+          <span className="terminal-status" data-state={now.lamp}>
+            {now.text}
+          </span>
+          <span className="terminal-meta">{seatLine(seat)}</span>
+          {seat.held && seat.running ? <span className="terminal-note">Held: {seat.held}</span> : null}
+          {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
+          {unsaid(problem, seat) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, seat)}</span> : null}
+        </div>
       </header>
-      <div className="flex items-center gap-2 border-b border-line px-3 py-1 font-mono text-xs text-muted">
-        <span className="truncate" title={now.text}>
-          {now.text}
-        </span>
-        {seat.held ? <span className="truncate text-warn">· held: {seat.held}</span> : null}
-        {notSent ? <span className="truncate text-bad">· {notSent}</span> : null}
-        {problem ? <span className="truncate text-bad">· {problem}</span> : null}
-      </div>
-      <div className="min-h-0 flex-1">
-        {seat.paneId ? (
-          <TerminalPane bridge={bridge} paneId={seat.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted">
-            <div>{notRunningWords(seat)[0]}</div>
-            <div className="max-w-md px-4 text-center text-xs">{notRunningWords(seat)[1]}</div>
-            <Button kind="brand" onClick={() => void stopOrStart("seatStart")}>
+      {seat.paneId ? (
+        <TerminalPane bridge={bridge} paneId={seat.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
+      ) : (
+        <div className="terminal-off">
+          <div className="terminal-off-what">{what}</div>
+          <div className="terminal-off-why">{why}</div>
+          {seat.stopped || inHand ? (
+            <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("seatStart")}>
               Start it
-            </Button>
-          </div>
-        )}
-      </div>
-    </section>
+            </button>
+          ) : null}
+        </div>
+      )}
+    </article>
   );
 }

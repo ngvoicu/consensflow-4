@@ -73,4 +73,47 @@ describe("the window's connection to the host", () => {
     expect(again.kind === "connected" && again.since).toBe(2);
     expect(fake.connects()).toBeGreaterThanOrEqual(3);
   });
+
+  it("connects again once for a host that went, however often it is said to be gone", async () => {
+    // A shell whose connecting never ends by itself: each try is counted as it begins.
+    const says: Array<(message: Message) => void> = [];
+    let begun = 0;
+    const trying: { finish: ((answer: HostResponse) => void) | null } = { finish: null };
+    const calls: ShellCalls = {
+      connect(onMessage) {
+        begun += 1;
+        says.push(onMessage);
+        return new Promise((answer) => (trying.finish = answer));
+      },
+      async request() {
+        return { kind: "pong" };
+      },
+    };
+    const link = new ShellLink(calls, 5);
+    trying.finish?.(hello);
+    await settle();
+    expect(link.state().kind).toBe("connected");
+
+    says[0]?.({ kind: "gone" });
+    says[0]?.({ kind: "gone" });
+    says[0]?.({ kind: "gone" });
+    await settle(40);
+    // One try is under way, and waits; not one for each time it was said.
+    expect(begun).toBe(2);
+
+    // Connected again, an older connection's late word takes nothing down.
+    trying.finish?.(hello);
+    await settle();
+    expect(link.state()).toMatchObject({ kind: "connected", since: 2 });
+    says[0]?.({ kind: "gone" });
+    await settle(40);
+    expect(link.state()).toMatchObject({ kind: "connected", since: 2 });
+    expect(begun).toBe(2);
+
+    // The connection it is on is still heard.
+    says[1]?.({ kind: "gone" });
+    expect(link.state().kind).toBe("noHost");
+    await settle(40);
+    expect(begun).toBe(3);
+  });
 });

@@ -1,93 +1,87 @@
 // Small pieces the screens share.
 
-import type { ReactNode } from "react";
-import type { Tone } from "./words";
+import { type ReactNode, useEffect, useRef } from "react";
+import type { Lamp as LampState } from "./words";
 
-const DOT: Record<Tone, string> = {
-  good: "bg-good",
-  warn: "bg-warn",
-  bad: "bg-bad",
-  brand: "bg-brand",
-  quiet: "bg-line-strong",
-};
-
-export function Dot({ tone, pulse = false }: { tone: Tone; pulse?: boolean }) {
-  return <span className={`inline-block h-2 w-2 shrink-0 rounded-full ${DOT[tone]} ${pulse ? "animate-pulse" : ""}`} />;
+/** A seat's lamp: lit by what its harness reports. */
+export function Lamp({ state }: { state: LampState }) {
+  return <span className="lamp" data-state={state} />;
 }
 
-export function Chip({ children, tone = "quiet", title }: { children: ReactNode; tone?: Tone; title?: string | undefined }) {
-  const look: Record<Tone, string> = {
-    good: "border-good/40 text-good",
-    warn: "border-warn/50 text-warn",
-    bad: "border-bad/50 text-bad",
-    brand: "border-brand-line text-brand bg-brand-deep/60",
-    quiet: "border-line-strong text-muted",
-  };
+/** Line icons, as path data on a 24-unit grid. */
+export const ICONS = {
+  show: ["M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z", "M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"],
+  hide: ["M3 3l18 18", "M10.6 5.1A10.4 10.4 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-2.2 3.2", "M6.6 6.6C3.8 8.5 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6", "M9.9 9.9a3 3 0 0 0 4.2 4.2"],
+  stack: ["M4 11h16a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1Z", "M5 7.5h14", "M7 4h10"],
+  fold: ["M9 6l6 6-6 6"],
+} as const;
+
+/** A line icon, hidden from assistive technology: the button it is on says what it is. */
+export function Icon({ paths }: { paths: readonly string[] }) {
   return (
-    <span title={title} className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[11px] leading-none ${look[tone]}`}>
-      {children}
-    </span>
+    <svg className="icon" viewBox="0 0 24 24" aria-hidden="true">
+      {paths.map((d) => (
+        <path key={d} d={d} />
+      ))}
+    </svg>
   );
 }
 
-export function Button({
-  children,
-  onClick,
-  kind = "plain",
-  disabled = false,
-  title,
-}: {
-  children: ReactNode;
-  onClick?: () => void;
-  kind?: "plain" | "brand" | "danger";
-  disabled?: boolean;
-  title?: string | undefined;
-}) {
-  const look = {
-    plain: "border-line-strong text-soft hover:border-muted hover:text-ink",
-    brand: "border-brand-line bg-brand-deep text-brand hover:bg-brand-line/60",
-    danger: "border-bad/50 text-bad hover:bg-bad/10",
-  }[kind];
+/** A button drawn as an icon: `tip` shows beside it on hover and keyboard focus. */
+export function IconButton({ paths, tip, label, onClick, disabled = false }: { paths: readonly string[]; tip: string; label: string; onClick: () => void; disabled?: boolean }) {
   return (
-    <button
-      type="button"
-      title={title}
-      disabled={disabled}
-      onClick={onClick}
-      className={`rounded-md border px-2.5 py-1 font-mono text-xs transition-colors ${look}`}
-    >
-      {children}
+    <button type="button" className="icon-button" data-tip={tip} aria-label={label} disabled={disabled} onClick={onClick}>
+      <Icon paths={paths} />
     </button>
   );
 }
 
-/** A sheet over the right side of the window, closed with its button or Esc. */
-export function Sheet({ title, onClose, children, wide = false }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean }) {
+/** The arrow on a panel's fold: it points the way the panel goes. */
+export function FoldButton({ pressed, what, to, onClick }: { pressed: boolean; what: string; to: "left" | "right"; onClick: () => void }) {
   return (
-    <div className="absolute inset-0 z-20 flex justify-end bg-black/50" onMouseDown={onClose}>
-      <aside
-        className={`flex h-full ${wide ? "w-[min(920px,90vw)]" : "w-[min(560px,90vw)]"} flex-col border-l border-line-strong bg-raised shadow-2xl`}
-        onMouseDown={(event) => event.stopPropagation()}
-        onKeyDown={(event) => {
-          if (event.key === "Escape") {
-            onClose();
-          }
-        }}
-      >
-        <header className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
-          <div className="min-w-0 flex-1 text-[15px] font-semibold">{title}</div>
-          <Button onClick={onClose}>Close</Button>
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">{children}</div>
-      </aside>
-    </div>
+    <button type="button" className="fold-icon" aria-pressed={pressed} aria-label={`${pressed ? "Hide" : "Show"} ${what}`} title={`${pressed ? "Hide" : "Show"} ${what}`} onClick={onClick}>
+      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+        <path d={to === "left" ? "M10 3 5 8l5 5" : "m6 3 5 5-5 5"} />
+      </svg>
+    </button>
   );
 }
 
-export function Label({ children }: { children: ReactNode }) {
-  return <div className="mb-1 font-mono text-[11px] uppercase tracking-wider text-muted">{children}</div>;
+/**
+ * A dialog over the window, the browser's own: it holds the keyboard while it is open, and
+ * Esc closes it. Closed too by a press on what is behind it.
+ */
+export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settings"; labelledBy: string; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+    // Not closed here when it goes: it goes with the page that drew it, and closing it would
+    // say "closed" to that page a second time.
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      className={kind}
+      aria-labelledby={labelledBy}
+      onClose={onClose}
+      onMouseDown={(event) => {
+        if (event.target === ref.current) {
+          onClose();
+        }
+      }}
+    >
+      {children}
+    </dialog>
+  );
 }
 
 export function Problem({ children }: { children: ReactNode }) {
-  return <div className="rounded-md border border-bad/40 bg-bad/10 px-3 py-2 text-sm text-bad">{children}</div>;
+  return (
+    <p className="problem" role="alert">
+      {children}
+    </p>
+  );
 }

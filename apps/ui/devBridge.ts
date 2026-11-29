@@ -17,94 +17,113 @@ const PROTOCOL = 2;
 // laid flat beside what kind of frame it is.
 type Frame = { frame: "request" | "response" | "event"; id?: number } & Record<string, unknown>;
 
-/** One connection to the host's socket, speaking its lines of JSON. */
-class HostSocket {
+const GONE = { kind: "error", code: "gone", message: "the host is gone" };
+
+/**
+ * The bridge's connection to the host's socket, speaking its lines of JSON. One at a time:
+ * a page that says hello again gets a new one. What is waited for is waited for on the
+ * connection it was asked on, and ends with that connection and no other.
+ */
+export class HostSocket {
+  /** The connection in use, once it has said hello. */
   private socket: Socket | null = null;
-  private pending = new Map<number, (res: unknown) => void>();
+  private pending = new Map<number, { on: Socket; answer: (res: unknown) => void }>();
   private nextId = 1;
-  private buffered = "";
   private listeners = new Set<(event: unknown) => void>();
   private goneListeners = new Set<() => void>();
 
   constructor(private readonly path: string) {}
 
-  private open(): Promise<void> {
-    if (this.socket) {
-      return Promise.resolve();
-    }
+  /** A new connection that has said hello; refused with the reason when there is none. */
+  private open(): Promise<Socket> {
     return new Promise((ready, refused) => {
       const socket = connect(this.path);
       socket.setEncoding("utf8");
-      socket.once("error", (why) => {
-        this.closed();
-        refused(why);
-      });
+      let buffered = "";
+      // No host there: the try failed, and no page is told that a host is gone.
+      socket.once("error", (why) => refused(why));
       socket.once("connect", () => {
-        this.socket = socket;
-        void this.request({ op: "hello", protocol_version: PROTOCOL, client_name: "the dev bridge" }).then((answer) => {
+        void this.ask(socket, { op: "hello", protocol_version: PROTOCOL, client_name: "the dev bridge" }).then((answer) => {
           const said = answer as { kind?: string; message?: string };
           // A host of another protocol says so here, and that is the reason to show.
           if (said.kind === "error") {
+            socket.destroy();
             refused(new Error(said.message ?? "the host refused the hello"));
           } else {
-            ready();
+            ready(socket);
           }
         });
       });
       socket.on("data", (chunk: string) => {
-        this.buffered += chunk;
-        let end = this.buffered.indexOf("\n");
+        buffered += chunk;
+        let end = buffered.indexOf("\n");
         while (end >= 0) {
-          const line = this.buffered.slice(0, end);
-          this.buffered = this.buffered.slice(end + 1);
-          end = this.buffered.indexOf("\n");
+          const line = buffered.slice(0, end);
+          buffered = buffered.slice(end + 1);
+          end = buffered.indexOf("\n");
           if (line.trim() === "") {
             continue;
           }
           const { frame, id, ...rest } = JSON.parse(line) as Frame;
           if (frame === "response" && typeof id === "number") {
-            this.pending.get(id)?.(rest);
+            this.pending.get(id)?.answer(rest);
             this.pending.delete(id);
-          } else if (frame === "event") {
+          } else if (frame === "event" && socket === this.socket) {
             for (const listener of this.listeners) {
               listener(rest);
             }
           }
         }
       });
-      socket.once("close", () => this.closed());
+      socket.once("close", () => this.closed(socket));
     });
   }
 
-  private closed(): void {
-    this.socket = null;
-    this.buffered = "";
-    for (const answer of this.pending.values()) {
-      answer({ kind: "error", code: "gone", message: "the host is gone" });
+  /** A connection ended: what was asked on it is answered, and nothing else is touched. */
+  private closed(socket: Socket): void {
+    for (const [id, waiting] of this.pending) {
+      if (waiting.on === socket) {
+        waiting.answer(GONE);
+        this.pending.delete(id);
+      }
     }
-    this.pending.clear();
-    for (const listener of this.goneListeners) {
-      listener();
+    // Only the connection in use is the host's being gone: one this bridge replaced, or a
+    // try that never got as far as hello, is not.
+    if (socket === this.socket) {
+      this.socket = null;
+      for (const listener of this.goneListeners) {
+        listener();
+      }
     }
   }
 
-  async request(req: unknown): Promise<unknown> {
-    if (!this.socket) {
-      await this.open();
-    }
+  private ask(socket: Socket, req: unknown): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((answer) => {
-      this.pending.set(id, answer);
+      this.pending.set(id, { on: socket, answer });
       const frame: Frame = { ...(req as Record<string, unknown>), frame: "request", id };
-      this.socket?.write(`${JSON.stringify(frame)}\n`);
+      socket.write(`${JSON.stringify(frame)}\n`);
     });
   }
 
+  /** One request to the host; answered as an error when there is no connection. */
+  async request(req: unknown): Promise<unknown> {
+    const socket = this.socket;
+    return socket ? this.ask(socket, req) : GONE;
+  }
+
+  /** A page says hello: the bridge takes a new connection, and drops the one it had. */
   async hello(): Promise<unknown> {
-    this.socket?.destroy();
-    this.socket = null;
-    await this.open();
+    const fresh = await this.open();
+    const old = this.socket;
+    this.socket = fresh;
+    old?.destroy();
     return { kind: "hello", protocol_version: PROTOCOL, host_version: "through the dev bridge", host_pid: 0 };
+  }
+
+  /** Ends the connection in use, as the host's going would. */
+  end(): void {
+    this.socket?.destroy();
   }
 
   onEvent(listener: (event: unknown) => void): () => void {
@@ -170,7 +189,14 @@ export function devBridge(): Plugin {
             response.flushHeaders();
             const send = (message: unknown) => response.write(`${JSON.stringify(message)}\n`);
             const stopEvents = host.onEvent((event) => send({ kind: "event", event }));
-            const stopGone = host.onGone(() => send({ kind: "gone" }));
+            // The stream is one connection's: it ends when the host is gone. A page that
+            // connects again asks for a new one, and holds no stream it no longer reads.
+            const stopGone = host.onGone(() => {
+              stopEvents();
+              stopGone();
+              send({ kind: "gone" });
+              response.end();
+            });
             request.on("close", () => {
               stopEvents();
               stopGone();

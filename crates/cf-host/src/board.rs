@@ -566,6 +566,14 @@ impl BoardRuntime {
                     .ok_or_else(|| {
                         BoardError::NotFound(format!("{task_id} has no copy on this board"))
                     })?;
+                // Said with the place it was looked for at: git and the system say only
+                // that something is not there.
+                if !Path::new(&copy.path).is_dir() {
+                    return Err(refused(format!(
+                        "{task_id}'s copy is not at {}: there is nothing to read its changes from",
+                        copy.path
+                    )));
+                }
                 let diff = self
                     .worktrees(project)
                     .diff_worktree(&copy)
@@ -1084,6 +1092,15 @@ impl BoardRuntime {
             .map_err(|e| e.to_string())?
             .ok_or("its project is gone")?;
         let place = self.place(seat, &project)?;
+        // A seat works in its own folder or is not started: a harness started anywhere else
+        // would do there whatever it may do without asking.
+        if !place.cwd.is_dir() {
+            return Err(format!(
+                "its {}'s folder, {}, is not a folder",
+                if place.in_copy { "copy" } else { "project" },
+                place.cwd.display()
+            ));
+        }
         let harness = self
             .harnesses
             .get(seat.harness.as_str())

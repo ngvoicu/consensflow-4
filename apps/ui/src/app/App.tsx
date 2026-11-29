@@ -1,25 +1,37 @@
-import { useEffect, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
 import type { TaskView } from "../bindings/TaskView";
 import type { Link } from "../host/link";
-import { Columns, Staff, TaskList } from "./Board";
+import { BoardPage } from "./Board";
+import { InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
 import { Dock } from "./Dock";
 import { useBoard, useLinkState, useProjects } from "./hooks";
-import { Button, Problem } from "./parts";
-import { InboxSheet, NewTaskSheet } from "./Sheets";
-import { TaskSheet } from "./TaskSheet";
+import { waitingForYou } from "./lanes";
+import { boardWithin, type Folds, keep, keepFolds, kept, keptFolds, keptShare, type Panel, SHARE, shareFor, toggled } from "./layout";
+import { FoldButton, Problem } from "./parts";
+import { TaskDrawer } from "./TaskDrawer";
 
-/** The window: projects, one project's board, and its terminals. */
+/**
+ * The window: the projects on the left, one project's board, and its terminals on the
+ * right. Either side folds away to a rail; the divider between the board and the terminals
+ * sets how they share the width.
+ */
 export function App({ link, note }: { link: Link; note?: string }) {
   const state = useLinkState(link);
   const since = state.kind === "connected" ? state.since : null;
   const { projects, problem: projectsProblem } = useProjects(link, since);
   const [project, setProject] = useState<string | null>(null);
   const { board, problem: boardProblem, refresh } = useBoard(link, project, since);
-  const [shownSeat, setShownSeat] = useState<string | null>(null);
+  // The workers' terminals the person asked to see, for each project: a terminal shown
+  // stays shown across a switch of project and back.
+  const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
+  const [reveal, setReveal] = useState<{ seat: string; n: number } | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
-  const [sheet, setSheet] = useState<"inbox" | "new" | null>(null);
-  const [boardOpen, setBoardOpen] = useState(true);
-  const [dockOpen, setDockOpen] = useState(true);
+  const [dialog, setDialog] = useState<{ kind: "inbox" } | { kind: "new" } | { kind: "stack"; title: string; tasks: string[] } | null>(null);
+  const [folds, setFolds] = useState<Folds>(keptFolds);
+  const [share, setShare] = useState<number | null>(() => keptShare(kept(SHARE)));
+  const [resizing, setResizing] = useState(false);
+  const main = useRef<HTMLElement>(null);
+  const boardBox = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (projects && projects.length > 0 && !projects.some((one) => one.slug === project)) {
@@ -27,92 +39,214 @@ export function App({ link, note }: { link: Link; note?: string }) {
     }
   }, [projects, project]);
 
-  const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
+  const fold = (panel: Panel) => {
+    setFolds((was) => {
+      const now = toggled(was, panel);
+      keepFolds(now);
+      return now;
+    });
+  };
+  const unfold = (panel: Panel) => {
+    setFolds((was) => {
+      if (!was[panel]) {
+        return was;
+      }
+      const now = toggled(was, panel);
+      keepFolds(now);
+      return now;
+    });
+  };
+
+  // The divider, dragged or moved with the arrow keys, sets the board's width; what is kept
+  // is the terminals' share of the whole window.
+  const boardAt = (pixels: number, save: boolean) => {
+    const room = main.current?.getBoundingClientRect().width ?? 0;
+    const next = shareFor(boardWithin(pixels, room), room, window.innerWidth);
+    setShare(next);
+    if (save) {
+      keep(SHARE, String(next));
+    }
+  };
+  const boardLeft = () => boardBox.current?.getBoundingClientRect().left ?? 0;
+  const grip = {
+    onPointerDown: (event: PointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      try {
+        // So that the pointer is the divider's while it moves, over the terminals too.
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // A pointer that cannot be held is followed while it stays over the divider.
+      }
+      setResizing(true);
+    },
+    onPointerMove: (event: PointerEvent<HTMLDivElement>) => {
+      if (resizing) {
+        boardAt(event.clientX - boardLeft(), false);
+      }
+    },
+    onPointerUp: (event: PointerEvent<HTMLDivElement>) => {
+      if (resizing) {
+        setResizing(false);
+        boardAt(event.clientX - boardLeft(), true);
+      }
+    },
+    onPointerCancel: () => setResizing(false),
+    onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+      const step = event.key === "ArrowLeft" ? -32 : event.key === "ArrowRight" ? 32 : null;
+      if (step !== null) {
+        event.preventDefault();
+        boardAt((boardBox.current?.getBoundingClientRect().width ?? 0) + step, true);
+      }
+    },
+  };
+
   const current = projects?.find((one) => one.slug === project);
+  const task: TaskView | undefined = board?.tasks.find((one) => one.id === openTask);
+  const shown = (project && shownIn[project]) || [];
+  const waiting = board ? waitingForYou(board).unread : 0;
+
+  const showTerminal = (seat: string) => {
+    if (!board) {
+      return;
+    }
+    const isChief = board.seats.find((one) => one.name === seat)?.role === "chief";
+    if (!isChief && !shown.includes(seat)) {
+      setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), seat] }));
+    }
+    unfold("dock");
+    setReveal((was) => ({ seat, n: (was?.n ?? 0) + 1 }));
+  };
+  const hideTerminal = (seat: string) => {
+    if (board) {
+      setShownIn((was) => ({ ...was, [board.project.slug]: (was[board.project.slug] ?? []).filter((one) => one !== seat) }));
+    }
+  };
+  const openStack = dialog?.kind === "stack" && board ? dialog.tasks.map((id) => board.tasks.find((one) => one.id === id)).filter((one): one is TaskView => one !== undefined) : [];
 
   return (
-    <div className="relative flex h-full flex-col">
-      <header className="flex h-12 shrink-0 items-center gap-4 border-b border-line bg-raised px-4">
-        <span className="font-mono text-xs font-semibold uppercase tracking-[0.25em] text-brand">ConsensFlow</span>
-        {current ? (
-          <>
-            <span className="font-semibold">{current.name}</span>
-            <span className="truncate font-mono text-xs text-muted">{current.dir}</span>
-          </>
-        ) : null}
-        {note ? <span className="rounded-md border border-warn/50 px-2 py-0.5 text-xs text-warn">{note}</span> : null}
-        <span className="ml-auto flex items-center gap-2">
-          <Button kind={boardOpen ? "brand" : "plain"} onClick={() => setBoardOpen((was) => !was)}>
-            Board
-          </Button>
-          <Button kind={dockOpen ? "brand" : "plain"} onClick={() => setDockOpen((was) => !was)}>
-            Terminals
-          </Button>
-          <span className="mx-1 h-5 w-px bg-line" />
-          <Button kind={board && board.unreadForYou > 0 ? "brand" : "plain"} disabled={!board} onClick={() => setSheet("inbox")}>
-            For you{board && board.unreadForYou > 0 ? ` (${board.unreadForYou})` : ""}
-          </Button>
-          <Button disabled={!board} onClick={() => setSheet("new")}>
-            New task
-          </Button>
-        </span>
+    <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
+      <header className="command-bar">
+        <span className="brand">ConsensFlow</span>
+        <div className="session-id">
+          <h1>{current ? current.name : "No project"}</h1>
+          <span className="project-directory">{current?.dir}</span>
+        </div>
+        {note ? <span className="bar-note">{note}</span> : null}
+        <span className="spacer" />
+        <button type="button" className="quiet-button" data-waiting={waiting > 0 ? "true" : undefined} disabled={!board} onClick={() => setDialog({ kind: "inbox" })}>
+          Inbox{waiting > 0 ? ` (${waiting})` : ""}
+        </button>
+        <button type="button" className="quiet-button" disabled={!board} onClick={() => setDialog({ kind: "new" })}>
+          New task
+        </button>
       </header>
 
-      {state.kind !== "connected" ? (
-        <div className="m-auto flex max-w-xl flex-col gap-2 text-center">
-          <div className="text-lg font-semibold">{state.kind === "connecting" ? "Connecting to the host…" : "No host is running"}</div>
-          {state.kind === "noHost" ? <div className="text-sm text-muted">{state.why}</div> : null}
-          {state.kind === "noHost" ? <div className="text-xs text-muted">This window asks again by itself.</div> : null}
+      {state.kind === "noHost" ? (
+        <p className="host-down" role="alert">
+          <strong>The host is not running.</strong> {state.why} This window asks again by itself.
+        </p>
+      ) : state.kind === "connecting" ? (
+        <p className="host-down" role="status" data-tone="waiting">
+          <strong>Connecting to the host…</strong>
+        </p>
+      ) : null}
+
+      <nav className="sidebar" aria-label="Projects">
+        <div className="panel-head">
+          <h2 className="sidebar-title">Projects</h2>
+          <FoldButton pressed={!folds.projects} what="projects" to="left" onClick={() => fold("projects")} />
         </div>
-      ) : (
-        <div className="flex min-h-0 flex-1">
-          <nav className="flex w-44 shrink-0 flex-col border-r border-line bg-raised">
-            <div className="px-3 pb-1 pt-3 font-mono text-[11px] uppercase tracking-wider text-muted">Projects</div>
-            {projectsProblem ? <div className="p-3"><Problem>{projectsProblem}</Problem></div> : null}
-            {projects?.map((one) => (
+        <ul className="projects">
+          {projects?.map((one) => (
+            <li key={one.slug} className="project" data-current={one.slug === project ? "true" : undefined}>
               <button
-                key={one.slug}
                 type="button"
+                className="project-select"
+                title={one.dir}
+                aria-current={one.slug === project ? "true" : undefined}
                 onClick={() => {
                   setProject(one.slug);
                   setOpenTask(null);
-                  setShownSeat(null);
+                  setDialog(null);
                 }}
-                title={one.dir}
-                className={`truncate border-l-2 px-3 py-1.5 text-left text-sm ${one.slug === project ? "border-brand bg-panel text-ink" : "border-transparent text-soft hover:bg-panel"}`}
               >
-                {one.name}
+                <span className="project-name">{one.name}</span>
               </button>
-            ))}
-            {projects?.length === 0 ? <div className="px-3 py-2 text-xs text-muted">None yet. In a project's folder, run: cf4 project add</div> : null}
-          </nav>
+            </li>
+          ))}
+          {projects?.length === 0 ? (
+            <li className="projects-empty">
+              None yet. In a project's folder, run: <code>cf4 project add</code>
+            </li>
+          ) : null}
+          {projectsProblem ? (
+            <li>
+              <Problem>{projectsProblem}</Problem>
+            </li>
+          ) : null}
+        </ul>
+      </nav>
 
+      <main
+        className="main"
+        ref={main}
+        data-board={folds.board ? "hidden" : "shown"}
+        data-dock={folds.dock ? "hidden" : "shown"}
+        data-resizing={resizing ? "true" : undefined}
+        style={share === null ? undefined : ({ "--dock-share": String(share) } as CSSProperties)}
+      >
+        <section className="board" ref={boardBox} aria-label="Board">
           {boardProblem ? (
-            <div className="m-auto max-w-lg"><Problem>{boardProblem}</Problem></div>
-          ) : !board ? (
-            <div className="m-auto text-sm text-muted">{project ? "Reading the board…" : ""}</div>
+            <Problem>{boardProblem}</Problem>
+          ) : board ? (
+            <BoardPage
+              bridge={link}
+              board={board}
+              actions={{
+                shown,
+                onShowTerminal: showTerminal,
+                onHideTerminal: hideTerminal,
+                onOpenTask: (one) => setOpenTask(one.id),
+                onOpenStack: (title, tasks) => setDialog({ kind: "stack", title, tasks: tasks.map((one) => one.id) }),
+                onInbox: () => setDialog({ kind: "inbox" }),
+                onChanged: refresh,
+              }}
+            />
           ) : (
-            <>
-              {boardOpen ? (
-                // Beside the terminals the board is one narrow list; alone, it has a column
-                // for each state.
-                <div className={`flex min-h-0 min-w-0 flex-col border-r border-line ${dockOpen ? "w-[340px] shrink-0" : "flex-1"}`}>
-                  <div className="max-h-[45%] shrink-0 overflow-y-auto border-b border-line bg-raised">
-                    <div className="px-3 pb-1 pt-3 font-mono text-[11px] uppercase tracking-wider text-muted">Staff</div>
-                    <Staff board={board} shown={shownSeat} onShow={setShownSeat} />
-                  </div>
-                  {dockOpen ? <TaskList board={board} onOpen={(one) => setOpenTask(one.id)} /> : <Columns board={board} onOpen={(one) => setOpenTask(one.id)} />}
-                </div>
-              ) : null}
-              {dockOpen ? <Dock bridge={link} board={board} since={since ?? 0} shown={shownSeat} onShow={setShownSeat} onChanged={refresh} /> : null}
-            </>
+            <p className="board-empty">{project && state.kind === "connected" ? "Reading the board…" : ""}</p>
           )}
+        </section>
+        <div className="divider">
+          <FoldButton pressed={!folds.board} what="board" to="left" onClick={() => fold("board")} />
+          <div className="divider-grip" role="separator" aria-orientation="vertical" aria-label="Board width" tabIndex={0} {...grip} />
         </div>
-      )}
+        {board ? (
+          <Dock key={board.project.slug} bridge={link} board={board} since={since ?? 0} shown={shown} reveal={reveal} folded={folds.dock} onFold={() => fold("dock")} onHide={hideTerminal} onChanged={refresh} />
+        ) : (
+          <aside className="dock" aria-label="Terminal dock">
+            <div className="panel-head dock-head">
+              <h2 className="dock-title">Terminals</h2>
+              <FoldButton pressed={!folds.dock} what="terminals" to="right" onClick={() => fold("dock")} />
+            </div>
+            <section className="stage" aria-label="Terminals" />
+          </aside>
+        )}
+        {board && task ? <TaskDrawer key={task.id} bridge={link} board={board} task={task} onClose={() => setOpenTask(null)} onChanged={refresh} /> : null}
+      </main>
 
-      {board && task ? <TaskSheet bridge={link} board={board} task={task} onClose={() => setOpenTask(null)} onChanged={refresh} /> : null}
-      {board && sheet === "inbox" ? <InboxSheet bridge={link} project={board.project.slug} onClose={() => setSheet(null)} onChanged={refresh} /> : null}
-      {board && sheet === "new" ? <NewTaskSheet bridge={link} board={board} onClose={() => setSheet(null)} onChanged={refresh} /> : null}
+      {board && dialog?.kind === "inbox" ? <InboxDialog bridge={link} project={board.project.slug} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
+      {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
+      {board && dialog?.kind === "stack" ? (
+        <StackDialog
+          title={dialog.title}
+          tasks={openStack}
+          onOpen={(one) => {
+            setDialog(null);
+            setOpenTask(one.id);
+          }}
+          onClose={() => setDialog(null)}
+        />
+      ) : null}
     </div>
   );
 }

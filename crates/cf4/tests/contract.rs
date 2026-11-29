@@ -1939,6 +1939,102 @@ fn a_seat_that_cannot_be_started_says_why_and_the_start_is_a_failure() {
     scene.wait_task("T-1", TaskState::Done);
 }
 
+/// A terminal is opened by a library that starts a program in the person's home folder when
+/// the folder it was given is not one. A seat that would be started there has its harness,
+/// with whatever it may do without asking, at work in the wrong place: it is not started.
+#[test]
+fn a_worker_is_never_started_anywhere_but_in_its_copy() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    scene.cf4(&["seat", "stop", "w1"]);
+    wait(10, "its terminal to be ended", || !seat_shown(&scene, "w1").running);
+    // Where its copy was, there is something that is not a folder.
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+    std::fs::write(&copy, "in the way").unwrap();
+
+    let (ok, out, why) = scene.cf4_raw(&["seat", "start", "w1"]);
+    assert!(!ok, "it was started with no folder to be in: {out}");
+    assert!(why.contains("w1 could not be started: "), "{why}");
+    assert!(why.contains("is not a folder"), "{why}");
+    let now = seat_shown(&scene, "w1");
+    assert!(!now.running && !now.stopped, "{now:?}");
+    assert!(now.held.as_deref().is_some_and(|held| held.contains("is not a folder")), "{now:?}");
+
+    // Put back, it starts, and goes on.
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::rename(&away, &copy).unwrap();
+    assert_eq!(scene.cf4(&["seat", "start", "w1"]), "w1 is started.\n");
+    scene.wait_task("T-1", TaskState::Done);
+}
+
+#[test]
+fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
+    let scene = Scene::new(Door::TypedLine);
+    let where_it_ran = scene.o("where.txt");
+    scene.seat("chief", "chief", &[&format!("pwd > {where_it_ran}; cf4 inbox > /dev/null")]);
+    // The project's folder is moved before anything was started for it.
+    let away = scene.root.join("demo-moved");
+    std::fs::rename(&scene.project, &away).unwrap();
+    let cf4 = |args: &[&str]| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", "demo"])
+            .args(args.iter().copied())
+            .cwd(&scene.root)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    };
+    let chief = || {
+        let (_, out, _) = cf4(&["board", "--json"]);
+        let reply: BoardReply = serde_json::from_str(&out).unwrap_or_else(|why| panic!("{why}: {out}"));
+        let BoardReply::Board { board } = reply else { panic!("{out}") };
+        board.seats.into_iter().find(|seat| seat.name == "chief").unwrap()
+    };
+
+    // A message for the Chief would start its terminal: it is not started, and says why.
+    let (ok, _, why) = cf4(&["say", "chief", "Hello."]);
+    assert!(ok, "{why}");
+    wait(10, "the board to say why the Chief is not started", || chief().held.is_some());
+    let now = chief();
+    assert!(!now.running, "{now:?}");
+    assert!(now.held.as_deref().is_some_and(|held| held.contains("is not a folder")), "{now:?}");
+    assert!(!std::path::Path::new(&where_it_ran).exists(), "it ran in {}", std::fs::read_to_string(&where_it_ran).unwrap_or_default());
+
+    // The person's own start is refused the same way.
+    let (ok, out, why) = cf4(&["seat", "start", "chief"]);
+    assert!(!ok && why.contains("chief could not be started: ") && why.contains("is not a folder"), "{out}{why}");
+
+    // Put back, it is started in the project's folder and reads what was written to it.
+    std::fs::rename(&away, &scene.project).unwrap();
+    let (ok, out, why) = cf4(&["seat", "start", "chief"]);
+    assert!(ok, "{out}{why}");
+    wait(10, "the Chief to run in its project's folder", || std::path::Path::new(&where_it_ran).exists());
+    let ran_in = std::fs::read_to_string(&where_it_ran).unwrap();
+    assert_eq!(std::fs::canonicalize(ran_in.trim()).unwrap(), std::fs::canonicalize(&scene.project).unwrap());
+}
+
+#[test]
+fn the_changes_of_a_task_whose_copy_is_not_at_its_place_say_where_it_was_looked_for() {
+    let scene = a_worker_resting_in_the_middle_of_its_task();
+    let copy = scene.root.join("copies/demo/T-1");
+    let away = scene.root.join("away");
+    std::fs::rename(&copy, &away).unwrap();
+
+    let (ok, out, why) = scene.cf4_raw(&["task", "diff", "T-1"]);
+    assert!(!ok, "{out}");
+    assert!(why.contains(&format!("T-1's copy is not at {}", copy.display())), "{why}");
+    assert!(!why.contains("os error"), "{why}");
+
+    std::fs::rename(&away, &copy).unwrap();
+    assert!(scene.cf4_raw(&["task", "diff", "T-1"]).0);
+}
+
 #[test]
 fn a_start_that_failed_is_not_held_against_a_seat_whose_task_was_accepted_since() {
     let scene = Scene::new(Door::TypedLine);

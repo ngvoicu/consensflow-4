@@ -91,7 +91,11 @@ esac
 
 echo
 echo "The window is opening. In it:"
-echo "  - the Chief's terminal is yours to type in; the worker's is read only until you open it"
-echo "  - when T-1 is Done, click it, look at Changes, and Accept it"
+echo "  - the Chief's terminal, on the right, is yours to type in"
+echo "  - the eye on the worker's row shows its terminal beside the Chief's; it is read only"
+echo "    until you switch typing on"
+echo "  - when T-1 is Done, click it, look at Changes, and Accept it. The Done column is at the"
+echo "    board's right: drag the divider between the board and the terminals, or scroll the"
+echo "    board sideways"
 echo "Close the window to end the demo."
 "$ROOT/apps/desktop/target/debug/cf-desktop"
