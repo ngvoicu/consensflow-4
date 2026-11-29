@@ -69,14 +69,59 @@ pub struct Invocation {
     pub command: Command,
 }
 
-/// The options that take a value, and the switches, of every command. A word that is none
-/// of these is a word: free text may hold anything.
-const VALUE_OPTIONS: &[&str] = &[
-    "--socket", "--project", "--name", "--role", "--harness", "--model", "--brief", "--to",
-];
-const SWITCHES: &[&str] = &["--json", "--watch", "--anyway"];
+/// The options every command takes: which host, which project, and how to print.
+const EVERYWHERE_VALUES: &[&str] = &["--socket", "--project"];
+const EVERYWHERE_SWITCHES: &[&str] = &["--json"];
 
-/// A command line, read once from left to right. An option's value is the word after it,
+/// What a command takes beside its words: its own options, and where its free text begins
+/// among its words, if it takes any. A word that is none of its options is a word: free
+/// text may hold anything, the name of another command's option included.
+#[derive(Clone, Copy, Default)]
+struct Shape {
+    values: &'static [&'static str],
+    switches: &'static [&'static str],
+    text_from: Option<usize>,
+}
+
+fn shape_of(verb: &[&str]) -> Shape {
+    let text = |from| Shape {
+        text_from: Some(from),
+        ..Shape::default()
+    };
+    match verb {
+        ["board" | "status", ..] => Shape {
+            switches: &["--watch"],
+            ..Shape::default()
+        },
+        ["project", "add"] => Shape {
+            values: &["--name"],
+            ..Shape::default()
+        },
+        ["seat", "add"] => Shape {
+            values: &["--role", "--harness", "--model"],
+            ..Shape::default()
+        },
+        ["seat", "change"] => Shape {
+            values: &["--harness", "--model"],
+            ..Shape::default()
+        },
+        ["copy", "remove"] => Shape {
+            switches: &["--anyway"],
+            ..Shape::default()
+        },
+        ["task", "new"] => Shape {
+            values: &["--brief", "--to"],
+            text_from: Some(2),
+            ..Shape::default()
+        },
+        ["ask", ..] => text(1),
+        ["say" | "answer", ..] | ["project", "rename" | "describe"] | ["task", "finish"] => text(2),
+        ["task", "rework"] => text(3),
+        _ => Shape::default(),
+    }
+}
+
+/// A command line, read from left to right. An option's value is the word after it,
 /// whatever that word looks like (`--brief "--json"` is a brief), or what follows its `=`.
 /// What comes after a bare `--` is never read as an option.
 struct Line {
@@ -89,6 +134,14 @@ struct Line {
 
 impl Line {
     fn read(args: &[String]) -> Result<Self, String> {
+        // The command is named by its first words, wherever the options that every
+        // command takes stand; what it takes beside them is known from there.
+        let first = Self::read_as(args, Shape::default())?;
+        let verb: Vec<&str> = first.words.iter().take(2).map(String::as_str).collect();
+        Self::read_as(args, shape_of(&verb))
+    }
+
+    fn read_as(args: &[String], shape: Shape) -> Result<Self, String> {
         let (head, after) = match args.iter().position(|arg| arg == "--") {
             Some(at) => (&args[..at], args[at + 1..].to_vec()),
             None => (args, Vec::new()),
@@ -99,13 +152,19 @@ impl Line {
             words: Vec::new(),
             after,
         };
+        // An option that stood after free text had begun, and how many words there were
+        // before it: more words after it, and it stands inside the text.
+        let mut in_text: Option<(&'static str, usize)> = None;
         let mut head = head.iter();
         while let Some(word) = head.next() {
             let (name, joined) = match word.split_once('=') {
                 Some((name, value)) if name.starts_with("--") => (name, Some(value)),
                 _ => (word.as_str(), None),
             };
-            if let Some(option) = VALUE_OPTIONS.iter().find(|option| **option == name) {
+            let known = |names: [&'static [&'static str]; 2]| {
+                names.into_iter().flatten().copied().find(|known| *known == name)
+            };
+            let option = if let Some(option) = known([EVERYWHERE_VALUES, shape.values]) {
                 let value = match joined {
                     Some(value) => value.to_owned(),
                     None => head
@@ -113,20 +172,36 @@ impl Line {
                         .ok_or_else(|| format!("{option} needs a value"))?
                         .clone(),
                 };
-                if line.options.iter().any(|(given, _)| given == option) {
+                if line.options.iter().any(|(given, _)| *given == option) {
                     return Err(format!("{option} is given twice"));
                 }
                 line.options.push((option, value));
-            } else if let Some(switch) = SWITCHES.iter().find(|switch| **switch == name) {
+                option
+            } else if let Some(switch) = known([EVERYWHERE_SWITCHES, shape.switches]) {
                 if joined.is_some() {
                     return Err(format!("{switch} takes no value"));
                 }
-                if !line.switches.contains(switch) {
+                if !line.switches.contains(&switch) {
                     line.switches.push(switch);
                 }
+                switch
             } else {
                 line.words.push(word.clone());
+                continue;
+            };
+            if shape.text_from.is_some_and(|from| line.words.len() > from) {
+                in_text.get_or_insert((option, line.words.len()));
             }
+        }
+        // An option before the text or after it is the option. One with text on both
+        // sides may be a word of the text: taken for the option, the text would go out
+        // without it and nobody would know.
+        if let Some((option, _)) = in_text.filter(|(_, words)| line.words.len() > *words) {
+            return Err(format!(
+                "{option} stands inside the text: is it an option, or a word of the text? \
+                 Write the option before the text or after it; put text that holds \
+                 {option} in quotes, or after --"
+            ));
         }
         Ok(line)
     }
@@ -400,8 +475,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
-    // An option the command does not take was meant for something: the command is not run
-    // as if it had not been written.
+    // Every option a command lists is taken above. One left here is a slip in this file,
+    // and it is said rather than dropped.
     if let Some(unread) = line
         .options
         .first()
@@ -519,13 +594,26 @@ mod tests {
             BoardCall::TaskNew { title: "A".to_owned(), brief: "--to".to_owned(), assignee: Some("w1".to_owned()) }
         );
 
-        // An option the command does not take, one given twice, a switch with a value, an
-        // option with none: said, and the command is not run as if it had not been written.
+        // An option is one only for the commands that take it. Elsewhere it is a word: what
+        // an agent writes of another command's option goes out whole, as it always did.
+        assert_eq!(
+            call(&["say", "w1", "go", "--to", "the", "store"]),
+            BoardCall::Say { to: "w1".to_owned(), body: "go --to the store".to_owned() }
+        );
+        assert_eq!(
+            call(&["ask", "Should", "I", "add", "a", "--name", "option", "or", "--model=x?"]),
+            BoardCall::Ask { question: "Should I add a --name option or --model=x?".to_owned() }
+        );
+        assert_eq!(
+            call(&["task", "finish", "T-3", "added", "--watch", "and", "--anyway"]),
+            BoardCall::TaskFinish { task_id: Some("T-3".to_owned()), result: "added --watch and --anyway".to_owned() }
+        );
+        // In a command that takes no free text, such a word is one too many, and is said.
         for (line, says) in [
-            (&["say", "w1", "go", "--to", "the", "store"][..], "cf4 say w1 takes no --to"),
-            (&["seat", "stop", "w1", "--watch"], "takes no --watch"),
-            (&["inbox", "--anyway"], "takes no --anyway"),
-            (&["board", "--model", "x"], "takes no --model"),
+            (&["seat", "stop", "w1", "--watch"][..], "takes nothing more: \"--watch\""),
+            (&["inbox", "--anyway"], "takes nothing more: \"--anyway\""),
+            (&["board", "--model", "x"], "takes nothing more: \"--model\""),
+            // One given twice, a switch with a value, an option with none.
             (&["board", "--project", "a", "--project=b"], "--project is given twice"),
             (&["board", "--json=1"], "--json takes no value"),
             (&["task", "new", "A", "--brief"], "--brief needs a value"),
@@ -533,6 +621,31 @@ mod tests {
             let why = parsed(line).unwrap_err();
             assert!(why.contains(says), "{line:?}: {why}");
         }
+        // An option of the command's own, or one every command takes, with text on both
+        // sides of it: an option, or a word of the text? Taken for the option, the text
+        // would go out without it and nobody would know. It is asked, not guessed.
+        for line in [
+            &["say", "w1", "the", "--json", "flag", "is", "broken"][..],
+            &["say", "w1", "use", "--project", "docs", "next", "time"],
+            &["task", "new", "Fix", "--to", "w1", "it"],
+            &["task", "finish", "wrote", "--socket=x", "handling"],
+        ] {
+            let why = parsed(line).unwrap_err();
+            assert!(why.contains("stands inside the text"), "{line:?}: {why}");
+        }
+        // Before the text or after it, it is the option; in quotes or after `--`, the text.
+        let say = parsed(&["say", "w1", "use", "it", "next", "time", "--project", "docs"]).unwrap();
+        assert_eq!(say.project.as_deref(), Some("docs"));
+        assert_eq!(say.command, Command::Call(BoardCall::Say { to: "w1".to_owned(), body: "use it next time".to_owned() }));
+        assert!(parsed(&["--json", "say", "w1", "hello", "there"]).unwrap().json);
+        assert_eq!(
+            call(&["say", "w1", "the --json flag is broken"]),
+            BoardCall::Say { to: "w1".to_owned(), body: "the --json flag is broken".to_owned() }
+        );
+        assert_eq!(
+            call(&["task", "new", "--to", "w1", "Fix", "it", "--brief", "As said."]),
+            BoardCall::TaskNew { title: "Fix it".to_owned(), brief: "As said.".to_owned(), assignee: Some("w1".to_owned()) }
+        );
         // Where it is written does not matter, before the command or after it.
         assert!(parsed(&["--json", "board", "--watch"]).unwrap().json);
         assert_eq!(parsed(&["board", "--watch"]).unwrap().command, Command::Board { watch: true });
