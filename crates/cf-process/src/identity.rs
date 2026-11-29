@@ -16,8 +16,9 @@
 //!   whoever **forked** it, which it keeps whatever it does afterwards.
 //!
 //! So a process is known to have come from a terminal's program when it names, as its
-//! starter or its forker, an identity that was written down while that program lived.
-//! This module only reads. It ends nothing.
+//! starter or its forker, an identity that was written down while that program lived:
+//! [`theirs`] is that rule, the one place it is written. This module only reads. It ends
+//! nothing.
 //!
 //! Read with `proc_pidinfo` and its flavor 17 (`PROC_PIDUNIQIDENTIFIERINFO`), which the
 //! system's headers keep private; its layout is from Apple's published kernel source, and
@@ -67,6 +68,10 @@ mod sys {
             buffer: *mut c_void,
             buffersize: c_int,
         ) -> c_int;
+
+        /// The number of every process, written into `buffer`; how many there are, when
+        /// asked with no buffer. (`libproc.h`, public.)
+        pub fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
     }
 }
 
@@ -101,6 +106,151 @@ pub fn of(pid: u32) -> Option<Identity> {
 #[cfg(not(target_os = "macos"))]
 pub fn of(_pid: u32) -> Option<Identity> {
     None
+}
+
+/// The number of every process there is now; `None` when the system would not say.
+#[cfg(target_os = "macos")]
+pub fn numbers() -> Option<Vec<u32>> {
+    use std::ffi::{c_int, c_void};
+    // Asked for how many there are, then for them with room for those started meanwhile;
+    // asked again, with more room, for as long as the room was filled.
+    let mut room = 256;
+    for _ in 0..4 {
+        // SAFETY: with no buffer the system writes nothing and says how many there are.
+        let count = unsafe { sys::proc_listallpids(std::ptr::null_mut(), 0) };
+        let count = usize::try_from(count).ok().filter(|count| *count > 0)?;
+        let mut pids: Vec<c_int> = vec![0; count + room];
+        let size = c_int::try_from(pids.len() * std::mem::size_of::<c_int>()).ok()?;
+        // SAFETY: `pids` is alive for the call and is `size` bytes long, which is what the
+        // system is told; it writes at most that.
+        let got = unsafe { sys::proc_listallpids(pids.as_mut_ptr().cast::<c_void>(), size) };
+        let got = usize::try_from(got).ok().filter(|got| *got > 0)?;
+        if got < pids.len() {
+            pids.truncate(got);
+            return Some(
+                pids.into_iter()
+                    .filter_map(|pid| u32::try_from(pid).ok())
+                    .filter(|pid| *pid > 0)
+                    .collect(),
+            );
+        }
+        room *= 4;
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn numbers() -> Option<Vec<u32>> {
+    None
+}
+
+/// Every process there is now, each as the system tells it from every other. Each one's
+/// number, ids and versions are read in one asking: they are of one process, whichever
+/// has the number at that moment.
+pub fn all() -> Option<Vec<Identity>> {
+    Some(numbers()?.into_iter().filter_map(of).collect())
+}
+
+/// The processes in the session `leader` leads, while it lives: what runs on a terminal
+/// whose program it is, whoever started each. Each is taken only if it is in that session
+/// before and after it is read, with the leader still the one it was: a number that has
+/// passed to another process in between is not taken for it.
+#[cfg(unix)]
+pub fn in_session_of(leader: &Identity) -> Vec<Identity> {
+    let in_it = |pid: u32| crate::tree::session_of(pid) == Some(leader.pid);
+    let still_leads = || of(leader.pid).is_some_and(|now| now.unique == leader.unique);
+    if !still_leads() {
+        return Vec::new();
+    }
+    numbers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|pid| in_it(*pid))
+        .filter_map(of)
+        .filter(|its| in_it(its.pid) && still_leads())
+        .collect()
+}
+
+#[cfg(not(unix))]
+pub fn in_session_of(_leader: &Identity) -> Vec<Identity> {
+    Vec::new()
+}
+
+/// One process as it was written down while it could be seen: its unique id, and its
+/// version then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Seen {
+    pub unique: u64,
+    pub version: u32,
+}
+
+/// How far apart, in unique ids, a process and the one whose version it names as its
+/// forker's may be. A version is 32 bits, counted up at each fork and each start of a
+/// program, and begins again at nought when they are used up (seen on a busy Mac: about
+/// forty million a day, so a hundred days). A unique id is counted up at each fork and
+/// never begins again; so two processes this close in unique ids are of one round of
+/// versions, with room for four starts of a program to each fork.
+const NEAR: u64 = 1 << 30;
+
+/// Of the processes there are now (`live`), those that are of the ones written down
+/// (`seen`): the rule that says whose a process is, for whoever writes them down and for
+/// whoever looks for what a terminal left.
+///
+/// A process is theirs when it **is** one that was written down (its unique id is one of
+/// theirs: no other process has had it in this run of the machine); when whoever
+/// **started** it is one of them; when whoever **forked** it is one of them (it names a
+/// version one of them had, and came after it, near enough for the version to be of the
+/// same round); or when whoever started or forked it is itself theirs by this rule, and
+/// running. Nothing else: not a name, a folder, a command line, a terminal's name, a
+/// number.
+///
+/// `not` is whoever asks, by its unique id: it is never named, and nothing is theirs
+/// through it. (A host that was started from inside what a terminal left would otherwise
+/// find itself, and every terminal it starts, among the leftovers.)
+pub fn theirs(live: &[Identity], seen: &[Seen], not: Option<u64>) -> Vec<Identity> {
+    use std::collections::{HashMap, HashSet};
+    let forked_by = |versions: &HashMap<u32, Vec<u64>>, p: &Identity| {
+        versions.get(&p.forker_version).is_some_and(|forkers| {
+            forkers
+                .iter()
+                .any(|forker| *forker < p.unique && p.unique - forker < NEAR)
+        })
+    };
+    let mut uniques: HashSet<u64> = seen.iter().map(|seen| seen.unique).collect();
+    let mut versions: HashMap<u32, Vec<u64>> = HashMap::new();
+    for seen in seen {
+        versions.entry(seen.version).or_default().push(seen.unique);
+    }
+    if let Some(not) = not {
+        uniques.remove(&not);
+        for forkers in versions.values_mut() {
+            forkers.retain(|forker| *forker != not);
+        }
+    }
+    let mut named: Vec<Identity> = Vec::new();
+    let mut named_ids: HashSet<u64> = HashSet::new();
+    loop {
+        let before = named.len();
+        for p in live {
+            if Some(p.unique) == not || named_ids.contains(&p.unique) {
+                continue;
+            }
+            // Whoever started a process came before it: a unique id is counted up.
+            let started_by_one = p.starter < p.unique && uniques.contains(&p.starter);
+            if uniques.contains(&p.unique) || started_by_one || forked_by(&versions, p) {
+                named_ids.insert(p.unique);
+                named.push(*p);
+            }
+        }
+        if named.len() == before {
+            return named;
+        }
+        // What was just named vouches, as it is now, for what it started and forked.
+        for p in &named[before..] {
+            uniques.insert(p.unique);
+            versions.entry(p.version).or_default().push(p.unique);
+        }
+    }
 }
 
 /// What names this run of the machine: unique ids and versions begin again when it is
@@ -168,6 +318,121 @@ mod tests {
         assert!(boot().is_some_and(|id| id.len() >= 32), "{:?}", boot());
         // No such process: nothing is read.
         assert_eq!(of(0x7fff_fff0), None);
+    }
+
+    fn one(pid: u32, unique: u64, starter: u64, version: u32, forker_version: u32) -> Identity {
+        Identity { pid, unique, starter, version, forker_version }
+    }
+
+    #[test]
+    fn a_process_is_theirs_by_being_one_or_by_who_started_or_forked_it_however_far_down() {
+        // Written down while its terminal lived: the harness (unique 100), once as it was
+        // forked (version 7) and once after it started its program (version 9).
+        let seen = [Seen { unique: 100, version: 7 }, Seen { unique: 100, version: 9 }];
+        let live = [
+            // The harness itself, were it still running.
+            one(10, 100, 50, 9, 3),
+            // A command it started: it names the harness as its starter.
+            one(11, 110, 100, 12, 9),
+            // What that command started, and what that one started: theirs through it.
+            one(12, 120, 110, 14, 12),
+            one(13, 130, 120, 16, 14),
+            // A command that started another program after the harness had ended: its
+            // starter is the system's first process now; it still names who forked it.
+            one(14, 140, 1, 18, 9),
+            // Someone else's: started by a shell of the person's, in the same folder or not.
+            one(15, 150, 60, 20, 19),
+            one(16, 160, 150, 22, 20),
+            // The system's first process, which everything orphaned names as its parent.
+            one(1, 1, 0, 1, 0),
+        ];
+        let named: Vec<u32> = theirs(&live, &seen, None).iter().map(|p| p.pid).collect();
+        assert_eq!(named.len(), 5, "{named:?}");
+        for pid in [10, 11, 12, 13, 14] {
+            assert!(named.contains(&pid), "{pid} of {named:?}");
+        }
+        // Nothing written down: nothing is theirs.
+        assert!(theirs(&live, &[], None).is_empty());
+    }
+
+    #[test]
+    fn a_version_from_another_round_and_a_starter_that_came_later_name_nobody() {
+        let seen = [Seen { unique: 100, version: 9 }];
+        // The same version, handed out again after all of them were used up: the process
+        // that names it came a round of versions later.
+        let far = one(20, 100 + NEAR + 5, 1, 30, 9);
+        // A process older than the one written down cannot have been forked by it.
+        let older = one(21, 90, 1, 4, 9);
+        // One that names it as its starter, and came before it: not so.
+        let before = one(22, 95, 100, 5, 2);
+        assert!(theirs(&[far, older, before], &seen, None).is_empty());
+        // Near, and after it: forked by it.
+        let near = one(23, 100 + NEAR - 1, 1, 31, 9);
+        assert_eq!(theirs(&[near], &seen, None), [near]);
+    }
+
+    #[test]
+    fn whoever_asks_is_never_named_and_nothing_is_theirs_through_it() {
+        // A host started by a command that a terminal left: the host is that command's
+        // child, and the terminals it starts are the host's.
+        let seen = [Seen { unique: 100, version: 9 }];
+        let leftover = one(11, 110, 100, 12, 9);
+        let host = one(30, 300, 110, 40, 12);
+        let its_terminal = one(31, 310, 300, 42, 40);
+        let named = theirs(&[leftover, host, its_terminal], &seen, Some(300));
+        assert_eq!(named, [leftover]);
+        // And were the host itself written down by mistake, it vouches for nothing.
+        let seen = [Seen { unique: 300, version: 40 }];
+        assert!(theirs(&[host, its_terminal], &seen, Some(300)).is_empty());
+    }
+
+    #[test]
+    fn every_process_is_read_and_no_two_are_told_alike() {
+        let all = all().expect("the system's list");
+        assert!(all.len() > 10, "{}", all.len());
+        let me = of(std::process::id()).unwrap();
+        assert!(all.contains(&me));
+        let mut uniques: Vec<u64> = all.iter().map(|p| p.unique).collect();
+        let mut versions: Vec<u32> = all.iter().map(|p| p.version).collect();
+        uniques.sort_unstable();
+        versions.sort_unstable();
+        let (ids, vers) = (uniques.len(), versions.len());
+        uniques.dedup();
+        versions.dedup();
+        assert_eq!((uniques.len(), versions.len()), (ids, vers), "two processes told alike");
+        // This program is theirs who wrote down whoever started it, and not theirs who
+        // wrote down nobody of its line.
+        let by_starter = [Seen { unique: me.starter, version: 0 }];
+        assert!(theirs(&all, &by_starter, None).contains(&me));
+        assert!(!theirs(&all, &[Seen { unique: u64::MAX - 1, version: 0 }], None).contains(&me));
+        assert!(!theirs(&all, &by_starter, Some(me.unique)).contains(&me));
+    }
+
+    #[test]
+    fn a_process_keeps_its_unique_id_and_gets_a_new_version_when_it_starts_another_program() {
+        let file = std::env::temp_dir().join(format!("cf4-identity-exec-{}.pid", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let script = format!("echo $$ > {}; sleep 0.4; exec /bin/sleep 3", file.display());
+        let run = std::thread::spawn(move || crate::Program::new("/bin/sh").args(["-c", &script]).output());
+        let number = || -> Option<u32> { std::fs::read_to_string(&file).ok()?.trim().parse().ok() };
+        let mut as_shell = None;
+        for _ in 0..200 {
+            as_shell = number().and_then(of);
+            if as_shell.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let as_shell = as_shell.expect("the shell was not read");
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let as_sleep = of(as_shell.pid).expect("it is still running, as another program");
+        assert_eq!(as_sleep.unique, as_shell.unique);
+        assert_ne!(as_sleep.version, as_shell.version);
+        assert_eq!(as_sleep.forker_version, as_shell.forker_version);
+        // Its session is this test program's, which leads none of its own here or does:
+        // either way the shell is in whatever session this program is in.
+        run.join().unwrap().unwrap();
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

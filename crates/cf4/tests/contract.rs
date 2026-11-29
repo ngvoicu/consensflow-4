@@ -4568,6 +4568,104 @@ fn a_host_killed_outright_takes_its_terminals_with_it_and_not_a_command_in_a_ses
     assert!(is_running(command));
 }
 
+/// The processes running now that the scene's store says are of a seat's terminals: by
+/// what was written down while they lived and by the rule the host itself goes by, as a
+/// host that comes later finds them.
+#[cfg(target_os = "macos")]
+fn running_and_written_down_as(scene: &Scene, seat: &str) -> Vec<u32> {
+    use cf_process::identity;
+    let store = store_of(scene);
+    let project = store.projects().unwrap().remove(0);
+    let seat = store.seat_by_name(project.id, seat).unwrap().unwrap();
+    let boot = identity::boot().unwrap();
+    let seen: Vec<identity::Seen> = store
+        .seat_processes(seat.id)
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.boot == boot)
+        .map(|row| identity::Seen { unique: row.unique, version: row.version })
+        .collect();
+    let mut named: Vec<u32> = identity::theirs(&identity::all().unwrap(), &seen, None)
+        .iter()
+        .map(|p| p.pid)
+        .collect();
+    named.sort_unstable();
+    named
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_stranger_is_not() {
+    // The owner, 2026-11-29: "end a surviving process only when ownership is established,
+    // leave unrelated processes alone". This is the establishing, and it ends nothing: the
+    // command a worker was running is known as the worker's to a host that comes after the
+    // one that was killed, and a process of someone else's in the same folder is not.
+    let mut scene = Scene::apart();
+    let (own, left, strange) =
+        (scene.out.join("standin.pid"), scene.out.join("left.pid"), scene.out.join("stranger.pid"));
+    let _ends = EndsItsOwn {
+        files: vec![left.clone(), strange.clone()],
+        mark: scene.out.to_string_lossy().into_owned(),
+    };
+    scene.seat(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; echo $$ > {}; {}",
+            own.display(),
+            a_command_in_a_session_of_its_own(&left.to_string_lossy())
+        )],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Working);
+    wait(10, "the agent's command to run", || number_in(&left).is_some());
+    let (standin, command) = (number_in(&own).unwrap(), number_in(&left).unwrap());
+
+    // Someone else's process, working in the very folder the task's copy is: the person's
+    // own, say, started from a terminal of theirs.
+    let copy = scene.root.join("copies").join("demo").join("T-1");
+    let started = Program::new("/bin/sh")
+        .args(["-c", "cd \"$0\"; perl -e 'sleep 600' \"$1\" < /dev/null > /dev/null 2>&1 & echo $!"])
+        .args([copy.as_os_str(), scene.out.join("a-stranger").as_os_str()])
+        .output()
+        .unwrap();
+    std::fs::write(&strange, &started.stdout).unwrap();
+    let stranger = number_in(&strange).expect("the stranger's number");
+    assert!(is_running(standin) && is_running(command) && is_running(stranger));
+
+    // Written down while the host lives: at each report of the harness, and four times a
+    // second through a turn. While its shell runs, the command is the seat's through it
+    // (the shell is the stand-in's child); once the command itself is in the store, it is
+    // the seat's with the shell gone. That is what is waited for: the stand-in's shell
+    // ends with the terminal, as a real harness's does not always.
+    let its_number_is_written_down = |scene: &Scene| {
+        let store = store_of(scene);
+        let project = store.projects().unwrap().remove(0);
+        let seat = store.seat_by_name(project.id, "w1").unwrap().unwrap();
+        store.seat_processes(seat.id).unwrap().iter().any(|row| row.pid == command)
+    };
+    assert!(running_and_written_down_as(&scene, "w1").contains(&command), "by its shell, at once");
+    wait(10, "the command to be written down as w1's", || its_number_is_written_down(&scene));
+    let while_it_lived = running_and_written_down_as(&scene, "w1");
+    assert!(while_it_lived.contains(&standin), "{while_it_lived:?}");
+    assert!(!while_it_lived.contains(&stranger), "{while_it_lived:?}");
+    assert!(!while_it_lived.contains(&std::process::id()), "{while_it_lived:?}");
+
+    scene.kill_host();
+    wait(10, "the stand-in to end with its terminal", || !is_running(standin));
+    // What the terminal left, as a host that comes later finds it: the command, alone.
+    assert_eq!(running_and_written_down_as(&scene, "w1"), [command]);
+    // Both work in the copy's folder. A folder says nothing of whose a process is.
+    let there = cf_process::tree::working_in(&copy).expect("who works in the copy");
+    assert!(there.contains(&command) && there.contains(&stranger), "{there:?}");
+
+    // Opened again on the same store: what was written down is still there, and still
+    // names the command alone. Nothing is ended by any of it.
+    scene.open_again(&STAND_IN);
+    assert_eq!(running_and_written_down_as(&scene, "w1"), [command]);
+    assert!(is_running(command) && is_running(stranger));
+}
+
 const STAND_IN: Scripted = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
 
 #[test]

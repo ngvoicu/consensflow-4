@@ -167,7 +167,37 @@ struct SeatProgram {
     seat_id: i64,
     pane_id: String,
     program: cf_process::tree::Root,
+    /// The program as the system itself tells it from every other, when that was read as
+    /// it was started and it named this host as its starter.
+    identity: Option<cf_process::identity::Identity>,
 }
+
+/// What it takes to write a terminal's processes down as the system tells them apart: the
+/// name of this run of the machine, and the host's own unique id.
+struct Identities {
+    boot: String,
+    me: u64,
+}
+
+impl Identities {
+    /// `None` on a system where none of it can be read, or where the reading fails its own
+    /// check: nothing is written down then, and nothing is said to be anyone's by it.
+    fn read() -> Option<Self> {
+        if !cf_process::identity::works() {
+            return None;
+        }
+        Some(Self {
+            boot: cf_process::identity::boot()?,
+            me: cf_process::identity::of(std::process::id())?.unique,
+        })
+    }
+}
+
+/// How often the processes of a seat's terminal are written down while its agent is in a
+/// turn, beside each time its harness reports: a command's shell that lives this long is
+/// seen, and what it started is then known by it after it has gone. One reading of every
+/// process takes about half a millisecond.
+const WRITE_DOWN_EVERY: Duration = Duration::from_millis(250);
 
 /// Ends everything a program started, the program included, and says whether all of it is
 /// seen to be gone.
@@ -247,6 +277,10 @@ pub struct BoardRuntime {
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
     seats: Mutex<HashMap<i64, SeatSlot>>,
     programs: Mutex<SeatPrograms>,
+    /// See [`Identities`]. Read once, as the host opens.
+    identities: Option<Identities>,
+    /// When the processes of the seats in a turn were last written down.
+    written_down: Mutex<Instant>,
     /// Held by the one call that is changing the board. A change checks, then acts, with git
     /// in between: two at once would both pass the check. Starting a seat's terminal is such
     /// a change too: it is never under way while a task is being accepted.
@@ -313,6 +347,12 @@ impl BoardRuntime {
             .projects()
             .map(|projects| projects.iter().map(|project| project.id).collect())
             .unwrap_or_default();
+        // What an earlier run of the machine wrote down of the seats' terminals names
+        // nothing that runs now.
+        let identities = Identities::read();
+        if let Some(identities) = &identities {
+            let _ = board.ledger().seat_processes_forget_other_runs(&identities.boot);
+        }
         let runtime = Self {
             board,
             cfg,
@@ -321,6 +361,8 @@ impl BoardRuntime {
             harnesses,
             seats: Mutex::new(HashMap::new()),
             programs: Mutex::new(SeatPrograms::default()),
+            identities,
+            written_down: Mutex::new(Instant::now()),
             turn: Mutex::new(()),
             paused: Mutex::new(paused),
             wake: Notify::new(),
@@ -524,6 +566,112 @@ impl BoardRuntime {
             programs.known.iter().map(|known| known.program.clone()).collect(),
             !programs.unknown.is_empty(),
         )
+    }
+
+    /// What was written down of a seat's terminals in this run of the machine.
+    fn seen_of(&self, seat_id: i64, identities: &Identities) -> Vec<cf_process::identity::Seen> {
+        self.board
+            .ledger()
+            .seat_processes(seat_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|row| row.boot == identities.boot)
+            .map(|row| cf_process::identity::Seen {
+                unique: row.unique,
+                version: row.version,
+            })
+            .collect()
+    }
+
+    /// The processes running now that are of a seat's terminals, the one it has and those
+    /// it had: by what was written down while they lived, and by nothing else (see
+    /// [`cf_process::identity::theirs`]). With no terminal of the seat's alive, these are
+    /// what its terminals left. `None` when that cannot be told here.
+    fn running_of(&self, seat_id: i64) -> Option<Vec<cf_process::identity::Identity>> {
+        let identities = self.identities.as_ref()?;
+        let seen = self.seen_of(seat_id, identities);
+        if seen.is_empty() {
+            return Some(Vec::new());
+        }
+        let live = cf_process::identity::all()?;
+        Some(cf_process::identity::theirs(&live, &seen, Some(identities.me)))
+    }
+
+    /// Writes down the processes of these seats' terminals as the system tells them apart
+    /// now: each that is theirs by what is already written down, and each in the session of
+    /// a terminal's program that is still running. A host that comes after this one, should
+    /// this one be killed, knows by them what the terminals left. Nothing is ended here.
+    fn write_down_processes(&self, seats: &[i64]) {
+        let Some(identities) = self.identities.as_ref() else {
+            return;
+        };
+        if seats.is_empty() {
+            return;
+        }
+        let Some(live) = cf_process::identity::all() else {
+            return;
+        };
+        let ledger = self.board.ledger();
+        for seat_id in seats {
+            let seen = self.seen_of(*seat_id, identities);
+            // With nothing written down for its program, nothing vouches for anything.
+            if seen.is_empty() {
+                continue;
+            }
+            let mut theirs = cf_process::identity::theirs(&live, &seen, Some(identities.me));
+            let leaders: Vec<cf_process::identity::Identity> = self
+                .programs()
+                .known
+                .iter()
+                .filter(|known| known.seat_id == *seat_id)
+                .filter_map(|known| known.identity)
+                .collect();
+            for leader in &leaders {
+                theirs.extend(cf_process::identity::in_session_of(leader));
+            }
+            for one in theirs {
+                let row = cf_process::identity::Seen {
+                    unique: one.unique,
+                    version: one.version,
+                };
+                if one.unique != identities.me && !seen.contains(&row) {
+                    let _ = ledger.seat_process_seen(
+                        *seat_id,
+                        &cf_ledger::SeenProcess {
+                            boot: identities.boot.clone(),
+                            pid: one.pid,
+                            unique: one.unique,
+                            version: one.version,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// The seats whose agent is in a turn have their terminals' processes written down
+    /// every [`WRITE_DOWN_EVERY`]: a turn is when commands are started.
+    fn write_down_those_in_a_turn(&self) {
+        if self.identities.is_none() {
+            return;
+        }
+        {
+            let mut last = self
+                .written_down
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if last.elapsed() < WRITE_DOWN_EVERY {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let in_a_turn: Vec<i64> = self
+            .slots()
+            .iter()
+            .filter(|(_, slot)| slot.live.as_ref().is_some_and(|live| live.telling.in_turn()))
+            .map(|(seat_id, _)| *seat_id)
+            .collect();
+        self.write_down_processes(&in_a_turn);
     }
 
     /// Everything a seat's terminal started is seen to be gone: its program holds nobody.
@@ -1519,6 +1667,7 @@ impl BoardRuntime {
     /// One pass: every seat that has something unread is started, told, or left as it is.
     /// What to do is the telling's to say; this only does it.
     fn deliver(self: &Arc<Self>) {
+        self.write_down_those_in_a_turn();
         // A seat whose terminal could not take its conversation up is started once more, on
         // a new one: whether or not anything waits for it, and in a paused project too, for
         // it is the same start the person asked for.
@@ -2009,18 +2158,47 @@ impl BoardRuntime {
         config.env = spec.env;
         // The program is written down as a seat's in the same moment it is started: nobody
         // who asks whose a caller is gets an answer while it is half done.
+        // What was written down of the seat's earlier terminals is forgotten when nothing
+        // of theirs is running; while something is, it stays, and this terminal's is added.
+        if self.running_of(seat.id).is_some_and(|running| running.is_empty()) {
+            let _ = self.board.ledger().seat_processes_forget(seat.id);
+        }
         let mut programs = self.programs();
         let pane_id = self.panes.spawn(config).map_err(|e| e.to_string())?;
         let pane = self.panes.get(&pane_id).ok_or("its pane ended at once")?;
+        let mut started_as = None;
         match pane.program() {
-            Some(program) => programs.known.push(SeatProgram {
-                seat_id: seat.id,
-                pane_id: pane_id.clone(),
-                program,
-            }),
+            Some(program) => {
+                // Read at once, and taken only if it names this host as its starter: a
+                // number that has already passed to another process names someone else.
+                let identity = self.identities.as_ref().and_then(|identities| {
+                    cf_process::identity::of(program.pid)
+                        .filter(|its| its.starter == identities.me)
+                });
+                started_as = identity;
+                programs.known.push(SeatProgram {
+                    seat_id: seat.id,
+                    pane_id: pane_id.clone(),
+                    program,
+                    identity,
+                });
+            }
             None => programs.unknown.push((seat.id, pane_id.clone())),
         }
         drop(programs);
+        // Written down in the store as it starts: everything it starts is known by it, to
+        // this host and to one that comes after it.
+        if let (Some(identities), Some(its)) = (self.identities.as_ref(), started_as) {
+            let _ = self.board.ledger().seat_process_seen(
+                seat.id,
+                &cf_ledger::SeenProcess {
+                    boot: identities.boot.clone(),
+                    pid: its.pid,
+                    unique: its.unique,
+                    version: its.version,
+                },
+            );
+        }
         // The conversation it is started on is written down once its harness has got as far
         // as idle, where the harness is in the one the launch asked for: one that ended as
         // it started began no conversation to come back to.
@@ -2167,6 +2345,12 @@ impl BoardRuntime {
         if let Some((path, began)) = awaited {
             self.rt
                 .spawn(Arc::clone(self).turn_ended_once_said(seat_id, pane_id.to_owned(), path, began));
+        }
+        // What runs under its terminal is written down at each report: its harness as it
+        // is once started, and what a turn has running as it begins and ends.
+        if self.identities.is_some() {
+            let me = Arc::clone(self);
+            self.rt.spawn_blocking(move || me.write_down_processes(&[seat_id]));
         }
         // An error of the harness's own, with work under way: whoever decides on the task is
         // told, once for the round, and the task is left as it is. (A question that waits

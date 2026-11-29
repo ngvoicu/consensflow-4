@@ -102,7 +102,7 @@ fn listed() -> Option<Vec<Listed>> {
 
 /// The session a process is in, as the system says now; `None` when it has ended since.
 #[cfg(unix)]
-fn session_of(pid: u32) -> Option<u32> {
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
     let session = rustix::process::getsid(Some(pid)).ok()?;
     u32::try_from(session.as_raw_nonzero().get()).ok()
