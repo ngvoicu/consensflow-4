@@ -93,6 +93,10 @@ pub enum Named {
     NotKept,
     /// By the name the launch was given: the harness was started on it, or took it up.
     AsAsked,
+    /// By what the harness itself calls the session, which the board hears with the
+    /// agent's own calls (Codex's thread, handed to the agent's commands and to the
+    /// board's tools). Known from the agent's first call on; kept when it is heard.
+    FromTheAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +218,11 @@ mod tests {
         let mut all = Vec::new();
         let mut args = spec.args.iter().peekable();
         while let Some(arg) = args.next() {
+            // A command of the harness's own that an adapter adds, with what it names.
+            if arg == "resume" {
+                all.push(format!("resume {}", args.next().cloned().unwrap_or_default()));
+                continue;
+            }
             if !arg.starts_with('-') {
                 continue;
             }
@@ -288,8 +297,20 @@ mod tests {
             assert!(!none.args.iter().any(|arg| arg == "--session-id" || arg == "--resume"));
             assert_eq!(none.conversation, Named::NotKept);
         }
-        // The four whose conversation is learnt after the launch keep none yet.
-        for harness in all().iter().filter(|harness| !["claude", "pi"].contains(&harness.id())) {
+        // Codex names its own session, and the board hears the name from the agent: a new
+        // conversation is given no name, and one is taken up with `resume <name>`, which
+        // stands after everything else, the person's own arguments too: it is a command of
+        // Codex's, and what comes after it is the command's.
+        let codex = codex::Codex;
+        let new = launched(&codex, Some(Conversation::New { name }));
+        assert!(!new.args.iter().any(|arg| arg == "resume" || arg == name), "{:?}", new.args);
+        assert_eq!(new.conversation, Named::FromTheAgent);
+        let again = launched(&codex, Some(Conversation::TakeUp { name }));
+        assert_eq!(again.args[again.args.len() - 2..], ["resume".to_owned(), name.to_owned()]);
+        assert_eq!(again.conversation, Named::FromTheAgent);
+        assert_eq!(launched(&codex, None).conversation, Named::NotKept);
+        // The three whose conversation is learnt another way keep none yet.
+        for harness in all().iter().filter(|harness| !["claude", "pi", "codex"].contains(&harness.id())) {
             assert_eq!(launched(harness.as_ref(), Some(Conversation::New { name })).conversation, Named::NotKept, "{}", harness.id());
         }
     }
@@ -310,6 +331,14 @@ mod tests {
             assert!(!pi.names_a_conversation(&args(own)), "{own:?}");
         }
         assert!(!pi.names_a_conversation(&args(&["--thinking", "low"])));
+        // Codex's are commands of its own, not options.
+        let codex = codex::Codex;
+        for own in [&["resume", "abc"][..], &["-a", "never", "resume", "--last"], &["fork"]] {
+            assert!(codex.names_a_conversation(&args(own)), "{own:?}");
+        }
+        for own in [&["-a", "never", "-s", "workspace-write"][..], &["-c", "model=\"resume\""], &[]] {
+            assert!(!codex.names_a_conversation(&args(own)), "{own:?}");
+        }
     }
 
     #[test]

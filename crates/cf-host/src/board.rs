@@ -114,6 +114,9 @@ struct LivePane {
     /// The new conversation this terminal was started on, to be written down once its
     /// harness has reported idle: whose it is, the harness, and its name.
     to_keep: Option<(Option<i64>, String, String)>,
+    /// Its harness names its own session, and the board hears the name with the agent's
+    /// calls: whose conversation it is, and the harness, for writing the name down then.
+    named_by_the_agent: Option<(Option<i64>, String)>,
     /// When the turn it is in, or was last in, began, by the time of day: what the agent
     /// said counts for a turn only when it was left since that turn began. Whether a turn
     /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
@@ -608,13 +611,22 @@ impl BoardRuntime {
             }
         }
         if let (Caller::Seat(seat), Some(session)) = (&caller, session) {
-            // The agent's own call says what its harness calls its session.
-            if let Some(live) = self
+            // The agent's own call says what its harness calls its session. Where that is
+            // the name its conversation is taken up by (Codex), it is written down as it is
+            // heard: kept in the store, for a host that comes after this one.
+            let to_keep = self
                 .slots()
                 .get_mut(&seat.id)
                 .and_then(|slot| slot.live.as_mut())
-            {
-                live.telling.session(session);
+                .and_then(|live| {
+                    live.telling.session(session);
+                    live.named_by_the_agent.clone()
+                });
+            if let Some((of_task, harness)) = to_keep {
+                let _ = self
+                    .board
+                    .ledger()
+                    .conversation_set(seat.id, of_task, &harness, session);
             }
         }
         if caller == Caller::Person && !looks {
@@ -2016,7 +2028,9 @@ impl BoardRuntime {
                 last_reply: spec.last_reply,
                 read_this_turn: None,
                 to_keep,
-                took_up: (spec.conversation == Named::AsAsked
+                named_by_the_agent: (spec.conversation == Named::FromTheAgent && conversation.is_some())
+                    .then(|| (of_task, seat.harness.clone())),
+                took_up: (spec.conversation != Named::NotKept
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),
                 turn_began_ms: None,

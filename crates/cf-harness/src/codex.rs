@@ -6,13 +6,19 @@
 //! message goes in by `codex queue` once the board knows the thread, which every tool call
 //! names; until then the board's one line is typed.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{Conversation, Named, DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "--no-daemon",
         why: "the agent runs inside this pane and not in Codex's shared background server, so \
               closing the pane ends it",
+    },
+    Flag {
+        flag: "resume <the session's name>",
+        why: "Codex's own command for coming back to a session, when the seat comes back to \
+              its conversation: by the name Codex gave it, which the board heard from the \
+              agent. Left out when the seat's own arguments say which session it is to be in",
     },
     Flag {
         flag: "-c check_for_update_on_startup=false",
@@ -92,6 +98,15 @@ impl Harness for Codex {
         FLAGS
     }
 
+    /// By `codex --help` (0.172): `resume` and `fork` are commands of its own that say which
+    /// session it is to be in; a seat whose own arguments hold one gets none added.
+    fn names_a_conversation(&self, own_args: &[String]) -> bool {
+        own_args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "resume" || arg == "fork")
+    }
+
     fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
         let mut args = vec![
             "--no-daemon".to_owned(),
@@ -147,9 +162,21 @@ impl Harness for Codex {
             args.push(model.to_owned());
         }
         args.extend(seat.args.iter().cloned());
+        // The conversation: Codex names its own session (its thread), and the board hears
+        // that name with the agent's first call. A new one is given no name. One is taken
+        // up with Codex's own `resume <thread>`, which is a command: it stands after every
+        // option, the person's own too, which are options of Codex's and not of the command.
+        let named = match seat.conversation {
+            Some(Conversation::New { .. }) => Named::FromTheAgent,
+            Some(Conversation::TakeUp { name }) => {
+                args.extend(["resume".to_owned(), name.to_owned()]);
+                Named::FromTheAgent
+            }
+            None => Named::NotKept,
+        };
 
         LaunchSpec {
-            conversation: crate::Named::NotKept,
+            conversation: named,
             program: "codex".to_owned(),
             args,
             env: seat.agent_env.to_vec(),

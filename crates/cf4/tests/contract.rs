@@ -280,14 +280,20 @@ impl Harness for Scripted {
         };
         // It is started on the conversation it is asked for, and says which, as Claude Code
         // and Pi do with a name they are given.
+        // With a door that is a command of its own it names its own session, as Codex does,
+        // and the board hears the name from the agent's first call.
+        let kept_as = match self.door {
+            Door::Command => cf_harness::Named::FromTheAgent,
+            Door::TypedLine | Door::File => cf_harness::Named::AsAsked,
+        };
         let named = match seat.conversation {
             Some(cf_harness::Conversation::New { name }) => {
                 env.push(("STANDIN_CONVERSATION".to_owned(), format!("new {name}")));
-                cf_harness::Named::AsAsked
+                kept_as
             }
             Some(cf_harness::Conversation::TakeUp { name }) => {
                 env.push(("STANDIN_CONVERSATION".to_owned(), format!("taken up {name}")));
-                cf_harness::Named::AsAsked
+                kept_as
             }
             None => cf_harness::Named::NotKept,
         };
@@ -2443,6 +2449,14 @@ fn live_resume_claude() {
 fn live_resume_pi() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
     live_a_worker_comes_back_in(None, "pi", Some(&model), &["--thinking", "low"]);
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_resume_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    // Never asks, in the scratch copy only, which the adapter trusts for the launch.
+    live_a_worker_comes_back_in(None, "codex", Some(&model), &["-a", "never", "-s", "workspace-write"]);
 }
 
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
@@ -4643,6 +4657,34 @@ fn a_project_opens_paused_and_one_resume_brings_its_seats_back() {
     // Resumed once more, the worker that was in the middle goes on, and finishes.
     scene.cf4(&["project", "resume"]);
     scene.wait_task("T-3", TaskState::Done);
+}
+
+#[test]
+fn a_harness_that_names_its_own_session_is_taken_up_by_the_name_the_board_heard() {
+    // Codex names its own session; the board hears the name with the agent's first call,
+    // and that is the name its conversation is taken up by.
+    let harness = Scripted { door: Door::Command, start: Start::Normal, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let read = scene.o("chief-read.txt");
+    scene.seat("chief", "chief", &["cf4 inbox > /dev/null", &format!("cf4 inbox > {read}")]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "the Chief to have read", || seat_shown(&scene, "chief").unread == 0);
+
+    scene.kill_host();
+    // Written down as it was heard: the stand-in calls its session "sess-1".
+    assert_eq!(
+        store_of(&scene).conversation_of(1, None).unwrap(),
+        Some(("scripted".to_owned(), "sess-1".to_owned()))
+    );
+    scene.open_again(&harness);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
+    let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
+    let lines: Vec<&str> = started.lines().collect();
+    assert_eq!(lines.len(), 2, "{started}");
+    assert!(lines[0].starts_with("new "), "{started}");
+    assert_eq!(lines[1], "taken up sess-1");
 }
 
 #[test]
