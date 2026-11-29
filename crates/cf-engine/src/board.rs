@@ -1049,8 +1049,9 @@ impl Board {
             .atomic(|| self.turn_ended_as_one(seat_id))
     }
 
-    /// A worker's terminal is being started while its task is under way and nothing waits
-    /// to be read: the worker is written one line, so that the new terminal is told to read
+    /// The person is starting a worker's terminal. That begins a new round for the task it
+    /// holds; a terminal the host starts by itself does not come this way. While the task
+    /// is under way and nothing waits to be read, the worker is also written one line, so that the new terminal is told to read
     /// and, with that, is told the task as it stands. Without it the terminal would sit
     /// idle: a terminal is told only of what is unread. Says whether a line was written.
     pub fn started_again(&self, seat_id: i64) -> Result<bool, BoardError> {
@@ -1064,6 +1065,10 @@ impl Board {
             let Some(task) = self.ledger.open_task_of(seat.id)? else {
                 return Ok(false);
             };
+            // The person started it: a new round for its task. Whatever was told of the
+            // terminal that is no more is over, and a new terminal, which remembers
+            // nothing, is reminded as any is.
+            self.new_round(task.id)?;
             if task.state != TaskState::Working
                 || !self.ledger.unread_for_seat(seat.id)?.is_empty()
             {
@@ -1652,10 +1657,11 @@ mod tests {
         demo.board.turn_ended(worker).unwrap();
         assert_eq!(read(&demo, &demo.chief).len(), 1);
 
-        // The board's own line to a terminal started again counts for nothing: the Chief
-        // is not told a second time for it.
-        assert!(demo.board.started_again(worker).unwrap());
-        read(&demo, &demo.worker);
+        // Reading a line of the board's own counts for nothing: the Chief is not told a
+        // second time for it.
+        demo.board.ledger().task_set_nudged(1, false).unwrap();
+        assert!(demo.board.turn_ended(worker).unwrap());
+        assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
         assert!(!demo.board.turn_ended(worker).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
 
@@ -1826,6 +1832,31 @@ mod tests {
         assert!(board.turn_ended(seat.id).unwrap());
         let told = board.inbox(&you, &project).unwrap();
         assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
+    }
+
+    #[test]
+    fn a_terminal_that_ended_and_was_started_by_the_person_begins_a_new_round() {
+        // Its terminal ended in the middle of its task, and the Chief was told. The person
+        // started it again. What it does from here is told of anew: the earlier notice is
+        // about a terminal that is no more.
+        let demo = demo();
+        given(&demo);
+        let worker = seat_of(&demo.worker).id;
+        read(&demo, &demo.worker);
+        assert!(demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
+        assert_eq!(read(&demo, &demo.chief).len(), 1);
+
+        assert!(demo.board.started_again(worker).unwrap());
+        read(&demo, &demo.worker);
+        // A new terminal remembers nothing: silent, it is reminded as any is, once.
+        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(read(&demo, &demo.chief).is_empty());
+        assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
+        assert!(demo.board.turn_ended(worker).unwrap());
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
+        assert!(!demo.board.turn_ended(worker).unwrap());
     }
 
     #[test]

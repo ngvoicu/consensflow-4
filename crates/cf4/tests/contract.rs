@@ -2373,11 +2373,16 @@ fn a_worker_that_cannot_be_started_is_told_of_once_with_how_to_start_it() {
     assert!(told.contains("Start it with: cf4 seat start w1"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
 
-    // The person tries, as they were told to, and it ends again: they know, and are not
-    // written to a second time.
-    let _ = scene.cf4_raw(&["seat", "start", "w1"]);
-    std::thread::sleep(Duration::from_millis(2500));
+    // While it stays so, nothing more is written.
+    std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(scene.board().unread_for_you, 0);
+
+    // The person tries, as they were told to: a new round. It ends again, and that is said
+    // once more, for this try, and not over and over.
+    let _ = scene.cf4_raw(&["seat", "start", "w1"]);
+    wait(20, "the person to be told their start came to nothing", || scene.board().unread_for_you >= 1);
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(scene.board().unread_for_you, 1);
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
 }
 
