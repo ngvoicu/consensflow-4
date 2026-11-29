@@ -141,13 +141,19 @@ pub fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    let invocation = match args::parse(args, cwd) {
+    let mut invocation = match args::parse(args, cwd) {
         Ok(invocation) => invocation,
         Err(why) => {
             let _ = writeln!(err, "cf4: {why}\nSee: cf4 help");
             return 2;
         }
     };
+    // A folder written from the person's home is under the home of whoever typed it.
+    if let Command::Call(BoardCall::ProjectAdd { dir, .. }) = &mut invocation.command {
+        if let Some(path) = cf_base::paths::from_home(dir, env.path("HOME").as_deref()) {
+            *dir = path.to_string_lossy().into_owned();
+        }
+    }
     if invocation.command == Command::Help {
         let _ = write!(out, "{}", args::USAGE);
         return 0;

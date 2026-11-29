@@ -57,6 +57,9 @@ dependencies = [
 [[package]]
 name = "cf-base"
 version = "4.0.0-alpha.1"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "cf-engine"
@@ -65,6 +68,7 @@ dependencies = [
  "cf-base",
  "cf-ledger",
  "cf-proto",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

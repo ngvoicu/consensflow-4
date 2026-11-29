@@ -148,7 +148,15 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["project", "list"] => Command::Call(BoardCall::ProjectList),
         ["project", "add"] => {
             let name = option(&mut words, "--name")?;
-            let dir = words.get(2).map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
+            // From the person's home it goes as it is written, and the host reads it: a
+            // shell leaves `~` as it is inside quotes, and joined to where the person is it
+            // named a folder of that spelling there.
+            let from_home = |dir: &str| dir == "~" || dir.starts_with("~/");
+            let dir = match words.get(2) {
+                None => cwd.to_path_buf(),
+                Some(dir) if from_home(dir) => PathBuf::from(dir),
+                Some(dir) => cwd.join(dir),
+            };
             Command::Call(BoardCall::ProjectAdd {
                 dir: dir.to_string_lossy().into_owned(),
                 name,

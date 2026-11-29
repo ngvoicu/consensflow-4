@@ -10,7 +10,7 @@ Tags: **[test]** a test in the suite; **[live]** seen with a real harness on the
 
 ```sh
 scripts/demo-step5.sh codex        # claude | codex | pi | devin | muse | agy
-cargo test                         # 338 pass, 29 ignored, no model called
+cargo test                         # 343 pass, 29 ignored, no model called
 (cd apps/ui && pnpm install --frozen-lockfile && pnpm test)    # 169 pass, 2 more with a built host
 ```
 
@@ -197,7 +197,7 @@ Also from that look: a project is started with exactly one pass for each seat, o
 
 Check 19 found one more in the first fix, and it is fixed from a test that failed first: **a folder named a project by how it was typed as well as by where it led**, and the longer match won, so `..` from inside a project that lies in another named the inner one. A folder names the project it leads to, and only that; one that is not there is read as written, its `.` and `..` taken out first [test]. From its note, the same class: **a project's folder that was not written from the top was looked for in the place the host runs in**, and the window passes on what is typed. It is refused with the way to write it; `~` is the person's home [test].
 
-Check 20 found three more ways a written folder named another place, and they are fixed together, each from a test that failed first: how a folder is read is now in one place (`cf_base::paths`), used by `cf4`, the host and the board alike. A path is followed as far as it exists, link by link, and what is not there yet is read from the last folder that is; `~` is the person's home whoever reads it, `cf4` included, since a shell leaves it as it is inside quotes; and whatever follows `~/` is under the home, however many slashes [test].
+Check 20 found three more ways a written folder named another place, and check 21 two more. All five came from one thing: **a folder that is not there was guessed at from how it is written.** That is gone. A folder names a project only if it is there, and then by where the system says it leads; one that is not there is refused ("no folder is at …") and nothing is written, whether it is a folder a build has yet to make, a link whose end was cleaned away, or a path that crosses a file. `~` is the person's home whoever reads it, `cf4` included, for `--project` and for `project add` alike, since a shell leaves it as it is inside quotes; and whatever follows `~/` is under the home, however many slashes [test].
 
 ## What the window types, and why it took care
 
@@ -248,7 +248,8 @@ Each from a test that failed first.
 | 18 (T-33) | GPT-6.2 Astra | the project things in the host: the store's sixth layout, rename and describe, a project started with its staff, a seat changed | Not ready: four findings block, below; all four are fixed. Confirmed: the short name survives a rename; no seat is told a description (board, list, inbox, the MCP tools); a staff member that cannot be added takes the project with it; a real store of layout 5 is brought up and the build before refuses layout 6 [probe] |
 | 19 (T-34) | the same | the fixes of check 18 | Not ready: one finding blocks, fixed. All four of check 18 are confirmed fixed in the reviewer's own runs. Found: `--project ..` from inside a project that lies in another described the inner one, and so did a link leading into a third [probe] |
 | 20 (T-35) | the same | the fix of check 19 | Not ready: three findings block, fixed. Both of check 19's reproductions are confirmed fixed. Found: a folder not there yet under a link named the project the link is written in; `~/…` in quotes reached `cf4` as it is and named the project the person was in; `~//…` at creation was read from the top of the disk [probe] |
-| 21 (T-36) | the same | the fix of check 20 | asked; not back |
+| 21 (T-36) | the same | the fix of check 20 | Not ready: two findings block, fixed. All three of check 20's reproductions are confirmed fixed. Found: a link whose end was cleaned away (a build's output), and a path that crosses a file, each still named the project it is written in [probe] |
+| 22 (T-38) | the same | the fix of check 21 | asked; not back |
 
 Each look at removing a copy found rarer conditions than the one before: a worker on another branch; a folder moved by hand; permissions and a project inside another repository; a tag of the branch's name and a project with no branch checked out; another spelling of the branch's name and a link to a disk that was away; then a draft git itself had set aside, and other things git can be in the middle of. Nothing was found twice. What the code now follows: what the board cannot tell, it says, and it touches nothing; and when you ask for a copy to be removed it does not judge the branch at all.
 

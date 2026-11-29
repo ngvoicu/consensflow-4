@@ -1999,20 +1999,38 @@ fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() 
     assert_eq!(described("modules").as_deref(), Some("for the inner"));
     assert_eq!(described("demo").as_deref(), Some("for the parent"));
 
-    // A folder that is not there is read as it is written, its `..` taken out first.
+    // A folder that is not there names no project, and nothing is written: not one a build
+    // has yet to make, under a link or not; not a link whose end was cleaned away; not a
+    // path that crosses a file. Each of these, read as it is written, named the project it
+    // is written in.
+    let refused = |cwd: &Path, folder: &str| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", folder, "project", "describe", "must not be written"])
+            .cwd(cwd)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(!done.success() && why.contains("no folder is at"), "{folder}: {why}");
+    };
     let gone = inner.join("no-such").join("..").join("..").join("also-gone");
-    assert_eq!(from(&scene.root, &gone.to_string_lossy(), "the parent again"), "The description of demo is saved.\n");
-    assert_eq!(described("modules").as_deref(), Some("for the inner"));
-
-    // A folder that is not there yet, under a link that is: the link is followed as far as
-    // the path exists, and what is missing is read from there. Not the project the link is
-    // written in.
-    assert_eq!(
-        from(&inner, "./to-third/not-built-yet", "the third, by a folder to come"),
-        "The description of third is saved.\n"
-    );
-    assert_eq!(described("third").as_deref(), Some("the third, by a folder to come"));
-    assert_eq!(described("modules").as_deref(), Some("for the inner"));
+    refused(&scene.root, &gone.to_string_lossy());
+    refused(&inner, "./to-third/not-built-yet");
+    refused(&inner, "./not-built-yet");
+    // The link's end is cleaned away, as a build's output is.
+    let output = third.join("generated");
+    std::fs::create_dir_all(&output).unwrap();
+    std::os::unix::fs::symlink(&output, inner.join("reference")).unwrap();
+    assert_eq!(from(&inner, "./reference", "by its build's output"), "The description of third is saved.\n");
+    std::fs::remove_dir(&output).unwrap();
+    refused(&inner, "./reference");
+    // A link to a file, and a folder named beneath it.
+    std::fs::write(third.join("README"), "a file").unwrap();
+    std::os::unix::fs::symlink(third.join("README"), inner.join("guide")).unwrap();
+    refused(&inner, "./guide/examples");
+    for (slug, text) in [("demo", "for the parent"), ("modules", "for the inner"), ("third", "by its build's output")] {
+        assert_eq!(described(slug).as_deref(), Some(text), "{slug}");
+    }
 }
 
 #[test]
@@ -2042,7 +2060,8 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
             .and_then(|line| line.split("  ").nth(3).map(str::to_owned))
     };
 
-    for (folder, text) in [("~/Team Docs", "one"), ("~//Team Docs/", "two"), ("~/Team Docs/not-there-yet", "three")] {
+    std::fs::create_dir_all(docs.join("guides")).unwrap();
+    for (folder, text) in [("~/Team Docs", "one"), ("~//Team Docs/", "two"), ("~/Team Docs/guides", "three")] {
         let (ok, out, why) = describe(folder, text);
         assert!(ok, "{folder}: {why}");
         assert_eq!(out, "The description of Team Docs is saved.\n", "{folder}");
@@ -2050,12 +2069,31 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
     }
     assert_eq!(described("demo"), None, "the project the person was in was written to");
 
-    // The home folder itself is no project, and one that is not under it is not found there.
-    for folder in ["~", "~/nothing here"] {
+    // The home folder itself is no project; a folder that is not there names none, under
+    // the home or under a project in it.
+    for (folder, says) in [("~", "no project is at"), ("~/nothing here", "no folder is at"), ("~/Team Docs/not-there-yet", "no folder is at")] {
         let (ok, _, why) = describe(folder, "nowhere");
-        assert!(!ok && why.contains("no project is at"), "{folder}: {why}");
+        assert!(!ok && why.contains(says), "{folder}: {why}");
     }
     assert_eq!(described("demo"), None);
+    assert_eq!(described("team-docs").as_deref(), Some("three"));
+
+    // A project is added from the home in the same words: in quotes too, and never as a
+    // folder of that spelling where the person is.
+    let fresh = home.join("Fresh Repo");
+    a_repository(&fresh);
+    std::fs::create_dir_all(scene.project.join("~/Fresh Repo")).unwrap();
+    let added = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        .args(["project", "add", "~/Fresh Repo"])
+        .cwd(&scene.project)
+        .env("CF4_SOCKET", &scene.host.socket)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(added.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let listed = scene.cf4(&["project", "list"]);
+    let fresh = std::fs::canonicalize(&fresh).unwrap();
+    assert!(listed.contains(&*fresh.to_string_lossy()), "{listed}");
 }
 
 #[test]

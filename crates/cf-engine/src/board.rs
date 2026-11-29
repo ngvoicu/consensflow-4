@@ -168,9 +168,16 @@ impl Board {
             )));
         }
         // The folder it leads to, and only that: as it is typed, `..` from inside a project
-        // still begins with that project's own path, and a link leads elsewhere. It is
-        // followed as far as it exists; what is not there yet is read from there.
-        let leads_to = cf_base::paths::followed(asked);
+        // still begins with that project's own path, and a link leads elsewhere. So the
+        // folder has to be there. One that is not is never guessed at from how it is
+        // written: a link whose end was cleaned away, or a path that crosses a file, reads
+        // as a folder of the project it is written in, and the write went there.
+        let Ok(leads_to) = std::fs::canonicalize(asked) else {
+            return Err(BoardError::NotFound(format!(
+                "no folder is at {named}. A project is named by its short name (see them \
+                 with: cf4 project list) or by a folder that is there."
+            )));
+        };
         self.ledger
             .projects()?
             .into_iter()
@@ -1271,7 +1278,6 @@ mod tests {
         // Its short name and its folder are what they were, and it is found by them as before.
         assert_eq!((renamed.slug.as_str(), renamed.dir.as_str()), ("demo", "/work/demo"));
         assert_eq!(demo.board.project_for(&you, Some("demo")).unwrap(), renamed);
-        assert_eq!(demo.board.project_for(&you, Some("/work/demo/src")).unwrap(), renamed);
 
         let described = demo
             .board
@@ -1948,40 +1954,55 @@ mod tests {
 
     #[test]
     fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
-        let demo = demo();
+        // Folders that are there: a folder names a project by where it leads, and where a
+        // folder leads is the system's to say.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for folder in ["work/demo/src/deep", "work/demo/tools/inner/src", "work/demolition", "work/other", "elsewhere/demo"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let at = |folder: &str| root.join(folder).to_string_lossy().into_owned();
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
-        let inner = demo
-            .board
-            .project_add(&you, "/work/demo/tools/inner", Some("Inner Tool"))
+        let demo = board.project_add(&you, &at("work/demo"), None).unwrap();
+        board
+            .seat_add(&you, &demo, "w1", SeatRole::Worker, "pi", None, &[], "pass-w1")
+            .unwrap();
+        let worker = board.caller(Some("pass-w1")).unwrap();
+        let inner = board
+            .project_add(&you, &at("work/demo/tools/inner"), Some("Inner Tool"))
             .unwrap();
         assert_eq!(inner.slug, "inner-tool");
         // Adding the same folder again gives the same project back.
-        assert_eq!(
-            demo.board.project_add(&you, "/work/demo", None).unwrap(),
-            demo.project
-        );
+        assert_eq!(board.project_add(&you, &at("work/demo"), None).unwrap(), demo);
         // A second project with the same name gets its own short name.
-        let twin = demo
-            .board
-            .project_add(&you, "/elsewhere/demo", None)
-            .unwrap();
+        let twin = board.project_add(&you, &at("elsewhere/demo"), None).unwrap();
         assert_eq!(twin.slug, "demo-2");
 
-        let named = |text: &str| demo.board.project_for(&you, Some(text)).map(|p| p.slug);
+        let named = |text: &str| board.project_for(&you, Some(text)).map(|p| p.slug);
         assert_eq!(named("demo").unwrap(), "demo");
-        assert_eq!(named("/work/demo/src/deep").unwrap(), "demo");
+        assert_eq!(named(&at("work/demo/src/deep")).unwrap(), "demo");
         // The innermost project that holds the folder.
-        assert_eq!(named("/work/demo/tools/inner/src").unwrap(), "inner-tool");
-        assert!(matches!(named("/work/other"), Err(BoardError::NotFound(_))));
+        assert_eq!(named(&at("work/demo/tools/inner/src")).unwrap(), "inner-tool");
+        // `..` is taken where the folder leads, not as it is written.
+        assert_eq!(named(&at("work/demo/tools/inner/..")).unwrap(), "demo");
+        assert!(matches!(named(&at("work/other")), Err(BoardError::NotFound(_))));
         // A folder whose name only starts the same is not inside the project.
-        assert!(matches!(named("/work/demolition"), Err(BoardError::NotFound(_))));
+        assert!(matches!(named(&at("work/demolition")), Err(BoardError::NotFound(_))));
+
+        // A folder that is not there names nothing, however it is written: under a
+        // project, under a link whose end is gone, or across a file. It is never guessed.
+        std::fs::write(root.join("work/demo/README"), "a file").unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/gone"), root.join("work/demo/to-gone")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/demo/README"), root.join("work/other/guide")).unwrap();
+        for missing in ["work/demo/not-built-yet", "work/demo/to-gone", "work/demo/to-gone/..", "work/other/guide/examples", "work/demo/README/x"] {
+            match named(&at(missing)) {
+                Err(BoardError::NotFound(why)) => assert!(why.contains("no folder is at"), "{missing}: {why}"),
+                other => panic!("{missing}: {other:?}"),
+            }
+        }
         // A seat's project is its own, whatever is named.
-        assert_eq!(
-            demo.board
-                .project_for(&demo.worker, Some("inner-tool"))
-                .unwrap(),
-            demo.project
-        );
+        assert_eq!(board.project_for(&worker, Some("inner-tool")).unwrap(), demo);
     }
 
     #[test]

@@ -11,5 +11,8 @@ cf-ledger.workspace = true
 cf-proto.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
