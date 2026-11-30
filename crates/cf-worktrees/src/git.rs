@@ -1140,6 +1140,9 @@ pub fn checked_out_before(dir: &Path) -> Vec<String> {
 pub struct Checkout {
     pub at: String,
     pub branch: Option<String>,
+    /// Git's own word that the checkout is locked (`git worktree lock`): the reason that
+    /// was given for it, which may be none.
+    pub locked: Option<String>,
 }
 
 /// The checkouts git has registered, the folder of each being there or not.
@@ -1152,11 +1155,15 @@ pub fn worktrees_registered(repo_dir: &Path) -> Result<Vec<Checkout>, WorktreeEr
             found.push(Checkout {
                 at: String::from_utf8_lossy(path).into_owned(),
                 branch: None,
+                locked: None,
             });
         } else if let (Some(name), Some(last)) =
             (line.strip_prefix(b"branch refs/heads/"), found.last_mut())
         {
             last.branch = Some(String::from_utf8_lossy(name).into_owned());
+        } else if let (Some(why), Some(last)) = (line.strip_prefix(b"locked"), found.last_mut()) {
+            // `locked`, or `locked <the reason given>`.
+            last.locked = Some(String::from_utf8_lossy(why).trim_start().to_owned());
         }
     }
     Ok(found)

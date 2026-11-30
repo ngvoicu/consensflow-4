@@ -978,7 +978,7 @@ impl WorktreeManager {
         if !held.staged.is_empty() {
             return Some(AcceptOutcome::CarriedPathsCommitted {
                 message: format!(
-                    "the copy's index has entries under names that are only lent to the copy: {}. {nothing_was}. A lent name is kept for the lent file, whatever is under it: an accept is refused while the index has them. What an entry holds is shown by: git show :<file>",
+                    "the copy's index has entries under names that are only lent to the copy: {}. {nothing_was}. A lent name is kept for the lent file, whatever is under it: an accept is refused while the index has them. What an entry holds is shown by: git show :0:<file>",
                     held.staged.join(", ")
                 ),
                 paths: held.staged.clone(),
@@ -1521,44 +1521,25 @@ impl WorktreeManager {
                 }
                 // Git names the files it will not write over, each on a line of its own
                 // that begins with a tab, whatever language the words around them are in.
-                // Those are the files in the way, and no others: which change of the
-                // person's stops a step forward is git's rule, and is not worked out again
-                // here. With no such line, git stopped for a reason of its own (a signature
-                // it wants, a hook of the project's), which is passed on as git said it.
-                let in_way: Vec<String> = match &stopped {
-                    // The name is what stands after the tab, all of it: a name may begin
-                    // or end with a space. And it is taken only when it is, letter for
-                    // letter, a path this merge touches: a name with a line end in it
-                    // comes as two lines, neither of which is a file (T-69). With no line
-                    // that is such a path, git's own words are passed on, with no names.
-                    WorktreeError::Git { stderr, .. } => {
-                        // And only when the project's own status names it as changed or
-                        // in no commit: that the merge touches a path does not say that
-                        // git refused to write over it (T-71).
-                        let changed_there: HashSet<String> = git::status_porcelain_z(project_dir, true)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|entry| entry.path)
-                            .collect();
-                        stderr
-                            .split('\n')
-                            .filter_map(|line| line.strip_prefix('\t'))
-                            .filter(|path| merge_touched.contains(*path) && changed_there.contains(*path))
-                            .map(str::to_owned)
-                            .collect()
+                // With such a line, git stopped for files in the project's folder, and its
+                // words are passed on as the reason, whole. The board names no file out
+                // of them: a name with a line end in it comes as two lines, and three
+                // ways of telling which line is a file each named one that was not in
+                // the way (T-69, T-71, T-74). With no such line, git stopped for a reason
+                // of its own (a signature it wants, a hook of the project's), which is
+                // passed on as git's error.
+                return match &stopped {
+                    WorktreeError::Git { stderr, .. } if stderr.split('\n').any(|line| line.starts_with('\t')) => {
+                        Ok(AcceptOutcome::BlockedByMainFiles {
+                            message: format!(
+                                "git would not make the merge in the project's folder, for files there that it names. In git's own words: {}",
+                                stderr.trim_end()
+                            ),
+                            paths: Vec::new(),
+                        })
                     }
-                    _ => Vec::new(),
+                    _ => Err(stopped),
                 };
-                if in_way.is_empty() {
-                    return Err(stopped);
-                }
-                return Ok(AcceptOutcome::BlockedByMainFiles {
-                    message: format!(
-                        "git would not write over files of yours in the project: {}",
-                        in_way.join(", ")
-                    ),
-                    paths: in_way,
-                });
             }
         }
         Self::merged(project_dir, &merged_commit, committed_leftovers, false)
@@ -2014,6 +1995,9 @@ impl WorktreeManager {
             return Self::with_what_was_set_aside(project_dir, record, said);
         }
         let copy_path = Path::new(&record.path);
+        if let Some(kept) = Self::kept_while_locked(project_dir, copy_path)? {
+            return Ok(kept);
+        }
         if let Some(kept) = Self::kept_for_whoever_works_in(copy_path) {
             return Ok(kept);
         }
@@ -2080,6 +2064,9 @@ impl WorktreeManager {
             return Self::with_what_was_set_aside(project_dir, record, said);
         }
         let copy_path = Path::new(&record.path);
+        if let Some(kept) = Self::kept_while_locked(project_dir, copy_path)? {
+            return Ok(kept);
+        }
         // What a removal that did not end (the host was stopped in the middle of it) had
         // set aside goes back first: everything below looks at the copy as it was.
         let aside = aside_path(&record.path);
@@ -2334,6 +2321,25 @@ impl WorktreeManager {
             blocking_paths: Vec::new(),
             anyway_removes: false,
         }
+    }
+
+    /// A checkout the person has locked (`git worktree lock`) is kept, and said first:
+    /// git removes no locked checkout, also not on the person's word here, so no reply
+    /// below this one offers that for a copy it cannot work on (T-74). Git's own word of
+    /// the lock, read from its list of checkouts.
+    fn kept_while_locked(project_dir: &Path, copy_path: &Path) -> Result<Option<RemoveOutcome>, WorktreeError> {
+        let locked = git::worktrees_registered(project_dir)?
+            .into_iter()
+            .find(|made| git::same_place(Path::new(&made.at), copy_path))
+            .and_then(|made| made.locked);
+        Ok(locked.map(|why| RemoveOutcome::Kept {
+            explanation: format!(
+                "git has this checkout locked{}, and removes no locked checkout. Unlock it, then ask again",
+                if why.is_empty() { String::new() } else { format!(" ({why})") }
+            ),
+            blocking_paths: Vec::new(),
+            anyway_removes: false,
+        }))
     }
 
     /// Puts back what an earlier removal of this copy had set aside and neither put back
@@ -2875,7 +2881,7 @@ mod tests {
         };
         // No command that takes an entry out is printed: one that is only in the index
         // would go with it (T-71). The one that is printed only shows.
-        assert!(message.contains("git show :<file>") && !message.contains("restore --staged"), "{message}");
+        assert!(message.contains("git show :0:<file>") && !message.contains("restore --staged"), "{message}");
         worker_git(copy, &["restore", "--staged", "--", ".env.local"]);
         assert_eq!(fs::read_to_string(copy.join(".env.local")).unwrap(), "SECRET_TOKEN=12345\nMORE=1\n");
         let outcome = mgr.accept_copy(&repo, &rec, "t").unwrap();
@@ -3591,27 +3597,35 @@ mod tests {
     // The replay of the fourteenth look (T-71).
 
     #[test]
-    fn a_file_the_merge_touches_is_not_named_as_in_the_way_unless_it_is() {
-        // The merge changes `a` and a file whose name is `a`, a line end, `b`. Only the
-        // second is changed in the project, in no commit. Git names it on two lines, the
-        // first of which reads `a`: that the merge touches `a` was taken for git having
-        // refused to write over it, and `a`, which was clean, was named.
-        let tmp = tempfile::tempdir().unwrap();
-        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
-        let copy = Path::new(&rec.path);
-        let odd = "a\nb";
-        committed(&repo, "a", "one\n");
-        committed(&repo, odd, "one\n");
-        worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
-        fs::write(copy.join("a"), "the worker's\n").unwrap();
-        fs::write(copy.join(odd), "the worker's\n").unwrap();
-        fs::write(repo.join(odd), "the person's, in no commit\n").unwrap();
-        // No file is named by the board: git's own words are passed on, which name the
-        // one that is in the way, on its two lines.
-        let refused = mgr.accept_copy(&repo, &rec, "t");
-        let Err(WorktreeError::Git { stderr, .. }) = &refused else { panic!("{refused:?}") };
-        assert!(stderr.contains("would be overwritten by merge") && stderr.contains("\ta\nb\n"), "{stderr}");
-        assert_eq!(fs::read_to_string(repo.join(odd)).unwrap(), "the person's, in no commit\n");
+    fn the_board_names_no_file_out_of_gits_words() {
+        // The merge changes `a` and a file whose name is `a`, a line end, `b`. Git names
+        // the one it will not write over on two lines, the first of which reads `a`.
+        // Three ways of telling which line is a file each named `a` when it was not in
+        // the way: any line (T-69), a line that is a path the merge touches (T-71), one
+        // that the project's status names too (T-74, with `a` staged exactly as the
+        // merge would write it). The board names no file: git's words are the reason.
+        for a_is_staged_as_the_merge_writes_it in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+            let copy = Path::new(&rec.path);
+            let odd = "a\nb";
+            committed(&repo, "a", "one\n");
+            committed(&repo, odd, "one\n");
+            worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
+            fs::write(copy.join("a"), "the worker's\n").unwrap();
+            fs::write(copy.join(odd), "the worker's\n").unwrap();
+            if a_is_staged_as_the_merge_writes_it {
+                fs::write(repo.join("a"), "the worker's\n").unwrap();
+                worker_git(&repo, &["add", "a"]);
+            }
+            fs::write(repo.join(odd), "the person's, in no commit\n").unwrap();
+            let refused = mgr.accept_copy(&repo, &rec, "t");
+            let Ok(AcceptOutcome::BlockedByMainFiles { paths, message }) = &refused else { panic!("{refused:?}") };
+            assert!(paths.is_empty(), "{paths:?}");
+            assert!(message.starts_with("git would not make the merge in the project's folder, for files there that it names. In git's own words: "), "{message}");
+            assert!(message.contains("\ta\nb\n") && !message.contains("\ta\n\t"), "{message}");
+            assert_eq!(fs::read_to_string(repo.join(odd)).unwrap(), "the person's, in no commit\n");
+        }
     }
 
     #[test]
@@ -3659,15 +3673,23 @@ mod tests {
     #[test]
     fn a_copy_that_git_will_not_remove_is_left_as_it_was_with_what_was_lent_to_it() {
         // The lent files are out of the copy before git removes its folder. Where git then
-        // refuses (here: a checkout the person locked), the copy is as it was: with the
-        // lent file that was there, and without the one its worker had taken out, which
-        // came back when the files were copied in again from the project (T-71).
+        // refuses (here: the checkout is locked in that very moment), the copy is as it
+        // was: with the lent file that was there, and without the one its worker had
+        // taken out, which came back when the files were copied in again from the
+        // project (T-71).
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mgr, rec) = lends(tmp.path(), "kit\nnote", &[("kit/settings", "lent\n"), ("note", "lent too\n")]);
-        let copy = Path::new(&rec.path);
+        let copy = Path::new(&rec.path).to_path_buf();
         fs::remove_file(copy.join("note")).unwrap();
-        worker_git(&repo, &["worktree", "lock", &rec.path]);
-        let kept = mgr.remove_copy(&repo, &rec).unwrap();
+        let lock = |at: &'static str| {
+            let (project, path) = (repo.clone(), rec.path.clone());
+            move |now: &str| {
+                if now == at {
+                    worker_git(&project, &["worktree", "lock", &path]);
+                }
+            }
+        };
+        let kept = with_done_at_points(lock("git is asked to remove the folder"), || mgr.remove_copy(&repo, &rec).unwrap());
         let RemoveOutcome::Kept { explanation, anyway_removes, .. } = &kept else { panic!("{kept:?}") };
         assert!(explanation.contains("git would not remove its folder"), "{explanation}");
         assert!(!explanation.contains("set aside"), "{explanation}");
@@ -3676,13 +3698,37 @@ mod tests {
         assert_eq!(fs::read_to_string(copy.join("kit/settings")).unwrap(), "lent\n");
         assert!(!copy.join("note").exists(), "a lent file its worker had taken out came back");
         assert!(!aside_path(&rec.path).exists());
-        // Asked on the person's word all the same, git refuses again, and the lent file
-        // that was there before the command is there after it (it was gone: T-71).
-        assert!(mgr.remove_copy_anyway(&repo, &rec).is_err());
+
+        // Locked already when the removal is asked for, the lock is what is said, first
+        // and whatever else would keep the copy: a changed lent file was said, with
+        // removal on the person's word offered, which git then refused (T-74). Also on
+        // the person's word. Nothing is set aside or touched.
+        fs::write(copy.join("kit/settings"), "changed by the worker\n").unwrap();
+        for on_the_persons_word in [false, true] {
+            let said = if on_the_persons_word { mgr.remove_copy_anyway(&repo, &rec).unwrap() } else { mgr.remove_copy(&repo, &rec).unwrap() };
+            let RemoveOutcome::Kept { explanation, blocking_paths, anyway_removes: false } = &said else { panic!("{said:?}") };
+            assert_eq!(explanation, "git has this checkout locked, and removes no locked checkout. Unlock it, then ask again");
+            assert!(blocking_paths.is_empty());
+            assert_eq!(fs::read_to_string(copy.join("kit/settings")).unwrap(), "changed by the worker\n");
+            assert!(!aside_path(&rec.path).exists());
+        }
+        // Unlocked, the changed lent file is what keeps it, and the person's word removes it.
+        worker_git(&repo, &["worktree", "unlock", &rec.path]);
+        let (why, paths, anyway) = kept_as(mgr.remove_copy(&repo, &rec).unwrap());
+        assert!(why.contains("not as the project has them now") && anyway, "{why}");
+        assert_eq!(paths, ["kit/settings"]);
+
+        // A lock with a reason given for it is said with the reason; on the person's word
+        // too, and the lent file that was there before the command is there after it (it
+        // was gone: T-71).
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "kit", &[("kit/settings", "lent\n")]);
+        let copy = Path::new(&rec.path).to_path_buf();
+        worker_git(&repo, &["worktree", "lock", "--reason", "the person is looking at it", &rec.path]);
+        let said = mgr.remove_copy_anyway(&repo, &rec).unwrap();
+        let RemoveOutcome::Kept { explanation, anyway_removes: false, .. } = &said else { panic!("{said:?}") };
+        assert_eq!(explanation, "git has this checkout locked (the person is looking at it), and removes no locked checkout. Unlock it, then ask again");
         assert_eq!(fs::read_to_string(copy.join("kit/settings")).unwrap(), "lent\n");
-        assert!(!copy.join("note").exists());
-        assert!(!aside_path(&rec.path).exists());
-        // Unlocked, it goes, and nothing is left beside where it was.
         worker_git(&repo, &["worktree", "unlock", &rec.path]);
         assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed { .. }));
         assert!(!copy.exists() && !aside_path(&rec.path).exists());
@@ -3883,9 +3929,14 @@ mod tests {
             for at in [repo.join("kit/deep"), repo.join("kit"), copy.join("kit/deep"), copy.join("kit")] {
                 closed(&at);
             }
-            // Kept by git (a locked checkout): back, closed, with what was in it.
-            worker_git(&repo, &["worktree", "lock", &rec.path]);
-            let (why, _, _) = kept_as(mgr.remove_copy(&repo, &rec).unwrap());
+            // Kept by git (the checkout is locked as git is asked): back, closed, with
+            // what was in it.
+            let (project, path) = (repo.clone(), rec.path.clone());
+            let (why, _, _) = kept_as(with_this_done(
+                "git is asked to remove the folder",
+                move || worker_git(&project, &["worktree", "lock", &path]),
+                || mgr.remove_copy(&repo, &rec).unwrap(),
+            ));
             assert!(why.contains("git would not remove its folder") && !why.contains("set aside"), "{why}");
             assert_eq!((mode(&copy.join("kit")), mode(&copy.join("kit/deep"))), (0o555, 0o555));
             assert_eq!(fs::read_to_string(copy.join("kit/deep/settings")).unwrap(), "lent\n");
@@ -4119,11 +4170,8 @@ mod tests {
         fs::write(copy.join(odd), "the worker's\n").unwrap();
         fs::write(repo.join(odd), "the person's, in no commit\n").unwrap();
         let refused = mgr.accept_copy(&repo, &rec, "t");
-        match &refused {
-            Ok(AcceptOutcome::BlockedByMainFiles { paths, .. }) => assert_eq!(paths, &[odd.to_owned()], "{refused:?}"),
-            Err(WorktreeError::Git { .. }) => {}
-            other => panic!("{other:?}"),
-        }
+        let Ok(AcceptOutcome::BlockedByMainFiles { paths, message }) = &refused else { panic!("{refused:?}") };
+        assert!(paths.is_empty() && message.contains("\ta\nb\n"), "{message}");
         assert_eq!(fs::read_to_string(repo.join(odd)).unwrap(), "the person's, in no commit\n");
     }
 
@@ -4792,9 +4840,24 @@ mod tests {
         // The one command the refusal prints is run from this very state. It was `git
         // restore --staged`, which drops an entry that is nowhere else: here, the draft.
         let AcceptOutcome::CarriedPathsCommitted { message, .. } = &refused else { unreachable!() };
-        assert!(message.contains("git show :<file>") && !message.contains("restore"), "{message}");
-        assert_eq!(git::run_git_text(copy, &["show", ":kit/local"]).unwrap(), "index-only draft");
+        assert!(message.contains("git show :0:<file>") && !message.contains("restore"), "{message}");
+        assert_eq!(git::run_git_text(copy, &["show", ":0:kit/local"]).unwrap(), "index-only draft");
         assert!(git::index_files_under(copy, &["kit/local".to_owned()]).unwrap().contains(&"kit/local".to_owned()));
+        // With a name that begins like a stage of git's (`1:fixture`), `git show :<file>`
+        // asked for stage 1 of `fixture` (T-74): the stage is named.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = lends(tmp.path(), "1:fixture", &[("1:fixture", "lent\n")]);
+            let copy = Path::new(&rec.path);
+            fs::write(copy.join("1:fixture"), "a staged draft\n").unwrap();
+            worker_git(copy, &["add", "-f", "1:fixture"]);
+            let refused = mgr.accept_copy(&repo, &rec, "t").unwrap();
+            let AcceptOutcome::CarriedPathsCommitted { message, paths } = &refused else { panic!("{refused:?}") };
+            assert_eq!(paths, &["1:fixture".to_owned()]);
+            assert!(message.contains("git show :0:<file>"), "{message}");
+            assert_eq!(git::run_git_text(copy, &["show", ":0:1:fixture"]).unwrap(), "a staged draft");
+            assert!(git::run_git_text(copy, &["show", ":1:fixture"]).is_err());
+        }
         // And the copy is not removed over it either.
         let kept = mgr.remove_copy(&repo, &rec).unwrap();
         assert!(matches!(&kept, RemoveOutcome::Kept { blocking_paths, .. } if blocking_paths == &["kit/local".to_owned()]), "{kept:?}");
@@ -7709,8 +7772,11 @@ mod tests {
         git::commit_staged(&repo, "meanwhile").unwrap();
         fs::write(repo.join("app.txt"), "the person's line\nline1\nline2\n").unwrap();
 
+        // Git's own words name the file; the board names none out of them.
         match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
-            AcceptOutcome::BlockedByMainFiles { paths, .. } => assert_eq!(paths, ["app.txt"]),
+            AcceptOutcome::BlockedByMainFiles { paths, message } => {
+                assert!(paths.is_empty() && message.contains("In git's own words: ") && message.contains("\tapp.txt\n"), "{message}");
+            }
             other => panic!("expected the person's change to be in the way, got {other:?}"),
         }
         assert_eq!(
@@ -7816,7 +7882,9 @@ mod tests {
         fs::write(repo.join(dated), "the person's\n").unwrap();
 
         match mgr.accept_copy(&repo, &rec, "a report").unwrap() {
-            AcceptOutcome::BlockedByMainFiles { paths, .. } => assert_eq!(paths, [dated]),
+            AcceptOutcome::BlockedByMainFiles { paths, message } => {
+                assert!(paths.is_empty() && message.contains(&format!("\t{dated}\n")), "{message}");
+            }
             other => panic!("expected the person's change to be in the way, got {other:?}"),
         }
     }
@@ -7847,7 +7915,9 @@ mod tests {
         git::run_git(&repo, &["add", "shared.txt"]).unwrap();
 
         match mgr.accept_copy(&repo, &rec, "feature").unwrap() {
-            AcceptOutcome::BlockedByMainFiles { paths, .. } => assert_eq!(paths, ["draft.txt"]),
+            AcceptOutcome::BlockedByMainFiles { paths, message } => {
+                assert!(paths.is_empty() && message.contains("\tdraft.txt\n") && !message.contains("shared.txt"), "{message}");
+            }
             other => panic!("expected the person's change to be in the way, got {other:?}"),
         }
         assert_eq!(fs::read_to_string(repo.join("draft.txt")).unwrap(), "the person's\n");
