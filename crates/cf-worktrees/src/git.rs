@@ -476,10 +476,12 @@ pub fn sizes_in(
 /// The folders a tree declares as submodules, in its `.gitmodules`. None when it has no
 /// such file.
 pub fn declared_submodules(dir: &Path, tree: &str) -> Vec<String> {
-    let listed = run_git_text(
+    // Each as "<key>\n<value>", ended by a NUL: a folder's name may have a space in it.
+    let listed = run_git(
         dir,
         &[
             "config",
+            "-z",
             "--blob",
             &format!("{tree}:.gitmodules"),
             "--get-regexp",
@@ -488,8 +490,12 @@ pub fn declared_submodules(dir: &Path, tree: &str) -> Vec<String> {
     )
     .unwrap_or_default();
     listed
-        .lines()
-        .filter_map(|line| line.split_once(' ').map(|(_, path)| path.trim().to_owned()))
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let at = entry.iter().position(|&b| b == b'\n')?;
+            Some(String::from_utf8_lossy(&entry[at + 1..]).into_owned())
+        })
         .collect()
 }
 
@@ -639,9 +645,18 @@ pub fn new_file_patch(dir: &Path, rel_path: &str) -> Result<String, WorktreeErro
     }
 }
 
+/// What git wrote, as text, with the line end at its end taken off and nothing else. A
+/// name that git gives (a branch's, a ref's, a folder's) may begin or end with a space of
+/// any kind, and is that name: trimmed, the branch `release` and one named `release` with
+/// a no-break space after it were one, and a look at the first was accepted into the
+/// second (T-69).
+fn as_written(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).trim_end_matches(['\n', '\r']).to_owned()
+}
+
 pub fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
     let bytes = run_git(dir, args)?;
-    Ok(said(&bytes))
+    Ok(as_written(&bytes))
 }
 
 pub fn rev_parse_head(dir: &Path) -> Result<String, WorktreeError> {
@@ -658,7 +673,7 @@ pub fn rev_parse_ref(dir: &Path, reference: &str) -> Result<String, WorktreeErro
 pub fn current_branch(dir: &Path) -> Result<String, WorktreeError> {
     let full = run_git_text(dir, &["symbolic-ref", "HEAD"])
         .map_err(|_| WorktreeError::DetachedHead)?;
-    match full.trim().strip_prefix("refs/heads/") {
+    match full.strip_prefix("refs/heads/") {
         Some(name) if !name.is_empty() => Ok(name.to_owned()),
         _ => Err(WorktreeError::DetachedHead),
     }
@@ -1300,7 +1315,7 @@ fn kept_beyond_a_quiet_checkout(
         &["for-each-ref", "--include-root-refs", "--format=%(refname)"],
     ) {
         Ok(listed) => {
-            for name in listed.lines().map(str::trim) {
+            for name in listed.lines() {
                 let its_own = !name.is_empty() && !name.starts_with("refs/");
                 if (its_own && !QUIET.contains(&name)) || alone(name) {
                     note(name);
@@ -1331,7 +1346,7 @@ fn kept_beyond_a_quiet_checkout(
                     "refs/rewritten",
                 ],
             )?;
-            for name in listed.lines().map(str::trim).filter(|name| !name.is_empty()) {
+            for name in listed.lines().filter(|name| !name.is_empty()) {
                 note(name);
             }
         }

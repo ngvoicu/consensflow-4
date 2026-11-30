@@ -2025,12 +2025,11 @@ impl BoardRuntime {
                         copy: None,
                         task: self.board.task_view(&task)?,
                     }),
-                    // It was what was shown a moment ago, and once the copy was committed it
-                    // is not. What is known is that: not which of the two changed, or how.
+                    // It was what was shown a moment ago, and as the accept came to merge it,
+                    // it is not. The two that were compared are said, and nothing of why
+                    // they differ, or of what the accept had done by then.
                     Err(cf_worktrees::WorktreeError::ChangedSinceShown) => Err(refused(format!(
-                        "Once {label}'s copy was committed, what accepting it would do was no \
-                         longer what was shown: its copy or the project changed in that \
-                         moment (a commit hook may do that, or something that writes there). \
+                        "What accepting {label} would do is no longer what was shown. \
                          Nothing was merged. Look at it as it is now: {look}. Accept merges \
                          what you were shown."
                     ))),
@@ -2049,6 +2048,13 @@ impl BoardRuntime {
         // its way out may still write there, and what it writes must be seen, not lost. No
         // new terminal is started for the seat meanwhile: that is a change of the board, and
         // this call holds the board's turn.
+        //
+        // The task is written down as accepted first, with its copy still on the board. If
+        // the host stops anywhere from here on, the task is finished, and what is left of
+        // its copy (the folder, or only the board's line for it) goes with
+        // `cf4 copy remove`. Written down after the cleanup, an accept with nothing to
+        // land that was cut short there left a done task with no folder to accept (T-69).
+        let finished = self.board.accepted(task.id, false)?;
         let ended = task.assignee.is_none_or(|seat_id| self.end_pane(seat_id));
         let removed = if ended {
             worktrees
@@ -2077,7 +2083,7 @@ impl BoardRuntime {
                 let _ = self.board.ledger().seat_processes_kept(seat_id);
             }
         }
-        let finished = self.board.accepted(task.id, gone)?;
+        let finished = if gone { self.board.copy_removed(task.id)? } else { finished };
         // The seat holds the task no longer: a start that failed for it is not held against
         // the seat, which has nothing to be started for now.
         if let Some(seat_id) = task.assignee {

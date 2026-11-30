@@ -53,6 +53,18 @@ pub fn normalize_rel(raw: &str) -> Result<String, WorktreeError> {
     Ok(parts.join("/"))
 }
 
+/// A path from the top as it is named to the person: with `/` between its folders. Where
+/// the system itself writes `\\` between folders it is turned; anywhere else a backslash is
+/// a letter of the name, and stays.
+fn as_named(rel: &Path) -> String {
+    let named = rel.to_string_lossy();
+    if cfg!(windows) {
+        named.replace('\\', "/")
+    } else {
+        named.into_owned()
+    }
+}
+
 pub fn is_carried(rel_path: &str, carried_paths: &[String]) -> bool {
     let clean = rel_path.trim_end_matches('/');
     carried_paths.iter().any(|carried| {
@@ -327,7 +339,7 @@ fn collect_changed(
         // nothing in it or not. One the project has nothing for is new, and is whatever it
         // holds: an empty one holds nothing to lose.
         if fs::symlink_metadata(&lent).is_ok_and(|orig| !orig.is_dir() || !same_mode(&orig, &now)) {
-            changed.push(rel.to_string_lossy().replace('\\', "/"));
+            changed.push(as_named(rel));
         }
         for entry in fs::read_dir(&in_copy)? {
             collect_changed(project_dir, worktree_dir, &rel.join(entry?.file_name()), changed)?;
@@ -349,7 +361,7 @@ fn collect_changed(
         }
     });
     if !same {
-        changed.push(rel.to_string_lossy().replace('\\', "/"));
+        changed.push(as_named(rel));
     }
     Ok(())
 }

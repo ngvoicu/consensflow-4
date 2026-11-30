@@ -832,7 +832,9 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     assert_eq!(git(&scene.project, &["status", "--porcelain"]), "");
 
     // Cleanup: the copy is gone, the worker's pane is gone, and nothing is left unread.
-    wait(5, "the copy to be removed", || !copy.exists());
+    // (The task is written down as finished before its copy is cleaned up, so the board's
+    // line for the copy goes a moment after the task shows as finished.)
+    wait(5, "the copy to be removed", || !copy.exists() && scene.board().tasks[0].copy.is_none());
     let board = scene.board();
     let worker = board.seats.iter().find(|seat| seat.name == "w1").unwrap();
     assert!(worker.status.is_none(), "{worker:?}");
@@ -6038,7 +6040,8 @@ fn work_that_the_projects_commit_hook_changes_is_shown_again_before_it_is_merged
     assert!(shown.contains("+as it was reviewed") && !shown.contains("formatted by the hook"), "{shown}");
     let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
     assert!(!ok, "{said}");
-    assert!(why.contains("Once T-1's copy was committed, what accepting it would do was no longer what was shown") && why.contains("commit hook"), "{why}");
+    assert!(why.contains("What accepting T-1 would do is no longer what was shown"), "{why}");
+    assert!(!why.contains("committed") && !why.contains("hook"), "it says more than was compared: {why}");
     assert!(why.contains("Nothing was merged") && why.contains("cf4 task diff T-1"), "{why}");
     assert!(!scene.project.join("note.txt").exists());
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
@@ -6822,6 +6825,53 @@ fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
     assert!(!ok, "{said}");
     assert!(refused.contains("only lent to the copy: .env.local"), "{refused}");
     assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_accept_cut_short_after_its_copy_went_leaves_the_task_finished_and_a_way_on() {
+    // An accept with nothing to land removed the copy and only then wrote the task down as
+    // accepted. A host that stopped between the two left a done task with no folder: its
+    // diff and its accept failed on the missing folder, and nothing else could be run
+    // (T-69). The task is written down first.
+    //
+    // The host is ended here by a hook of the project's, as git deletes the task's branch:
+    // the last thing the cleanup does, with the folder gone and the board's line for the
+    // copy not yet taken off.
+    use std::os::unix::fs::PermissionsExt;
+    let mut scene = Scene::apart();
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; cf4 task finish 'nothing to change'"]);
+    scene.cf4(&["task", "new", "Look", "--brief", "Look, and change nothing.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.cf4(&["task", "diff", "T-1"]);
+    let copy = scene.root.join("copies/demo/T-1");
+    let hook = scene.project.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\n\
+         if grep -q ' 0000000000000000000000000000000000000000 refs/heads/cf4/T-1$'; then\n\
+           kill -9 \"$(ps -o ppid= -p $PPID | tr -d ' ')\"\n\
+         fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (ok, said, _) = scene.cf4_raw(&["task", "accept", "T-1"]);
+    assert!(!ok, "the host answered: {said}");
+    std::fs::remove_file(&hook).unwrap();
+    scene.kill_host();
+    assert!(!copy.exists(), "the copy's folder was to be gone when the host was ended");
+
+    scene.open_again(&STAND_IN);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    let (ok, _, why) = scene.accept_raw("T-1");
+    assert!(!ok && why.contains("T-1 is finished: it was accepted before"), "{why}");
+    // What is left of its copy is the board's line for it, which goes with the command
+    // for that.
+    assert!(scene.board().tasks[0].copy.is_some());
+    let gone = scene.cf4(&["copy", "remove", "T-1"]);
+    assert!(gone.contains("no longer there"), "{gone}");
+    assert!(scene.board().tasks[0].copy.is_none());
 }
 
 #[test]

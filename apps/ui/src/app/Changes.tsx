@@ -98,8 +98,9 @@ export function ChangesOf({ diff }: { diff: WorktreeDiff }) {
   return (
     <>
       {notes}
-      {/* Of the picture, and of no branch: the work may be on another than the task's own. */}
-      <ul className="changed-files" aria-label={`${diff.files.length} file${diff.files.length === 1 ? "" : "s"} that accepting ${diff.taskId} would change`}>
+      {/* The task and how many: no branch (the work may be on another than the task's own),
+          and no word of what an accept would do (a picture of work that conflicts is not that). */}
+      <ul className="changed-files" aria-label={`${diff.taskId}: ${diff.files.length} file${diff.files.length === 1 ? "" : "s"}`}>
         {diff.files.map((file) => (
           <li key={file.path} data-kind={file.kind}>
             <span className="changed-kind">{file.kind}</span>

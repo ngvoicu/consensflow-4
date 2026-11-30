@@ -290,9 +290,11 @@ describe("what a task changed", () => {
   it("lists the files, then the patch line by line", () => {
     const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: [], conflicts: [], withheld: false }} />);
     expect(texts(page, ".changed-files li")).toEqual(["addeda.txt"]);
-    // Named as the picture it is, and of no branch: the work may be on another than the
-    // task's own, which the label used to name.
-    expect(page.querySelector(".changed-files")?.getAttribute("aria-label")).toBe("1 file that accepting T-1 would change");
+    // The task and how many, whatever the picture is of: no branch, and no word of what an
+    // accept would do (the picture of work that conflicts is not that).
+    expect(page.querySelector(".changed-files")?.getAttribute("aria-label")).toBe("T-1: 1 file");
+    const conflicting = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "modified" }, { path: "b.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: ["It conflicts with the project in a.txt."], conflicts: ["a.txt"], withheld: false }} />);
+    expect(conflicting.querySelector(".changed-files")?.getAttribute("aria-label")).toBe("T-1: 2 files");
     expect([...page.querySelectorAll(".patch-line")].map((line) => line.getAttribute("data-line"))).toEqual(["file", "added"]);
   });
 

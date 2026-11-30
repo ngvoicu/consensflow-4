@@ -52,6 +52,9 @@ pub struct Look {
     pub lent_names_the_project_tracks: Vec<String>,
     /// Lent files and folders that could not be looked at.
     pub lent_not_looked_at: Vec<String>,
+    /// Why an accept would not commit the copy's changes where they are, when it would
+    /// not: see [`WorktreeManager::commits_on_another_branch`].
+    pub commits_on_another_branch: Option<String>,
 }
 
 /// What is lent in a copy, now: the one answer that staging, the look, the accept and the
@@ -673,6 +676,9 @@ impl WorktreeManager {
         let held = Self::under_lent_names(copy_path, &lent, &copy_head)?;
         // The same paths accept stages, named and staged the same way.
         let (to_add, gone) = Self::to_stage(git::status_for_a_look(copy_path)?, &lent);
+        let commits_on_another_branch = (!to_add.is_empty() || !gone.is_empty() || git::anything_staged(copy_path)?)
+            .then(|| Self::commits_on_another_branch(copy_path, record))
+            .flatten();
         let tree = match git::tree_with(copy_path, &to_add, &gone) {
             Ok(tree) => tree,
             // Nothing of it is drawn: the last commit's tree stands for it in the name.
@@ -720,6 +726,7 @@ impl WorktreeManager {
                 lent_not_read_for_changes,
                 lent_names_the_project_tracks,
                 lent_not_looked_at,
+                commits_on_another_branch,
             });
         }
         let work = git::work_commit(copy_path, &tree, &copy_head)?;
@@ -761,28 +768,26 @@ impl WorktreeManager {
             lent_not_read_for_changes,
             lent_names_the_project_tracks,
             lent_not_looked_at,
+            commits_on_another_branch,
         })
     }
 
-    /// Why a commit in the copy would move the project's own branch, when it would: the
-    /// copy has that branch checked out. Git refuses to check one branch out twice, by its
-    /// name; on a file system that takes two spellings for one (this Mac's), `Main` is
-    /// let through and is `main` (T-68). Compared without regard to the case of letters:
-    /// on a file system that tells them apart this refuses a branch that is another, and
-    /// the reason says which it may be.
-    fn shares_the_projects_branch(copy_path: &Path, own: &str) -> Option<String> {
+    /// Why the board does not commit a copy's changes where they are: the copy has a
+    /// branch checked out that is not the task's own. A commit moves the branch it is made
+    /// on, and which branch that is, is not always what its name says: on a file system
+    /// that takes two spellings for one, `git switch Main` (or `ς` for `Σ`) is let through
+    /// and is the project's own `main`, and the accept's commit moved the project's branch
+    /// before anything was compared (T-68, T-69). Nothing is guessed about spellings: the
+    /// task's own branch is known byte for byte, and with no branch a commit moves none.
+    /// A worker that committed on a branch of its own is not asked: nothing is committed.
+    fn commits_on_another_branch(copy_path: &Path, record: &WorktreeRecord) -> Option<String> {
         let its = git::current_branch(copy_path).ok()?;
-        if its == own {
-            Some(format!(
-                "its copy has the project's own branch ({own}) checked out: a commit there would move the project's branch. Switch the copy to a branch of its own"
-            ))
-        } else if its.to_lowercase() == own.to_lowercase() {
-            Some(format!(
-                "its copy has the branch {its} checked out, which is the project's own branch's name ({own}) but for the case of its letters: on a file system that takes the two spellings for one they are one branch, and a commit there would move the project's. Switch the copy to a branch of its own"
-            ))
-        } else {
-            None
-        }
+        (its != record.branch).then(|| {
+            format!(
+                "its copy has changes that are in no commit, and the branch {its} checked out. The board commits a copy's changes only on the task's own branch ({}) or with no branch checked out: a commit moves the branch it is made on. They are committed there by whoever made them, or the copy is switched back",
+                record.branch
+            )
+        })
     }
 
     /// A project is the top folder of its git repository: a copy is all of the repository,
@@ -992,11 +997,11 @@ impl WorktreeManager {
                 notes.push("The project's folder is on no branch: an accept is refused until one is checked out there.".to_owned());
                 conflicts.push("(the project's folder is on no branch)".to_owned());
             }
-            Ok(own) => {
-                if let Some(why) = Self::shares_the_projects_branch(Path::new(&record.path), &own) {
+            Ok(_) => {
+                if let Some(why) = &look.commits_on_another_branch {
                     let why = why.strip_prefix("its copy").map_or(why.clone(), |rest| format!("Its copy{rest}"));
                     notes.push(format!("{why}. An accept is refused until then."));
-                    conflicts.push("(its copy has the project's own branch checked out)".to_owned());
+                    conflicts.push("(its copy has changes in no commit, on a branch that is not the task's own)".to_owned());
                 }
             }
         }
@@ -1208,13 +1213,8 @@ impl WorktreeManager {
             )));
         }
 
-        // 0b. The project is on a branch, and the copy is not on that same branch: the
-        // accept's own commit in the copy would move the project's branch, with nothing
-        // looked at or compared yet. Asked before anything is committed.
+        // 0b. The project is on a branch: asked before anything is committed in the copy.
         let branch = git::current_branch(project_dir)?;
-        if let Some(why) = Self::shares_the_projects_branch(copy_path, &branch) {
-            return Err(WorktreeError::NotMerged(format!("{why}. Nothing was committed")));
-        }
 
         // 1. Commit any non-carried changes inside the copy by staging individual paths (NEVER `git add -A`).
         let lent = Lent::read(project_dir, copy_path, record);
@@ -1229,6 +1229,15 @@ impl WorktreeManager {
         let held = Self::under_lent_names(copy_path, &lent, &head_now)?;
         if let Some(refused) = Self::refused_for(&held, false) {
             return Ok(refused);
+        }
+
+        // The accept's own commit is the one thing of the board's that moves a branch. It
+        // is made only where that branch is the task's own, or where no branch is checked
+        // out: asked before anything is staged, and only when there is something to commit.
+        if !to_add.is_empty() || !gone.is_empty() || git::anything_staged(copy_path)? {
+            if let Some(why) = Self::commits_on_another_branch(copy_path, record) {
+                return Err(WorktreeError::NotMerged(format!("{why}. Nothing was committed")));
+            }
         }
 
         git::unstage_gone(copy_path, &gone)?;
@@ -1398,12 +1407,15 @@ impl WorktreeManager {
                 // it wants, a hook of the project's), which is passed on as git said it.
                 let in_way: Vec<String> = match &stopped {
                     // The name is what stands after the tab, all of it: a name may begin
-                    // or end with a space.
+                    // or end with a space. And it is taken only when it is, letter for
+                    // letter, a path this merge touches: a name with a line end in it
+                    // comes as two lines, neither of which is a file (T-69). With no line
+                    // that is such a path, git's own words are passed on, with no names.
                     WorktreeError::Git { stderr, .. } => stderr
                         .split('\n')
                         .filter_map(|line| line.strip_prefix('\t'))
-                        .map(|path| path.strip_suffix('\r').unwrap_or(path).to_owned())
-                        .filter(|path| !path.is_empty())
+                        .filter(|path| merge_touched.contains(*path))
+                        .map(str::to_owned)
                         .collect(),
                     _ => Vec::new(),
                 };
@@ -2005,20 +2017,51 @@ impl WorktreeManager {
         // looks is too; git refuses to delete a branch that a checkout has, and the board
         // force-deletes none. With no branch checked out, the copy is kept: whatever its
         // commit was a moment ago, one made there now would be held by nothing (T-67,
-        // T-68). Asked last, of the checkout as it is now, just before it goes.
-        if git::current_branch(copy_path).is_err() {
-            let at: String = git::rev_parse_head(copy_path).unwrap_or(copy_head).chars().take(10).collect();
+        // T-68). What is said is what was checked, and the one command that keeps what is
+        // checked out: switching to another branch would leave it behind (T-69).
+        let no_branch = |late: &str| -> Option<RemoveOutcome> {
+            git::current_branch(copy_path).is_err().then(|| {
+                let at: String = git::rev_parse_head(copy_path)
+                    .unwrap_or_else(|_| copy_head.clone())
+                    .chars()
+                    .take(10)
+                    .collect();
+                RemoveOutcome::Kept {
+                    explanation: format!(
+                        "no branch is checked out there (it is at {at}); give what is checked out a branch there (git switch -c <name>) and ask again{late}"
+                    ),
+                    blocking_paths: Vec::new(),
+                    anyway_removes: true,
+                }
+            })
+        };
+        if let Some(kept) = no_branch("") {
+            return Ok(kept);
+        }
+        // The lent files go first: git would stop at a lent folder that is closed to
+        // writing. They are as the project has them, which was just compared.
+        carry::remove_carried_paths(copy_path, &lent.names_now(project_dir, copy_path))?;
+        // Then the two things that something else may have changed while this looked are
+        // asked once more, of the copy as it is now, and the folder goes at once after: a
+        // file written there meanwhile (git removes an ignored one without a word), and
+        // the branch. From here to git's removal is one start of git, however many files
+        // were lent.
+        const LENT_OUT: &str = "; the files lent to it were taken out already, and are as the project has them";
+        let written_meanwhile: Vec<String> = git::status_porcelain_z(copy_path, true)?
+            .into_iter()
+            .filter(|e| !lent.is(&e.path))
+            .map(|e| e.path)
+            .collect();
+        if !written_meanwhile.is_empty() {
             return Ok(RemoveOutcome::Kept {
-                // What was checked, and no word of what would become of the commit.
-                explanation: format!(
-                    "no branch is checked out there (it is at {at}); check one out there (git switch {}, or git switch -c <name>) and ask again",
-                    record.branch
-                ),
-                blocking_paths: Vec::new(),
+                explanation: format!("files in it are in no commit, written while the copy was being looked at{LENT_OUT}"),
+                blocking_paths: written_meanwhile,
                 anyway_removes: true,
             });
         }
-        carry::remove_carried_paths(copy_path, &lent.names_now(project_dir, copy_path))?;
+        if let Some(kept) = no_branch(LENT_OUT) {
+            return Ok(kept);
+        }
         git::run_git(project_dir, &["worktree", "remove", &record.path])?;
         Self::seen_gone(project_dir, record)?;
         Ok(RemoveOutcome::Removed {
@@ -3232,34 +3275,148 @@ mod tests {
         assert!(!holders.is_empty(), "no branch holds {commit} any more");
     }
 
-    // The thirteenth look (T-68).
+    // The fourteenth look (T-69).
 
     #[test]
-    fn a_copy_on_the_projects_own_branch_is_refused_before_anything_is_committed_there() {
-        // On a file system that takes two spellings for one, `git switch Main` in the
-        // copy is let through, and is the project's `main`. The accept committed the
-        // copy's files there first, which moved the project's branch, and then refused
-        // for another reason: the project's branch had the worker's file, and its folder
-        // did not (T-68). Asked before anything is committed.
+    fn the_command_a_kept_copy_is_told_keeps_what_it_has_checked_out() {
+        // A copy with a commit of its own and no branch checked out was kept, and told two
+        // ways on: `git switch cf4/T-1`, or `git switch -c <name>`. The first leaves the
+        // commit behind; followed, and asked again, the copy went and the commit with it
+        // (T-69). The one command it is told is run here, and the commit is looked for.
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
         let copy = Path::new(&rec.path);
-        if git::run_git(copy, &["switch", "-q", "Main"]).is_err() {
-            // A file system that tells the two spellings apart: there is no such branch.
-            return;
-        }
+        worker_git(copy, &["switch", "-q", "--detach"]);
+        committed(copy, "draft", "a draft\n");
+        let draft = git::rev_parse_head(copy).unwrap();
+        let kept = mgr.remove_copy(&repo, &rec).unwrap();
+        let RemoveOutcome::Kept { explanation, .. } = &kept else { panic!("{kept:?}") };
+        assert!(!explanation.contains(&format!("git switch {}", rec.branch)), "{explanation}");
+        let told = explanation.split("(git switch -c <name>)").count();
+        assert_eq!(told, 2, "{explanation}");
+        worker_git(copy, &["switch", "-q", "-c", "a-name"]);
+        assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::Removed { .. }));
+        still_held_by_a_branch(&repo, &draft);
+    }
+
+    #[test]
+    fn a_branch_is_known_by_its_whole_name_a_space_at_its_end_too() {
+        // `release`, and a branch whose name is `release` with a no-break space after it.
+        // What git said of a name was trimmed as it was read: the two were one to the
+        // board, a look at the first had the name of a look at the second, and the accept
+        // of that look went into the second.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+        let copy = Path::new(&rec.path);
         fs::write(copy.join("work"), "the work\n").unwrap();
-        let before = git::rev_parse_ref(&repo, "refs/heads/main").unwrap();
-        let (look, diff) = mgr.look(&repo, &rec).unwrap();
-        assert!(!diff.conflicts.is_empty(), "an accept is offered for it: {diff:?}");
-        assert!(diff.notes.iter().any(|note| note.contains("but for the case of its letters")), "{:?}", diff.notes);
+        worker_git(&repo, &["switch", "-q", "-c", "release"]);
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let other = "release\u{a0}";
+        worker_git(&repo, &["switch", "-q", "-c", other]);
+        assert_eq!(git::current_branch(&repo).unwrap(), other);
+        assert_ne!(mgr.look_name(&repo, &rec).unwrap().name, look.name, "two branches, one name for a look");
         let refused = mgr.accept_copy_shown(&repo, &rec, "t", &look.name);
+        assert!(matches!(refused, Err(WorktreeError::ChangedSinceShown)), "{refused:?}");
+        assert!(git::run_git(&repo, &["cat-file", "-e", "HEAD:work"]).is_err());
+    }
+
+    #[test]
+    fn a_file_in_the_way_is_named_only_by_its_whole_name() {
+        // A tracked file whose name has a line end in it, changed in the copy and, in no
+        // commit, in the project. Git refuses to write over it and names it on lines of
+        // its own; read line by line, the refusal named a file `a`, which is not there.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+        let copy = Path::new(&rec.path);
+        let odd = "a\nb";
+        committed(&repo, odd, "one\n");
+        worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
+        fs::write(copy.join(odd), "the worker's\n").unwrap();
+        fs::write(repo.join(odd), "the person's, in no commit\n").unwrap();
+        let refused = mgr.accept_copy(&repo, &rec, "t");
+        match &refused {
+            Ok(AcceptOutcome::BlockedByMainFiles { paths, .. }) => assert_eq!(paths, &[odd.to_owned()], "{refused:?}"),
+            Err(WorktreeError::Git { .. }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_to_string(repo.join(odd)).unwrap(), "the person's, in no commit\n");
+    }
+
+    #[test]
+    fn a_backslash_in_a_lent_files_name_stays_a_backslash() {
+        // `kit/my\draft` is one file in the folder `kit`. The cleanup kept the copy for
+        // it, and said `kit/my/draft`, which is not there.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "kit", &[("kit/my\\draft", "lent\n")]);
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("kit/my\\draft"), "changed by the worker\n").unwrap();
+        let kept = mgr.remove_copy(&repo, &rec).unwrap();
         assert!(
-            matches!(&refused, Err(WorktreeError::NotMerged(why)) if why.contains("but for the case of its letters") && why.contains("Nothing was committed")),
-            "{refused:?}"
+            matches!(&kept, RemoveOutcome::Kept { blocking_paths, .. } if blocking_paths == &["kit/my\\draft".to_owned()]),
+            "{kept:?}"
         );
-        assert_eq!(git::rev_parse_ref(&repo, "refs/heads/main").unwrap(), before, "the project's branch was moved");
-        assert!(git::run_git(&repo, &["cat-file", "-e", "main:work"]).is_err());
+    }
+
+    #[test]
+    fn a_submodules_folder_is_read_whole_a_space_in_its_name_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _mgr, _rec) = lends(tmp.path(), "", &[]);
+        committed(&repo, ".gitmodules", "[submodule \"two words\"]\n\tpath = two words\n\turl = ./elsewhere\n[submodule \"plain\"]\n\tpath = vendor/plain\n\turl = ./elsewhere\n");
+        let mut declared = git::declared_submodules(&repo, "HEAD");
+        declared.sort();
+        assert_eq!(declared, ["two words".to_owned(), "vendor/plain".to_owned()]);
+    }
+
+    // The thirteenth look (T-68).
+
+    #[test]
+    fn the_board_commits_in_a_copy_only_on_the_tasks_own_branch_or_on_none() {
+        // On a file system that takes two spellings for one, `git switch Main` in the
+        // copy is let through, and is the project's `main`; so is `ς` for a project on
+        // `Σ`, which no comparing of lower-case letters finds. The accept committed the
+        // copy's files there first, which moved the project's branch, and then refused:
+        // the project's branch had the worker's file, and its folder did not (T-68, T-69).
+        // Nothing is guessed about spellings: the board commits where the task's own
+        // branch is checked out, or none.
+        for (own, other) in [("main", "Main"), ("Σ", "ς"), ("Μ", "µ")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+            let copy = Path::new(&rec.path);
+            if own != "main" {
+                worker_git(&repo, &["switch", "-q", "-c", own]);
+            }
+            if git::run_git(copy, &["switch", "-q", other]).is_err() {
+                // A file system that tells the two spellings apart: there is no such branch.
+                continue;
+            }
+            fs::write(copy.join("work"), "the work\n").unwrap();
+            let own_ref = format!("refs/heads/{own}");
+            let before = git::rev_parse_ref(&repo, &own_ref).unwrap();
+            let (look, diff) = mgr.look(&repo, &rec).unwrap();
+            assert!(!diff.conflicts.is_empty(), "{own}: an accept is offered for it: {diff:?}");
+            assert!(diff.notes.iter().any(|note| note.contains(&format!("the branch {other} checked out"))), "{own}: {:?}", diff.notes);
+            let refused = mgr.accept_copy_shown(&repo, &rec, "t", &look.name);
+            assert!(
+                matches!(&refused, Err(WorktreeError::NotMerged(why)) if why.contains(&format!("the branch {other} checked out")) && why.contains("Nothing was committed")),
+                "{own}: {refused:?}"
+            );
+            assert_eq!(git::rev_parse_ref(&repo, &own_ref).unwrap(), before, "{own}: the project's branch was moved");
+        }
+        // A worker that committed its work on a branch of its own is not asked: there is
+        // nothing for the board to commit.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["switch", "-q", "-c", "feature"]);
+        committed(copy, "work", "the work\n");
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { nothing_landed: false, .. }));
+        // And with no branch checked out, a commit moves none: the board makes it.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+        let copy = Path::new(&rec.path);
+        worker_git(copy, &["switch", "-q", "--detach"]);
+        fs::write(copy.join("work"), "the work\n").unwrap();
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { committed_leftovers: true, .. }));
     }
 
     #[test]
@@ -3308,8 +3465,8 @@ mod tests {
         worker_git(copy, &["switch", "-q", "--detach"]);
         let kept = mgr.remove_copy(&repo, &rec).unwrap();
         let RemoveOutcome::Kept { explanation, anyway_removes: true, .. } = &kept else { panic!("{kept:?}") };
-        assert!(explanation.contains("no branch is checked out there") && explanation.contains(&format!("git switch {}", rec.branch)), "{explanation}");
-        worker_git(copy, &["switch", "-q", &rec.branch]);
+        assert!(explanation.contains("no branch is checked out there") && explanation.contains("git switch -c <name>"), "{explanation}");
+        worker_git(copy, &["switch", "-q", "-c", "kept"]);
         // What is committed there now is the branch's, whenever it is committed.
         committed(copy, "draft", "made late\n");
         let late = git::rev_parse_head(copy).unwrap();
