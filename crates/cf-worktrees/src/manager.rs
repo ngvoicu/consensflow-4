@@ -2036,8 +2036,13 @@ impl WorktreeManager {
         // Git has removed the folder. Nothing is put back from here on: whatever is at
         // the copy's path now is not the copy.
         at_this_point("git has removed the folder");
-        if let Some(kept) = Self::unless_seen_gone(project_dir, record, &aside).or_else(|| Self::unless_dropped(&aside)) {
+        if let Some(kept) = Self::unless_seen_gone(project_dir, record, &aside) {
             return Ok(kept);
+        }
+        // On the person's word the copy goes with what it holds: the lent files too,
+        // changed or not.
+        if let Err(why) = carry::drop_all_set_aside(&aside) {
+            return Ok(Self::set_aside_folder_stays(&aside, &why));
         }
         Ok(RemoveOutcome::Removed {
             branch_left: self.tidy(project_dir, record, BranchRule::Leave).left,
@@ -2267,9 +2272,10 @@ impl WorktreeManager {
         // the copy's path now is not the copy (put back there, the lent files made a
         // plain folder in the copy's place, which the board then would not touch: T-72).
         at_this_point("git has removed the folder");
-        // The copy is looked for once more, and then what was set aside goes: it was
-        // compared with the project's a moment ago and found the same.
-        if let Some(kept) = Self::unless_seen_gone(project_dir, record, &aside).or_else(|| Self::unless_dropped(&aside)) {
+        // The copy is looked for once more, and then what was set aside goes, file by
+        // file, each compared with the project's as it goes: a program that had one open
+        // may have written to it since the comparison before git's removal.
+        if let Some(kept) = Self::unless_seen_gone(project_dir, record, &aside).or_else(|| Self::unless_dropped(project_dir, &aside)) {
             return Ok(kept);
         }
         Ok(RemoveOutcome::Removed {
@@ -2299,19 +2305,35 @@ impl WorktreeManager {
         })
     }
 
-    /// Removes the folder the lent files were set aside in, the copy being gone. When it
-    /// cannot be removed, the board keeps its line for the copy and says so: removal on
-    /// the person's word is not offered, since there is no copy to remove.
-    fn unless_dropped(aside: &Path) -> Option<RemoveOutcome> {
-        let why = carry::drop_aside(aside).err()?;
-        Some(RemoveOutcome::Kept {
+    /// Removes what was set aside from a copy that is gone, each file as it is found to be
+    /// as the project has it ([`carry::drop_what_is_as_the_project_has_it`]). When a file
+    /// is not, or the folder cannot be removed, the board keeps its line for the copy and
+    /// says so: removal on the person's word is not offered, since there is no copy to
+    /// remove.
+    fn unless_dropped(project_dir: &Path, aside: &Path) -> Option<RemoveOutcome> {
+        match carry::drop_what_is_as_the_project_has_it(project_dir, aside) {
+            Ok(kept) if kept.is_empty() => None,
+            Ok(kept) => Some(RemoveOutcome::Kept {
+                explanation: format!(
+                    "its folder is gone, and the folder {}, where a removal sets the files lent to a copy aside, holds these, which are not as the project has them now. Keep what you want of them, remove that folder, then ask again",
+                    aside.display()
+                ),
+                blocking_paths: kept,
+                anyway_removes: false,
+            }),
+            Err(why) => Some(Self::set_aside_folder_stays(aside, &why)),
+        }
+    }
+
+    fn set_aside_folder_stays(aside: &Path, why: &WorktreeError) -> RemoveOutcome {
+        RemoveOutcome::Kept {
             explanation: format!(
                 "its folder is removed, and the folder {}, where the files lent to it were set aside, could not be removed ({why}). Remove that folder, then ask again",
                 aside.display()
             ),
             blocking_paths: Vec::new(),
             anyway_removes: false,
-        })
+        }
     }
 
     /// Puts back what an earlier removal of this copy had set aside and neither put back
@@ -2357,18 +2379,7 @@ impl WorktreeManager {
                 other => other,
             });
         }
-        let changed = carry::changed_since_lent(project_dir, &aside, &there)?;
-        if changed.is_empty() {
-            return Ok(Self::unless_dropped(&aside).unwrap_or(said));
-        }
-        Ok(RemoveOutcome::Kept {
-            explanation: format!(
-                "its folder is gone, and the folder {}, where a removal sets the files lent to a copy aside, holds these, which are not as the project has them now. Keep what you want of them, remove that folder, then ask again",
-                aside.display()
-            ),
-            blocking_paths: changed,
-            anyway_removes: false,
-        })
+        Ok(Self::unless_dropped(project_dir, &aside).unwrap_or(said))
     }
 }
 
@@ -3771,6 +3782,89 @@ mod tests {
         assert_eq!(fs::read_to_string(copy.join("z-note")).unwrap(), "old\n");
         assert_eq!(fs::read_to_string(copy.join("kit/settings")).unwrap(), "lent\n");
         assert!(!aside_path(&rec.path).exists());
+    }
+
+    #[test]
+    fn a_write_through_an_open_file_after_the_last_comparison_is_kept_and_named() {
+        // A program has a lent file open, and writes to it once the lent files have been
+        // compared a second time: while the others are still being compared, while git's
+        // status is asked, or once git has removed the folder. The set-aside files were
+        // removed all together afterwards, and that save with them: the removal said
+        // "removed", and the project had the old text (T-74, with 14,000 lent files and
+        // 480 ms to spare). They go one at a time now, each compared as it goes.
+        for at in ["the lent files are compared", "git is asked to remove the folder", "git has removed the folder"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = lends(tmp.path(), "kit\na-note", &[("kit/settings", "lent\n"), ("a-note", "old\n")]);
+            let copy = Path::new(&rec.path).to_path_buf();
+            let aside = aside_path(&rec.path);
+            let open = std::rc::Rc::new(fs::OpenOptions::new().append(true).open(copy.join("a-note")).unwrap());
+            let its = open.clone();
+            let said = with_this_done(
+                at,
+                move || {
+                    use std::io::Write;
+                    (&*its).write_all(b"a save that is nowhere else\n").unwrap();
+                    its.sync_all().unwrap();
+                },
+                || mgr.remove_copy(&repo, &rec).unwrap(),
+            );
+            // The copy is gone; the file with the save in it is where it was set aside,
+            // named, with where that is; the lent file that is as the project has it went.
+            let RemoveOutcome::Kept { explanation, blocking_paths, anyway_removes: false } = &said else { panic!("{at}: {said:?}") };
+            assert!(
+                explanation.contains(&format!("its folder is gone, and the folder {}, where a removal sets the files lent to a copy aside, holds these, which are not as the project has them now", aside.display())),
+                "{at}: {explanation}"
+            );
+            assert_eq!(blocking_paths, &["a-note".to_owned()], "{at}");
+            assert!(!copy.exists(), "{at}");
+            assert_eq!(fs::read_to_string(aside.join("a-note")).unwrap(), "old\na save that is nowhere else\n", "{at}");
+            assert!(!aside.join("kit").exists(), "{at}");
+            assert_eq!(fs::read_to_string(repo.join("a-note")).unwrap(), "old\n");
+            // Asked again, the same; with the file taken and that folder removed, as the
+            // reply says, the board lets go.
+            let again = mgr.remove_copy(&repo, &rec).unwrap();
+            assert!(matches!(&again, RemoveOutcome::Kept { blocking_paths, anyway_removes: false, .. } if blocking_paths == &["a-note".to_owned()]), "{at}: {again:?}");
+            assert_eq!(fs::read_to_string(aside.join("a-note")).unwrap(), "old\na save that is nowhere else\n", "{at}");
+            fs::remove_dir_all(&aside).unwrap();
+            assert!(matches!(mgr.remove_copy(&repo, &rec).unwrap(), RemoveOutcome::NotThere { .. }), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_folder_the_board_made_to_set_a_file_aside_under_keeps_nothing() {
+        // A lent folder in which the project came to track a file, which the copy took:
+        // only the file that is lent still is set aside, under a folder of that name
+        // which the board makes for it. That folder is no lent thing, and is not compared
+        // with the project's (here open to its owner alone, unlike a folder made now).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = tempfile::tempdir().unwrap();
+            let (repo, mgr, rec) = lends(tmp.path(), "kit", &[("kit/local", "lent\n"), ("kit/later", "lent, and tracked later\n")]);
+            let copy = Path::new(&rec.path);
+            fs::set_permissions(repo.join("kit"), fs::Permissions::from_mode(0o700)).unwrap();
+            worker_git(&repo, &["add", "-f", "kit/later"]);
+            worker_git(&repo, &["commit", "-q", "-m", "the project tracks it now"]);
+            // (The worker takes the project's commits: git will not write over the lent
+            // file of that name, so it is moved out of the way first.)
+            fs::remove_file(copy.join("kit/later")).unwrap();
+            worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
+            assert!(git::is_tracked(copy, "kit/later") && !git::is_tracked(copy, "kit/local"));
+            // At the point where the lent files are set aside: the one file, under a
+            // folder the board made.
+            let aside = aside_path(&rec.path);
+            let (there, seen) = (aside.clone(), std::rc::Rc::new(std::cell::Cell::new(false)));
+            let saw = seen.clone();
+            let removed = with_this_done(
+                "the lent files are set aside",
+                move || saw.set(there.join("kit/local").is_file() && !there.join("kit/later").exists()),
+                || mgr.remove_copy(&repo, &rec).unwrap(),
+            );
+            assert!(seen.get(), "the lent file was not set aside by itself");
+            assert!(matches!(removed, RemoveOutcome::Removed { .. }), "{removed:?}");
+            assert!(!copy.exists() && !aside.exists());
+            assert_eq!(fs::read_to_string(repo.join("kit/local")).unwrap(), "lent\n");
+        }
     }
 
     #[test]

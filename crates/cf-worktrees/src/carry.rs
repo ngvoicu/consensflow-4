@@ -346,24 +346,31 @@ fn collect_changed(
         }
         return Ok(());
     }
-    let same = fs::symlink_metadata(&lent).is_ok_and(|orig| {
-        if orig.file_type().is_symlink() || now.file_type().is_symlink() {
-            // A link is what it points to by name, not the bytes found there.
-            orig.file_type().is_symlink()
-                && now.file_type().is_symlink()
-                && fs::read_link(&lent).ok() == fs::read_link(&in_copy).ok()
-        } else {
-            orig.is_file()
-                && now.is_file()
-                && orig.len() == now.len()
-                && same_mode(&orig, &now)
-                && fs::read(&lent).is_ok_and(|orig| fs::read(&in_copy).is_ok_and(|now| now == orig))
-        }
-    });
+    let same = as_the_project_has_it(&lent, &in_copy, &now);
     if !same {
         changed.push(as_named(rel));
     }
     Ok(())
+}
+
+/// Whether a file or link of a copy's is as the project has it under that name: the same
+/// bytes and the same people allowed, or a link with the same text. `now` is what the
+/// copy's is, looked at without following a link.
+fn as_the_project_has_it(lent: &Path, in_copy: &Path, now: &fs::Metadata) -> bool {
+    fs::symlink_metadata(lent).is_ok_and(|orig| {
+        if orig.file_type().is_symlink() || now.file_type().is_symlink() {
+            // A link is what it points to by name, not the bytes found there.
+            orig.file_type().is_symlink()
+                && now.file_type().is_symlink()
+                && fs::read_link(lent).ok() == fs::read_link(in_copy).ok()
+        } else {
+            orig.is_file()
+                && now.is_file()
+                && orig.len() == now.len()
+                && same_mode(&orig, now)
+                && fs::read(lent).is_ok_and(|orig| fs::read(in_copy).is_ok_and(|now| now == orig))
+        }
+    })
 }
 
 /// Whether two files may be read, written and run by the same people: making a script
@@ -475,8 +482,76 @@ pub fn set_aside_there(aside: &Path) -> Result<Vec<String>, WorktreeError> {
     Ok(names)
 }
 
-/// Removes what was set aside, with the folder it was set aside in.
-pub fn drop_aside(aside: &Path) -> Result<(), WorktreeError> {
+/// Removes what was set aside from a copy that is gone, **file by file**: each file and
+/// link is compared with the project's and removed at once when it is as the project has
+/// it. One that is not stays where it is, and its name is returned. Folders go when they
+/// are empty; the one they were set aside in too.
+///
+/// One at a time, because a program may have a lent file open and write to it at any
+/// moment. Compared all together and removed all together afterwards, a save through an
+/// open file after its own comparison went with the rest: with many lent files, for as
+/// long as the others took (T-74). Here a file is read, looked at once more for a change
+/// made during the read, and removed in the same breath.
+pub fn drop_what_is_as_the_project_has_it(project_dir: &Path, aside: &Path) -> Result<Vec<String>, WorktreeError> {
+    let mut kept = Vec::new();
+    if fs::symlink_metadata(aside).is_err() {
+        return Ok(kept);
+    }
+    drop_under(project_dir, aside, Path::new(""), &mut kept)?;
+    kept.sort();
+    match fs::remove_dir(aside) {
+        Ok(()) => {}
+        // It holds what was kept. With nothing kept, it should have gone.
+        Err(_) if !kept.is_empty() => {}
+        Err(why) => return Err(why.into()),
+    }
+    Ok(kept)
+}
+
+fn drop_under(project_dir: &Path, aside: &Path, rel: &Path, kept: &mut Vec<String>) -> Result<(), WorktreeError> {
+    let at = aside.join(rel);
+    let before = fs::symlink_metadata(&at)?;
+    if before.is_dir() {
+        // A folder lent as one nobody may write to is set aside as such.
+        open_to_its_owner(&at, &before);
+        for entry in fs::read_dir(&at)? {
+            drop_under(project_dir, aside, &rel.join(entry?.file_name()), kept)?;
+        }
+        // Only when it is empty: a folder is nothing to lose, and one the board made to
+        // set a file aside under is no reason to keep anything.
+        if !rel.as_os_str().is_empty() {
+            let _ = fs::remove_dir(&at);
+        }
+        return Ok(());
+    }
+    let as_lent = as_the_project_has_it(&project_dir.join(rel), &at, &before);
+    // Looked at once more: a write that came while it was being read.
+    let untouched = fs::symlink_metadata(&at)
+        .is_ok_and(|after| after.len() == before.len() && after.modified().ok() == before.modified().ok());
+    if as_lent && untouched {
+        fs::remove_file(&at)?;
+    } else {
+        kept.push(as_named(rel));
+    }
+    Ok(())
+}
+
+/// Lets a folder be emptied by its owner, the folder alone.
+#[cfg(unix)]
+fn open_to_its_owner(dir: &Path, meta: &fs::Metadata) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn open_to_its_owner(_dir: &Path, _meta: &fs::Metadata) {}
+
+/// Removes everything that was set aside, with the folder it was set aside in: for a copy
+/// removed on the person's word, with what it holds.
+pub fn drop_all_set_aside(aside: &Path) -> Result<(), WorktreeError> {
     if fs::symlink_metadata(aside).is_err() {
         return Ok(());
     }
