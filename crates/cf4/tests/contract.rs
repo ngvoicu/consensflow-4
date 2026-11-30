@@ -4585,7 +4585,7 @@ fn accept_merges_the_work_that_was_shown_and_shows_again_what_changed_since() {
     for _ in 0..2 {
         let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
         assert!(!ok, "{said}");
-        assert!(why.contains("T-1 has changed since you looked at it"), "{why}");
+        assert!(why.contains("What accepting T-1 would do now is not what was last shown to you"), "{why}");
         assert!(why.contains("Nothing was merged") && why.contains("cf4 task diff T-1"), "{why}");
         assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), project_before);
         assert!(!scene.project.join("note.txt").exists());
@@ -4663,11 +4663,11 @@ fn accept_merges_the_work_it_names_whatever_the_board_showed_since() {
     // any more. In full or by its first characters, from the terminal or the window.
     let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &reviewed]);
     assert!(!ok, "{said}");
-    assert!(why.contains("T-1 has changed since you looked at it") && why.contains("cf4 task diff T-1"), "{why}");
+    assert!(why.contains("The name you gave is not the name of what accepting T-1 would do now") && why.contains("cf4 task diff T-1"), "{why}");
     nothing_merged();
     let refused = window_accepts(&in_window);
     let HostResponse::Error { message, .. } = refused else { panic!("{refused:?}") };
-    assert!(message.contains("T-1 has changed since you looked at it"), "{message}");
+    assert!(message.contains("accepting T-1 would do now"), "{message}");
     nothing_merged();
 
     // A name that names nothing is said to be one, and nothing is merged for it.
@@ -6038,7 +6038,7 @@ fn work_that_the_projects_commit_hook_changes_is_shown_again_before_it_is_merged
     assert!(shown.contains("+as it was reviewed") && !shown.contains("formatted by the hook"), "{shown}");
     let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
     assert!(!ok, "{said}");
-    assert!(why.contains("T-1 was changed as it was committed") && why.contains("commit hook"), "{why}");
+    assert!(why.contains("Once T-1's copy was committed, what accepting it would do was no longer what was shown") && why.contains("commit hook"), "{why}");
     assert!(why.contains("Nothing was merged") && why.contains("cf4 task diff T-1"), "{why}");
     assert!(!scene.project.join("note.txt").exists());
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
@@ -6143,7 +6143,10 @@ fn a_look_is_good_for_its_own_task_and_round_and_for_no_other() {
     let (one, two) = (shown_in(&scene.cf4(&["task", "diff", "T-1"])), shown_in(&scene.cf4(&["task", "diff", "T-2"])));
     assert_ne!(one, two);
     let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-2", "--shown", &one]);
-    assert!(!ok && why.contains("T-2 has changed since you looked at it"), "{why}");
+    // What is said is that the name is not T-2's; not that T-2 or the project changed,
+    // which neither did (T-68).
+    assert!(!ok && why.contains("The name you gave is not the name of what accepting T-2 would do now"), "{why}");
+    assert!(!why.contains("has changed"), "{why}");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
 
     // Sent back and reported again: the look at the round before is over, though the
@@ -6180,7 +6183,10 @@ fn a_repository_inside_a_copy_is_said_when_it_is_looked_at_and_is_not_merged() {
     let shown = scene.cf4(&["task", "diff", "T-1"]);
     assert!(shown.contains("Note: A git repository of its own is inside the copy: vendor."), "{shown}");
     assert!(shown.contains("an accept refuses it"), "{shown}");
-    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
+    // No command to accept it is offered beside the word that an accept refuses it (it
+    // was, and refused: T-68); the way on is.
+    assert!(!shown.contains("cf4 task accept") && shown.contains("cf4 task rework T-1"), "{shown}");
+    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
     assert!(!ok, "{said}");
     assert!(why.contains("T-1 was not merged: its work holds a git repository of its own (vendor)"), "{why}");
     assert!(why.contains("cf4 task rework T-1"), "{why}");

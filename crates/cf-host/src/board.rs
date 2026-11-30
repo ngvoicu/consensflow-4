@@ -1935,11 +1935,20 @@ impl BoardRuntime {
         // and work that changed since the look (a command the worker left running, a turn
         // it took since) is shown again before it is merged.
         let look = format!("cf4 task diff {label}");
-        let changed = || {
+        // What is known is that two names are not the same: the name of what an accept
+        // would do now, and the one it is held against. Why they differ is not known (the
+        // work changed, the project did, or the name given is of another task's look), so
+        // none of those is said to have happened.
+        let not_what_was_named = || {
             refused(format!(
-                "{label} has changed since you looked at it, or the project it would go \
-                 into has. Nothing was merged. Look again: {look}. Accept merges what you \
-                 were shown."
+                "The name you gave is not the name of what accepting {label} would do now. \
+                 Nothing was merged. Look again: {look}. Accept merges what you were shown."
+            ))
+        };
+        let not_what_was_shown = || {
+            refused(format!(
+                "What accepting {label} would do now is not what was last shown to you. \
+                 Nothing was merged. Look again: {look}. Accept merges what you were shown."
             ))
         };
         let now = worktrees
@@ -1960,7 +1969,7 @@ impl BoardRuntime {
                     )));
                 }
                 if !now.starts_with(&named.to_ascii_lowercase()) {
-                    return Err(changed());
+                    return Err(not_what_was_named());
                 }
                 now
             }
@@ -1974,7 +1983,7 @@ impl BoardRuntime {
                     )));
                 };
                 if now != shown {
-                    return Err(changed());
+                    return Err(not_what_was_shown());
                 }
                 shown
             }
@@ -2016,11 +2025,12 @@ impl BoardRuntime {
                         copy: None,
                         task: self.board.task_view(&task)?,
                     }),
-                    // It was what was shown a moment ago, and the commit of it is not: the
-                    // commit itself changed it, or something wrote there in that moment.
+                    // It was what was shown a moment ago, and once the copy was committed it
+                    // is not. What is known is that: not which of the two changed, or how.
                     Err(cf_worktrees::WorktreeError::ChangedSinceShown) => Err(refused(format!(
-                        "{label} was changed as it was committed: by a commit hook of the \
-                         project's, or by something that wrote into its copy at that moment. \
+                        "Once {label}'s copy was committed, what accepting it would do was no \
+                         longer what was shown: its copy or the project changed in that \
+                         moment (a commit hook may do that, or something that writes there). \
                          Nothing was merged. Look at it as it is now: {look}. Accept merges \
                          what you were shown."
                     ))),

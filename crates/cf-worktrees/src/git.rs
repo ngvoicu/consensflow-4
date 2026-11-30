@@ -877,6 +877,16 @@ pub fn diff_name_status(
     Ok(out)
 }
 
+/// Whether `commit` is in the history of `of`: yes, no, or (`None`) git could not say,
+/// as when `of` names a branch with no commit yet.
+pub fn in_history(repo_dir: &Path, commit: &str, of: &str) -> Option<bool> {
+    match git(repo_dir, &["merge-base", "--is-ancestor", commit, of]) {
+        Ok(out) if out.code == Some(0) => Some(true),
+        Ok(out) if out.code == Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 pub fn is_ancestor(repo_dir: &Path, ancestor_ref: &str, descendant_ref: &str) -> bool {
     matches!(
         git(

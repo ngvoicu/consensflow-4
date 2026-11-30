@@ -98,7 +98,8 @@ export function ChangesOf({ diff }: { diff: WorktreeDiff }) {
   return (
     <>
       {notes}
-      <ul className="changed-files" aria-label={`${diff.files.length} file${diff.files.length === 1 ? "" : "s"} changed on ${diff.branch}`}>
+      {/* Of the picture, and of no branch: the work may be on another than the task's own. */}
+      <ul className="changed-files" aria-label={`${diff.files.length} file${diff.files.length === 1 ? "" : "s"} that accepting ${diff.taskId} would change`}>
         {diff.files.map((file) => (
           <li key={file.path} data-kind={file.kind}>
             <span className="changed-kind">{file.kind}</span>

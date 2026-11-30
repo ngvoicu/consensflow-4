@@ -290,6 +290,9 @@ describe("what a task changed", () => {
   it("lists the files, then the patch line by line", () => {
     const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: [], conflicts: [], withheld: false }} />);
     expect(texts(page, ".changed-files li")).toEqual(["addeda.txt"]);
+    // Named as the picture it is, and of no branch: the work may be on another than the
+    // task's own, which the label used to name.
+    expect(page.querySelector(".changed-files")?.getAttribute("aria-label")).toBe("1 file that accepting T-1 would change");
     expect([...page.querySelectorAll(".patch-line")].map((line) => line.getAttribute("data-line"))).toEqual(["file", "added"]);
   });
 

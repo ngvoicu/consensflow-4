@@ -22,8 +22,13 @@ const DEFAULT_HARNESS_PATHS: &[&str] = &[
     "AGENTS.md",
 ];
 
+/// A name from the top of a project, as it is spelled: only a slash at its end is dropped.
+/// A file's name may begin or end with a space, and is then that name; a line of
+/// `.worktreeinclude` is trimmed where it is read, and nowhere else. (Trimmed here too, a
+/// lent file `draft ` that the worker had changed was compared as `draft`, which is not
+/// there, and went with the copy: T-68.)
 pub fn normalize_rel(raw: &str) -> Result<String, WorktreeError> {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw.trim_end_matches('/');
     if trimmed.is_empty() {
         return Err(WorktreeError::InvalidPath("empty carry path".to_owned()));
     }

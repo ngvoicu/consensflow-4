@@ -48,7 +48,7 @@ function host(work: string) {
       }
       if (request.call.call === "taskAccept") {
         if (request.call.shown !== state.work) {
-          return { kind: "error", code: "refused", message: "T-3 has changed since you looked at it. Nothing was merged." };
+          return { kind: "error", code: "refused", message: "The name you gave is not the name of what accepting T-3 would do now. Nothing was merged." };
         }
         return { kind: "board", reply: { reply: "accept", outcome: { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true, nothing_landed: false }, copy: { reason: "removed", branch_left: null }, task: { ...done, state: "finished", copy: null } } };
       }
@@ -148,7 +148,7 @@ describe("accept in a task's drawer", () => {
     const read = of("taskDiff").length;
     await page.press(ACCEPT);
     expect(of("taskAccept")).toEqual([{ call: "taskAccept", task_id: "T-3", shown: A }]);
-    expect(page.text(".problem")).toContain("T-3 has changed since you looked at it");
+    expect(page.text(".problem")).toContain("not the name of what accepting T-3 would do now");
     expect(page.text(".drawer-said")).toBe("");
     // The changes were read again, are how the work is now, and wait to be looked at.
     expect(of("taskDiff").length).toBeGreaterThan(read);
