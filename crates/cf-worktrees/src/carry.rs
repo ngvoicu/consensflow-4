@@ -382,29 +382,128 @@ fn same_mode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.permissions().readonly() == b.permissions().readonly()
 }
 
-pub fn remove_carried_paths(
-    worktree_dir: &Path,
-    carried_paths: &[String],
-) -> Result<(), WorktreeError> {
+/// Sets the lent files of a copy aside: each lent name is moved, whole and under its own
+/// name, out of the copy and into `aside`, a folder beside the copy on the same disk.
+///
+/// Moved, not deleted: git would stop at a lent folder that is closed to writing, so they
+/// have to be out of the copy before git is asked to remove it; and git may still refuse.
+/// A file that was moved is the same file: a save that landed in it before it was moved is
+/// in it where it is now, to be compared there, and it goes back as it is with
+/// [`bring_back`]. (Deleted first, a save made while the others were being deleted went
+/// with it, and a copy that stayed after all was given the project's files, also one its
+/// worker had taken out: T-71.)
+///
+/// Nothing is moved through a link: what lies beyond one is somewhere else. On an error
+/// what was moved so far is where it was moved to.
+pub fn set_aside(worktree_dir: &Path, aside: &Path, carried_paths: &[String]) -> Result<(), WorktreeError> {
     for rel in carried_paths {
         let norm = normalize_rel(rel)?;
-        // Nothing is taken away through a link: what lies beyond one is somewhere else.
         if passes_through_link(worktree_dir, &norm) {
             continue;
         }
-        let target = worktree_dir.join(&norm);
+        let from = worktree_dir.join(&norm);
         // The thing itself, never what a link points to: a link that leads nowhere is there.
-        let Ok(there) = fs::symlink_metadata(&target) else {
+        if fs::symlink_metadata(&from).is_err() {
             continue;
-        };
-        if there.is_dir() {
-            make_removable(&target);
-            fs::remove_dir_all(&target)?;
-        } else {
-            fs::remove_file(&target)?;
         }
+        let to = aside.join(&norm);
+        if fs::symlink_metadata(&to).is_ok() {
+            return Err(WorktreeError::InvalidPath(format!(
+                "{} is there already: something was set aside under that name before",
+                to.display()
+            )));
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        moved(&from, &to)?;
     }
     Ok(())
+}
+
+/// Puts back into a copy what was set aside from it: each thing under its own name, where
+/// the copy has nothing under that name. Where the copy has a folder under a name that a
+/// folder was set aside under, what is in the one set aside goes back into it the same
+/// way. What the copy has something else under stays in the copy, and the one set aside
+/// stays where it is: those names are returned. The folder they were set aside in goes
+/// when it is empty. Nothing is written over and nothing is deleted.
+pub fn bring_back(worktree_dir: &Path, aside: &Path) -> Result<Vec<String>, WorktreeError> {
+    let mut taken = Vec::new();
+    if fs::symlink_metadata(aside).is_ok() {
+        bring_back_under(worktree_dir, aside, Path::new(""), &mut taken)?;
+    }
+    taken.sort();
+    Ok(taken)
+}
+
+fn bring_back_under(worktree_dir: &Path, aside: &Path, rel: &Path, taken: &mut Vec<String>) -> Result<(), WorktreeError> {
+    for entry in fs::read_dir(aside.join(rel))? {
+        let name = rel.join(entry?.file_name());
+        let (from, to) = (aside.join(&name), worktree_dir.join(&name));
+        match fs::symlink_metadata(&to) {
+            Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                moved(&from, &to)?;
+            }
+            Ok(there) if there.is_dir() && fs::symlink_metadata(&from)?.is_dir() => {
+                bring_back_under(worktree_dir, aside, &name, taken)?;
+            }
+            Ok(_) => taken.push(as_named(&name)),
+            Err(why) => return Err(why.into()),
+        }
+    }
+    // Only when it is empty: git's `remove_dir` takes nothing with it.
+    let _ = fs::remove_dir(aside.join(rel));
+    Ok(())
+}
+
+/// What is set aside in `aside`, each thing by the name at its top.
+pub fn set_aside_there(aside: &Path) -> Result<Vec<String>, WorktreeError> {
+    let mut names = Vec::new();
+    match fs::read_dir(aside) {
+        Ok(entries) => {
+            for entry in entries {
+                names.push(entry?.file_name().to_string_lossy().into_owned());
+            }
+        }
+        Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => {}
+        Err(why) => return Err(why.into()),
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Removes what was set aside, with the folder it was set aside in.
+pub fn drop_aside(aside: &Path) -> Result<(), WorktreeError> {
+    if fs::symlink_metadata(aside).is_err() {
+        return Ok(());
+    }
+    make_removable(aside);
+    Ok(fs::remove_dir_all(aside)?)
+}
+
+/// Moves one file, link or folder to another folder on the same disk, under its name. A
+/// folder closed to writing cannot be given another parent on every system: it is opened
+/// to its owner for the move, and closed again as it was, wherever it then is.
+fn moved(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        #[cfg(unix)]
+        Err(denied) if denied.kind() == std::io::ErrorKind::PermissionDenied => {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(from)?;
+            if !meta.is_dir() {
+                return Err(denied);
+            }
+            let mode = meta.permissions().mode();
+            fs::set_permissions(from, fs::Permissions::from_mode(mode | 0o200))?;
+            let done = fs::rename(from, to);
+            let _ = fs::set_permissions(if done.is_ok() { to } else { from }, fs::Permissions::from_mode(mode));
+            done
+        }
+        done => done,
+    }
 }
 
 /// Lets a folder, and every folder in it, be emptied by its owner. A folder lent as one
