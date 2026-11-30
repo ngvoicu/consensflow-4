@@ -324,10 +324,11 @@ const NEAR: u64 = 1 << 30;
 /// Nothing else: not a name, a command line, a terminal's name, a number.
 ///
 /// `vouches` is asked of a running process that is theirs, and says whether what it starts
-/// is theirs too. It is what keeps a server out of the rule: a build server a terminal
-/// started lives on and runs the jobs of whoever calls it next, in the caller's folder;
-/// those jobs are the caller's. Whoever asks says which of theirs vouch (those that work
-/// in a folder of the asker's own); a process that runs no more is not asked.
+/// is theirs too; a process that runs no more is not asked. The host asks this rule twice:
+/// while a terminal lives, every one of its processes vouches (what a terminal started, and
+/// what that started, is the terminal's, as ConsensFlow 3's close takes it); when a member
+/// is started again, none does (what a leftover started is named, never taken for the
+/// member's own).
 ///
 /// `not` is whoever asks, by its unique id: it is never named, and nothing is theirs
 /// through it. (A host that was started from inside what a terminal left would otherwise

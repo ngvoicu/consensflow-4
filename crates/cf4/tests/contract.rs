@@ -5050,7 +5050,7 @@ fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_t
     for pid in [server_pid, for_w2] {
         assert!(ended.contains(&format!("(pid {pid})")), "{said}");
     }
-    let not_seen = said.split("; ").find(|part| part.contains("not seen while that terminal lived")).unwrap_or_default();
+    let not_seen = said.split("; ").find(|part| part.contains("not seen itself while that terminal lived")).unwrap_or_default();
     assert!(not_seen.contains(&format!("(pid {for_the_person})")) && !ended.contains(&format!("(pid {for_the_person})")), "{said}");
     // w2 itself is not touched: its harness runs, and its task is as it was.
     assert!(member_shown(&scene, "w2").running);
@@ -5118,7 +5118,7 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     assert!(ended.contains(&format!("(pid {shell})")) && !ended.contains(&format!("(pid {command})")), "{said}");
-    let not_seen = said.split("; ").find(|part| part.contains("not seen while that terminal lived")).unwrap_or_default();
+    let not_seen = said.split("; ").find(|part| part.contains("not seen itself while that terminal lived")).unwrap_or_default();
     assert!(not_seen.contains(&format!("(pid {command})")) && not_seen.contains("left alone"), "{said}");
 }
 
@@ -5176,7 +5176,7 @@ fn a_job_a_dispatcher_started_for_the_person_after_the_host_was_killed_is_left_a
     assert_eq!(
         said,
         format!(
-            "started by something an earlier terminal of its had left, but not seen while that terminal lived, so whose it is is not known, and it is left alone: perl (pid {})",
+            "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: perl (pid {})",
             job.pid
         )
     );
@@ -5463,6 +5463,177 @@ fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() 
     assert!(said.contains("could not be taken up") && said.contains(&format!("(pid {command})")), "{said}");
     let told = scene.out("w1-read.txt");
     assert!(told.contains(&format!("They were asked to end as this terminal started, and are gone: perl (pid {command}).")), "{told}");
+}
+
+// From the look at the rule as it now is (T-80): the reviewer's probes, as it wrote them.
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_chief_started_on_a_new_conversation_reads_what_was_asked_to_end_with_its_first_read() {
+    let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let left = scene.out.join("command.pid");
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
+    scene.member("chief", "chief", &[
+        &format!("cf4 inbox >/dev/null; {}", a_command_in_a_session_of_its_own(&left.to_string_lossy())),
+        &format!("cf4 inbox > {}", scene.o("inbox"))]);
+    scene.cf4(&["say", "chief", "One."]);
+    wait(10, "recorded command", || number_in(&left).is_some_and(|p| is_written_down_as(&scene,"chief",p)));
+    let pid = number_in(&left).unwrap();
+    scene.kill_host();
+    scene.open_again(&harness);
+    scene.cf4(&["say", "chief", "Two."]);
+    scene.cf4(&["project","resume"]);
+    wait(20, "read", || scene.out("inbox").contains("Two."));
+    let note = member_shown(&scene,"chief").note.unwrap_or_default();
+    let saw = scene.out("inbox").contains(&format!("(pid {pid})"));
+    assert!(!is_running(pid) && saw, "{note}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_leftover_that_starts_another_program_when_asked_is_named_by_that_program() {
+    let mut scene = Scene::apart();
+    let left=scene.out.join("command.pid");
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
+    let work = scene.out.join("work.pl");
+    std::fs::write(&work,r#"use POSIX; POSIX::setsid();
+$SIG{TERM}=sub { exec '/bin/sleep','15'; die; };
+open(F,">$ARGV[0]"); print F $$; close F;
+while (1) { sleep 20; }
+"#).unwrap();
+    scene.member("w1","worker",&[
+        &format!("cf4 inbox >/dev/null; perl {} {}",work.display(),left.display()),
+        &format!("cf4 inbox > {}; cf4 task finish done",scene.o("inbox"))]);
+    scene.cf4(&["task","new","One","--brief","Run it.","--to","w1"]);
+    wait(10,"recorded command", ||number_in(&left).is_some_and(|p|is_written_down_as(&scene,"w1",p)));
+    let pid=number_in(&left).unwrap(); let first=cf_process::identity::of(pid).unwrap();
+    scene.kill_host();scene.open_again(&STAND_IN);
+    let res=cf4_meanwhile(&scene,&["project","resume"]);
+    wait(8,"exec to sleep", ||cf_process::tree::program_of(pid).as_deref()==Some("sleep"));
+    let second=cf_process::identity::of(pid).unwrap();
+    assert!(res.join().unwrap().0); scene.wait_task("T-1",TaskState::Done);
+    let note=member_shown(&scene,"w1").note.unwrap_or_default();
+    // The same process, by its unique id, running another program.
+    assert_eq!(first.unique, second.unique);
+    assert_ne!(first.version, second.version);
+    assert!(note.contains(&format!("sleep (pid {pid})")), "{note}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_child_of_a_process_that_ended_before_its_terminal_is_not_said_to_have_been_left_by_it() {
+    let mut scene=Scene::apart();
+    let left=scene.out.join("parent.pid"); let child=scene.out.join("child.pid");
+    let _ends=EndsItsOwn {files:vec![child.clone(),left.clone()],mark:scene.o("")};
+    let script=scene.out.join("task.pl"); let out=&scene.out;
+    std::fs::write(&script,r#"use POSIX; POSIX::setsid(); my $d=$ARGV[0];
+open(F,">$d/parent.pid"); print F $$; close F;
+sleep 4;
+my $p=fork(); exit 0 if $p; open(F,">$d/child.pid"); print F $$; close F; sleep 60;
+"#).unwrap();
+    scene.member("chief","chief",&[&format!("cf4 inbox >/dev/null; perl {} {} </dev/null >/dev/null 2>&1 & sleep 1.3",script.display(),out.display()),"cf4 inbox >/dev/null"]);
+    scene.cf4(&["say","chief","Run it."]);
+    wait(10,"recorded parent", ||number_in(&left).is_some_and(|p|is_written_down_as(&scene,"chief",p)));
+    wait(10,"parent exited", ||number_in(&child).is_some() && !is_running(number_in(&left).unwrap()));
+    let pid=number_in(&child).unwrap(); let parent=number_in(&left).unwrap();
+    assert!(!is_written_down_as(&scene,"chief",pid));
+    let running=member_shown(&scene,"chief").running;
+    assert!(running);
+    scene.kill_host();scene.open_again(&STAND_IN);scene.cf4(&["project","resume"]);
+    let note=member_shown(&scene,"chief").note.unwrap_or_default();
+    assert!(!is_running(parent));
+    assert!(!note.contains("had left") && note.contains(&format!("(pid {pid})")), "{note}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn each_leftover_has_its_whole_grace_from_when_it_was_asked_however_many_there_are() {
+    let mut scene = Scene::apart();
+    let out=scene.out.clone(); let dir=out.display();
+    let files: Vec<_>=(0..=64).map(|n|out.join(format!("job{n}.pid"))).collect();
+    let _ends=EndsItsOwn{files:files.clone(),mark:scene.o("")};
+    let script=out.join("batch.pl");
+    std::fs::write(&script,r#"use POSIX; use Time::HiRes qw(time sleep);
+my $d=shift; POSIX::setsid();
+sub put { my($n,$v)=@_; open(my $f, ">", "$d/$n") or die; print $f $v; close $f; }
+for my $n (1..64) { my $p=fork(); die unless defined $p; if(!$p) {put("job$n.pid",$$); sleep 30; exit; } }
+$SIG{TERM}=sub {my $t=time(); put('asked',$t); while(time()<$t+1.97) {sleep 0.005;} put('saved','yes'); exit;};
+put('job0.pid',$$); sleep 30;"#).unwrap();
+    scene.member("w1","worker",&[&format!("cf4 inbox >/dev/null; perl {} {dir}",script.display()),"cf4 inbox >/dev/null; cf4 task finish done"]);
+    scene.cf4(&["task","new","One","--brief","Run.","--to","w1"]);
+    wait(15,"batch recorded", ||{
+        let store=store_of(&scene);let member=store.member_by_name(store.projects().unwrap()[0].id,"w1").unwrap().unwrap();
+        let rows=store.member_processes(member.id).unwrap(); files.iter().all(|f| number_in(f).is_some_and(|pid|rows.iter().any(|r|r.pid==pid)))
+    });
+    let parent=number_in(&files[0]).unwrap();
+    scene.kill_host();scene.open_again(&STAND_IN);
+    let res=cf4_meanwhile(&scene,&["project","resume"]);
+    while cf_process::identity::of(parent).is_some(){ std::thread::sleep(Duration::from_millis(2)); }
+    let now=cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
+    assert!(res.join().unwrap().0);scene.wait_task("T-1",TaskState::Done);
+    let asked=scene.out("asked").parse::<f64>().unwrap(); let saved=out.join("saved").exists();
+    assert!(now-asked>=1.9, "gone {:.3} s after it was asked", now-asked);
+    assert!(saved);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_preview_left_by_a_stop_is_said_once_when_the_member_comes_back_on_a_new_conversation() {
+    let harness=Scripted{door:Door::TypedLine,start:Start::CannotTakeUp,briefed:true,says:Says::Nothing};
+    let mut scene=Scene::on(|root|Host::apart(root,&harness));
+    let left=scene.out.join("preview");
+    let _ends=EndsItsOwn{files:vec![left.clone()],mark:scene.o("")};
+    let starter=a_command_whose_starter_goes(&scene.out);
+    scene.member("chief","chief",&[
+        &format!("cf4 inbox >/dev/null; sh {} {}; echo ready > {}",starter.display(),left.display(),scene.o("ready")),
+        &format!("cf4 inbox > {}",scene.o("answer"))]);
+    scene.cf4(&["say","chief","One."]);
+    wait(10,"preview orphaned and recorded",||scene.out.join("ready").is_file() && number_in(&left).is_some_and(|p|is_written_down_as(&scene,"chief",p)));
+    let pid=number_in(&left).unwrap();scene.cf4(&["team","stop","chief"]);assert!(is_running(pid));
+    scene.kill_host();scene.open_again(&harness);
+    scene.cf4(&["project","resume"]);scene.cf4(&["say","chief","Two."]);scene.cf4(&["team","start","chief"]);
+    wait(15,"fallback read",||scene.out("answer").contains("Two."));
+    let note=member_shown(&scene,"chief").note.unwrap_or_default();
+    let mentions=note.matches(&format!("(pid {pid})")).count();
+    assert_eq!(mentions,1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_leftover_that_became_another_program_is_named_by_the_program_it_was_when_it_was_ended() {
+    let mut scene=Scene::apart();let out=scene.out.clone();let dir=out.display();
+    let paths:Vec<_>=(0..=48).map(|n|out.join(format!("p{n}"))).collect();
+    let _ends=EndsItsOwn{files:paths.clone(),mark:scene.o("")};
+    let script=out.join("pipeline.pl");
+    std::fs::write(&script,r#"use POSIX;use Time::HiRes qw(time sleep);
+POSIX::setsid();my $d=shift;sub put {my ($n,$v)=@_;open(my $f,">","$d/$n");print $f $v;close $f;}
+for my $n (1..48){my $p=fork();die unless defined $p;if(!$p){
+$SIG{TERM}=sub{put("asked$n","perl");exit;};put("p$n",$$);
+my $t;while(!defined $t){if(open(my $f,"<","$d/start")){$t=<$f>;close $f;}sleep 0.002;}
+while(time() < $t+($n%17)*0.018){sleep 0.001;}put("exec$n","sleep");
+exec '/bin/sleep','15';put("failed$n","failed");exit;}}
+put('p0',$$);sleep 30;"#).unwrap();
+    scene.member("w1","worker",&[&format!("cf4 inbox >/dev/null; perl {} {dir}",script.display()),"cf4 inbox >/dev/null; cf4 task finish done"]);
+    scene.cf4(&["task","new","One","--brief","Run.","--to","w1"]);
+    wait(10,"recorded batch",||{
+        let store=store_of(&scene);let m=store.member_by_name(store.projects().unwrap()[0].id,"w1").unwrap().unwrap();
+        let rows=store.member_processes(m.id).unwrap();
+        paths.iter().all(|f|number_in(f).is_some_and(|pid|rows.iter().any(|r|r.pid==pid)))
+    });
+    scene.kill_host();scene.open_again(&STAND_IN);
+    let now=cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
+    std::fs::write(out.join("tmp"),format!("{}",now+0.060)).unwrap();
+    std::fs::rename(out.join("tmp"),out.join("start")).unwrap();
+    scene.cf4(&["project","resume"]);scene.wait_task("T-1",TaskState::Done);
+    let note=member_shown(&scene,"w1").note.unwrap_or_default();let mut wrong=Vec::new();let mut execs=0;
+    for (n, path) in paths.iter().enumerate().skip(1) {let pid=number_in(path).unwrap();
+        assert!(!is_running(pid));
+        if out.join(format!("exec{n}")).exists() && !out.join(format!("failed{n}")).exists() && !out.join(format!("asked{n}")).exists(){
+            execs+=1;if note.contains(&format!("perl (pid {pid})")) {wrong.push(pid);}
+        }
+    }
+    assert!(wrong.is_empty(), "{execs} became another program unasked; named by the program they were: {wrong:?}");
 }
 
 #[cfg(target_os = "macos")]

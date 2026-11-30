@@ -135,9 +135,11 @@ struct LivePane {
     /// What was done, as this terminal was started, about what the member's terminals before
     /// it left running; said on the member's line while this one runs.
     left: Option<String>,
-    /// What of that was ended, each by its program's name and number: told to the agent
-    /// with its first read in this terminal.
+    /// What of that was asked to end and is gone, each by its program's name and number:
+    /// told to the agent with its first read in this terminal.
     ended_at_start: Vec<String>,
+    /// The rest of what was said of it.
+    others_at_start: Vec<String>,
 }
 
 /// How often, and how long apart, a reply that was not there as a turn ended is looked for
@@ -212,12 +214,17 @@ impl Identities {
     }
 }
 
-/// How long what a member's earlier terminals left is given to end when asked, before it is
-/// ended without asking; how often it is looked for meanwhile; and how many looks after
-/// that before it is said to be still there.
+/// How long each process a member's earlier terminals left is given to end, from when the
+/// asking reached it, before it is ended without asking; how often it is looked for
+/// meanwhile; and how many looks, once each has had its grace, before what is there is said
+/// to be still there.
 const LEFT_GRACE: Duration = Duration::from_secs(2);
 const LEFT_LOOK: Duration = Duration::from_millis(100);
 const LEFT_LAST_LOOKS: u32 = 20;
+
+/// However many there are, what a member's earlier terminals left is not seen to for longer
+/// than this: what is still there then is said.
+const LEFT_BOUND: Duration = Duration::from_secs(30);
 
 /// How many rows of a member's terminals' processes there may be before those that name
 /// nothing any more are forgotten.
@@ -226,10 +233,39 @@ const FORGET_OVER: usize = 256;
 /// What was done, as a terminal is started, about what the member's earlier terminals left.
 #[derive(Debug, Default)]
 struct SeenTo {
-    /// Said on the member's line, for the person.
-    said: Option<String>,
-    /// What was ended, each by its program's name and number: for the agent.
+    /// What was asked to end and is gone, each by its program's name and number: on the
+    /// member's line, and told to the agent.
     ended: Vec<String>,
+    /// The other sentences of the member's line: what was left alone, or could not be ended.
+    others: Vec<String>,
+}
+
+/// Whose a leftover is, as far as it is known: an earlier terminal of the member's left it,
+/// or something that terminal had started did.
+const LEFT_BY: &str = "by an earlier terminal of its, or by something that terminal had started";
+
+/// The member's line, of what was asked to end and is gone and of the rest.
+fn said_line(ended: &[String], others: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !ended.is_empty() {
+        parts.push(format!("left running {LEFT_BY}, and asked to end, and it is gone: {}", ended.join(", ")));
+    }
+    parts.extend(others.iter().cloned());
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// A process as it is said to the person: its program's name and its number. The name is
+/// read between two reads of who has the number, and taken only if both are this very
+/// process in this very version: a process that has started another program since (an
+/// exec) is not named by the program it was. Where that cannot be told, its number alone.
+fn verified_name(its: &cf_process::identity::Identity) -> String {
+    let program = cf_process::tree::program_of(its.pid);
+    let same = cf_process::identity::of(its.pid)
+        .is_some_and(|now| now.unique == its.unique && now.version == its.version);
+    match (program, same) {
+        (Some(program), true) => format!("{program} (pid {})", its.pid),
+        _ => format!("pid {}", its.pid),
+    }
 }
 
 /// What is known of one process a member's earlier terminals left, once everything that is
@@ -305,16 +341,6 @@ fn open_by_terminal(rows: &[SeenRow]) -> std::collections::BTreeMap<u64, Vec<cf_
     by_terminal
 }
 
-/// A process as it is said to the person: its program's name and its number, and nothing
-/// of its command line. What it was handed there may be anybody's: a server a member's
-/// terminal started runs the jobs of whoever calls it. Said only: nothing is anyone's, and
-/// nothing is ended, on a name.
-fn said_of(pid: u32) -> String {
-    match cf_process::tree::program_of(pid) {
-        Some(program) => format!("{program} (pid {pid})"),
-        None => format!("pid {pid}"),
-    }
-}
 
 /// How often the processes of a member's terminal are written down while its agent is in a
 /// turn, beside each time its harness reports: a command's shell that lives this long is
@@ -378,11 +404,10 @@ struct MemberSlot {
     /// What its reader should know of the terminal that runs now: it is on a new
     /// conversation because its own could not be taken up.
     note: Option<String>,
-    /// What the terminal that could not take its conversation up had to say of what the
-    /// terminals before it left running: said by the terminal that is started in its place.
-    left_before: Option<String>,
-    /// And what of that was asked to end and is gone, which its agent had not been told:
-    /// told to the agent of the terminal started in its place.
+    /// What the terminal that could not take its conversation up had asked to end, of what
+    /// the terminals before it left running, and is gone: said on the line, and told to the
+    /// agent, of the terminal started in its place. The rest is seen to again by that start
+    /// itself, and said by it once.
     ended_before: Vec<String>,
 }
 
@@ -794,31 +819,63 @@ impl BoardRuntime {
         };
         let ends = self.cfg.leftovers == Leftovers::End && identities.signals;
 
-        let mut said: HashMap<u64, String> = HashMap::new();
-        let mut asked: HashSet<u64> = HashSet::new();
+        // Each process is named for the version it is in when it is named ([`verified_name`]),
+        // once for each version.
+        let mut names: HashMap<(u64, u32), String> = HashMap::new();
+        let mut name_of = |its: &Identity| -> String {
+            names.entry((its.unique, its.version)).or_insert_with(|| verified_name(its)).clone()
+        };
+        // By unique id: when the board's asking reached it; and how it was named in the
+        // version it was in when it was last sent a signal that reached it.
+        let mut asked: HashMap<u64, Instant> = HashMap::new();
+        let mut signalled_as: HashMap<u64, String> = HashMap::new();
+        let mut not_sendable: HashSet<u64> = HashSet::new();
         let began = Instant::now();
         let mut last_looks = 0;
         // Asked of nothing where this host only lists.
         while let Some(live) = ends.then(identity::all).flatten() {
             let to_end = to_end(&live);
-            for its in &to_end {
-                said.entry(its.unique).or_insert_with(|| said_of(its.pid));
-            }
-            let past = began.elapsed() >= LEFT_GRACE;
-            if to_end.is_empty() || (past && last_looks >= LEFT_LAST_LOOKS) {
+            if to_end.is_empty() || began.elapsed() >= LEFT_BOUND {
                 break;
             }
+            // Each is asked as soon as it is seen, and has its whole grace from then, however
+            // many there are and however long it takes to name them.
+            let mut all_past = true;
             for its in &to_end {
-                if !asked.contains(&its.unique) {
-                    if identity::ask_to_end(its) == Sent::Delivered {
-                        asked.insert(its.unique);
+                if not_sendable.contains(&its.unique) {
+                    continue;
+                }
+                match asked.get(&its.unique) {
+                    None => {
+                        let name = name_of(its);
+                        match identity::ask_to_end(its) {
+                            Sent::Delivered => {
+                                asked.insert(its.unique, Instant::now());
+                                signalled_as.insert(its.unique, name);
+                                all_past = false;
+                            }
+                            // It ended, or started another program, between the read and the
+                            // asking: it is read again at the next look.
+                            Sent::NotThere => all_past = false,
+                            Sent::Refused => {
+                                not_sendable.insert(its.unique);
+                            }
+                        }
                     }
-                } else if past {
-                    let _ = identity::end_now(its);
+                    Some(at) if at.elapsed() >= LEFT_GRACE => {
+                        let name = name_of(its);
+                        if identity::end_now(its) == Sent::Delivered {
+                            signalled_as.insert(its.unique, name);
+                        }
+                    }
+                    Some(_) => all_past = false,
                 }
             }
-            if past {
+            if all_past {
                 last_looks += 1;
+                if last_looks > LEFT_LAST_LOOKS {
+                    break;
+                }
             }
             std::thread::sleep(LEFT_LOOK);
         }
@@ -827,27 +884,30 @@ impl BoardRuntime {
         // written down that runs no more had started. One process, one sentence or none
         // ([`left_as`]).
         let Some(live) = identity::all() else {
-            let said = if asked.is_empty() {
+            let mut ids: Vec<u64> = asked.keys().copied().collect();
+            ids.sort_unstable();
+            let others = vec![if ids.is_empty() {
                 "what its earlier terminals left running could not be read".to_owned()
             } else {
-                let mut ids: Vec<u64> = asked.iter().copied().collect();
-                ids.sort_unstable();
                 format!(
                     "asked to end what its earlier terminals left running, and what became of it could not be read: {}",
-                    ids.iter().filter_map(|id| said.get(id).cloned()).collect::<Vec<_>>().join(", ")
+                    ids.iter().filter_map(|id| signalled_as.get(id).cloned()).collect::<Vec<_>>().join(", ")
                 )
-            };
-            return Some(SeenTo {
-                said: Some(said),
-                ended: Vec::new(),
-            });
+            }];
+            return Some(SeenTo { ended: Vec::new(), others });
         };
         let started_by_them = identity::theirs(&live, &every, Some(identities.me), &|_| false);
+        // How each is said: what still runs, as it is now; what is gone, as it was when the
+        // board last reached it.
+        let mut said: HashMap<u64, String> = HashMap::new();
         for its in live.iter().filter(|its| its.unique != identities.me) {
             let written = of_no_hosts_ending.contains(&its.unique) || of_a_hosts_ending.contains(&its.unique);
             if written || started_by_them.iter().any(|one| one.unique == its.unique) {
-                said.entry(its.unique).or_insert_with(|| said_of(its.pid));
+                said.insert(its.unique, name_of(its));
             }
+        }
+        for (unique, name) in &signalled_as {
+            said.entry(*unique).or_insert_with(|| name.clone());
         }
         let mut ids: Vec<u64> = said.keys().copied().collect();
         ids.sort_unstable();
@@ -856,41 +916,34 @@ impl BoardRuntime {
             let known = Known {
                 of_no_hosts_ending: of_no_hosts_ending.contains(&id),
                 of_a_hosts_ending: of_a_hosts_ending.contains(&id),
-                asked: asked.contains(&id),
+                asked: asked.contains_key(&id),
                 runs: live.iter().any(|its| its.unique == id),
             };
             if let Some(left) = left_as(&known, ends) {
                 by.entry(left).or_default().push(id);
             }
         }
-        // Whose it is, as far as it is known: an earlier terminal of the member's left it, or
-        // something that terminal had started did.
-        const BY: &str = "by an earlier terminal of its, or by something that terminal had started";
-        let parts: Vec<String> = by
+        let names_of = |ids: &[u64]| -> Vec<String> { ids.iter().filter_map(|id| said.get(id).cloned()).collect() };
+        let ended = by.get(&Left::AskedAndGone).map(|ids| names_of(ids)).unwrap_or_default();
+        let others: Vec<String> = by
             .iter()
+            .filter(|(left, _)| **left != Left::AskedAndGone)
             .map(|(left, ids)| {
-                let names = ids.iter().filter_map(|id| said.get(id).cloned()).collect::<Vec<_>>().join(", ");
+                let names = names_of(ids).join(", ");
                 match left {
-                    Left::AskedAndGone => format!("left running {BY}, and asked to end, and it is gone: {names}"),
-                    Left::CouldNotBeEnded => format!("left running {BY}, and it could not be ended: {names}"),
-                    Left::OnlyListed => format!("left running {BY}, and nothing is ended here, only listed: {names}"),
+                    Left::AskedAndGone => unreachable!("said apart"),
+                    Left::CouldNotBeEnded => format!("left running {LEFT_BY}, and it could not be ended: {names}"),
+                    Left::OnlyListed => format!("left running {LEFT_BY}, and nothing is ended here, only listed: {names}"),
                     Left::ByAHostsEnding => format!(
                         "left running by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"
                     ),
                     Left::NotSeen => format!(
-                        "started by something an earlier terminal of its had left, but not seen while that terminal lived, so whose it is is not known, and it is left alone: {names}"
+                        "started by a process seen under an earlier terminal of its, but not seen itself while that terminal lived, so whose it is is not known, and it is left alone: {names}"
                     ),
                 }
             })
             .collect();
-        let ended = by
-            .get(&Left::AskedAndGone)
-            .map(|ids| ids.iter().filter_map(|id| said.get(id).cloned()).collect())
-            .unwrap_or_default();
-        Some(SeenTo {
-            said: (!parts.is_empty()).then(|| parts.join("; ")),
-            ended,
-        })
+        Some(SeenTo { ended, others })
     }
 
     /// Writes down the processes of these members' terminals as the system tells them apart
@@ -1522,7 +1575,7 @@ impl BoardRuntime {
                             .and_then(|slot| slot.live.as_mut())
                             .and_then(|live| {
                                 (!std::mem::replace(&mut live.has_read, true))
-                                    .then(|| std::mem::take(&mut live.ended_at_start))
+                                    .then(|| live.ended_at_start.clone())
                             });
                         match first {
                             Some(ended) => {
@@ -2125,15 +2178,12 @@ impl BoardRuntime {
                 slot.start_error = None;
                 slot.told_unread = false;
                 let mut live = live;
-                if let Some(before) = slot.left_before.take() {
-                    live.left = Some(match live.left.take() {
-                        Some(now) => format!("{before}; {now}"),
-                        None => before,
-                    });
-                }
                 let mut ended = std::mem::take(&mut slot.ended_before);
-                ended.append(&mut live.ended_at_start);
-                live.ended_at_start = ended;
+                if !ended.is_empty() {
+                    ended.append(&mut live.ended_at_start);
+                    live.left = said_line(&ended, &live.others_at_start);
+                    live.ended_at_start = ended;
+                }
                 slot.live = Some(live);
                 drop(slots);
                 self.rt.spawn(Arc::clone(self).watch(member.id, pane));
@@ -2329,8 +2379,9 @@ impl BoardRuntime {
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),
                 turn_began_ms: None,
-                left: seen_to.said,
+                left: said_line(&seen_to.ended, &seen_to.others),
                 ended_at_start: seen_to.ended,
+                others_at_start: seen_to.others,
             },
             pane,
         ))
@@ -2554,7 +2605,6 @@ impl BoardRuntime {
                 slot.note = Some(NEW_CONVERSATION.to_owned());
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
-                slot.left_before = live.left.clone();
                 slot.ended_before = live.ended_at_start.clone();
                 slot.ended_pane = Some(live.pane_id);
                 drop(slots);

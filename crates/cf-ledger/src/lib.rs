@@ -876,11 +876,16 @@ impl Ledger {
     }
 
     /// Writes down one process of a member's terminal as it was seen: once for each identity,
-    /// however often it is seen.
+    /// however often it is seen. A row for a terminal a host has already marked as ended by
+    /// itself is marked so too, in the same statement: a write that was under way while the
+    /// host ended the terminal cannot leave one row of that terminal unmarked.
     pub fn member_process_seen(&self, member_id: i64, seen: &SeenProcess) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "INSERT OR IGNORE INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                     max(?6, coalesce((SELECT max(closed) FROM member_processes
+                                       WHERE member_id = ?1 AND terminal = ?7 AND ?7 != 0), 0)),
+                     ?7)",
             params![
                 member_id,
                 seen.boot,
@@ -1391,6 +1396,33 @@ mod tests {
                 ..member
             })
         );
+    }
+
+    #[test]
+    fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
+        // From the look at the rule (T-80, its owner's list): a write that was under way
+        // while a stop marked the terminal left one row of it unmarked, and the next start
+        // ended that process as left by a terminal no host had dealt with.
+        let store = Ledger::in_memory().unwrap();
+        let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
+        let w1 = store.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap().id;
+        let row = |unique: u64, terminal: u64| SeenProcess {
+            boot: "boot".to_owned(),
+            pid: 100 + u32::try_from(unique).unwrap(),
+            unique,
+            version: 1,
+            closed: Closed::No,
+            terminal,
+        };
+        store.member_process_seen(w1, &row(1, 7)).unwrap();
+        store.member_processes_closed(w1, 7).unwrap();
+        // Written after the mark, for the same terminal: marked; for another: not.
+        store.member_process_seen(w1, &row(2, 7)).unwrap();
+        store.member_process_seen(w1, &row(3, 8)).unwrap();
+        let closed = |unique: u64| store.member_processes(w1).unwrap().into_iter().find(|r| r.unique == unique).unwrap().closed;
+        assert_eq!(closed(1), Closed::ByAHost);
+        assert_eq!(closed(2), Closed::ByAHost);
+        assert_eq!(closed(3), Closed::No);
     }
 
     #[test]
