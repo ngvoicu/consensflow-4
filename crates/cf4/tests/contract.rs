@@ -6025,37 +6025,36 @@ fn a_merge_that_was_written_down_and_never_made_leaves_the_task_to_be_accepted()
 
 #[cfg(unix)]
 #[test]
-fn work_that_the_projects_commit_hook_changes_is_shown_again_before_it_is_merged() {
+fn what_was_shown_lands_and_no_commit_hook_of_the_projects_runs_for_the_boards_commit() {
+    // The board's commit of a worker's changes ran the project's hooks, as `git commit`
+    // does: one that rewrote a file as it was committed made other work than was shown,
+    // and the accept was refused for a second look. The board's commit is made of parts
+    // the board names, and runs no hook (as the commit that lands the work never did):
+    // what was shown is what lands.
     use std::os::unix::fs::PermissionsExt;
     let scene = Scene::new(Door::TypedLine);
+    let ran = scene.o("a-hook-ran");
     let hook = scene.project.join(".git/hooks/pre-commit");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho 'formatted by the hook' >> note.txt\ngit add note.txt\n").unwrap();
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho ran >> {ran}\necho 'formatted by the hook' >> note.txt\ngit add note.txt\n"),
+    )
+    .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo 'as it was reviewed' > note.txt; cf4 task finish 'wrote the note'"]);
     scene.cf4(&["task", "new", "Write a note", "--brief", "Write note.txt.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
 
-    // Accepted as it was shown: the commit in the copy runs the project's hook, which
-    // rewrites the file. That is not what was looked at: it is said, and nothing is merged.
     let shown = scene.cf4(&["task", "diff", "T-1"]);
     assert!(shown.contains("+as it was reviewed") && !shown.contains("formatted by the hook"), "{shown}");
-    let (ok, said, why) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
-    assert!(!ok, "{said}");
-    assert!(why.contains("What accepting T-1 would do is no longer what was shown"), "{why}");
-    assert!(!why.contains("committed") && !why.contains("hook"), "it says more than was compared: {why}");
-    assert!(why.contains("Nothing was merged") && why.contains("cf4 task diff T-1"), "{why}");
-    assert!(!scene.project.join("note.txt").exists());
-    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
-
-    // Looked at again it is as the hook left it, and that is merged.
-    let shown = scene.cf4(&["task", "diff", "T-1"]);
-    assert!(shown.contains("+formatted by the hook"), "{shown}");
     assert!(scene.cf4(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]).contains("T-1 is merged into the project"));
-    assert_eq!(
-        std::fs::read_to_string(scene.project.join("note.txt")).unwrap(),
-        "as it was reviewed\nformatted by the hook\n"
-    );
+    assert_eq!(std::fs::read_to_string(scene.project.join("note.txt")).unwrap(), "as it was reviewed\n");
+    assert!(!std::path::Path::new(&ran).exists(), "the project's commit hook ran for the board's commit");
+
+    // The hook is there, and runs for a commit the person makes.
+    git(&scene.project, &["commit", "-q", "--allow-empty", "-m", "the person's own"]);
+    assert!(std::path::Path::new(&ran).exists());
 }
 
 #[test]

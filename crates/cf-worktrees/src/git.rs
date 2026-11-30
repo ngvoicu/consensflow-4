@@ -680,13 +680,13 @@ pub fn branch_checked_out(dir: &Path) -> Result<Option<String>, WorktreeError> {
     Ok(head_names(dir)?.map(|full| full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned)))
 }
 
-/// The branch `dir`'s HEAD names, as git resolves it, by its full name as git spells
-/// it; `None` when HEAD names a commit and no branch.
+/// The branch `dir` has checked out, as git resolves it, by its full name as git spells
+/// it (`refs/heads/…`); `None` when it has a commit checked out and no branch.
 ///
 /// A branch's name may itself be a symbolic ref to another (`alias` for `main`). Git
 /// follows such a chain by itself, or one step at a call, by its version: it is asked
 /// until the name it gives is no symbolic ref.
-fn head_names(dir: &Path) -> Result<Option<String>, WorktreeError> {
+pub fn head_names(dir: &Path) -> Result<Option<String>, WorktreeError> {
     let Some(mut name) = names(dir, "HEAD")? else {
         return Ok(None);
     };
@@ -1060,6 +1060,9 @@ const FALLBACK_IDENTITY: [&str; 4] = [
     "user.email=consensflow4@local",
 ];
 
+/// A plain `git commit`, as a worker or the person makes one. For the tests: the board
+/// itself makes no commit this way ([`commit_of`]).
+#[cfg(test)]
 pub fn commit_staged(dir: &Path, message: &str) -> Result<(), WorktreeError> {
     if git(dir, &["commit", "-m", message])?.success() {
         return Ok(());
@@ -1551,25 +1554,28 @@ pub fn branch_exists(repo_dir: &Path, branch: &str) -> bool {
 /// though none of the copy's own commits is.
 pub const LANDED: &str = "Cf4-Work: ";
 
-/// Makes the commit that lands a task's work: `tree` as what it holds, on `ours` and on
-/// nothing else, beside the checkout (no file and no branch is touched). Gives its id.
+/// Makes a commit: `tree` as what it holds, on `parent` and on nothing else, beside the
+/// checkout (no file and no branch is touched, and no hook of the project's is run).
+/// Gives its id. Every commit the board makes is made this way, so the board knows the
+/// commit it made and what it stands on, and reads neither back.
 ///
-/// It has one parent. The copy's own commits are not in the project's history: a commit
-/// of the worker's that added something and a later one that took it away would bring it
-/// into that history though no look showed it, since a look shows what the project's files
-/// become. What lands is the tree that was shown, and nothing else of the copy.
-pub fn commit_landing(
+/// The commit that lands a task's work has one parent. The copy's own commits are not in
+/// the project's history: a commit of the worker's that added something and a later one
+/// that took it away would bring it into that history though no look showed it, since a
+/// look shows what the project's files become. What lands is the tree that was shown, and
+/// nothing else of the copy.
+pub fn commit_of(
     repo_dir: &Path,
     tree: &str,
-    ours: &str,
+    parent: &str,
     message: &str,
 ) -> Result<String, WorktreeError> {
-    let made = ["commit-tree", tree, "-p", ours, "-m", message];
+    let made = ["commit-tree", tree, "-p", parent, "-m", message];
     let first = git(repo_dir, &made)?;
     let done = if first.success() {
         first
     } else {
-        // No name set for commits: the same fallback as for a copy's leftover changes.
+        // No name set for commits: the fallback.
         let mut args: Vec<&str> = FALLBACK_IDENTITY.to_vec();
         args.extend(made);
         git(repo_dir, &args)?
@@ -1582,6 +1588,23 @@ pub fn commit_landing(
             stderr: said(&done.stderr),
         })
     }
+}
+
+/// The tree of what `dir`'s index holds now.
+pub fn write_tree(dir: &Path) -> Result<String, WorktreeError> {
+    Ok(run_git_text(dir, &["write-tree"])?.trim().to_owned())
+}
+
+/// Moves a branch, by its full name, from one commit to another: only while it is at
+/// `from`, which git itself sees to. No file and no index is touched.
+pub fn move_branch(dir: &Path, full_name: &str, to: &str, from: &str, why: &str) -> Result<(), WorktreeError> {
+    run_git(dir, &["update-ref", "-m", why, full_name, to, from]).map(|_| ())
+}
+
+/// The same for a checkout that has no branch checked out: what it has checked out is
+/// moved, which is its own and no branch.
+pub fn move_own_head(dir: &Path, to: &str, from: &str, why: &str) -> Result<(), WorktreeError> {
+    run_git(dir, &["update-ref", "--no-deref", "-m", why, "HEAD", to, from]).map(|_| ())
 }
 
 /// The paths under these names that a checkout's own index has an entry for: what is
