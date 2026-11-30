@@ -438,6 +438,18 @@ pub fn started_again_body(task: &str) -> String {
     )
 }
 
+/// Told to an agent with its first read in a terminal that was started while commands its
+/// earlier terminal had left were still running, and were ended (`ended` names each by its
+/// program's name and number). As in ConsensFlow 3, where a terminal is closed with what
+/// it started: the work goes on in the conversation, and a command is run again.
+pub fn ended_at_start_body(ended: &str) -> String {
+    format!(
+        "Your earlier terminal was gone while commands it had started were still running. \
+         They were ended as this terminal started: {ended}. What they would have printed \
+         is gone: run again what you still need."
+    )
+}
+
 /// Said to an agent under a note the person wrote to it.
 pub const FROM_THE_PERSON: &str = "The person you work for wrote this to you. Do what it asks \
 of you now. To tell the person something, run: cf4 say you \"<text>\".";

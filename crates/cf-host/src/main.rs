@@ -46,10 +46,10 @@ async fn main() -> ExitCode {
         env,
         harnesses: cf_harness::all(),
         // What a team member's earlier terminal left running, after a host was killed or
-        // the harness ended by itself, is only listed on its line at its next start, and
-        // nothing is ended, until the owner says how far the ending may go:
-        // `see_to_what_was_left`.
-        leftovers: cf_host::Leftovers::ListOnly,
+        // the harness ended by itself, is ended at its next start if it was written down
+        // while that terminal lived, and the agent is told so with its first read (the
+        // owner's yes of 2026-11-30): `see_to_what_was_left`.
+        leftovers: cf_host::Leftovers::End,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
     // the panes' programs started, before it goes.

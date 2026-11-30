@@ -4775,6 +4775,14 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
     wait(20, "the old command to be ended", || !is_running(command));
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
+    // The agent is told, with its first read, what was ended, so that it runs it again.
+    assert!(
+        scene.out("w1-read.txt").contains(&format!(
+            "They were ended as this terminal started: perl (pid {command}). What they would have printed is gone: run again what you still need."
+        )),
+        "{}",
+        scene.out("w1-read.txt")
+    );
     assert!(is_running(stranger), "the stranger was ended");
     // In the same conversation: started on a name, and taken up on that same name.
     let started = std::fs::read_to_string(scene.root.join("w1.steps.conversations")).unwrap();
@@ -4985,8 +4993,7 @@ fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_t
     // and starts again: the server and w2's job are ended, as what was seen under w1's
     // terminal, and named. The person's job was seen by nobody: it is named, and left.
     // Nothing tells a job a server runs for somebody else from a command of the team
-    // member's own: how far the ending goes is the owner's to decide, and the host
-    // program only lists until then.
+    // member's own. That width is the owner's yes of 2026-11-30.
     let scene = Scene::apart();
     let out = scene.out.clone();
     let _ends = EndsItsOwn {
@@ -5183,7 +5190,7 @@ fn a_job_a_server_runs_in_a_team_members_terminal_session_is_that_terminals_and_
     // folder and is in that session too: it is written down as w1's, as everything in
     // the terminal's session is (ConsensFlow 3's close ends it as well). The host is
     // killed: at Resume the server and the person's job are both ended at w1's start, and
-    // named. This is the width the owner decides; the host program only lists until then.
+    // named. That width is the owner's yes of 2026-11-30.
     use cf_process::identity::{folder_of, of, Folder};
     let mut scene = Scene::apart();
     let out = scene.out.clone();
@@ -5537,8 +5544,7 @@ fn after_a_killed_host_a_server_a_team_member_started_is_ended_with_the_jobs_it_
     // work. What w1's terminal started, and what that started while it lived, was written
     // down as w1's, wherever it works: at Resume the server and w2's job are ended at w1's
     // start, and named on w1's line. As ConsensFlow 3's close: what a terminal started is
-    // the terminal's. This is the width the owner decides; the host program only lists
-    // until then.
+    // the terminal's. That width is the owner's yes of 2026-11-30.
     let mut scene = Scene::apart();
     let out = scene.out.clone();
     let _ends = EndsItsOwn {
@@ -6014,6 +6020,8 @@ fn a_project_opens_paused_and_one_resume_brings_its_seats_back() {
     wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
+    // Nothing of its earlier terminal was ended, and nothing of that is said to it.
+    assert!(!scene.out("w1-read.txt").contains("were ended as this terminal started"), "{}", scene.out("w1-read.txt"));
     let w2 = seat_shown(&scene, "w2");
     assert!(!w2.running && w2.stopped, "{w2:?}");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));

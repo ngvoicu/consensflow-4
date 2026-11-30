@@ -75,10 +75,9 @@ pub struct BoardConfig {
 pub enum Leftovers {
     /// What was written down for a terminal of the seat's while it lived, and that no host
     /// ended itself, is ended. What else was found is left alone and said.
-    End,
-    /// Nothing is ended. What was found is said on the seat's line. What the host program
-    /// does until the owner says otherwise.
     #[default]
+    End,
+    /// Nothing is ended. What was found is said on the seat's line.
     ListOnly,
 }
 
@@ -136,6 +135,9 @@ struct LivePane {
     /// What was done, as this terminal was started, about what the seat's terminals before
     /// it left running; said on the seat's line while this one runs.
     left: Option<String>,
+    /// What of that was ended, each by its program's name and number: told to the agent
+    /// with its first read in this terminal.
+    ended_at_start: Vec<String>,
 }
 
 /// How often, and how long apart, a reply that was not there as a turn ended is looked for
@@ -220,6 +222,15 @@ const LEFT_LAST_LOOKS: u32 = 20;
 /// How many rows of a seat's terminals' processes there may be before those that name
 /// nothing any more are forgotten.
 const FORGET_OVER: usize = 256;
+
+/// What was done, as a terminal is started, about what the seat's earlier terminals left.
+#[derive(Debug, Default)]
+struct SeenTo {
+    /// Said on the seat's line, for the person.
+    said: Option<String>,
+    /// What was ended, each by its program's name and number: for the agent.
+    ended: Vec<String>,
+}
 
 /// What is known of one process a seat's earlier terminals left, once everything that is
 /// done about it has been done.
@@ -746,9 +757,10 @@ impl BoardRuntime {
     ///   is there after that is said.
     /// - **Never** while a terminal of the seat's runs, and never the host.
     ///
-    /// The seat is started whatever comes of this: one difference from the owner's words,
-    /// which is his to decide.
-    fn see_to_what_was_left(&self, seat_id: i64) -> Option<String> {
+    /// The seat is started whatever comes of this, and its line says what was done (the
+    /// owner's yes of 2026-11-30, as ConsensFlow 3); what was ended is told to the agent
+    /// with its first read, so that it runs again what it still needs.
+    fn see_to_what_was_left(&self, seat_id: i64) -> Option<SeenTo> {
         use cf_ledger::Closed;
         use cf_process::identity::{self, Identity, Seen, Sent};
         let identities = self.identities.as_ref()?;
@@ -811,7 +823,7 @@ impl BoardRuntime {
         // written down that runs no more had started. One process, one sentence or none
         // ([`left_as`]).
         let Some(live) = identity::all() else {
-            return Some(if asked.is_empty() {
+            let said = if asked.is_empty() {
                 "what its earlier terminals left running could not be read".to_owned()
             } else {
                 let mut ids: Vec<u64> = asked.iter().copied().collect();
@@ -820,6 +832,10 @@ impl BoardRuntime {
                     "asked to end what its earlier terminals left running, and what became of it could not be read: {}",
                     ids.iter().filter_map(|id| said.get(id).cloned()).collect::<Vec<_>>().join(", ")
                 )
+            };
+            return Some(SeenTo {
+                said: Some(said),
+                ended: Vec::new(),
             });
         };
         let started_by_them = identity::theirs(&live, &every, Some(identities.me), &|_| false);
@@ -863,7 +879,14 @@ impl BoardRuntime {
                 }
             })
             .collect();
-        (!parts.is_empty()).then(|| parts.join("; "))
+        let ended = by
+            .get(&Left::Ended)
+            .map(|ids| ids.iter().filter_map(|id| said.get(id).cloned()).collect())
+            .unwrap_or_default();
+        Some(SeenTo {
+            said: (!parts.is_empty()).then(|| parts.join("; ")),
+            ended,
+        })
     }
 
     /// Writes down the processes of these seats' terminals as the system tells them apart
@@ -1485,17 +1508,28 @@ impl BoardRuntime {
                 // A pane that was not there when its seat's task was read is told the task
                 // as it stands, once, beside what it reads now: a harness started again
                 // remembers nothing of it.
+                // And what was ended of what its terminal before this one left, so that it
+                // runs again what it still needs.
                 let standing = match caller {
                     Caller::Seat(seat) => {
-                        let new_here = self
+                        let first = self
                             .slots()
                             .get_mut(&seat.id)
                             .and_then(|slot| slot.live.as_mut())
-                            .is_some_and(|live| !std::mem::replace(&mut live.has_read, true));
-                        if new_here {
-                            board.standing_task(seat, &read)?
-                        } else {
-                            None
+                            .and_then(|live| {
+                                (!std::mem::replace(&mut live.has_read, true))
+                                    .then(|| std::mem::take(&mut live.ended_at_start))
+                            });
+                        match first {
+                            Some(ended) => {
+                                let task = board.standing_task(seat, &read)?;
+                                let ended = (!ended.is_empty()).then(|| text::ended_at_start_body(&ended.join(", ")));
+                                match (task, ended) {
+                                    (Some(task), Some(ended)) => Some(format!("{task}\n\n{ended}")),
+                                    (task, ended) => task.or(ended),
+                                }
+                            }
+                            None => None,
                         }
                     }
                     Caller::Person => None,
@@ -2216,7 +2250,7 @@ impl BoardRuntime {
         // who asks whose a caller is gets an answer while it is half done.
         // What the seat's earlier terminals left running is seen to first: see
         // [`BoardRuntime::see_to_what_was_left`]. The seat is started whatever comes of it.
-        let left = self.see_to_what_was_left(seat.id);
+        let seen_to = self.see_to_what_was_left(seat.id).unwrap_or_default();
         // What was written down of the seat's earlier terminals is forgotten when nothing
         // of theirs is running; while something is, it stays, and this terminal's is added.
         if self.running_of(seat.id).is_some_and(|running| running.is_empty()) {
@@ -2288,7 +2322,8 @@ impl BoardRuntime {
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),
                 turn_began_ms: None,
-                left,
+                left: seen_to.said,
+                ended_at_start: seen_to.ended,
             },
             pane,
         ))
