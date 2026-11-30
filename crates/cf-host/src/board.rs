@@ -251,7 +251,7 @@ struct Known {
 /// sentences are said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Left {
-    Ended,
+    AskedAndGone,
     CouldNotBeEnded,
     OnlyListed,
     ByAHostsEnding,
@@ -261,14 +261,15 @@ enum Left {
 /// The one sentence a process is said in, or none. `ends` is whether this host ends at all
 /// (one that only lists asks nothing).
 ///
-/// - "It was ended" only of one the board asked to end that runs no more. One that ended
-///   by itself before it was asked is not spoken of.
+/// - "Asked to end, and it is gone" only of one the board asked to end that runs no more:
+///   whether the asking ended it or it finished by itself just then is not known, and not
+///   said. One that ended by itself before it was asked is not spoken of.
 /// - Only what was written down for a terminal no host has dealt with is ever asked. What
 ///   was written down for a terminal a host ended itself, and what was never written down,
 ///   is left alone: said while it runs, and not once it is gone.
 fn left_as(known: &Known, ends: bool) -> Option<Left> {
     if !known.runs {
-        return (known.asked && known.of_no_hosts_ending).then_some(Left::Ended);
+        return (known.asked && known.of_no_hosts_ending).then_some(Left::AskedAndGone);
     }
     Some(if known.of_no_hosts_ending {
         if ends {
@@ -380,6 +381,9 @@ struct MemberSlot {
     /// What the terminal that could not take its conversation up had to say of what the
     /// terminals before it left running: said by the terminal that is started in its place.
     left_before: Option<String>,
+    /// And what of that was asked to end and is gone, which its agent had not been told:
+    /// told to the agent of the terminal started in its place.
+    ended_before: Vec<String>,
 }
 
 pub struct BoardRuntime {
@@ -867,7 +871,7 @@ impl BoardRuntime {
             .map(|(left, ids)| {
                 let names = ids.iter().filter_map(|id| said.get(id).cloned()).collect::<Vec<_>>().join(", ");
                 match left {
-                    Left::Ended => format!("left running {BY}, and it was ended: {names}"),
+                    Left::AskedAndGone => format!("left running {BY}, and asked to end, and it is gone: {names}"),
                     Left::CouldNotBeEnded => format!("left running {BY}, and it could not be ended: {names}"),
                     Left::OnlyListed => format!("left running {BY}, and nothing is ended here, only listed: {names}"),
                     Left::ByAHostsEnding => format!(
@@ -880,7 +884,7 @@ impl BoardRuntime {
             })
             .collect();
         let ended = by
-            .get(&Left::Ended)
+            .get(&Left::AskedAndGone)
             .map(|ids| ids.iter().filter_map(|id| said.get(id).cloned()).collect())
             .unwrap_or_default();
         Some(SeenTo {
@@ -2127,6 +2131,9 @@ impl BoardRuntime {
                         None => before,
                     });
                 }
+                let mut ended = std::mem::take(&mut slot.ended_before);
+                ended.append(&mut live.ended_at_start);
+                live.ended_at_start = ended;
                 slot.live = Some(live);
                 drop(slots);
                 self.rt.spawn(Arc::clone(self).watch(member.id, pane));
@@ -2548,6 +2555,7 @@ impl BoardRuntime {
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
                 slot.left_before = live.left.clone();
+                slot.ended_before = live.ended_at_start.clone();
                 slot.ended_pane = Some(live.pane_id);
                 drop(slots);
                 self.wake.notify_one();
@@ -2806,9 +2814,9 @@ mod tests {
     }
 
     #[test]
-    fn it_was_ended_is_said_only_of_what_was_asked_and_is_gone() {
-        // Asked, and gone: ended. Whether or not it was still there a look earlier.
-        assert_eq!(left_as(&known(true, false, true, false), true), Some(Left::Ended));
+    fn asked_to_end_and_gone_is_said_only_of_what_was_asked_and_is_gone() {
+        // Asked, and gone. Whether or not it was still there a look earlier.
+        assert_eq!(left_as(&known(true, false, true, false), true), Some(Left::AskedAndGone));
         // Gone before it was asked: it ended by itself, and nothing is said.
         assert_eq!(left_as(&known(true, false, false, false), true), None);
         // Asked, and there still.

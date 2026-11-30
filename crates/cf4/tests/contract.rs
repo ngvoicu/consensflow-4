@@ -2580,7 +2580,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     // A host that ends what was left: the worker's old command is gone by the end.
     if !only_lists {
         assert_eq!(still, 0, "{id}: its old command was still running at the end; its line: {said}");
-        assert!(left == 0 || said.contains("it was ended"), "{id}: {said}");
+        assert!(left == 0 || said.contains("asked to end, and it is gone"), "{id}: {said}");
     }
 }
 
@@ -4778,7 +4778,7 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
     // The agent is told, with its first read, what was ended, so that it runs it again.
     assert!(
         scene.out("w1-read.txt").contains(&format!(
-            "They were ended as this terminal started: perl (pid {command}). What they would have printed is gone: run again what you still need."
+            "They were asked to end as this terminal started, and are gone: perl (pid {command}). Look at what they had finished, and run again what you still need."
         )),
         "{}",
         scene.out("w1-read.txt")
@@ -4797,7 +4797,7 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert_eq!(
         said,
-        format!("left running by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {command})")
+        format!("left running by an earlier terminal of its, or by something that terminal had started, and asked to end, and it is gone: perl (pid {command})")
     );
     assert!(!said.contains(&format!("(pid {stranger})")) && !said.contains("a-stranger"), "{said}");
     assert!(scene.cf4(&["board"]).contains(&format!("(pid {command})")));
@@ -4900,7 +4900,7 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
         assert_eq!(
             member_shown(&scene, name).note.unwrap_or_default(),
             format!(
-                "left running by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {})",
+                "left running by an earlier terminal of its, or by something that terminal had started, and asked to end, and it is gone: perl (pid {})",
                 command(name)
             ),
             "{name}"
@@ -4977,7 +4977,7 @@ fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothin
     assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and not written down for w1");
     assert_eq!(
         said,
-        format!("left running by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {mine})")
+        format!("left running by an earlier terminal of its, or by something that terminal had started, and asked to end, and it is gone: perl (pid {mine})")
     );
     assert!(member_shown(&scene, "w2").running && member_shown(&scene, "chief").running);
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
@@ -5046,7 +5046,7 @@ fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_t
         assert!(!is_running(pid), "pid {pid} runs on: {said}");
     }
     assert!(is_running(for_the_person), "the person's job, which nobody saw start, was ended: {said}");
-    let ended = said.split("; ").find(|part| part.contains("and it was ended")).unwrap_or_default();
+    let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     for pid in [server_pid, for_w2] {
         assert!(ended.contains(&format!("(pid {pid})")), "{said}");
     }
@@ -5116,7 +5116,7 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     assert!(is_running(command), "what nobody saw start was ended");
     assert!(!is_written_down_as(&scene, "w1", command), "something was written down at a start");
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
-    let ended = said.split("; ").find(|part| part.contains("and it was ended")).unwrap_or_default();
+    let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     assert!(ended.contains(&format!("(pid {shell})")) && !ended.contains(&format!("(pid {command})")), "{said}");
     let not_seen = said.split("; ").find(|part| part.contains("not seen while that terminal lived")).unwrap_or_default();
     assert!(not_seen.contains(&format!("(pid {command})")) && not_seen.contains("left alone"), "{said}");
@@ -5242,7 +5242,7 @@ sleep 90;
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(of(job.pid).is_none() && of(server.pid).is_none(), "{said}");
-    let ended = said.split("; ").find(|part| part.contains("and it was ended")).unwrap_or_default();
+    let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     assert!(ended.contains(&format!("(pid {})", server.pid)) && ended.contains(&format!("(pid {})", job.pid)), "{said}");
 }
 
@@ -5301,7 +5301,7 @@ while (1) { sleep 90; }
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(of(a.pid).is_none() && of(b.pid).is_none(), "{said}");
-    let ended = said.split("; ").find(|part| part.contains("and it was ended")).unwrap_or_default();
+    let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     assert!(ended.contains(&format!("(pid {})", a.pid)) && ended.contains(&format!("(pid {})", b.pid)), "{said}");
 }
 
@@ -5386,6 +5386,87 @@ fn what_a_terminal_left_starts_after_it_is_gone_is_written_down_for_nobody() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn a_leftover_that_finishes_by_itself_when_asked_is_not_said_to_have_been_ended() {
+    // From the look at the rule as it now is (T-80): a job that does not end when asked,
+    // and finishes its work a moment later, was said on the line to have been ended, and
+    // the agent was told what it would have printed is gone. The board asked it to end,
+    // and it is gone: that, and no more, is said.
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let (at, result) = (out.join("job.pid"), out.join("job.result"));
+    let _ends = EndsItsOwn { files: vec![at.clone()], mark: out.to_string_lossy().into_owned() };
+    let read = scene.o("w1-read.txt");
+    scene.member(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; perl -MPOSIX -e 'POSIX::setsid(); open(F, \">\", $ARGV[0]); print F $$; close F; \
+                 our $asked = 0; $SIG{{TERM}} = sub {{ $asked = 1 }}; until ($asked) {{ select(undef, undef, undef, 0.05) }} \
+                 select(undef, undef, undef, 0.3); open(R, \">\", $ARGV[1]); print R \"done\"; close R; exit 0' {} {}",
+                at.display(),
+                result.display()
+            ),
+            &format!("cf4 inbox > {read}; cf4 task finish 'went on'"),
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(10, "the job to run", || number_in(&at).is_some());
+    let job = number_in(&at).unwrap();
+    wait(10, "the job to be written down as w1's", || is_written_down_as(&scene, "w1", job));
+
+    scene.kill_host();
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    // It finished its work, by itself.
+    assert_eq!(std::fs::read_to_string(&result).unwrap_or_default(), "done");
+    let said = member_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!said.contains("it was ended"), "{said}");
+    assert!(said.contains(&format!("asked to end, and it is gone: perl (pid {job})")), "{said}");
+    let told = scene.out("w1-read.txt");
+    assert!(told.contains(&format!("They were asked to end as this terminal started, and are gone: perl (pid {job}).")), "{told}");
+    assert!(!told.contains("What they would have printed is gone"), "{told}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() {
+    // From the look at the rule as it now is (T-80): the terminal started to take the
+    // conversation up ends at once, the member is started once more on a new conversation,
+    // and the line still said what was asked to end, but the agent was told nothing of it.
+    let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let out = scene.out.clone();
+    let left = out.join("left.pid");
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: out.to_string_lossy().into_owned() };
+    let read = scene.o("w1-read.txt");
+    scene.member(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&left.to_string_lossy())),
+            &format!("cf4 inbox > {read}; cf4 task finish 'went on'"),
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(10, "the command to run", || number_in(&left).is_some());
+    let command = number_in(&left).unwrap();
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+
+    scene.kill_host();
+    scene.open_again(&harness);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(!is_running(command));
+    let said = member_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(said.contains("could not be taken up") && said.contains(&format!("(pid {command})")), "{said}");
+    let told = scene.out("w1-read.txt");
+    assert!(told.contains(&format!("They were asked to end as this terminal started, and are gone: perl (pid {command}).")), "{told}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn a_server_one_member_started_does_not_get_another_members_job_ended() {
     // From the first look at the ending (T-57): a build server that a member's command
     // started lives on in a folder of its own, and runs the next caller's job in the
@@ -5463,7 +5544,7 @@ fn a_server_one_member_started_does_not_get_another_members_job_ended() {
     // And nothing of w2's job is on w1's line: not its number, not its command line.
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!said.contains(&format!("(pid {job})")) && !said.contains("sleep 600"), "{said}");
-    assert!(!said.contains("it was ended"), "{said}");
+    assert!(!said.contains("asked to end, and it is gone"), "{said}");
 }
 
 #[cfg(target_os = "macos")]
@@ -5501,7 +5582,7 @@ fn what_ends_by_itself_while_it_is_looked_for_is_not_said_to_be_left_running() {
     wait(20, "the loop to be ended", || !is_running(command));
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
-    assert!(said.contains("it was ended") && said.contains(&format!("(pid {command})")), "{said}");
+    assert!(said.contains("asked to end, and it is gone") && said.contains(&format!("(pid {command})")), "{said}");
     assert!(!said.contains("outside the project's folder") && !said.contains("could not be told"), "{said}");
 }
 
@@ -5586,7 +5667,7 @@ fn after_a_killed_host_a_server_a_team_member_started_is_ended_with_the_jobs_it_
     scene.wait_task("T-2", TaskState::Done);
     assert!(!is_running(job) && !is_running(server_pid));
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
-    let ended = said.split("; ").find(|part| part.contains("and it was ended")).unwrap_or_default();
+    let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     assert!(ended.contains(&format!("(pid {server_pid})")) && ended.contains(&format!("(pid {job})")), "{said}");
     // w2's own line says nothing of it: the job was never written down as w2's.
     assert!(!member_shown(&scene, "w2").note.unwrap_or_default().contains(&format!("(pid {job})")));
@@ -5652,7 +5733,7 @@ fn after_a_harness_that_ended_by_itself_its_command_is_ended_at_the_members_next
     scene.wait_task("T-1", TaskState::Done);
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!is_running(command), "the old command runs on: {said}");
-    assert!(said.contains("and it was ended") && said.contains(&format!("(pid {command})")), "{said}");
+    assert!(said.contains("and asked to end, and it is gone") && said.contains(&format!("(pid {command})")), "{said}");
 }
 
 #[cfg(target_os = "macos")]
@@ -5758,7 +5839,7 @@ fn a_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_d
     assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
     assert!(!is_running(command), "the command of a terminal that ended by itself runs on: {said}");
     assert!(
-        said.contains("by an earlier terminal of its") && said.contains("and it was ended") && said.contains(&format!("(pid {command})")),
+        said.contains("by an earlier terminal of its") && said.contains("and asked to end, and it is gone") && said.contains(&format!("(pid {command})")),
         "{said}"
     );
 }
@@ -5789,7 +5870,7 @@ fn an_orderly_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
     assert!(!is_running(command), "the command of a terminal that ended by itself runs on: {said}");
-    assert!(said.contains("by an earlier terminal of its") && said.contains("and it was ended"), "{said}");
+    assert!(said.contains("by an earlier terminal of its") && said.contains("and asked to end, and it is gone"), "{said}");
 }
 
 // ---- The fifth look at the ending (T-65): rows per terminal. Its probe, which passed. ----
@@ -6021,7 +6102,7 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
     // Nothing of its earlier terminal was ended, and nothing of that is said to it.
-    assert!(!scene.out("w1-read.txt").contains("were ended as this terminal started"), "{}", scene.out("w1-read.txt"));
+    assert!(!scene.out("w1-read.txt").contains("asked to end as this terminal started"), "{}", scene.out("w1-read.txt"));
     let w2 = member_shown(&scene, "w2");
     assert!(!w2.running && w2.stopped, "{w2:?}");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
