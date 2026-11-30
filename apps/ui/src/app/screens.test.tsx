@@ -299,6 +299,8 @@ describe("what a task changed", () => {
     // And when nothing else is changed.
     const bare = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: [], withheld: false }} />);
     expect(texts(bare, ".changes-note")).toEqual([note]);
+    // Which is not "nothing is changed": something was just said of the copy.
+    expect(texts(bare, ".drawer-hint")).toEqual(["Nothing in the copy would go into the project yet."]);
   });
 
   it("says so when nothing is changed yet", () => {

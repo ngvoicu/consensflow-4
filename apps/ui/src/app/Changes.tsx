@@ -90,7 +90,10 @@ export function ChangesOf({ diff }: { diff: WorktreeDiff }) {
     return (
       <>
         {notes}
-        <p className="drawer-hint">Nothing is changed in the copy yet.</p>
+        {/* With something said of the copy (a lent file changed there, say), not "nothing". */}
+        <p className="drawer-hint">
+          {diff.notes.length === 0 ? "Nothing is changed in the copy yet." : "Nothing in the copy would go into the project yet."}
+        </p>
       </>
     );
   }

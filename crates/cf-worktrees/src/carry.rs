@@ -471,6 +471,12 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), WorktreeError> {
     let meta = fs::symlink_metadata(src)?;
     if meta.is_file() {
         fs::copy(src, dst)?;
+        // With the time it was last written to, where the copying did not keep it: a look
+        // takes a lent file of the same length and time as untouched, and reads the rest.
+        // Where it cannot be set, the file is only read once more than it had to be.
+        if let (Ok(when), Ok(copied)) = (meta.modified(), fs::File::options().write(true).open(dst)) {
+            let _ = copied.set_modified(when);
+        }
         return Ok(());
     }
     if meta.is_dir() {

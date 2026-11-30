@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -1484,24 +1485,194 @@ pub fn commit_landing(
     }
 }
 
-/// Whether `work` (a copy's last commit) is in what `branch` holds now: as one of its own
-/// commits, or because merging it into the branch would change nothing there.
+/// How many of a branch's own commits are tried, beside those whose message names the
+/// work, to find one that is what merging the work made.
+const HELD_BY_AT_MOST: usize = 60;
+
+/// Whether a branch of the project's holds some work, and when it does not, why not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    /// It does: see [`held_by`].
+    Yes,
+    /// Merging the work there now would change something, or conflict.
+    WouldChange,
+    /// Merging the work there now would change nothing, and yet no commit of the branch's
+    /// is what merging it made: nothing says that the branch ever took it in.
+    NoCommitTookIt,
+    /// Git could not be asked.
+    NotTold,
+}
+
+/// Whether merging `work` into `branch` now would change nothing at all there. What a
+/// look of the work would show is nothing, then. It is **not** by itself that the branch
+/// holds the work: a merge the project has set to keep its own side (`merge=union`, a
+/// driver) changes nothing and takes nothing in.
+fn merging_changes_nothing(repo_dir: &Path, ours: &str, work: &str) -> Option<bool> {
+    match (merge_tree_dry_run(repo_dir, ours, work), tree_of(repo_dir, ours)) {
+        (Ok(MergeDryRun::Clean { tree_oid }), Ok(now)) => Some(tree_oid == now),
+        (Ok(MergeDryRun::Conflict { .. }), Ok(_)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `branch` holds `work` (a copy's or a branch's last commit): what a copy or a
+/// branch may be removed for. Either the work is one of the branch's own commits; or
+/// **both** of these:
 ///
-/// Not by a landing commit that names it ([`LANDED`] is for whoever reads the history):
-/// that says the work landed once. A landing that was taken back since leaves the work out
-/// of the project, and a copy removed for it would take the only copy of the work along.
-/// What cannot be merged without a conflict is not known to be in the project.
-pub fn in_the_project(repo_dir: &Path, branch: &str, work: &str) -> bool {
+/// - merging it into the branch now would change nothing there (a look of it shows nothing
+///   to come); **and**
+/// - a commit of the branch's own line, made since `since`, **is what merging the work
+///   into its parent makes**, and is not as its parent was. Such a commit is what an
+///   accept lands; so is one the person made of the same merge (a landing they reworded;
+///   the work's commits picked one after the other).
+///
+/// (Work that is at its end as the commit it began from holds nothing, and is held.)
+///
+/// Neither is enough alone:
+///
+/// - That merging now changes nothing: with a merge setting that keeps the project's
+///   side, that is so of work the project never took in, and a branch deleted for it was
+///   the last to hold a worker's commit (T-62).
+/// - That a commit once took it in: the person may have taken it back since (a revert),
+///   and a look then shows the work as still to come (T-60).
+/// - Nor that a commit's message names the work ([`LANDED`]): anyone may write that
+///   line. A commit that carries it is only tried first.
+///
+/// The first is asked first, and the commits are looked through only when it holds: for
+/// work the project does not hold, one merge is tried and no more.
+pub fn held_by(repo_dir: &Path, since: &str, branch: &str, work: &str) -> Holds {
     if is_ancestor(repo_dir, work, branch) {
-        return true;
+        return Holds::Yes;
     }
     let (Ok(ours), Ok(work)) = (rev_parse_ref(repo_dir, branch), rev_parse_ref(repo_dir, work)) else {
-        return false;
+        return Holds::NotTold;
     };
-    match (merge_tree_dry_run(repo_dir, &ours, &work), tree_of(repo_dir, &ours)) {
-        (Ok(MergeDryRun::Clean { tree_oid }), Ok(now)) => tree_oid == now,
-        _ => false,
+    match merging_changes_nothing(repo_dir, &ours, &work) {
+        Some(true) => {}
+        Some(false) => return Holds::WouldChange,
+        None => return Holds::NotTold,
     }
+    // Work that is, at its end, as the commit it began from: there is nothing in it to
+    // take in, whatever a merge is set to do. (What its own commits held on the way never
+    // reaches the project: an accepted task lands as what it is at its end.)
+    if let Ok(common) = merge_base(repo_dir, &ours, &work) {
+        if let (Ok(at_its_end), Ok(as_it_began)) = (tree_of(repo_dir, &work), tree_of(repo_dir, &common)) {
+            if at_its_end == as_it_began {
+                return Holds::Yes;
+            }
+        }
+    }
+    // The branch's own line since the copy began; when the branch was put back to before
+    // that, since where the two last had a commit in common.
+    let since = if is_ancestor(repo_dir, since, &ours) {
+        since.to_owned()
+    } else {
+        match merge_base(repo_dir, &ours, &work) {
+            Ok(common) => common,
+            Err(_) => return Holds::NoCommitTookIt,
+        }
+    };
+    let range = format!("{since}..{ours}");
+    let named = format!("^{LANDED}{work}$");
+    let listed = |more: &[&str]| -> Vec<String> {
+        let mut args = vec!["rev-list", "--first-parent"];
+        args.extend(more.iter().copied());
+        args.push(&range);
+        run_git_text(repo_dir, &args)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.trim().to_owned())
+            .filter(|line| !line.is_empty())
+            .collect()
+    };
+    let count = format!("--max-count={HELD_BY_AT_MOST}");
+    let mut tried: Vec<String> = Vec::new();
+    let named_first = listed(&["--max-count=8", "--grep", &named]);
+    for commit in named_first.into_iter().chain(listed(&[&count])) {
+        if tried.contains(&commit) {
+            continue;
+        }
+        tried.push(commit.clone());
+        let (Ok(holds), Ok(parent)) = (tree_of(repo_dir, &commit), rev_parse_ref(repo_dir, &format!("{commit}^")))
+        else {
+            continue;
+        };
+        // A commit that is as its parent was took nothing in, of anyone's.
+        if tree_of(repo_dir, &parent).is_ok_and(|before| before == holds) {
+            continue;
+        }
+        if matches!(
+            merge_tree_dry_run(repo_dir, &parent, &work),
+            Ok(MergeDryRun::Clean { tree_oid }) if tree_oid == holds
+        ) {
+            return Holds::Yes;
+        }
+    }
+    Holds::NoCommitTookIt
+}
+
+/// As [`git`], for a command that reads its input to the end: given these bytes, and then
+/// the end of its input.
+fn git_given(dir: &Path, args: &[&str], input: &[u8]) -> std::io::Result<Finished> {
+    Program::new("git")
+        .args(args.iter().copied())
+        .cwd(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output_given(input)
+}
+
+/// The id git gives these bytes as a blob, as they are: none of its filters is run (it
+/// is told no path), and nothing is written anywhere.
+pub fn blob_id_of(dir: &Path, bytes: &[u8]) -> Option<String> {
+    let out = git_given(dir, &["hash-object", "--stdin"], bytes).ok()?;
+    let id = said(&out.stdout);
+    (out.success() && !id.is_empty()).then_some(id)
+}
+
+/// How much is asked of git at once when blobs are read: a blob larger than this is read
+/// by itself.
+const BLOBS_READ_AT_ONCE: u64 = 32 * 1024 * 1024;
+
+/// What each of these blobs holds, as git stores it: `(id, size)` in, the bytes by id
+/// out. One git for many of them. A blob git does not answer for is not in the answer.
+pub fn blobs_read(dir: &Path, blobs: &[(String, u64)]) -> HashMap<String, Vec<u8>> {
+    let mut read: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut rest = blobs;
+    while !rest.is_empty() {
+        // As many as stay under the limit; one at least.
+        let (mut some, mut size) = (0, 0u64);
+        while some < rest.len() && (some == 0 || size + rest[some].1 <= BLOBS_READ_AT_ONCE) {
+            size += rest[some].1;
+            some += 1;
+        }
+        let (now, later) = rest.split_at(some);
+        rest = later;
+        let asked: String = now.iter().map(|(id, _)| format!("{id}\n")).collect();
+        let Ok(out) = git_given(dir, &["cat-file", "--batch"], asked.as_bytes()) else {
+            continue;
+        };
+        // For each: "<id> <kind> <size>\n", its bytes, and a line end; or "<id> missing\n".
+        let mut left = out.stdout.as_slice();
+        while let Some(end) = left.iter().position(|&byte| byte == b'\n') {
+            let head = String::from_utf8_lossy(&left[..end]).into_owned();
+            left = &left[end + 1..];
+            let mut words = head.split_whitespace();
+            let (Some(id), Some(kind), Some(size)) = (words.next(), words.next(), words.next()) else {
+                continue;
+            };
+            let Ok(size) = size.parse::<usize>() else {
+                break;
+            };
+            if left.len() < size {
+                break;
+            }
+            if kind == "blob" {
+                read.insert(id.to_owned(), left[..size].to_vec());
+            }
+            left = left.get(size + 1..).unwrap_or_default();
+        }
+    }
+    read
 }
 
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the

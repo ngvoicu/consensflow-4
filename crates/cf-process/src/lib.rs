@@ -117,6 +117,46 @@ impl Program {
         ))
     }
 
+    /// As [`Program::output`], for a program that reads its input to the end: it is given
+    /// these bytes and then the end of its input, so it is never left waiting for more.
+    /// They are written beside the reading of what it writes: neither waits on the other.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the single place a process is started"
+    )]
+    pub fn output_given(&self, input: &[u8]) -> std::io::Result<Finished> {
+        use std::io::Write;
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        let mut child = while_starting(|| command.spawn())?;
+        let to_it = child.stdin.take();
+        let out = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // A program that ends before it has read everything closes its end: that
+                // is its answer, not a failure here. Dropped, the input is at its end.
+                if let Some(mut to_it) = to_it {
+                    let _ = to_it.write_all(input);
+                }
+            });
+            child.wait_with_output()
+        })?;
+        Ok(Finished {
+            code: out.status.code(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
     /// one still running then is ended, and `None` is returned. What it wrote is not kept.
     #[allow(

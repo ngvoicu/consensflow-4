@@ -42,8 +42,12 @@ pub struct Look {
     /// Lent files that are not as the project has them now: left out of the work, as
     /// every lent file is, and said so.
     pub lent_changed: Vec<String>,
-    /// Lent files that could not be looked at, to be compared with the work.
-    pub lent_not_looked_at: Vec<String>,
+    /// How many lent files, written to since they were lent and of the same length still,
+    /// were not read at this look to see whether what they hold changed.
+    pub lent_not_read_for_changes: usize,
+    /// Lent files that were to be compared with the work and could not be read, and lent
+    /// folders that could not be listed: no merge was run, and none of the work is drawn.
+    pub lent_not_read: Vec<String>,
 }
 
 /// What is lent in a copy, now: the one answer that staging, the look, the accept and the
@@ -81,11 +85,17 @@ struct LentFile {
     /// How long it is: a file's bytes, or the text a link holds.
     len: u64,
     link: bool,
+    /// Who may read, write and run it: the bits that lending hands over as they are.
+    mode: u32,
+    /// When it was last written to, as the system tells it: lending hands that over too.
+    modified: Option<std::time::SystemTime>,
     /// In the copy's folder; else in the project's.
     in_copy: bool,
     /// What it holds, in short: read once, the first time it is compared with something
     /// it could be. `None` inside when it could not be read.
     print: std::cell::OnceCell<Option<Print>>,
+    /// It was to be read, to be compared with something, and could not be.
+    not_read: std::cell::Cell<bool>,
 }
 
 /// What a lent file holds, in short: enough to say that some other bytes are not its, with
@@ -119,13 +129,18 @@ fn with_line_ends_shortened(bytes: &[u8]) -> Vec<u8> {
 }
 
 impl LentFile {
-    /// What it holds: a file's bytes, or the text of a link.
+    /// What it holds: a file's bytes, or the text of a link. A reading that fails is
+    /// kept in mind: what cannot be read cannot be compared, and that is said.
     fn bytes(&self) -> Option<Vec<u8>> {
-        if self.link {
+        let read = if self.link {
             fs::read_link(&self.at).ok().map(|to| to.to_string_lossy().into_owned().into_bytes())
         } else {
             fs::read(&self.at).ok()
+        };
+        if read.is_none() {
+            self.not_read.set(true);
         }
+        read
     }
 
     fn print(&self) -> Option<&Print> {
@@ -144,34 +159,50 @@ impl LentFile {
 }
 
 /// How much of the lent files is read, at one look, to say which of them are not as the
-/// project has them: a look is taken often, and what is lent may be large. Beyond this, a
-/// file of the same length on both sides is not compared at a look; the cleanup of a copy
-/// compares every one before anything is removed.
+/// project has them: a look is taken often, and what is lent may be large.
+///
+/// A lent file that is, in the copy and in the project, of one length and mode and **was
+/// last written to at the same moment** is taken as untouched and not read, as git takes a
+/// file in a checkout by its times: lending hands a file over with its times. Of those
+/// written to since, no more than this much is read at a look; **how many were not read is
+/// said**. The cleanup of a copy reads every one before anything is removed.
 const LENT_COMPARED_AT_A_LOOK: u64 = 8 * 1024 * 1024;
 /// And of no more than this many files: opening a file costs more than its bytes.
 const LENT_FILES_COMPARED_AT_A_LOOK: usize = 256;
 
-/// The lent files in the copy that are not as the project has them now, as far as a look
-/// compares: one that is only in the copy, one of another kind or length, and one of the
-/// same length whose bytes differ.
-fn lent_not_as_the_project_has_them(files: &[LentFile]) -> Vec<String> {
-    let (mut left, mut files_left) = (LENT_COMPARED_AT_A_LOOK, LENT_FILES_COMPARED_AT_A_LOOK);
-    let mut not_as: Vec<String> = Vec::new();
-    let in_project: HashMap<&str, &LentFile> = files
+/// The lent files in the copy that are not as the project has them now: one that is only
+/// in the copy, one of another kind, length or mode, a link that says something else, and
+/// a file written to since whose bytes differ. And how many of those written to since were
+/// not read: no more than `bytes` of them are read, and no more than `files` of them.
+fn lent_not_as_the_project_has_them(lent: &[LentFile], bytes: u64, files: usize) -> (Vec<String>, usize) {
+    let (mut left, mut files_left) = (bytes, files);
+    let (mut not_as, mut not_read): (Vec<String>, usize) = (Vec::new(), 0);
+    let in_project: HashMap<&str, &LentFile> = lent
         .iter()
         .filter(|file| !file.in_copy)
         .map(|file| (file.name.as_str(), file))
         .collect();
-    for in_copy in files.iter().filter(|file| file.in_copy) {
+    // One that cannot be read is not known to be as it was.
+    let differ = |one: &LentFile, other: &LentFile| match (one.bytes(), other.bytes()) {
+        (Some(one), Some(other)) => one != other,
+        _ => true,
+    };
+    for in_copy in lent.iter().filter(|file| file.in_copy) {
         let differs = match in_project.get(in_copy.name.as_str()).copied() {
             None => true,
-            Some(lent) if lent.link != in_copy.link || lent.len != in_copy.len => true,
+            Some(lent) if lent.link != in_copy.link || lent.len != in_copy.len || lent.mode != in_copy.mode => true,
+            // A link is what it says, and that is short: always read.
+            Some(lent) if in_copy.link => differ(lent, in_copy),
+            Some(lent) if lent.modified.is_some() && lent.modified == in_copy.modified => false,
             Some(lent) if in_copy.len <= left && files_left > 0 => {
                 left -= in_copy.len;
                 files_left -= 1;
-                lent.bytes() != in_copy.bytes()
+                differ(lent, in_copy)
             }
-            Some(_) => false,
+            Some(_) => {
+                not_read += 1;
+                false
+            }
         };
         if differs {
             not_as.push(in_copy.name.clone());
@@ -179,7 +210,7 @@ fn lent_not_as_the_project_has_them(files: &[LentFile]) -> Vec<String> {
     }
     not_as.sort();
     not_as.dedup();
-    not_as
+    (not_as, not_read)
 }
 
 impl Lent {
@@ -255,7 +286,8 @@ impl Lent {
                         ),
                         Err(_) => not_looked_at.push(name),
                     }
-                } else if self.is(&name) {
+                } else if self.is(&name) && (found.is_file() || found.file_type().is_symlink()) {
+                    // (A file or a link: nothing else that a folder may hold is read.)
                     let link = found.file_type().is_symlink();
                     let len = if link {
                         fs::read_link(&at).map_or(0, |to| to.to_string_lossy().len() as u64)
@@ -267,8 +299,11 @@ impl Lent {
                         at,
                         len,
                         link,
+                        mode: mode_of(&found),
+                        modified: found.modified().ok(),
                         in_copy: root == copy_path,
                         print: std::cell::OnceCell::new(),
+                        not_read: std::cell::Cell::new(false),
                     });
                 }
             }
@@ -304,27 +339,46 @@ impl Lent {
     }
 }
 
-/// The lent file these bytes are, if they are one's: the same bytes, or the same once the
-/// lent file's two-byte line ends are written as one (git may store them so). A link is
-/// compared with links, by the text it holds. Nothing is the same as an empty file.
+/// The bits of a file's mode that say who may read, write and run it, with the one beside
+/// them that lending hands over as it is.
+#[cfg(unix)]
+fn mode_of(found: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    found.permissions().mode() & 0o1777
+}
+
+#[cfg(not(unix))]
+fn mode_of(found: &fs::Metadata) -> u32 {
+    u32::from(found.permissions().readonly())
+}
+
+/// Whether bytes this long could be a lent file's: one is as long, or is longer by no more
+/// than its line ends could account for. Nothing is the same as an empty file.
+fn could_be_lent(files: &[LentFile], len: u64) -> bool {
+    len != 0
+        && files
+            .iter()
+            .any(|file| file.len == len || (!file.link && file.len > len && file.len <= 2 * len))
+}
+
+/// The lent file these bytes are, if they are one's, with the bytes: the same bytes, or
+/// the same once the lent file's two-byte line ends are written as one (git may store them
+/// so). Whatever kind of thing holds them: a file's bytes may be the text of a lent link,
+/// and the text of a link may be a lent file's bytes. Nothing is the same as an empty file.
 ///
 /// `len` is how long the bytes are, and `bytes` reads them: only when a lent file is as
 /// long, or could be once its line ends are shortened.
 fn same_as_lent(
     files: &[LentFile],
     len: u64,
-    link: bool,
     bytes: &mut dyn FnMut() -> Option<Vec<u8>>,
-) -> Option<String> {
-    if len == 0 {
-        return None;
-    }
+) -> Option<(String, Vec<u8>)> {
     // A lent file as long as these bytes may be them. A longer one may be them with its
     // line ends shortened: by one byte for each, so by no more than these bytes have line
     // ends. Nothing is read until one of the two could be so.
-    let as_long = |file: &&LentFile| file.link == link && file.len == len;
-    let longer = |file: &&LentFile| !link && !file.link && file.len > len && file.len <= 2 * len;
-    if !files.iter().any(|file| as_long(&file) || longer(&file)) {
+    let as_long = |file: &&LentFile| file.len == len;
+    let longer = |file: &&LentFile| !file.link && file.len > len && file.len <= 2 * len;
+    if !could_be_lent(files, len) {
         return None;
     }
     let these = bytes()?;
@@ -336,10 +390,10 @@ fn same_as_lent(
             && file.bytes().is_some_and(|lent| lent == these)
     });
     if let Some(same) = same {
-        return Some(same.name.clone());
+        return Some((same.name.clone(), these));
     }
     let line_ends = these.iter().filter(|&&byte| byte == b'\n').count() as u64;
-    files
+    let same = files
         .iter()
         .filter(longer)
         .filter(|file| file.len - len <= line_ends)
@@ -348,7 +402,8 @@ fn same_as_lent(
                 .is_some_and(|print| print.shortened_len == len && print.shortened_hash == these_in_short)
                 && file.bytes().is_some_and(|lent| with_line_ends_shortened(&lent) == these)
         })
-        .map(|file| file.name.clone())
+        .map(|file| file.name.clone())?;
+    Some((same, these))
 }
 
 /// The loans a copy's work holds: what an accept refuses for, and a look names and does
@@ -363,11 +418,32 @@ struct Held {
     staged: Vec<String>,
     /// The very bytes of a lent file, at another path: the path, and the lent file.
     same_bytes: Vec<(String, String)>,
+    /// Lent files that were to be compared with the work and could not be read: whether
+    /// the work holds their bytes is not known, so it is treated as work that may.
+    not_read: Vec<String>,
 }
 
 impl Held {
     fn is_empty(&self) -> bool {
-        self.committed.is_empty() && self.staged.is_empty() && self.same_bytes.is_empty()
+        self.committed.is_empty()
+            && self.staged.is_empty()
+            && self.same_bytes.is_empty()
+            && self.not_read.is_empty()
+    }
+
+    /// Takes in the lent files that a comparing could not read, and the lent files and
+    /// folders that could not be looked at at all: what the work is to be compared with
+    /// is not all there, either way.
+    fn with_what_was_not_read(mut self, lent_files: &[LentFile], not_looked_at: &[String]) -> Self {
+        self.not_read = lent_files
+            .iter()
+            .filter(|file| file.not_read.get())
+            .map(|file| file.name.clone())
+            .chain(not_looked_at.iter().cloned())
+            .collect();
+        self.not_read.sort();
+        self.not_read.dedup();
+        self
     }
 
     /// The paths under lent names.
@@ -671,19 +747,25 @@ impl WorktreeManager {
         let named = Self::to_stage(git::status_for_a_look(copy_path)?, &lent);
         let on_disk = Self::same_bytes_on_disk(copy_path, &named, &lent, &lent_files);
         let to_stage: Vec<String> = named
-            .into_iter()
-            .filter(|path| on_disk.iter().all(|(held, _)| held != path))
+            .iter()
+            .filter(|path| on_disk.iter().all(|(held, _)| held != *path))
+            .cloned()
             .collect();
         let tree = git::tree_with(copy_path, &to_stage)?;
         let copy_head = git::rev_parse_head(copy_path)?;
         let ours = git::rev_parse_head(project_dir)?;
         // With no branch checked out an accept is refused; a look still has a name.
         let branch = git::current_branch(project_dir).unwrap_or_else(|_| "no branch".to_owned());
-        let lent_changed = lent_not_as_the_project_has_them(&lent_files);
+        let (lent_changed, lent_not_read_for_changes) = lent_not_as_the_project_has_them(
+            &lent_files,
+            LENT_COMPARED_AT_A_LOOK,
+            LENT_FILES_COMPARED_AT_A_LOOK,
+        );
         // Whether the work holds a loan is decided before any merge is run: a merge driver
         // sees the files it merges, and may print them. For work that does, none is run.
-        let mut held = Self::loans_held(copy_path, &lent, &lent_files, &ours, &copy_head, &tree)?;
+        let mut held = Self::loans_held(copy_path, &lent, &lent_files, &ours, &copy_head, &tree, &named)?;
         held.same_bytes.extend(on_disk);
+        let held = held.with_what_was_not_read(&lent_files, &lent_not_looked_at);
         if !held.is_empty() {
             let name = git::snapshot(
                 copy_path,
@@ -702,7 +784,8 @@ impl WorktreeManager {
                 held: held.under_lent_names(),
                 same_bytes: held.said_of_the_same_bytes(),
                 lent_changed,
-                lent_not_looked_at,
+                lent_not_read_for_changes,
+                lent_not_read: held.not_read,
             });
         }
         let work = git::work_commit(copy_path, &tree, &copy_head)?;
@@ -731,7 +814,8 @@ impl WorktreeManager {
             held: Vec::new(),
             same_bytes: Vec::new(),
             lent_changed,
-            lent_not_looked_at,
+            lent_not_read_for_changes,
+            lent_not_read: Vec::new(),
         })
     }
 
@@ -757,6 +841,7 @@ impl WorktreeManager {
         ours: &str,
         copy_head: &str,
         tree: &str,
+        already_compared: &[String],
     ) -> Result<Held, WorktreeError> {
         if lent.names.is_empty() {
             return Ok(Held::default());
@@ -771,9 +856,16 @@ impl WorktreeManager {
         let in_last_commit = git::files_in(copy_path, copy_head, &lent.names)?;
         let (committed, staged) = under.into_iter().partition(|path| in_last_commit.contains(path));
         // The very bytes of a lent file at a path that is not lent: among what the work's
-        // tree has otherwise than the project's commit. A blob is read, as git stores it,
-        // only when it is as long as a lent file is or could be.
-        let mut same_bytes = Vec::new();
+        // tree has otherwise than the project's commit. Each is compared **both** ways:
+        //
+        // - as git stores it: that is what lands, and what the project's history keeps;
+        // - as the file is in the copy's folder: a filter of the project's may store a
+        //   file otherwise than it is and write it back as it was, and the project's
+        //   folder then gets the lent file byte for byte.
+        //
+        // A blob is read only when it is as long as a lent file is or could be, and all
+        // of those by one git.
+        let mut same_bytes: Vec<(String, String)> = Vec::new();
         if !lent_files.is_empty() {
             let changed: Vec<String> = git::changes_between(copy_path, ours, tree)?
                 .into_iter()
@@ -782,26 +874,41 @@ impl WorktreeManager {
                 .filter(|path| !lent.is(path))
                 .collect();
             let changed_refs: Vec<&str> = changed.iter().map(String::as_str).collect();
-            for (path, mode, size, blob) in git::blobs_in(copy_path, tree, &changed_refs)? {
-                let stored = &mut || git::run_git(copy_path, &["cat-file", "blob", &blob]).ok();
-                if let Some(name) = same_as_lent(lent_files, size, mode == "120000", stored) {
+            let could_be: Vec<(String, u64, String)> = git::blobs_in(copy_path, tree, &changed_refs)?
+                .into_iter()
+                .filter(|(_, _, size, _)| could_be_lent(lent_files, *size))
+                .map(|(path, _, size, blob)| (path, size, blob))
+                .collect();
+            let mut asked: Vec<(String, u64)> = could_be.iter().map(|(_, size, blob)| (blob.clone(), *size)).collect();
+            asked.sort();
+            asked.dedup();
+            let stored = git::blobs_read(copy_path, &asked);
+            for (path, size, blob) in could_be {
+                let bytes = &mut || stored.get(&blob).cloned();
+                if let Some((name, _)) = same_as_lent(lent_files, size, bytes) {
                     // Bytes a commit of the project's holds are not private.
                     if !lent.has_published(copy_path, &blob) {
                         same_bytes.push((path, name));
                     }
                 }
             }
+            let in_folder: Vec<String> = changed
+                .into_iter()
+                .filter(|path| !already_compared.contains(path) && same_bytes.iter().all(|(held, _)| held != path))
+                .collect();
+            same_bytes.extend(Self::same_bytes_on_disk(copy_path, &in_folder, lent, lent_files));
         }
         Ok(Held {
             committed,
             staged,
             same_bytes,
+            not_read: Vec::new(),
         })
     }
 
-    /// Of the paths that would be staged, those whose file in the copy's folder has the
-    /// very bytes of a lent file: each with the lent file. Read from the disk by the
-    /// board, before anything is staged and through nothing of git's.
+    /// Of these paths, those whose file in the copy's folder has the very bytes of a lent
+    /// file: each with the lent file. Read from the disk by the board, through nothing of
+    /// git's.
     fn same_bytes_on_disk(
         copy_path: &Path,
         paths: &[String],
@@ -821,26 +928,18 @@ impl WorktreeManager {
             if !link && !found.is_file() {
                 continue;
             }
-            let read = &mut || {
-                if link {
-                    fs::read_link(&at).ok().map(|to| to.to_string_lossy().into_owned().into_bytes())
-                } else {
-                    fs::read(&at).ok()
-                }
-            };
-            let len = if link {
-                fs::read_link(&at).map_or(0, |to| to.to_string_lossy().len() as u64)
-            } else {
-                found.len()
-            };
-            if let Some(name) = same_as_lent(lent_files, len, link, read) {
+            let text = || fs::read_link(&at).ok().map(|to| to.to_string_lossy().into_owned().into_bytes());
+            let read = &mut || if link { text() } else { fs::read(&at).ok() };
+            let len = if link { text().map_or(0, |to| to.len() as u64) } else { found.len() };
+            if let Some((name, bytes)) = same_as_lent(lent_files, len, read) {
                 // Bytes a commit of the project's holds are not private: asked by the id
-                // git gives these bytes as they are, with none of its filters run. (Not
-                // for a link: what it holds is a name.)
-                let published = !link
-                    && git::run_git_text(copy_path, &["hash-object", "--no-filters", "--", &at.to_string_lossy()])
-                        .is_ok_and(|id| lent.has_published(copy_path, id.trim()));
-                if !published {
+                // git gives these very bytes, with none of its filters run; and by the id
+                // of them with their two-byte line ends as one, as git may have stored
+                // what the project checks out with two.
+                let published = |bytes: &[u8]| {
+                    git::blob_id_of(copy_path, bytes).is_some_and(|id| lent.has_published(copy_path, &id))
+                };
+                if !published(&bytes) && !published(&with_line_ends_shortened(&bytes)) {
                     same.push((path.clone(), name));
                 }
             }
@@ -852,6 +951,15 @@ impl WorktreeManager {
     /// accept's own commit has been made (what a hook staged as it was made is in it).
     fn refused_for(held: &Held, committed_now: bool) -> Option<AcceptOutcome> {
         let nothing_was = if committed_now { "Nothing was merged" } else { "Nothing was committed" };
+        if !held.not_read.is_empty() {
+            return Some(AcceptOutcome::CarriedPathsCommitted {
+                message: format!(
+                    "files or folders that are only lent to the copy could not be read, so its work cannot be compared with them: {}. {nothing_was}. They are made readable again, or taken out of the copy",
+                    held.not_read.join(", ")
+                ),
+                paths: held.not_read.clone(),
+            });
+        }
         if !held.same_bytes.is_empty() {
             return Some(AcceptOutcome::CarriedPathsCommitted {
                 message: format!(
@@ -947,7 +1055,7 @@ impl WorktreeManager {
         // What the accept would change in the project: from the project's commit to the
         // merge. Work that cannot be merged is shown as what it changed since the two last
         // had a commit in common, and said to conflict.
-        let withheld = !look.held.is_empty() || !look.same_bytes.is_empty();
+        let withheld = !look.held.is_empty() || !look.same_bytes.is_empty() || !look.lent_not_read.is_empty();
         let (from, to) = match &look.merged {
             Some(merged) => (look.ours.clone(), merged.clone()),
             // No merge was run for work that holds a loan: nothing is said of a conflict.
@@ -981,10 +1089,10 @@ impl WorktreeManager {
                 look.lent_changed.join(", ")
             ));
         }
-        if !look.lent_not_looked_at.is_empty() {
+        if look.lent_not_read_for_changes > 0 {
             notes.push(format!(
-                "Files that are only lent to the copy could not be looked at, to be compared with its work: {}. Whether the work holds their bytes is not known.",
-                look.lent_not_looked_at.join(", ")
+                "{} more lent file(s) were written to since they were lent, to the same length, and were not read at this look to see whether what they hold changed. The cleanup of a copy reads every one before anything is removed.",
+                look.lent_not_read_for_changes
             ));
         }
         // What is lent to the copy is the person's own. Work that holds a loan (under a
@@ -1005,11 +1113,25 @@ impl WorktreeManager {
                     look.same_bytes.join(", ")
                 ));
             }
-            notes.push(
-                "Nothing of the work is shown, and an accept refuses it, until these are taken out of the work or changed."
-                    .to_owned(),
-            );
-            conflicts.push("(what is only lent to the copy, or its very bytes, is in the work)".to_owned());
+            if !look.lent_not_read.is_empty() {
+                notes.push(format!(
+                    "Files or folders that are only lent to the copy could not be read, so its work cannot be compared with them: {}. Whether the work holds their bytes is not known.",
+                    look.lent_not_read.join(", ")
+                ));
+            }
+            if look.held.is_empty() && look.same_bytes.is_empty() {
+                notes.push(
+                    "Nothing of the work is shown, and an accept refuses it, until they can be read again or are taken out of the copy."
+                        .to_owned(),
+                );
+                conflicts.push("(what is only lent to the copy could not be read, to be compared with its work)".to_owned());
+            } else {
+                notes.push(
+                    "Nothing of the work is shown, and an accept refuses it, until these are taken out of the work or changed."
+                        .to_owned(),
+                );
+                conflicts.push("(what is only lent to the copy, or its very bytes, is in the work)".to_owned());
+            }
             let diff = WorktreeDiff {
                 task_id: record.task_id.clone(),
                 branch: record.branch.clone(),
@@ -1169,7 +1291,7 @@ impl WorktreeManager {
 
         // 1. Commit any non-carried changes inside the copy by staging individual paths (NEVER `git add -A`).
         let lent = Lent::read(project_dir, copy_path, record);
-        let (lent_files, _) = lent.files(project_dir, copy_path);
+        let (lent_files, lent_not_looked_at) = lent.files(project_dir, copy_path);
         let to_stage = Self::to_stage(git::status_porcelain_z(copy_path, false)?, &lent);
 
         // What is only lent to the copy and is in its work would be committed with the
@@ -1190,11 +1312,13 @@ impl WorktreeManager {
                 &git::rev_parse_head(project_dir)?,
                 &head_now,
                 &git::tree_with(copy_path, &to_stage)?,
+                &to_stage,
             )?
         } else {
             Held::default()
         };
         held.same_bytes.extend(on_disk);
+        let held = held.with_what_was_not_read(&lent_files, &lent_not_looked_at);
         if let Some(refused) = Self::refused_for(&held, false) {
             return Ok(refused);
         }
@@ -1220,6 +1344,9 @@ impl WorktreeManager {
         // 2b. What was committed is looked at once more, whole, before any merge is run: a
         // hook of the project's that runs as a commit is made may have staged something
         // more (a generated file with a lent file's bytes).
+        // The lent files are listed again for it: such a hook may have written a new one,
+        // or put other bytes into one.
+        let (lent_files, lent_not_looked_at) = lent.files(project_dir, copy_path);
         let held = Self::loans_held(
             copy_path,
             &lent,
@@ -1227,7 +1354,9 @@ impl WorktreeManager {
             &expected_head,
             &copy_head,
             &git::tree_of(copy_path, &copy_head)?,
-        )?;
+            &[],
+        )?
+        .with_what_was_not_read(&lent_files, &lent_not_looked_at);
         if let Some(refused) = Self::refused_for(&held, true) {
             return Ok(refused);
         }
@@ -1749,12 +1878,12 @@ impl WorktreeManager {
             // Git deletes with `-d` only a branch whose own commits are in the history it
             // is merged into, and an accepted task's are not: its work landed as one
             // commit. So where the work is in the project, the word that git takes is said.
-            let landed = git::current_branch(project_dir)
+            let held = git::current_branch(project_dir)
                 .is_ok_and(|own| !git::is_ancestor(project_dir, &tip, &format!("refs/heads/{own}"))
-                    && git::in_the_project(project_dir, &format!("refs/heads/{own}"), &tip));
-            return left(if landed {
+                    && git::held_by(project_dir, &record.base_commit, &format!("refs/heads/{own}"), &tip) == git::Holds::Yes);
+            return left(if held {
                 format!(
-                    "{branch} is left as it is; its work is in the project, as one commit, and its own commits are not in the project's history, so when you no longer want it: git branch -D {branch}"
+                    "{branch} is left as it is; its work is in the project, and its own commits are not in the project's history, so when you no longer want it: git branch -D {branch}"
                 )
             } else {
                 format!("{branch} is left as it is; when you no longer want it: git branch -d {branch}")
@@ -1786,14 +1915,15 @@ impl WorktreeManager {
                  whether its commits are in the project's branch"
             ));
         };
-        if !git::in_the_project(project_dir, &format!("refs/heads/{own}"), &tip) {
+        if git::held_by(project_dir, &record.base_commit, &format!("refs/heads/{own}"), &tip) != git::Holds::Yes {
             return left(format!(
                 "{branch} holds commits that are not in the project's branch; to delete it all \
                  the same: git branch -D {branch}"
             ));
         }
-        // Its work is in the project: as its own commits, or landed there as one. Git goes
-        // by the commits alone, so it is told to delete it whatever it thinks.
+        // The project holds its work ([`git::held_by`]): as its own commits, or as a commit
+        // that is what merging it made, with nothing of it still to come. Git goes by the
+        // commits alone, so it is told to delete it whatever it thinks.
         match git::run_git(project_dir, &["branch", "-D", branch]) {
             Ok(_) => tidied.deleted = Some(branch.to_owned()),
             Err(refused) => {
@@ -1913,10 +2043,16 @@ impl WorktreeManager {
         // it has checked out then is on no branch once they switch back.
         let copy_head = git::rev_parse_head(copy_path)?;
         let own = git::current_branch(project_dir)?;
-        if !git::in_the_project(project_dir, &format!("refs/heads/{own}"), &copy_head) {
+        let holds = git::held_by(project_dir, &record.base_commit, &format!("refs/heads/{own}"), &copy_head);
+        if holds != git::Holds::Yes {
+            let why = match holds {
+                git::Holds::NoCommitTookIt => "merging it there now would change nothing, and yet no commit there is that merge: nothing says the project ever took it in (a merge setting of the project's may keep the project's side)",
+                git::Holds::NotTold => "git could not be asked whether merging it there would change anything",
+                _ => "merging it there now would change something or conflict",
+            };
             return Ok(RemoveOutcome::Kept {
                 explanation: format!(
-                    "its last commit ({}) is not in the project's branch, and merging it there now would change something or conflict",
+                    "its last commit ({}) is not in the project's branch, and {why}",
                     copy_head.chars().take(10).collect::<String>()
                 ),
                 blocking_paths: Vec::new(),
@@ -2996,6 +3132,449 @@ mod tests {
         }
     }
 
+    // The ninth look (T-62).
+
+    #[test]
+    fn a_branch_is_deleted_only_when_a_commit_of_the_projects_holds_its_work() {
+        // The worker took a line out of the changelog on the task's branch, went to a
+        // checkout of no branch, and made another change there. The project changed that
+        // line meanwhile, and merges its changelog with git's own `union`: merging the
+        // branch would keep the project's line and change nothing. The accept landed what
+        // the person saw (the other change), and the cleanup then deleted the task's
+        // branch, since merging it would change nothing: the last branch that held the
+        // worker's commit. That a merge would change nothing says what to land; it does
+        // not say that the project holds the work.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join("CHANGELOG"), "first entry\nan obsolete entry\nlast entry\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "CHANGELOG merge=union\n").unwrap();
+        worker_git(&repo, &["add", "CHANGELOG", ".gitattributes"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a changelog"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("CHANGELOG"), "first entry\nlast entry\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "the obsolete entry goes"]);
+        let on_the_branch = git::rev_parse_head(copy).unwrap();
+        worker_git(copy, &["checkout", "-q", "--detach", &rec.base_commit]);
+        fs::write(copy.join("feature.txt"), "the other change\n").unwrap();
+        fs::write(repo.join("CHANGELOG"), "first entry\nan obsolete entry with new spelling\nlast entry\n").unwrap();
+        worker_git(&repo, &["commit", "-q", "-am", "respelled"]);
+
+        assert_eq!(shown_to_be_done(&mgr, &repo, &rec), [('A', "feature.txt".to_owned())]);
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        assert!(matches!(mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap(), AcceptOutcome::Merged { .. }));
+        // Merging the branch would change nothing, and no commit of the project's is that
+        // merge: asked of the branch's commit by itself, the answer is that.
+        assert_eq!(
+            git::held_by(&repo, &rec.base_commit, "refs/heads/main", &on_the_branch),
+            git::Holds::NoCommitTookIt
+        );
+        let removed = mgr.remove_copy(&repo, &rec).unwrap();
+        // The copy goes: what it had checked out landed. The branch stays, and is said to.
+        assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: Some(_) }), "{removed:?}");
+        assert!(git::branch_exists(&repo, &rec.branch), "the branch that held the worker's commit was deleted");
+        let holders = git::run_git_text(&repo, &["branch", "--contains", &on_the_branch]).unwrap();
+        assert!(holders.contains(&rec.branch), "{holders}");
+    }
+
+    #[test]
+    fn work_the_project_took_commit_by_commit_is_held_and_not_said_to_have_landed_as_one() {
+        // The person picked the worker's two commits onto the project themselves. The
+        // accept, rightly, had nothing to land. The copy's work is held by the project's
+        // commits: it and its branch go. What is said of a branch that is left does not
+        // tell a history that never was ("as one commit").
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("one.txt"), "one\n").unwrap();
+        worker_git(copy, &["add", "one.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "one"]);
+        let first = git::rev_parse_head(copy).unwrap();
+        fs::write(copy.join("two.txt"), "two\n").unwrap();
+        worker_git(copy, &["add", "two.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "two"]);
+        let second = git::rev_parse_head(copy).unwrap();
+        // (The project has moved on first: picked onto the very commit they were made on,
+        // within the same second, the picks would be the worker's own commits again.)
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        worker_git(&repo, &["add", "other.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "other"]);
+        worker_git(&repo, &["cherry-pick", &first]);
+        worker_git(&repo, &["cherry-pick", &second]);
+        assert!(!git::is_ancestor(&repo, &second, "HEAD"));
+        let before = git::rev_parse_head(&repo).unwrap();
+        assert!(shown_to_be_done(&mgr, &repo, &rec).is_empty());
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
+        // Left on the person's word, the branch is said as what is so.
+        let left = mgr.remove_kept_copy(&repo, &rec).unwrap();
+        let RemoveOutcome::Removed { branch_left: Some(said) } = &left else { panic!("{left:?}") };
+        assert!(said.contains("git branch -D") && !said.contains("as one commit"), "{said}");
+    }
+
+    #[test]
+    fn work_that_was_taken_back_in_the_copy_itself_holds_nothing_and_its_copy_goes() {
+        // The worker committed a change and then a commit that takes it back. Nothing is
+        // to land, and no commit of the project's is "that merge": there is nothing in
+        // the work to take in. Its copy and branch go as any finished task's.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("tried.txt"), "a try\n").unwrap();
+        worker_git(copy, &["add", "tried.txt"]);
+        worker_git(copy, &["commit", "-q", "-m", "a try"]);
+        worker_git(copy, &["revert", "--no-edit", "HEAD"]);
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        worker_git(&repo, &["add", "other.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "other"]);
+        let before = git::rev_parse_head(&repo).unwrap();
+        assert!(shown_to_be_done(&mgr, &repo, &rec).is_empty());
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
+        let removed = mgr.remove_copy(&repo, &rec).unwrap();
+        assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: None }), "{removed:?}");
+    }
+
+    #[test]
+    fn a_landing_the_project_reworked_since_keeps_its_copy_and_says_why() {
+        // The project renamed a file and the worker changed a line of it: the accept
+        // landed the change under the new name, and its copy goes. Then the project
+        // rewrote that file wholly. Merging the work now would conflict (git no longer
+        // sees the rename): a copy asked about then is kept, for that reason, and goes on
+        // the person's word. Nothing is deleted while a look would still show something.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join("notes.txt"), "a\nb\nc\nd\ne\nf\ng\nh\n").unwrap();
+        worker_git(&repo, &["add", "notes.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "notes"]);
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let twin = mgr.create_copy(&repo, "demo", "T-2", None).unwrap();
+        for copy in [&rec, &twin] {
+            fs::write(Path::new(&copy.path).join("notes.txt"), "a\nb\nc\nd\ne\nf\ng\nh, rewritten\n").unwrap();
+        }
+        worker_git(&repo, &["mv", "notes.txt", "guide.txt"]);
+        worker_git(&repo, &["commit", "-q", "-m", "renamed"]);
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
+        assert!(fs::read_to_string(repo.join("guide.txt")).unwrap().contains("rewritten"));
+        // Right after the landing its copy and branch go.
+        let removed = mgr.remove_copy(&repo, &rec).unwrap();
+        assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: None }), "{removed:?}");
+
+        // The same work in another copy, asked about after the project rewrote the file.
+        assert!(matches!(mgr.accept_copy(&repo, &twin, "t").unwrap(), AcceptOutcome::Merged { .. }));
+        fs::write(repo.join("guide.txt"), "something else altogether\n").unwrap();
+        worker_git(&repo, &["commit", "-q", "-am", "rewritten again"]);
+        let kept = mgr.remove_copy(&repo, &twin).unwrap();
+        assert!(
+            matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("would change something or conflict")),
+            "{kept:?}"
+        );
+        assert!(matches!(mgr.remove_copy_anyway(&repo, &twin).unwrap(), RemoveOutcome::Removed { .. }));
+    }
+
+    #[test]
+    fn a_lent_file_that_changed_is_said_whatever_changed_and_what_was_not_read_is_said_too() {
+        // Only the bit that makes a lent script runnable was changed: the look said
+        // nothing, and "has changed nothing yet". So too for 260 lent files changed at
+        // once (256 were named), and for a large one changed to the same length.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("kit")).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "kit/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "kit/\n").unwrap();
+        worker_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+        worker_git(&repo, &["commit", "-q", "-m", "lend it"]);
+        fs::write(repo.join("kit/run.sh"), "#!/bin/sh\n").unwrap();
+        for at in 0..300 {
+            fs::write(repo.join(format!("kit/f{at}")), format!("value {at:04}\n")).unwrap();
+        }
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert!(mgr.diff_worktree(&repo, &rec).unwrap().notes.is_empty());
+
+        fs::set_permissions(copy.join("kit/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.notes.iter().any(|note| note.contains("kit/run.sh") && note.contains("left out of the work")), "{:?}", diff.notes);
+
+        fs::set_permissions(copy.join("kit/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Three hundred of them, each to the same length as before: as many as a look
+        // reads are named, and how many it did not read is said, in so many words.
+        for at in 0..300 {
+            fs::write(copy.join(format!("kit/f{at}")), format!("VALUE {at:04}\n")).unwrap();
+        }
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        let said = diff.notes.join(" ");
+        let named = (0..300).filter(|at| said.contains(&format!("kit/f{at},")) || said.contains(&format!("kit/f{at}."))).count();
+        let not_read = 300 - LENT_FILES_COMPARED_AT_A_LOOK;
+        assert_eq!(named, LENT_FILES_COMPARED_AT_A_LOOK);
+        assert!(said.contains(&format!("{not_read} more lent file(s)")) && said.contains("were not read"), "{said}");
+        assert!(!diff.withheld);
+
+        // The same by the bytes read: with room for two files of ten bytes, the third is
+        // counted as not read; with room for all, none is.
+        let lent = Lent::read(&repo, copy, &rec);
+        let (files, _) = lent.files(&repo, copy);
+        let (_, left_out) = lent_not_as_the_project_has_them(&files, 25, usize::MAX);
+        assert_eq!(left_out, 300 - 2);
+        let (all, left_out) = lent_not_as_the_project_has_them(&files, u64::MAX, usize::MAX);
+        assert_eq!((all.len(), left_out), (300, 0));
+    }
+
+    #[test]
+    fn work_is_not_shown_when_a_lent_folder_cannot_be_listed() {
+        // A lent folder in the copy that cannot be listed (its mode was changed): what is
+        // in it cannot be compared with the work. That was a note, and the work beside it
+        // was shown and landed. It is the same as a lent file that cannot be read.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("kit")).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "kit/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "kit/\n").unwrap();
+        worker_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+        worker_git(&repo, &["commit", "-q", "-m", "lend it"]);
+        fs::write(repo.join("kit/secret"), "a line nobody published\n").unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::copy(copy.join("kit/secret"), copy.join("sample")).unwrap();
+        fs::remove_file(repo.join("kit/secret")).unwrap();
+        fs::set_permissions(copy.join("kit"), fs::Permissions::from_mode(0o000)).unwrap();
+        let unlistable = fs::read_dir(copy.join("kit")).is_err();
+        let diff = mgr.diff_worktree(&repo, &rec);
+        let refused = mgr.accept_copy(&repo, &rec, "t");
+        fs::set_permissions(copy.join("kit"), fs::Permissions::from_mode(0o755)).unwrap();
+        // (Who runs these tests as the system's own account lists anything.)
+        if unlistable {
+            let diff = diff.unwrap();
+            assert!(diff.withheld && !diff.patch.contains("nobody published"), "{diff:?}");
+            assert!(diff.notes.iter().any(|note| note.contains("kit") && note.contains("could not be read")), "{:?}", diff.notes);
+            assert!(matches!(refused.unwrap(), AcceptOutcome::CarriedPathsCommitted { .. }));
+        }
+    }
+
+    #[test]
+    fn what_git_stored_is_compared_as_well_as_what_is_in_the_folder() {
+        // The copy's commit holds a lent file's very bytes at `sample`, and the folder
+        // has `sample` in another form: checked out again with two-byte line ends, as the
+        // work's own attributes ask. What lands is what git stored. Compared by the
+        // folder alone, it was shown and landed.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends_a_file_in_a_folder(tmp.path());
+        let copy = Path::new(&rec.path);
+        fs::copy(copy.join("old/editorial.local"), copy.join("sample")).unwrap();
+        worker_git(copy, &["add", "sample"]);
+        worker_git(copy, &["commit", "-q", "-m", "a sample"]);
+        fs::write(copy.join(".gitattributes"), "sample text eol=crlf\n").unwrap();
+        worker_git(copy, &["add", ".gitattributes"]);
+        worker_git(copy, &["commit", "-q", "-m", "its line ends"]);
+        fs::remove_file(copy.join("sample")).unwrap();
+        worker_git(copy, &["checkout", "--", "sample"]);
+        let in_folder = fs::read(copy.join("sample")).unwrap();
+        assert!(in_folder.windows(2).any(|pair| pair == b"\r\n"), "the folder has it as it was stored");
+        assert!(git::run_git_text(copy, &["status", "--porcelain"]).unwrap().is_empty());
+
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.withheld && !diff.patch.contains("unpublished"), "{diff:?}");
+        assert!(diff.notes.iter().any(|note| note.contains("sample") && note.contains("old/editorial.local")), "{:?}", diff.notes);
+        let before = git::rev_parse_head(&repo).unwrap();
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::CarriedPathsCommitted { .. }));
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
+    }
+
+    #[test]
+    fn many_blobs_are_read_by_one_git_each_as_it_is_stored() {
+        // Blobs of any bytes, an empty one, and one git does not have: each that is there
+        // comes back as it is stored, by its id.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let contents: Vec<Vec<u8>> = vec![
+            b"plain\n".to_vec(),
+            b"no line end".to_vec(),
+            vec![0, 10, 13, 10, 255, 0, 10],
+            Vec::new(),
+            (0..70_000u32).map(|at| (at % 251) as u8).collect(),
+        ];
+        let mut asked: Vec<(String, u64)> = Vec::new();
+        for (at, bytes) in contents.iter().enumerate() {
+            let name = format!("blob{at}");
+            fs::write(repo.join(&name), bytes).unwrap();
+            let id = git::run_git_text(&repo, &["hash-object", "-w", "--no-filters", "--", &name]).unwrap();
+            assert_eq!(git::blob_id_of(&repo, bytes).as_deref(), Some(id.as_str()));
+            asked.push((id, bytes.len() as u64));
+        }
+        asked.insert(2, ("0123456789012345678901234567890123456789".to_owned(), 5));
+        let read = git::blobs_read(&repo, &asked);
+        assert_eq!(read.len(), contents.len());
+        for ((id, _), bytes) in asked.iter().filter(|(id, _)| !id.starts_with("0123")).zip(&contents) {
+            assert_eq!(read.get(id), Some(bytes), "{id}");
+        }
+    }
+
+    #[test]
+    fn work_is_not_shown_when_a_lent_file_it_might_hold_cannot_be_read() {
+        // The worker changed a lent note, copied it to `sample`, and the lent one in the
+        // copy could then not be read (its mode was changed). The project's had the older
+        // text. The comparing found nothing to compare with, said nothing, and the copy's
+        // text was shown and landed under `sample`. A lent file that cannot be read cannot
+        // be compared: the work is not shown or merged until it can.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends_a_file_in_a_folder(tmp.path());
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("old/editorial.local"), "a newer unpublished paragraph\n").unwrap();
+        fs::copy(copy.join("old/editorial.local"), copy.join("sample")).unwrap();
+        fs::set_permissions(copy.join("old/editorial.local"), fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read(copy.join("old/editorial.local")).is_err();
+        let diff = mgr.diff_worktree(&repo, &rec);
+        let refused = mgr.accept_copy(&repo, &rec, "t");
+        fs::set_permissions(copy.join("old/editorial.local"), fs::Permissions::from_mode(0o644)).unwrap();
+        // (Who runs these tests as the system's own account reads anything.)
+        if unreadable {
+            let diff = diff.unwrap();
+            assert!(diff.withheld && !diff.patch.contains("unpublished"), "{diff:?}");
+            assert!(diff.notes.iter().any(|note| note.contains("old/editorial.local") && note.contains("could not be read")), "{:?}", diff.notes);
+            assert!(matches!(refused.unwrap(), AcceptOutcome::CarriedPathsCommitted { .. }));
+        }
+    }
+
+    #[test]
+    fn the_bytes_of_a_lent_file_are_found_in_a_link_and_those_of_a_lent_link_in_a_file() {
+        // A lent file that holds a path, and a new link to exactly that path; a lent link,
+        // and a new file that holds exactly its target's name. Compared kind with kind,
+        // both were shown and landed.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "where.local\nlink.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "where.local\nlink.local\n").unwrap();
+        worker_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+        worker_git(&repo, &["commit", "-q", "-m", "lend them"]);
+        fs::write(repo.join("where.local"), "app.txt").unwrap();
+        std::os::unix::fs::symlink("README.md", repo.join("link.local")).unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert!(rec.carried_paths.len() >= 2, "{:?}", rec.carried_paths);
+
+        std::os::unix::fs::symlink("app.txt", copy.join("to-it")).unwrap();
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.withheld && diff.notes.iter().any(|note| note.contains("to-it") && note.contains("where.local")), "{diff:?}");
+        fs::remove_file(copy.join("to-it")).unwrap();
+
+        fs::write(copy.join("named.txt"), "README.md").unwrap();
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.withheld && diff.notes.iter().any(|note| note.contains("named.txt") && note.contains("link.local")), "{diff:?}");
+    }
+
+    #[test]
+    fn a_file_the_worker_staged_through_a_filter_is_compared_as_it_is_on_disk() {
+        // The project has a filter that stores a file otherwise than it is in the folder,
+        // and writes it back as it was (as large-file storage does). A copy of a lent file
+        // that the worker had staged was stored otherwise, so what git stored matched
+        // nothing, and the project's folder got the lent file byte for byte. What the work
+        // holds is compared as the files are in the copy's folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends_a_file_in_a_folder(tmp.path());
+        let copy = Path::new(&rec.path);
+        fs::write(repo.join(".gitattributes"), "export/** filter=marked\n").unwrap();
+        worker_git(&repo, &["add", ".gitattributes"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a filter"]);
+        worker_git(&repo, &["config", "filter.marked.clean", "sed -e 's/^/# /'"]);
+        worker_git(&repo, &["config", "filter.marked.smudge", "sed -e 's/^# //'"]);
+        worker_git(copy, &["merge", "-q", "--ff-only", "main"]);
+        fs::create_dir_all(copy.join("export")).unwrap();
+        fs::copy(copy.join("old/editorial.local"), copy.join("export/x.txt")).unwrap();
+        worker_git(copy, &["add", "export/x.txt"]);
+        let stored = git::run_git_text(copy, &["show", ":export/x.txt"]).unwrap();
+        assert!(stored.starts_with("# "), "the filter did not store it otherwise: {stored}");
+
+        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(diff.withheld, "{diff:?}");
+        assert!(diff.notes.iter().any(|note| note.contains("export/x.txt")), "{:?}", diff.notes);
+        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::CarriedPathsCommitted { .. }));
+    }
+
+    #[test]
+    fn what_a_hook_makes_of_the_lent_files_as_the_work_is_committed_is_looked_at_afterwards() {
+        // A hook that runs as a commit is made wrote a new file into a lent folder and
+        // staged a copy of it. The accept looked again at what it had committed, by the
+        // lent files it had listed before the commit: the new one was not among them.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join("kit")).unwrap();
+        init_repo(&repo);
+        fs::write(repo.join(".gitignore"), "kit/\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "kit/\n").unwrap();
+        worker_git(&repo, &["add", ".gitignore", ".worktreeinclude"]);
+        worker_git(&repo, &["commit", "-q", "-m", "lend it"]);
+        fs::write(repo.join("kit/seed"), "seed\n").unwrap();
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\necho 'made as the commit was made' > kit/made\ncp kit/made generated.txt && git add generated.txt\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        fs::write(copy.join("app.txt"), "line1\nthe work\n").unwrap();
+        let before = git::rev_parse_head(&repo).unwrap();
+        let refused = mgr.accept_copy(&repo, &rec, "t").unwrap();
+        assert!(
+            matches!(&refused, AcceptOutcome::CarriedPathsCommitted { paths, .. } if paths.iter().any(|path| path == "generated.txt")),
+            "{refused:?}"
+        );
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
+    }
+
+    #[test]
+    fn bytes_the_project_holds_are_nobodys_secret_staged_or_not_and_as_a_link_too() {
+        // A copy of a link the project tracks, whose target's name a lent link has too:
+        // refused while it was not staged, and taken once it was. One answer for both.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        std::os::unix::fs::symlink("README.md", repo.join("docs-link")).unwrap();
+        fs::write(repo.join(".gitignore"), "link.local\n").unwrap();
+        fs::write(repo.join(".worktreeinclude"), "link.local\n").unwrap();
+        worker_git(&repo, &["add", "docs-link", ".gitignore", ".worktreeinclude"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a link, and a lent one to the same"]);
+        std::os::unix::fs::symlink("README.md", repo.join("link.local")).unwrap();
+        let mgr = WorktreeManager::new(tmp.path().join("copies"));
+        let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
+        let copy = Path::new(&rec.path);
+        assert!(rec.carried_paths.contains(&"link.local".to_owned()), "{:?}", rec.carried_paths);
+        std::os::unix::fs::symlink("README.md", copy.join("another-link")).unwrap();
+        let unstaged = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(!unstaged.withheld, "{:?}", unstaged.notes);
+        worker_git(copy, &["add", "another-link"]);
+        let staged = mgr.diff_worktree(&repo, &rec).unwrap();
+        assert!(!staged.withheld, "{:?}", staged.notes);
+    }
+
     // The eighth look (T-60).
 
     #[test]
@@ -3020,9 +3599,11 @@ mod tests {
         worker_git(&repo, &["revert", "--no-edit", "HEAD"]);
         assert!(!repo.join("feature").exists());
 
-        // Asked to remove it as it stands: its work is not in the project.
+        // Asked to remove it as it stands: its work is not in the project. A commit took
+        // it in once, and a look of it shows the file as still to come.
         let kept = mgr.remove_copy(&repo, &two).unwrap();
-        assert!(matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("not in the project")), "{kept:?}");
+        assert!(matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("not in the project") && explanation.contains("would change something")), "{kept:?}");
+        assert!(git::branch_exists(&repo, &two.branch));
 
         let before = git::rev_parse_head(&repo).unwrap();
         assert_eq!(shown_to_be_done(&mgr, &repo, &two), [('A', "feature".to_owned())]);
@@ -3327,11 +3908,16 @@ mod tests {
     }
 
     #[test]
-    fn a_lent_files_bytes_are_never_handed_to_a_filter_of_the_projects_by_the_board() {
+    fn a_new_file_with_a_lent_files_bytes_is_not_staged_by_the_board_through_a_filter_of_the_projects() {
         // A copy of a lent file under a path the project has a clean filter for: making
         // the look's tree staged it, the filter ran on it and printed its line, and the
         // look's error carried that. What the board would stage is compared, as the bytes
         // on disk, before anything is staged: such a file is never staged by the board.
+        //
+        // No more than that is held: a filter of the project's is handed a changed file
+        // whenever git reads the copy (a worker's own `git status`, and the board's, of a
+        // file git already tracks). That a filter never sees a copy of a lent file is not
+        // promised (T-62).
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mgr, rec) = lends_a_file_in_a_folder(tmp.path());
         let copy = Path::new(&rec.path);
@@ -4914,8 +5500,7 @@ mod tests {
         let work = git::rev_parse_head(copy).unwrap();
         let first = git::run_git_text(repo, &["rev-list", "--max-parents=0", "HEAD"]).unwrap();
         let first = first.lines().next().unwrap_or_default().to_owned();
-        let _ = first;
-        assert!(git::in_the_project(repo, "HEAD", &work), "the work is not in the project");
+        assert_eq!(git::held_by(repo, &first, "HEAD", &work), git::Holds::Yes, "the work is not in the project");
         assert_eq!(git::run_git_text(repo, &["status", "--porcelain"]).unwrap(), "");
     }
 

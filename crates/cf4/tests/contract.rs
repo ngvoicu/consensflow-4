@@ -6563,6 +6563,32 @@ fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
     assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
 }
 
+#[test]
+fn a_look_at_a_copy_where_only_a_lent_file_changed_does_not_say_that_nothing_changed() {
+    // The worker only made a lent file runnable. The look said "has changed nothing yet"
+    // and no more (T-62): of the work that is so, of the copy it is not.
+    let scene = Scene::new(Door::TypedLine);
+    std::fs::write(scene.project.join(".gitignore"), "tools.local\n").unwrap();
+    std::fs::write(scene.project.join(".worktreeinclude"), "tools.local\n").unwrap();
+    git(&scene.project, &["add", ".gitignore", ".worktreeinclude"]);
+    git(&scene.project, &["commit", "-q", "-m", "lend it"]);
+    std::fs::write(scene.project.join("tools.local"), "#!/bin/sh\n").unwrap();
+    scene.seat(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; chmod +x tools.local; cf4 task finish done"],
+    );
+    scene.cf4(&["task", "new", "A feature", "--brief", "Nothing to write.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    assert!(!shown.contains("has changed nothing yet"), "{shown}");
+    assert!(shown.contains("T-1 has changed nothing that would go into the project."), "{shown}");
+    assert!(
+        shown.contains("Note: ") && shown.contains("tools.local") && shown.contains("left out of the work"),
+        "{shown}"
+    );
+}
+
 /// Runs the same `cf4` call from several threads at one moment, as the person. Gives back how
 /// each ended and what it said.
 fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {

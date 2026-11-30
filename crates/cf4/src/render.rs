@@ -456,8 +456,12 @@ pub fn reply(reply: &BoardReply) -> String {
             let mut out = if diff.withheld {
                 // Not drawn, which is another thing than nothing being changed.
                 format!("{}'s changes are not shown.\n", diff.task_id)
-            } else if diff.files.is_empty() {
+            } else if diff.files.is_empty() && diff.notes.is_empty() {
                 format!("{} has changed nothing yet.\n", diff.task_id)
+            } else if diff.files.is_empty() {
+                // Something is to be said of its copy (a lent file changed there, say):
+                // that is not "nothing".
+                format!("{} has changed nothing that would go into the project.\n", diff.task_id)
             } else {
                 let mut out = format!("{} changed {} file(s):\n", diff.task_id, diff.files.len());
                 for file in &diff.files {
