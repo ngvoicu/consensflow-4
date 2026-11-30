@@ -1,5 +1,6 @@
-//! The board's durable store: one SQLite file holding projects, members, tasks, each task's
-//! copy, and messages. It keeps what is so; the rules about what may happen are `cf-engine`'s.
+//! The board's durable store: one SQLite file holding projects, their team members, tasks,
+//! messages, conversations and what a terminal was seen to run. It keeps what is so; the rules
+//! about what may happen are `cf-engine`'s.
 
 use std::cell::Cell;
 use std::path::Path;
@@ -9,138 +10,107 @@ use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
-/// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 17;
+/// The store's layout as this code reads and writes it. One layout, made whole when the
+/// store is new: no store of ConsensFlow 4 was kept before this one, so there is nothing to
+/// bring up, and a store of an earlier layout of this alpha is refused (it is a scratch one).
+const SCHEMA_VERSION: i64 = 18;
 
-/// What a store of an earlier layout needs to become the next one, by the layout it has.
-const UPGRADES: &[(i64, &str)] = &[
-    (1, ONE_OPEN_TASK),
-    (2, NO_TOLD_MARKS),
-    (3, MEMBER_STOPPED),
-    (4, COPY_NAME),
-    (5, PROJECT_DESCRIPTION),
-    (6, TASK_TOLD),
-    (7, TASK_SAID),
-    (8, MESSAGE_SAID_UNREACHED),
-    (9, TASK_SHOWN),
-    (10, ACCEPTING),
-    (11, CONVERSATIONS),
-    (12, TASK_GIVEN_BY),
-    (13, MEMBER_PROCESSES),
-    (14, MEMBER_PROCESSES_CLOSED),
-    (15, MEMBER_PROCESSES_TERMINAL),
-    (16, NO_GIT),
-];
-
-/// The board does no git (the owner, 2026-11-30): a task has no copy of the project, no
-/// picture of what it changed and no merge. What was kept of those goes; a process row
-/// that said "an accept kept the member's copy with it" says "a host ended its terminal",
-/// which is what that was.
-const NO_GIT: &str = "
-DROP TABLE IF EXISTS task_copies;
-DROP TABLE IF EXISTS task_shown;
-DROP TABLE IF EXISTS accepting;
-UPDATE seat_processes SET closed = 1 WHERE closed = 2;
-";
-
-/// Which terminal a process was written down for: the system's unique id of that
-/// terminal's own program (0 where it was not written). A member has one terminal after
-/// another, and what is so of one is not so of the next: a host that ends the member's
-/// terminal marks that terminal's rows, and not those of an earlier one that ended by
-/// itself with its command still running.
-const MEMBER_PROCESSES_TERMINAL: &str = "
-ALTER TABLE seat_processes ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0;
-";
-
-/// Whether the terminal a process was written down for was ended by a host itself (a stop,
-/// an accept, the host's own orderly end), which then ended what it ends of what the
-/// terminal had started. What is still running of such a terminal was left on purpose, or
-/// was out of the host's reach: it is said at the member's next start, and not ended. What
-/// is written down for a terminal that no host saw end, or that ended by itself, is ended.
-const MEMBER_PROCESSES_CLOSED: &str = "
-ALTER TABLE seat_processes ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;
-";
-
-/// The processes of a member's terminal, as the system itself tells them apart, written down
-/// while the terminal lives: its program and whatever was seen under it. A host that comes
-/// after one that was killed knows by these what that terminal left running, and what is
-/// none of its: a process is the member's when it is one of these, or names one of these as
-/// whoever started or forked it. `boot` names the run of the machine: unique ids and
-/// versions begin again with each, so rows of another run name nothing.
-const MEMBER_PROCESSES: &str = "
-CREATE TABLE seat_processes (
-    seat_id   INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
+const SCHEMA: &str = "
+-- A project: a folder the person added. Its short name names it to cf4 and never changes;
+-- its name and description are the person's own, to show it by.
+CREATE TABLE projects (
+    id            INTEGER PRIMARY KEY,
+    slug          TEXT NOT NULL UNIQUE,
+    name          TEXT NOT NULL,
+    dir           TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    description   TEXT
+);
+-- A team member: its role, the harness it runs on, and the pass its terminal is handed.
+-- One the person stopped stays stopped when the host is started again.
+CREATE TABLE members (
+    id            INTEGER PRIMARY KEY,
+    project_id    INTEGER NOT NULL REFERENCES projects(id),
+    name          TEXT NOT NULL,
+    role          TEXT NOT NULL,
+    harness       TEXT NOT NULL,
+    model         TEXT,
+    args          TEXT NOT NULL,
+    pass          TEXT NOT NULL UNIQUE,
+    created_at_ms INTEGER NOT NULL,
+    stopped       INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (project_id, name)
+);
+-- A task. told: whoever decides on it was told, in this round, that its worker is not
+-- getting on (once for each such time). said: what its worker said as a turn ended with
+-- nothing reported, kept until they are told, in the worker's own words. given_by: the
+-- member that gave it (a coordinator), or 0 for the person: whoever gave it hears what
+-- comes of it and decides on it.
+CREATE TABLE tasks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id    INTEGER NOT NULL REFERENCES projects(id),
+    title         TEXT NOT NULL,
+    brief         TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    assignee      INTEGER REFERENCES members(id),
+    result        TEXT,
+    nudged        INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    told          INTEGER NOT NULL DEFAULT 0,
+    said          TEXT,
+    given_by      INTEGER NOT NULL DEFAULT 0
+);
+-- A message. To and from a member, or the person where none is named; from the board where
+-- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
+-- somebody was told it did not get to its member, and is told when it is read after all.
+CREATE TABLE messages (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id     INTEGER NOT NULL REFERENCES projects(id),
+    to_member      INTEGER REFERENCES members(id),
+    from_member    INTEGER REFERENCES members(id),
+    from_board     INTEGER NOT NULL DEFAULT 0,
+    task_id        INTEGER REFERENCES tasks(id),
+    kind           TEXT NOT NULL,
+    body           TEXT NOT NULL,
+    reply_to       INTEGER REFERENCES messages(id),
+    created_at_ms  INTEGER NOT NULL,
+    read_at_ms     INTEGER,
+    said_unreached INTEGER NOT NULL DEFAULT 0
+);
+-- What a harness calls the conversation a member is in, so that it comes back to it after
+-- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
+-- of its own, under task 0; a worker one for each task it holds. With the harness it was
+-- started on: a name means nothing to another harness.
+CREATE TABLE conversations (
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    task_id   INTEGER NOT NULL DEFAULT 0,
+    harness   TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    PRIMARY KEY (member_id, task_id)
+);
+-- The processes of a member's terminal, as the system itself tells them apart, written down
+-- while the terminal lives. A host that comes after one that was killed knows by these what
+-- that terminal left running. boot names the run of the machine: unique ids and versions
+-- begin again with each. terminal: the unique id of that terminal's own program. closed:
+-- a host itself ended that terminal while it lived (see Closed).
+CREATE TABLE member_processes (
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
     boot      TEXT NOT NULL,
     pid       INTEGER NOT NULL,
     unique_id INTEGER NOT NULL,
     version   INTEGER NOT NULL,
-    PRIMARY KEY (seat_id, boot, unique_id, version)
+    closed    INTEGER NOT NULL DEFAULT 0,
+    terminal  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (member_id, boot, unique_id, version)
 );
+CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
+-- A worker holds one task at a time. The board's rules say so before they write; the store
+-- says so too, for the call that got past the rules.
+CREATE UNIQUE INDEX one_open_task_a_member ON tasks (assignee)
+    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished');
 ";
 
-/// Who gave a task: the member that wrote it (a coordinator), or 0 for the person. Whoever
-/// owns a piece of work hears what comes of it and decides on it.
-const TASK_GIVEN_BY: &str = "ALTER TABLE tasks ADD COLUMN given_by INTEGER NOT NULL DEFAULT 0;";
-
-/// What a harness calls the conversation a member is in, so that the member comes back to it
-/// after its terminal, or the host, is gone. A member that outlives its tasks (the Chief) has
-/// one of its own, under task 0; a worker has one for each task it holds. With the harness
-/// it was started on: a name means nothing to another harness.
-const CONVERSATIONS: &str = "
-CREATE TABLE conversations (
-    seat_id INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
-    task_id INTEGER NOT NULL DEFAULT 0,
-    harness TEXT NOT NULL,
-    name    TEXT NOT NULL,
-    PRIMARY KEY (seat_id, task_id)
-);
-";
-
-/// A merge that is about to be made: written when every check of an accept has passed,
-/// taken away when the task is written down as accepted. One that is still here when the
-/// board opens is an accept nobody heard the end of: whether its commit is in its branch
-/// says whether the merge was made.
-const ACCEPTING: &str = "
-CREATE TABLE accepting (
-    task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    commit_id TEXT NOT NULL,
-    branch    TEXT NOT NULL,
-    asked_by  INTEGER NOT NULL,
-    told      INTEGER NOT NULL DEFAULT 0,
-    at_ms     INTEGER NOT NULL
-);
-";
-
-/// What of a task's work was last shown to whoever may accept it: the tree a look at its
-/// copy gave, for the person and for each member that looked. Accept merges that tree and no
-/// other: work that changed since the look is shown again first.
-const TASK_SHOWN: &str = "
-CREATE TABLE task_shown (
-    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    reader  INTEGER NOT NULL,
-    tree    TEXT NOT NULL,
-    PRIMARY KEY (task_id, reader)
-);
-";
-
-/// Whether somebody was told that this message did not get to its member. When it is read
-/// after all, they are told that as well: of this message, and of no other. A member is
-/// brought one message at a time, and the one it reads next need not be the one that did
-/// not arrive.
-const MESSAGE_SAID_UNREACHED: &str = "
-ALTER TABLE messages ADD COLUMN said_unreached INTEGER NOT NULL DEFAULT 0;
-";
-
-/// What a worker said as its turn ended with its task unfinished and nothing reported, as
-/// its harness handed it over: kept until whoever decides on the task is told, so that
-/// they are told in the worker's own words what it did.
-const TASK_SAID: &str = "
-ALTER TABLE tasks ADD COLUMN said TEXT;
-";
-
-/// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
-/// not getting on. Told once for each such time: the mark is kept here, where a terminal or
-/// a host started again finds it.
 /// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenProcess {
@@ -159,12 +129,12 @@ pub struct SeenProcess {
 }
 
 /// What a host has done about a process that was written down for a member's terminal. What
-/// is marked is said at the member's next start and left alone; what is not is ended there,
-/// where it works in the member's own copy.
+/// is marked is said at the member's next start and left alone; what is not is ended there
+/// where the host ends what was left.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
     /// Nothing: no host ended its terminal (the host was killed, or the terminal ended by
-    /// itself), and no accept looked at what it left.
+    /// itself).
     No,
     /// A host itself ended its terminal while that terminal lived (a stop, an accept, a
     /// close, the host's own orderly end), and ended then what it ends of what the
@@ -192,121 +162,8 @@ impl Closed {
 /// from 1.
 const NO_TASK: i64 = 0;
 
-/// In `task_shown.reader`: the person, who holds no member. Members are numbered from 1.
+/// In `tasks.given_by`: the person, who is not a member. Members are numbered from 1.
 const THE_PERSON: i64 = 0;
-
-/// In `tasks.told`: nobody was told of this round (0), or somebody was (1). A store that an
-/// earlier build wrote may hold 2 (told that it was not reached: told) or 3 (told so in a
-/// round that is over: not told); which message was not reached is kept with the message.
-const TOLD_AS_NOT_REACHED: i64 = 2;
-
-const TASK_TOLD: &str = "
-ALTER TABLE tasks ADD COLUMN told INTEGER NOT NULL DEFAULT 0;
-";
-
-/// What the person wrote of a project, for themselves: one line under its name in the list.
-/// A project from before has none.
-const PROJECT_DESCRIPTION: &str = "
-ALTER TABLE projects ADD COLUMN description TEXT;
-";
-
-/// Git's own name for a task's copy, by which the copy is found when it was moved. A copy
-/// made before this has none, and is looked for at its folder.
-const COPY_NAME: &str = "
-ALTER TABLE task_copies ADD COLUMN git_name TEXT;
-";
-
-/// A member the person stopped stays stopped when the host is started again: its terminal is
-/// not started for a message until the person starts it.
-const MEMBER_STOPPED: &str = "
-ALTER TABLE seats ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;
-";
-
-/// What a member's terminal was told is known to that terminal's own telling, in the host, and
-/// ends with the terminal. The store keeps what was sent and what was read.
-const NO_TOLD_MARKS: &str = "
-ALTER TABLE messages DROP COLUMN pointed_at_ms;
-";
-
-/// A worker holds one task at a time. The board's rules say so before they write; the store
-/// says so too, for the call that got past the rules.
-const ONE_OPEN_TASK: &str = "
-CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
-    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished');
-";
-
-const SCHEMA: &str = "
-CREATE TABLE projects (
-    id            INTEGER PRIMARY KEY,
-    slug          TEXT NOT NULL UNIQUE,
-    name          TEXT NOT NULL,
-    dir           TEXT NOT NULL UNIQUE,
-    created_at_ms INTEGER NOT NULL,
-    description   TEXT
-);
-CREATE TABLE seats (
-    id            INTEGER PRIMARY KEY,
-    project_id    INTEGER NOT NULL REFERENCES projects(id),
-    name          TEXT NOT NULL,
-    role          TEXT NOT NULL,
-    harness       TEXT NOT NULL,
-    model         TEXT,
-    args          TEXT NOT NULL,
-    pass          TEXT NOT NULL UNIQUE,
-    created_at_ms INTEGER NOT NULL,
-    stopped       INTEGER NOT NULL DEFAULT 0,
-    UNIQUE (project_id, name)
-);
-CREATE TABLE tasks (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id    INTEGER NOT NULL REFERENCES projects(id),
-    title         TEXT NOT NULL,
-    brief         TEXT NOT NULL,
-    state         TEXT NOT NULL,
-    assignee      INTEGER REFERENCES seats(id),
-    result        TEXT,
-    nudged        INTEGER NOT NULL DEFAULT 0,
-    created_at_ms INTEGER NOT NULL,
-    updated_at_ms INTEGER NOT NULL,
-    told          INTEGER NOT NULL DEFAULT 0,
-    said          TEXT,
-    given_by      INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE messages (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    project_id    INTEGER NOT NULL REFERENCES projects(id),
-    to_seat       INTEGER REFERENCES seats(id),
-    from_seat     INTEGER REFERENCES seats(id),
-    from_board    INTEGER NOT NULL DEFAULT 0,
-    task_id       INTEGER REFERENCES tasks(id),
-    kind          TEXT NOT NULL,
-    body          TEXT NOT NULL,
-    reply_to      INTEGER REFERENCES messages(id),
-    created_at_ms INTEGER NOT NULL,
-    read_at_ms    INTEGER,
-    said_unreached INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE conversations (
-    seat_id INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
-    task_id INTEGER NOT NULL DEFAULT 0,
-    harness TEXT NOT NULL,
-    name    TEXT NOT NULL,
-    PRIMARY KEY (seat_id, task_id)
-);
-CREATE TABLE seat_processes (
-    seat_id   INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
-    boot      TEXT NOT NULL,
-    pid       INTEGER NOT NULL,
-    unique_id INTEGER NOT NULL,
-    version   INTEGER NOT NULL,
-    closed    INTEGER NOT NULL DEFAULT 0,
-    terminal  INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (seat_id, boot, unique_id, version)
-);
-CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
-CREATE UNIQUE INDEX one_open_task_a_seat ON tasks (assignee)
-    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished');
-";
 
 #[derive(Debug, Error)]
 pub enum LedgerError {
@@ -318,6 +175,8 @@ pub enum LedgerError {
     Poisoned,
     #[error("the board's store was written by a newer ConsensFlow (layout {found}; this one reads {known})")]
     Newer { found: i64, known: i64 },
+    #[error("the board's store is of an earlier layout of this alpha ({found}), which is not brought up to this one ({known}): move it away and a new one is made")]
+    Older { found: i64, known: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,7 +398,7 @@ const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by";
-const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
+const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached";
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
@@ -593,7 +452,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         assignee,
         result,
         nudged: nudged != 0,
-        told: told == 1 || told == TOLD_AS_NOT_REACHED,
+        told: told != 0,
         said,
         given_by: (given_by != THE_PERSON).then_some(given_by),
     }))
@@ -663,15 +522,10 @@ impl Ledger {
                 })
             }
             older => {
-                // Each step in its turn, all of them or none.
-                let steps: String = UPGRADES
-                    .iter()
-                    .filter(|(from, _)| *from >= older)
-                    .map(|(_, sql)| *sql)
-                    .collect();
-                conn.execute_batch(&format!(
-                    "BEGIN; {steps} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))?;
+                return Err(LedgerError::Older {
+                    found: older,
+                    known: SCHEMA_VERSION,
+                })
             }
         }
         Ok(Self {
@@ -806,7 +660,7 @@ impl Ledger {
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO seats (project_id, name, role, harness, model, args, pass, created_at_ms)
+            "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 member.project_id,
@@ -842,7 +696,7 @@ impl Ledger {
         args: &[String],
     ) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE seats SET harness = ?2, model = ?3, args = ?4 WHERE id = ?1",
+            "UPDATE members SET harness = ?2, model = ?3, args = ?4 WHERE id = ?1",
             params![id, harness, model, list_text(args)],
         )?;
         Ok(())
@@ -851,7 +705,7 @@ impl Ledger {
     /// Writes down that the person stopped a member, or started it again.
     pub fn member_set_stopped(&self, id: i64, stopped: bool) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE seats SET stopped = ?2 WHERE id = ?1",
+            "UPDATE members SET stopped = ?2 WHERE id = ?1",
             params![id, i64::from(stopped)],
         )?;
         Ok(())
@@ -859,7 +713,7 @@ impl Ledger {
 
     pub fn member(&self, id: i64) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {MEMBER_COLS} FROM seats WHERE id = ?1"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1"),
             [id],
             member_row,
         )
@@ -867,7 +721,7 @@ impl Ledger {
 
     pub fn member_by_pass(&self, pass: &str) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {MEMBER_COLS} FROM seats WHERE pass = ?1"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE pass = ?1"),
             [pass],
             member_row,
         )
@@ -875,7 +729,7 @@ impl Ledger {
 
     pub fn member_by_name(&self, project_id: i64, name: &str) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {MEMBER_COLS} FROM seats WHERE project_id = ?1 AND name = ?2"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND name = ?2"),
             params![project_id, name],
             member_row,
         )
@@ -883,7 +737,7 @@ impl Ledger {
 
     pub fn members(&self, project_id: i64) -> Result<Vec<Member>, LedgerError> {
         self.many(
-            &format!("SELECT {MEMBER_COLS} FROM seats WHERE project_id = ?1 ORDER BY id"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 ORDER BY id"),
             [project_id],
             member_row,
         )
@@ -892,7 +746,7 @@ impl Ledger {
     pub fn chief(&self, project_id: i64) -> Result<Option<Member>, LedgerError> {
         self.one(
             &format!(
-                "SELECT {MEMBER_COLS} FROM seats WHERE project_id = ?1 AND role = 'chief' LIMIT 1"
+                "SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND role = 'chief' LIMIT 1"
             ),
             [project_id],
             member_row,
@@ -1025,7 +879,7 @@ impl Ledger {
     /// however often it is seen.
     pub fn member_process_seen(&self, member_id: i64, seen: &SeenProcess) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "INSERT OR IGNORE INTO seat_processes (seat_id, boot, pid, unique_id, version, closed, terminal)
+            "INSERT OR IGNORE INTO member_processes (member_id, boot, pid, unique_id, version, closed, terminal)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 member_id,
@@ -1043,7 +897,7 @@ impl Ledger {
     /// Every process that was written down for a member's terminals.
     pub fn member_processes(&self, member_id: i64) -> Result<Vec<SeenProcess>, LedgerError> {
         self.many(
-            "SELECT boot, pid, unique_id, version, closed, terminal FROM seat_processes WHERE seat_id = ?1
+            "SELECT boot, pid, unique_id, version, closed, terminal FROM member_processes WHERE member_id = ?1
              ORDER BY unique_id, version",
             [member_id],
             |row| {
@@ -1064,7 +918,7 @@ impl Ledger {
     /// Forgets what was written down of a member's terminals: nothing of theirs is running.
     pub fn member_processes_forget(&self, member_id: i64) -> Result<(), LedgerError> {
         self.conn()?
-            .execute("DELETE FROM seat_processes WHERE seat_id = ?1", [member_id])?;
+            .execute("DELETE FROM member_processes WHERE member_id = ?1", [member_id])?;
         Ok(())
     }
 
@@ -1073,7 +927,7 @@ impl Ledger {
     /// ended. Rows of the member's other terminals stay as they are.
     pub fn member_processes_closed(&self, member_id: i64, terminal: u64) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE seat_processes SET closed = ?3 WHERE seat_id = ?1 AND terminal = ?2 AND closed = 0",
+            "UPDATE member_processes SET closed = ?3 WHERE member_id = ?1 AND terminal = ?2 AND closed = 0",
             params![member_id, terminal.cast_signed(), Closed::ByAHost.stored()],
         )?;
         Ok(())
@@ -1091,8 +945,8 @@ impl Ledger {
         let all = conn.unchecked_transaction()?;
         for (unique, version) in gone {
             all.execute(
-                "DELETE FROM seat_processes
-                 WHERE seat_id = ?1 AND boot = ?2 AND unique_id = ?3 AND version = ?4",
+                "DELETE FROM member_processes
+                 WHERE member_id = ?1 AND boot = ?2 AND unique_id = ?3 AND version = ?4",
                 params![member_id, boot, unique.cast_signed(), i64::from(*version)],
             )?;
         }
@@ -1104,7 +958,7 @@ impl Ledger {
     /// ids begin again with each run, so those rows name nothing that runs now.
     pub fn member_processes_forget_other_runs(&self, boot: &str) -> Result<(), LedgerError> {
         self.conn()?
-            .execute("DELETE FROM seat_processes WHERE boot != ?1", [boot])?;
+            .execute("DELETE FROM member_processes WHERE boot != ?1", [boot])?;
         Ok(())
     }
 
@@ -1118,8 +972,8 @@ impl Ledger {
         name: &str,
     ) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "INSERT INTO conversations (seat_id, task_id, harness, name) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (seat_id, task_id) DO UPDATE SET harness = excluded.harness,
+            "INSERT INTO conversations (member_id, task_id, harness, name) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (member_id, task_id) DO UPDATE SET harness = excluded.harness,
                  name = excluded.name",
             params![member_id, task.unwrap_or(NO_TASK), harness, name],
         )?;
@@ -1133,7 +987,7 @@ impl Ledger {
         task: Option<i64>,
     ) -> Result<Option<(String, String)>, LedgerError> {
         self.one(
-            "SELECT harness, name FROM conversations WHERE seat_id = ?1 AND task_id = ?2",
+            "SELECT harness, name FROM conversations WHERE member_id = ?1 AND task_id = ?2",
             params![member_id, task.unwrap_or(NO_TASK)],
             |row| Ok(Ok((row.get(0)?, row.get(1)?))),
         )
@@ -1142,7 +996,7 @@ impl Ledger {
     /// Forgets one conversation of a member: its own, or a task's.
     pub fn conversation_forget(&self, member_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "DELETE FROM conversations WHERE seat_id = ?1 AND task_id = ?2",
+            "DELETE FROM conversations WHERE member_id = ?1 AND task_id = ?2",
             params![member_id, task.unwrap_or(NO_TASK)],
         )?;
         Ok(())
@@ -1160,7 +1014,7 @@ impl Ledger {
     /// starts afresh.
     pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
         self.conn()?
-            .execute("DELETE FROM conversations WHERE seat_id = ?1", [member_id])?;
+            .execute("DELETE FROM conversations WHERE member_id = ?1", [member_id])?;
         Ok(())
     }
 
@@ -1206,7 +1060,7 @@ impl Ledger {
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO messages
-                 (project_id, to_seat, from_seat, from_board, task_id, kind, body, reply_to,
+                 (project_id, to_member, from_member, from_board, task_id, kind, body, reply_to,
                   created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -1249,7 +1103,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_seat = ?1 AND read_at_ms IS NULL ORDER BY id"
+                 WHERE to_member = ?1 AND read_at_ms IS NULL ORDER BY id"
             ),
             [member_id],
             message_row,
@@ -1262,7 +1116,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_seat = ?1 AND task_id = ?2 AND kind = 'task'
+                 WHERE to_member = ?1 AND task_id = ?2 AND kind = 'task'
                  ORDER BY id"
             ),
             params![member_id, task_id],
@@ -1275,7 +1129,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE project_id = ?1 AND to_seat IS NULL AND read_at_ms IS NULL ORDER BY id"
+                 WHERE project_id = ?1 AND to_member IS NULL AND read_at_ms IS NULL ORDER BY id"
             ),
             [project_id],
             message_row,
@@ -1285,9 +1139,9 @@ impl Ledger {
     /// Every member that has something it has not read.
     pub fn members_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
-            "SELECT DISTINCT to_seat FROM messages
-             WHERE to_seat IS NOT NULL AND read_at_ms IS NULL
-             ORDER BY to_seat",
+            "SELECT DISTINCT to_member FROM messages
+             WHERE to_member IS NOT NULL AND read_at_ms IS NULL
+             ORDER BY to_member",
             [],
             |row| row.get(0).map(Ok),
         )
@@ -1297,7 +1151,7 @@ impl Ledger {
     pub fn newest_unread(&self, member_id: i64) -> Result<Option<i64>, LedgerError> {
         Ok(self
             .one(
-                "SELECT max(id) FROM messages WHERE to_seat = ?1 AND read_at_ms IS NULL",
+                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL",
                 [member_id],
                 |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
             )?
@@ -1319,85 +1173,6 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// What the board kept of git up to the sixteenth layout, as that layout had it. A
-    /// store of an earlier layout is made in these tests from this build's, which has
-    /// none of the three: they are put back first, and each test then takes away what
-    /// its own layout did not have yet.
-    const BEFORE_NO_GIT: &str = "
-        CREATE TABLE task_copies (
-            task_id               INTEGER PRIMARY KEY REFERENCES tasks(id),
-            path                  TEXT NOT NULL,
-            branch                TEXT NOT NULL,
-            base_commit           TEXT NOT NULL,
-            carried_paths         TEXT NOT NULL,
-            uncopied_main_changes TEXT NOT NULL,
-            git_name              TEXT
-        );
-        CREATE TABLE task_shown (
-            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-            reader  INTEGER NOT NULL,
-            tree    TEXT NOT NULL,
-            PRIMARY KEY (task_id, reader)
-        );
-        CREATE TABLE accepting (
-            task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-            commit_id TEXT NOT NULL,
-            branch    TEXT NOT NULL,
-            asked_by  INTEGER NOT NULL,
-            told      INTEGER NOT NULL DEFAULT 0,
-            at_ms     INTEGER NOT NULL
-        );";
-
-    /// How many of the three tables the board kept of git are in a store.
-    fn kept_of_git(path: &std::path::Path) -> i64 {
-        Connection::open(path)
-            .unwrap()
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name IN ('task_copies', 'task_shown', 'accepting')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn a_store_of_the_sixteenth_layout_loses_what_the_board_kept_of_git() {
-        // The board does no git: a copy for each task, what each reader was shown of a
-        // task's changes, and a merge under way are kept no more. A store that has them
-        // opens, with its tasks as they were and without the three.
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        let seen = SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique: 7, version: 1, closed: Closed::No, terminal: 7 };
-        ledger.member_process_seen(worker.id, &seen).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(&format!(
-            "INSERT INTO task_copies VALUES ({id}, '/copies/demo/T-1', 'cf4/T-1', 'abc', '[]', '[]', 'T-1');
-             INSERT INTO task_shown VALUES ({id}, 0, 'tree');
-             INSERT INTO accepting VALUES ({id}, 'c1', 'main', 0, 0, 5);
-             UPDATE seat_processes SET closed = 2;
-             PRAGMA user_version = 16;",
-            id = task.id
-        ))
-        .unwrap();
-        drop(old);
-        assert_eq!(kept_of_git(&path), 3);
-
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(task));
-        // What an accept had kept a copy with is what a host ended the terminal of.
-        assert_eq!(ledger.member_processes(worker.id).unwrap()[0].closed, Closed::ByAHost);
-        drop(ledger);
-        assert_eq!(kept_of_git(&path), 0);
-        let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
 
     fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
         NewMember {
@@ -1559,483 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn a_store_of_the_first_layout_is_brought_up_to_this_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        drop(Ledger::open(&path).unwrap());
-        // As the first layout left it: no rule in the store about a worker's open tasks, a
-        // mark on each message for what a terminal was told, and no member that is stopped.
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(
-            "DROP INDEX one_open_task_a_seat;
-             ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
-             ALTER TABLE seats DROP COLUMN stopped;
-             ALTER TABLE task_copies DROP COLUMN git_name;
-             ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes;
-             PRAGMA user_version = 1;",
-        )
-        .unwrap();
-        drop(old);
-
-        drop(Ledger::open(&path).unwrap());
-        let now = Connection::open(&path).unwrap();
-        let version: i64 = now.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        let rules: i64 = now
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name = 'one_open_task_a_seat'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(rules, 1);
-        assert_eq!(told_marks(&now), 0);
-    }
-
-    /// How many columns of the messages table are the mark of what a terminal was told.
-    fn told_marks(store: &Connection) -> i64 {
-        store
-            .query_row(
-                "SELECT count(*) FROM pragma_table_info('messages') WHERE name = 'pointed_at_ms'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn a_store_of_the_second_layout_loses_its_marks_of_what_was_told() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        drop(Ledger::open(&path).unwrap());
-        let old = Connection::open(&path).unwrap();
-        assert_eq!(told_marks(&old), 0, "a new store has none");
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(
-            "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
-             ALTER TABLE seats DROP COLUMN stopped;
-             ALTER TABLE task_copies DROP COLUMN git_name;
-             ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes;
-             PRAGMA user_version = 2;",
-        )
-        .unwrap();
-        drop(old);
-
-        // It opens, and what was in it is read as before.
-        let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.members_with_unread().unwrap().is_empty());
-        drop(ledger);
-        let now = Connection::open(&path).unwrap();
-        let version: i64 = now.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(told_marks(&now), 0);
-    }
-
-    #[test]
-    fn a_store_of_the_third_layout_gets_members_none_of_which_is_stopped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap();
-        assert!(!worker.stopped);
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(
-            "ALTER TABLE seats DROP COLUMN stopped;
-             ALTER TABLE task_copies DROP COLUMN git_name;
-             ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes;
-             PRAGMA user_version = 3;",
-        )
-            .unwrap();
-        drop(old);
-
-        // It opens, the member is there as before, and it is not stopped.
-        let ledger = Ledger::open(&path).unwrap();
-        let read = ledger.member(worker.id).unwrap().unwrap();
-        assert_eq!((read.name.as_str(), read.stopped), ("w1", false));
-        // Stopped by the person, it stays so for whoever opens the store next.
-        ledger.member_set_stopped(worker.id, true).unwrap();
-        drop(ledger);
-        let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.member(worker.id).unwrap().unwrap().stopped);
-        ledger.member_set_stopped(worker.id, false).unwrap();
-        assert!(!ledger.member(worker.id).unwrap().unwrap().stopped);
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_fourth_layout_is_brought_up_with_its_copies_kept_no_more() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(
-            "ALTER TABLE task_copies DROP COLUMN git_name;
-             ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes;
-             PRAGMA user_version = 4;",
-        )
-        .unwrap();
-        drop(old);
-
-        // It opens, with its task as before; the copies it kept are kept no more.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(task));
-        drop(ledger);
-        assert_eq!(kept_of_git(&path), 0);
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_fifth_layout_gets_projects_with_no_description() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        ledger.project_describe(project.id, Some("for the demo")).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(
-            "ALTER TABLE projects DROP COLUMN description;
-             ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes;
-             PRAGMA user_version = 5;",
-        )
-        .unwrap();
-        drop(old);
-
-        // It opens, the project is there as before, and it has no description.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(
-            ledger.project(project.id).unwrap(),
-            Some(Project { description: None, ..project })
-        );
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_sixth_layout_gets_tasks_nobody_was_told_of() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        ledger.task_set_told(task.id, true).unwrap();
-        assert!(ledger.task(task.id).unwrap().unwrap().told);
-        ledger.task_set_told(task.id, false).unwrap();
-        assert!(!ledger.task(task.id).unwrap().unwrap().told);
-        ledger.task_set_told(task.id, true).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 6;")
-            .unwrap();
-        drop(old);
-
-        // It opens, the task is there as before, and nobody was told of it.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(Task { told: false, ..task }));
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_seventh_layout_gets_tasks_with_nothing_said_of_them() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        ledger.task_set_told(task.id, true).unwrap();
-        ledger.task_set_said(task.id, Some("I wrote the file.")).unwrap();
-        let kept = ledger.task(task.id).unwrap().unwrap();
-        assert_eq!(kept.said.as_deref(), Some("I wrote the file."));
-        ledger.task_set_said(task.id, None).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 7;")
-            .unwrap();
-        drop(old);
-
-        // It opens, the task is there as before with what was told of it, and nothing said.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(Task { told: true, said: None, ..task }));
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_eighth_layout_gets_messages_nobody_was_told_of() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let message = ledger
-            .message_add(
-                &NewMessage {
-                    project_id: project.id,
-                    to: Party::Person,
-                    from: Party::Board,
-                    task_id: None,
-                    kind: MessageKind::Note,
-                    body: "a note",
-                    reply_to: None,
-                },
-                1,
-            )
-            .unwrap();
-        assert!(!message.said_unreached);
-        ledger.message_set_said_unreached(message.id, true).unwrap();
-        assert!(ledger.message(message.id).unwrap().unwrap().said_unreached);
-        ledger.message_set_said_unreached(message.id, false).unwrap();
-        assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 8;")
-            .unwrap();
-        drop(old);
-
-        // It opens, the message is there as before, and nobody was told of it.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.message(message.id).unwrap(), Some(message));
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_ninth_layout_is_brought_up_to_this_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 9;").unwrap();
-        drop(old);
-
-        // It opens, with the task as before; what a reader was shown is kept no more.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
-        drop(ledger);
-        assert_eq!(kept_of_git(&path), 0);
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_tenth_layout_is_brought_up_to_this_one() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        let other = ledger.task_add(project.id, "More", "Do more.", 1).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 10;").unwrap();
-        drop(old);
-
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
-        assert_eq!(ledger.task(other.id).unwrap(), Some(other.clone()));
-        drop(ledger);
-        assert_eq!(kept_of_git(&path), 0);
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_eleventh_layout_gets_no_conversation_kept() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let member = ledger
-            .member_add(&NewMember { project_id: project.id, name: "w1", role: MemberRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
-            .unwrap();
-        // The member's own, and one for each task; the last one written counts; each is
-        // forgotten alone, by task, or with the member's others.
-        assert_eq!(ledger.conversation_of(member.id, None).unwrap(), None);
-        ledger.conversation_set(member.id, None, "pi", "own").unwrap();
-        ledger.conversation_set(member.id, Some(4), "pi", "four").unwrap();
-        ledger.conversation_set(member.id, Some(4), "codex", "four-again").unwrap();
-        ledger.conversation_set(member.id, Some(5), "pi", "five").unwrap();
-        let named = |task| ledger.conversation_of(member.id, task).unwrap();
-        assert_eq!(named(None), Some(("pi".to_owned(), "own".to_owned())));
-        assert_eq!(named(Some(4)), Some(("codex".to_owned(), "four-again".to_owned())));
-        ledger.conversations_forget_for_task(4).unwrap();
-        assert_eq!((named(Some(4)), named(Some(5)).is_some(), named(None).is_some()), (None, true, true));
-        ledger.conversation_forget(member.id, None).unwrap();
-        assert_eq!((named(None), named(Some(5)).is_some()), (None, true));
-        ledger.conversations_forget_for_member(member.id).unwrap();
-        assert_eq!(named(Some(5)), None);
-        ledger.conversation_set(member.id, None, "pi", "own").unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 11;").unwrap();
-        drop(old);
-
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.conversation_of(member.id, None).unwrap(), None);
-        ledger.conversation_set(member.id, None, "pi", "own").unwrap();
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_twelfth_layout_gets_tasks_the_person_gave() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        assert_eq!(task.given_by, None);
-        ledger.task_set_given_by(task.id, Some(7)).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap().unwrap().given_by, Some(7));
-        ledger.task_set_given_by(task.id, None).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap().unwrap().given_by, None);
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 12;").unwrap();
-        drop(old);
-
-        // It opens, and a task that was there is one the person gave: nothing said otherwise.
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.task(task.id).unwrap(), Some(task));
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn a_store_of_the_thirteenth_layout_gets_no_process_written_down() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("board.sqlite3");
-        let ledger = Ledger::open(&path).unwrap();
-        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let member = ledger
-            .member_add(&NewMember { project_id: project.id, name: "w1", role: MemberRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
-            .unwrap();
-        let seen = |unique: u64, version: u32| SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique, version, closed: Closed::No, terminal: 7 };
-        // Each identity once, however often it is seen; a unique id of the whole 64 bits.
-        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
-        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
-        ledger.member_process_seen(member.id, &seen(7, 2)).unwrap();
-        ledger.member_process_seen(member.id, &seen(u64::MAX, 3)).unwrap();
-        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 3);
-        assert!(ledger.member_processes(member.id).unwrap().contains(&seen(u64::MAX, 3)));
-        // Some of them named, to be forgotten: they go, and the rest stays.
-        ledger.member_processes_drop(member.id, "boot-1", &[(7, 2), (99, 1)]).unwrap();
-        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 2);
-        ledger.member_process_seen(member.id, &seen(7, 2)).unwrap();
-        // Another run of the machine: its rows go, and this run's stay.
-        let earlier = SeenProcess { boot: "boot-0".to_owned(), pid: 4242, unique: 7, version: 1, closed: Closed::No, terminal: 7 };
-        ledger.member_process_seen(member.id, &earlier).unwrap();
-        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 4);
-        ledger.member_processes_forget_other_runs("boot-1").unwrap();
-        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 3);
-        ledger.member_processes_forget(member.id).unwrap();
-        assert!(ledger.member_processes(member.id).unwrap().is_empty());
-        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("DROP TABLE seat_processes; PRAGMA user_version = 13;").unwrap();
-        drop(old);
-
-        let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.member_processes(member.id).unwrap().is_empty());
-        // A store of the fourteenth layout has the rows, and none of them is marked as of
-        // a terminal a host ended; marked, they stay so, and new ones are not.
-        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
-        drop(ledger);
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch(
-            "ALTER TABLE seat_processes DROP COLUMN terminal; ALTER TABLE seat_processes DROP COLUMN closed; PRAGMA user_version = 14;",
-        )
-        .unwrap();
-        drop(old);
-        let ledger = Ledger::open(&path).unwrap();
-        // And of no terminal that is known: the terminal was not written then.
-        let of_no_terminal = SeenProcess { terminal: 0, ..seen(7, 1) };
-        assert_eq!(ledger.member_processes(member.id).unwrap(), std::slice::from_ref(&of_no_terminal));
-        drop(ledger);
-        // A store of the fifteenth layout has the mark, and no terminal with its rows.
-        let old = Connection::open(&path).unwrap();
-        old.execute_batch(BEFORE_NO_GIT).unwrap();
-        old.execute_batch("ALTER TABLE seat_processes DROP COLUMN terminal; PRAGMA user_version = 15;").unwrap();
-        drop(old);
-        let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.member_processes(member.id).unwrap(), [of_no_terminal]);
-        // Marked terminal by terminal: a host that ended one terminal says nothing of the
-        // rows of another, and a row written afterwards is not marked.
-        ledger.member_process_seen(member.id, &SeenProcess { terminal: 8, ..seen(8, 1) }).unwrap();
-        ledger.member_process_seen(member.id, &SeenProcess { terminal: 9, ..seen(9, 1) }).unwrap();
-        ledger.member_processes_closed(member.id, 8).unwrap();
-        ledger.member_process_seen(member.id, &SeenProcess { terminal: 8, ..seen(10, 1) }).unwrap();
-        let marks = |ledger: &Ledger| -> Vec<(u64, Closed)> {
-            ledger.member_processes(member.id).unwrap().iter().map(|row| (row.unique, row.closed)).collect()
-        };
-        assert_eq!(marks(&ledger), [(7, Closed::No), (8, Closed::ByAHost), (9, Closed::No), (10, Closed::No)]);
-        let version: i64 = Connection::open(&path)
-            .unwrap()
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
-    }
-
-    #[test]
     fn a_project_keeps_its_short_name_and_folder_when_it_is_renamed_and_described() {
         let tmp = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
@@ -2093,6 +1391,20 @@ mod tests {
                 ..member
             })
         );
+    }
+
+    #[test]
+    fn a_store_of_an_earlier_layout_is_not_opened_and_says_what_to_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        drop(Ledger::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", 17)
+            .unwrap();
+        let refused = Ledger::open(&path).err().expect("an earlier layout was opened");
+        assert!(matches!(refused, LedgerError::Older { found: 17, known: SCHEMA_VERSION }));
+        assert!(refused.to_string().contains("move it away and a new one is made"), "{refused}");
     }
 
     #[test]
