@@ -202,7 +202,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
     if (!answer.ok) {
       setSaid(answer.why);
     } else if (answer.reply.reply === "projectClosed") {
-      setSaid(answer.reply.all_ended ? null : "Closed, and something a terminal started could not be ended: look at its seat's line.");
+      setSaid(answer.reply.all_ended ? null : "Closed, and something a terminal started could not be ended: look at that team member's line.");
     }
     refresh();
   };
@@ -227,7 +227,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
         <button type="button" className="quiet-button" disabled={!board || !project} onClick={() => project && setDialog({ kind: "settings", slug: project, fromMenu: false })}>
           Project settings
         </button>
-        <button type="button" className="quiet-button" disabled={!board || !project || board.project.paused || closing} title="End this project's terminals and pause it. Resume brings its seats back." onClick={closeProject}>
+        <button type="button" className="quiet-button" disabled={!board || !project || board.project.paused || closing} title="End this project's terminals and pause it. Resume brings its team back." onClick={closeProject}>
           {closing ? "Closing…" : "Close"}
         </button>
         <button type="button" className="primary-button" disabled={state.kind !== "connected"} onClick={() => setDialog({ kind: "newProject" })}>

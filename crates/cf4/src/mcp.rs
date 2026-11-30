@@ -29,13 +29,13 @@ fn tools(chief: bool) -> Value {
     let say = json!({
         "name": "say",
         "description": if chief {
-            "Write to a seat by its name, or to the person as \"you\"."
+            "Write to a team member by its name, or to the person as \"you\"."
         } else {
-            "Write to the Chief by its seat name, or to the person as \"you\"."
+            "Write to the Chief by its name, or to the person as \"you\"."
         },
         "inputSchema": {
             "type": "object",
-            "properties": { "to": text("A seat's name, or \"you\""), "body": text("The text") },
+            "properties": { "to": text("A team member's name, or \"you\""), "body": text("The text") },
             "required": ["to", "body"]
         }
     });
@@ -73,7 +73,7 @@ fn tools(chief: bool) -> Value {
     };
     json!([
         inbox,
-        { "name": "board_show", "description": "See the seats, their live status, and the tasks.", "inputSchema": nothing },
+        { "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing },
         {
             "name": "task_new",
             "description": "Write a task and, with `to`, give it to a worker. The worker gets its own copy of the project.",
@@ -82,7 +82,7 @@ fn tools(chief: bool) -> Value {
                 "properties": {
                     "title": text("A short title"),
                     "brief": text("What to do, complete enough to be done alone"),
-                    "to": text("The worker's seat name")
+                    "to": text("The worker's name")
                 },
                 "required": ["title", "brief"]
             }
@@ -92,7 +92,7 @@ fn tools(chief: bool) -> Value {
             "description": "Give a task that is in the backlog to a worker.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "task_id": text("The task (T-<n>)"), "seat": text("The worker's seat name") },
+                "properties": { "task_id": text("The task (T-<n>)"), "seat": text("The worker's name") },
                 "required": ["task_id", "seat"]
             }
         },
@@ -128,7 +128,7 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
         .as_array()
         .is_some_and(|list| list.iter().any(|tool| tool["name"] == name));
     if !offered {
-        return Err(format!("the board has no tool named {name} for this seat"));
+        return Err(format!("the board has no tool named {name} for this team member"));
     }
     let need = |key: &str| {
         arguments
@@ -182,7 +182,7 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
             task_id: need("task_id")?,
             note: need("note")?,
         },
-        other => return Err(format!("the board has no tool named {other} for this seat")),
+        other => return Err(format!("the board has no tool named {other} for this team member")),
     })
 }
 
@@ -397,10 +397,10 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dance"}}),
                 json!({"jsonrpc":"2.0","id":4,"method":"resources/list"}),
             ],
-            &mut |_| Err("this seat holds no such task".to_owned()),
+            &mut |_| Err("this team member holds no such task".to_owned()),
         );
         assert_eq!(answers[0]["result"]["isError"], true);
-        assert_eq!(answers[0]["result"]["content"][0]["text"], "this seat holds no such task");
+        assert_eq!(answers[0]["result"]["content"][0]["text"], "this team member holds no such task");
         assert_eq!(answers[1]["result"]["content"][0]["text"], "ask needs question");
         assert_eq!(answers[2]["result"]["isError"], true);
         assert_eq!(answers[3]["error"]["code"], -32601);

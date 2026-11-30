@@ -18,12 +18,12 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
-        why: "the board's own tools, and the cf4 commands a seat has, run without a question \
+        why: "the board's own tools, and the cf4 commands a team member has, run without a question \
               each time; everything else asks as the person has set it",
     },
     Flag {
-        flag: "--append-system-prompt <the seat's role text>",
-        why: "adds the seat's place on the board to Claude Code's own instructions; nothing \
+        flag: "--append-system-prompt <the team member's role text>",
+        why: "adds the team member's place on the board to Claude Code's own instructions; nothing \
               of them is replaced",
     },
     Flag {
@@ -31,20 +31,20 @@ const FLAGS: &[Flag] = &[
         why: "one hook for this launch, beside the person's own: as a turn ends, Claude Code \
               hands it the agent's last reply, which it leaves in a file so that the Chief \
               can be told in the worker's own words. It prints nothing and never holds a \
-              turn. Left out when the seat's own arguments carry --settings: those are kept",
+              turn. Left out when the team member's own arguments carry --settings: those are kept",
     },
     Flag {
         flag: "--session-id <a name the board made>",
-        why: "the conversation's name, given as it starts, so that the seat comes back to it; \
-              left out when the seat's own arguments say which conversation it is to be in",
+        why: "the conversation's name, given as it starts, so that the team member comes back to it; \
+              left out when the team member's own arguments say which conversation it is to be in",
     },
     Flag {
         flag: "--resume <that name>",
-        why: "in place of --session-id, when the seat comes back to its conversation",
+        why: "in place of --session-id, when the team member comes back to its conversation",
     },
     Flag {
         flag: "--model <model>",
-        why: "only when the seat names a model",
+        why: "only when the team member names a model",
     },
 ];
 

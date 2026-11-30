@@ -469,7 +469,7 @@ fn role_from(text: &str) -> Result<SeatRole, LedgerError> {
     match text {
         "chief" => Ok(SeatRole::Chief),
         "worker" => Ok(SeatRole::Worker),
-        other => Err(LedgerError::Unknown(format!("seat role {other:?}"))),
+        other => Err(LedgerError::Unknown(format!("team member role {other:?}"))),
     }
 }
 

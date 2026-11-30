@@ -111,7 +111,7 @@ describe("what a folded group says beside its name", () => {
   });
 
   it("counts seats at work, seats that wait for the person, seats that need the person, and tasks done", () => {
-    const gone: SeatView = { ...seat("w5", "worker"), held: "its terminal is gone while T-5 is under way; start it again with: cf4 seat start w5" };
+    const gone: SeatView = { ...seat("w5", "worker"), held: "its terminal is gone while T-5 is under way; start it again with: cf4 team start w5" };
     const view = board(
       [running("w1", "working"), running("w2", "working"), running("w3", "blocked"), running("w4", "error"), gone, running("w6", "done")],
       [task(5, "working", "w5"), task(6, "done", "w6"), task(7, "done", "w6")],

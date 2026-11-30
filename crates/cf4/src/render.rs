@@ -69,11 +69,11 @@ pub fn board(view: &BoardView) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
     if view.project.paused {
         // Said first: nothing below is started by the board until it is resumed.
-        out.push_str("Paused: its seats are not started until it is resumed. Resume it with: cf4 project resume\n");
+        out.push_str("Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n");
     }
-    out.push_str("Seats\n");
+    out.push_str("Team\n");
     if view.seats.is_empty() {
-        out.push_str("  none yet; add one with: cf4 seat add <name> --harness <harness>\n");
+        out.push_str("  none yet; add one with: cf4 team add <name> --harness <harness>\n");
     }
     for seat in &view.seats {
         let role = match seat.role {
@@ -221,7 +221,7 @@ pub fn reply(reply: &BoardReply) -> String {
             not_started,
         } => {
             let mut out = match started.as_slice() {
-                [] => format!("{} is resumed. No seat had anything to be started for.\n", project.name),
+                [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),
                 seats => format!("{} is resumed. Started: {}.\n", project.name, seats.join(", ")),
             };
             for seat in not_started {
@@ -248,7 +248,7 @@ pub fn reply(reply: &BoardReply) -> String {
             let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
             out
         }),
-        BoardReply::Seat { seat } => format!("Seat {} ({}) is on the board.\n", seat.name, seat.harness),
+        BoardReply::Seat { seat } => format!("Team member {} ({}) is on the board.\n", seat.name, seat.harness),
         BoardReply::SeatChanged { seat } => {
             let on = match &seat.model {
                 Some(model) => format!("{} ({model})", seat.harness),
@@ -266,11 +266,11 @@ pub fn reply(reply: &BoardReply) -> String {
             all_ended: true,
         } => format!(
             "{name} is stopped: its terminal is ended, and it is not started again until you \
-             run: cf4 seat start {name}\n",
+             run: cf4 team start {name}\n",
             name = seat.name
         ),
         BoardReply::SeatStopped { seat, .. } => format!(
-            "{name} is stopped, and is not started again until you run: cf4 seat start {name}\n\
+            "{name} is stopped, and is not started again until you run: cf4 team start {name}\n\
              Not everything its terminal started is seen to be gone: something could not be \
              ended, or the board could not tell.\n",
             name = seat.name

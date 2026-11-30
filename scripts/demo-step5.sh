@@ -5,9 +5,9 @@
 #   scripts/demo-step5.sh codex          claude | codex | pi | devin | muse | agy
 #   MODEL=<model> scripts/demo-step5.sh codex
 #
-# Both seats run that harness on your own login, on a small model. Everything happens in a
+# Both team members run that harness on your own login, on a small model. Everything happens in a
 # scratch folder this script makes and names at the end. None of your harness settings are
-# read or changed. In the scratch folder only, the seats are started so that they do not ask
+# read or changed. In the scratch folder only, both are started so that they do not ask
 # before each step, and the Chief is told that its folder is trusted.
 #
 # The window stays open until you close it; then the host and everything it runs are ended.
@@ -73,15 +73,15 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add >/dev/null
-# Both seats work in the project's own folder, which here is new to the harness.
+# Both work in the project's own folder, which here is new to the harness.
 case "$HARNESS" in
     codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
     devin) set -- "$@" --respect-workspace-trust false ;;
     muse)  set -- "$@" --trust-workspace ;;
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
-"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
-"$CF4" seat add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
+"$CF4" team add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
+"$CF4" team add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" say chief "Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1. Say in the task that the file is to be written directly, with no shell command and no git command. Do not accept it: I will look at it in the window and accept it myself. Tell me when it is done." >/dev/null
 
 echo

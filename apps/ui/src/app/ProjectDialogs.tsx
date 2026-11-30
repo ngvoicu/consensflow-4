@@ -372,14 +372,14 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
           {project.name}, in {project.dir}. Its name and its description are changed from its menu in the list of projects: right-click it there.
         </p>
         <fieldset className="project-section">
-          <legend>Staff</legend>
-          <p className="dialog-help">Every seat of the project: who it is and what it runs on. A change is what the seat runs on from its next start; a terminal that is running goes on as it was started.</p>
-          {seats.length === 0 ? <p className="dialog-note">No seats yet.</p> : null}
+          <legend>Team</legend>
+          <p className="dialog-help">Everyone on the project's team: who it is and what it runs on. A change is what a team member runs on from its next start; a terminal that is running goes on as it was started.</p>
+          {seats.length === 0 ? <p className="dialog-note">No team members yet.</p> : null}
           {seats.length > 0 ? (
             <table className="staff">
               <thead>
                 <tr>
-                  <th scope="col">Seat</th>
+                  <th scope="col">Team member</th>
                   <th scope="col">Runs on</th>
                   <th scope="col">Arguments</th>
                   <th scope="col">
@@ -406,10 +406,10 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
               {open.seat === null ? (
                 <label>
                   Name
-                  <input aria-label="Name of the seat" value={open.draft.name} onChange={(event) => setOpen({ ...open, draft: { ...open.draft, name: event.target.value } })} required autoComplete="off" spellCheck={false} autoFocus />
+                  <input aria-label="Name of the team member" value={open.draft.name} onChange={(event) => setOpen({ ...open, draft: { ...open.draft, name: event.target.value } })} required autoComplete="off" spellCheck={false} autoFocus />
                 </label>
               ) : null}
-              <SeatFields draft={open.draft} harnesses={harnesses} onChange={(draft) => setOpen({ ...open, draft })} about={open.seat ?? "the new seat"} />
+              <SeatFields draft={open.draft} harnesses={harnesses} onChange={(draft) => setOpen({ ...open, draft })} about={open.seat ?? "the new team member"} />
               <button type="submit" className="primary-button" disabled={busy}>
                 {open.seat === null ? "Add" : "Save"}
               </button>

@@ -16,7 +16,7 @@ Workers do the work in this project's folder, one task at a time.
 
 - When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on. You are brought one message at a time: act on it and end your turn, and you are brought the next.
 - To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
-- To see the seats and the tasks: cf4 board
+- To see the team members and the tasks: cf4 board
 - When a worker reports a result, read it, and look at what it did in the project's folder where you need to. Then accept it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\". The work is in the project's folder already: accepting a result changes nothing there.
 - To answer a worker's question: cf4 answer <m-n> \"<answer>\"
 - To ask the person: cf4 ask \"<question>\". To tell the person something: cf4 say you \"<text>\"
@@ -200,7 +200,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 ),
             };
             let gave_up_how = if stopped {
-                "The board starts no seat that was stopped."
+                "The board starts no team member that was stopped."
             } else {
                 "The board has stopped trying by itself."
             };
@@ -246,7 +246,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             // is started: the Chief's own line does it, and so does the person's.
             let line = format!("A line to it starts it again: cf4 say {worker} \"<what to do>\"");
             let next = if with.for_the_person {
-                format!("{line}; or start it with: cf4 seat start {worker}.")
+                format!("{line}; or start it with: cf4 team start {worker}.")
             } else {
                 format!("{line}.")
             };
@@ -283,7 +283,7 @@ fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person:
              {ask_the_person}."
         ),
         (GaveUp::NotStarted | GaveUp::Stopped, true) => {
-            format!("Start it with: cf4 seat start {seat}.")
+            format!("Start it with: cf4 team start {seat}.")
         }
         (GaveUp::NotStarted | GaveUp::Stopped, false) => {
             format!("Only the person can start it: {ask_the_person}.")
@@ -337,7 +337,7 @@ pub fn unread_body(
         (false, _) => why,
     };
     let gave_up_how = if stopped {
-        "The board starts no seat that was stopped."
+        "The board starts no team member that was stopped."
     } else {
         "The board has stopped trying by itself."
     };

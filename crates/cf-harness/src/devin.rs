@@ -11,11 +11,11 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--process-model in-process",
         why: "the agent runs inside this pane and not in Devin's shared background daemon, so \
-              closing the pane ends it and the seat's pass reaches its commands",
+              closing the pane ends it and the team member's pass reaches its commands",
     },
     Flag {
         flag: "--model <model>",
-        why: "only when the seat names a model",
+        why: "only when the team member names a model",
     },
 ];
 

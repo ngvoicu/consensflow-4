@@ -7,40 +7,40 @@ use cf_proto::{BoardCall, SeatRole};
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
 
-For an agent in a seat
+For an agent on the team
   cf4 inbox                           read what is new for you
   cf4 task show                       read the task you hold again
   cf4 task finish \"<result>\"          report your task's result, in one line
   cf4 ask \"<question>\"                ask the Chief (the Chief asks the person)
   cf4 answer <m-n> \"<answer>\"         answer a question put to you
-  cf4 say <seat|you> \"<text>\"         write to a seat, or to the person (\"you\")
+  cf4 say <name|you> \"<text>\"         write to a team member, or to the person (\"you\")
 
 For the Chief, and for you
-  cf4 board [--watch]                 seats, their live status, and tasks
-  cf4 task new \"<title>\" [--brief \"<text>\"] [--to <seat>]
-  cf4 task assign <T-n> <seat>        give a task to a worker
+  cf4 board [--watch]                 the team, its live status, and tasks
+  cf4 task new \"<title>\" [--brief \"<text>\"] [--to <name>]
+  cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
                                       in the project's folder already
   cf4 task rework <T-n> \"<note>\"      send a done task back
 
 You only, from a terminal of your own
-  cf4 screen <seat>                   what a seat's terminal shows now
+  cf4 screen <name>                   what a team member's terminal shows now
   cf4 host stop                       end the host and every terminal it runs
   cf4 project add [<folder>] [--name <name>]
   cf4 project list                    each project's short name, its name, its folder
-  cf4 project resume                  bring a paused project's seats back, each in its own
-                                      conversation; a seat you stopped stays stopped
+  cf4 project resume                  bring a paused project's team back, each in its own
+                                      conversation; a team member you stopped stays stopped
   cf4 project close                   end the project's terminals and pause it
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 harnesses                       the harnesses this host runs, and which are installed
-  cf4 seat add <name> --harness <harness> [--role chief|worker] [--model <model>]
+  cf4 team add <name> --harness <harness> [--role chief|worker] [--model <model>]
                [-- <your own arguments for the harness>]
-  cf4 seat change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
+  cf4 team change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
                                       what it runs on from its next start, said whole
-  cf4 seat stop <name>                end a seat's terminal; it is not started again by itself
-  cf4 seat start <name>               let it be started again, and start it now if it has work
+  cf4 team stop <name>                end a team member's terminal; it is not started again by itself
+  cf4 team start <name>               let it be started again, and start it now if it has work
 
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
@@ -99,11 +99,11 @@ fn shape_of(verb: &[&str]) -> Shape {
             values: &["--name"],
             ..Shape::default()
         },
-        ["seat", "add"] => Shape {
+        ["team", "add"] => Shape {
             values: &["--role", "--harness", "--model"],
             ..Shape::default()
         },
-        ["seat", "change"] => Shape {
+        ["team", "change"] => Shape {
             values: &["--harness", "--model"],
             ..Shape::default()
         },
@@ -287,7 +287,7 @@ impl Line {
     /// the command's name. Never run as the command with "--help" for its text.
     fn asks_for_help(&self) -> bool {
         let named = match self.words.first().map(String::as_str) {
-            Some("project" | "seat" | "task" | "copy" | "host") => 2,
+            Some("project" | "team" | "task" | "host") => 2,
             _ => 1,
         };
         self.help
@@ -382,7 +382,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["screen", ..] => {
             no_more(&all, 2, "screen")?;
             Command::Screen {
-                seat: one(&all, 1, "which seat")?.to_owned(),
+                seat: one(&all, 1, "which team member")?.to_owned(),
             }
         }
         ["inbox", ..] => {
@@ -440,20 +440,20 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 name,
             })
         }
-        ["seat", "add"] => {
+        ["team", "add"] => {
             let role = match line.option("--role").as_deref() {
                 None | Some("worker") => SeatRole::Worker,
                 Some("chief") => SeatRole::Chief,
-                Some(other) => return Err(format!("a seat's role is chief or worker, not {other}")),
+                Some(other) => return Err(format!("a team member's role is chief or worker, not {other}")),
             };
             let harness = line
                 .option("--harness")
-                .ok_or("say which harness the seat runs: --harness <harness>")?;
+                .ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             // What comes after `--` is the harness's own arguments for this seat.
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::SeatAdd {
-                name: one(&words, 2, "the seat's name")?.to_owned(),
+                name: one(&words, 2, "the team member's name")?.to_owned(),
                 role,
                 harness,
                 model,
@@ -471,29 +471,29 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 1, "harnesses")?;
             Command::Call(BoardCall::Harnesses)
         }
-        ["seat", "change"] => {
+        ["team", "change"] => {
             let harness = line
                 .option("--harness")
-                .ok_or("say which harness the seat runs: --harness <harness>")?;
+                .ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::SeatChange {
-                name: one(&words, 2, "the seat's name")?.to_owned(),
+                name: one(&words, 2, "the team member's name")?.to_owned(),
                 harness,
                 model,
                 args: after,
             })
         }
-        ["seat", "stop"] => {
+        ["team", "stop"] => {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::SeatStop {
-                name: one(&all, 2, "the seat's name")?.to_owned(),
+                name: one(&all, 2, "the team member's name")?.to_owned(),
             })
         }
-        ["seat", "start"] => {
+        ["team", "start"] => {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::SeatStart {
-                name: one(&all, 2, "the seat's name")?.to_owned(),
+                name: one(&all, 2, "the team member's name")?.to_owned(),
             })
         }
         ["task", "new"] => {
@@ -509,7 +509,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 4, &written)?;
             Command::Call(BoardCall::TaskAssign {
                 task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-                seat: one(&all, 3, "which seat")?.to_owned(),
+                seat: one(&all, 3, "which team member")?.to_owned(),
             })
         }
         // With no task named, a seat's own.
@@ -611,8 +611,8 @@ mod tests {
             &["project", "list", "--", "x"][..],
             &["board", "--", "x"],
             &["inbox", "x"],
-            &["seat", "stop", "w1", "--", "now"],
-            &["seat", "stop", "w1", "w2"],
+            &["team", "stop", "w1", "--", "now"],
+            &["team", "stop", "w1", "w2"],
             &["task", "accept", "T-1", "--", "anyway"],
             &["task", "assign", "T-1", "w1", "w2"],
             &["host", "stop", "--", "x"],
@@ -622,7 +622,7 @@ mod tests {
         }
         // What comes after `--` is what the command is about, as before it: a script that
         // puts `--` before a name is understood.
-        assert_eq!(call(&["seat", "stop", "--", "alpha"]), BoardCall::SeatStop { name: "alpha".to_owned() });
+        assert_eq!(call(&["team", "stop", "--", "alpha"]), BoardCall::SeatStop { name: "alpha".to_owned() });
         // After `--` every word is a word, dashes and all, and one that looks like a task's
         // name or like an option too.
         assert_eq!(
@@ -653,7 +653,7 @@ mod tests {
     fn an_option_is_read_as_it_is_written_or_the_command_is_not_run() {
         // `--option=value` is the option, as `--option value` is: left as a word, the
         // command ran on the project the person was in.
-        let stop = parsed(&["seat", "stop", "beta", "--project=docs"]).unwrap();
+        let stop = parsed(&["team", "stop", "beta", "--project=docs"]).unwrap();
         assert_eq!(stop.project.as_deref(), Some("docs"));
         assert_eq!(stop.command, Command::Call(BoardCall::SeatStop { name: "beta".to_owned() }));
         for line in [
@@ -705,7 +705,7 @@ mod tests {
             &["task", "finish", "Implemented", "--dry-run", "support"],
             &["ask", "Should", "we", "keep", "--model", "selection"],
             &["say", "w1", "go", "--to", "the", "store"],
-            &["seat", "stop", "w1", "--watch"],
+            &["team", "stop", "w1", "--watch"],
             &["inbox", "--anyway"],
             &["board", "--model", "x"],
         ] {
@@ -760,7 +760,7 @@ mod tests {
             &["-h"],
             &["help"],
             &["task", "new", "--help", "--to", "w1"],
-            &["seat", "stop", "--help"],
+            &["team", "stop", "--help"],
             &["board", "-h"],
         ] {
             assert_eq!(parsed(line).unwrap().command, Command::Help, "{line:?}");
@@ -846,7 +846,7 @@ mod tests {
         );
         assert_eq!(
             call(&[
-                "seat", "add", "w1", "--harness", "pi", "--model", "openai/small", "--",
+                "team", "add", "w1", "--harness", "pi", "--model", "openai/small", "--",
                 "--no-session", "--thinking", "off"
             ]),
             BoardCall::SeatAdd {
@@ -858,11 +858,11 @@ mod tests {
             }
         );
         assert!(matches!(
-            call(&["seat", "add", "chief", "--role", "chief", "--harness", "pi"]),
+            call(&["team", "add", "chief", "--role", "chief", "--harness", "pi"]),
             BoardCall::SeatAdd { role: SeatRole::Chief, .. }
         ));
-        assert!(parsed(&["seat", "add", "w1"]).is_err());
-        assert!(parsed(&["seat", "add", "w1", "--harness", "pi", "--role", "boss"]).is_err());
+        assert!(parsed(&["team", "add", "w1"]).is_err());
+        assert!(parsed(&["team", "add", "w1", "--harness", "pi", "--role", "boss"]).is_err());
     }
 
     #[test]

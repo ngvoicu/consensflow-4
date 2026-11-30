@@ -402,7 +402,7 @@ mod tests {
         let flags = [
             Flag {
                 flag: "--model <model>",
-                why: "only when the seat names a model",
+                why: "only when the team member names a model",
             },
             Flag {
                 flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox)",

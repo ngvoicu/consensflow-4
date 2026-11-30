@@ -1370,7 +1370,7 @@ impl BoardRuntime {
                 })
             }
             BoardCall::SeatStop { name } => {
-                let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 board.ledger().seat_set_stopped(seat.id, true)?;
                 // Its terminal is ended, with everything it started. That is the person's
                 // doing, and does not count as a harness that ended by itself. Whether all
@@ -1381,7 +1381,7 @@ impl BoardRuntime {
                     slot.start_error = None;
                 }
                 self.touched(project);
-                let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a seat")?;
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 Ok(BoardReply::SeatStopped {
                     seat: self.seat_view(&seat, true)?,
                     all_ended,
@@ -1468,13 +1468,13 @@ impl BoardRuntime {
                 })
             }
             BoardCall::SeatStart { name } => {
-                let seat = board.seat_to_stop_or_start(caller, project, &name, "start a seat")?;
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "start a team member")?;
                 board.ledger().seat_set_stopped(seat.id, false)?;
                 // The person's own try: what comes of it is said anew.
                 if let Some(slot) = self.slots().get_mut(&seat.id) {
                     slot.told_unread = false;
                 }
-                let seat = board.seat_to_stop_or_start(caller, project, &name, "start a seat")?;
+                let seat = board.seat_to_stop_or_start(caller, project, &name, "start a team member")?;
                 let has_pane = self
                     .slots()
                     .get(&seat.id)
@@ -1692,7 +1692,7 @@ impl BoardRuntime {
         while self.is_working(seat_id) {
             if Instant::now() >= give_up {
                 return Err(refused(format!(
-                    "the seat that holds {task_id} is still working; accept it when its turn \
+                    "the team member that holds {task_id} is still working; accept it when its turn \
                      has ended"
                 )));
             }
@@ -1718,7 +1718,7 @@ impl BoardRuntime {
         // turn since, it is at work on the task again.
         if task.assignee.is_some_and(|seat_id| self.is_working(seat_id)) {
             return Err(refused(format!(
-                "the seat that holds {label} is working again; accept it when its turn has ended"
+                "the team member that holds {label} is working again; accept it when its turn has ended"
             )));
         }
         let finished = self.board.accepted(task.id)?;
@@ -2765,7 +2765,7 @@ impl BoardRuntime {
                     if for_the_person {
                         format!(
                             "its terminal is gone while {task} is under way; start it again \
-                             with: cf4 seat start {}",
+                             with: cf4 team start {}",
                             seat.name
                         )
                     } else {
@@ -2783,7 +2783,7 @@ impl BoardRuntime {
             Some("it holds no task; it reads what waits with its next task".to_owned())
         } else if seat.stopped {
             Some(if for_the_person {
-                format!("you stopped it; start it again with: cf4 seat start {}", seat.name)
+                format!("you stopped it; start it again with: cf4 team start {}", seat.name)
             } else {
                 "the person stopped it; only the person can start it".to_owned()
             })

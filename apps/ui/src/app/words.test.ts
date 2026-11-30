@@ -23,7 +23,7 @@ describe("what the window says of an accept and of a seat it was asked to change
     expect(off({})).toEqual(["Its terminal is not running.", "It is started when there is something for it to read."]);
     expect(off({ stopped: true })).toEqual(["You stopped it.", "It is not started for a message until you start it."]);
     // The board's own reason comes first: nothing waits to be read, so nothing would start it.
-    const gone = "its terminal is gone while T-1 is under way; start it again with: cf4 seat start w1";
+    const gone = "its terminal is gone while T-1 is under way; start it again with: cf4 team start w1";
     expect(off({ held: gone })).toEqual(["Its terminal is not running.", gone]);
     expect(off({ held: "no such folder" })).toEqual(["Its terminal is not running.", "no such folder"]);
     // A worker with no task has nowhere to work: that is said, not that a message would start it.

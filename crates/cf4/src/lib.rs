@@ -36,7 +36,7 @@ impl Line {
             .seats
             .iter()
             .find(|shown| shown.name == seat)
-            .ok_or_else(|| format!("no seat is named {seat}"))?
+            .ok_or_else(|| format!("no team member is named {seat}"))?
             .pane_id
             .clone()
             .ok_or_else(|| format!("{seat} has no terminal running"))?;
@@ -197,7 +197,7 @@ pub fn run(
         // emptied on the way (a subshell, a script) must not become the person by it.
         let _ = writeln!(
             err,
-            "cf4: CF4_SEAT is set and empty; the board cannot tell which seat this is"
+            "cf4: CF4_SEAT is set and empty; the board cannot tell which team member this is"
         );
         return 2;
     }

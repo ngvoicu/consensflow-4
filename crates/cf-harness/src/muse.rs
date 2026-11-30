@@ -14,11 +14,11 @@ const FLAGS: &[Flag] = &[
         flag: "-c mcpServers.cf-board={\"command\",\"args\",\"env\":{\"<NAME>\":\"${<NAME>}\"}}",
         why: "the board's MCP server for this run, beside the person's own: Muse Code's \
               sandbox keeps the cf4 command from the host, so the tools are how the agent \
-              reaches the board. The seat's pass is handed to it by name, not written out",
+              reaches the board. The team member's pass is handed to it by name, not written out",
     },
     Flag {
         flag: "--model <model>",
-        why: "only when the seat names a model",
+        why: "only when the team member names a model",
     },
 ];
 

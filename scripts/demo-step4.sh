@@ -4,9 +4,9 @@
 #   scripts/demo-step4.sh codex          claude | codex | pi | devin | muse | agy
 #   MODEL=<model> scripts/demo-step4.sh codex
 #
-# Both seats run that harness on your own login, on a small model. Everything happens in a
+# Both team members run that harness on your own login, on a small model. Everything happens in a
 # scratch folder this script makes and names at the end. None of your harness settings are
-# read or changed. In the scratch folder only, the seats are started so that they do not ask
+# read or changed. In the scratch folder only, both are started so that they do not ask
 # before each step, and the Chief is told that its folder is trusted: in a project of your
 # own, both are yours to decide.
 #
@@ -72,16 +72,16 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add
-# Both seats work in the project's own folder, which here is new to the harness.
+# Both work in the project's own folder, which here is new to the harness.
 case "$HARNESS" in
     codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
     devin) set -- "$@" --respect-workspace-trust false ;;
     muse)  set -- "$@" --trust-workspace ;;
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
-"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
-"$CF4" seat add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
-# A seat that asks before a step waits for an answer in its terminal, and nobody is at these.
+"$CF4" team add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
+"$CF4" team add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
+# A team member that asks before a step waits for an answer in its terminal, and nobody is at these.
 # Claude Code asks before a shell command here (it is not started in its never-ask mode: its
 # scratch project is a worktree of this repository), so the task says to do without one.
 "$CF4" say chief "Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it, give it to w1, and accept it when it is done. Say in the task that the file is to be written directly, with no shell command and no git command. Then tell me it is in."
@@ -93,7 +93,7 @@ WATCH=$!
 tries=0
 asking=0
 until "$CF4" board | grep -q 'T-1  finished' || [ "$tries" -ge 150 ]; do
-    # Ten seconds of a seat waiting for an answer: nobody will give it one here.
+    # Ten seconds of a team member waiting for an answer: nobody will give it one here.
     if "$CF4" board | grep -q '^  [^ ]*  [a-z]*  [a-z]*  blocked: '; then
         asking=$((asking + 1))
         [ "$asking" -ge 5 ] && break
@@ -114,7 +114,7 @@ WATCH=""
 
 if [ "$asking" -ge 5 ]; then
     echo
-    echo "A seat asked before a step, and nobody is at its terminal to answer:"
+    echo "A team member asked before a step, and nobody is at its terminal to answer:"
     "$CF4" board | grep '^  [^ ]*  [a-z]*  [a-z]*  blocked: '
     echo "In the window you would answer it there. Run the demo again: a small model does"
     echo "not choose that step every time."

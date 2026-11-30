@@ -17,17 +17,17 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--append-system-prompt <launch folder>/role.md",
-        why: "adds the seat's place on the board to Pi's own instructions; nothing of Pi's is \
+        why: "adds the team member's place on the board to Pi's own instructions; nothing of Pi's is \
               replaced",
     },
     Flag {
         flag: "--session-id <a name the board made>",
-        why: "the session's name, given as it starts and again when the seat comes back to \
-              it; left out when the seat's own arguments say which session it is to be in",
+        why: "the session's name, given as it starts and again when the team member comes back to \
+              it; left out when the team member's own arguments say which session it is to be in",
     },
     Flag {
         flag: "--model <model>",
-        why: "only when the seat names a model",
+        why: "only when the team member names a model",
     },
     Flag {
         flag: "PI_PROGRAM_STATUS=1",

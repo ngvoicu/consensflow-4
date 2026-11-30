@@ -61,7 +61,7 @@ afterEach(() => {
 describe("a paused project on the board", () => {
   it("says that it is paused and offers Resume; a project that is not paused has neither", () => {
     const paused = drawn(host([]).bridge, true);
-    expect(paused.querySelector("section[aria-label=Paused]")?.textContent).toContain("No seat is started until you resume this project.");
+    expect(paused.querySelector("section[aria-label=Paused]")?.textContent).toContain("No team member is started until you resume this project.");
     expect(paused.querySelector(".paused button")?.textContent).toBe("Resume");
     act(() => root?.unmount());
     const open = drawn(host([]).bridge, false);

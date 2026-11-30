@@ -10,7 +10,7 @@ use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, SeatLaunch, Stat
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "--model <model>",
-        why: "only when the seat names a model",
+        why: "only when the team member names a model",
     },
 ];
 

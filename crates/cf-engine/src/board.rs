@@ -149,7 +149,7 @@ impl Board {
                 .ledger
                 .seat_by_pass(pass)?
                 .map(Caller::Seat)
-                .ok_or_else(|| BoardError::NotAllowed("no seat holds this pass".to_owned())),
+                .ok_or_else(|| BoardError::NotAllowed("no team member holds this pass".to_owned())),
         }
     }
 
@@ -164,7 +164,7 @@ impl Board {
             return self
                 .ledger
                 .project(seat.project_id)?
-                .ok_or_else(|| BoardError::NotFound("this seat's project is gone".to_owned()));
+                .ok_or_else(|| BoardError::NotFound("this team member's project is gone".to_owned()));
         }
         let Some(named) = named else {
             return Err(BoardError::NotFound("no project was named".to_owned()));
@@ -245,7 +245,7 @@ impl Board {
         Self::person_only(caller, doing)?;
         match self.ledger.seat_by_name(project.id, name)? {
             Some(seat) => Ok(seat),
-            None => refused(format!("no seat named {name} is on this board")),
+            None => refused(format!("no team member named {name} is on this board")),
         }
     }
 
@@ -308,7 +308,7 @@ impl Board {
     ) -> Result<(Project, Vec<Seat>), BoardError> {
         Self::person_only(caller, "start a project")?;
         if passes.len() != seats.len() {
-            return refused("a project is started with one pass for each of its seats");
+            return refused("a project is started with one pass for each of its team members");
         }
         self.ledger.atomic(|| {
             if let Some(there) = self
@@ -403,18 +403,18 @@ impl Board {
         model: Option<&str>,
         args: &[String],
     ) -> Result<Seat, BoardError> {
-        Self::person_only(caller, "change a seat")?;
+        Self::person_only(caller, "change a team member")?;
         let seat = self
             .ledger
             .seat_by_name(project.id, name)?
-            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))?;
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
         self.ledger.seat_change(seat.id, harness, model, args)?;
         // Changed, it starts afresh: a conversation of what it ran before is not taken up
         // on what it runs next.
         self.ledger.conversations_forget_for_seat(seat.id)?;
         self.ledger
             .seat(seat.id)?
-            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
     }
 
     /// Adds a seat. `pass` is the fresh pass the host made for it.
@@ -430,15 +430,15 @@ impl Board {
         args: &[String],
         pass: &str,
     ) -> Result<Seat, BoardError> {
-        Self::person_only(caller, "add a seat")?;
+        Self::person_only(caller, "add a team member")?;
         if !seat_name_is_plain(name) {
             return refused(format!(
-                "a seat's name is lowercase letters, digits and dashes, and not {PERSON:?} or \
+                "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or \
                  {BOARD:?}: {name:?}"
             ));
         }
         if self.ledger.seat_by_name(project.id, name)?.is_some() {
-            return refused(format!("a seat named {name} is already on this board"));
+            return refused(format!("a team member named {name} is already on this board"));
         }
         if role == SeatRole::Chief && self.ledger.chief(project.id)?.is_some() {
             return refused("this project already has a Chief");
@@ -464,7 +464,7 @@ impl Board {
         self.ledger
             .seat_by_name(project.id, name)?
             .map(|seat| Party::Seat(seat.id))
-            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {name}")))
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
     }
 
     /// A plain message from the caller to a seat, or to the person.
@@ -502,7 +502,7 @@ impl Board {
                 ));
             }
             if to == Party::Seat(seat.id) {
-                return refused("a seat does not write to itself");
+                return refused("a team member does not write to itself");
             }
         }
         if let Party::Seat(id) = to {
@@ -637,7 +637,7 @@ impl Board {
 
     fn ask_as_one(&self, caller: &Caller, question: &str) -> Result<Message, BoardError> {
         let Caller::Seat(seat) = caller else {
-            return refused("ask is for a seat; to write to a seat, use: cf4 say <seat> <text>");
+            return refused("ask is for a team member; to write to a team member, use: cf4 say <name> <text>");
         };
         let now = self.now();
         let task = self.ledger.open_task_of(seat.id)?;
@@ -704,7 +704,7 @@ impl Board {
         };
         if !asked {
             return Err(BoardError::NotAllowed(format!(
-                "{} was not put to this seat",
+                "{} was not put to this team member",
                 message_label(message_id)
             )));
         }
@@ -848,7 +848,7 @@ impl Board {
         let seat = self
             .ledger
             .seat_by_name(project.id, seat)?
-            .ok_or_else(|| BoardError::NotFound(format!("no seat is named {seat}")))?;
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {seat}")))?;
         if seat.role != SeatRole::Worker {
             return refused("a task is given to a worker; the Chief gives tasks out");
         }
@@ -913,7 +913,7 @@ impl Board {
         result: &str,
     ) -> Result<Task, BoardError> {
         let Caller::Seat(seat) = caller else {
-            return refused("a task is finished by the seat that holds it");
+            return refused("a task is finished by the team member that holds it");
         };
         if result.trim().is_empty() {
             return refused("say what the result is, in one line");
@@ -928,7 +928,7 @@ impl Board {
                  you \"<text>\""
                     .to_owned()
             } else {
-                "this seat holds no such task".to_owned()
+                "this team member holds no such task".to_owned()
             }));
         };
         match task.state {
@@ -1480,7 +1480,7 @@ mod tests {
     fn seat_of(caller: &Caller) -> &Seat {
         match caller {
             Caller::Seat(seat) => seat,
-            Caller::Person => panic!("the person holds no seat"),
+            Caller::Person => panic!("the person is not a team member"),
         }
     }
 
@@ -2266,7 +2266,7 @@ mod tests {
         }
         // What only the person may run is not offered to the Chief. Nothing was changed
         // by a worker that has not read: no changes are offered either.
-        for not in ["cf4 screen", "cf4 seat start", "cf4 task diff"] {
+        for not in ["cf4 screen", "cf4 team start", "cf4 task diff"] {
             assert!(!told[0].body.contains(not), "{not:?} is in: {}", told[0].body);
         }
 
@@ -2297,12 +2297,12 @@ mod tests {
             let body = &told[0].body;
             // Of a seat the person stopped, that is what the board saw, and it does not
             // say it gave up trying: it never starts such a seat.
-            let saw = if gave_up == GaveUp::Stopped { "the person stopped it. The board starts no seat that was stopped." } else { "what the board saw. The board has stopped trying by itself." };
+            let saw = if gave_up == GaveUp::Stopped { "the person stopped it. The board starts no team member that was stopped." } else { "what the board saw. The board has stopped trying by itself." };
             assert!(body.contains(&format!("T-1 has not reached worker w1: {saw}")), "{gave_up:?}: {body}");
             assert!(body.contains(to_chief), "{gave_up:?}: {body}");
             assert!(!body.contains(not_to_chief), "{gave_up:?}: {body}");
             assert!(body.contains("cf4 say you "), "{gave_up:?}: {body}");
-            assert!(!body.contains("cf4 screen") && !body.contains("cf4 seat start"), "{gave_up:?}: {body}");
+            assert!(!body.contains("cf4 screen") && !body.contains("cf4 team start"), "{gave_up:?}: {body}");
         }
     }
 
@@ -2664,7 +2664,7 @@ mod tests {
         assert!(told[0].body.contains("Worker w1's terminal ended while T-1 was under way"), "{}", told[0].body);
         assert!(told[0].body.contains("A line to it starts it again: cf4 say w1 "), "{}", told[0].body);
         assert!(!told[0].body.contains("Only the person"), "{}", told[0].body);
-        assert!(!told[0].body.contains("cf4 seat start"), "{}", told[0].body);
+        assert!(!told[0].body.contains("cf4 team start"), "{}", told[0].body);
         assert!(!demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
 
         // With no Chief: the person, with what the person can do.
@@ -2683,7 +2683,7 @@ mod tests {
         let told = board.inbox(&you, &project).unwrap();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].task_id, Some(task.id));
-        assert!(told[0].body.contains("cf4 seat start w1"), "{}", told[0].body);
+        assert!(told[0].body.contains("cf4 team start w1"), "{}", told[0].body);
         assert!(told[0].body.contains("A line to it starts it again: cf4 say w1 "), "{}", told[0].body);
 
         // Silent after its reminder, with no Chief: the person as well.
@@ -2734,9 +2734,9 @@ mod tests {
         let worker = seat_of(&demo.worker).id;
         assert!(!demo.board.work_under_way(chief).unwrap());
         for (gave_up, says, not) in [
-            (GaveUp::NotRead, "cf4 say chief ", "cf4 seat start"),
+            (GaveUp::NotRead, "cf4 say chief ", "cf4 team start"),
             (GaveUp::Stuck, "until you have had a hand in its terminal", "cf4 say chief "),
-            (GaveUp::NotStarted, "Start it with: cf4 seat start chief", "cf4 say chief "),
+            (GaveUp::NotStarted, "Start it with: cf4 team start chief", "cf4 say chief "),
         ] {
             assert!(demo.board.tell_of_seat(chief, "what the board saw", gave_up).unwrap());
             let told = read(&demo, &Caller::Person);
@@ -2938,14 +2938,14 @@ mod tests {
         let demo = demo();
         let you = Caller::Person;
         // The person may, for a seat that is on the board.
-        let seat = demo.board.seat_to_stop_or_start(&you, &demo.project, "w1", "stop a seat").unwrap();
+        let seat = demo.board.seat_to_stop_or_start(&you, &demo.project, "w1", "stop a team member").unwrap();
         assert_eq!(seat.name, "w1");
         assert!(matches!(
-            demo.board.seat_to_stop_or_start(&you, &demo.project, "w9", "stop a seat"),
+            demo.board.seat_to_stop_or_start(&you, &demo.project, "w9", "stop a team member"),
             Err(BoardError::Refused(_))
         ));
         // A seat may not: neither another seat, nor itself.
-        for doing in ["stop a seat", "start a seat"] {
+        for doing in ["stop a team member", "start a team member"] {
             assert!(matches!(
                 demo.board.seat_to_stop_or_start(&demo.worker, &demo.project, "w1", doing),
                 Err(BoardError::NotAllowed(_))

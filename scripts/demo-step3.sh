@@ -1,9 +1,9 @@
 #!/bin/sh
 # ConsensFlow 4, step 3: a Chief and one worker finish one task, from the command line.
 #
-# Both seats run Pi on your own login, on a cheap model. Everything happens in a scratch
+# Both team members run Pi on your own login, on a cheap model. Everything happens in a scratch
 # folder this script makes and names at the end; your projects are not touched, and none of
-# your Pi settings are read or changed (the seats are started with Pi's own --no-session, so
+# your Pi settings are read or changed (they are started with Pi's own --no-session, so
 # no session is saved either).
 #
 #   scripts/demo-step3.sh
@@ -36,8 +36,8 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add
-"$CF4" seat add chief --role chief --harness pi --model "$MODEL" -- --no-session --thinking low
-"$CF4" seat add w1 --harness pi --model "$MODEL" -- --no-session --thinking low
+"$CF4" team add chief --role chief --harness pi --model "$MODEL" -- --no-session --thinking low
+"$CF4" team add w1 --harness pi --model "$MODEL" -- --no-session --thinking low
 "$CF4" say chief "Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it, give it to w1, and accept it when it is done. Then tell me it is in."
 
 echo

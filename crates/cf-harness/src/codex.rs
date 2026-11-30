@@ -16,9 +16,9 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "resume <the session's name>",
-        why: "Codex's own command for coming back to a session, when the seat comes back to \
+        why: "Codex's own command for coming back to a session, when the team member comes back to \
               its conversation: by the name Codex gave it, which the board heard from the \
-              agent. Left out when the seat's own arguments say which session it is to be in",
+              agent. Left out when the team member's own arguments say which session it is to be in",
     },
     Flag {
         flag: "-c check_for_update_on_startup=false",
@@ -29,18 +29,18 @@ const FLAGS: &[Flag] = &[
         flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
         why: "the board's MCP server, beside the person's own. Its tools are approved for this \
               launch: Codex's sandbox keeps the cf4 command from the host, so the tools are \
-              how the agent reaches the board. The server's own instructions carry the seat's \
+              how the agent reaches the board. The server's own instructions carry the team member's \
               role text",
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
-        why: "hands the board's settings (the seat's pass, the host's socket) to the \
+        why: "hands the board's settings (the team member's pass, the host's socket) to the \
               commands the agent runs; Codex does not pass the pane's own \
               environment on when the person's config says inherit = \"core\"",
     },
     Flag {
         flag: "-m <model>",
-        why: "only when the seat names a model",
+        why: "only when the team member names a model",
     },
     Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",

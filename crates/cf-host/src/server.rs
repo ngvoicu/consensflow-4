@@ -540,8 +540,8 @@ async fn handle_client(
             let refusal = match inside {
                 Some(false) => None,
                 Some(true) => Some(
-                    "this was asked from inside a seat's terminal with no seat's pass \
-                     (CF4_SEAT); only the person may ask it, from outside the seats' terminals",
+                    "this was asked from inside a team member's terminal with no team member's pass \
+                     (CF4_SEAT); only the person may ask it, from outside the team's terminalss' terminals",
                 ),
                 None => Some(
                     "the board could not tell where this was asked from, so it does not take \

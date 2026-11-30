@@ -64,22 +64,22 @@ afterEach(() => {
 describe("the board", () => {
   it("has a column for each state, after the staff's", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), seat("w1")])} actions={actions()} />);
-    expect(texts(page, ".kanban thead th")).toEqual(["Staff", "Backlog", "Queued", "Working", "Waiting", "Done", "Finished"]);
+    expect(texts(page, ".kanban thead th")).toEqual(["Team", "Backlog", "Queued", "Working", "Waiting", "Done", "Finished"]);
   });
 
   it("has a row for each worker under the workers' band, and none for the Chief while no task is on it", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), seat("w1"), seat("w2", { harness: "pi", model: null })])} actions={actions()} />);
     expect(text(page.querySelector(".group-name"))).toBe("Workers");
-    expect(text(page.querySelector(".group-count"))).toBe("2 members");
+    expect(text(page.querySelector(".group-count"))).toBe("2 team members");
     expect(texts(page, "tr[data-role='worker'] .row-name")).toEqual(["@w1", "@w2"]);
     expect(texts(page, "tr[data-role='worker'] .row-meta")).toEqual(["worker · Codex · small", "worker · Pi"]);
     expect(page.querySelector("tr[data-role='chief']")).toBeNull();
     expect([...page.querySelectorAll("tr[data-role='worker']")].map((row) => row.getAttribute("data-shade"))).toEqual(["odd", "even"]);
   });
 
-  it("says one member of one", () => {
+  it("says one team member of one", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([seat("w1")])} actions={actions()} />);
-    expect(text(page.querySelector(".group-count"))).toBe("1 member");
+    expect(text(page.querySelector(".group-count"))).toBe("1 team member");
   });
 
   it("puts a task nobody holds on the Chief's row, and each worker's tasks in its own row's columns", () => {
@@ -113,7 +113,7 @@ describe("the board", () => {
   });
 
   it("says what each worker is doing, and of one with no terminal why", () => {
-    const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 seat start w2";
+    const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 team start w2";
     const seats = [
       seat("w1", { running: true, paneId: "p1", status: { state: "working", msg: "editing" }, held: "it is working", unread: 2 }),
       seat("w2", { held: gone }),
@@ -163,7 +163,7 @@ describe("the board", () => {
 
   it("says how to add a seat while the project has none", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([])} actions={actions()} />);
-    expect(text(page.querySelector(".board-empty"))).toBe("No seats yet. Add them in Project settings.");
+    expect(text(page.querySelector(".board-empty"))).toBe("No team yet. Add team members in Project settings.");
     expect(page.querySelector(".kanban")).toBeNull();
   });
 });
@@ -210,7 +210,7 @@ describe("a terminal's card", () => {
   });
 
   it("says of a seat with no terminal what it waits for, and offers Start only where it would start", () => {
-    const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 seat start w1";
+    const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 team start w1";
     const lost = card(seat("w1", { held: gone }));
     expect(text(lost.querySelector(".terminal-off-what"))).toBe("Its terminal is not running.");
     expect(text(lost.querySelector(".terminal-off-why"))).toBe(gone);

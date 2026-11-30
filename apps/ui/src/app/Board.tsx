@@ -29,7 +29,7 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
       {board.project.paused ? <Paused bridge={bridge} board={board} onChanged={actions.onChanged} /> : null}
       <ForYou board={board} actions={actions} />
       {board.seats.length === 0 ? (
-        <p className="board-empty">No seats yet. Add them in Project settings.</p>
+        <p className="board-empty">No team yet. Add team members in Project settings.</p>
       ) : (
         <Kanban bridge={bridge} board={board} actions={actions} />
       )}
@@ -62,7 +62,7 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
     <section className="paused" aria-label="Paused">
       <div className="paused-line">
         <h2 className="paused-name">Paused</h2>
-        <span className="paused-words">No seat is started until you resume this project. A seat you stopped stays stopped.</span>
+        <span className="paused-words">No team member is started until you resume this project. A team member you stopped stays stopped.</span>
         <button type="button" className="primary-button" disabled={busy} onClick={resume}>
           {busy ? "Resuming…" : "Resume"}
         </button>
@@ -86,7 +86,7 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
           {waits.inTerminal.map((seat) => (
             <li key={seat.name} className="strip" data-kind="terminal">
               <div className="strip-line">
-                <span className="strip-number">{seat.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === seat.name && task.state !== "finished")?.id ?? "Seat")}</span>
+                <span className="strip-number">{seat.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === seat.name && task.state !== "finished")?.id ?? "Team member")}</span>
                 <span className="strip-title">
                   {seat.role === "chief" ? "The Chief of Staff" : `@${seat.name}`} waits for you in its terminal{seat.status?.msg ? `: ${seat.status.msg}` : "."}
                 </span>
@@ -140,7 +140,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
       <thead>
         <tr>
           <th className="kanban-staff" scope="col">
-            Staff
+            Team
           </th>
           {COLUMNS.map((column) => (
             <th key={column.state} scope="col" data-state={column.state}>
@@ -163,7 +163,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
                   <Icon paths={ICONS.fold} />
                   <span className="group-name">Workers</span>
                   <span className="group-count">
-                    {lanes.workers.length} {lanes.workers.length === 1 ? "member" : "members"}
+                    {lanes.workers.length} {lanes.workers.length === 1 ? "team member" : "team members"}
                   </span>
                 </button>
                 {marks.length > 0 ? (
