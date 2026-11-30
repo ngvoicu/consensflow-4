@@ -73,7 +73,7 @@ export class BoardWatch {
     try {
       const reply = await this.options.bridge.request({
         op: "board",
-        seat: null,
+        member: null,
         project: this.options.project,
         call: { call: "show" },
         session: null,

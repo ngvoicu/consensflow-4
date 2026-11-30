@@ -2,10 +2,10 @@
 //!
 //! Devin reports its status itself and hands its own environment to the commands the agent
 //! runs. It has no door of its own, so the board's one line is typed. It has no flag that
-//! adds to its instructions or adds an MCP server for one launch: the agent reads the seat's
+//! adds to its instructions or adds an MCP server for one launch: the agent reads the member's
 //! role text with its first inbox, and reaches the board by the `cf4` command.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -30,19 +30,19 @@ impl Harness for Devin {
         FLAGS
     }
 
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--process-model".to_owned(), "in-process".to_owned()];
-        if let Some(model) = seat.model {
+        if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
-        args.extend(seat.args.iter().cloned());
+        args.extend(member.args.iter().cloned());
 
         LaunchSpec {
             conversation: crate::Named::NotKept,
             program: "devin".to_owned(),
             args,
-            env: seat.agent_env.to_vec(),
+            env: member.agent_env.to_vec(),
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
@@ -59,8 +59,8 @@ mod tests {
     use super::*;
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
-        let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
-        Devin.launch(&SeatLaunch {
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Devin.launch(&MemberLaunch {
             conversation: None,
             model,
             args: own,
@@ -99,6 +99,6 @@ mod tests {
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         assert!(!spec.briefed);
         assert!(spec.files.is_empty());
-        assert_eq!(spec.env, [("CF4_SEAT".to_owned(), "pass".to_owned())]);
+        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
     }
 }

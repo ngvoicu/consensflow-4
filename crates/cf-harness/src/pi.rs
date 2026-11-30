@@ -4,7 +4,7 @@
 //! typed, and adds an MCP server for one session from the same extension.
 
 use crate::{Conversation, Named, 
-    DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, SeatLaunch, StatusSource,
+    DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, StatusSource,
 };
 
 const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
@@ -76,39 +76,39 @@ impl Harness for Pi {
         crate::any_option(own_args, NAMING)
     }
 
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
-        let extension = seat.launch_dir.join("cf4-door.mjs");
-        let door = seat.launch_dir.join("door.txt");
-        let said = seat.launch_dir.join("said.txt");
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        let extension = member.launch_dir.join("cf4-door.mjs");
+        let door = member.launch_dir.join("door.txt");
+        let said = member.launch_dir.join("said.txt");
 
-        let role = seat.launch_dir.join("role.md");
+        let role = member.launch_dir.join("role.md");
         let mut args = vec![
             "--extension".to_owned(),
             extension.to_string_lossy().into_owned(),
             "--append-system-prompt".to_owned(),
             role.to_string_lossy().into_owned(),
         ];
-        if let Some(model) = seat.model {
+        if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
         // The conversation: Pi takes one name both to begin a session under and to come
         // back to it ("existing session with the ID, creating it otherwise").
-        let named = match seat.conversation {
+        let named = match member.conversation {
             Some(Conversation::New { name } | Conversation::TakeUp { name }) => {
                 args.extend(["--session-id".to_owned(), name.to_owned()]);
                 Named::AsAsked
             }
             None => Named::NotKept,
         };
-        args.extend(seat.args.iter().cloned());
+        args.extend(member.args.iter().cloned());
 
         let mut env = vec![
             ("PI_PROGRAM_STATUS".to_owned(), "1".to_owned()),
             ("CF4_DOOR".to_owned(), door.to_string_lossy().into_owned()),
             ("CF4_LAST_REPLY".to_owned(), said.to_string_lossy().into_owned()),
         ];
-        if let Some(mcp) = seat.mcp {
+        if let Some(mcp) = member.mcp {
             let server_env: serde_json::Map<String, serde_json::Value> = mcp
                 .env
                 .iter()
@@ -125,7 +125,7 @@ impl Harness for Pi {
             env.push(("CF4_MCP".to_owned(), config.to_string()));
         }
         // Pi hands its own environment to the commands the agent runs.
-        env.extend(seat.agent_env.iter().cloned());
+        env.extend(member.agent_env.iter().cloned());
 
         LaunchSpec {
             conversation: named,
@@ -139,7 +139,7 @@ impl Harness for Pi {
                 },
                 LaunchFile {
                     path: role,
-                    contents: seat.role_brief.to_owned(),
+                    contents: member.role_brief.to_owned(),
                 },
             ],
             door: DeliveryDoor::File { path: door },
@@ -159,8 +159,8 @@ mod tests {
     use crate::McpServer;
 
     fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
-        let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
-        Pi.launch(&SeatLaunch {
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Pi.launch(&MemberLaunch {
             conversation: None,
             model,
             args: own,
@@ -186,7 +186,7 @@ mod tests {
                 "/launch/w1/role.md"
             ]
         );
-        // The seat's place on the board is added to Pi's instructions from a file.
+        // The member's place on the board is added to Pi's instructions from a file.
         assert_eq!(spec.files.len(), 2);
         assert_eq!(spec.files[1].path, Path::new("/launch/w1/role.md"));
         assert_eq!(spec.files[1].contents, "You are a worker.");
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(env("PI_PROGRAM_STATUS"), Some("1"));
         assert_eq!(env("CF4_DOOR"), Some("/launch/w1/door.txt"));
         // What must reach the agent's commands rides in Pi's own environment.
-        assert_eq!(env("CF4_SEAT"), Some("pass"));
+        assert_eq!(env("CF4_MEMBER"), Some("pass"));
         assert_eq!(env("CF4_MCP"), None);
     }
 
@@ -304,7 +304,7 @@ console.log(JSON.stringify(out))
             name: "cf-board".to_owned(),
             command: "/app/cf4".to_owned(),
             args: vec!["mcp".to_owned()],
-            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+            env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
         let spec = launch(None, &[], Some(&mcp));
         let text = spec
@@ -317,7 +317,7 @@ console.log(JSON.stringify(out))
         assert_eq!(config["name"], "cf-board");
         assert_eq!(config["command"], "/app/cf4");
         assert_eq!(config["args"][0], "mcp");
-        assert_eq!(config["env"]["CF4_SEAT"], "pass");
+        assert_eq!(config["env"]["CF4_MEMBER"], "pass");
         assert_eq!(config["exposure"], "direct");
     }
 
@@ -329,7 +329,7 @@ console.log(JSON.stringify(out))
             args: Vec::new(),
             env: Vec::new(),
         };
-        let spec = Pi.launch(&SeatLaunch {
+        let spec = Pi.launch(&MemberLaunch {
             conversation: None,
             model: Some("m"),
             args: &[],

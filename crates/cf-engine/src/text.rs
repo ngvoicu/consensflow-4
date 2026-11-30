@@ -1,7 +1,7 @@
 //! The words the board itself writes to an agent. One place, so the command line and the
 //! MCP server say the same thing.
 
-use cf_proto::{MessageKind, SeatRole};
+use cf_proto::{MessageKind, MemberRole};
 
 /// The one short line that tells a pane it has something to read. It is the only text the
 /// board ever puts into a terminal or a harness's own door; the message itself is fetched.
@@ -11,10 +11,10 @@ pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 /// started: one file for each role, in `roles/`, as ConsensFlow 3 keeps them, and the rule
 /// for the one folder everybody works in after it. Each adapter adds it to the harness's
 /// own instructions the way that harness allows.
-pub fn role_brief(role: SeatRole) -> &'static str {
+pub fn role_brief(role: MemberRole) -> &'static str {
     match role {
-        SeatRole::Chief => concat!(include_str!("../roles/chief.md"), include_str!("../roles/one-folder.md")),
-        SeatRole::Worker => concat!(include_str!("../roles/worker.md"), include_str!("../roles/one-folder.md")),
+        MemberRole::Chief => concat!(include_str!("../roles/chief.md"), include_str!("../roles/one-folder.md")),
+        MemberRole::Worker => concat!(include_str!("../roles/worker.md"), include_str!("../roles/one-folder.md")),
     }
 }
 
@@ -98,7 +98,7 @@ pub struct TroubleWith<'a> {
 }
 
 /// What whoever decides on a task is told when its worker is not getting on. Each command
-/// named is one the reader may run: the Chief cannot look at a terminal or start a seat.
+/// named is one the reader may run: the Chief cannot look at a terminal or start a member.
 /// What is offered is what would help: a line to a worker whose terminal is stuck is not
 /// told to it, and is not offered.
 pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
@@ -158,7 +158,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             }
         }
         Trouble::NotReached { why, gave_up } => {
-            // Of a seat the person stopped, what the board saw is that: said of the person
+            // Of a member the person stopped, what the board saw is that: said of the person
             // to the Chief, and to the person as their own doing.
             let stopped = *gave_up == crate::delivery::GaveUp::Stopped;
             let why = match (stopped, with.for_the_person) {
@@ -219,7 +219,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             }
         }
         Trouble::TerminalEnded => {
-            // A line to it gives it something to read, and a seat with something to read
+            // A line to it gives it something to read, and a member with something to read
             // is started: the Chief's own line does it, and so does the person's.
             let line = format!("A line to it starts it again: cf4 say {worker} \"<what to do>\"");
             let next = if with.for_the_person {
@@ -235,32 +235,32 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
     }
 }
 
-/// What would get a seat going that the board has stopped trying to reach, as its reader
-/// may do it: a new line is told to a seat that was told and did not read; when no turn
+/// What would get a member going that the board has stopped trying to reach, as its reader
+/// may do it: a new line is told to a member that was told and did not read; when no turn
 /// began, or its harness did not take the message, nothing more is told until the person
 /// has had a hand in its terminal; one that could not be started, the person starts.
-fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person: bool) -> String {
+fn what_would_help(member: &str, gave_up: crate::delivery::GaveUp, for_the_person: bool) -> String {
     use crate::delivery::GaveUp;
     let ask_the_person = "cf4 say you \"<what you want of them>\"";
     match (gave_up, for_the_person) {
         (GaveUp::NotRead, true) => format!(
-            "A new line to it is told to it once more: cf4 say {seat} \"<text>\". Its \
-             terminal: cf4 screen {seat}."
+            "A new line to it is told to it once more: cf4 say {member} \"<text>\". Its \
+             terminal: cf4 screen {member}."
         ),
         (GaveUp::NotRead, false) => format!(
-            "A new line to it is told to it once more: cf4 say {seat} \"<text>\". Only the \
+            "A new line to it is told to it once more: cf4 say {member} \"<text>\". Only the \
              person can look at its terminal: {ask_the_person}."
         ),
         (GaveUp::Stuck, true) => format!(
             "Nothing more is told to it until you have had a hand in its terminal: in the \
-             window, type there or press Enter. What it shows: cf4 screen {seat}."
+             window, type there or press Enter. What it shows: cf4 screen {member}."
         ),
         (GaveUp::Stuck, false) => format!(
             "Nothing more is told to it until the person has had a hand in its terminal: \
              {ask_the_person}."
         ),
         (GaveUp::NotStarted | GaveUp::Stopped, true) => {
-            format!("Start it with: cf4 team start {seat}.")
+            format!("Start it with: cf4 team start {member}.")
         }
         (GaveUp::NotStarted | GaveUp::Stopped, false) => {
             format!("Only the person can start it: {ask_the_person}.")
@@ -268,13 +268,13 @@ fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person:
     }
 }
 
-/// What whoever was told a seat was not reached is told when it reads after all: what was
+/// What whoever was told a member was not reached is told when it reads after all: what was
 /// said before is over, and nobody need look into it.
-pub fn read_after_all_body(seat: &str, is_chief: bool, task: Option<&str>) -> String {
+pub fn read_after_all_body(member: &str, is_chief: bool, task: Option<&str>) -> String {
     let who = if is_chief {
-        format!("The Chief ({seat})")
+        format!("The Chief ({member})")
     } else {
-        format!("Worker {seat}")
+        format!("Worker {member}")
     };
     match task {
         Some(task) => format!(
@@ -287,20 +287,20 @@ pub fn read_after_all_body(seat: &str, is_chief: bool, task: Option<&str>) -> St
     }
 }
 
-/// What is said of a seat that holds no work under way and has not read what was written
+/// What is said of a member that holds no work under way and has not read what was written
 /// to it: of the Chief to the person, since whatever its workers report waits there; of a
 /// worker to whoever leads it.
 pub fn unread_body(
-    seat: &str,
+    member: &str,
     is_chief: bool,
     why: &str,
     gave_up: crate::delivery::GaveUp,
     for_the_person: bool,
 ) -> String {
     let who = if is_chief {
-        format!("The Chief ({seat})")
+        format!("The Chief ({member})")
     } else {
-        format!("Worker {seat}")
+        format!("Worker {member}")
     };
     let waits = if is_chief {
         " What its workers report waits there until it reads."
@@ -320,7 +320,7 @@ pub fn unread_body(
     };
     format!(
         "{who} has not read what was last written to it: {why}.{waits} {gave_up_how} {}",
-        what_would_help(seat, gave_up, for_the_person)
+        what_would_help(member, gave_up, for_the_person)
     )
 }
 

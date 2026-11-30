@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { DockStrip } from "./dockStrip";
 import { useStopStart } from "./hooks";
 import { holdsTask } from "./lanes";
 import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
-import { notRunningWords, runsNow, seatLine, seatNow, unsaid } from "./words";
+import { notRunningWords, runsNow, memberLine, memberNow, unsaid } from "./words";
 
 /** Gives a card's terminal the keyboard, without the browser moving the row to it. */
 function giveKeyboard(card: HTMLElement): void {
@@ -35,16 +35,16 @@ export function Dock({
   since: number;
   /** The workers whose terminals are shown, in the order they were asked for. */
   shown: string[];
-  /** The seat whose card is to be brought into view, and a number that counts each asking. */
-  reveal: { seat: string; n: number } | null;
+  /** The member whose card is to be brought into view, and a number that counts each asking. */
+  reveal: { member: string; n: number } | null;
   folded: boolean;
   onFold: () => void;
-  onHide: (seat: string) => void;
+  onHide: (member: string) => void;
   onChanged: () => void;
 }) {
   const project = board.project.slug;
-  const chief = board.seats.find((seat) => seat.role === "chief");
-  const members = shown.map((name) => board.seats.find((seat) => seat.name === name && seat.role !== "chief")).filter((seat): seat is SeatView => seat !== undefined);
+  const chief = board.members.find((member) => member.role === "chief");
+  const members = shown.map((name) => board.members.find((member) => member.name === name && member.role !== "chief")).filter((member): member is MemberView => member !== undefined);
   const cards = chief ? [chief, ...members] : members;
   const stage = useRef<HTMLElement>(null);
   const map = useRef<HTMLElement>(null);
@@ -65,14 +65,14 @@ export function Dock({
     };
   }, []);
 
-  const names = cards.map((seat) => seat.name).join("\n");
-  const cardOf = (seat: string) => stage.current?.querySelector<HTMLElement>(`:scope > .terminal-card[data-seat="${CSS.escape(seat)}"]`) ?? null;
+  const names = cards.map((member) => member.name).join("\n");
+  const cardOf = (member: string) => stage.current?.querySelector<HTMLElement>(`:scope > .terminal-card[data-member="${CSS.escape(member)}"]`) ?? null;
   // The map follows the row: which cards are in it, in its order.
   useLayoutEffect(() => {
     strip.current?.update(
-      cards.flatMap((seat) => {
-        const card = cardOf(seat.name);
-        return card ? [{ card, name: seat.role === "chief" ? "the Chief of Staff" : `@${seat.name}`, label: seat.role === "chief" ? "Chief" : seat.name }] : [];
+      cards.flatMap((member) => {
+        const card = cardOf(member.name);
+        return card ? [{ card, name: member.role === "chief" ? "the Chief of Staff" : `@${member.name}`, label: member.role === "chief" ? "Chief" : member.name }] : [];
       }),
     );
     // The cards are named by `names`; the rest is read from the page.
@@ -87,12 +87,12 @@ export function Dock({
     if (!reveal) {
       return;
     }
-    const seat = reveal.seat;
-    setLit(seat);
+    const member = reveal.member;
+    setLit(member);
     // In the frame after: its terminal is in the page by then, and has the field the
     // keyboard goes into.
     const frame = requestAnimationFrame(() => {
-      const card = cardOf(seat);
+      const card = cardOf(member);
       if (card) {
         strip.current?.go(card);
       }
@@ -110,17 +110,17 @@ export function Dock({
         <FoldButton pressed={!folded} what="terminals" to="right" onClick={onFold} />
       </div>
       <section className="stage" ref={stage} aria-label="Terminals">
-        {cards.map((seat) => (
+        {cards.map((member) => (
           <TerminalCard
-            key={seat.name}
+            key={member.name}
             bridge={bridge}
             project={project}
-            seat={seat}
-            inHand={seat.role === "chief" || holdsTask(board, seat)}
+            member={member}
+            inHand={member.role === "chief" || holdsTask(board, member)}
             since={since}
-            lit={lit === seat.name}
-            onKeys={() => setLit(seat.name)}
-            onHide={() => onHide(seat.name)}
+            lit={lit === member.name}
+            onKeys={() => setLit(member.name)}
+            onHide={() => onHide(member.name)}
             onChanged={onChanged}
           />
         ))}
@@ -130,11 +130,11 @@ export function Dock({
   );
 }
 
-/** One seat's terminal in its card: who it is, what it reports, what holds it, and its buttons. */
+/** One member's terminal in its card: who it is, what it reports, what holds it, and its buttons. */
 export function TerminalCard({
   bridge,
   project,
-  seat,
+  member,
   inHand,
   since,
   lit,
@@ -144,7 +144,7 @@ export function TerminalCard({
 }: {
   bridge: Bridge;
   project: string;
-  seat: SeatView;
+  member: MemberView;
   /** Whether it has somewhere to work: the Chief always, a worker with a task in hand. */
   inHand: boolean;
   since: number;
@@ -154,7 +154,7 @@ export function TerminalCard({
   onHide: () => void;
   onChanged: () => void;
 }) {
-  const isChief = seat.role === "chief";
+  const isChief = member.role === "chief";
   // A worker's terminal is looked at, not typed into, until the person opens it for typing:
   // to answer a question it shows, or to press a key where a line would not start. The
   // board's own messages do not come through here: the host writes them into the terminal.
@@ -162,15 +162,15 @@ export function TerminalCard({
   const [notSent, setNotSent] = useState<string | null>(null);
   // Stopping ends the terminal and whatever it is doing: asked twice.
   const [stopping, setStopping] = useState(false);
-  const { problem, busy, stopOrStart } = useStopStart(bridge, project, seat.name, onChanged);
-  const now = seatNow(seat, inHand);
-  const [what, why] = notRunningWords(seat, inHand);
-  const title = isChief ? "Chief of Staff" : `@${seat.name}`;
+  const { problem, busy, stopOrStart } = useStopStart(bridge, project, member.name, onChanged);
+  const now = memberNow(member, inHand);
+  const [what, why] = notRunningWords(member, inHand);
+  const title = isChief ? "Chief of Staff" : `@${member.name}`;
   return (
     <article
       className="terminal-card"
-      data-role={seat.role}
-      data-seat={seat.name}
+      data-role={member.role}
+      data-member={member.name}
       data-focused={lit ? "true" : undefined}
       data-typing={!isChief && typing ? "open" : undefined}
       aria-label={`${title}'s terminal`}
@@ -180,9 +180,9 @@ export function TerminalCard({
         <Lamp state={now.lamp} />
         <span className="terminal-name">{title}</span>
         <span className="terminal-tools">
-          {seat.unread > 0 ? (
+          {member.unread > 0 ? (
             <span className="terminal-chip" data-tone="unread" title="Messages it has not read">
-              {seat.unread} unread
+              {member.unread} unread
             </span>
           ) : null}
           {isChief ? null : (
@@ -197,7 +197,7 @@ export function TerminalCard({
               {typing ? "Typing: on" : "Read only"}
             </button>
           )}
-          {seat.running ? (
+          {member.running ? (
             stopping ? (
               <>
                 <button
@@ -207,7 +207,7 @@ export function TerminalCard({
                   title="Its terminal is ended, with whatever it is doing now"
                   onClick={() => {
                     setStopping(false);
-                    void stopOrStart("seatStop");
+                    void stopOrStart("memberStop");
                   }}
                 >
                   Yes, stop it
@@ -228,21 +228,21 @@ export function TerminalCard({
           <span className="terminal-status" data-state={now.lamp}>
             {now.text}
           </span>
-          <span className="terminal-meta">{runsNow(seat) ?? seatLine(seat)}</span>
-          {runsNow(seat) ? <span className="terminal-meta">{seatLine(seat)}</span> : null}
-          {seat.held && seat.running ? <span className="terminal-note">Held: {seat.held}</span> : null}
+          <span className="terminal-meta">{runsNow(member) ?? memberLine(member)}</span>
+          {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
+          {member.held && member.running ? <span className="terminal-note">Held: {member.held}</span> : null}
           {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
-          {unsaid(problem, seat) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, seat)}</span> : null}
+          {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>
       </header>
-      {seat.paneId ? (
-        <TerminalPane bridge={bridge} paneId={seat.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
+      {member.paneId ? (
+        <TerminalPane bridge={bridge} paneId={member.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
       ) : (
         <div className="terminal-off">
           <div className="terminal-off-what">{what}</div>
           <div className="terminal-off-why">{why}</div>
-          {seat.stopped || inHand ? (
-            <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("seatStart")}>
+          {member.stopped || inHand ? (
+            <button type="button" className="primary-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start it
             </button>
           ) : null}

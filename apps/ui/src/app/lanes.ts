@@ -1,8 +1,8 @@
-// The board as rows and columns: a row for each seat, a column for each state a task can be
+// The board as rows and columns: a row for each member, a column for each state a task can be
 // in. Nothing here decides anything: it places what the board says.
 
 import type { BoardView } from "../bindings/BoardView";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 
@@ -10,7 +10,7 @@ import type { TaskView } from "../bindings/TaskView";
 export type Cells = Record<TaskState, TaskView[]>;
 
 export interface Lane {
-  seat: SeatView;
+  member: MemberView;
   cells: Cells;
   /** Rows take turns in shade, so one is told from the next at a glance. */
   shade: "odd" | "even";
@@ -18,11 +18,11 @@ export interface Lane {
 
 /**
  * The row of what no worker holds: a task not yet given to anyone, which the Chief asked
- * for, and a task whose seat is no longer on the board. `seat` is the Chief, when the
+ * for, and a task whose member is no longer on the board. `member` is the Chief, when the
  * project has one.
  */
 export interface ChiefLane {
-  seat: SeatView | null;
+  member: MemberView | null;
   cells: Cells;
 }
 
@@ -35,10 +35,10 @@ export interface Lanes {
 const empty = (): Cells => ({ backlog: [], queued: [], working: [], waiting: [], done: [], finished: [] });
 
 export function lanesOf(board: BoardView): Lanes {
-  const workers: Lane[] = board.seats
-    .filter((seat) => seat.role !== "chief")
-    .map((seat, at) => ({ seat, cells: empty(), shade: at % 2 === 0 ? "odd" : "even" }));
-  const byName = new Map(workers.map((lane) => [lane.seat.name, lane]));
+  const workers: Lane[] = board.members
+    .filter((member) => member.role !== "chief")
+    .map((member, at) => ({ member, cells: empty(), shade: at % 2 === 0 ? "odd" : "even" }));
+  const byName = new Map(workers.map((lane) => [lane.member.name, lane]));
   const others = empty();
   let any = false;
   for (const task of board.tasks) {
@@ -50,8 +50,8 @@ export function lanesOf(board: BoardView): Lanes {
       any = true;
     }
   }
-  const chief = board.seats.find((seat) => seat.role === "chief") ?? null;
-  return { chief: any ? { seat: chief, cells: others } : null, workers };
+  const chief = board.members.find((member) => member.role === "chief") ?? null;
+  return { chief: any ? { member: chief, cells: others } : null, workers };
 }
 
 /** How many cards a cell shows: more are one tile with their number, opened as a list. */
@@ -68,16 +68,16 @@ export function cellOf(tasks: TaskView[]): Cell {
   return { kind: "stack", tasks: [...tasks].sort((a, b) => numberOf(b) - numberOf(a)) };
 }
 
-/** Whether a seat has a task in hand: one that is on the board and not finished. */
-export function holdsTask(board: BoardView, seat: SeatView): boolean {
-  return board.tasks.some((task) => task.assignee === seat.name && task.state !== "finished");
+/** Whether a member has a task in hand: one that is on the board and not finished. */
+export function holdsTask(board: BoardView, member: MemberView): boolean {
+  return board.tasks.some((task) => task.assignee === member.name && task.state !== "finished");
 }
 
 export type Mark = "working" | "waiting" | "attention" | "done";
 
 /**
- * What a folded group says beside its name, so that nothing hides in a fold: seats at work,
- * seats that wait for the person in their terminal, seats that need the person (an error, a
+ * What a folded group says beside its name, so that nothing hides in a fold: members at work,
+ * members that wait for the person in their terminal, members that need the person (an error, a
  * terminal that is gone in the middle of a task or could not be started), and tasks done.
  */
 export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark; text: string }> {
@@ -85,13 +85,13 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
   let waiting = 0;
   let attention = 0;
   let done = 0;
-  for (const { seat, cells } of lanes) {
-    const state = seat.running ? seat.status?.state : undefined;
+  for (const { member, cells } of lanes) {
+    const state = member.running ? member.status?.state : undefined;
     if (state === "working") {
       working += 1;
     } else if (state === "blocked") {
       waiting += 1;
-    } else if (state === "error" || (!seat.running && !seat.stopped && seat.held !== null && holdsTask(board, seat))) {
+    } else if (state === "error" || (!member.running && !member.stopped && member.held !== null && holdsTask(board, member))) {
       attention += 1;
     }
     done += cells.done.length;
@@ -112,8 +112,8 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
   return marks;
 }
 
-/** What waits for the person: seats that wait in their terminals, and what was written to them. */
-export function waitingForYou(board: BoardView): { inTerminal: SeatView[]; unread: number; count: number } {
-  const inTerminal = board.seats.filter((seat) => seat.running && seat.status?.state === "blocked");
+/** What waits for the person: members that wait in their terminals, and what was written to them. */
+export function waitingForYou(board: BoardView): { inTerminal: MemberView[]; unread: number; count: number } {
+  const inTerminal = board.members.filter((member) => member.running && member.status?.state === "blocked");
   return { inTerminal, unread: board.unreadForYou, count: inTerminal.length + board.unreadForYou };
 }

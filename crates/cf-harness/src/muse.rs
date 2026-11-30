@@ -4,10 +4,10 @@
 //! does. Its own door refuses a sender from outside, so the board's one line is typed. It
 //! runs the agent's commands in a sandbox that keeps them from the host's socket, so the
 //! board reaches the agent as an MCP server, added for the run beside the person's own. Muse
-//! Code does not hand a server's instructions to its model: the agent reads the seat's role
+//! Code does not hand a server's instructions to its model: the agent reads the member's role
 //! text with its first inbox.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -33,10 +33,10 @@ impl Harness for Muse {
         FLAGS
     }
 
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
-        let mut env = seat.agent_env.to_vec();
-        if let Some(mcp) = seat.mcp {
+        let mut env = member.agent_env.to_vec();
+        if let Some(mcp) = member.mcp {
             // The server's settings ride in the pane's environment and are passed on by
             // name: Muse Code takes a value there only as one whole `${NAME}`.
             let mut by_name = serde_json::Map::new();
@@ -54,11 +54,11 @@ impl Harness for Muse {
             args.push("-c".to_owned());
             args.push(format!("mcpServers.{}={server}", mcp.name));
         }
-        if let Some(model) = seat.model {
+        if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
-        args.extend(seat.args.iter().cloned());
+        args.extend(member.args.iter().cloned());
 
         LaunchSpec {
             conversation: crate::Named::NotKept,
@@ -89,8 +89,8 @@ mod tests {
         own: &[String],
         mcp: Option<&crate::McpServer>,
     ) -> LaunchSpec {
-        let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
-        Muse.launch(&SeatLaunch {
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Muse.launch(&MemberLaunch {
             conversation: None,
             model,
             args: own,
@@ -110,7 +110,7 @@ mod tests {
             command: "/app/cf4".to_owned(),
             args: vec!["mcp".to_owned()],
             env: vec![
-                ("CF4_SEAT".to_owned(), "pass".to_owned()),
+                ("CF4_MEMBER".to_owned(), "pass".to_owned()),
                 ("CF4_ROLE".to_owned(), "worker".to_owned()),
             ],
         };
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(server["args"][0], "mcp");
         assert_eq!(
             server["env"],
-            serde_json::json!({ "CF4_SEAT": "${CF4_SEAT}", "CF4_ROLE": "${CF4_ROLE}" })
+            serde_json::json!({ "CF4_MEMBER": "${CF4_MEMBER}", "CF4_ROLE": "${CF4_ROLE}" })
         );
         // Muse Code refuses the run for a key it does not know there.
         assert_eq!(server.as_object().unwrap().len(), 3);
@@ -134,7 +134,7 @@ mod tests {
         assert_eq!(
             spec.env,
             [
-                ("CF4_SEAT".to_owned(), "pass".to_owned()),
+                ("CF4_MEMBER".to_owned(), "pass".to_owned()),
                 ("CF4_ROLE".to_owned(), "worker".to_owned())
             ]
         );
@@ -161,6 +161,6 @@ mod tests {
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         assert!(!spec.briefed);
         assert!(spec.files.is_empty());
-        assert_eq!(spec.env, [("CF4_SEAT".to_owned(), "pass".to_owned())]);
+        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
     }
 }

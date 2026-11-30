@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 const PROTOCOL: &str = "2025-06-18";
 
-/// The tools a seat is offered: the ones its role may use, and no others.
+/// The tools a member is offered: the ones its role may use, and no others.
 fn tools(chief: bool) -> Value {
     let text = |what: &str| json!({ "type": "string", "description": what });
     let nothing = json!({ "type": "object", "properties": {} });
@@ -92,8 +92,8 @@ fn tools(chief: bool) -> Value {
             "description": "Give a task that is in the backlog to a worker.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "task_id": text("The task (T-<n>)"), "seat": text("The worker's name") },
-                "required": ["task_id", "seat"]
+                "properties": { "task_id": text("The task (T-<n>)"), "member": text("The worker's name") },
+                "required": ["task_id", "member"]
             }
         },
         task(
@@ -173,7 +173,7 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
         },
         "task_assign" => BoardCall::TaskAssign {
             task_id: need("task_id")?,
-            seat: need("seat")?,
+            member: need("member")?,
         },
         "task_accept" => BoardCall::TaskAccept {
             task_id: need("task_id")?,
@@ -194,7 +194,7 @@ pub struct Served<'a> {
     /// For a harness that names the agent's session with each tool call: the name it goes by
     /// in the call's `_meta`. What is found there is handed to the board with the call.
     pub session_key: Option<&'a str>,
-    /// The seat's role text, given as the server's own instructions: for a harness that
+    /// The member's role text, given as the server's own instructions: for a harness that
     /// hands those to its model and has no other way to add to its instructions.
     pub brief: Option<&'a str>,
 }
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seats_role_text_is_the_servers_own_instructions_only_when_asked_for() {
+    fn the_members_role_text_is_the_servers_own_instructions_only_when_asked_for() {
         let hello = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
         let input = format!("{hello}\n");
         let answer = |served: &Served<'_>| -> Value {

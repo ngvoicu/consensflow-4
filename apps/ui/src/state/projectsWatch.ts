@@ -68,7 +68,7 @@ export class ProjectsWatch {
     this.asking = true;
     this.askAgain = false;
     try {
-      const reply = await this.options.bridge.request({ op: "board", seat: null, project: null, call: { call: "projectList" }, session: null });
+      const reply = await this.options.bridge.request({ op: "board", member: null, project: null, call: { call: "projectList" }, session: null });
       if (this.stopped) {
         return;
       }

@@ -1,8 +1,8 @@
 // What the project dialogs and the project's menu work out for themselves. The rules are
 // the board's: a name that is refused is refused there, and said where it was typed.
 
-import type { SeatSpec } from "../bindings/SeatSpec";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberSpec } from "../bindings/MemberSpec";
+import type { MemberView } from "../bindings/MemberView";
 
 /** The most a project's name and description hold; the board refuses more. */
 export const NAME_MOST = 100;
@@ -37,8 +37,8 @@ export function placedWithin(at: number, size: number, room: number): number {
   return Math.max(EDGE, Math.min(at, room - size - EDGE));
 }
 
-/** A seat's fields as a dialog holds them. */
-export interface SeatDraft {
+/** A member's fields as a dialog holds them. */
+export interface MemberDraft {
   name: string;
   harness: string;
   model: string;
@@ -46,11 +46,11 @@ export interface SeatDraft {
   args: string;
 }
 
-export function draftOf(seat: SeatView): SeatDraft {
-  return { name: seat.name, harness: seat.harness, model: seat.model ?? "", args: linesFromArgs(seat.args) };
+export function draftOf(member: MemberView): MemberDraft {
+  return { name: member.name, harness: member.harness, model: member.model ?? "", args: linesFromArgs(member.args) };
 }
 
-export function specOf(draft: SeatDraft, role: SeatSpec["role"]): SeatSpec {
+export function specOf(draft: MemberDraft, role: MemberSpec["role"]): MemberSpec {
   return { name: draft.name.trim(), role, harness: draft.harness, model: draft.model.trim() === "" ? null : draft.model.trim(), args: argsFromLines(draft.args) };
 }
 

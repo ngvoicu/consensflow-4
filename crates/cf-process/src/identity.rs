@@ -603,7 +603,7 @@ mod tests {
         let live = [server, job, compiler];
         let does_not_vouch = |its: &Identity| its.unique != 200;
         assert_eq!(theirs(&live, &seen, None, &does_not_vouch), [server]);
-        // Were the server one that vouches (it works in the seat's own folder), they are.
+        // Were the server one that vouches (it works in the member's own folder), they are.
         assert_eq!(theirs(&live, &seen, None, &|_| true).len(), 3);
         // A shell that was never written down, theirs through the harness that is gone,
         // which vouches: what it started is theirs; if it does not vouch, it alone is.

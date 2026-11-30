@@ -29,7 +29,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   // The workers' terminals the person asked to see, for each project: a terminal shown
   // stays shown across a switch of project and back.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
-  const [reveal, setReveal] = useState<{ seat: string; n: number } | null>(null);
+  const [reveal, setReveal] = useState<{ member: string; n: number } | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<
     | { kind: "new" }
@@ -175,20 +175,20 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const shown = (project && shownIn[project]) || [];
   const waiting = board ? waitingForYou(board).unread : 0;
 
-  const showTerminal = (seat: string) => {
+  const showTerminal = (member: string) => {
     if (!board) {
       return;
     }
-    const isChief = board.seats.find((one) => one.name === seat)?.role === "chief";
-    if (!isChief && !shown.includes(seat)) {
-      setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), seat] }));
+    const isChief = board.members.find((one) => one.name === member)?.role === "chief";
+    if (!isChief && !shown.includes(member)) {
+      setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
     }
     unfold("dock");
-    setReveal((was) => ({ seat, n: (was?.n ?? 0) + 1 }));
+    setReveal((was) => ({ member, n: (was?.n ?? 0) + 1 }));
   };
-  const hideTerminal = (seat: string) => {
+  const hideTerminal = (member: string) => {
     if (board) {
-      setShownIn((was) => ({ ...was, [board.project.slug]: (was[board.project.slug] ?? []).filter((one) => one !== seat) }));
+      setShownIn((was) => ({ ...was, [board.project.slug]: (was[board.project.slug] ?? []).filter((one) => one !== member) }));
     }
   };
   // Close: the project's terminals are ended and it is paused, until the person resumes it.

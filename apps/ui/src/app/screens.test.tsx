@@ -8,20 +8,20 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import type { BoardView } from "../bindings/BoardView";
 import type { MessageView } from "../bindings/MessageView";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
 import { Messages, StackDialog } from "./Dialogs";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, SeatFields } from "./ProjectDialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, MemberFields } from "./ProjectDialogs";
 import { ProjectMenu } from "./ProjectMenu";
 import { TerminalCard } from "./Dock";
 import { TaskDrawer } from "./TaskDrawer";
 
 const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
 
-const seat = (name: string, over: Partial<SeatView> = {}): SeatView => ({
+const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   name,
   role: "worker",
   harness: "codex",
@@ -35,7 +35,7 @@ const seat = (name: string, over: Partial<SeatView> = {}): SeatView => ({
   stopped: false, startedOn: null, note: null,
   ...over,
 });
-const chief = (over: Partial<SeatView> = {}) => seat("chief", { role: "chief", harness: "claude", model: "opus", ...over });
+const chief = (over: Partial<MemberView> = {}) => member("chief", { role: "chief", harness: "claude", model: "opus", ...over });
 const task = (n: number, state: TaskState, assignee: string | null, over: Partial<TaskView> = {}): TaskView => ({
   id: `T-${n}`,
   title: `task ${n}`,
@@ -45,7 +45,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   result: null,
   ...over,
 });
-const board = (seats: SeatView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, seats, tasks, unreadForYou, change: 1 });
+const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou, change: 1 });
 
 const nothing = () => undefined;
 const actions = (shown: string[] = []): BoardActions => ({ shown, onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing });
@@ -63,12 +63,12 @@ afterEach(() => {
 
 describe("the board", () => {
   it("has a column for each state, after the staff's", () => {
-    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), seat("w1")])} actions={actions()} />);
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1")])} actions={actions()} />);
     expect(texts(page, ".kanban thead th")).toEqual(["Team", "Backlog", "Queued", "Working", "Waiting", "Done", "Finished"]);
   });
 
   it("has a row for each worker under the workers' band, and none for the Chief while no task is on it", () => {
-    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), seat("w1"), seat("w2", { harness: "pi", model: null })])} actions={actions()} />);
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1"), member("w2", { harness: "pi", model: null })])} actions={actions()} />);
     expect(text(page.querySelector(".group-name"))).toBe("Workers");
     expect(text(page.querySelector(".group-count"))).toBe("2 team members");
     expect(texts(page, "tr[data-role='worker'] .row-name")).toEqual(["@w1", "@w2"]);
@@ -78,17 +78,17 @@ describe("the board", () => {
   });
 
   it("says one team member of one", () => {
-    const page = drawn(<BoardPage bridge={bridge} board={board([seat("w1")])} actions={actions()} />);
+    const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")])} actions={actions()} />);
     expect(text(page.querySelector(".group-count"))).toBe("1 team member");
   });
 
   it("puts a task nobody holds on the Chief's row, and each worker's tasks in its own row's columns", () => {
     const tasks = [task(1, "backlog", null), task(2, "working", "w1"), task(3, "done", "w1", { result: "3 tests added" })];
-    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), seat("w1")], tasks)} actions={actions()} />);
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1")], tasks)} actions={actions()} />);
     const chiefRow = page.querySelector("tr[data-role='chief']");
     expect(text(chiefRow?.querySelector(".row-name"))).toBe("Chief of Staff");
     expect(text(chiefRow?.querySelector("td[data-state='backlog'] .card"))).toBe("T-1task 1nobody yet");
-    const row = page.querySelector("tr[data-seat='w1']");
+    const row = page.querySelector("tr[data-member='w1']");
     expect(text(row?.querySelector("td[data-state='working'] .card-number"))).toBe("T-2");
     expect(row?.querySelector("td[data-state='working'] .card")?.getAttribute("data-state")).toBe("working");
     // A task somebody holds says no more of where: its worker works in the project's folder.
@@ -100,29 +100,29 @@ describe("the board", () => {
 
   it("makes one stack of a crowded cell, with how many", () => {
     const tasks = [1, 2, 3, 4, 5].map((n) => task(n, "finished", "w1"));
-    const page = drawn(<BoardPage bridge={bridge} board={board([seat("w1")], tasks)} actions={actions()} />);
-    const cell = page.querySelector("tr[data-seat='w1'] td[data-state='finished']");
+    const page = drawn(<BoardPage bridge={bridge} board={board([member("w1")], tasks)} actions={actions()} />);
+    const cell = page.querySelector("tr[data-member='w1'] td[data-state='finished']");
     expect(cell?.querySelectorAll(".card")).toHaveLength(0);
     expect(text(cell?.querySelector(".stack-count"))).toBe("5");
   });
 
   it("offers to show a worker's terminal, or to hide the one that is shown", () => {
-    const page = drawn(<BoardPage bridge={bridge} board={board([seat("w1"), seat("w2")])} actions={actions(["w2"])} />);
-    expect(page.querySelector("tr[data-seat='w1'] .row-tools button")?.getAttribute("aria-label")).toBe("Show @w1's terminal");
-    expect(page.querySelector("tr[data-seat='w2'] .row-tools button")?.getAttribute("aria-label")).toBe("Hide @w2's terminal");
+    const page = drawn(<BoardPage bridge={bridge} board={board([member("w1"), member("w2")])} actions={actions(["w2"])} />);
+    expect(page.querySelector("tr[data-member='w1'] .row-tools button")?.getAttribute("aria-label")).toBe("Show @w1's terminal");
+    expect(page.querySelector("tr[data-member='w2'] .row-tools button")?.getAttribute("aria-label")).toBe("Hide @w2's terminal");
   });
 
   it("says what each worker is doing, and of one with no terminal why", () => {
     const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 team start w2";
-    const seats = [
-      seat("w1", { running: true, paneId: "p1", status: { state: "working", msg: "editing" }, held: "it is working", unread: 2 }),
-      seat("w2", { held: gone }),
-      seat("w3", { stopped: true }),
-      seat("w4"),
+    const members = [
+      member("w1", { running: true, paneId: "p1", status: { state: "working", msg: "editing" }, held: "it is working", unread: 2 }),
+      member("w2", { held: gone }),
+      member("w3", { stopped: true }),
+      member("w4"),
     ];
     const tasks = [task(1, "working", "w1"), task(2, "working", "w2"), task(3, "working", "w3")];
-    const page = drawn(<BoardPage bridge={bridge} board={board(seats, tasks)} actions={actions()} />);
-    const row = (name: string) => page.querySelector(`tr[data-seat='${name}']`);
+    const page = drawn(<BoardPage bridge={bridge} board={board(members, tasks)} actions={actions()} />);
+    const row = (name: string) => page.querySelector(`tr[data-member='${name}']`);
     expect(text(row("w1")?.querySelector(".row-status"))).toBe("Working: editing");
     expect(row("w1")?.querySelector(".lamp")?.getAttribute("data-state")).toBe("working");
     expect(text(row("w1")?.querySelector(".row-held"))).toBe("Held: it is working");
@@ -131,37 +131,37 @@ describe("the board", () => {
     expect(text(row("w2")?.querySelector(".row-status"))).toBe("Terminal closed");
     expect(text(row("w2")?.querySelector(".row-held"))).toBe(gone);
     expect(text(row("w2"))).not.toContain("not running");
-    expect(texts(page, "tr[data-seat='w2'] .row-tools .quiet-button")).toEqual(["Start"]);
+    expect(texts(page, "tr[data-member='w2'] .row-tools .quiet-button")).toEqual(["Start"]);
     // No note, no line for one.
     expect(row("w1")?.querySelector(".row-note")).toBeNull();
     expect(text(row("w3")?.querySelector(".row-status"))).toBe("Stopped by you");
-    expect(texts(page, "tr[data-seat='w3'] .row-tools .quiet-button")).toEqual(["Start"]);
+    expect(texts(page, "tr[data-member='w3'] .row-tools .quiet-button")).toEqual(["Start"]);
     // A worker with no task has nothing to start.
     expect(text(row("w4")?.querySelector(".row-status"))).toBe("Ready for a task");
-    expect(texts(page, "tr[data-seat='w4'] .row-tools .quiet-button")).toEqual([]);
-    expect(texts(page, "tr[data-seat='w1'] .row-tools .quiet-button")).toEqual([]);
+    expect(texts(page, "tr[data-member='w4'] .row-tools .quiet-button")).toEqual([]);
+    expect(texts(page, "tr[data-member='w1'] .row-tools .quiet-button")).toEqual([]);
   });
 
   it("says of a worker changed while its terminal runs what that terminal runs", () => {
-    const changed = seat("w1", { harness: "pi", model: "big", running: true, paneId: "p1", status: { state: "idle" }, startedOn: "codex (small)" });
-    const page = drawn(<BoardPage bridge={bridge} board={board([changed, seat("w2")], [task(1, "working", "w1")])} actions={actions()} />);
-    const row = page.querySelector("tr[data-seat='w1']");
+    const changed = member("w1", { harness: "pi", model: "big", running: true, paneId: "p1", status: { state: "idle" }, startedOn: "codex (small)" });
+    const page = drawn(<BoardPage bridge={bridge} board={board([changed, member("w2")], [task(1, "working", "w1")])} actions={actions()} />);
+    const row = page.querySelector("tr[data-member='w1']");
     expect(text(row?.querySelector(".row-meta"))).toBe("worker · Pi · big, from its next start");
     expect(text(row?.querySelector(".row-runs"))).toBe("Its terminal runs Codex · small");
     expect(text(row?.querySelector(".row-status"))).toBe("Idle");
-    expect(page.querySelector("tr[data-seat='w2'] .row-runs")).toBeNull();
+    expect(page.querySelector("tr[data-member='w2'] .row-runs")).toBeNull();
   });
 
   it("folds the workers away when this browser kept it so, and says what in the fold needs the person", () => {
     localStorage.setItem("cf4.layout.board.groups.p", "folded");
-    const seats = [seat("w1", { running: true, paneId: "p1", status: { state: "blocked", msg: "approve" } }), seat("w2")];
-    const page = drawn(<BoardPage bridge={bridge} board={board(seats, [task(1, "working", "w1"), task(2, "done", "w2")])} actions={actions()} />);
+    const members = [member("w1", { running: true, paneId: "p1", status: { state: "blocked", msg: "approve" } }), member("w2")];
+    const page = drawn(<BoardPage bridge={bridge} board={board(members, [task(1, "working", "w1"), task(2, "done", "w2")])} actions={actions()} />);
     expect(page.querySelectorAll("tr[data-role='worker']")).toHaveLength(0);
     expect(page.querySelector(".fold-group")?.getAttribute("aria-expanded")).toBe("false");
     expect(texts(page, ".group-mark")).toEqual(["1 waiting for you", "1 done"]);
   });
 
-  it("says how to add a seat while the project has none", () => {
+  it("says how to add a member while the project has none", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([])} actions={actions()} />);
     expect(text(page.querySelector(".board-empty"))).toBe("No team yet. Add team members in Project settings.");
     expect(page.querySelector(".kanban")).toBeNull();
@@ -175,9 +175,9 @@ describe("what waits for the person, over the board", () => {
     expect(page.querySelectorAll(".strip")).toHaveLength(0);
   });
 
-  it("names each seat that waits in its terminal, with the way there, and what was written", () => {
-    const seats = [chief({ running: true, paneId: "p0", status: { state: "blocked", msg: "allow cf4?" } }), seat("w1", { running: true, paneId: "p1", status: { state: "blocked" } })];
-    const page = drawn(<BoardPage bridge={bridge} board={board(seats, [task(4, "working", "w1")], 2)} actions={actions()} />);
+  it("names each member that waits in its terminal, with the way there, and what was written", () => {
+    const members = [chief({ running: true, paneId: "p0", status: { state: "blocked", msg: "allow cf4?" } }), member("w1", { running: true, paneId: "p1", status: { state: "blocked" } })];
+    const page = drawn(<BoardPage bridge={bridge} board={board(members, [task(4, "working", "w1")], 2)} actions={actions()} />);
     expect(text(page.querySelector(".foryou-status"))).toBe("4 waiting");
     expect(texts(page, ".strip .strip-title")).toEqual([
       "The Chief of Staff waits for you in its terminal: allow cf4?",
@@ -190,7 +190,7 @@ describe("what waits for the person, over the board", () => {
 });
 
 describe("a terminal's card", () => {
-  const card = (one: SeatView, inHand = true) => drawn(<TerminalCard bridge={bridge} project="p" seat={one} inHand={inHand} since={1} lit={false} onKeys={nothing} onHide={nothing} onChanged={nothing} />);
+  const card = (one: MemberView, inHand = true) => drawn(<TerminalCard bridge={bridge} project="p" member={one} inHand={inHand} since={1} lit={false} onKeys={nothing} onHide={nothing} onChanged={nothing} />);
 
   it("is the Chief's to type in: no switch, and no way to hide it", () => {
     const page = card(chief());
@@ -201,7 +201,7 @@ describe("a terminal's card", () => {
   });
 
   it("is read only for a worker until the person switches typing on, and can be hidden", () => {
-    const page = card(seat("w1"));
+    const page = card(member("w1"));
     const typing = page.querySelector("[role='switch']");
     expect(typing?.getAttribute("aria-checked")).toBe("false");
     expect(text(typing)).toBe("Read only");
@@ -209,20 +209,20 @@ describe("a terminal's card", () => {
     expect(page.querySelector(".terminal-head .icon-button")?.getAttribute("aria-label")).toBe("Hide @w1's terminal");
   });
 
-  it("says of a seat with no terminal what it waits for, and offers Start only where it would start", () => {
+  it("says of a member with no terminal what it waits for, and offers Start only where it would start", () => {
     const gone = "its terminal is gone while T-2 is under way; start it again with: cf4 team start w1";
-    const lost = card(seat("w1", { held: gone }));
+    const lost = card(member("w1", { held: gone }));
     expect(text(lost.querySelector(".terminal-off-what"))).toBe("Its terminal is not running.");
     expect(text(lost.querySelector(".terminal-off-why"))).toBe(gone);
     expect(texts(lost, ".terminal-off button")).toEqual(["Start it"]);
     // Said once: the reason is not also a note in the card's head.
     expect(lost.querySelectorAll(".terminal-note")).toHaveLength(0);
 
-    const stopped = card(seat("w1", { stopped: true }), false);
+    const stopped = card(member("w1", { stopped: true }), false);
     expect(text(stopped.querySelector(".terminal-off-what"))).toBe("You stopped it.");
     expect(texts(stopped, ".terminal-off button")).toEqual(["Start it"]);
 
-    const free = card(seat("w1"), false);
+    const free = card(member("w1"), false);
     expect(text(free.querySelector(".terminal-off-what"))).toBe("It holds no task.");
     expect(texts(free, ".terminal-off button")).toEqual([]);
     // No terminal, so nothing to stop.
@@ -230,13 +230,13 @@ describe("a terminal's card", () => {
   });
 
   it("is lit when it is the one typed into", () => {
-    const page = drawn(<TerminalCard bridge={bridge} project="p" seat={chief()} inHand since={1} lit onKeys={nothing} onHide={nothing} onChanged={nothing} />);
+    const page = drawn(<TerminalCard bridge={bridge} project="p" member={chief()} inHand since={1} lit onKeys={nothing} onHide={nothing} onChanged={nothing} />);
     expect(page.querySelector(".terminal-card")?.getAttribute("data-focused")).toBe("true");
   });
 });
 
 describe("a task's drawer", () => {
-  const drawer = (one: TaskView, seats: SeatView[] = [chief(), seat("w1"), seat("w2")]) => drawn(<TaskDrawer bridge={bridge} board={board(seats, [one])} task={one} onClose={nothing} onChanged={nothing} />);
+  const drawer = (one: TaskView, members: MemberView[] = [chief(), member("w1"), member("w2")]) => drawn(<TaskDrawer bridge={bridge} board={board(members, [one])} task={one} onClose={nothing} onChanged={nothing} />);
 
   it("says how the task stands and who holds it", () => {
     const page = drawer(task(3, "working", "w1"));
@@ -270,18 +270,18 @@ describe("a task's drawer", () => {
   });
 });
 
-describe("what the board says of a seat", () => {
-  it("shows what the board says of a seat on its row, as it stands", () => {
-    // What was done about what a seat's earlier terminal left running is said on the
-    // seat's line. The window showed why a seat was held, and never this: pressed in the
+describe("what the board says of a member", () => {
+  it("shows what the board says of a member on its row, as it stands", () => {
+    // What was done about what a member's earlier terminal left running is said on the
+    // member's line. The window showed why a member was held, and never this: pressed in the
     // window, Resume ended a worker's old command and said so only on the command line.
     const said = "left running by an earlier terminal of its, or by something that terminal had started, and left alone: sleep (pid 94104)";
-    const seats = [seat("w1", { running: true, paneId: "p1", status: { state: "working" }, note: said }), seat("w2")];
-    const page = drawn(<BoardPage bridge={bridge} board={board(seats, [task(1, "working", "w1")])} actions={actions()} />);
-    const note = page.querySelector("tr[data-seat='w1'] .row-note");
+    const members = [member("w1", { running: true, paneId: "p1", status: { state: "working" }, note: said }), member("w2")];
+    const page = drawn(<BoardPage bridge={bridge} board={board(members, [task(1, "working", "w1")])} actions={actions()} />);
+    const note = page.querySelector("tr[data-member='w1'] .row-note");
     expect(text(note)).toBe(said);
     expect(note?.getAttribute("role")).toBe("note");
-    expect(page.querySelector("tr[data-seat='w2'] .row-note")).toBeNull();
+    expect(page.querySelector("tr[data-member='w2'] .row-note")).toBeNull();
   });
 });
 
@@ -342,8 +342,8 @@ describe("a project's menu and its dialogs", () => {
   });
 
   it("lists the staff in Project settings, the Chief first, each with what it runs on and a way to change it", () => {
-    const seats = [seat("w1", { args: ["-a", "never"] }), chief(), seat("w2", { harness: "pi", model: null })];
-    const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(seats)} onChanged={nothing} onClose={nothing} />);
+    const members = [member("w1", { args: ["-a", "never"] }), chief(), member("w2", { harness: "pi", model: null })];
+    const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(text(page.querySelector("h2"))).toBe("Project settings");
     expect(texts(page, ".staff tbody tr")).toEqual([
       "Chief of Staff chiefClaude Code · opusnoneChange",
@@ -353,7 +353,7 @@ describe("a project's menu and its dialogs", () => {
     expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change w1", "Change w2"]);
     // A worker can be added; the Chief only where there is none.
     expect(texts(page, ".staff-tools button")).toEqual(["Add a worker"]);
-    const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([seat("w1")])} onChanged={nothing} onClose={nothing} />);
+    const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([member("w1")])} onChanged={nothing} onClose={nothing} />);
     expect(texts(none, ".staff-tools button")).toEqual(["Add a worker", "Add the Chief"]);
   });
 
@@ -375,7 +375,7 @@ describe("a project's menu and its dialogs", () => {
       { id: "claude", installed: true },
       { id: "devin", installed: false },
     ];
-    const page = drawn(<SeatFields draft={{ name: "w1", harness: "gone", model: "", args: "" }} harnesses={harnesses} onChange={nothing} about="w1" />);
+    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", args: "" }} harnesses={harnesses} onChange={nothing} about="w1" />);
     expect(texts(page, "option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);
     expect(page.querySelector("textarea")?.getAttribute("aria-label")).toBe("Arguments for w1");
   });

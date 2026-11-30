@@ -1,10 +1,10 @@
-//! The board's durable store: one SQLite file holding projects, seats, tasks, each task's
+//! The board's durable store: one SQLite file holding projects, members, tasks, each task's
 //! copy, and messages. It keeps what is so; the rules about what may happen are `cf-engine`'s.
 
 use std::cell::Cell;
 use std::path::Path;
 
-use cf_proto::{MessageKind, SeatRole, TaskState};
+use cf_proto::{MessageKind, MemberRole, TaskState};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
@@ -16,7 +16,7 @@ const SCHEMA_VERSION: i64 = 17;
 const UPGRADES: &[(i64, &str)] = &[
     (1, ONE_OPEN_TASK),
     (2, NO_TOLD_MARKS),
-    (3, SEAT_STOPPED),
+    (3, MEMBER_STOPPED),
     (4, COPY_NAME),
     (5, PROJECT_DESCRIPTION),
     (6, TASK_TOLD),
@@ -26,15 +26,15 @@ const UPGRADES: &[(i64, &str)] = &[
     (10, ACCEPTING),
     (11, CONVERSATIONS),
     (12, TASK_GIVEN_BY),
-    (13, SEAT_PROCESSES),
-    (14, SEAT_PROCESSES_CLOSED),
-    (15, SEAT_PROCESSES_TERMINAL),
+    (13, MEMBER_PROCESSES),
+    (14, MEMBER_PROCESSES_CLOSED),
+    (15, MEMBER_PROCESSES_TERMINAL),
     (16, NO_GIT),
 ];
 
 /// The board does no git (the owner, 2026-11-30): a task has no copy of the project, no
 /// picture of what it changed and no merge. What was kept of those goes; a process row
-/// that said "an accept kept the seat's copy with it" says "a host ended its terminal",
+/// that said "an accept kept the member's copy with it" says "a host ended its terminal",
 /// which is what that was.
 const NO_GIT: &str = "
 DROP TABLE IF EXISTS task_copies;
@@ -44,30 +44,30 @@ UPDATE seat_processes SET closed = 1 WHERE closed = 2;
 ";
 
 /// Which terminal a process was written down for: the system's unique id of that
-/// terminal's own program (0 where it was not written). A seat has one terminal after
-/// another, and what is so of one is not so of the next: a host that ends the seat's
+/// terminal's own program (0 where it was not written). A member has one terminal after
+/// another, and what is so of one is not so of the next: a host that ends the member's
 /// terminal marks that terminal's rows, and not those of an earlier one that ended by
 /// itself with its command still running.
-const SEAT_PROCESSES_TERMINAL: &str = "
+const MEMBER_PROCESSES_TERMINAL: &str = "
 ALTER TABLE seat_processes ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// Whether the terminal a process was written down for was ended by a host itself (a stop,
 /// an accept, the host's own orderly end), which then ended what it ends of what the
 /// terminal had started. What is still running of such a terminal was left on purpose, or
-/// was out of the host's reach: it is said at the seat's next start, and not ended. What
+/// was out of the host's reach: it is said at the member's next start, and not ended. What
 /// is written down for a terminal that no host saw end, or that ended by itself, is ended.
-const SEAT_PROCESSES_CLOSED: &str = "
+const MEMBER_PROCESSES_CLOSED: &str = "
 ALTER TABLE seat_processes ADD COLUMN closed INTEGER NOT NULL DEFAULT 0;
 ";
 
-/// The processes of a seat's terminal, as the system itself tells them apart, written down
+/// The processes of a member's terminal, as the system itself tells them apart, written down
 /// while the terminal lives: its program and whatever was seen under it. A host that comes
 /// after one that was killed knows by these what that terminal left running, and what is
-/// none of its: a process is the seat's when it is one of these, or names one of these as
+/// none of its: a process is the member's when it is one of these, or names one of these as
 /// whoever started or forked it. `boot` names the run of the machine: unique ids and
 /// versions begin again with each, so rows of another run name nothing.
-const SEAT_PROCESSES: &str = "
+const MEMBER_PROCESSES: &str = "
 CREATE TABLE seat_processes (
     seat_id   INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
     boot      TEXT NOT NULL,
@@ -78,12 +78,12 @@ CREATE TABLE seat_processes (
 );
 ";
 
-/// Who gave a task: the seat that wrote it (a coordinator), or 0 for the person. Whoever
+/// Who gave a task: the member that wrote it (a coordinator), or 0 for the person. Whoever
 /// owns a piece of work hears what comes of it and decides on it.
 const TASK_GIVEN_BY: &str = "ALTER TABLE tasks ADD COLUMN given_by INTEGER NOT NULL DEFAULT 0;";
 
-/// What a harness calls the conversation a seat is in, so that the seat comes back to it
-/// after its terminal, or the host, is gone. A seat that outlives its tasks (the Chief) has
+/// What a harness calls the conversation a member is in, so that the member comes back to it
+/// after its terminal, or the host, is gone. A member that outlives its tasks (the Chief) has
 /// one of its own, under task 0; a worker has one for each task it holds. With the harness
 /// it was started on: a name means nothing to another harness.
 const CONVERSATIONS: &str = "
@@ -112,7 +112,7 @@ CREATE TABLE accepting (
 ";
 
 /// What of a task's work was last shown to whoever may accept it: the tree a look at its
-/// copy gave, for the person and for each seat that looked. Accept merges that tree and no
+/// copy gave, for the person and for each member that looked. Accept merges that tree and no
 /// other: work that changed since the look is shown again first.
 const TASK_SHOWN: &str = "
 CREATE TABLE task_shown (
@@ -123,8 +123,8 @@ CREATE TABLE task_shown (
 );
 ";
 
-/// Whether somebody was told that this message did not get to its seat. When it is read
-/// after all, they are told that as well: of this message, and of no other. A seat is
+/// Whether somebody was told that this message did not get to its member. When it is read
+/// after all, they are told that as well: of this message, and of no other. A member is
 /// brought one message at a time, and the one it reads next need not be the one that did
 /// not arrive.
 const MESSAGE_SAID_UNREACHED: &str = "
@@ -141,7 +141,7 @@ ALTER TABLE tasks ADD COLUMN said TEXT;
 /// Whether whoever decides on a task (the Chief, or the person) was told that its worker is
 /// not getting on. Told once for each such time: the mark is kept here, where a terminal or
 /// a host started again finds it.
-/// One process of a seat's terminal, as it was seen: see `seat_processes` in the layout.
+/// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeenProcess {
     /// The run of the machine it was seen in.
@@ -158,9 +158,9 @@ pub struct SeenProcess {
     pub terminal: u64,
 }
 
-/// What a host has done about a process that was written down for a seat's terminal. What
-/// is marked is said at the seat's next start and left alone; what is not is ended there,
-/// where it works in the seat's own copy.
+/// What a host has done about a process that was written down for a member's terminal. What
+/// is marked is said at the member's next start and left alone; what is not is ended there,
+/// where it works in the member's own copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
     /// Nothing: no host ended its terminal (the host was killed, or the terminal ended by
@@ -188,11 +188,11 @@ impl Closed {
     }
 }
 
-/// In `conversations.task_id`: the seat's own conversation, not a task's. Tasks are numbered
+/// In `conversations.task_id`: the member's own conversation, not a task's. Tasks are numbered
 /// from 1.
 const NO_TASK: i64 = 0;
 
-/// In `task_shown.reader`: the person, who holds no seat. Seats are numbered from 1.
+/// In `task_shown.reader`: the person, who holds no member. Members are numbered from 1.
 const THE_PERSON: i64 = 0;
 
 /// In `tasks.told`: nobody was told of this round (0), or somebody was (1). A store that an
@@ -216,13 +216,13 @@ const COPY_NAME: &str = "
 ALTER TABLE task_copies ADD COLUMN git_name TEXT;
 ";
 
-/// A seat the person stopped stays stopped when the host is started again: its terminal is
+/// A member the person stopped stays stopped when the host is started again: its terminal is
 /// not started for a message until the person starts it.
-const SEAT_STOPPED: &str = "
+const MEMBER_STOPPED: &str = "
 ALTER TABLE seats ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;
 ";
 
-/// What a seat's terminal was told is known to that terminal's own telling, in the host, and
+/// What a member's terminal was told is known to that terminal's own telling, in the host, and
 /// ends with the terminal. The store keeps what was sent and what was read.
 const NO_TOLD_MARKS: &str = "
 ALTER TABLE messages DROP COLUMN pointed_at_ms;
@@ -329,31 +329,31 @@ pub struct Project {
     /// The name it is shown by, which the person may change.
     pub name: String,
     pub dir: String,
-    /// What the person wrote of it, for themselves. No seat is told it.
+    /// What the person wrote of it, for themselves. No member is told it.
     pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Seat {
+pub struct Member {
     pub id: i64,
     pub project_id: i64,
     pub name: String,
-    pub role: SeatRole,
+    pub role: MemberRole,
     pub harness: String,
     pub model: Option<String>,
     pub args: Vec<String>,
-    /// What this seat's pane is handed at launch, and shows to make a call as this seat.
+    /// What this member's pane is handed at launch, and shows to make a call as this member.
     pub pass: String,
     /// The person stopped it: its terminal is not started until they start it again.
     pub stopped: bool,
 }
 
-/// A seat as it is first written down.
+/// A member as it is first written down.
 #[derive(Debug, Clone)]
-pub struct NewSeat<'a> {
+pub struct NewMember<'a> {
     pub project_id: i64,
     pub name: &'a str,
-    pub role: SeatRole,
+    pub role: MemberRole,
     pub harness: &'a str,
     pub model: Option<&'a str>,
     pub args: &'a [String],
@@ -369,7 +369,7 @@ pub struct Task {
     pub state: TaskState,
     pub assignee: Option<i64>,
     pub result: Option<String>,
-    /// Whether its seat was already told that a turn ended without the task being finished.
+    /// Whether its member was already told that a turn ended without the task being finished.
     pub nudged: bool,
     /// Whether whoever decides on it was told, in this round, that its worker is not
     /// getting on: silent after its reminder, not reached by what was written to it, or
@@ -378,7 +378,7 @@ pub struct Task {
     /// What its worker said as its turn ended with nothing reported, where its harness
     /// hands that over; none once the worker has reported, asked, or been written to.
     pub said: Option<String>,
-    /// The seat that gave the task (a coordinator); `None` when the person did.
+    /// The member that gave the task (a coordinator); `None` when the person did.
     pub given_by: Option<i64>,
 }
 
@@ -387,7 +387,7 @@ pub struct Task {
 pub enum Party {
     Person,
     Board,
-    Seat(i64),
+    Member(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,9 +401,9 @@ pub struct Message {
     pub body: String,
     pub reply_to: Option<i64>,
     pub created_at_ms: u64,
-    /// When its seat read it: the receipt.
+    /// When its member read it: the receipt.
     pub read_at_ms: Option<u64>,
-    /// Whether somebody was told that it did not get to its seat.
+    /// Whether somebody was told that it did not get to its member.
     pub said_unreached: bool,
 }
 
@@ -458,17 +458,17 @@ impl Drop for Begun<'_> {
     }
 }
 
-fn role_text(role: SeatRole) -> &'static str {
+fn role_text(role: MemberRole) -> &'static str {
     match role {
-        SeatRole::Chief => "chief",
-        SeatRole::Worker => "worker",
+        MemberRole::Chief => "chief",
+        MemberRole::Worker => "worker",
     }
 }
 
-fn role_from(text: &str) -> Result<SeatRole, LedgerError> {
+fn role_from(text: &str) -> Result<MemberRole, LedgerError> {
     match text {
-        "chief" => Ok(SeatRole::Chief),
-        "worker" => Ok(SeatRole::Worker),
+        "chief" => Ok(MemberRole::Chief),
+        "worker" => Ok(MemberRole::Worker),
         other => Err(LedgerError::Unknown(format!("team member role {other:?}"))),
     }
 }
@@ -536,7 +536,7 @@ fn list_text(items: &[String]) -> String {
 }
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
-const SEAT_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
+const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by";
 const MESSAGE_COLS: &str = "id, project_id, to_seat, from_seat, from_board, task_id, kind, body, \
@@ -555,14 +555,14 @@ fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
-fn seat_row(row: &Row<'_>) -> Raw<Seat> {
+fn member_row(row: &Row<'_>) -> Raw<Member> {
     let role: String = row.get(3)?;
     let args: String = row.get(6)?;
     let (id, project_id, name) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let (harness, model, pass) = (row.get(4)?, row.get(5)?, row.get(7)?);
     let stopped: i64 = row.get(8)?;
     Ok((|| {
-        Ok(Seat {
+        Ok(Member {
             id,
             project_id,
             name,
@@ -600,8 +600,8 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
 }
 
 fn message_row(row: &Row<'_>) -> Raw<Message> {
-    let to_seat: Option<i64> = row.get(2)?;
-    let from_seat: Option<i64> = row.get(3)?;
+    let to_member: Option<i64> = row.get(2)?;
+    let from_member: Option<i64> = row.get(3)?;
     let from_board: i64 = row.get(4)?;
     let kind: String = row.get(6)?;
     let created: i64 = row.get(9)?;
@@ -609,15 +609,15 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let said_unreached: i64 = row.get(11)?;
     let (id, project_id, task_id, body, reply_to) =
         (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
-    let from = match (from_seat, from_board != 0) {
-        (Some(seat), _) => Party::Seat(seat),
+    let from = match (from_member, from_board != 0) {
+        (Some(member), _) => Party::Member(member),
         (None, true) => Party::Board,
         (None, false) => Party::Person,
     };
     Ok(kind_from(&kind).map(|kind| Message {
         id,
         project_id,
-        to: to_seat.map_or(Party::Person, Party::Seat),
+        to: to_member.map_or(Party::Person, Party::Member),
         from,
         task_id,
         kind,
@@ -801,40 +801,40 @@ impl Ledger {
         )
     }
 
-    // Seats
+    // Members
 
-    pub fn seat_add(&self, seat: &NewSeat<'_>, now_ms: u64) -> Result<Seat, LedgerError> {
+    pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO seats (project_id, name, role, harness, model, args, pass, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                seat.project_id,
-                seat.name,
-                role_text(seat.role),
-                seat.harness,
-                seat.model,
-                list_text(seat.args),
-                seat.pass,
+                member.project_id,
+                member.name,
+                role_text(member.role),
+                member.harness,
+                member.model,
+                list_text(member.args),
+                member.pass,
                 ms(now_ms)
             ],
         )?;
-        Ok(Seat {
+        Ok(Member {
             id: conn.last_insert_rowid(),
-            project_id: seat.project_id,
-            name: seat.name.to_owned(),
-            role: seat.role,
-            harness: seat.harness.to_owned(),
-            model: seat.model.map(str::to_owned),
-            args: seat.args.to_vec(),
-            pass: seat.pass.to_owned(),
+            project_id: member.project_id,
+            name: member.name.to_owned(),
+            role: member.role,
+            harness: member.harness.to_owned(),
+            model: member.model.map(str::to_owned),
+            args: member.args.to_vec(),
+            pass: member.pass.to_owned(),
             stopped: false,
         })
     }
 
-    /// What a seat runs on from its next start: its harness, its model and the person's own
+    /// What a member runs on from its next start: its harness, its model and the person's own
     /// arguments. Its name, its role and its pass stay.
-    pub fn seat_change(
+    pub fn member_change(
         &self,
         id: i64,
         harness: &str,
@@ -848,8 +848,8 @@ impl Ledger {
         Ok(())
     }
 
-    /// Writes down that the person stopped a seat, or started it again.
-    pub fn seat_set_stopped(&self, id: i64, stopped: bool) -> Result<(), LedgerError> {
+    /// Writes down that the person stopped a member, or started it again.
+    pub fn member_set_stopped(&self, id: i64, stopped: bool) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE seats SET stopped = ?2 WHERE id = ?1",
             params![id, i64::from(stopped)],
@@ -857,45 +857,45 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn seat(&self, id: i64) -> Result<Option<Seat>, LedgerError> {
+    pub fn member(&self, id: i64) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {SEAT_COLS} FROM seats WHERE id = ?1"),
+            &format!("SELECT {MEMBER_COLS} FROM seats WHERE id = ?1"),
             [id],
-            seat_row,
+            member_row,
         )
     }
 
-    pub fn seat_by_pass(&self, pass: &str) -> Result<Option<Seat>, LedgerError> {
+    pub fn member_by_pass(&self, pass: &str) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {SEAT_COLS} FROM seats WHERE pass = ?1"),
+            &format!("SELECT {MEMBER_COLS} FROM seats WHERE pass = ?1"),
             [pass],
-            seat_row,
+            member_row,
         )
     }
 
-    pub fn seat_by_name(&self, project_id: i64, name: &str) -> Result<Option<Seat>, LedgerError> {
+    pub fn member_by_name(&self, project_id: i64, name: &str) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {SEAT_COLS} FROM seats WHERE project_id = ?1 AND name = ?2"),
+            &format!("SELECT {MEMBER_COLS} FROM seats WHERE project_id = ?1 AND name = ?2"),
             params![project_id, name],
-            seat_row,
+            member_row,
         )
     }
 
-    pub fn seats(&self, project_id: i64) -> Result<Vec<Seat>, LedgerError> {
+    pub fn members(&self, project_id: i64) -> Result<Vec<Member>, LedgerError> {
         self.many(
-            &format!("SELECT {SEAT_COLS} FROM seats WHERE project_id = ?1 ORDER BY id"),
+            &format!("SELECT {MEMBER_COLS} FROM seats WHERE project_id = ?1 ORDER BY id"),
             [project_id],
-            seat_row,
+            member_row,
         )
     }
 
-    pub fn chief(&self, project_id: i64) -> Result<Option<Seat>, LedgerError> {
+    pub fn chief(&self, project_id: i64) -> Result<Option<Member>, LedgerError> {
         self.one(
             &format!(
-                "SELECT {SEAT_COLS} FROM seats WHERE project_id = ?1 AND role = 'chief' LIMIT 1"
+                "SELECT {MEMBER_COLS} FROM seats WHERE project_id = ?1 AND role = 'chief' LIMIT 1"
             ),
             [project_id],
-            seat_row,
+            member_row,
         )
     }
 
@@ -929,11 +929,11 @@ impl Ledger {
         })
     }
 
-    /// Writes down who gave a task: the seat that wrote it, or `None` for the person.
-    pub fn task_set_given_by(&self, id: i64, seat: Option<i64>) -> Result<(), LedgerError> {
+    /// Writes down who gave a task: the member that wrote it, or `None` for the person.
+    pub fn task_set_given_by(&self, id: i64, member: Option<i64>) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE tasks SET given_by = ?2 WHERE id = ?1",
-            params![id, seat.unwrap_or(THE_PERSON)],
+            params![id, member.unwrap_or(THE_PERSON)],
         )?;
         Ok(())
     }
@@ -954,15 +954,15 @@ impl Ledger {
         )
     }
 
-    /// The task a seat holds and has not had accepted, if it holds one.
-    pub fn open_task_of(&self, seat_id: i64) -> Result<Option<Task>, LedgerError> {
+    /// The task a member holds and has not had accepted, if it holds one.
+    pub fn open_task_of(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
                  WHERE assignee = ?1 AND state NOT IN ('backlog', 'finished')
                  ORDER BY id LIMIT 1"
             ),
-            [seat_id],
+            [member_id],
             task_row,
         )
     }
@@ -993,12 +993,12 @@ impl Ledger {
     pub fn task_set_assignee(
         &self,
         id: i64,
-        seat_id: Option<i64>,
+        member_id: Option<i64>,
         now_ms: u64,
     ) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE tasks SET assignee = ?2, updated_at_ms = ?3 WHERE id = ?1",
-            params![id, seat_id, ms(now_ms)],
+            params![id, member_id, ms(now_ms)],
         )?;
         Ok(())
     }
@@ -1021,14 +1021,14 @@ impl Ledger {
         Ok(())
     }
 
-    /// Writes down one process of a seat's terminal as it was seen: once for each identity,
+    /// Writes down one process of a member's terminal as it was seen: once for each identity,
     /// however often it is seen.
-    pub fn seat_process_seen(&self, seat_id: i64, seen: &SeenProcess) -> Result<(), LedgerError> {
+    pub fn member_process_seen(&self, member_id: i64, seen: &SeenProcess) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "INSERT OR IGNORE INTO seat_processes (seat_id, boot, pid, unique_id, version, closed, terminal)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                seat_id,
+                member_id,
                 seen.boot,
                 i64::from(seen.pid),
                 seen.unique.cast_signed(),
@@ -1040,12 +1040,12 @@ impl Ledger {
         Ok(())
     }
 
-    /// Every process that was written down for a seat's terminals.
-    pub fn seat_processes(&self, seat_id: i64) -> Result<Vec<SeenProcess>, LedgerError> {
+    /// Every process that was written down for a member's terminals.
+    pub fn member_processes(&self, member_id: i64) -> Result<Vec<SeenProcess>, LedgerError> {
         self.many(
             "SELECT boot, pid, unique_id, version, closed, terminal FROM seat_processes WHERE seat_id = ?1
              ORDER BY unique_id, version",
-            [seat_id],
+            [member_id],
             |row| {
                 let (pid, unique, version): (i64, i64, i64) = (row.get(1)?, row.get(2)?, row.get(3)?);
                 let (closed, terminal): (i64, i64) = (row.get(4)?, row.get(5)?);
@@ -1061,29 +1061,29 @@ impl Ledger {
         )
     }
 
-    /// Forgets what was written down of a seat's terminals: nothing of theirs is running.
-    pub fn seat_processes_forget(&self, seat_id: i64) -> Result<(), LedgerError> {
+    /// Forgets what was written down of a member's terminals: nothing of theirs is running.
+    pub fn member_processes_forget(&self, member_id: i64) -> Result<(), LedgerError> {
         self.conn()?
-            .execute("DELETE FROM seat_processes WHERE seat_id = ?1", [seat_id])?;
+            .execute("DELETE FROM seat_processes WHERE seat_id = ?1", [member_id])?;
         Ok(())
     }
 
-    /// Marks what is written down for **one terminal** of a seat's as of a terminal a host
-    /// itself ended: what still runs of it is said at the seat's next start, and not
-    /// ended. Rows of the seat's other terminals stay as they are.
-    pub fn seat_processes_closed(&self, seat_id: i64, terminal: u64) -> Result<(), LedgerError> {
+    /// Marks what is written down for **one terminal** of a member's as of a terminal a host
+    /// itself ended: what still runs of it is said at the member's next start, and not
+    /// ended. Rows of the member's other terminals stay as they are.
+    pub fn member_processes_closed(&self, member_id: i64, terminal: u64) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE seat_processes SET closed = ?3 WHERE seat_id = ?1 AND terminal = ?2 AND closed = 0",
-            params![seat_id, terminal.cast_signed(), Closed::ByAHost.stored()],
+            params![member_id, terminal.cast_signed(), Closed::ByAHost.stored()],
         )?;
         Ok(())
     }
 
-    /// Forgets these of a seat's rows, each by its unique id and version: they name
+    /// Forgets these of a member's rows, each by its unique id and version: they name
     /// nothing that runs any more.
-    pub fn seat_processes_drop(
+    pub fn member_processes_drop(
         &self,
-        seat_id: i64,
+        member_id: i64,
         boot: &str,
         gone: &[(u64, u32)],
     ) -> Result<(), LedgerError> {
@@ -1093,7 +1093,7 @@ impl Ledger {
             all.execute(
                 "DELETE FROM seat_processes
                  WHERE seat_id = ?1 AND boot = ?2 AND unique_id = ?3 AND version = ?4",
-                params![seat_id, boot, unique.cast_signed(), i64::from(*version)],
+                params![member_id, boot, unique.cast_signed(), i64::from(*version)],
             )?;
         }
         all.commit()?;
@@ -1102,17 +1102,17 @@ impl Ledger {
 
     /// Forgets what was written down in any run of the machine but `boot`: the system's
     /// ids begin again with each run, so those rows name nothing that runs now.
-    pub fn seat_processes_forget_other_runs(&self, boot: &str) -> Result<(), LedgerError> {
+    pub fn member_processes_forget_other_runs(&self, boot: &str) -> Result<(), LedgerError> {
         self.conn()?
             .execute("DELETE FROM seat_processes WHERE boot != ?1", [boot])?;
         Ok(())
     }
 
-    /// Writes down what a harness calls the conversation a seat is in: the seat's own
+    /// Writes down what a harness calls the conversation a member is in: the member's own
     /// (`task` is `None`) or the one it has for a task it holds.
     pub fn conversation_set(
         &self,
-        seat_id: i64,
+        member_id: i64,
         task: Option<i64>,
         harness: &str,
         name: &str,
@@ -1121,29 +1121,29 @@ impl Ledger {
             "INSERT INTO conversations (seat_id, task_id, harness, name) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (seat_id, task_id) DO UPDATE SET harness = excluded.harness,
                  name = excluded.name",
-            params![seat_id, task.unwrap_or(NO_TASK), harness, name],
+            params![member_id, task.unwrap_or(NO_TASK), harness, name],
         )?;
         Ok(())
     }
 
-    /// The harness and the name of the conversation a seat is in, its own or a task's.
+    /// The harness and the name of the conversation a member is in, its own or a task's.
     pub fn conversation_of(
         &self,
-        seat_id: i64,
+        member_id: i64,
         task: Option<i64>,
     ) -> Result<Option<(String, String)>, LedgerError> {
         self.one(
             "SELECT harness, name FROM conversations WHERE seat_id = ?1 AND task_id = ?2",
-            params![seat_id, task.unwrap_or(NO_TASK)],
+            params![member_id, task.unwrap_or(NO_TASK)],
             |row| Ok(Ok((row.get(0)?, row.get(1)?))),
         )
     }
 
-    /// Forgets one conversation of a seat: its own, or a task's.
-    pub fn conversation_forget(&self, seat_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
+    /// Forgets one conversation of a member: its own, or a task's.
+    pub fn conversation_forget(&self, member_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "DELETE FROM conversations WHERE seat_id = ?1 AND task_id = ?2",
-            params![seat_id, task.unwrap_or(NO_TASK)],
+            params![member_id, task.unwrap_or(NO_TASK)],
         )?;
         Ok(())
     }
@@ -1156,15 +1156,15 @@ impl Ledger {
         Ok(())
     }
 
-    /// Forgets every conversation of a seat: it is changed to another harness or model, and
+    /// Forgets every conversation of a member: it is changed to another harness or model, and
     /// starts afresh.
-    pub fn conversations_forget_for_seat(&self, seat_id: i64) -> Result<(), LedgerError> {
+    pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
         self.conn()?
-            .execute("DELETE FROM conversations WHERE seat_id = ?1", [seat_id])?;
+            .execute("DELETE FROM conversations WHERE seat_id = ?1", [member_id])?;
         Ok(())
     }
 
-    /// Writes down that somebody was told a message did not get to its seat, or that it
+    /// Writes down that somebody was told a message did not get to its member, or that it
     /// did after all.
     pub fn message_set_said_unreached(&self, id: i64, said: bool) -> Result<(), LedgerError> {
         self.conn()?.execute(
@@ -1194,12 +1194,12 @@ impl Ledger {
     // Messages
 
     pub fn message_add(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, LedgerError> {
-        let to_seat = match new.to {
-            Party::Seat(id) => Some(id),
+        let to_member = match new.to {
+            Party::Member(id) => Some(id),
             Party::Person | Party::Board => None,
         };
-        let (from_seat, from_board) = match new.from {
-            Party::Seat(id) => (Some(id), 0_i64),
+        let (from_member, from_board) = match new.from {
+            Party::Member(id) => (Some(id), 0_i64),
             Party::Board => (None, 1),
             Party::Person => (None, 0),
         };
@@ -1211,8 +1211,8 @@ impl Ledger {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 new.project_id,
-                to_seat,
-                from_seat,
+                to_member,
+                from_member,
                 from_board,
                 new.task_id,
                 kind_text(new.kind),
@@ -1224,7 +1224,7 @@ impl Ledger {
         Ok(Message {
             id: conn.last_insert_rowid(),
             project_id: new.project_id,
-            to: to_seat.map_or(Party::Person, Party::Seat),
+            to: to_member.map_or(Party::Person, Party::Member),
             from: new.from,
             task_id: new.task_id,
             kind: new.kind,
@@ -1244,28 +1244,28 @@ impl Ledger {
         )
     }
 
-    /// What a seat has not read, oldest first.
-    pub fn unread_for_seat(&self, seat_id: i64) -> Result<Vec<Message>, LedgerError> {
+    /// What a member has not read, oldest first.
+    pub fn unread_for_member(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
                  WHERE to_seat = ?1 AND read_at_ms IS NULL ORDER BY id"
             ),
-            [seat_id],
+            [member_id],
             message_row,
         )
     }
 
-    /// Everything a seat was told to do about a task, oldest first: the task itself, then
+    /// Everything a member was told to do about a task, oldest first: the task itself, then
     /// each note that sent it back.
-    pub fn instructions(&self, seat_id: i64, task_id: i64) -> Result<Vec<Message>, LedgerError> {
+    pub fn instructions(&self, member_id: i64, task_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
                  WHERE to_seat = ?1 AND task_id = ?2 AND kind = 'task'
                  ORDER BY id"
             ),
-            params![seat_id, task_id],
+            params![member_id, task_id],
             message_row,
         )
     }
@@ -1282,8 +1282,8 @@ impl Ledger {
         )
     }
 
-    /// Every seat that has something it has not read.
-    pub fn seats_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
+    /// Every member that has something it has not read.
+    pub fn members_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT DISTINCT to_seat FROM messages
              WHERE to_seat IS NOT NULL AND read_at_ms IS NULL
@@ -1293,12 +1293,12 @@ impl Ledger {
         )
     }
 
-    /// The newest message a seat has not read; `None` when it has read everything.
-    pub fn newest_unread(&self, seat_id: i64) -> Result<Option<i64>, LedgerError> {
+    /// The newest message a member has not read; `None` when it has read everything.
+    pub fn newest_unread(&self, member_id: i64) -> Result<Option<i64>, LedgerError> {
         Ok(self
             .one(
                 "SELECT max(id) FROM messages WHERE to_seat = ?1 AND read_at_ms IS NULL",
-                [seat_id],
+                [member_id],
                 |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
             )?
             .flatten())
@@ -1370,10 +1370,10 @@ mod tests {
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let worker = ledger.seat_add(&seat(project.id, "w1", SeatRole::Worker, "pass-w1"), 1).unwrap();
+        let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap();
         let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
         let seen = SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique: 7, version: 1, closed: Closed::No, terminal: 7 };
-        ledger.seat_process_seen(worker.id, &seen).unwrap();
+        ledger.member_process_seen(worker.id, &seen).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
         old.execute_batch(BEFORE_NO_GIT).unwrap();
@@ -1392,15 +1392,15 @@ mod tests {
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.task(task.id).unwrap(), Some(task));
         // What an accept had kept a copy with is what a host ended the terminal of.
-        assert_eq!(ledger.seat_processes(worker.id).unwrap()[0].closed, Closed::ByAHost);
+        assert_eq!(ledger.member_processes(worker.id).unwrap()[0].closed, Closed::ByAHost);
         drop(ledger);
         assert_eq!(kept_of_git(&path), 0);
         let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
         assert_eq!(version, SCHEMA_VERSION);
     }
 
-    fn seat<'a>(project_id: i64, name: &'a str, role: SeatRole, pass: &'a str) -> NewSeat<'a> {
-        NewSeat {
+    fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
+        NewMember {
             project_id,
             name,
             role,
@@ -1419,10 +1419,10 @@ mod tests {
             let ledger = Ledger::open(&path).unwrap();
             let project = ledger.project_add("demo", "Demo", "/work/demo", 10).unwrap();
             let args = vec!["--no-session".to_owned()];
-            let mut worker = seat(project.id, "w1", SeatRole::Worker, "pass-w1");
+            let mut worker = member(project.id, "w1", MemberRole::Worker, "pass-w1");
             worker.model = Some("small");
             worker.args = &args;
-            let worker = ledger.seat_add(&worker, 11).unwrap();
+            let worker = ledger.member_add(&worker, 11).unwrap();
             let task = ledger.task_add(project.id, "Say hi", "Write hi.", 12).unwrap();
             ledger.task_set_assignee(task.id, Some(worker.id), 13).unwrap();
             ledger.task_set_state(task.id, TaskState::Queued, 13).unwrap();
@@ -1430,8 +1430,8 @@ mod tests {
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_by_slug("demo").unwrap().unwrap();
         assert_eq!(project.dir, "/work/demo");
-        let worker = ledger.seat_by_pass("pass-w1").unwrap().unwrap();
-        assert_eq!(worker.role, SeatRole::Worker);
+        let worker = ledger.member_by_pass("pass-w1").unwrap().unwrap();
+        assert_eq!(worker.role, MemberRole::Worker);
         assert_eq!(worker.model.as_deref(), Some("small"));
         assert_eq!(worker.args, vec!["--no-session".to_owned()]);
         let task = ledger.open_task_of(worker.id).unwrap().unwrap();
@@ -1439,21 +1439,21 @@ mod tests {
     }
 
     #[test]
-    fn a_message_is_unread_until_its_seat_reads_it() {
+    fn a_message_is_unread_until_its_member_reads_it() {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
         let chief = ledger
-            .seat_add(&seat(project.id, "chief", SeatRole::Chief, "pass-c"), 1)
+            .member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1)
             .unwrap();
         let worker = ledger
-            .seat_add(&seat(project.id, "w1", SeatRole::Worker, "pass-w"), 1)
+            .member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1)
             .unwrap();
         let sent = ledger
             .message_add(
                 &NewMessage {
                     project_id: project.id,
-                    to: Party::Seat(worker.id),
-                    from: Party::Seat(chief.id),
+                    to: Party::Member(worker.id),
+                    from: Party::Member(chief.id),
                     task_id: None,
                     kind: MessageKind::Note,
                     body: "hello",
@@ -1462,18 +1462,18 @@ mod tests {
                 5,
             )
             .unwrap();
-        assert_eq!(ledger.seats_with_unread().unwrap(), vec![worker.id]);
+        assert_eq!(ledger.members_with_unread().unwrap(), vec![worker.id]);
         assert_eq!(ledger.newest_unread(worker.id).unwrap(), Some(sent.id));
         assert_eq!(ledger.newest_unread(chief.id).unwrap(), None);
-        assert_eq!(ledger.unread_for_seat(worker.id).unwrap().len(), 1);
+        assert_eq!(ledger.unread_for_member(worker.id).unwrap().len(), 1);
 
         ledger.mark_read(&[sent.id], 7).unwrap();
-        assert!(ledger.unread_for_seat(worker.id).unwrap().is_empty());
-        assert!(ledger.seats_with_unread().unwrap().is_empty());
+        assert!(ledger.unread_for_member(worker.id).unwrap().is_empty());
+        assert!(ledger.members_with_unread().unwrap().is_empty());
         assert_eq!(ledger.newest_unread(worker.id).unwrap(), None);
         let read = ledger.message(sent.id).unwrap().unwrap();
         assert_eq!(read.read_at_ms, Some(7));
-        assert_eq!(read.from, Party::Seat(chief.id));
+        assert_eq!(read.from, Party::Member(chief.id));
 
         // A message for the person is the person's to read, and owes no pane a pointer.
         ledger
@@ -1493,7 +1493,7 @@ mod tests {
         let mine = ledger.unread_for_person(project.id).unwrap();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].from, Party::Board);
-        assert!(ledger.seats_with_unread().unwrap().is_empty());
+        assert!(ledger.members_with_unread().unwrap().is_empty());
     }
 
     #[test]
@@ -1535,10 +1535,10 @@ mod tests {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let worker = ledger
-            .seat_add(&NewSeat {
+            .member_add(&NewMember {
                 project_id: project.id,
                 name: "w1",
-                role: SeatRole::Worker,
+                role: MemberRole::Worker,
                 harness: "pi",
                 model: None,
                 args: &[],
@@ -1564,7 +1564,7 @@ mod tests {
         let path = tmp.path().join("board.sqlite3");
         drop(Ledger::open(&path).unwrap());
         // As the first layout left it: no rule in the store about a worker's open tasks, a
-        // mark on each message for what a terminal was told, and no seat that is stopped.
+        // mark on each message for what a terminal was told, and no member that is stopped.
         let old = Connection::open(&path).unwrap();
         old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
@@ -1626,7 +1626,7 @@ mod tests {
 
         // It opens, and what was in it is read as before.
         let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.seats_with_unread().unwrap().is_empty());
+        assert!(ledger.members_with_unread().unwrap().is_empty());
         drop(ledger);
         let now = Connection::open(&path).unwrap();
         let version: i64 = now.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
@@ -1635,12 +1635,12 @@ mod tests {
     }
 
     #[test]
-    fn a_store_of_the_third_layout_gets_seats_none_of_which_is_stopped() {
+    fn a_store_of_the_third_layout_gets_members_none_of_which_is_stopped() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let worker = ledger.seat_add(&seat(project.id, "w1", SeatRole::Worker, "pass-w1"), 1).unwrap();
+        let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap();
         assert!(!worker.stopped);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
@@ -1655,17 +1655,17 @@ mod tests {
             .unwrap();
         drop(old);
 
-        // It opens, the seat is there as before, and it is not stopped.
+        // It opens, the member is there as before, and it is not stopped.
         let ledger = Ledger::open(&path).unwrap();
-        let read = ledger.seat(worker.id).unwrap().unwrap();
+        let read = ledger.member(worker.id).unwrap().unwrap();
         assert_eq!((read.name.as_str(), read.stopped), ("w1", false));
         // Stopped by the person, it stays so for whoever opens the store next.
-        ledger.seat_set_stopped(worker.id, true).unwrap();
+        ledger.member_set_stopped(worker.id, true).unwrap();
         drop(ledger);
         let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.seat(worker.id).unwrap().unwrap().stopped);
-        ledger.seat_set_stopped(worker.id, false).unwrap();
-        assert!(!ledger.seat(worker.id).unwrap().unwrap().stopped);
+        assert!(ledger.member(worker.id).unwrap().unwrap().stopped);
+        ledger.member_set_stopped(worker.id, false).unwrap();
+        assert!(!ledger.member(worker.id).unwrap().unwrap().stopped);
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1893,26 +1893,26 @@ mod tests {
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let seat = ledger
-            .seat_add(&NewSeat { project_id: project.id, name: "w1", role: SeatRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
+        let member = ledger
+            .member_add(&NewMember { project_id: project.id, name: "w1", role: MemberRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
             .unwrap();
-        // The seat's own, and one for each task; the last one written counts; each is
-        // forgotten alone, by task, or with the seat's others.
-        assert_eq!(ledger.conversation_of(seat.id, None).unwrap(), None);
-        ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
-        ledger.conversation_set(seat.id, Some(4), "pi", "four").unwrap();
-        ledger.conversation_set(seat.id, Some(4), "codex", "four-again").unwrap();
-        ledger.conversation_set(seat.id, Some(5), "pi", "five").unwrap();
-        let named = |task| ledger.conversation_of(seat.id, task).unwrap();
+        // The member's own, and one for each task; the last one written counts; each is
+        // forgotten alone, by task, or with the member's others.
+        assert_eq!(ledger.conversation_of(member.id, None).unwrap(), None);
+        ledger.conversation_set(member.id, None, "pi", "own").unwrap();
+        ledger.conversation_set(member.id, Some(4), "pi", "four").unwrap();
+        ledger.conversation_set(member.id, Some(4), "codex", "four-again").unwrap();
+        ledger.conversation_set(member.id, Some(5), "pi", "five").unwrap();
+        let named = |task| ledger.conversation_of(member.id, task).unwrap();
         assert_eq!(named(None), Some(("pi".to_owned(), "own".to_owned())));
         assert_eq!(named(Some(4)), Some(("codex".to_owned(), "four-again".to_owned())));
         ledger.conversations_forget_for_task(4).unwrap();
         assert_eq!((named(Some(4)), named(Some(5)).is_some(), named(None).is_some()), (None, true, true));
-        ledger.conversation_forget(seat.id, None).unwrap();
+        ledger.conversation_forget(member.id, None).unwrap();
         assert_eq!((named(None), named(Some(5)).is_some()), (None, true));
-        ledger.conversations_forget_for_seat(seat.id).unwrap();
+        ledger.conversations_forget_for_member(member.id).unwrap();
         assert_eq!(named(Some(5)), None);
-        ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
+        ledger.conversation_set(member.id, None, "pi", "own").unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
         old.execute_batch(BEFORE_NO_GIT).unwrap();
@@ -1920,8 +1920,8 @@ mod tests {
         drop(old);
 
         let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.conversation_of(seat.id, None).unwrap(), None);
-        ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
+        assert_eq!(ledger.conversation_of(member.id, None).unwrap(), None);
+        ledger.conversation_set(member.id, None, "pi", "own").unwrap();
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1963,30 +1963,30 @@ mod tests {
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let seat = ledger
-            .seat_add(&NewSeat { project_id: project.id, name: "w1", role: SeatRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
+        let member = ledger
+            .member_add(&NewMember { project_id: project.id, name: "w1", role: MemberRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
             .unwrap();
         let seen = |unique: u64, version: u32| SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique, version, closed: Closed::No, terminal: 7 };
         // Each identity once, however often it is seen; a unique id of the whole 64 bits.
-        ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
-        ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
-        ledger.seat_process_seen(seat.id, &seen(7, 2)).unwrap();
-        ledger.seat_process_seen(seat.id, &seen(u64::MAX, 3)).unwrap();
-        assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 3);
-        assert!(ledger.seat_processes(seat.id).unwrap().contains(&seen(u64::MAX, 3)));
+        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
+        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
+        ledger.member_process_seen(member.id, &seen(7, 2)).unwrap();
+        ledger.member_process_seen(member.id, &seen(u64::MAX, 3)).unwrap();
+        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 3);
+        assert!(ledger.member_processes(member.id).unwrap().contains(&seen(u64::MAX, 3)));
         // Some of them named, to be forgotten: they go, and the rest stays.
-        ledger.seat_processes_drop(seat.id, "boot-1", &[(7, 2), (99, 1)]).unwrap();
-        assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 2);
-        ledger.seat_process_seen(seat.id, &seen(7, 2)).unwrap();
+        ledger.member_processes_drop(member.id, "boot-1", &[(7, 2), (99, 1)]).unwrap();
+        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 2);
+        ledger.member_process_seen(member.id, &seen(7, 2)).unwrap();
         // Another run of the machine: its rows go, and this run's stay.
         let earlier = SeenProcess { boot: "boot-0".to_owned(), pid: 4242, unique: 7, version: 1, closed: Closed::No, terminal: 7 };
-        ledger.seat_process_seen(seat.id, &earlier).unwrap();
-        assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 4);
-        ledger.seat_processes_forget_other_runs("boot-1").unwrap();
-        assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 3);
-        ledger.seat_processes_forget(seat.id).unwrap();
-        assert!(ledger.seat_processes(seat.id).unwrap().is_empty());
-        ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
+        ledger.member_process_seen(member.id, &earlier).unwrap();
+        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 4);
+        ledger.member_processes_forget_other_runs("boot-1").unwrap();
+        assert_eq!(ledger.member_processes(member.id).unwrap().len(), 3);
+        ledger.member_processes_forget(member.id).unwrap();
+        assert!(ledger.member_processes(member.id).unwrap().is_empty());
+        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
         old.execute_batch(BEFORE_NO_GIT).unwrap();
@@ -1994,10 +1994,10 @@ mod tests {
         drop(old);
 
         let ledger = Ledger::open(&path).unwrap();
-        assert!(ledger.seat_processes(seat.id).unwrap().is_empty());
+        assert!(ledger.member_processes(member.id).unwrap().is_empty());
         // A store of the fourteenth layout has the rows, and none of them is marked as of
         // a terminal a host ended; marked, they stay so, and new ones are not.
-        ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
+        ledger.member_process_seen(member.id, &seen(7, 1)).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
         old.execute_batch(BEFORE_NO_GIT).unwrap();
@@ -2009,7 +2009,7 @@ mod tests {
         let ledger = Ledger::open(&path).unwrap();
         // And of no terminal that is known: the terminal was not written then.
         let of_no_terminal = SeenProcess { terminal: 0, ..seen(7, 1) };
-        assert_eq!(ledger.seat_processes(seat.id).unwrap(), std::slice::from_ref(&of_no_terminal));
+        assert_eq!(ledger.member_processes(member.id).unwrap(), std::slice::from_ref(&of_no_terminal));
         drop(ledger);
         // A store of the fifteenth layout has the mark, and no terminal with its rows.
         let old = Connection::open(&path).unwrap();
@@ -2017,15 +2017,15 @@ mod tests {
         old.execute_batch("ALTER TABLE seat_processes DROP COLUMN terminal; PRAGMA user_version = 15;").unwrap();
         drop(old);
         let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.seat_processes(seat.id).unwrap(), [of_no_terminal]);
+        assert_eq!(ledger.member_processes(member.id).unwrap(), [of_no_terminal]);
         // Marked terminal by terminal: a host that ended one terminal says nothing of the
         // rows of another, and a row written afterwards is not marked.
-        ledger.seat_process_seen(seat.id, &SeenProcess { terminal: 8, ..seen(8, 1) }).unwrap();
-        ledger.seat_process_seen(seat.id, &SeenProcess { terminal: 9, ..seen(9, 1) }).unwrap();
-        ledger.seat_processes_closed(seat.id, 8).unwrap();
-        ledger.seat_process_seen(seat.id, &SeenProcess { terminal: 8, ..seen(10, 1) }).unwrap();
+        ledger.member_process_seen(member.id, &SeenProcess { terminal: 8, ..seen(8, 1) }).unwrap();
+        ledger.member_process_seen(member.id, &SeenProcess { terminal: 9, ..seen(9, 1) }).unwrap();
+        ledger.member_processes_closed(member.id, 8).unwrap();
+        ledger.member_process_seen(member.id, &SeenProcess { terminal: 8, ..seen(10, 1) }).unwrap();
         let marks = |ledger: &Ledger| -> Vec<(u64, Closed)> {
-            ledger.seat_processes(seat.id).unwrap().iter().map(|row| (row.unique, row.closed)).collect()
+            ledger.member_processes(member.id).unwrap().iter().map(|row| (row.unique, row.closed)).collect()
         };
         assert_eq!(marks(&ledger), [(7, Closed::No), (8, Closed::ByAHost), (9, Closed::No), (10, Closed::No)]);
         let version: i64 = Connection::open(&path)
@@ -2063,16 +2063,16 @@ mod tests {
     }
 
     #[test]
-    fn a_seat_that_is_changed_keeps_its_name_its_role_and_its_pass() {
+    fn a_member_that_is_changed_keeps_its_name_its_role_and_its_pass() {
         let tmp = tempfile::tempdir().unwrap();
         let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
-        let seat = ledger
-            .seat_add(
-                &NewSeat {
+        let member = ledger
+            .member_add(
+                &NewMember {
                     project_id: project.id,
                     name: "w1",
-                    role: SeatRole::Worker,
+                    role: MemberRole::Worker,
                     harness: "codex",
                     model: Some("small"),
                     args: &["-a".to_owned(), "never".to_owned()],
@@ -2082,15 +2082,15 @@ mod tests {
             )
             .unwrap();
         ledger
-            .seat_change(seat.id, "claude", None, &["--permission-mode".to_owned(), "x y".to_owned()])
+            .member_change(member.id, "claude", None, &["--permission-mode".to_owned(), "x y".to_owned()])
             .unwrap();
         assert_eq!(
-            ledger.seat(seat.id).unwrap(),
-            Some(Seat {
+            ledger.member(member.id).unwrap(),
+            Some(Member {
                 harness: "claude".to_owned(),
                 model: None,
                 args: vec!["--permission-mode".to_owned(), "x y".to_owned()],
-                ..seat
+                ..member
             })
         );
     }

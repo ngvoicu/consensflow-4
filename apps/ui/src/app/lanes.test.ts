@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { BoardView } from "../bindings/BoardView";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import { CELL_HOLDS, cellOf, groupMarks, holdsTask, lanesOf, waitingForYou } from "./lanes";
 
-const seat = (name: string, role: "chief" | "worker"): SeatView => ({
+const member = (name: string, role: "chief" | "worker"): MemberView => ({
   name,
   role,
   harness: "codex",
@@ -28,9 +28,9 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
   result: null,
 });
 
-const board = (seats: SeatView[], tasks: TaskView[]): BoardView => ({
+const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({
   project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
-  seats,
+  members,
   tasks,
   unreadForYou: 0,
   change: 1,
@@ -38,8 +38,8 @@ const board = (seats: SeatView[], tasks: TaskView[]): BoardView => ({
 
 describe("the board's rows", () => {
   it("gives each worker a row, in the board's order, shaded in turns from the first", () => {
-    const rows = lanesOf(board([seat("w1", "worker"), seat("chief", "chief"), seat("w2", "worker"), seat("w3", "worker")], []));
-    expect(rows.workers.map((lane) => [lane.seat.name, lane.shade])).toEqual([
+    const rows = lanesOf(board([member("w1", "worker"), member("chief", "chief"), member("w2", "worker"), member("w3", "worker")], []));
+    expect(rows.workers.map((lane) => [lane.member.name, lane.shade])).toEqual([
       ["w1", "odd"],
       ["w2", "even"],
       ["w3", "odd"],
@@ -47,31 +47,31 @@ describe("the board's rows", () => {
   });
 
   it("has no row for the Chief while no task is on it: the Chief lives in its terminal's card", () => {
-    const rows = lanesOf(board([seat("chief", "chief"), seat("w1", "worker")], [task(1, "working", "w1")]));
+    const rows = lanesOf(board([member("chief", "chief"), member("w1", "worker")], [task(1, "working", "w1")]));
     expect(rows.chief).toBeNull();
   });
 
   it("puts a task nobody holds yet on the Chief's row, which asked for it", () => {
-    const rows = lanesOf(board([seat("chief", "chief"), seat("w1", "worker")], [task(1, "backlog", null), task(2, "queued", "w1")]));
-    expect(rows.chief?.seat?.name).toBe("chief");
+    const rows = lanesOf(board([member("chief", "chief"), member("w1", "worker")], [task(1, "backlog", null), task(2, "queued", "w1")]));
+    expect(rows.chief?.member?.name).toBe("chief");
     expect(rows.chief?.cells.backlog.map((one) => one.id)).toEqual(["T-1"]);
     expect(rows.workers[0]?.cells.queued.map((one) => one.id)).toEqual(["T-2"]);
   });
 
   it("keeps a task nobody holds on a row of its own when the project has no Chief", () => {
-    const rows = lanesOf(board([seat("w1", "worker")], [task(1, "backlog", null)]));
-    expect(rows.chief?.seat).toBeNull();
+    const rows = lanesOf(board([member("w1", "worker")], [task(1, "backlog", null)]));
+    expect(rows.chief?.member).toBeNull();
     expect(rows.chief?.cells.backlog).toHaveLength(1);
   });
 
-  it("keeps a task whose seat is no longer on the board in sight, on the Chief's row", () => {
-    const rows = lanesOf(board([seat("chief", "chief")], [task(1, "finished", "gone")]));
+  it("keeps a task whose member is no longer on the board in sight, on the Chief's row", () => {
+    const rows = lanesOf(board([member("chief", "chief")], [task(1, "finished", "gone")]));
     expect(rows.chief?.cells.finished.map((one) => one.id)).toEqual(["T-1"]);
   });
 
   it("puts each of a worker's tasks in the column of its state", () => {
     const tasks = [task(1, "queued", "w1"), task(2, "working", "w1"), task(3, "waiting", "w1"), task(4, "done", "w1"), task(5, "finished", "w1")];
-    const [lane] = lanesOf(board([seat("w1", "worker")], tasks)).workers;
+    const [lane] = lanesOf(board([member("w1", "worker")], tasks)).workers;
     expect(Object.fromEntries(Object.entries(lane?.cells ?? {}).map(([state, held]) => [state, held.map((one) => one.id)]))).toEqual({
       backlog: [],
       queued: ["T-1"],
@@ -103,15 +103,15 @@ describe("a cell of the board", () => {
 });
 
 describe("what a folded group says beside its name", () => {
-  const running = (name: string, state: "working" | "blocked" | "error" | "done"): SeatView => ({ ...seat(name, "worker"), running: true, paneId: `p-${name}`, status: { state } });
+  const running = (name: string, state: "working" | "blocked" | "error" | "done"): MemberView => ({ ...member(name, "worker"), running: true, paneId: `p-${name}`, status: { state } });
 
   it("says nothing of a group at rest", () => {
-    const view = board([seat("w1", "worker")], []);
+    const view = board([member("w1", "worker")], []);
     expect(groupMarks(view, lanesOf(view).workers)).toEqual([]);
   });
 
-  it("counts seats at work, seats that wait for the person, seats that need the person, and tasks done", () => {
-    const gone: SeatView = { ...seat("w5", "worker"), held: "its terminal is gone while T-5 is under way; start it again with: cf4 team start w5" };
+  it("counts members at work, members that wait for the person, members that need the person, and tasks done", () => {
+    const gone: MemberView = { ...member("w5", "worker"), held: "its terminal is gone while T-5 is under way; start it again with: cf4 team start w5" };
     const view = board(
       [running("w1", "working"), running("w2", "working"), running("w3", "blocked"), running("w4", "error"), gone, running("w6", "done")],
       [task(5, "working", "w5"), task(6, "done", "w6"), task(7, "done", "w6")],
@@ -124,9 +124,9 @@ describe("what a folded group says beside its name", () => {
     ]);
   });
 
-  it("does not ask for the person over a seat they stopped, or one with no task in hand", () => {
-    const stopped: SeatView = { ...seat("w1", "worker"), stopped: true, held: "stopped" };
-    const free: SeatView = { ...seat("w2", "worker"), held: "it could not be started" };
+  it("does not ask for the person over a member they stopped, or one with no task in hand", () => {
+    const stopped: MemberView = { ...member("w1", "worker"), stopped: true, held: "stopped" };
+    const free: MemberView = { ...member("w2", "worker"), held: "it could not be started" };
     const view = board([stopped, free], [task(1, "working", "w1"), task(2, "finished", "w2")]);
     expect(groupMarks(view, lanesOf(view).workers)).toEqual([]);
     expect(holdsTask(view, stopped)).toBe(true);
@@ -135,15 +135,15 @@ describe("what a folded group says beside its name", () => {
 });
 
 describe("what waits for the person", () => {
-  it("is what was written to them and each seat that waits for them in its terminal", () => {
-    const asks: SeatView = { ...seat("chief", "chief"), running: true, paneId: "p", status: { state: "blocked", kind: "permission", msg: "approve" } };
-    const view = { ...board([asks, seat("w1", "worker")], []), unreadForYou: 2 };
+  it("is what was written to them and each member that waits for them in its terminal", () => {
+    const asks: MemberView = { ...member("chief", "chief"), running: true, paneId: "p", status: { state: "blocked", kind: "permission", msg: "approve" } };
+    const view = { ...board([asks, member("w1", "worker")], []), unreadForYou: 2 };
     const waits = waitingForYou(view);
     expect(waits.inTerminal.map((one) => one.name)).toEqual(["chief"]);
     expect(waits.count).toBe(3);
   });
 
   it("is nothing on a quiet board", () => {
-    expect(waitingForYou(board([seat("chief", "chief")], [])).count).toBe(0);
+    expect(waitingForYou(board([member("chief", "chief")], [])).count).toBe(0);
   });
 });

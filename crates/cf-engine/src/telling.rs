@@ -1,4 +1,4 @@
-//! Telling one seat's pane that it has something to read, from the first key to the receipt.
+//! Telling one member's pane that it has something to read, from the first key to the receipt.
 //!
 //! Everything that decides is here, and nothing here touches a terminal, a file or a clock:
 //! the host says what happened and what time it is, asks what to do next, does it, and says
@@ -19,9 +19,9 @@ pub const DOOR_GRACE_MS: u64 = 10_000;
 pub const TYPED_GRACE_MS: u64 = 4_000;
 /// How many times Enter is pressed again for a typed line that started no turn. Muse Code
 /// now and then takes a line and not its Enter; with three, no live run has ended with the
-/// seat told and not started. Each is pressed only into a pane that may be told at that
+/// member told and not started. Each is pressed only into a pane that may be told at that
 /// moment. Fewer would be safer where the screen is not what the board takes it for, and
-/// would leave a seat held more often, with no way out of that hold from the command line.
+/// would leave a member held more often, with no way out of that hold from the command line.
 pub const ENTER_AGAIN: u32 = 3;
 /// How long after the person's last key in a pane the board keeps its hands off it. A
 /// screen the person has opened there (a model list, a session list) reports nothing.
@@ -99,7 +99,7 @@ pub struct Telling {
     keys_at_ms: Option<u64>,
     session: Option<String>,
     told: Option<Told>,
-    /// The message this pane was last told of: the one its seat is to be brought. What a
+    /// The message this pane was last told of: the one its member is to be brought. What a
     /// pane was told is known here and nowhere else: it ends with the pane.
     told_upto: Option<i64>,
     /// How often the pane was told again of messages it had been told of and did not read.
@@ -219,8 +219,8 @@ impl Telling {
         }
     }
 
-    /// Something more was written to the seat. That is a new reason to tell it of what it
-    /// is to be brought next, and once more: a seat that was told and did not read gets
+    /// Something more was written to the member. That is a new reason to tell it of what it
+    /// is to be brought next, and once more: a member that was told and did not read gets
     /// another try when somebody writes to it. A telling under way is left as it is, and
     /// so is one that waits on the person (no turn began; its harness did not take it).
     pub fn more_arrived(&mut self) {
@@ -301,7 +301,7 @@ impl Telling {
         Ok(())
     }
 
-    /// The message the seat is brought next, when this pane was not told of it. A seat is
+    /// The message the member is brought next, when this pane was not told of it. A member is
     /// brought one message at a time, and not always the newest: what the person wrote
     /// goes ahead of what waited. So it is told of each as that one comes to the head,
     /// whichever number it has.
@@ -309,8 +309,8 @@ impl Telling {
         next.filter(|next| self.told_upto != Some(*next))
     }
 
-    /// What to do now. `newest` is the message the seat is brought next (the head of what
-    /// waits for it; the name is from when a seat read everything at once), `None` when it
+    /// What to do now. `newest` is the message the member is brought next (the head of what
+    /// waits for it; the name is from when a member read everything at once), `None` when it
     /// has read everything. `door_full` says the door's file is still there, not yet taken.
     pub fn next(&mut self, now_ms: u64, newest: Option<i64>, door_full: bool) -> Step {
         if let Some(told) = self.told {
@@ -345,7 +345,7 @@ impl Telling {
                 How::Door { grace_ms } => {
                     if door_full {
                         // Not taken: nothing more can be handed in. Past the time a harness
-                        // takes over it, the seat says so.
+                        // takes over it, the member says so.
                         self.door_stuck = since >= grace_ms;
                         return Step::Nothing;
                     }
@@ -456,7 +456,7 @@ impl Telling {
         self.door_stuck = false;
     }
 
-    /// Why the seat's unread messages are not getting to it, when they are not.
+    /// Why the member's unread messages are not getting to it, when they are not.
     pub fn held(&self, now_ms: u64, newest: Option<i64>) -> Option<Hold> {
         newest?;
         if self.not_started {
@@ -595,7 +595,7 @@ mod tests {
             }
         }
         assert_eq!(presses, ENTER_AGAIN);
-        // The line was never typed a second time, and the seat says where it stands.
+        // The line was never typed a second time, and the member says where it stands.
         assert_eq!(t.held(now, Some(999)), Some(Hold::ToldNotStarted));
 
         // The person looks, presses Enter, and it reads: everything starts afresh.
@@ -763,7 +763,7 @@ mod tests {
     #[test]
     fn a_file_that_is_never_taken_is_shown_as_held() {
         // The harness's extension never takes the file: it did not load, or the harness is
-        // in a screen where it is never idle. The seat says so.
+        // in a screen where it is never idle. The member says so.
         let mut t = idle(Way::File);
         assert_eq!(t.next(1000, Some(1), false), Step::HandIn { upto: 1 });
         t.handed_in(1000, 1);
@@ -779,7 +779,7 @@ mod tests {
     #[test]
     fn the_persons_hand_in_the_pane_ends_told_not_started() {
         // Enter was pressed as often as the board does and no turn started. The person looks
-        // and closes what was in the way, which starts no turn either. The seat is told
+        // and closes what was in the way, which starts no turn either. The member is told
         // afresh once they have left it alone.
         let mut t = idle(TYPED);
         t.next(1000, Some(1), false);
@@ -825,8 +825,8 @@ mod tests {
     }
 
     #[test]
-    fn a_seat_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number() {
-        // Told of one, the turn starts, and it reads: one message, as a seat does.
+    fn a_member_is_told_of_each_message_as_it_comes_to_the_head_whatever_its_number() {
+        // Told of one, the turn starts, and it reads: one message, as a member does.
         let turn = |t: &mut Telling, at: u64, next: i64, reads: bool| -> bool {
             let Step::TypeLine { upto } = t.next(at, Some(next), false) else {
                 return false;
@@ -857,7 +857,7 @@ mod tests {
         assert!(turn(&mut t, 5000, 5, false), "once more");
         assert!(!turn(&mut t, 9000, 5, false));
         assert_eq!(t.held(9000, Some(5)), Some(Hold::ToldNotRead));
-        // Somebody writes to the seat: a new reason to tell it, of the same head, and
+        // Somebody writes to the member: a new reason to tell it, of the same head, and
         // once more.
         t.more_arrived();
         assert!(turn(&mut t, 13_000, 5, false));

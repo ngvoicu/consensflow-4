@@ -10,7 +10,7 @@ pub const OSC_7501_QUERY_REPLY_BODY: &str =
 const MAX_OSC_PAYLOAD: usize = 8192;
 /// How much more of a sequence that is longer than that is passed over while its end is
 /// looked for. A status report with a long line of text is longer: its state must not be
-/// lost with its text, or the seat would be shown at work for good.
+/// lost with its text, or the member would be shown at work for good.
 const MAX_OSC_PASSED_OVER: usize = 1 << 20;
 const MAX_CSI_PAYLOAD: usize = 64;
 const MAX_MSG_LEN: usize = 1024;
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn a_report_with_a_long_line_of_text_is_still_a_report() {
         // A harness that puts the agent's whole reply into its report that the turn ended.
-        // Dropped for its length, the seat was shown at work for good: no reminder, no
+        // Dropped for its length, the member was shown at work for good: no reminder, no
         // note, and everything written to it held for "it is working".
         use base64::engine::general_purpose::STANDARD;
         use base64::Engine as _;

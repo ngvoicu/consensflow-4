@@ -73,16 +73,16 @@ export function useBoard(link: Link, project: string | null, since: number | nul
 }
 
 /**
- * Stopping and starting a seat, and what came of it when it is not simply done: a start that
+ * Stopping and starting a member, and what came of it when it is not simply done: a start that
  * failed, a stop that could not end everything.
  */
-export function useStopStart(bridge: Bridge, project: string, seat: string, onChanged: () => void) {
+export function useStopStart(bridge: Bridge, project: string, member: string, onChanged: () => void) {
   const [problem, setProblem] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const stopOrStart = async (call: "seatStop" | "seatStart") => {
+  const stopOrStart = async (call: "memberStop" | "memberStart") => {
     setBusy(true);
     setProblem(null);
-    const answer = await ask(bridge, project, { call, name: seat });
+    const answer = await ask(bridge, project, { call, name: member });
     setBusy(false);
     setProblem(answer.ok ? stoppedOrStartedBut(answer.reply) : answer.why);
     onChanged();

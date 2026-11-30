@@ -1,6 +1,6 @@
-//! `cf4`: the board from the command line, for the person and for every agent in a seat.
+//! `cf4`: the board from the command line, for the person and for every agent in a member.
 //!
-//! Who is calling is said by `CF4_SEAT`, the pass a seat's pane is handed at launch; without
+//! Who is calling is said by `CF4_MEMBER`, the pass a member's pane is handed at launch; without
 //! it the caller is the person. Every command is one call on the host over its socket.
 
 use std::io::{BufRead, Read as _, Write};
@@ -19,27 +19,27 @@ use args::{Command, Invocation};
 /// Where a call goes and who it is from.
 struct Line {
     client: HostClient,
-    seat: Option<String>,
+    member: Option<String>,
     project: Option<String>,
     /// What the harness calls the agent's session, when this command was told where to look.
     session: Option<String>,
 }
 
 impl Line {
-    /// What a seat's terminal shows now, as text.
-    async fn screen(&self, seat: &str) -> Result<String, String> {
+    /// What a member's terminal shows now, as text.
+    async fn screen(&self, member: &str) -> Result<String, String> {
         use base64::Engine as _;
         let BoardReply::Board { board } = self.call(BoardCall::Show).await? else {
             return Err("the host did not show the board".to_owned());
         };
         let pane_id = board
-            .seats
+            .members
             .iter()
-            .find(|shown| shown.name == seat)
-            .ok_or_else(|| format!("no team member is named {seat}"))?
+            .find(|shown| shown.name == member)
+            .ok_or_else(|| format!("no team member is named {member}"))?
             .pane_id
             .clone()
-            .ok_or_else(|| format!("{seat} has no terminal running"))?;
+            .ok_or_else(|| format!("{member} has no terminal running"))?;
         let attach = HostRequest::PaneAttach {
             pane_id: pane_id.clone(),
             since_seq: None,
@@ -71,7 +71,7 @@ impl Line {
     /// One call, with the session the harness named for it, when it named one.
     async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, String> {
         let request = HostRequest::Board {
-            seat: self.seat.clone(),
+            member: self.member.clone(),
             project: self.project.clone(),
             call,
             session: session.or_else(|| self.session.clone()),
@@ -85,13 +85,13 @@ impl Line {
     }
 }
 
-/// Whether a reply says the board did not do what was asked: a seat whose terminal could
+/// Whether a reply says the board did not do what was asked: a member whose terminal could
 /// not be started.
 /// It is a failure to whoever asked, so that no script and no agent goes on as if it were
 /// done.
 fn not_done(reply: &BoardReply) -> bool {
     match reply {
-        BoardReply::SeatStarted { failed, .. } => failed.is_some(),
+        BoardReply::MemberStarted { failed, .. } => failed.is_some(),
         _ => false,
     }
 }
@@ -192,12 +192,12 @@ pub fn run(
         let _ = write!(out, "{}", args::USAGE);
         return 0;
     }
-    if env.os("CF4_SEAT").is_some_and(|pass| pass.is_empty()) {
+    if env.os("CF4_MEMBER").is_some_and(|pass| pass.is_empty()) {
         // An empty pass is no pass, and no pass is the person. An agent whose pass was
         // emptied on the way (a subshell, a script) must not become the person by it.
         let _ = writeln!(
             err,
-            "cf4: CF4_SEAT is set and empty; the board cannot tell which team member this is"
+            "cf4: CF4_MEMBER is set and empty; the board cannot tell which team member this is"
         );
         return 2;
     }
@@ -218,7 +218,7 @@ pub fn run(
     let line = match runtime.block_on(HostClient::connect(&socket, "cf4")) {
         Ok((client, _hello)) => Line {
             client,
-            seat: env.text("CF4_SEAT").map(str::to_owned),
+            member: env.text("CF4_MEMBER").map(str::to_owned),
             // A harness that names the agent's session in a variable of its own says which.
             session: env
                 .text("CF4_SESSION_FROM")
@@ -227,8 +227,8 @@ pub fn run(
                 .map(str::to_owned),
             project: Some(project_named(invocation.project.as_deref(), cwd, env.path("HOME").as_deref())),
         },
-        Err(_) if env.text("CF4_SEAT").is_some() => {
-            // An agent in a seat: its host runs, or it would not have been started. A harness
+        Err(_) if env.text("CF4_MEMBER").is_some() => {
+            // An agent in a member: its host runs, or it would not have been started. A harness
             // that runs commands in a sandbox keeps them from the host's socket.
             let _ = writeln!(
                 err,
@@ -266,7 +266,7 @@ pub fn run(
                 session_key: env.text("CF4_SESSION_META"),
                 brief: env
                     .text("CF4_BRIEF")
-                    .map(|_| cf_engine::text::role_brief(if chief { cf_proto::SeatRole::Chief } else { cf_proto::SeatRole::Worker })),
+                    .map(|_| cf_engine::text::role_brief(if chief { cf_proto::MemberRole::Chief } else { cf_proto::MemberRole::Worker })),
             };
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;
@@ -292,7 +292,7 @@ pub fn run(
                 1
             }
         },
-        Command::Screen { ref seat } => match runtime.block_on(line.screen(seat)) {
+        Command::Screen { ref member } => match runtime.block_on(line.screen(member)) {
             Ok(shown) => {
                 let _ = write!(out, "{shown}");
                 0

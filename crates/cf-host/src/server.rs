@@ -193,7 +193,7 @@ impl HostServer {
         // touched.
         let _instance_lock = self.take_instance_lock().await?;
         // One host per home, whatever socket it is given: two hosts on one board store
-        // would each start terminals for the same seats. The store's own lock is taken
+        // would each start terminals for the same members. The store's own lock is taken
         // before anything of this host's is made.
         let store = self
             .board
@@ -290,11 +290,11 @@ impl HostServer {
 /// alive.
 const LOCK_PATIENCE: Duration = Duration::from_millis(400);
 
-/// Whether a request is the person's alone: a board call that shows no seat's pass, anything
+/// Whether a request is the person's alone: a board call that shows no member's pass, anything
 /// done to a terminal, and stopping the host or another's use of the desktop.
 fn persons_alone(req: &HostRequest) -> bool {
     match req {
-        HostRequest::Board { seat, .. } => seat.is_none(),
+        HostRequest::Board { member, .. } => member.is_none(),
         HostRequest::Hello { .. }
         | HostRequest::Ping
         | HostRequest::DesktopLeaseAcquire { .. }
@@ -504,36 +504,36 @@ async fn handle_client(
             continue;
         };
 
-        // What only the person may ask is refused when it comes from inside a seat's
+        // What only the person may ask is refused when it comes from inside a member's
         // terminal: there, no pass means the agent lost its pass, not that it is the person.
         // It is refused too when the board cannot tell where it comes from.
         if persons_alone(&req) && from_a_pane != Some(false) {
-            // Every seat's terminal that may have something running under it, from the
+            // Every member's terminal that may have something running under it, from the
             // moment its program was started until all of that is seen to be gone.
-            let (seats, a_seat_unknown) = board
+            let (members, a_member_unknown) = board
                 .as_ref()
-                .map(|board| board.seat_programs())
+                .map(|board| board.member_programs())
                 .unwrap_or_default();
             let inside = match (from_a_pane, peer) {
                 (Some(known), _) => Some(known),
-                // No seat has a terminal: nothing can be inside one.
-                _ if seats.is_empty() && !a_seat_unknown => Some(false),
+                // No member has a terminal: nothing can be inside one.
+                _ if members.is_empty() && !a_member_unknown => Some(false),
                 (None, Some(pid)) => {
                     let found =
-                        tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &seats))
+                        tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &members))
                             .await
                             .unwrap_or(None);
                     match found {
-                        // Under none of the programs the board knows, with a seat's terminal
+                        // Under none of the programs the board knows, with a member's terminal
                         // running whose program it does not know: that cannot be told.
-                        Some(false) if a_seat_unknown => None,
+                        Some(false) if a_member_unknown => None,
                         told => told,
                     }
                 }
                 (None, None) => None,
             };
             // A caller found inside stays inside. One found outside is asked about again
-            // next time, since a seat's terminal may have started since.
+            // next time, since a member's terminal may have started since.
             if inside == Some(true) {
                 from_a_pane = Some(true);
             }
@@ -541,7 +541,7 @@ async fn handle_client(
                 Some(false) => None,
                 Some(true) => Some(
                     "this was asked from inside a team member's terminal with no team member's pass \
-                     (CF4_SEAT); only the person may ask it, from outside the team's terminalss' terminals",
+                     (CF4_MEMBER); only the person may ask it, from outside the team's terminalss' terminals",
                 ),
                 None => Some(
                     "the board could not tell where this was asked from, so it does not take \
@@ -753,7 +753,7 @@ async fn handle_client(
                 snapshot: leases.snapshot(),
             },
             HostRequest::Board {
-                seat,
+                member,
                 project,
                 call,
                 session,
@@ -772,7 +772,7 @@ async fn handle_client(
                 let tx_clone = out_tx.clone();
                 tokio::spawn(async move {
                     let done = tokio::task::spawn_blocking(move || {
-                        board.handle(seat.as_deref(), project.as_deref(), session.as_deref(), call)
+                        board.handle(member.as_deref(), project.as_deref(), session.as_deref(), call)
                     })
                     .await;
                     let res = match done {

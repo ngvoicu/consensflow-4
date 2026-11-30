@@ -21,7 +21,7 @@
      it, folded or not, so folding it moves no terminal. */
   --projects-width: 224px;
   /* Zinc surfaces, white words, lavender for links and focus, and a neon violet for what is
-     live: a seat at work, the terminal typed into, the act a dialog is for. Green says done,
+     live: a member at work, the terminal typed into, the act a dialog is for. Green says done,
      amber waits for the person, red failed. */
   --ink: #09090b;
   --deep: #0e0e11;
@@ -44,7 +44,7 @@
   --slate: #3f3f46;
   --strip: #111114;
   --strip-hover: #18181c;
-  /* Rows take turns in shade, odd and even, so one seat is told from the next at a glance. */
+  /* Rows take turns in shade, odd and even, so one member is told from the next at a glance. */
   --shade-lane: rgba(255, 255, 255, .05);
   --shadow: rgba(0, 0, 0, .55);
   --ui: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
@@ -463,7 +463,7 @@ button:disabled { opacity: .45; cursor: default; }
 }
 .foryou-status { margin-left: auto; font: 600 11px var(--mono); color: var(--amber); }
 
-/* The kanban: a row per seat, a column per state. A board too narrow for its columns
+/* The kanban: a row per member, a column per state. A board too narrow for its columns
    scrolls sideways rather than crush them: the staff column, and each state's room for a
    card's title. */
 .kanban {
@@ -489,7 +489,7 @@ button:disabled { opacity: .45; cursor: default; }
   white-space: nowrap;
 }
 .kanban .kanban-staff { width: 216px; }
-/* A group of seats: a band across the board, its name and how many, a button that folds it;
+/* A group of members: a band across the board, its name and how many, a button that folds it;
    folded, what of it needs the person beside it, each in its state's colour. */
 .kanban tr.group-head > th {
   padding: 0;
@@ -565,13 +565,13 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 /* Under the name: the role first, then the harness and what it runs on. */
 .row-meta { display: block; margin-top: 5px; font: 11px/1.45 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .row-meta .meta-role { color: var(--text); font-weight: 600; }
-/* A seat changed while its terminal runs: what that terminal runs, over what it reports. */
+/* A member changed while its terminal runs: what that terminal runs, over what it reports. */
 .row-runs { display: block; margin-top: 4px; font: 11px/1.45 var(--mono); color: var(--sky); overflow-wrap: anywhere; }
 .row-status { display: block; margin-top: 6px; font: 600 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 :is(.row-status, .terminal-status)[data-state="working"] { color: var(--violet); }
 :is(.row-status, .terminal-status)[data-state="waiting"] { color: var(--amber); }
 :is(.row-status, .terminal-status)[data-state="out"] { color: var(--danger); }
-/* Why a seat is not getting on: a message held back, a terminal that could not be started. */
+/* Why a member is not getting on: a message held back, a terminal that could not be started. */
 .row-held { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--amber); overflow-wrap: anywhere; }
 .row-note { display: block; margin-top: 4px; font: 400 11px/1.4 var(--mono); color: var(--muted, inherit); overflow-wrap: anywhere; }
 .row-refused { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--danger); overflow-wrap: anywhere; }
@@ -587,7 +587,7 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
   border-radius: 50%;
   border: 1.5px solid var(--line);
 }
-/* A seat at work burns violet, and breathes (still where motion is reduced). */
+/* A member at work burns violet, and breathes (still where motion is reduced). */
 .lamp[data-state="working"] {
   background: var(--violet);
   border-color: var(--violet);
@@ -660,7 +660,7 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
   text-overflow: ellipsis;
 }
 .card-result[data-tone="kept"] { color: var(--amber); }
-/* A task at work glows as its seat's lamp does. */
+/* A task at work glows as its member's lamp does. */
 .card[data-state="working"] {
   --state: var(--violet);
   --state-ink: var(--ink);
@@ -750,7 +750,7 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 .strip[data-kind="question"] { --state: var(--amber); --state-ink: var(--ink); }
 .strip[data-kind="result"] { --state: var(--ok); --state-ink: var(--ink); }
 .strip[data-kind="answer"] { --state: var(--accent-dim); }
-/* A seat waits for the person in its terminal: the way there, in a question's amber. */
+/* A member waits for the person in its terminal: the way there, in a question's amber. */
 .strip[data-kind="terminal"] { --state: var(--amber); --state-ink: var(--ink); }
 .strip[data-kind="terminal"] .strip-route { color: var(--amber); }
 .strip-actions { display: flex; gap: 8px; padding: 8px 12px 10px 78px; align-items: flex-start; flex-wrap: wrap; }
@@ -989,7 +989,7 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 .terminal-host .xterm { height: 100%; }
 /* What is left under the last whole row is the card's well, not xterm's own black. */
 .terminal-host .xterm-viewport { background-color: transparent !important; }
-/* A seat with no terminal running: what it is, what it waits for, and the way to start it. */
+/* A member with no terminal running: what it is, what it waits for, and the way to start it. */
 .terminal-off {
   display: flex;
   flex-direction: column;
@@ -1062,12 +1062,12 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 .staff .member-meta { color: var(--muted); font: 11px/1.6 var(--mono); }
 .staff .member-args { overflow-wrap: anywhere; }
 .staff td:last-child { text-align: right; }
-/* A seat's form, where it was opened: lit violet, as what the person is about to add or change. */
+/* A member's form, where it was opened: lit violet, as what the person is about to add or change. */
 .staff-add { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 0; border: 1px solid rgba(167, 139, 250, .45); border-radius: 8px; padding: 10px 12px 12px; background: rgba(124, 58, 237, .05); }
 .staff-add legend, .staff-add-title { color: var(--violet); }
 .staff-add-title { flex-basis: 100%; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; }
 .staff-add label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-.staff-add .seat-args, .chief-pick .seat-args { flex-basis: 100%; }
+.staff-add .member-args, .chief-pick .member-args { flex-basis: 100%; }
 .staff-add textarea, .chief-pick textarea { font: 12px/1.5 var(--mono); }
 .staff-tools { display: flex; gap: 8px; }
 .dialog-note[role="status"] { color: var(--ok); }

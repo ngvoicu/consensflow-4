@@ -18,7 +18,7 @@ const BOARD: BoardView = {
   project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false },
   change: 1,
   unreadForYou: 1,
-  seats: [
+  members: [
     { name: "chief", role: "chief", harness: "claude", model: "opus", args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, note: null },
     { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, note: null },
     { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, note: null },
@@ -84,10 +84,10 @@ class FixtureLink implements Link {
           // Close pauses the made-up project and Resume opens it again, as the host does.
           case "projectClose":
             paused = true;
-            return { kind: "board", reply: { reply: "projectClosed", project: { ...BOARD.project, paused }, ended: BOARD.seats.map((seat) => seat.name), all_ended: true } };
+            return { kind: "board", reply: { reply: "projectClosed", project: { ...BOARD.project, paused }, ended: BOARD.members.map((member) => member.name), all_ended: true } };
           case "projectResume":
             paused = false;
-            return { kind: "board", reply: { reply: "projectResumed", project: { ...BOARD.project, paused }, started: BOARD.seats.map((seat) => seat.name), not_started: [] } };
+            return { kind: "board", reply: { reply: "projectResumed", project: { ...BOARD.project, paused }, started: BOARD.members.map((member) => member.name), not_started: [] } };
           case "inbox":
             return {
               kind: "board",

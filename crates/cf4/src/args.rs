@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cf_proto::{BoardCall, SeatRole};
+use cf_proto::{BoardCall, MemberRole};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -58,7 +58,7 @@ pub enum Command {
     /// leaves what the agent said in this file. Never an error, whatever it is handed.
     TurnSaid { to: Option<PathBuf> },
     Board { watch: bool },
-    Screen { seat: String },
+    Screen { member: String },
     HostStop,
     Call(BoardCall),
 }
@@ -347,7 +347,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     // The command as it was written, for what is said of it afterwards.
     let written = line.words.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
     // Its words, with what came after `--`. Two commands read what comes after `--` as
-    // something of its own (the harness's arguments of a seat) and say so.
+    // something of its own (the harness's arguments of a member) and say so.
     let all = line.all();
     let words = line.words.clone();
     let after = line.after.clone();
@@ -382,7 +382,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["screen", ..] => {
             no_more(&all, 2, "screen")?;
             Command::Screen {
-                seat: one(&all, 1, "which team member")?.to_owned(),
+                member: one(&all, 1, "which team member")?.to_owned(),
             }
         }
         ["inbox", ..] => {
@@ -442,17 +442,17 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["team", "add"] => {
             let role = match line.option("--role").as_deref() {
-                None | Some("worker") => SeatRole::Worker,
-                Some("chief") => SeatRole::Chief,
+                None | Some("worker") => MemberRole::Worker,
+                Some("chief") => MemberRole::Chief,
                 Some(other) => return Err(format!("a team member's role is chief or worker, not {other}")),
             };
             let harness = line
                 .option("--harness")
                 .ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
-            // What comes after `--` is the harness's own arguments for this seat.
+            // What comes after `--` is the harness's own arguments for this member.
             no_more(&words, 3, &written)?;
-            Command::Call(BoardCall::SeatAdd {
+            Command::Call(BoardCall::MemberAdd {
                 name: one(&words, 2, "the team member's name")?.to_owned(),
                 role,
                 harness,
@@ -477,7 +477,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 .ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             no_more(&words, 3, &written)?;
-            Command::Call(BoardCall::SeatChange {
+            Command::Call(BoardCall::MemberChange {
                 name: one(&words, 2, "the team member's name")?.to_owned(),
                 harness,
                 model,
@@ -486,13 +486,13 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["team", "stop"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::SeatStop {
+            Command::Call(BoardCall::MemberStop {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
             })
         }
         ["team", "start"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::SeatStart {
+            Command::Call(BoardCall::MemberStart {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
             })
         }
@@ -509,10 +509,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 4, &written)?;
             Command::Call(BoardCall::TaskAssign {
                 task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-                seat: one(&all, 3, "which team member")?.to_owned(),
+                member: one(&all, 3, "which team member")?.to_owned(),
             })
         }
-        // With no task named, a seat's own.
+        // With no task named, a member's own.
         ["task", "show"] => {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::TaskShow {
@@ -530,7 +530,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             note: text_of(all.get(3..).unwrap_or(&[]), "what to change")?,
         }),
         ["task", "finish"] => {
-            // A task may be named first; without one it is the task the seat holds. Named
+            // A task may be named first; without one it is the task the member holds. Named
             // before `--` only: after it every word is the result's, one that looks like a
             // task's name too.
             let before = words.get(2..).unwrap_or(&[]);
@@ -622,7 +622,7 @@ mod tests {
         }
         // What comes after `--` is what the command is about, as before it: a script that
         // puts `--` before a name is understood.
-        assert_eq!(call(&["team", "stop", "--", "alpha"]), BoardCall::SeatStop { name: "alpha".to_owned() });
+        assert_eq!(call(&["team", "stop", "--", "alpha"]), BoardCall::MemberStop { name: "alpha".to_owned() });
         // After `--` every word is a word, dashes and all, and one that looks like a task's
         // name or like an option too.
         assert_eq!(
@@ -655,7 +655,7 @@ mod tests {
         // command ran on the project the person was in.
         let stop = parsed(&["team", "stop", "beta", "--project=docs"]).unwrap();
         assert_eq!(stop.project.as_deref(), Some("docs"));
-        assert_eq!(stop.command, Command::Call(BoardCall::SeatStop { name: "beta".to_owned() }));
+        assert_eq!(stop.command, Command::Call(BoardCall::MemberStop { name: "beta".to_owned() }));
         for line in [
             &["--project=docs", "project", "describe", "release notes"][..],
             &["project", "describe", "--project", "docs", "release notes"],
@@ -849,9 +849,9 @@ mod tests {
                 "team", "add", "w1", "--harness", "pi", "--model", "openai/small", "--",
                 "--no-session", "--thinking", "off"
             ]),
-            BoardCall::SeatAdd {
+            BoardCall::MemberAdd {
                 name: "w1".to_owned(),
-                role: SeatRole::Worker,
+                role: MemberRole::Worker,
                 harness: "pi".to_owned(),
                 model: Some("openai/small".to_owned()),
                 args: vec!["--no-session".to_owned(), "--thinking".to_owned(), "off".to_owned()],
@@ -859,7 +859,7 @@ mod tests {
         );
         assert!(matches!(
             call(&["team", "add", "chief", "--role", "chief", "--harness", "pi"]),
-            BoardCall::SeatAdd { role: SeatRole::Chief, .. }
+            BoardCall::MemberAdd { role: MemberRole::Chief, .. }
         ));
         assert!(parsed(&["team", "add", "w1"]).is_err());
         assert!(parsed(&["team", "add", "w1", "--harness", "pi", "--role", "boss"]).is_err());
@@ -896,7 +896,7 @@ mod tests {
         assert_eq!(parsed(&[]).unwrap().command, Command::Help);
         assert_eq!(
             parsed(&["screen", "w1"]).unwrap().command,
-            Command::Screen { seat: "w1".to_owned() }
+            Command::Screen { member: "w1".to_owned() }
         );
         assert!(parsed(&["screen"]).is_err());
         assert!(parsed(&["dance"]).is_err());

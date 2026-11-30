@@ -6,7 +6,7 @@
 
 use cf_proto::ProgramState;
 
-/// What the host knows about a seat's pane, none of it read from the screen.
+/// What the host knows about a member's pane, none of it read from the screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PaneFacts {
     pub alive: bool,
@@ -49,9 +49,9 @@ pub enum Hold {
 }
 
 impl Hold {
-    /// The reason, as a seat's agent reads it on the board: what the person did in a
+    /// The reason, as a member's agent reads it on the board: what the person did in a
     /// terminal is said of the person, not of the reader.
-    pub fn reason_for_a_seat(self) -> &'static str {
+    pub fn reason_for_a_member(self) -> &'static str {
         match self {
             Hold::UnsentInput => "the person has unsent text in its terminal",
             Hold::PersonAtIt => "the person is typing in its terminal",
@@ -63,7 +63,7 @@ impl Hold {
         }
     }
 
-    /// The reason, as the person reads it beside the seat.
+    /// The reason, as the person reads it beside the member.
     pub fn reason(self) -> &'static str {
         match self {
             Hold::NoPane => "its terminal is not running",
@@ -88,7 +88,7 @@ impl Hold {
     }
 }
 
-/// How the board stopped trying to get what is unread to a seat, told by what would get it
+/// How the board stopped trying to get what is unread to a member, told by what would get it
 /// going again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GaveUp {
@@ -99,7 +99,7 @@ pub enum GaveUp {
     Stuck,
     /// Its terminal could not be started. The person starts it.
     NotStarted,
-    /// The person stopped its seat, and the board starts no seat the person stopped.
+    /// The person stopped its member, and the board starts no member the person stopped.
     Stopped,
 }
 
@@ -237,8 +237,8 @@ mod tests {
         for (facts, hold) in cases {
             assert_eq!(may_point(&facts), Err(hold), "{facts:?}");
             assert!(!hold.reason().is_empty());
-            // What a seat's agent reads never calls the reader "you".
-            assert!(!hold.reason_for_a_seat().contains("you"), "{hold:?}");
+            // What a member's agent reads never calls the reader "you".
+            assert!(!hold.reason_for_a_member().contains("you"), "{hold:?}");
         }
     }
 }

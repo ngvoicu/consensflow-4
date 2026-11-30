@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberView } from "../bindings/MemberView";
 import { argsFromLines, draftOf, isMenuKey, linesFromArgs, menuItemAfter, nameFromFolder, placedWithin, specOf } from "./projectForms";
 
 describe("a harness's arguments in a dialog", () => {
@@ -19,11 +19,11 @@ describe("a harness's arguments in a dialog", () => {
   });
 });
 
-describe("a seat in a dialog", () => {
-  const seat: SeatView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null };
+describe("a member in a dialog", () => {
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null };
 
   it("is shown with what it runs on, and no model as an empty field", () => {
-    expect(draftOf(seat)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever" });
+    expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever" });
   });
 
   it("is sent with an empty model as none", () => {

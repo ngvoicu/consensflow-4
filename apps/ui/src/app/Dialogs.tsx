@@ -114,15 +114,15 @@ export function Messages({
 export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: Bridge; board: BoardView; onClose: () => void; onChanged: () => void }) {
   const [title, setTitle] = useState("");
   const [brief, setBrief] = useState("");
-  const [seat, setSeat] = useState("");
+  const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const workers = board.seats.filter((one) => one.role === "worker");
+  const workers = board.members.filter((one) => one.role === "worker");
 
   const add = async () => {
     setBusy(true);
     setProblem(null);
-    const answer = await ask(bridge, board.project.slug, { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: seat || null });
+    const answer = await ask(bridge, board.project.slug, { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: member || null });
     setBusy(false);
     if (answer.ok) {
       onChanged();
@@ -153,7 +153,7 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
         </label>
         <label>
           Give it to
-          <select value={seat} onChange={(event) => setSeat(event.target.value)}>
+          <select value={member} onChange={(event) => setMember(event.target.value)}>
             <option value="">nobody yet (it waits in the backlog)</option>
             {workers.map((worker) => (
               <option key={worker.name} value={worker.name}>

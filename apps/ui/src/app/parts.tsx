@@ -3,7 +3,7 @@
 import { type ReactNode, useEffect, useRef } from "react";
 import type { Lamp as LampState } from "./words";
 
-/** A seat's lamp: lit by what its harness reports. */
+/** A member's lamp: lit by what its harness reports. */
 export function Lamp({ state }: { state: LampState }) {
   return <span className="lamp" data-state={state} />;
 }

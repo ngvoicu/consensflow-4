@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// A paused project on the board: it says so, and one Resume brings its seats back. The
+// A paused project on the board: it says so, and one Resume brings its members back. The
 // board is drawn for real here and its button pressed, against a host that answers as the
 // real one does.
 
@@ -15,9 +15,9 @@ import { type BoardActions, BoardPage } from "./Board";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const board = (paused: boolean): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused }, seats: [], tasks: [], unreadForYou: 0, change: 1 });
+const board = (paused: boolean): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused }, members: [], tasks: [], unreadForYou: 0, change: 1 });
 
-/** A host that resumes its project, and says which seats it did not start. */
+/** A host that resumes its project, and says which members it did not start. */
 function host(notStarted: NotStarted[], refuses: string | null = null) {
   const calls: BoardCall[] = [];
   const bridge: Bridge = {
@@ -77,8 +77,8 @@ describe("a paused project on the board", () => {
     expect(page.querySelector(".problem")).toBeNull();
   });
 
-  it("says which seat was not started, and why", async () => {
-    const { bridge } = host([{ seat: "w2", why: "its copy's folder is not a folder" }]);
+  it("says which member was not started, and why", async () => {
+    const { bridge } = host([{ member: "w2", why: "its copy's folder is not a folder" }]);
     const page = drawn(bridge, true);
     await act(async () => page.querySelector<HTMLButtonElement>(".paused button")?.click());
     expect(page.querySelector(".paused")?.textContent).toContain("Not started: @w2 (its copy's folder is not a folder)");

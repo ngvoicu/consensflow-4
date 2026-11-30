@@ -845,7 +845,7 @@ while [ ! -s job.pid ]; do sleep 0.02; done
 
     #[tokio::test]
     async fn two_who_close_a_pane_at_once_are_both_told_the_same_of_its_end() {
-        // Accept ends a seat's pane while the host is still ending what that pane left: both
+        // Accept ends a member's pane while the host is still ending what that pane left: both
         // close it and wait. Whoever comes second is not told "nobody asked" for a pane the
         // first is in the middle of closing.
         for _ in 0..5 {

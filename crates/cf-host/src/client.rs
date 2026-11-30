@@ -575,7 +575,7 @@ mod tests {
         use crate::server::ServerError;
         use crate::BoardConfig;
 
-        // Two hosts on one board store would each start terminals for the same seats.
+        // Two hosts on one board store would each start terminals for the same members.
         let tmp = tempfile::tempdir().unwrap();
         let config = || BoardConfig {
             ledger_path: tmp.path().join("home/board.sqlite3"),

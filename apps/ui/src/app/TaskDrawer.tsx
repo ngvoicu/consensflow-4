@@ -28,9 +28,9 @@ export function TaskDrawer({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  const workers = board.seats.filter((seat) => seat.role === "worker");
-  const [seat, setSeat] = useState(workers[0]?.name ?? "");
-  const holder = board.seats.find((one) => one.name === task.assignee);
+  const workers = board.members.filter((member) => member.role === "worker");
+  const [member, setMember] = useState(workers[0]?.name ?? "");
+  const holder = board.members.find((one) => one.name === task.assignee);
   const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void) => {
     setBusy(true);
     setProblem(null);
@@ -88,14 +88,14 @@ export function TaskDrawer({
 
         {task.state === "backlog" && !task.assignee ? (
           <div className="drawer-actions">
-            <select aria-label="Give it to" value={seat} onChange={(event) => setSeat(event.target.value)}>
+            <select aria-label="Give it to" value={member} onChange={(event) => setMember(event.target.value)}>
               {workers.map((worker) => (
                 <option key={worker.name} value={worker.name}>
                   @{worker.name} · {harnessName(worker.harness)}
                 </option>
               ))}
             </select>
-            <button type="button" className="primary-button" disabled={busy || !seat} onClick={() => void run({ call: "taskAssign", task_id: task.id, seat })}>
+            <button type="button" className="primary-button" disabled={busy || !member} onClick={() => void run({ call: "taskAssign", task_id: task.id, member })}>
               Give it to this worker
             </button>
           </div>

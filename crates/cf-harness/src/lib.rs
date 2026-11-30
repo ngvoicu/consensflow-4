@@ -1,6 +1,6 @@
 //! One module per harness.
 //!
-//! An adapter turns "start this seat here" into the exact program, arguments, environment and
+//! An adapter turns "start this member here" into the exact program, arguments, environment and
 //! files of one launch, and says how a message gets in and how the harness's status is to be
 //! read. Everything an adapter passes is added for the one launch: none of the person's own
 //! harness settings are written, and nothing the harness does by itself is switched off.
@@ -45,9 +45,9 @@ pub struct McpServer {
 
 /// What the host asks an adapter to launch.
 #[derive(Debug, Clone)]
-pub struct SeatLaunch<'a> {
+pub struct MemberLaunch<'a> {
     pub model: Option<&'a str>,
-    /// The person's own arguments for this seat, passed on as they are, last.
+    /// The person's own arguments for this member, passed on as they are, last.
     pub args: &'a [String],
     /// Where the pane runs, with no symbolic link in it: a harness that is told which folder
     /// to trust compares the folder as it resolves it.
@@ -64,12 +64,12 @@ pub struct SeatLaunch<'a> {
     /// What the agent is told about its place on the board, added to the harness's own
     /// instructions for this launch.
     pub role_brief: &'a str,
-    /// The conversation this launch is to be in. `None` when the host adds none: the seat's
+    /// The conversation this launch is to be in. `None` when the host adds none: the member's
     /// own arguments name one.
     pub conversation: Option<Conversation<'a>>,
 }
 
-/// The conversation a launch is to be in, so that a seat comes back to its own: the Chief
+/// The conversation a launch is to be in, so that a member comes back to its own: the Chief
 /// to the Chief's, a worker to its task's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Conversation<'a> {
@@ -138,7 +138,7 @@ pub struct LaunchSpec {
     pub files: Vec<LaunchFile>,
     pub door: DeliveryDoor,
     pub status: StatusSource,
-    /// Whether this launch put the seat's role text into the harness's own instructions. An
+    /// Whether this launch put the member's role text into the harness's own instructions. An
     /// agent that was not told so reads it with its first inbox.
     pub briefed: bool,
     /// How the harness hands over what the agent said as a turn of the agent's ends. `None`
@@ -159,7 +159,7 @@ pub enum LastReply {
     WithReport,
 }
 
-/// Whether any of a seat's own arguments is one of `options`, written alone or with its
+/// Whether any of a member's own arguments is one of `options`, written alone or with its
 /// value after an equals sign. What follows a bare `--` is no option.
 pub(crate) fn any_option(own_args: &[String], options: &[&str]) -> bool {
     own_args
@@ -186,7 +186,7 @@ pub struct Flag {
 }
 
 pub trait Harness: Send + Sync {
-    /// The short name a seat names its harness by.
+    /// The short name a member names its harness by.
     fn id(&self) -> &'static str;
     /// The program it is run as, by the name it is looked for where programs are: the same
     /// as its short name, unless an adapter says otherwise.
@@ -195,8 +195,8 @@ pub trait Harness: Send + Sync {
     }
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec;
-    /// Whether the person's own arguments for a seat already say which conversation the
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec;
+    /// Whether the person's own arguments for a member already say which conversation the
     /// harness is to be in (a session to resume, to continue, or not to keep). The host
     /// then adds none of its own.
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
@@ -261,7 +261,7 @@ mod tests {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
         let own = ["--effort".to_owned(), "low".to_owned()];
         let launched = |harness: &dyn Harness, conversation: Option<Conversation<'_>>| {
-            harness.launch(&SeatLaunch {
+            harness.launch(&MemberLaunch {
                 conversation,
                 model: None,
                 args: &own,
@@ -312,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn a_seats_own_arguments_that_name_a_conversation_are_known_for_what_they_are() {
+    fn a_members_own_arguments_that_name_a_conversation_are_known_for_what_they_are() {
         let args = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
         let (claude, pi) = (claude::Claude, pi::Pi);
         for own in [&["--resume", "abc"][..], &["-c"], &["--continue"], &["--session-id=abc"], &["--fork-session"], &["--from-pr"]] {
@@ -343,10 +343,10 @@ mod tests {
             name: "cf-board".to_owned(),
             command: "/app/cf4".to_owned(),
             args: vec!["mcp".to_owned()],
-            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+            env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
         let agent_env = vec![
-            ("CF4_SEAT".to_owned(), "pass".to_owned()),
+            ("CF4_MEMBER".to_owned(), "pass".to_owned()),
             ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
         ];
         let harnesses = all();
@@ -360,7 +360,7 @@ mod tests {
                 Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" },
                 Conversation::TakeUp { name: "0d6f4f3e-1111-4222-8333-444455556666" },
             ] {
-                let spec = harness.launch(&SeatLaunch {
+                let spec = harness.launch(&MemberLaunch {
                     conversation: Some(conversation),
                     model: Some("m"),
                     args: &[],

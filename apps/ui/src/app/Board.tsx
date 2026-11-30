@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
-import type { SeatView } from "../bindings/SeatView";
+import type { MemberView } from "../bindings/MemberView";
 import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
@@ -8,27 +8,27 @@ import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
-import { COLUMNS, runsNow, seatLine, seatNow, unsaid } from "./words";
+import { COLUMNS, runsNow, memberLine, memberNow, unsaid } from "./words";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
-  /** The terminals shown in the dock now, by their seats' names. */
+  /** The terminals shown in the dock now, by their members' names. */
   shown: string[];
-  onShowTerminal: (seat: string) => void;
-  onHideTerminal: (seat: string) => void;
+  onShowTerminal: (member: string) => void;
+  onHideTerminal: (member: string) => void;
   onOpenTask: (task: TaskView) => void;
   onOpenStack: (title: string, tasks: TaskView[]) => void;
   onInbox: () => void;
   onChanged: () => void;
 }
 
-/** The board: what waits for the person, then every task, a row for each seat. */
+/** The board: what waits for the person, then every task, a row for each member. */
 export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: BoardView; actions: BoardActions }) {
   return (
     <>
       {board.project.paused ? <Paused bridge={bridge} board={board} onChanged={actions.onChanged} /> : null}
       <ForYou board={board} actions={actions} />
-      {board.seats.length === 0 ? (
+      {board.members.length === 0 ? (
         <p className="board-empty">No team yet. Add team members in Project settings.</p>
       ) : (
         <Kanban bridge={bridge} board={board} actions={actions} />
@@ -39,9 +39,9 @@ export function BoardPage({ bridge, board, actions }: { bridge: Bridge; board: B
 
 /**
  * A paused project: the host opens every project paused, and a closed one is paused, so
- * that no seat is started until the person says so. One Resume brings back the Chief and
- * each worker with unfinished work; a seat the person stopped stays stopped. What came of
- * it for a seat that was not started is said here.
+ * that no member is started until the person says so. One Resume brings back the Chief and
+ * each worker with unfinished work; a member the person stopped stays stopped. What came of
+ * it for a member that was not started is said here.
  */
 export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: BoardView; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
@@ -54,7 +54,7 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
     if (!answer.ok) {
       setProblem(answer.why);
     } else if (answer.reply.reply === "projectResumed" && answer.reply.not_started.length > 0) {
-      setProblem(`Not started: ${answer.reply.not_started.map((one) => `@${one.seat} (${one.why})`).join("; ")}`);
+      setProblem(`Not started: ${answer.reply.not_started.map((one) => `@${one.member} (${one.why})`).join("; ")}`);
     }
     onChanged();
   };
@@ -72,7 +72,7 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
   );
 }
 
-/** What waits for the person: what was written to them, and each seat that waits in its terminal. */
+/** What waits for the person: what was written to them, and each member that waits in its terminal. */
 export function ForYou({ board, actions }: { board: BoardView; actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> }) {
   const waits = waitingForYou(board);
   return (
@@ -83,17 +83,17 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
       </div>
       {waits.count > 0 ? (
         <ul className="strips">
-          {waits.inTerminal.map((seat) => (
-            <li key={seat.name} className="strip" data-kind="terminal">
+          {waits.inTerminal.map((member) => (
+            <li key={member.name} className="strip" data-kind="terminal">
               <div className="strip-line">
-                <span className="strip-number">{seat.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === seat.name && task.state !== "finished")?.id ?? "Team member")}</span>
+                <span className="strip-number">{member.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === member.name && task.state !== "finished")?.id ?? "Team member")}</span>
                 <span className="strip-title">
-                  {seat.role === "chief" ? "The Chief of Staff" : `@${seat.name}`} waits for you in its terminal{seat.status?.msg ? `: ${seat.status.msg}` : "."}
+                  {member.role === "chief" ? "The Chief of Staff" : `@${member.name}`} waits for you in its terminal{member.status?.msg ? `: ${member.status.msg}` : "."}
                 </span>
                 <span className="strip-route">answer it there</span>
               </div>
               <div className="strip-actions">
-                <button type="button" className="quiet-button" onClick={() => actions.onShowTerminal(seat.name)}>
+                <button type="button" className="quiet-button" onClick={() => actions.onShowTerminal(member.name)}>
                   Show terminal
                 </button>
               </div>
@@ -178,7 +178,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
               </div>
             </th>
           </tr>
-          {folded ? null : lanes.workers.map((lane) => <WorkerRow key={lane.seat.name} bridge={bridge} board={board} lane={lane} actions={actions} />)}
+          {folded ? null : lanes.workers.map((lane) => <WorkerRow key={lane.member.name} bridge={bridge} board={board} lane={lane} actions={actions} />)}
         </tbody>
       ) : null}
     </table>
@@ -191,8 +191,8 @@ function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions })
     <tr data-role="chief">
       <th className="row-head" scope="row">
         <div className="row-title">
-          {lane.seat ? <Lamp state={seatNow(lane.seat).lamp} /> : null}
-          <span className="row-name">{lane.seat ? "Chief of Staff" : "Nobody yet"}</span>
+          {lane.member ? <Lamp state={memberNow(lane.member).lamp} /> : null}
+          <span className="row-name">{lane.member ? "Chief of Staff" : "Nobody yet"}</span>
         </div>
         <span className="row-meta">not given to a worker yet</span>
       </th>
@@ -202,77 +202,77 @@ function ChiefRow({ lane, actions }: { lane: ChiefLane; actions: BoardActions })
 }
 
 function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: BoardView; lane: Lane; actions: BoardActions }) {
-  const { seat } = lane;
-  const inHand = holdsTask(board, seat);
-  const now = seatNow(seat, inHand);
-  const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, seat.name, actions.onChanged);
-  const isShown = actions.shown.includes(seat.name);
+  const { member } = lane;
+  const inHand = holdsTask(board, member);
+  const now = memberNow(member, inHand);
+  const { problem, busy, stopOrStart } = useStopStart(bridge, board.project.slug, member.name, actions.onChanged);
+  const isShown = actions.shown.includes(member.name);
   // Started from its row when it has somewhere to work and no terminal: after the person
   // stopped it, or when its terminal is gone in the middle of its task.
-  const startable = !seat.running && (seat.stopped || inHand);
+  const startable = !member.running && (member.stopped || inHand);
   return (
-    <tr data-shade={lane.shade} data-role="worker" data-seat={seat.name}>
+    <tr data-shade={lane.shade} data-role="worker" data-member={member.name}>
       <th className="row-head" scope="row">
         <div className="row-title">
           <Lamp state={now.lamp} />
-          <span className="row-name">@{seat.name}</span>
-          {seat.unread > 0 ? (
+          <span className="row-name">@{member.name}</span>
+          {member.unread > 0 ? (
             <span className="row-unread" title="Messages it has not read">
-              {seat.unread} unread
+              {member.unread} unread
             </span>
           ) : null}
         </div>
         <span className="row-meta">
-          <span className="meta-role">worker</span> · {seatLine(seat)}
+          <span className="meta-role">worker</span> · {memberLine(member)}
         </span>
-        {runsNow(seat) ? <span className="row-runs">{runsNow(seat)}</span> : null}
+        {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
         <span className="row-status" data-state={now.lamp}>
           {now.text}
         </span>
-        <SeatHeld seat={seat} />
-        <SeatNote seat={seat} />
-        {unsaid(problem, seat) ? <span className="row-refused">{unsaid(problem, seat)}</span> : null}
+        <MemberHeld member={member} />
+        <MemberNote member={member} />
+        {unsaid(problem, member) ? <span className="row-refused">{unsaid(problem, member)}</span> : null}
         <div className="row-tools">
           {isShown ? (
-            <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide @${seat.name}'s terminal`} onClick={() => actions.onHideTerminal(seat.name)} />
+            <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide @${member.name}'s terminal`} onClick={() => actions.onHideTerminal(member.name)} />
           ) : (
-            <IconButton paths={ICONS.show} tip="Show terminal" label={`Show @${seat.name}'s terminal`} onClick={() => actions.onShowTerminal(seat.name)} />
+            <IconButton paths={ICONS.show} tip="Show terminal" label={`Show @${member.name}'s terminal`} onClick={() => actions.onShowTerminal(member.name)} />
           )}
           {startable ? (
-            <button type="button" className="quiet-button" disabled={busy} onClick={() => void stopOrStart("seatStart")}>
+            <button type="button" className="quiet-button" disabled={busy} onClick={() => void stopOrStart("memberStart")}>
               Start
             </button>
           ) : null}
         </div>
       </th>
-      <CellsOf cells={lane.cells} who={`@${seat.name}`} actions={actions} />
+      <CellsOf cells={lane.cells} who={`@${member.name}`} actions={actions} />
     </tr>
   );
 }
 
 /**
- * Why a seat is not getting on. For a running seat it is a message held back; for one with
+ * Why a member is not getting on. For a running member it is a message held back; for one with
  * no terminal it is the board's own sentence, which says what to do.
  */
-export function SeatHeld({ seat }: { seat: SeatView }) {
-  if (!seat.held) {
+export function MemberHeld({ member }: { member: MemberView }) {
+  if (!member.held) {
     return null;
   }
-  return <span className="row-held">{seat.running ? `Held: ${seat.held}` : seat.held}</span>;
+  return <span className="row-held">{member.running ? `Held: ${member.held}` : member.held}</span>;
 }
 
 /**
- * What the board says of a seat beside its state: what was done about what an earlier
+ * What the board says of a member beside its state: what was done about what an earlier
  * terminal of its left running, that it began a new conversation, and the like. As the
  * board wrote it.
  */
-export function SeatNote({ seat }: { seat: SeatView }) {
-  if (!seat.note) {
+export function MemberNote({ member }: { member: MemberView }) {
+  if (!member.note) {
     return null;
   }
   return (
     <span className="row-note" role="note">
-      {seat.note}
+      {member.note}
     </span>
   );
 }

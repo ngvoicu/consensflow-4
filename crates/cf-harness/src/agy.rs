@@ -2,10 +2,10 @@
 //!
 //! `agy` reports its status when the terminal answers its question, which the host does, and
 //! hands its own environment to the commands the agent runs. It has no door of its own, so
-//! the board's one line is typed. The agent reads the seat's role text with its first inbox,
+//! the board's one line is typed. The agent reads the member's role text with its first inbox,
 //! and reaches the board by the `cf4` command.
 
-use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, MemberLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -25,19 +25,19 @@ impl Harness for Agy {
         FLAGS
     }
 
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
-        if let Some(model) = seat.model {
+        if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
-        args.extend(seat.args.iter().cloned());
+        args.extend(member.args.iter().cloned());
 
         LaunchSpec {
             conversation: crate::Named::NotKept,
             program: "agy".to_owned(),
             args,
-            env: seat.agent_env.to_vec(),
+            env: member.agent_env.to_vec(),
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             // Starting, `agy` asks to sign in for a moment before it reports idle.
@@ -58,8 +58,8 @@ mod tests {
     use super::*;
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
-        let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
-        Agy.launch(&SeatLaunch {
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Agy.launch(&MemberLaunch {
             conversation: None,
             model,
             args: own,
@@ -105,6 +105,6 @@ mod tests {
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         assert!(!spec.briefed);
         assert!(spec.files.is_empty());
-        assert_eq!(spec.env, [("CF4_SEAT".to_owned(), "pass".to_owned())]);
+        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
     }
 }

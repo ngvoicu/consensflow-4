@@ -2,11 +2,11 @@
 //!
 //! Codex reports its status itself. It runs the agent's commands in a sandbox that keeps
 //! them from the host's socket, so the board reaches the agent as an MCP server: its tools
-//! are approved for the launch, and its own instructions carry the seat's role text. A
+//! are approved for the launch, and its own instructions carry the member's role text. A
 //! message goes in by `codex queue` once the board knows the thread, which every tool call
 //! names; until then the board's one line is typed.
 
-use crate::{Conversation, Named, DeliveryDoor, Flag, Harness, LaunchSpec, SeatLaunch, StatusSource};
+use crate::{Conversation, Named, DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -94,7 +94,7 @@ impl Harness for Codex {
     }
 
     /// By `codex --help` (0.172): `resume` and `fork` are commands of its own that say which
-    /// session it is to be in; a seat whose own arguments hold one gets none added.
+    /// session it is to be in; a member whose own arguments hold one gets none added.
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
         own_args
             .iter()
@@ -102,7 +102,7 @@ impl Harness for Codex {
             .any(|arg| arg == "resume" || arg == "fork")
     }
 
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec![
             "--no-daemon".to_owned(),
             "-c".to_owned(),
@@ -112,7 +112,7 @@ impl Harness for Codex {
             args.push("-c".to_owned());
             args.push(format!("{key}={value}"));
         };
-        if let Some(mcp) = seat.mcp {
+        if let Some(mcp) = member.mcp {
             let mut env = mcp.env.clone();
             env.push(("CF4_BRIEF".to_owned(), "1".to_owned()));
             env.push(("CF4_SESSION_META".to_owned(), THREAD_IN_META.to_owned()));
@@ -129,7 +129,7 @@ impl Harness for Codex {
         }
         // What must reach the agent's commands. PATH is left to the pane's own environment:
         // Codex passes that one on, and adds to it itself.
-        let mut for_commands: Vec<(String, String)> = seat
+        let mut for_commands: Vec<(String, String)> = member
             .agent_env
             .iter()
             .filter(|(name, _)| name != "PATH")
@@ -142,16 +142,16 @@ impl Harness for Codex {
                 toml_string(value),
             );
         }
-        if let Some(model) = seat.model {
+        if let Some(model) = member.model {
             args.push("-m".to_owned());
             args.push(model.to_owned());
         }
-        args.extend(seat.args.iter().cloned());
+        args.extend(member.args.iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
         // that name with the agent's first call. A new one is given no name. One is taken
         // up with Codex's own `resume <thread>`, which is a command: it stands after every
         // option, the person's own too, which are options of Codex's and not of the command.
-        let named = match seat.conversation {
+        let named = match member.conversation {
             Some(Conversation::New { .. }) => Named::FromTheAgent,
             Some(Conversation::TakeUp { name }) => {
                 args.extend(["resume".to_owned(), name.to_owned()]);
@@ -164,7 +164,7 @@ impl Harness for Codex {
             conversation: named,
             program: "codex".to_owned(),
             args,
-            env: seat.agent_env.to_vec(),
+            env: member.agent_env.to_vec(),
             files: Vec::new(),
             door: DeliveryDoor::Command {
                 program: "codex".to_owned(),
@@ -178,7 +178,7 @@ impl Harness for Codex {
             },
             // Starting, Codex reports idle, works for about a second, and reports idle again.
             status: StatusSource { settle_ms: 1500 },
-            briefed: seat.mcp.is_some(),
+            briefed: member.mcp.is_some(),
             // Codex runs a hook only once the person has said they trust it, or with its
             // check for that switched off for the launch: neither is ConsensFlow's to do.
             last_reply: None,
@@ -198,17 +198,17 @@ mod tests {
             name: "cf-board".to_owned(),
             command: "/app/cf4".to_owned(),
             args: vec!["mcp".to_owned()],
-            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+            env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         }
     }
 
     fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![
-            ("CF4_SEAT".to_owned(), "pass".to_owned()),
+            ("CF4_MEMBER".to_owned(), "pass".to_owned()),
             ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
             ("GIT_CONFIG_GLOBAL".to_owned(), "/copies/demo/T-1.gitconfig".to_owned()),
         ];
-        Codex.launch(&SeatLaunch {
+        Codex.launch(&MemberLaunch {
             conversation: None,
             model,
             args: own,
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(
             config(&spec, "mcp_servers.cf-board"),
             Some(
-                "{command=\"/app/cf4\",args=[\"mcp\"],env={\"CF4_SEAT\"=\"pass\",\
+                "{command=\"/app/cf4\",args=[\"mcp\"],env={\"CF4_MEMBER\"=\"pass\",\
                  \"CF4_BRIEF\"=\"1\",\"CF4_SESSION_META\"=\"threadId\"},\
                  default_tools_approval_mode=\"approve\"}"
             )
@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn the_boards_settings_reach_the_agents_commands_by_codexs_own_policy() {
         let spec = launch(None, &[], None);
-        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_SEAT"), Some("\"pass\""));
+        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_MEMBER"), Some("\"pass\""));
         assert_eq!(
             config(&spec, "shell_environment_policy.set.GIT_CONFIG_GLOBAL"),
             Some("\"/copies/demo/T-1.gitconfig\"")

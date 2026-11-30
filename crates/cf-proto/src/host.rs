@@ -7,10 +7,12 @@ use crate::osc7501::Osc7501Record;
 
 // Raised whenever an answer gains something a client must have: a client from before would
 // wait for ever for an answer it cannot read, and at hello it is told the reason instead.
-// 2: a showing of a pane has a number; the outcomes of starting and stopping a seat.
+// 2: a showing of a pane has a number; the outcomes of starting and stopping a member.
 // 3: a task has no copy, no picture of what it changed and no merge: accepting a task is
 // accepting its result (the board does no git).
-pub const PROTOCOL_VERSION: u32 = 3;
+// 4: what was a seat is a member, in every name on the wire (the owner's "team" and "team
+// members").
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -88,13 +90,13 @@ pub enum HostRequest {
     },
     DesktopLeaseForceStop,
     DesktopLeaseStatus,
-    /// One call on the board. `seat` is the pass a seat's pane was handed at launch; without
+    /// One call on the board. `member` is the pass a member's pane was handed at launch; without
     /// it the caller is the person. `project` names the project (its folder, a folder inside
-    /// it, or its short name) for a caller that is not a seat. `session` is what the harness
+    /// it, or its short name) for a caller that is not a member. `session` is what the harness
     /// calls the agent's own session, when the agent's call could tell: a harness whose door
     /// is a command of its own is reached by it.
     Board {
-        seat: Option<String>,
+        member: Option<String>,
         project: Option<String>,
         call: BoardCall,
         #[serde(default)]

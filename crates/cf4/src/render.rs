@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use cf_engine::text::guidance;
 use cf_proto::board::PERSON;
 use cf_proto::{
-    BoardReply, BoardView, MessageKind, MessageView, ProgramState, SeatRole, SeatView, TaskState,
+    BoardReply, BoardView, MessageKind, MessageView, ProgramState, MemberRole, MemberView, TaskState,
     TaskView,
 };
 
@@ -31,11 +31,11 @@ fn kind_word(kind: MessageKind) -> &'static str {
     }
 }
 
-fn seat_status(seat: &SeatView) -> String {
-    let Some(status) = &seat.status else {
-        return if seat.running {
-            format!("reports nothing; see: cf4 screen {}", seat.name)
-        } else if seat.stopped {
+fn member_status(member: &MemberView) -> String {
+    let Some(status) = &member.status else {
+        return if member.running {
+            format!("reports nothing; see: cf4 screen {}", member.name)
+        } else if member.stopped {
             "stopped".to_owned()
         } else {
             "not running".to_owned()
@@ -72,31 +72,31 @@ pub fn board(view: &BoardView) -> String {
         out.push_str("Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n");
     }
     out.push_str("Team\n");
-    if view.seats.is_empty() {
+    if view.members.is_empty() {
         out.push_str("  none yet; add one with: cf4 team add <name> --harness <harness>\n");
     }
-    for seat in &view.seats {
-        let role = match seat.role {
-            SeatRole::Chief => "chief",
-            SeatRole::Worker => "worker",
+    for member in &view.members {
+        let role = match member.role {
+            MemberRole::Chief => "chief",
+            MemberRole::Worker => "worker",
         };
         let holds = view
             .tasks
             .iter()
             .find(|task| {
-                task.assignee.as_deref() == Some(seat.name.as_str())
+                task.assignee.as_deref() == Some(member.name.as_str())
                     && !matches!(task.state, TaskState::Backlog | TaskState::Finished)
             })
             .map(|task| format!("  holds {}", task.id))
             .unwrap_or_default();
-        // A seat changed while its terminal runs: what is reported is that terminal's, and
+        // A member changed while its terminal runs: what is reported is that terminal's, and
         // it runs what it was started on.
-        let runs_on = match &seat.started_on {
-            None => seat.harness.clone(),
+        let runs_on = match &member.started_on {
+            None => member.harness.clone(),
             Some(started_on) => {
-                let next = match &seat.model {
-                    Some(model) => format!("{} ({model})", seat.harness),
-                    None => seat.harness.clone(),
+                let next = match &member.model {
+                    Some(model) => format!("{} ({model})", member.harness),
+                    None => member.harness.clone(),
                 };
                 format!("{next}, from its next start; its terminal runs {started_on}")
             }
@@ -104,19 +104,19 @@ pub fn board(view: &BoardView) -> String {
         let _ = write!(
             out,
             "  {}  {}  {}  {}{}",
-            seat.name,
+            member.name,
             role,
             runs_on,
-            seat_status(seat),
+            member_status(member),
             holds
         );
-        if seat.unread > 0 {
-            let _ = write!(out, "  {} unread", seat.unread);
+        if member.unread > 0 {
+            let _ = write!(out, "  {} unread", member.unread);
         }
-        if let Some(why) = &seat.held {
+        if let Some(why) = &member.held {
             let _ = write!(out, "  held: {why}");
         }
-        if let Some(note) = &seat.note {
+        if let Some(note) = &member.note {
             let _ = write!(out, "  note: {note}");
         }
         out.push('\n');
@@ -222,10 +222,10 @@ pub fn reply(reply: &BoardReply) -> String {
         } => {
             let mut out = match started.as_slice() {
                 [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),
-                seats => format!("{} is resumed. Started: {}.\n", project.name, seats.join(", ")),
+                members => format!("{} is resumed. Started: {}.\n", project.name, members.join(", ")),
             };
-            for seat in not_started {
-                let _ = writeln!(out, "{} was not started: {}", seat.seat, seat.why);
+            for member in not_started {
+                let _ = writeln!(out, "{} was not started: {}", member.member, member.why);
             }
             out
         }
@@ -236,7 +236,7 @@ pub fn reply(reply: &BoardReply) -> String {
         } => {
             let mut out = match ended.as_slice() {
                 [] => format!("{} is closed. No terminal was running.", project.name),
-                seats => format!("{} is closed. Its terminals are ended: {}.", project.name, seats.join(", ")),
+                members => format!("{} is closed. Its terminals are ended: {}.", project.name, members.join(", ")),
             };
             if !all_ended {
                 out.push_str(" Something one of them started may still be running.");
@@ -248,45 +248,45 @@ pub fn reply(reply: &BoardReply) -> String {
             let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
             out
         }),
-        BoardReply::Seat { seat } => format!("Team member {} ({}) is on the board.\n", seat.name, seat.harness),
-        BoardReply::SeatChanged { seat } => {
-            let on = match &seat.model {
-                Some(model) => format!("{} ({model})", seat.harness),
-                None => seat.harness.clone(),
+        BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
+        BoardReply::MemberChanged { member } => {
+            let on = match &member.model {
+                Some(model) => format!("{} ({model})", member.harness),
+                None => member.harness.clone(),
             };
-            let still = if seat.running {
+            let still = if member.running {
                 " The terminal it has now goes on as it was started."
             } else {
                 ""
             };
-            format!("{} runs on {on} from its next start.{still}\n", seat.name)
+            format!("{} runs on {on} from its next start.{still}\n", member.name)
         }
-        BoardReply::SeatStopped {
-            seat,
+        BoardReply::MemberStopped {
+            member,
             all_ended: true,
         } => format!(
             "{name} is stopped: its terminal is ended, and it is not started again until you \
              run: cf4 team start {name}\n",
-            name = seat.name
+            name = member.name
         ),
-        BoardReply::SeatStopped { seat, .. } => format!(
+        BoardReply::MemberStopped { member, .. } => format!(
             "{name} is stopped, and is not started again until you run: cf4 team start {name}\n\
              Not everything its terminal started is seen to be gone: something could not be \
              ended, or the board could not tell.\n",
-            name = seat.name
+            name = member.name
         ),
-        BoardReply::SeatStarted {
-            seat,
+        BoardReply::MemberStarted {
+            member,
             failed: Some(why),
-        } => format!("{} could not be started: {why}\n", seat.name),
-        BoardReply::SeatStarted { seat, .. } if seat.running => {
-            format!("{} is started.\n", seat.name)
+        } => format!("{} could not be started: {why}\n", member.name),
+        BoardReply::MemberStarted { member, .. } if member.running => {
+            format!("{} is started.\n", member.name)
         }
         // Not up, and not for a start that failed: a worker that holds no task, which has
         // nowhere to be started. Nothing it is written brings its terminal up; a task does.
-        BoardReply::SeatStarted { seat, .. } => format!(
+        BoardReply::MemberStarted { member, .. } => format!(
             "{} is not stopped. It holds no task: its terminal comes up when it is given one.\n",
-            seat.name
+            member.name
         ),
         BoardReply::Board { board: view } => board(view),
         BoardReply::Task { task } => {
@@ -308,7 +308,7 @@ pub fn reply(reply: &BoardReply) -> String {
             more,
             again,
         } => {
-            // A seat is brought one message a turn: what waits is said, so that it ends
+            // A member is brought one message a turn: what waits is said, so that it ends
             // its turn to be brought the next, and does not read on for it.
             let waits = match more {
                 0 => String::new(),
@@ -332,7 +332,7 @@ pub fn reply(reply: &BoardReply) -> String {
                     format!("{}\n---\n{same}{waits}", read.trim_end())
                 }
             };
-            // The seat's place on the board, then the task it holds, before what is new.
+            // The member's place on the board, then the task it holds, before what is new.
             let mut out = String::new();
             for first in [brief, standing].into_iter().flatten() {
                 let _ = write!(out, "{}\n---\n", first.trim_end());
@@ -415,7 +415,7 @@ mod tests {
         };
         assert_eq!(reply(&nothing), "Nothing new.\n");
 
-        // A harness that could not be handed the seat's place at launch reads it first.
+        // A harness that could not be handed the member's place at launch reads it first.
         let first = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Task, "w1", Some("T-1"))],
             brief: Some("You are a worker.\n".to_owned()),
@@ -460,12 +460,12 @@ mod tests {
 
     #[test]
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
-        let seat = |running: bool| SeatView {
+        let member = |running: bool| MemberView {
             stopped: false,
             note: None,
             started_on: None,
             name: "w1".to_owned(),
-            role: SeatRole::Worker,
+            role: MemberRole::Worker,
             harness: "pi".to_owned(),
             model: None,
             args: Vec::new(),
@@ -476,15 +476,15 @@ mod tests {
             held: None,
         };
         // A stop that could not end everything does not say the terminal is ended.
-        let stopped = |all_ended| reply(&BoardReply::SeatStopped { seat: seat(false), all_ended });
+        let stopped = |all_ended| reply(&BoardReply::MemberStopped { member: member(false), all_ended });
         assert!(stopped(true).contains("its terminal is ended"));
         assert!(!stopped(false).contains("its terminal is ended"), "{}", stopped(false));
         assert!(stopped(false).contains("Not everything its terminal started is seen to be gone"));
 
         // A start that failed is not "started".
         let started = |running, failed: Option<&str>| {
-            reply(&BoardReply::SeatStarted {
-                seat: seat(running),
+            reply(&BoardReply::MemberStarted {
+                member: member(running),
                 failed: failed.map(str::to_owned),
             })
         };
@@ -494,8 +494,8 @@ mod tests {
     }
 
     #[test]
-    fn the_board_shows_each_seats_status_what_it_holds_and_why_it_is_held() {
-        let seat = |name: &str, role, held: Option<&str>| SeatView {
+    fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
+        let member = |name: &str, role, held: Option<&str>| MemberView {
             stopped: false,
             note: None,
             started_on: None,
@@ -518,9 +518,9 @@ mod tests {
                 description: None,
                 paused: false,
             },
-            seats: vec![
-                seat("chief", SeatRole::Chief, None),
-                seat("w1", SeatRole::Worker, Some("you have unsent text in its terminal")),
+            members: vec![
+                member("chief", MemberRole::Chief, None),
+                member("w1", MemberRole::Worker, Some("you have unsent text in its terminal")),
             ],
             tasks: vec![TaskView {
                 id: "T-1".to_owned(),

@@ -7,7 +7,7 @@
 //! has trusted.
 
 use crate::{Conversation, Named, 
-    sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, SeatLaunch,
+    sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch,
     StatusSource,
 };
 
@@ -48,8 +48,8 @@ const FLAGS: &[Flag] = &[
     },
 ];
 
-/// The `cf4` commands a seat's agent runs, as Claude Code's allow rules name them.
-const SEAT_COMMANDS: &[&str] = &["inbox", "task *", "ask *", "answer *", "say *", "board"];
+/// The `cf4` commands a member's agent runs, as Claude Code's allow rules name them.
+const MEMBER_COMMANDS: &[&str] = &["inbox", "task *", "ask *", "answer *", "say *", "board"];
 
 pub struct Claude;
 
@@ -82,16 +82,16 @@ impl Harness for Claude {
         crate::any_option(own_args, NAMING)
     }
 
-    fn launch(&self, seat: &SeatLaunch<'_>) -> LaunchSpec {
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         let mut files = Vec::new();
-        // The commands a seat has, one by one: `cf4 *` would also name what is the person's
+        // The commands a member has, one by one: `cf4 *` would also name what is the person's
         // alone, such as stopping the host.
-        let mut allowed: Vec<String> = SEAT_COMMANDS
+        let mut allowed: Vec<String> = MEMBER_COMMANDS
             .iter()
             .map(|command| format!("Bash(cf4 {command})"))
             .collect();
-        if let Some(mcp) = seat.mcp {
+        if let Some(mcp) = member.mcp {
             let env: serde_json::Map<String, serde_json::Value> = mcp
                 .env
                 .iter()
@@ -107,7 +107,7 @@ impl Harness for Claude {
                     "env": env,
                 }),
             );
-            let config = seat.launch_dir.join("mcp.json");
+            let config = member.launch_dir.join("mcp.json");
             args.push("--mcp-config".to_owned());
             args.push(config.to_string_lossy().into_owned());
             files.push(LaunchFile {
@@ -121,33 +121,33 @@ impl Harness for Claude {
         args.push("--allowedTools".to_owned());
         args.push(allowed.join(","));
         args.push("--append-system-prompt".to_owned());
-        args.push(seat.role_brief.to_owned());
+        args.push(member.role_brief.to_owned());
         // What the agent said as its turn ended. Claude Code takes one --settings: where the
-        // seat's own arguments carry theirs, theirs is the one, and the board says what
+        // member's own arguments carry theirs, theirs is the one, and the board says what
         // happened without the agent's words.
-        let own_settings = seat
+        let own_settings = member
             .args
             .iter()
             .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-        let said = (!own_settings).then(|| seat.launch_dir.join("said.txt"));
+        let said = (!own_settings).then(|| member.launch_dir.join("said.txt"));
         if let Some(said) = &said {
             let command = format!(
                 "{} turn-said {}",
-                sh_quoted(&seat.cf4.to_string_lossy()),
+                sh_quoted(&member.cf4.to_string_lossy()),
                 sh_quoted(&said.to_string_lossy())
             );
             let hook = serde_json::json!({ "type": "command", "command": command, "timeout": 5 });
             args.push("--settings".to_owned());
             args.push(serde_json::json!({ "hooks": { "Stop": [{ "hooks": [hook] }] } }).to_string());
         }
-        if let Some(model) = seat.model {
+        if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
         // The conversation: named as it starts, and taken up by that name later. Claude Code
         // ends at once when asked to resume a name it has no conversation for (one that
         // never had a turn; one it was kept from saving): the host then starts a new one.
-        let named = match seat.conversation {
+        let named = match member.conversation {
             Some(Conversation::New { name }) => {
                 args.extend(["--session-id".to_owned(), name.to_owned()]);
                 Named::AsAsked
@@ -158,14 +158,14 @@ impl Harness for Claude {
             }
             None => Named::NotKept,
         };
-        args.extend(seat.args.iter().cloned());
+        args.extend(member.args.iter().cloned());
 
         LaunchSpec {
             conversation: named,
             program: "claude".to_owned(),
             args,
             // Claude Code hands its own environment to the commands the agent runs.
-            env: seat.agent_env.to_vec(),
+            env: member.agent_env.to_vec(),
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
@@ -183,8 +183,8 @@ mod tests {
     use crate::McpServer;
 
     fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
-        let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
-        Claude.launch(&SeatLaunch {
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Claude.launch(&MemberLaunch {
             conversation: None,
             model,
             args: own,
@@ -228,7 +228,7 @@ mod tests {
             name: "cf-board".to_owned(),
             command: "/app/cf4".to_owned(),
             args: vec!["mcp".to_owned()],
-            env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
+            env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
         let spec = launch(Some("haiku"), &["--permission-mode".to_owned(), "plan".to_owned()], Some(&mcp));
         assert_eq!(spec.program, "claude");
@@ -259,7 +259,7 @@ mod tests {
         let server = &config["mcpServers"]["cf-board"];
         assert_eq!(server["command"], "/app/cf4");
         assert_eq!(server["args"][0], "mcp");
-        assert_eq!(server["env"]["CF4_SEAT"], "pass");
+        assert_eq!(server["env"]["CF4_MEMBER"], "pass");
         // The role text is in Claude Code's own instructions: the server does not repeat it.
         assert!(server["env"].get("CF4_BRIEF").is_none());
         assert!(spec.briefed);
@@ -284,6 +284,6 @@ mod tests {
         assert!(spec.files.is_empty());
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         // What must reach the agent's commands rides in Claude Code's own environment.
-        assert_eq!(spec.env, [("CF4_SEAT".to_owned(), "pass".to_owned())]);
+        assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
     }
 }

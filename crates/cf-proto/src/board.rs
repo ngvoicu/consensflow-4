@@ -1,4 +1,4 @@
-//! The board on the wire: projects, seats, tasks, messages, and the calls made on them.
+//! The board on the wire: projects, members, tasks, messages, and the calls made on them.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -13,7 +13,7 @@ pub const BOARD: &str = "board";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
-pub enum SeatRole {
+pub enum MemberRole {
     Chief,
     Worker,
 }
@@ -24,13 +24,13 @@ pub enum SeatRole {
 pub enum TaskState {
     /// Written down, given to nobody.
     Backlog,
-    /// Given to a seat, which has not read it yet.
+    /// Given to a member, which has not read it yet.
     Queued,
-    /// Read by its seat.
+    /// Read by its member.
     Working,
-    /// Its seat asked a question and waits for the answer.
+    /// Its member asked a question and waits for the answer.
     Waiting,
-    /// Its seat reported the result; not accepted yet.
+    /// Its member reported the result; not accepted yet.
     Done,
     /// Accepted and merged.
     Finished,
@@ -58,35 +58,35 @@ pub struct ProjectView {
     /// The name it is shown by.
     pub name: String,
     pub dir: String,
-    /// What the person wrote of it, for themselves. Given to the person only: no seat is
+    /// What the person wrote of it, for themselves. Given to the person only: no member is
     /// told it.
     #[serde(default)]
     pub description: Option<String>,
-    /// Its seats are not started by the board: the host was started since the project was
+    /// Its members are not started by the board: the host was started since the project was
     /// last at work, or the person closed it. One Resume brings them back.
     #[serde(default)]
     pub paused: bool,
 }
 
-/// A seat to be added: who it is and what it runs on.
+/// A member to be added: who it is and what it runs on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct SeatSpec {
+pub struct MemberSpec {
     pub name: String,
-    pub role: SeatRole,
+    pub role: MemberRole,
     pub harness: String,
     pub model: Option<String>,
     /// The person's own arguments for the harness, each as one argument.
     pub args: Vec<String>,
 }
 
-/// A harness this host can run a seat on.
+/// A harness this host can run a member on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HarnessView {
-    /// The short name a seat names it by.
+    /// The short name a member names it by.
     pub id: String,
     /// Whether its program is found where the host looks for programs.
     pub installed: bool,
@@ -95,29 +95,29 @@ pub struct HarnessView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct SeatView {
+pub struct MemberView {
     pub name: String,
-    pub role: SeatRole,
+    pub role: MemberRole,
     pub harness: String,
     pub model: Option<String>,
-    /// The person's own launch arguments for this seat, passed to the harness as they are.
+    /// The person's own launch arguments for this member, passed to the harness as they are.
     pub args: Vec<String>,
     pub pane_id: Option<String>,
-    /// Whether the seat's terminal is running now.
+    /// Whether the member's terminal is running now.
     pub running: bool,
     /// What the harness reports. A running terminal that has reported nothing shows a screen
     /// the harness says nothing about, such as a trust question at startup.
     pub status: Option<Osc7501Record>,
-    /// Messages this seat has not read.
+    /// Messages this member has not read.
     pub unread: u32,
-    /// Why this seat is not getting on, when it is not: a message for it that is held
+    /// Why this member is not getting on, when it is not: a message for it that is held
     /// back, a terminal that could not be started, or a terminal that is gone in the middle
     /// of its task with nothing waiting that would start one.
     pub held: Option<String>,
     /// The person stopped it: its terminal is not started until they start it again.
     pub stopped: bool,
     /// What the terminal that runs now was started on (its harness, and its model when it
-    /// had one), when the seat was changed since: `harness` and `model` are then what its
+    /// had one), when the member was changed since: `harness` and `model` are then what its
     /// next terminal is started on, and `status` is this one's.
     #[serde(default)]
     pub started_on: Option<String>,
@@ -162,7 +162,7 @@ pub struct MessageView {
 #[ts(export)]
 pub struct BoardView {
     pub project: ProjectView,
-    pub seats: Vec<SeatView>,
+    pub members: Vec<MemberView>,
     pub tasks: Vec<TaskView>,
     /// Messages for the person that the person has not read.
     pub unread_for_you: u32,
@@ -173,11 +173,11 @@ pub struct BoardView {
     pub change: u64,
 }
 
-/// A seat that a Resume did not bring back, and why.
+/// A member that a Resume did not bring back, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct NotStarted {
-    pub seat: String,
+    pub member: String,
     pub why: String,
 }
 
@@ -192,18 +192,18 @@ pub enum BoardCall {
     },
     ProjectList,
     /// A project with its staff, all of it or nothing: the folder is added as a project and
-    /// each seat is added to it, and then its Chief's terminal is started. The person's alone.
+    /// each member is added to it, and then its Chief's terminal is started. The person's alone.
     /// Brings a paused project back: its Chief, and each worker that holds unfinished
-    /// work, each in its own conversation. A seat the person stopped stays stopped. The
+    /// work, each in its own conversation. A member the person stopped stays stopped. The
     /// person's alone.
     ProjectResume,
-    /// Ends every terminal of the project, and pauses it. No seat is marked as stopped: one
+    /// Ends every terminal of the project, and pauses it. No member is marked as stopped: one
     /// Resume brings them back. The person's alone.
     ProjectClose,
     ProjectStart {
         dir: String,
         name: Option<String>,
-        seats: Vec<SeatSpec>,
+        members: Vec<MemberSpec>,
     },
     /// Another name for the project to be shown by. Its short name and its folder stay.
     /// The person's alone.
@@ -211,36 +211,36 @@ pub enum BoardCall {
         name: String,
     },
     /// One line the person writes of the project, for themselves; empty takes it away. No
-    /// seat is told it. The person's alone.
+    /// member is told it. The person's alone.
     ProjectDescribe {
         description: String,
     },
-    /// The harnesses this host can run a seat on.
+    /// The harnesses this host can run a member on.
     Harnesses,
-    SeatAdd {
+    MemberAdd {
         name: String,
-        role: SeatRole,
+        role: MemberRole,
         harness: String,
         model: Option<String>,
         args: Vec<String>,
     },
-    /// What a seat runs on from its next start: its harness, its model and the person's own
+    /// What a member runs on from its next start: its harness, its model and the person's own
     /// arguments. A terminal that is running keeps what it was started with. The person's
     /// alone.
-    SeatChange {
+    MemberChange {
         name: String,
         harness: String,
         model: Option<String>,
         args: Vec<String>,
     },
-    /// Ends a seat's terminal and keeps it from being started for a message, until
-    /// `SeatStart`. The person's alone.
-    SeatStop {
+    /// Ends a member's terminal and keeps it from being started for a message, until
+    /// `MemberStart`. The person's alone.
+    MemberStop {
         name: String,
     },
-    /// Lets a stopped seat be started again, and starts its terminal now when it has
+    /// Lets a stopped member be started again, and starts its terminal now when it has
     /// somewhere to work: the Chief always, a worker that holds a task. The person's alone.
-    SeatStart {
+    MemberStart {
         name: String,
     },
     Show,
@@ -255,9 +255,9 @@ pub enum BoardCall {
     },
     TaskAssign {
         task_id: String,
-        seat: String,
+        member: String,
     },
-    /// One task. With none named, the task the calling seat holds.
+    /// One task. With none named, the task the calling member holds.
     TaskShow {
         task_id: Option<String>,
     },
@@ -303,25 +303,25 @@ pub enum BoardReply {
     ProjectDescribed {
         project: ProjectView,
     },
-    /// What a seat runs on was changed. It runs on it from its next start: `seat.running`
+    /// What a member runs on was changed. It runs on it from its next start: `member.running`
     /// says whether a terminal started before is still up.
-    SeatChanged {
-        seat: SeatView,
+    MemberChanged {
+        member: MemberView,
     },
     /// A project was added with its staff. Its Chief's terminal is up unless `chief_failed`
-    /// says why it could not be started; the project and its seats are there either way.
+    /// says why it could not be started; the project and its members are there either way.
     ProjectStarted {
         project: ProjectView,
         chief_failed: Option<String>,
     },
-    /// A project was resumed: the seats whose terminals are up for it, and those that
+    /// A project was resumed: the members whose terminals are up for it, and those that
     /// could not be started, each with why.
     ProjectResumed {
         project: ProjectView,
         started: Vec<String>,
         not_started: Vec<NotStarted>,
     },
-    /// A project was closed: the seats whose terminals were ended, and whether everything
+    /// A project was closed: the members whose terminals were ended, and whether everything
     /// they had started is seen to be gone.
     ProjectClosed {
         project: ProjectView,
@@ -331,19 +331,19 @@ pub enum BoardReply {
     Harnesses {
         harnesses: Vec<HarnessView>,
     },
-    Seat {
-        seat: SeatView,
+    Member {
+        member: MemberView,
     },
-    SeatStopped {
-        seat: SeatView,
+    MemberStopped {
+        member: MemberView,
         /// Whether everything its terminal started is seen to be gone. When not, something
         /// could not be ended, or the board could not tell.
         all_ended: bool,
     },
-    /// The seat is no longer stopped. Its terminal is up when `seat.running`; when it could
+    /// The member is no longer stopped. Its terminal is up when `member.running`; when it could
     /// not be started, `failed` says why, and that is a failure to whoever asked.
-    SeatStarted {
-        seat: SeatView,
+    MemberStarted {
+        member: MemberView,
         failed: Option<String>,
     },
     Board {
@@ -357,20 +357,20 @@ pub enum BoardReply {
     },
     Inbox {
         messages: Vec<MessageView>,
-        /// The seat's place on the board, given with the first read of a pane whose harness
+        /// The member's place on the board, given with the first read of a pane whose harness
         /// could not be handed it at launch.
         #[serde(default)]
         brief: Option<String>,
-        /// The task the seat holds, as it stands, given with the first read of a pane that
+        /// The task the member holds, as it stands, given with the first read of a pane that
         /// was not there when the task was read: a harness started again remembers nothing.
         #[serde(default)]
         standing: Option<String>,
-        /// How many more messages wait for the seat. A seat is brought one at a time, each
+        /// How many more messages wait for the member. A member is brought one at a time, each
         /// in a turn of its own, and is brought the next when its turn ends. Always 0 for
         /// the person, who reads everything at once.
         #[serde(default)]
         more: u32,
-        /// These are the messages the seat was brought earlier in this same turn, given
+        /// These are the messages the member was brought earlier in this same turn, given
         /// again because it asked again: an answer that was lost on its way is not a
         /// message lost. Nothing new is among them.
         #[serde(default)]
