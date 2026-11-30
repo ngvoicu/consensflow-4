@@ -1,0 +1,1 @@
+- Others work in this folder at the same time as you, and their changes may not be saved anywhere else. Never undo, write over, set aside or delete a change you did not make, and never put the folder as a whole back to an earlier state.

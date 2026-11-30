@@ -1500,7 +1500,7 @@ impl BoardRuntime {
                             live.telling.read();
                             (!live.briefed).then(|| {
                                 live.briefed = true;
-                                text::role_brief(seat.role == SeatRole::Chief).to_owned()
+                                text::role_brief(seat.role).to_owned()
                             })
                         }),
                     Caller::Person => None,
@@ -2227,7 +2227,7 @@ impl BoardRuntime {
             cf4: &self.cfg.cf4,
             agent_env: &agent_env,
             mcp: Some(&mcp),
-            role_brief: text::role_brief(seat.role == SeatRole::Chief),
+            role_brief: text::role_brief(seat.role),
         });
         let program = find_program(&self.cfg.env, &spec.program)
             .ok_or_else(|| format!("{} is not installed", spec.program))?;

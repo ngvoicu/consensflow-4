@@ -266,7 +266,7 @@ pub fn run(
                 session_key: env.text("CF4_SESSION_META"),
                 brief: env
                     .text("CF4_BRIEF")
-                    .map(|_| cf_engine::text::role_brief(chief)),
+                    .map(|_| cf_engine::text::role_brief(if chief { cf_proto::SeatRole::Chief } else { cf_proto::SeatRole::Worker })),
             };
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;

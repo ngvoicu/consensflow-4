@@ -1,43 +1,20 @@
 //! The words the board itself writes to an agent. One place, so the command line and the
 //! MCP server say the same thing.
 
-use cf_proto::MessageKind;
+use cf_proto::{MessageKind, SeatRole};
 
 /// The one short line that tells a pane it has something to read. It is the only text the
 /// board ever puts into a terminal or a harness's own door; the message itself is fetched.
 pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 
-/// What a seat's agent is told about its place on the board, once, when it is started. Each
-/// adapter adds it to the harness's own instructions the way that harness allows.
-pub fn role_brief(chief: bool) -> &'static str {
-    if chief {
-        "You are the Chief of this project on a ConsensFlow board. The person works through you. \
-Workers do the work in this project's folder, one task at a time.
-
-- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on. You are brought one message at a time: act on it and end your turn, and you are brought the next.
-- To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
-- To see the team members and the tasks: cf4 board
-- When a worker reports a result, read it, and look at what it did in the project's folder where you need to. Then accept it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\". The work is in the project's folder already: accepting a result changes nothing there.
-- To answer a worker's question: cf4 answer <m-n> \"<answer>\"
-- To ask the person: cf4 ask \"<question>\". To tell the person something: cf4 say you \"<text>\"
-- If you have the board's tools (cf-board: inbox_read, board_show, task_new, task_assign, task_accept, task_rework, answer, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
-- After you give out a task, end your turn. You are told when there is news; do not wait in a loop, and do not do a worker's task yourself unless the person asks you to.
-- Others work in this folder at the same time as you, and their changes may not be saved anywhere else. Never undo, write over, set aside or delete a change you did not make, and never put the folder as a whole back to an earlier state.
-"
-    } else {
-        "You are a worker on a ConsensFlow board. You work in this folder, which is the project's \
-own. Your Chief gives you one task at a time, and does not see what you write in this \
-terminal: the board's commands are how you answer it.
-
-- When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on, not to report. You are brought one message at a time.
-- Do the task here, in the project's own files.
-- Others work in this folder at the same time as you, and their changes may not be saved anywhere else. Never undo, write over, set aside or delete a change you did not make, and never put the folder as a whole back to an earlier state.
-- When the work is done: cf4 task finish \"<the result in one line>\"
-- If you are blocked: cf4 ask \"<your question>\"
-- To read your task again: cf4 task show
-- If you have the board's tools (cf-board: inbox_read, task_show, task_finish, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
-- Then end your turn. You are told when there is news.
-"
+/// What a team member's agent is told about its place on the board, once, when it is
+/// started: one file for each role, in `roles/`, as ConsensFlow 3 keeps them, and the rule
+/// for the one folder everybody works in after it. Each adapter adds it to the harness's
+/// own instructions the way that harness allows.
+pub fn role_brief(role: SeatRole) -> &'static str {
+    match role {
+        SeatRole::Chief => concat!(include_str!("../roles/chief.md"), include_str!("../roles/one-folder.md")),
+        SeatRole::Worker => concat!(include_str!("../roles/worker.md"), include_str!("../roles/one-folder.md")),
     }
 }
 
