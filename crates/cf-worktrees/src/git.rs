@@ -667,6 +667,26 @@ pub fn rev_parse_ref(dir: &Path, reference: &str) -> Result<String, WorktreeErro
     run_git_text(dir, &["rev-parse", "--verify", reference])
 }
 
+/// The branch a checkout has checked out, by its own name; `None` when it has none (its
+/// `HEAD` is at a commit); an error when git could not say. Three answers: "no branch is
+/// checked out there" is said only of the second.
+pub fn branch_checked_out(dir: &Path) -> Result<Option<String>, WorktreeError> {
+    let args = ["symbolic-ref", "--quiet", "HEAD"];
+    let out = git(dir, &args)?;
+    match out.code {
+        Some(0) => {
+            let full = as_written(&out.stdout);
+            Ok(Some(full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned)))
+        }
+        // With `--quiet`, 1 is git's word for "HEAD is no symbolic ref".
+        Some(1) => Ok(None),
+        _ => Err(WorktreeError::Git {
+            cmd: format!("git {}", args.join(" ")),
+            stderr: said(&out.stderr),
+        }),
+    }
+}
+
 /// The branch `dir` has checked out, by its own name. Git is asked for the full name: its
 /// short one is for reading, and with a tag of the same name it shortens the branch `v2` to
 /// `heads/v2`, which is no branch's name and no setting's.

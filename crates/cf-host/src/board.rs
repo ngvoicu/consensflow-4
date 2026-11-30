@@ -2083,7 +2083,13 @@ impl BoardRuntime {
                 let _ = self.board.ledger().seat_processes_kept(seat_id);
             }
         }
-        let finished = if gone { self.board.copy_removed(task.id)? } else { finished };
+        // The board's line for a copy that is gone is taken off. Where that fails, the task
+        // is finished all the same, and the line goes with `cf4 copy remove`.
+        let finished = if gone {
+            self.board.copy_removed(task.id).unwrap_or(finished)
+        } else {
+            finished
+        };
         // The seat holds the task no longer: a start that failed for it is not held against
         // the seat, which has nothing to be started for now.
         if let Some(seat_id) = task.assignee {
