@@ -387,7 +387,8 @@ pub fn below_the_top(dir: &Path) -> Result<Option<String>, WorktreeError> {
     if run_git_text(dir, &["rev-parse", "--show-prefix"])?.trim().is_empty() {
         return Ok(None);
     }
-    Ok(Some(run_git_text(dir, &["rev-parse", "--show-toplevel"])?.trim().to_owned()))
+    // As git wrote it: a folder's name may end in a space or a line end of its own.
+    run_git_text(dir, &["rev-parse", "--show-toplevel"]).map(Some)
 }
 
 /// The paths under `names` (files, or folders with what is under them) that differ between
@@ -650,8 +651,13 @@ pub fn new_file_patch(dir: &Path, rel_path: &str) -> Result<String, WorktreeErro
 /// any kind, and is that name: trimmed, the branch `release` and one named `release` with
 /// a no-break space after it were one, and a look at the first was accepted into the
 /// second (T-69).
+///
+/// One line end, and no more: a folder whose own name ends in one comes back from git with
+/// two, and the first of them is the name's (T-71). Git ends what it writes with a line
+/// feed alone; a carriage return before it is the name's too.
 fn as_written(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).trim_end_matches(['\n', '\r']).to_owned()
+    let text = String::from_utf8_lossy(bytes);
+    text.strip_suffix('\n').unwrap_or(&text).to_owned()
 }
 
 pub fn run_git_text(dir: &Path, args: &[&str]) -> Result<String, WorktreeError> {
