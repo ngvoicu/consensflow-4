@@ -40,7 +40,7 @@ In all 58 files, 544 lines added and 15,971 removed. The Rust suite at the remov
 
 ## Not done, and not claimed
 
-- **What a seat's earlier terminal left** is ended again, in the commit after the removal: the rule that had been looked at five times, with the project's folder where a seat's own copy was (`come-back.md`). What that changes: a Chief's leftovers are ended too; a stranger in the folder is no longer listed; and a server a seat started in the project's folder is ended with every job it runs there, whoever asked. With the project's folder in that place the rule is being looked at by another member (T-79).
+- **What a team member's earlier terminal left** is ended at its next start only if the board wrote it down while that terminal lived, and the host program only lists it until the owner says how far the ending may go (`come-back.md`). The rule that leaned on the copies inferred at a start whose a process was; in one folder that failed a look (T-79), and nothing is inferred now.
 - **A worker's harness may ask whether the project's folder is trusted,** as the Chief's always could: the board passes no trust argument for the person's own folder. The demo scripts pass them for both seats, for their scratch folder.
 - **Two workers at work at once share one folder** and can write over each other, as in ConsensFlow 3.
 - **The rule for a shared folder is not tried with a real agent** asked to tidy up: whether those words stop what ConsensFlow 3's sentence names (`git stash`, `git checkout`, `git reset --hard`, `git clean`) is not known.

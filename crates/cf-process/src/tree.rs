@@ -482,6 +482,24 @@ pub fn command_of(_pid: u32) -> Option<String> {
     None
 }
 
+/// The name of the program a process runs: the last part of its executable's path, as the
+/// system gives that path whole (a path may hold spaces). Shown and never gone by.
+#[cfg(unix)]
+pub fn program_of(pid: u32) -> Option<String> {
+    let done = Program::new("ps")
+        .args(["-o", "comm=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let path = String::from_utf8_lossy(&done.stdout).trim().to_owned();
+    let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(not(unix))]
+pub fn program_of(_pid: u32) -> Option<String> {
+    None
+}
+
 /// The processes whose working folder is `dir` or inside it, this program left out. `None`
 /// when that cannot be told. This asks nothing about who started them: it is for whoever is
 /// about to remove the folder, as a look of its own beside everything known about trees.
