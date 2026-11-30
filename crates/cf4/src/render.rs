@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use cf_engine::text::guidance;
 use cf_proto::board::PERSON;
 use cf_proto::{
-    AcceptOutcome, BoardReply, BoardView, MessageKind, MessageView, ProgramState, RemoveOutcome,
-    SeatRole, SeatView, TaskState, TaskView,
+    BoardReply, BoardView, MessageKind, MessageView, ProgramState, SeatRole, SeatView, TaskState,
+    TaskView,
 };
 
 fn state_word(state: TaskState) -> &'static str {
@@ -163,87 +163,6 @@ fn message(message: &MessageView) -> String {
     out
 }
 
-/// The task's branch, when it was still there after its copy had gone and is deleted now.
-fn branch_deleted_words(branch: Option<&str>) -> String {
-    branch.map_or_else(String::new, |branch| {
-        format!(" Its branch {branch}, which holds nothing the project lacks, is deleted.")
-    })
-}
-
-/// The task's branch, when it is still there after its copy went, and why.
-fn branch_left_words(branch_left: Option<&str>) -> String {
-    branch_left.map_or_else(String::new, |why| format!(" Its branch is left: {why}."))
-}
-
-fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView) -> String {
-    match outcome {
-        AcceptOutcome::Merged {
-            merged_commit,
-            nothing_landed,
-            ..
-        } => {
-            let short: String = merged_commit.chars().take(10).collect();
-            // Said as what happened: with nothing to land, no merge was made.
-            let mut out = if *nothing_landed {
-                format!(
-                    "{} is accepted. Its work changes nothing in the project, so no commit was made in the project (it is at {short}).",
-                    task.id
-                )
-            } else {
-                format!("{} is merged into the project ({short}).", task.id)
-            };
-            match copy {
-                Some(RemoveOutcome::Kept {
-                    explanation,
-                    blocking_paths,
-                    ..
-                }) => {
-                    let _ = write!(out, " Its copy was kept: {explanation}");
-                    if !blocking_paths.is_empty() {
-                        let _ = write!(out, " ({})", blocking_paths.join(", "));
-                    }
-                }
-                Some(RemoveOutcome::Removed { branch_left }) => {
-                    out.push_str(" Its copy is removed.");
-                    out.push_str(&branch_left_words(branch_left.as_deref()));
-                }
-                Some(RemoveOutcome::NotThere {
-                    branch_deleted,
-                    branch_left,
-                }) => {
-                    out.push_str(" Its copy was no longer there.");
-                    out.push_str(&branch_deleted_words(branch_deleted.as_deref()));
-                    out.push_str(&branch_left_words(branch_left.as_deref()));
-                }
-                None => out.push_str(" Its copy is removed."),
-            }
-            out.push('\n');
-            out
-        }
-        AcceptOutcome::Conflict {
-            conflicting_paths, ..
-        } => format!(
-            "{id} was not merged: it conflicts with the project in {paths}. Nothing in the \
-             project was changed. \
-             Send it back with: cf4 task rework {id} \"<what to change>\"\n",
-            id = task.id,
-            paths = conflicting_paths.join(", ")
-        ),
-        AcceptOutcome::BlockedByMainFiles { message, .. }
-        | AcceptOutcome::CarriedPathsCommitted { message, .. } => {
-            format!(
-                "{} was not merged: {message}. Nothing in the project was changed.\n",
-                task.id
-            )
-        }
-        AcceptOutcome::HeadMoved { .. } => format!(
-            "{} was not merged: the project changed while it was being merged. Nothing in the \
-             project was changed; try again.\n",
-            task.id
-        ),
-    }
-}
-
 /// A terminal's screen as text: everything the pane's program wrote is replayed into a
 /// terminal of the pane's size, and what is on it at the end is read off.
 pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
@@ -256,9 +175,6 @@ pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
     shown.push('\n');
     shown
 }
-
-/// How much of a work's name is written out: enough to name it, short enough to copy.
-const SHOWN_NAME_SHORT: usize = 12;
 
 pub fn reply(reply: &BoardReply) -> String {
     match reply {
@@ -359,44 +275,6 @@ pub fn reply(reply: &BoardReply) -> String {
              ended, or the board could not tell.\n",
             name = seat.name
         ),
-        BoardReply::CopyRemoved { outcome, task } => match outcome {
-            RemoveOutcome::Removed { branch_left } => format!(
-                "{}'s copy is removed.{}\n",
-                task.id,
-                branch_left_words(branch_left.as_deref())
-            ),
-            RemoveOutcome::NotThere {
-                branch_deleted,
-                branch_left,
-            } => format!(
-                "{}'s copy is no longer there: nothing is at its folder and git has no \
-                 checkout at it. The board no longer lists it.{}{}\n",
-                task.id,
-                branch_deleted_words(branch_deleted.as_deref()),
-                branch_left_words(branch_left.as_deref())
-            ),
-            RemoveOutcome::Kept {
-                explanation,
-                blocking_paths,
-                anyway_removes,
-            } => {
-                let mut out = format!("{}'s copy is kept: {explanation}", task.id);
-                if !blocking_paths.is_empty() {
-                    let _ = write!(out, " ({})", blocking_paths.join(", "));
-                }
-                out.push_str(".\n");
-                // Said only where the person's word would remove it: never for a program
-                // working in it, and never in answer to that word itself.
-                if *anyway_removes {
-                    let _ = writeln!(
-                        out,
-                        "To remove it all the same, with what it holds: cf4 copy remove {} --anyway",
-                        task.id
-                    );
-                }
-                out
-            }
-        },
         BoardReply::SeatStarted {
             seat,
             failed: Some(why),
@@ -419,9 +297,6 @@ pub fn reply(reply: &BoardReply) -> String {
             }
             if let Some(result) = &task.result {
                 let _ = writeln!(out, "Result: {result}");
-            }
-            if let Some(copy) = &task.copy {
-                let _ = writeln!(out, "Copy: {} (branch {})", copy.path, copy.branch);
             }
             out
         }
@@ -464,61 +339,12 @@ pub fn reply(reply: &BoardReply) -> String {
             }
             out + &read
         }
-        BoardReply::Diff { diff, shown } => {
-            let mut out = if diff.withheld {
-                // Not drawn, which is another thing than nothing being changed.
-                format!("{}'s changes are not shown.\n", diff.task_id)
-            } else if diff.files.is_empty() {
-                // What is known is what an accept would do, and that is said. Not that the
-                // copy holds no change: a lent file may have changed there (a note says
-                // so), and a change the project already has, or that its own merge
-                // settings do not take, changes nothing either.
-                format!("{} would change nothing in the project.\n", diff.task_id)
-            } else {
-                let mut out = format!("{} changed {} file(s):\n", diff.task_id, diff.files.len());
-                for file in &diff.files {
-                    let _ = writeln!(out, "  {:?}  {}", file.kind, file.path);
-                }
-                out
-            };
-            // What the patch does not show, said before it.
-            for note in &diff.notes {
-                let _ = writeln!(out, "Note: {note}");
-            }
-            if !diff.files.is_empty() {
-                let _ = write!(out, "\n{}", diff.patch);
-            }
-            // The work as it was shown here has a name: accepted by it, it is what is
-            // merged, whatever is written into the copy afterwards. It stands last, where
-            // whoever read the changes has it at hand.
-            let name: String = shown.chars().take(SHOWN_NAME_SHORT).collect();
-            if !diff.conflicts.is_empty() {
-                // It cannot be merged as it is: no command to merge it is offered.
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                let _ = writeln!(
-                    out,
-                    "\nIt cannot be merged as it is. Send it back with: cf4 task rework {} \"<what to change>\"",
-                    diff.task_id
-                );
-            } else if !name.is_empty() {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-                let _ = writeln!(
-                    out,
-                    "\nTo merge it as it is shown here, and nothing written after: cf4 task accept {} --shown {name}",
-                    diff.task_id
-                );
-            }
-            out
-        }
-        BoardReply::Accept {
-            outcome,
-            copy,
-            task,
-        } => accept(outcome, copy.as_ref(), task),
+        // The work is in the project's folder, where its worker did it: accepting its
+        // result changes nothing there, and that is said.
+        BoardReply::Accept { task } => format!(
+            "{} is accepted: it is finished. Nothing in the project's folder was changed by accepting it.\n",
+            task.id
+        ),
     }
 }
 
@@ -569,8 +395,8 @@ mod tests {
             more: 0,
             again: false,
         });
-        assert!(result.contains("cf4 task diff T-1"), "{result}");
-        assert!(result.contains("cf4 task accept T-1"), "{result}");
+        assert!(result.contains("cf4 task accept T-1") && result.contains("cf4 task rework T-1"), "{result}");
+        assert!(!result.contains("task diff"), "{result}");
 
         let question = reply(&BoardReply::Inbox {
             messages: vec![note(MessageKind::Question, PERSON, None)],
@@ -665,44 +491,6 @@ mod tests {
         assert_eq!(started(true, None), "w1 is started.\n");
         assert_eq!(started(false, Some("no such folder")), "w1 could not be started: no such folder\n");
         assert!(started(false, None).contains("It holds no task: its terminal comes up when it is given one"));
-
-        // A copy: removed, with its branch left; not there; kept, with the way on only where
-        // the person's word would remove it.
-        let task = TaskView {
-            id: "T-1".to_owned(),
-            title: "Say hi".to_owned(),
-            brief: String::new(),
-            state: TaskState::Finished,
-            assignee: None,
-            result: None,
-            copy: None,
-        };
-        let removal = |outcome| reply(&BoardReply::CopyRemoved { outcome, task: task.clone() });
-        assert_eq!(removal(RemoveOutcome::Removed { branch_left: None }), "T-1's copy is removed.\n");
-        assert_eq!(
-            removal(RemoveOutcome::Removed {
-                branch_left: Some("cf4/T-1 holds commits".to_owned())
-            }),
-            "T-1's copy is removed. Its branch is left: cf4/T-1 holds commits.\n"
-        );
-        let gone = removal(RemoveOutcome::NotThere {
-            branch_deleted: Some("cf4/T-1".to_owned()),
-            branch_left: None,
-        });
-        assert!(gone.contains("no longer there") && !gone.contains("is removed"), "{gone}");
-        // What was done is said: the branch that was still there is deleted.
-        assert!(!gone.to_lowercase().contains("nothing was removed"), "{gone}");
-        assert!(gone.contains("Its branch cf4/T-1, which holds nothing the project lacks, is deleted."), "{gone}");
-        let kept = |anyway_removes| {
-            removal(RemoveOutcome::Kept {
-                explanation: "it holds a file".to_owned(),
-                blocking_paths: vec!["a.tmp".to_owned()],
-                anyway_removes,
-            })
-        };
-        assert!(kept(true).contains("cf4 copy remove T-1 --anyway"));
-        assert!(!kept(false).contains("--anyway"), "{}", kept(false));
-        assert!(kept(false).contains("T-1's copy is kept: it holds a file (a.tmp)."));
     }
 
     #[test]
@@ -741,7 +529,6 @@ mod tests {
                 state: TaskState::Queued,
                 assignee: Some("w1".to_owned()),
                 result: None,
-                copy: None,
             }],
             unread_for_you: 2,
             change: 0,

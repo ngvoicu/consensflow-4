@@ -1,8 +1,6 @@
 //! The words the board itself writes to an agent. One place, so the command line and the
 //! MCP server say the same thing.
 
-use std::fmt::Write as _;
-
 use cf_proto::MessageKind;
 
 /// The one short line that tells a pane it has something to read. It is the only text the
@@ -14,24 +12,26 @@ pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 pub fn role_brief(chief: bool) -> &'static str {
     if chief {
         "You are the Chief of this project on a ConsensFlow board. The person works through you. \
-Workers do the work, each in its own copy of the project, one task at a time.
+Workers do the work in this project's folder, one task at a time.
 
 - When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on. You are brought one message at a time: act on it and end your turn, and you are brought the next.
 - To have work done: cf4 task new \"<title>\" --brief \"<what to do, complete enough to be done alone>\" --to <worker>
 - To see the seats and the tasks: cf4 board
-- When a worker reports a result, look at it with: cf4 task diff <T-n>. Then merge it with the command its diff ends with (cf4 task accept <T-n> --shown <name>), or send it back with: cf4 task rework <T-n> \"<what to change>\". Accept merges what you were shown and nothing written after: look first, and look again if you are told the work changed since.
+- When a worker reports a result, read it, and look at what it did in the project's folder where you need to. Then accept it with: cf4 task accept <T-n>, or send it back with: cf4 task rework <T-n> \"<what to change>\". The work is in the project's folder already: accepting a result changes nothing there.
 - To answer a worker's question: cf4 answer <m-n> \"<answer>\"
 - To ask the person: cf4 ask \"<question>\". To tell the person something: cf4 say you \"<text>\"
-- If you have the board's tools (cf-board: inbox_read, board_show, task_new, task_assign, task_diff, task_accept, task_rework, answer, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
+- If you have the board's tools (cf-board: inbox_read, board_show, task_new, task_assign, task_accept, task_rework, answer, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
 - After you give out a task, end your turn. You are told when there is news; do not wait in a loop, and do not do a worker's task yourself unless the person asks you to.
+- Others work in this folder at the same time as you, and their changes may not be saved anywhere else. Never undo, write over, set aside or delete a change you did not make, and never put the folder as a whole back to an earlier state.
 "
     } else {
-        "You are a worker on a ConsensFlow board. You work in this folder, which is your own copy \
-of the project. Your Chief gives you one task at a time, and does not see what you write in \
-this terminal: the board's commands are how you answer it.
+        "You are a worker on a ConsensFlow board. You work in this folder, which is the project's \
+own. Your Chief gives you one task at a time, and does not see what you write in this \
+terminal: the board's commands are how you answer it.
 
 - When you are told there is something to read, run: cf4 inbox. What you read there is for you to act on, not to report. You are brought one message at a time.
-- Do the task here. Whether you commit or not, your changes are taken from this folder when the task is accepted.
+- Do the task here, in the project's own files.
+- Others work in this folder at the same time as you, and their changes may not be saved anywhere else. Never undo, write over, set aside or delete a change you did not make, and never put the folder as a whole back to an earlier state.
 - When the work is done: cf4 task finish \"<the result in one line>\"
 - If you are blocked: cf4 ask \"<your question>\"
 - To read your task again: cf4 task show
@@ -127,7 +127,6 @@ pub struct TroubleWith<'a> {
 pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
     use crate::board::Trouble;
     let TroubleWith { task, worker, .. } = *with;
-    let changes = format!("What it changed so far: cf4 task diff {task}.");
     match trouble {
         Trouble::Silent { said_then, said_after, first_line } => {
             let head = format!(
@@ -135,7 +134,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                  asking a question, after one reminder."
             );
             let tail = format!(
-                "{task} is still open: only its worker's own report marks it done. {changes} \
+                "{task} is still open: only its worker's own report marks it done. \
                  Write to it with: cf4 say {worker} \"<what to do>\"."
             );
             // The same words twice are said once.
@@ -197,7 +196,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 ),
                 Unread::Later => format!(
                     "Worker {worker}, in the middle of {task}, has not read what was last \
-                     written to it: {why}. {changes}"
+                     written to it: {why}."
                 ),
             };
             let gave_up_how = if stopped {
@@ -222,11 +221,6 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                  you want of them>\"."
                     .to_owned()
             };
-            // A task its worker has not read yet has nothing changed in it to look at.
-            let changes = match with.unread {
-                Unread::Given => String::new(),
-                Unread::SentBack | Unread::Later => format!("{changes} "),
-            };
             // A task that was reported and sent back has a result already: what is missing
             // is one since.
             let reported = if with.reported_before {
@@ -235,7 +229,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 "nothing was reported for it"
             };
             let tail = format!(
-                "{task} is still open: {reported}. {changes}{look} Once the error is over, a \
+                "{task} is still open: {reported}. {look} Once the error is over, a \
                  line to it starts a turn: cf4 say {worker} \"<what to do>\"."
             );
             match said {
@@ -258,7 +252,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             };
             format!(
                 "Worker {worker}'s terminal ended while {task} was under way, and nothing \
-                 waits that would start it. {changes} {next}"
+                 waits that would start it. {next}"
             )
         }
     }
@@ -295,75 +289,6 @@ fn what_would_help(seat: &str, gave_up: crate::delivery::GaveUp, for_the_person:
             format!("Only the person can start it: {ask_the_person}.")
         }
     }
-}
-
-/// What whoever asked for a task to be accepted is told when its merge is found made and
-/// the board had not written it down: they were never answered. `copy` is where its copy
-/// was kept, since nobody looked at what its terminal left; `None` when the copy had been
-/// removed already.
-pub fn merged_unwritten_body(
-    task: &str,
-    commit: &str,
-    branch: &str,
-    copy: &CopyFound<'_>,
-    for_the_person: bool,
-) -> String {
-    let short: String = commit.chars().take(10).collect();
-    // Said as what was found, which is all that is known: its work is in that branch. (A
-    // task with nothing of its own to merge is found there too, and no merge was made.)
-    let mut out = format!(
-        "{task}'s work is in the project ({short}, in {branch}). It was being accepted when \
-         the board stopped hearing of it, and the board had not written that down, so you \
-         were not answered. {task} is finished now."
-    );
-    match copy {
-        CopyFound::Kept(copy) => {
-            let _ = write!(out, " Its copy was kept at {copy}: nothing there was looked at since.");
-            if for_the_person {
-                let _ = write!(out, " Remove it when you have looked: cf4 copy remove {task}");
-            } else {
-                out.push_str(" Removing it is the person's to ask.");
-            }
-        }
-        // Its removal was under way when it stopped: the folder went, and git has not let
-        // go of everything it kept for the copy. Said as that, not as a copy that is there.
-        CopyFound::KeptWithNoFolder(copy) => {
-            let _ = write!(
-                out,
-                " Its copy's folder ({copy}) is gone, and git still keeps something for the copy."
-            );
-            if for_the_person {
-                let _ = write!(out, " What, and how to let it go: cf4 copy remove {task}");
-            } else {
-                out.push_str(" Letting it go is the person's to ask.");
-            }
-        }
-        // The copy had gone before the board stopped hearing of the accept.
-        CopyFound::Gone => out.push_str(" Its copy is removed."),
-    }
-    out
-}
-
-/// What was found of a task's copy when its merge was found made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CopyFound<'a> {
-    /// Its folder is there, and is kept.
-    Kept(&'a str),
-    /// Its folder is not there, and git still keeps something for it.
-    KeptWithNoFolder(&'a str),
-    /// Nothing is left of it, and the board lists none.
-    Gone,
-}
-
-/// What whoever asked for a task to be accepted is told when nothing more was heard of the
-/// merge and the project cannot be read to look for it.
-pub fn merge_not_looked_for_body(task: &str, branch: &str, why: &str) -> String {
-    format!(
-        "{task} was being merged when nothing more was heard of it, and whether the merge \
-         was made could not be read from the project: {why}. {task} is left as it was. \
-         Accept it again when the project can be read: if its work is in {branch} already, \
-         that is only written down."
-    )
 }
 
 /// What whoever was told a seat was not reached is told when it reads after all: what was
@@ -521,13 +446,13 @@ of you now. To tell the person something, run: cf4 say you \"<text>\".";
 pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str) -> Option<String> {
     match (kind, task) {
         (MessageKind::Task, Some(task)) => Some(format!(
-            "This is yours to do now: reading it is not the work. Work in this folder; it is \
-             your own copy of the project. When the work is done, run: cf4 task finish \"<the \
+            "This is yours to do now: reading it is not the work. Work in this folder, the \
+             project's own. When the work is done, run: cf4 task finish \"<the \
              result in one line>\". If you are blocked, run: cf4 ask \"<your question>\". ({task})"
         )),
         (MessageKind::Result, Some(task)) => Some(format!(
-            "See the changes with: cf4 task diff {task}. Then run: cf4 task accept {task}, or \
-             cf4 task rework {task} \"<what to change>\"."
+            "Accept it with: cf4 task accept {task}, or send it back with: cf4 task rework \
+             {task} \"<what to change>\"."
         )),
         (MessageKind::Question, _) => {
             Some(format!("Answer with: cf4 answer {message} \"<your answer>\"."))

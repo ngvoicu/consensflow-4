@@ -26,7 +26,6 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
   state,
   assignee,
   result: null,
-  copy: null,
 });
 
 const board = (seats: SeatView[], tasks: TaskView[]): BoardView => ({

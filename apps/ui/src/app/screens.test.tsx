@@ -13,7 +13,6 @@ import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
-import { ChangesOf, lineKind } from "./Changes";
 import { Messages, StackDialog } from "./Dialogs";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, SeatFields } from "./ProjectDialogs";
 import { ProjectMenu } from "./ProjectMenu";
@@ -44,10 +43,8 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   state,
   assignee,
   result: null,
-  copy: null,
   ...over,
 });
-const copyOf = (n: number) => ({ taskId: `T-${n}`, path: `/home/copies/p/T-${n}`, branch: `cf4/T-${n}`, baseCommit: "abc", carriedPaths: [], uncopiedMainChanges: [], gitName: `T-${n}` });
 const board = (seats: SeatView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, seats, tasks, unreadForYou, change: 1 });
 
 const nothing = () => undefined;
@@ -86,7 +83,7 @@ describe("the board", () => {
   });
 
   it("puts a task nobody holds on the Chief's row, and each worker's tasks in its own row's columns", () => {
-    const tasks = [task(1, "backlog", null), task(2, "working", "w1", { copy: copyOf(2) }), task(3, "done", "w1", { result: "3 tests added", copy: copyOf(3) })];
+    const tasks = [task(1, "backlog", null), task(2, "working", "w1"), task(3, "done", "w1", { result: "3 tests added" })];
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), seat("w1")], tasks)} actions={actions()} />);
     const chiefRow = page.querySelector("tr[data-role='chief']");
     expect(text(chiefRow?.querySelector(".row-name"))).toBe("Chief of Staff");
@@ -94,16 +91,11 @@ describe("the board", () => {
     const row = page.querySelector("tr[data-seat='w1']");
     expect(text(row?.querySelector("td[data-state='working'] .card-number"))).toBe("T-2");
     expect(row?.querySelector("td[data-state='working'] .card")?.getAttribute("data-state")).toBe("working");
-    expect(text(row?.querySelector("td[data-state='working'] .card-route"))).toBe("cf4/T-2");
+    // A task somebody holds says no more of where: its worker works in the project's folder.
+    expect(row?.querySelector("td[data-state='working'] .card-route")).toBeNull();
     // The result is on the card when the task is done.
     expect(text(row?.querySelector("td[data-state='done'] .card-result"))).toBe("3 tests added");
     expect(row?.querySelectorAll("td[data-state='backlog'] .card")).toHaveLength(0);
-  });
-
-  it("says on a finished task's card that its copy is kept, and nothing when it is not", () => {
-    const tasks = [task(1, "finished", "w1", { copy: copyOf(1) }), task(2, "finished", "w1")];
-    const page = drawn(<BoardPage bridge={bridge} board={board([seat("w1")], tasks)} actions={actions()} />);
-    expect(texts(page, "td[data-state='finished'] .card-result")).toEqual(["Its copy is kept"]);
   });
 
   it("makes one stack of a crowded cell, with how many", () => {
@@ -247,20 +239,22 @@ describe("a task's drawer", () => {
   const drawer = (one: TaskView, seats: SeatView[] = [chief(), seat("w1"), seat("w2")]) => drawn(<TaskDrawer bridge={bridge} board={board(seats, [one])} task={one} onClose={nothing} onChanged={nothing} />);
 
   it("says how the task stands and who holds it", () => {
-    const page = drawer(task(3, "working", "w1", { copy: copyOf(3) }));
+    const page = drawer(task(3, "working", "w1"));
     expect(text(page.querySelector(".drawer-title"))).toBe("T-3task 3");
-    expect(text(page.querySelector(".drawer-meta"))).toBe("Working · held by @w1 (Codex) · cf4/T-3");
+    expect(text(page.querySelector(".drawer-meta"))).toBe("Working · held by @w1 (Codex)");
     expect(page.querySelector(".drawer")?.getAttribute("data-state")).toBe("working");
     expect(texts(page, ".drawer-top button")).toEqual(["Close"]);
   });
 
-  it("offers a done task to be accepted or sent back, with its changes open", () => {
-    const page = drawer(task(3, "done", "w1", { result: "done it", copy: copyOf(3) }));
-    expect(texts(page, ".drawer-top .primary-button")).toEqual(["Accept: merge it into the project"]);
+  it("offers a done task's result to be accepted, or the task to be sent back", () => {
+    const page = drawer(task(3, "done", "w1", { result: "done it" }));
+    expect(texts(page, ".drawer-top .primary-button")).toEqual(["Accept its result"]);
+    // The work is in the project's folder already: the board shows no changes of its own.
+    expect(text(page.querySelector(".drawer-top .drawer-hint"))).toContain("changes nothing there");
+    expect(page.querySelector("[data-section='changes']")).toBeNull();
     expect(texts(page, "[data-section='rework'] button")).toEqual(["Send it back"]);
     expect(page.querySelector("[data-section='rework'] button")?.hasAttribute("disabled")).toBe(true);
     expect(text(page.querySelector("[data-section='result'] .drawer-text"))).toBe("done it");
-    expect(page.querySelector("details[data-section='changes']")?.hasAttribute("open")).toBe(true);
   });
 
   it("offers a task nobody holds to be given to a worker, and never to the Chief", () => {
@@ -270,72 +264,24 @@ describe("a task's drawer", () => {
     expect(text(page.querySelector(".drawer-meta"))).toBe("Backlog · held by nobody yet");
   });
 
-  it("offers the careful removal of a kept copy first, and the other only after the board named what it holds", () => {
-    const page = drawer(task(2, "finished", "w1", { copy: copyOf(2) }));
-    expect(texts(page, "[data-section='kept'] button")).toEqual(["Remove it if nothing would be lost"]);
-    expect(text(page.querySelector(".drawer-path"))).toBe("/home/copies/p/T-2");
-  });
-
-  it("offers nothing to do with a task under way or finished with no copy", () => {
+  it("offers nothing to do with a task under way or finished", () => {
     expect(texts(drawer(task(2, "working", "w1")), ".drawer button")).toEqual(["Close"]);
     expect(texts(drawer(task(2, "finished", "w1")), ".drawer button")).toEqual(["Close"]);
   });
 });
 
-describe("what a task changed", () => {
-  it("knows a patch's lines by the sign git puts before them", () => {
-    expect(["diff --git a/x b/x", "index 1..2 100644", "--- a/x", "+++ b/x", "@@ -1 +1 @@", "+new", "-old", " same", ""].map(lineKind)).toEqual(["file", "file", "file", "file", "place", "added", "removed", "same", "same"]);
-  });
-
-  it("lists the files, then the patch line by line", () => {
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: [], conflicts: [], withheld: false }} />);
-    expect(texts(page, ".changed-files li")).toEqual(["addeda.txt"]);
-    // The task and how many, whatever the picture is of: no branch, and no word of what an
-    // accept would do (the picture of work that conflicts is not that).
-    expect(page.querySelector(".changed-files")?.getAttribute("aria-label")).toBe("T-1: 1 file");
-    const conflicting = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "a.txt", kind: "modified" }, { path: "b.txt", kind: "added" }], patch: "+++ b/a.txt\n+hi", notes: ["It conflicts with the project in a.txt."], conflicts: ["a.txt"], withheld: false }} />);
-    expect(conflicting.querySelector(".changed-files")?.getAttribute("aria-label")).toBe("T-1: 2 files");
-    expect([...page.querySelectorAll(".patch-line")].map((line) => line.getAttribute("data-line"))).toEqual(["file", "added"]);
-  });
-
-  it("says first what the patch does not show", () => {
-    const note = "A git repository of its own is inside the copy: vendor. Git would record only a link to it, and none of its files: an accept refuses it.";
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [{ path: "vendor", kind: "added" }], patch: "+Subproject commit 0123", notes: [note], conflicts: [], withheld: false }} />);
-    expect(texts(page, ".changes-note")).toEqual([note]);
-    expect(page.body.firstElementChild?.className).toBe("changes-note");
-    // And when nothing else is changed.
-    const bare = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: [], withheld: false }} />);
-    expect(texts(bare, ".changes-note")).toEqual([note]);
-    // Which is not "nothing is changed": something was just said of the copy.
-    expect(texts(bare, ".drawer-hint")).toEqual(["Its work would change nothing in the project."]);
-  });
-
+describe("what the board says of a seat", () => {
   it("shows what the board says of a seat on its row, as it stands", () => {
     // What was done about what a seat's earlier terminal left running is said on the
     // seat's line. The window showed why a seat was held, and never this: pressed in the
     // window, Resume ended a worker's old command and said so only on the command line.
-    const said = "left running in its copy by an earlier terminal of its, or by something that terminal had started, and it was ended: sleep (pid 94104)";
+    const said = "left running by an earlier terminal of its, or by something that terminal had started, and left alone: sleep (pid 94104)";
     const seats = [seat("w1", { running: true, paneId: "p1", status: { state: "working" }, note: said }), seat("w2")];
     const page = drawn(<BoardPage bridge={bridge} board={board(seats, [task(1, "working", "w1")])} actions={actions()} />);
     const note = page.querySelector("tr[data-seat='w1'] .row-note");
     expect(text(note)).toBe(said);
     expect(note?.getAttribute("role")).toBe("note");
     expect(page.querySelector("tr[data-seat='w2'] .row-note")).toBeNull();
-  });
-
-  it("says what an accept would do when nothing would change", () => {
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [], conflicts: [], withheld: false }} />);
-    expect(text(page.body)).toBe("Its work would change nothing in the project.");
-  });
-
-  it("says that the changes are not shown, and why, of work that is not drawn", () => {
-    // Work that holds a file only lent to its copy: not drawn, which is another thing
-    // than nothing being changed.
-    const note = "Its work holds files that are only lent to the copy: .env.local.";
-    const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: ["(files that are only lent to the copy are in its work)"], withheld: true }} />);
-    expect(texts(page, ".changes-note")).toEqual([note]);
-    expect(text(page.body)).toContain("Its changes are not shown.");
-    expect(text(page.body)).not.toContain("Nothing is changed");
   });
 });
 

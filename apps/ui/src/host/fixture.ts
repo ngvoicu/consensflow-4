@@ -25,11 +25,11 @@ const BOARD: BoardView = {
     { name: "w3", role: "worker", harness: "devin", model: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null },
   ],
   tasks: [
-    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, copy: null },
-    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, copy: null },
-    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, copy: { taskId: "T-4", path: "/Users/demo/.consensflow4/copies/pantry/T-4", branch: "cf4/T-4", baseCommit: "0a1b2c3", carriedPaths: [], uncopiedMainChanges: [], gitName: null } },
-    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", copy: { taskId: "T-5", path: "/Users/demo/.consensflow4/copies/pantry/T-5", branch: "cf4/T-5", baseCommit: "0a1b2c3", carriedPaths: [], uncopiedMainChanges: [], gitName: null } },
-    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass.", copy: null },
+    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null },
+    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null },
+    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null },
+    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added." },
+    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass." },
   ],
 };
 
@@ -88,11 +88,6 @@ class FixtureLink implements Link {
           case "projectResume":
             paused = false;
             return { kind: "board", reply: { reply: "projectResumed", project: { ...BOARD.project, paused }, started: BOARD.seats.map((seat) => seat.name), not_started: [] } };
-          case "taskDiff":
-            return {
-              kind: "board",
-              reply: { reply: "diff", diff: { taskId: request.call.task_id, branch: `cf4/${request.call.task_id}`, baseCommit: "0a1b2c3", files: [{ path: "web/src/format.ts", kind: "modified" }], patch: PATCH, notes: [], conflicts: [], withheld: false }, shown: "5f1c0e2a9b7d4c3e8f6a1b2c3d4e5f60718293a4" },
-            };
           case "inbox":
             return {
               kind: "board",

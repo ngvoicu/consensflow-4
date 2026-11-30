@@ -97,21 +97,9 @@ fn tools(chief: bool) -> Value {
             }
         },
         task(
-            "task_diff",
-            "See what a task changed. Look before you accept. The answer ends with the name of the work as it was shown.",
+            "task_accept",
+            "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there.",
         ),
-        {
-            "name": "task_accept",
-            "description": "Merge a done task into the project: the changes task_diff showed you, and no others. If the work changed since, you are told to look again.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": text("The task (T-<n>)"),
-                    "shown": text("The name of the work you looked at, from the end of task_diff's answer. Left out: what task_diff last showed you.")
-                },
-                "required": ["task_id"]
-            }
-        },
         {
             "name": "task_rework",
             "description": "Send a done task back to its worker with what to change.",
@@ -187,13 +175,8 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
             task_id: need("task_id")?,
             seat: need("seat")?,
         },
-        "task_diff" => BoardCall::TaskDiff {
-            task_id: need("task_id")?,
-            kept_by_caller: false,
-        },
         "task_accept" => BoardCall::TaskAccept {
             task_id: need("task_id")?,
-            shown: may("shown")?,
         },
         "task_rework" => BoardCall::TaskRework {
             task_id: need("task_id")?,
@@ -445,8 +428,8 @@ mod tests {
         assert_eq!(
             names(&chief[0]),
             [
-                "inbox_read", "board_show", "task_new", "task_assign", "task_diff", "task_accept",
-                "task_rework", "answer", "ask", "say"
+                "inbox_read", "board_show", "task_new", "task_assign", "task_accept", "task_rework",
+                "answer", "ask", "say"
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.
@@ -456,29 +439,7 @@ mod tests {
             seen,
             vec![BoardCall::TaskAccept {
                 task_id: "T-1".to_owned(),
-                shown: None
             }]
-        );
-
-        // A name of work given as a number is refused, and the board is not asked: taken
-        // as no name, it merged whatever was last shown. Given as text, it is passed on.
-        let named = |shown: Value| {
-            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"task_accept","arguments":{"task_id":"T-1","shown":shown}}})
-        };
-        let mut seen = Vec::new();
-        let answers = talk_as(true, &[named(json!(945_371_446_543_u64)), named(json!("945371446543")), named(Value::Null)], &mut |call| {
-            seen.push(call);
-            Ok("done".to_owned())
-        });
-        assert_eq!(answers[0]["result"]["isError"], true, "{answers:?}");
-        let why = answers[0]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(why.contains("task_accept's shown is given as text, in quotes") && why.contains("Nothing was done"), "{why}");
-        assert_eq!(
-            seen,
-            vec![
-                BoardCall::TaskAccept { task_id: "T-1".to_owned(), shown: Some("945371446543".to_owned()) },
-                BoardCall::TaskAccept { task_id: "T-1".to_owned(), shown: None },
-            ]
         );
 
         // A worker is not offered the Chief's tools; the board would refuse them anyway.

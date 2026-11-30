@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::osc7501::Osc7501Record;
-use crate::worktree::{AcceptOutcome, RemoveOutcome, WorktreeDiff, WorktreeRecord};
 
 /// The name a message carries when it comes from, or goes to, the person.
 pub const PERSON: &str = "you";
@@ -140,7 +139,6 @@ pub struct TaskView {
     pub state: TaskState,
     pub assignee: Option<String>,
     pub result: Option<String>,
-    pub copy: Option<WorktreeRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -246,13 +244,6 @@ pub enum BoardCall {
         name: String,
     },
     Show,
-    /// Removes the copy the board kept when a task was accepted. Without `anyway` the same
-    /// look is taken as at accept, and the answer says why it is kept; with it the copy goes
-    /// whatever it holds, but never while a program works in it. The person's alone.
-    CopyRemove {
-        task_id: String,
-        anyway: bool,
-    },
     Say {
         to: String,
         body: String,
@@ -270,24 +261,10 @@ pub enum BoardCall {
     TaskShow {
         task_id: Option<String>,
     },
-    /// What a task changed. The answer names the work it is the picture of.
-    TaskDiff {
-        task_id: String,
-        /// The caller keeps the name of the work it is shown and gives it when it accepts,
-        /// as the window does, which reads the changes again whenever the board changes:
-        /// this look is not written down as the last the caller had. A caller that keeps
-        /// nothing (an agent, the command line) leaves it off, and the board remembers.
-        #[serde(default)]
-        kept_by_caller: bool,
-    },
-    /// Merges a done task's work: the work that was shown, and no other.
+    /// Accepts a done task's result: the task is finished. The board changes nothing in
+    /// the project's folder, where the work already is.
     TaskAccept {
         task_id: String,
-        /// The work the caller looked at, by the name its diff gave: whole, or its first
-        /// characters (eight or more). With none, the work the board last showed the
-        /// caller.
-        #[serde(default)]
-        shown: Option<String>,
     },
     TaskRework {
         task_id: String,
@@ -369,11 +346,6 @@ pub enum BoardReply {
         seat: SeatView,
         failed: Option<String>,
     },
-    /// What became of a kept copy the person asked to have removed.
-    CopyRemoved {
-        outcome: RemoveOutcome,
-        task: TaskView,
-    },
     Board {
         board: BoardView,
     },
@@ -404,17 +376,8 @@ pub enum BoardReply {
         #[serde(default)]
         again: bool,
     },
-    Diff {
-        diff: WorktreeDiff,
-        /// The name of the work this is the picture of: the git tree a commit of the copy
-        /// would hold now. Given with an accept, it is what is merged.
-        #[serde(default)]
-        shown: String,
-    },
+    /// A task whose result was accepted.
     Accept {
-        outcome: AcceptOutcome,
-        /// What became of the copy after a merge; `None` when nothing was merged.
-        copy: Option<RemoveOutcome>,
         task: TaskView,
     },
 }

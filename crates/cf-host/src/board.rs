@@ -14,17 +14,15 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_engine::{
-    text, Board, BoardError, Caller, CopyLeft, GaveUp, Hold, Settled, Step, Telling, Trouble, Way,
+    text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way,
 };
 use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, Named, SeatLaunch};
 use cf_ledger::{Ledger, Project, Seat};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::{parse_label, HarnessView};
 use cf_proto::{
-    AcceptOutcome, BoardCall, BoardReply, BoardView, ProgramState, SeatRole,
-    SeatView,
+    BoardCall, BoardReply, BoardView, ProgramState, SeatRole, SeatView,
 };
-use cf_worktrees::{carry, WorktreeManager};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
@@ -55,15 +53,12 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::ProjectList
             | BoardCall::Harnesses
             | BoardCall::TaskShow { .. }
-            | BoardCall::TaskDiff { .. }
     )
 }
 
 /// What the host needs to run a board.
 pub struct BoardConfig {
     pub ledger_path: PathBuf,
-    /// Where task copies are made.
-    pub copies_root: PathBuf,
     /// Where each launch's own files are written.
     pub launches_root: PathBuf,
     /// The `cf4` command a seat's agent runs.
@@ -195,7 +190,9 @@ struct Identities {
     boot: String,
     me: u64,
     /// A signal sent by number and version reaches that process and no other here: tried
-    /// on a child of the host's own. Without it nothing is ended, only listed.
+    /// on a child of the host's own. Without it nothing is ended, only listed. (Not read
+    /// while nothing is ended: see [`BoardRuntime::see_to_what_was_left`].)
+    #[allow(dead_code)]
     signals: bool,
 }
 
@@ -217,8 +214,12 @@ impl Identities {
 /// How long what a seat's earlier terminals left is given to end when asked, before it is
 /// ended without asking; how often it is looked for meanwhile; and how many looks after
 /// that before it is said to be still there.
+/// (Not used while nothing is ended: see [`BoardRuntime::see_to_what_was_left`].)
+#[allow(dead_code)]
 const LEFT_GRACE: Duration = Duration::from_secs(2);
+#[allow(dead_code)]
 const LEFT_LOOK: Duration = Duration::from_millis(100);
+#[allow(dead_code)]
 const LEFT_LAST_LOOKS: u32 = 20;
 
 /// How many rows of a seat's terminals' processes there may be before those that name
@@ -228,8 +229,6 @@ const FORGET_OVER: usize = 256;
 /// The folders that are a seat's own: see [`BoardRuntime::folders_of`].
 #[derive(Default)]
 struct SeatFolders {
-    /// The copies of the tasks it holds or held.
-    copies: Vec<PathBuf>,
     /// For a Chief, the project's folder.
     project: Option<PathBuf>,
 }
@@ -239,11 +238,7 @@ impl SeatFolders {
     /// starts. One that works anywhere else, or of which that cannot be told, does not.
     fn holds(&self, its: &cf_process::identity::Identity) -> bool {
         match cf_process::identity::folder_of(its) {
-            cf_process::identity::Folder::In(dir) => self
-                .copies
-                .iter()
-                .chain(self.project.iter())
-                .any(|own| dir.starts_with(own)),
+            cf_process::identity::Folder::In(dir) => self.project.iter().any(|own| dir.starts_with(own)),
             _ => false,
         }
     }
@@ -268,17 +263,6 @@ fn open_by_terminal(rows: &[SeenRow]) -> std::collections::BTreeMap<u64, Vec<cf_
         by_terminal.entry(row.terminal).or_default().push(row.seen);
     }
     by_terminal
-}
-
-/// Where one of a seat's leftover processes was found to work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorksIn {
-    /// In a copy of a task the seat holds or held: the board's, and the seat's.
-    InItsCopy,
-    /// Anywhere else: another seat's copy, the project, a folder of its own.
-    Elsewhere,
-    /// The system would not say.
-    NotTold,
 }
 
 /// A process as it is said to the person: its program's name and its number, and no more
@@ -322,17 +306,6 @@ const NEW_CONVERSATION: &str = "its conversation could not be taken up; it was s
 /// How long a harness's own error stands before whoever decides is told of it: one that
 /// the harness gets over by itself (it tries again) is over well within this.
 const ERROR_STANDS: Duration = Duration::from_secs(2);
-
-/// The fewest characters of a work's name that name it.
-const SHOWN_NAME_LEAST: usize = 8;
-
-/// Who a look at a task's work is written down for: the seat that looked, or the person.
-fn reader_of(caller: &Caller) -> Option<i64> {
-    match caller {
-        Caller::Seat(seat) => Some(seat.id),
-        Caller::Person => None,
-    }
-}
 
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {
@@ -486,72 +459,7 @@ impl BoardRuntime {
             changes: std::sync::atomic::AtomicU64::new(0),
             rt,
         };
-        // Before any seat is started and before anyone is answered: a task whose merge was
-        // made as the host last stopped is written down as accepted.
-        runtime.settle_accepting();
         Ok(Arc::new(runtime))
-    }
-
-    /// Settles every merge that was written down as about to be made and never as made:
-    /// an accept nobody heard the end of, because the host stopped in the middle of it.
-    /// Done as the board opens, before any seat is started. Nothing here stops the open.
-    fn settle_accepting(&self) {
-        let Ok(marks) = self.board.ledger().accepting_all() else {
-            return;
-        };
-        for mark in marks {
-            self.settle(&mark);
-        }
-    }
-
-    /// As [`BoardRuntime::settle_accepting`], for one task, if anything is written down
-    /// for it.
-    fn settle_accepting_of(&self, task_id: i64) -> Option<Settled> {
-        let mark = self.board.ledger().accepting_of(task_id).ok()??;
-        self.settle(&mark)
-    }
-
-    /// Whether the merge was made is read from the project: its commit is in its branch,
-    /// or it is not. A project that cannot be read says neither.
-    fn settle(&self, mark: &cf_ledger::Accepting) -> Option<Settled> {
-        let ledger = self.board.ledger();
-        let project = ledger
-            .task(mark.task_id)
-            .ok()
-            .flatten()
-            .and_then(|task| ledger.project(task.project_id).ok().flatten());
-        let in_branch = match &project {
-            None => Err("its project is no longer on the board".to_owned()),
-            Some(project) if !Path::new(&project.dir).is_dir() => {
-                Err(format!("its folder {} is not there", project.dir))
-            }
-            Some(project) => self
-                .worktrees(project)
-                .is_merged(&self.destination_of(project, mark.task_id), &mark.commit, &mark.branch)
-                .map_err(|e| e.to_string()),
-        };
-        // The accept removes the copy before it writes the task down: when the merge was
-        // made and nothing is at the copy's place, the copy went then. What git still
-        // keeps of it is tidied as a removal does, and the board lists no copy. A folder
-        // that is there is kept: nobody looked at what its terminal left.
-        let copy_left = match (&in_branch, &project, ledger.copy_of(mark.task_id)) {
-            (Ok(true), Some(project), Ok(Some(copy))) if !Path::new(&copy.path).exists() => {
-                let gone = self
-                    .worktrees(project)
-                    .remove_copy(&self.destination_of(project, mark.task_id), &copy)
-                    .is_ok_and(|removed| removed.copy_is_gone());
-                // A removal that was itself cut short: the folder went, and git keeps
-                // something for the copy still. Kept, and said as that.
-                if gone {
-                    CopyLeft::Nothing
-                } else {
-                    CopyLeft::NoFolder
-                }
-            }
-            (Ok(true), _, Ok(None)) => CopyLeft::Nothing,
-            _ => CopyLeft::ItsFolder,
-        };
-        self.board.settle_accepting(mark, in_branch, copy_left).ok()
     }
 
     /// A project as it is shown to `caller`, with whether it is paused.
@@ -701,27 +609,6 @@ impl BoardRuntime {
         if !Path::new(&dir).is_dir() {
             return Err(refused(format!("{dir} is not a folder")));
         }
-        cf_worktrees::git::rev_parse_head(Path::new(&dir)).map_err(|_| {
-            refused(format!(
-                "{dir} is not a git repository with a commit; each task gets a copy made by git"
-            ))
-        })?;
-        // Git's own folder, or a repository with no checked-out files, answers for a commit
-        // too and is no place to work in.
-        if !cf_worktrees::git::is_checkout(Path::new(&dir)) {
-            return Err(refused(format!(
-                "{dir} is git's own folder, or a repository with no checked-out files; a \
-                 project is a folder with a checkout of its repository"
-            )));
-        }
-        // A copy is all of the repository, and what is lent, shown and merged is named from
-        // its top: a folder inside one is no project. Said with where the top is.
-        if let Ok(Some(top)) = cf_worktrees::git::below_the_top(Path::new(&dir)) {
-            return Err(refused(format!(
-                "{dir} is inside a git repository whose top folder is {top}; a project is the \
-                 top folder of its git repository: each task gets a copy of all of it. Add {top}"
-            )));
-        }
         Ok(dir)
     }
 
@@ -775,13 +662,6 @@ impl BoardRuntime {
             return folders;
         };
         let whole = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        for task in ledger.tasks(seat.project_id).unwrap_or_default() {
-            if task.assignee == Some(seat_id) {
-                if let Ok(Some(copy)) = ledger.copy_of(task.id) {
-                    folders.copies.push(whole(&copy.path));
-                }
-            }
-        }
         if seat.role == SeatRole::Chief {
             if let Ok(Some(project)) = ledger.project(seat.project_id) {
                 folders.project = Some(whole(&project.dir));
@@ -839,52 +719,20 @@ impl BoardRuntime {
         }
     }
 
-    /// Sees to what a seat's earlier terminals left running, just before its next one is
-    /// started. Returns what there is to say of it on the seat's line.
+    /// What a seat's earlier terminals left running, said on the seat's line just before
+    /// its next terminal is started.
     ///
-    /// The owner, 2026-11-29: "end a surviving process only when ownership is established,
-    /// leave unrelated processes alone, and surface uncertainty to the person."
+    /// **Listed, and nothing is ended.** What was ended was told from the rest by the copy
+    /// of the task the seat held: a process of the seat's that worked there. The board
+    /// makes no copies now (it does no git), every seat works in the project's folder, and
+    /// a folder tells nobody's process from anybody's. The rule that ends is redone by what
+    /// is written down of a terminal's processes alone; until then what is theirs and still
+    /// runs is named and left alone.
     ///
-    /// - **Whose:** by [`cf_process::identity::theirs`] and what was written down while
-    ///   the terminals lived. Not by a name, a command line or a number. One of theirs
-    ///   that runs vouches for what it starts only while it works in a folder of the
-    ///   seat's own ([`BoardRuntime::folders_of`]): a build server a terminal started
-    ///   lives on somewhere else and runs other seats' jobs, which are not this seat's.
-    /// - **Terminal by terminal.** Each row is of one terminal. What a host does to the
-    ///   seat's terminal says nothing of an earlier one: a terminal that ended by itself
-    ///   is not made "ended by the board" by a stop, a close or a quit that came later
-    ///   and found no terminal there.
-    /// - **Ended:** what comes from a terminal that **no host itself ended** (the host was
-    ///   killed, or the harness ended by itself with its command still running), that no
-    ///   accept kept the copy with, **and** that works in a copy of a task the seat holds
-    ///   or held.
-    /// - **Said, and left alone:** what comes from a terminal a host itself ended while it
-    ///   lived (a stop, an accept, the host's own orderly end): the host ended then what
-    ///   it ends, and what still runs was left on purpose or was out of its reach. What
-    ///   an accept kept the seat's copy with. And the seat's that works anywhere but in
-    ///   its copies; and whatever works in the seat's copy and is not known to be the
-    ///   seat's.
-    /// - **What is said of each** is the program's name and its number, and no more of its
-    ///   command line; and of whose it is, only what is known: it was left by an earlier
-    ///   terminal of the seat's **or by something that terminal had started**. A server a
-    ///   terminal started in the seat's own copy runs the jobs of whoever calls it, and
-    ///   nothing tells one of those from the seat's own.
-    /// - **Where a process works** is read from the system for that very process
-    ///   ([`cf_process::identity::folder_of`]). One that ended by itself meanwhile is not
-    ///   spoken of; one whose folder the system will not tell is said as that.
-    /// - **How:** each is asked by its number and version together, as the read that
-    ///   judged it gave them; the system reaches that very process or nobody. What is to
-    ///   be ended is written down before anything is asked, under the terminal it comes
-    ///   from, so that what was the seat's through a shell is still the seat's once the
-    ///   shell has gone. It is looked for again, read and judged afresh each time; what
-    ///   is still there after [`LEFT_GRACE`] is ended without asking; what is there after
-    ///   that is said.
-    /// - **Never** while a terminal of the seat's runs, and never the host.
-    ///
-    /// The seat is started whatever comes of this.
-    fn see_to_what_was_left(&self, seat_id: i64, copy: Option<&Path>) -> Option<String> {
-        use cf_ledger::Closed;
-        use cf_process::identity::{self, Folder, Identity, Seen, Sent};
+    /// Whose: by [`cf_process::identity::theirs`] and what was written down while the
+    /// terminals lived. Never while a terminal of the seat's runs.
+    fn see_to_what_was_left(&self, seat_id: i64) -> Option<String> {
+        use cf_process::identity::{self, Folder, Seen};
         let identities = self.identities.as_ref()?;
         let runs = self
             .programs()
@@ -893,203 +741,24 @@ impl BoardRuntime {
             .filter(|known| known.seat_id == seat_id)
             .filter_map(|known| known.identity)
             .any(|its| identity::of(its.pid).is_some_and(|now| now.unique == its.unique));
-        if runs || self.seen_of(seat_id, identities).is_empty() {
+        let rows: Vec<Seen> = self.seen_of(seat_id, identities).iter().map(|row| row.seen).collect();
+        if runs || rows.is_empty() {
             return None;
         }
         let folders = self.folders_of(seat_id);
-        // What runs; what of it is theirs by everything that is written down; what of it
-        // is theirs by rows a host marked as of a terminal it ended itself; and, terminal
-        // by terminal, what of it is theirs by rows no host has dealt with.
-        struct Judged {
-            live: Vec<Identity>,
-            named: Vec<Identity>,
-            of_a_terminal_a_host_ended: Vec<Identity>,
-            to_end: Vec<(u64, Vec<Identity>)>,
-        }
-        let judge = || -> Option<Judged> {
-            let live = identity::all()?;
-            let rows = self.seen_of(seat_id, identities);
-            let vouches = |its: &Identity| folders.holds(its);
-            let by = |rows: &[Seen]| identity::theirs(&live, rows, Some(identities.me), &vouches);
-            let every: Vec<Seen> = rows.iter().map(|row| row.seen).collect();
-            let host_ended: Vec<Seen> = rows
-                .iter()
-                .filter(|row| row.closed == Closed::ByAHost)
-                .map(|row| row.seen)
-                .collect();
-            let named = by(&every);
-            let of_a_terminal_a_host_ended = by(&host_ended);
-            let to_end = open_by_terminal(&rows)
-                .into_iter()
-                .map(|(terminal, rows)| (terminal, by(&rows)))
-                .collect();
-            Some(Judged {
-                live,
-                named,
-                of_a_terminal_a_host_ended,
-                to_end,
-            })
-        };
-        let ends = self.cfg.leftovers == Leftovers::End && identities.signals;
-
-        // By unique id: where each of theirs was found to work, by the read made right
-        // after the read that judged it (one that ended meanwhile is in neither); how each
-        // is said; which of them come from a terminal no host has dealt with; and which
-        // from one a host itself ended.
-        let mut placed: HashMap<u64, WorksIn> = HashMap::new();
-        let mut said: HashMap<u64, String> = HashMap::new();
-        let mut of_no_hosts_ending: HashSet<u64> = HashSet::new();
-        let mut of_a_hosts_ending: HashSet<u64> = HashSet::new();
-        let mut asked: HashSet<u64> = HashSet::new();
-        let began = Instant::now();
-        let mut last_looks = 0;
-        let still_there: Vec<u64> = loop {
-            let Some(judged) = judge() else {
-                break Vec::new();
-            };
-            let mut unclosed: Vec<Identity> = Vec::new();
-            for (terminal, theirs) in &judged.to_end {
-                self.write_down(seat_id, identities, theirs, *terminal);
-                for its in theirs {
-                    if of_no_hosts_ending.insert(its.unique) || unclosed.iter().all(|one| one.unique != its.unique) {
-                        unclosed.push(*its);
-                    }
-                }
-            }
-            unclosed.sort_by_key(|its| its.unique);
-            unclosed.dedup_by_key(|its| its.unique);
-            of_a_hosts_ending.extend(judged.of_a_terminal_a_host_ended.iter().map(|its| its.unique));
-            for its in &judged.named {
-                if placed.contains_key(&its.unique) {
-                    continue;
-                }
-                let place = match identity::folder_of(its) {
-                    // It ended by itself: nothing is said of it.
-                    Folder::Gone => continue,
-                    Folder::In(dir) if folders.copies.iter().any(|copy| dir.starts_with(copy)) => {
-                        WorksIn::InItsCopy
-                    }
-                    Folder::In(_) => WorksIn::Elsewhere,
-                    Folder::Unknown => WorksIn::NotTold,
-                };
-                said.insert(its.unique, said_of(its.pid));
-                placed.insert(its.unique, place);
-            }
-            let to_end: Vec<Identity> = unclosed
-                .into_iter()
-                .filter(|its| placed.get(&its.unique) == Some(&WorksIn::InItsCopy))
-                .collect();
-            let past = began.elapsed() >= LEFT_GRACE;
-            if to_end.is_empty() || !ends || (past && last_looks >= LEFT_LAST_LOOKS) {
-                break to_end.iter().map(|its| its.unique).collect();
-            }
-            for its in &to_end {
-                if !asked.contains(&its.unique) {
-                    if identity::ask_to_end(its) == Sent::Delivered {
-                        asked.insert(its.unique);
-                    }
-                } else if past {
-                    let _ = identity::end_now(its);
-                }
-            }
-            if past {
-                last_looks += 1;
-            }
-            std::thread::sleep(LEFT_LOOK);
-        };
-
-        // What runs now, read once more: of what was placed, what is still there; and
-        // whatever works in the seat's copy and is not the seat's by any of that.
-        let (live, theirs_now) = judge().map(|judged| (judged.live, judged.named)).unwrap_or_default();
-        let runs_still = |unique: &u64| live.iter().any(|its| its.unique == *unique);
-        let whole = |copy: &Path| std::fs::canonicalize(copy).unwrap_or_else(|_| copy.to_path_buf());
-        let strangers: Vec<String> = match copy.map(whole) {
-            None => Vec::new(),
-            Some(copy) => live
-                .iter()
-                .filter(|its| {
-                    its.unique != identities.me
-                        && theirs_now.iter().all(|one| one.unique != its.unique)
-                })
-                .filter(|its| matches!(identity::folder_of(its), Folder::In(dir) if dir.starts_with(&copy)))
-                .map(|its| said_of(its.pid))
-                .collect(),
-        };
-        let of = |place: WorksIn, running_only: bool| -> Vec<u64> {
-            let mut ids: Vec<u64> = placed
-                .iter()
-                .filter(|(unique, at)| **at == place && (!running_only || runs_still(unique)))
-                .map(|(unique, _)| *unique)
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
-        let name = |ids: &[u64]| -> String {
-            ids.iter()
-                .filter_map(|id| said.get(id).cloned())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        // In its copy: what came from a terminal no host has dealt with and is gone now
-        // was ended here; what came from a terminal a host itself ended, and what an
-        // accept kept the copy with, is left alone, each said as what it is.
-        let ended: Vec<u64> = of(WorksIn::InItsCopy, false)
-            .into_iter()
-            .filter(|id| of_no_hosts_ending.contains(id) && !still_there.contains(id))
+        let live = identity::all()?;
+        let named: Vec<String> = identity::theirs(&live, &rows, Some(identities.me), &|its| folders.holds(its))
+            .iter()
+            // One that ended by itself meanwhile is not spoken of.
+            .filter(|its| !matches!(identity::folder_of(its), Folder::Gone))
+            .map(|its| said_of(its.pid))
             .collect();
-        let (left_by_a_hosts_ending, kept_by_an_accept): (Vec<u64>, Vec<u64>) = of(WorksIn::InItsCopy, true)
-            .into_iter()
-            .filter(|id| !of_no_hosts_ending.contains(id))
-            .partition(|id| of_a_hosts_ending.contains(id));
-        let (elsewhere, not_told) = (of(WorksIn::Elsewhere, true), of(WorksIn::NotTold, true));
-        // Whose it is, as far as it is known: an earlier terminal of the seat's left it, or
-        // something that terminal had started did.
-        const BY: &str = "by an earlier terminal of its, or by something that terminal had started";
-        let mut parts: Vec<String> = Vec::new();
-        if !ended.is_empty() {
-            parts.push(format!("left running in its copy {BY}, and it was ended: {}", name(&ended)));
-        }
-        if !still_there.is_empty() {
-            parts.push(if ends {
-                format!("left running in its copy {BY}, and it could not be ended: {}", name(&still_there))
-            } else {
-                format!(
-                    "left running in its copy {BY}, and nothing is ended here, only listed: {}",
-                    name(&still_there)
-                )
-            });
-        }
-        if !left_by_a_hosts_ending.is_empty() {
-            parts.push(format!(
-                "left running in its copy by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {}",
-                name(&left_by_a_hosts_ending)
-            ));
-        }
-        if !kept_by_an_accept.is_empty() {
-            parts.push(format!(
-                "left running in its copy {BY}; an accept kept the copy with it running there, and it is left alone: {}",
-                name(&kept_by_an_accept)
-            ));
-        }
-        if !elsewhere.is_empty() {
-            parts.push(format!(
-                "left running outside its copies {BY} (a server it started runs the jobs of whoever calls it), and left alone: {}",
-                name(&elsewhere)
-            ));
-        }
-        if !not_told.is_empty() {
-            parts.push(format!(
-                "left running {BY}, where could not be told, and left alone: {}",
-                name(&not_told)
-            ));
-        }
-        if !strangers.is_empty() {
-            parts.push(format!(
-                "working in its copy and not known to be its own, left alone: {}",
-                strangers.join(", ")
-            ));
-        }
-        (!parts.is_empty()).then(|| parts.join("; "))
+        (!named.is_empty()).then(|| {
+            format!(
+                "left running by an earlier terminal of its, or by something that terminal had started, and left alone: {}",
+                named.join(", ")
+            )
+        })
     }
 
     /// Writes down the processes of these seats' terminals as the system tells them apart
@@ -1228,26 +897,6 @@ impl BoardRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The checkout a task's work begins from and is merged into: where its copy is made
-    /// from, what a look at it is compared with, and where an accept puts it.
-    ///
-    /// The one place that says so. Today it is the project's own folder, for every task.
-    /// With features (the `leads` spec), a task's is its feature's worktree, and only a
-    /// feature's is the project's folder: a task that is done, or merged into its feature,
-    /// has not landed on the project's branch by that.
-    fn destination_of(&self, project: &Project, _task_id: i64) -> PathBuf {
-        PathBuf::from(&project.dir)
-    }
-
-    fn worktrees(&self, project: &Project) -> WorktreeManager {
-        WorktreeManager::new(&self.cfg.copies_root)
-            .with_global_excludes(carry::users_global_excludes(
-                &self.cfg.env,
-                Path::new(&project.dir),
-            ))
-            .with_global_git_configs(carry::users_global_git_configs(&self.cfg.env))
-    }
-
     /// Runs the delivery passes for as long as the host lives.
     pub async fn run(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         loop {
@@ -1278,9 +927,7 @@ impl BoardRuntime {
             // turn is taken: a seat that is finishing its turn makes board calls of its own.
             let named = project.map(str::to_owned);
             let in_project = self.board.project_for(&caller, named.as_deref())?;
-            let (task, _) =
-                self.board
-                    .may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
+            let task = self.board.may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
             self.wait_for_the_seat_to_rest(task.assignee, task_id)?;
         }
         // One change at a time. A call that only looks waits for nobody.
@@ -1626,35 +1273,6 @@ impl BoardRuntime {
                     failed,
                 })
             }
-            BoardCall::CopyRemove { task_id, anyway } => {
-                let (task, copy) =
-                    board.may_remove_copy(caller, project, Self::task_id(&task_id)?)?;
-                let worktrees = self.worktrees(project);
-                let destination = self.destination_of(project, task.id);
-                let project_dir = destination.as_path();
-                let outcome = if anyway {
-                    worktrees.remove_copy_anyway(project_dir, &copy)
-                } else {
-                    worktrees.remove_kept_copy(project_dir, &copy)
-                }
-                .map_err(|e| {
-                    refused(format!(
-                        "{}'s copy could not be removed: {e}",
-                        cf_proto::board::task_label(task.id)
-                    ))
-                })?;
-                let task = if outcome.copy_is_gone() {
-                    let task = board.copy_removed(task.id)?;
-                    self.touched(project);
-                    task
-                } else {
-                    task
-                };
-                Ok(BoardReply::CopyRemoved {
-                    outcome,
-                    task: board.task_view(&task)?,
-                })
-            }
             BoardCall::Show => Ok(BoardReply::Board {
                 board: self.view(project, caller)?,
             }),
@@ -1695,52 +1313,7 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("{task_id} is not on this board")))?;
                 task(found)
             }
-            BoardCall::TaskDiff {
-                task_id,
-                kept_by_caller,
-            } => {
-                let id = Self::task_id(&task_id)?;
-                let copy = board
-                    .ledger()
-                    .task(id)?
-                    .filter(|t| t.project_id == project.id)
-                    .and(board.ledger().copy_of(id)?)
-                    .ok_or_else(|| {
-                        BoardError::NotFound(format!("{task_id} has no copy on this board"))
-                    })?;
-                // Said with the place it was looked for at: git and the system say only
-                // that something is not there.
-                if !Path::new(&copy.path).is_dir() {
-                    return Err(refused(format!(
-                        "{task_id}'s copy is not at {}: there is nothing to read its changes from",
-                        copy.path
-                    )));
-                }
-                // One look: one object is made of the work, and the picture and the name
-                // are both read from it, so what is shown is what is named whatever is
-                // written in the copy meanwhile. It is compared with what a merge goes by,
-                // so the picture is of what an accept would do to the project.
-                let (look, diff) = self
-                    .worktrees(project)
-                    .look(&self.destination_of(project, id), &copy)
-                    .map_err(refused)?;
-                // The name is written down for whoever looks: accept merges the work they
-                // were shown, and no other. A caller that keeps the name itself (the
-                // window, which reads the changes again in the background) has nothing
-                // written down: what it was last sent is not what its person last read.
-                if !kept_by_caller {
-                    board
-                        .ledger()
-                        .task_set_shown(id, reader_of(caller), &look.name)?;
-                }
-                Ok(BoardReply::Diff {
-                    diff,
-                    shown: look.name,
-                })
-            }
-            BoardCall::TaskAccept { task_id, shown } => {
-                self.accept(caller, project, Self::task_id(&task_id)?, shown.as_deref())
-            }
+            BoardCall::TaskAccept { task_id } => self.accept(caller, project, Self::task_id(&task_id)?),
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
             }
@@ -1868,19 +1441,7 @@ impl BoardRuntime {
         seat: &str,
     ) -> Result<cf_ledger::Task, BoardError> {
         let (task, seat) = self.board.may_assign(caller, project, task_id, seat)?;
-        let label = cf_proto::board::task_label(task.id);
-        let worktrees = self.worktrees(project);
-        let destination = self.destination_of(project, task.id);
-        let copy = worktrees
-            .create_copy(&destination, &project.slug, &label, None)
-            .map_err(|e| refused(format!("the copy for {label} could not be made: {e}")))?;
-        self.board
-            .assigned(caller, &task, &seat, &copy)
-            .inspect_err(|_| {
-                // The copy was made for a task that was then not given: it goes again, so
-                // that its branch does not stand in the way of the next try.
-                worktrees.discard_new_copy(&destination, &copy);
-            })
+        self.board.assigned(caller, &task, &seat)
     }
 
     /// Waits, for a while, until the seat that holds a task has ended its turn. A seat
@@ -1914,193 +1475,33 @@ impl BoardRuntime {
             .is_some_and(|live| live.telling.is_working())
     }
 
-    fn accept(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        task_id: i64,
-        named: Option<&str>,
-    ) -> Result<BoardReply, BoardError> {
-        let (task, copy) = self.board.may_accept(caller, project, task_id)?;
+    /// Accepts a done task's result: the task is finished. The work is where its worker
+    /// did it, in the project's folder: nothing there is changed, and nothing is merged.
+    /// The worker's terminal, which was started for this task, is ended with it.
+    fn accept(&self, caller: &Caller, project: &Project, task_id: i64) -> Result<BoardReply, BoardError> {
+        let task = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
         // The seat rested before this call took the board's turn. If it has begun another
-        // turn since, it is writing into the copy again.
+        // turn since, it is at work on the task again.
         if task.assignee.is_some_and(|seat_id| self.is_working(seat_id)) {
             return Err(refused(format!(
                 "the seat that holds {label} is working again; accept it when its turn has ended"
             )));
         }
-        let worktrees = self.worktrees(project);
-        // Accept merges the work the caller was shown, and no other. A look comes first;
-        // and work that changed since the look (a command the worker left running, a turn
-        // it took since) is shown again before it is merged.
-        let look = format!("cf4 task diff {label}");
-        // What is known is that two names are not the same: the name of what an accept
-        // would do now, and the one it is held against. Why they differ is not known (the
-        // work changed, the project did, or the name given is of another task's look), so
-        // none of those is said to have happened.
-        let not_what_was_named = || {
-            refused(format!(
-                "The name you gave is not the name of what accepting {label} would do now. \
-                 Nothing was merged. Look again: {look}. Accept merges what you were shown."
-            ))
-        };
-        let not_what_was_shown = || {
-            refused(format!(
-                "What accepting {label} would do now is not what was last shown to you. \
-                 Nothing was merged. Look again: {look}. Accept merges what you were shown."
-            ))
-        };
-        let now = worktrees
-            .look_name(&self.destination_of(project, task.id), &copy)
-            .map_err(refused)?
-            .name;
-        let shown = match named {
-            // The caller names the work it looked at: that is the work, whatever the board
-            // showed anyone since. Named whole or by its first characters.
-            Some(named) => {
-                let is_a_name = named.len() >= SHOWN_NAME_LEAST
-                    && named.len() <= now.len()
-                    && named.bytes().all(|b| b.is_ascii_hexdigit());
-                if !is_a_name {
-                    return Err(refused(format!(
-                        "\"{named}\" is not the name of work that was shown: the name is at \
-                         the end of what {look} shows. Nothing was merged."
-                    )));
-                }
-                if !now.starts_with(&named.to_ascii_lowercase()) {
-                    return Err(not_what_was_named());
-                }
-                now
-            }
-            // It names none: the work the board last showed it.
-            None => {
-                let Some(shown) = self.board.ledger().task_shown(task.id, reader_of(caller))?
-                else {
-                    return Err(refused(format!(
-                        "{label}'s changes were not shown to you yet. Look at them first: \
-                         {look}. Accept merges what you were shown."
-                    )));
-                };
-                if now != shown {
-                    return Err(not_what_was_shown());
-                }
-                shown
-            }
-        };
-        // The merge is written down before it is made, when every check has passed: this
-        // commit, into this branch. If the host stops before the task is written down as
-        // accepted, that is what tells the merge was made when the board opens again.
-        let mut write_down = |merging: &cf_worktrees::Merging| {
-            self.board
-                .accepting(task.id, &merging.commit, &merging.branch, caller)
-                .map_err(|e| {
-                    cf_worktrees::WorktreeError::NotMerged(format!(
-                        "the board could not write down the merge it was about to make ({e})"
-                    ))
-                })
-        };
-        let outcome = worktrees.accept_copy_marked(
-            &self.destination_of(project, task.id),
-            &copy,
-            &task.title,
-            Some(&shown),
-            &mut write_down,
-        );
-        let outcome = match outcome {
-            Ok(outcome @ AcceptOutcome::Merged { .. }) => outcome,
-            not_merged => {
-                // Nothing says it was merged. What was written down of a merge about to be
-                // made is settled now by what the project holds, not left for the next
-                // time the board opens; if the work is there after all, the task is
-                // written down and its terminal ended, as after any merge.
-                if self.settle_accepting_of(task.id) == Some(Settled::Accepted) {
-                    if let Some(seat_id) = task.assignee {
-                        self.end_pane(seat_id);
-                    }
-                }
-                return match not_merged {
-                    Ok(outcome) => Ok(BoardReply::Accept {
-                        outcome,
-                        copy: None,
-                        task: self.board.task_view(&task)?,
-                    }),
-                    // It was what was shown a moment ago, and as the accept came to merge it,
-                    // it is not. The two that were compared are said, and nothing of why
-                    // they differ, or of what the accept had done by then.
-                    Err(cf_worktrees::WorktreeError::ChangedSinceShown) => Err(refused(format!(
-                        "What accepting {label} would do is no longer what was shown. \
-                         Nothing was merged. Look at it as it is now: {look}. Accept merges \
-                         what you were shown."
-                    ))),
-                    Err(e @ cf_worktrees::WorktreeError::EmbeddedRepository(_)) => {
-                        Err(refused(format!(
-                            "{label} was not merged: {e}. Nothing in the project was changed. \
-                             Send it back with: cf4 task rework {label} \"<what to change>\""
-                        )))
-                    }
-                    Err(e) => Err(refused(format!("{label} could not be merged: {e}"))),
-                };
-            }
-        };
-        // The work is in the project: the seat's pane lived in the copy, and both go. The
-        // copy is looked at only once everything the pane started has ended: a program on
-        // its way out may still write there, and what it writes must be seen, not lost. No
-        // new terminal is started for the seat meanwhile: that is a change of the board, and
-        // this call holds the board's turn.
-        //
-        // The task is written down as accepted first, with its copy still on the board. If
-        // the host stops anywhere from here on, the task is finished, and what is left of
-        // its copy (the folder, or only the board's line for it) goes with
-        // `cf4 copy remove`. Written down after the cleanup, an accept with nothing to
-        // land that was cut short there left a done task with no folder to accept (T-69).
-        let finished = self.board.accepted(task.id, false)?;
-        let ended = task.assignee.is_none_or(|seat_id| self.end_pane(seat_id));
-        let removed = if ended {
-            worktrees
-                .remove_copy(&self.destination_of(project, task.id), &copy)
-                .unwrap_or_else(|e| cf_proto::RemoveOutcome::Kept {
-                    explanation: e.to_string(),
-                    blocking_paths: Vec::new(),
-                    anyway_removes: true,
-                })
-        } else {
-            cf_proto::RemoveOutcome::Kept {
-                explanation: "something its terminal started is still running there, or the \
-                              board could not tell"
-                    .to_owned(),
-                blocking_paths: Vec::new(),
-                anyway_removes: false,
-            }
-        };
-        let gone = removed.copy_is_gone();
-        // The copy was kept, with whatever runs in it, and that is said: the accept has
-        // looked. What is written down of the seat's terminals and no host has dealt with
-        // (a terminal that ended by itself before this accept) is marked as kept by it:
-        // said at the seat's next start, as that, and not ended.
-        if !gone {
-            if let Some(seat_id) = task.assignee {
-                let _ = self.board.ledger().seat_processes_kept(seat_id);
-            }
-        }
-        // The board's line for a copy that is gone is taken off. Where that fails, the task
-        // is finished all the same, and the line goes with `cf4 copy remove`.
-        let finished = if gone {
-            self.board.copy_removed(task.id).unwrap_or(finished)
-        } else {
-            finished
-        };
-        // The seat holds the task no longer: a start that failed for it is not held against
-        // the seat, which has nothing to be started for now.
+        let finished = self.board.accepted(task.id)?;
         if let Some(seat_id) = task.assignee {
+            // No new terminal is started for the seat meanwhile: that is a change of the
+            // board, and this call holds the board's turn.
+            self.end_pane(seat_id);
+            // The seat holds the task no longer: a start that failed for it is not held
+            // against the seat, which has nothing to be started for now.
             if let Some(slot) = self.slots().get_mut(&seat_id) {
                 slot.failed_starts = 0;
                 slot.start_error = None;
             }
         }
+        self.touched(project);
         Ok(BoardReply::Accept {
-            outcome,
-            copy: Some(removed),
             task: self.board.task_view(&finished)?,
         })
     }
@@ -2545,51 +1946,17 @@ impl BoardRuntime {
         self.announce(seat_id);
     }
 
-    /// Where a seat's pane runs: the Chief in the project's folder, a worker in its task's
-    /// copy. A worker that holds no task has no pane.
-    fn place(&self, seat: &Seat, project: &Project) -> Result<Place, String> {
-        if seat.role == SeatRole::Chief {
-            return Ok(Place {
-                cwd: PathBuf::from(&project.dir),
-                in_copy: false,
-                git_env: Vec::new(),
-            });
+    /// Where a seat's pane runs: in the project's folder, every seat. The board makes no
+    /// folder for anybody. A worker that holds no task has no pane.
+    fn place(&self, seat: &Seat, project: &Project) -> Result<PathBuf, String> {
+        if seat.role != SeatRole::Chief {
+            self.board
+                .ledger()
+                .open_task_of(seat.id)
+                .map_err(|e| e.to_string())?
+                .ok_or("it holds no task")?;
         }
-        let ledger = self.board.ledger();
-        let task = ledger
-            .open_task_of(seat.id)
-            .map_err(|e| e.to_string())?
-            .ok_or("it holds no task")?;
-        let mut copy = ledger
-            .copy_of(task.id)
-            .map_err(|e| e.to_string())?
-            .ok_or("its task has no copy")?;
-        let worktrees = self.worktrees(project);
-        let destination = self.destination_of(project, task.id);
-        let project_dir = destination.as_path();
-        worktrees
-            .remake_folder(project_dir, &copy)
-            .map_err(|e| format!("its copy could not be made again: {e}"))?;
-        // What the project lends and this copy does not hold is written down first and copied
-        // afterwards: accept and the diff leave lent files out only if the board knows which
-        // they are, and a lending that fails half way has still lent something.
-        let more = worktrees
-            .to_lend(project_dir, &copy)
-            .map_err(|e| format!("what the project lends could not be read: {e}"))?;
-        if !more.is_empty() {
-            copy.carried_paths.extend(more);
-            ledger
-                .copy_put(task.id, &copy)
-                .map_err(|e| format!("its copy could not be written down: {e}"))?;
-        }
-        worktrees
-            .lend(project_dir, &copy)
-            .map_err(|e| format!("its copy could not be lent the project's files: {e}"))?;
-        Ok(Place {
-            cwd: PathBuf::from(&copy.path),
-            in_copy: true,
-            git_env: worktrees.pane_git_env(&copy),
-        })
+        Ok(PathBuf::from(&project.dir))
     }
 
     fn start_pane(self: &Arc<Self>, seat: &Seat) {
@@ -2639,12 +2006,8 @@ impl BoardRuntime {
         let place = self.place(seat, &project)?;
         // A seat works in its own folder or is not started: a harness started anywhere else
         // would do there whatever it may do without asking.
-        if !place.cwd.is_dir() {
-            return Err(format!(
-                "its {}'s folder, {}, is not a folder",
-                if place.in_copy { "copy" } else { "project" },
-                place.cwd.display()
-            ));
+        if !place.is_dir() {
+            return Err(format!("its project's folder, {}, is not a folder", place.display()));
         }
         let harness = self
             .harnesses
@@ -2669,13 +2032,12 @@ impl BoardRuntime {
         } else {
             "worker"
         };
-        let mut agent_env = vec![
+        let agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
             ("CF4_SEAT".to_owned(), seat.pass.clone()),
             ("CF4_ROLE".to_owned(), role.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
         ];
-        agent_env.extend(place.git_env);
         let mcp = McpServer {
             name: "cf-board".to_owned(),
             command: self.cfg.cf4.to_string_lossy().into_owned(),
@@ -2687,7 +2049,7 @@ impl BoardRuntime {
             ],
         };
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
-        let cwd = std::fs::canonicalize(&place.cwd).unwrap_or_else(|_| place.cwd.clone());
+        let cwd = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a seat that outlives its tasks (the
         // Chief), its task's for a worker. One that was kept under this harness is taken
         // up; with none, a new one is named. None is added when the seat's own arguments
@@ -2718,7 +2080,6 @@ impl BoardRuntime {
             model: seat.model.as_deref(),
             args: &seat.args,
             cwd: &cwd,
-            in_copy: place.in_copy,
             launch_dir: &launch_dir,
             cf4: &self.cfg.cf4,
             agent_env: &agent_env,
@@ -2746,7 +2107,7 @@ impl BoardRuntime {
         // who asks whose a caller is gets an answer while it is half done.
         // What the seat's earlier terminals left running is seen to first: see
         // [`BoardRuntime::see_to_what_was_left`]. The seat is started whatever comes of it.
-        let left = self.see_to_what_was_left(seat.id, place.in_copy.then_some(cwd.as_path()));
+        let left = self.see_to_what_was_left(seat.id);
         // What was written down of the seat's earlier terminals is forgotten when nothing
         // of theirs is running; while something is, it stays, and this terminal's is added.
         if self.running_of(seat.id).is_some_and(|running| running.is_empty()) {
@@ -3287,8 +2648,3 @@ impl BoardRuntime {
     }
 }
 
-struct Place {
-    cwd: PathBuf,
-    in_copy: bool,
-    git_env: Vec<(String, String)>,
-}

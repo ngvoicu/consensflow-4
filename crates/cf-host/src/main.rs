@@ -41,18 +41,13 @@ async fn main() -> ExitCode {
 
     let server = HostServer::new(path).with_board(BoardConfig {
         ledger_path: home.join("board.sqlite3"),
-        copies_root: home.join("copies"),
         launches_root: home.join("launches"),
         cf4,
         env,
         harnesses: cf_harness::all(),
-        // What a seat's earlier terminal left running in the seat's own copy is ended at
-        // the seat's next start, when no host itself ended that terminal (the host was
-        // killed, or the harness ended by itself): `see_to_what_was_left`. Turned on once
-        // a member who did not write it had looked a fifth time and found nothing that
-        // blocks (T-65), and it had been seen with real Codex and Devin
-        // (proofs/CF4-17/come-back.md). One exception is named there for the owner: a
-        // server started inside a seat's own copy goes with the seat's leftovers.
+        // What a seat's earlier terminals left running: listed for now, and nothing ended,
+        // until the rule that ends is redone without task copies (the board does no git):
+        // `see_to_what_was_left`.
         leftovers: cf_host::Leftovers::End,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything

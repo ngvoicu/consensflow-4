@@ -58,7 +58,7 @@ class Connection implements Bridge {
       one.once("error", refused);
     });
     const connection = new Connection(socket);
-    const hello = await connection.request({ op: "hello", protocol_version: 2, client_name: "the window's tests" });
+    const hello = await connection.request({ op: "hello", protocol_version: 3, client_name: "the window's tests" });
     if (hello.kind !== "hello") throw new Error(`the host refused the hello: ${JSON.stringify(hello)}`);
     connection.wire = [];
     return connection;

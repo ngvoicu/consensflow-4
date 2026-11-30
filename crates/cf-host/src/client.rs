@@ -176,7 +176,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&older, HostResponse::Error { message, .. } if message == "expected protocol 2, got 1"),
+            matches!(&older, HostResponse::Error { message, .. } if *message == format!("expected protocol {PROTOCOL_VERSION}, got 1")),
             "{older:?}"
         );
 
@@ -579,7 +579,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let config = || BoardConfig {
             ledger_path: tmp.path().join("home/board.sqlite3"),
-            copies_root: tmp.path().join("home/copies"),
             launches_root: tmp.path().join("home/launches"),
             cf4: "/usr/bin/true".into(),
             env: cf_base::env::Env::from_pairs([("HOME", tmp.path().join("home").into_os_string())]),

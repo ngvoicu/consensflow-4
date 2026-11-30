@@ -5,7 +5,6 @@ members = [
     "crates/cf-process",
     "crates/cf-proto",
     "crates/cf-panes",
-    "crates/cf-worktrees",
     "crates/cf-ledger",
     "crates/cf-engine",
     "crates/cf-harness",
@@ -27,7 +26,6 @@ cf-base = { path = "crates/cf-base" }
 cf-process = { path = "crates/cf-process" }
 cf-proto = { path = "crates/cf-proto" }
 cf-panes = { path = "crates/cf-panes" }
-cf-worktrees = { path = "crates/cf-worktrees" }
 cf-ledger = { path = "crates/cf-ledger" }
 cf-engine = { path = "crates/cf-engine" }
 cf-harness = { path = "crates/cf-harness" }

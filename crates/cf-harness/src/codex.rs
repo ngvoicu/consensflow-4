@@ -26,11 +26,6 @@ const FLAGS: &[Flag] = &[
               available\" chooser reports no status, and its default answer updates Codex",
     },
     Flag {
-        flag: "-c projects={\"<the copy>\"={trust_level=\"trusted\"}}",
-        why: "only in a copy ConsensFlow made of the project: trusts that folder for this one \
-              launch; nothing is saved",
-    },
-    Flag {
         flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
         why: "the board's MCP server, beside the person's own. Its tools are approved for this \
               launch: Codex's sandbox keeps the cf4 command from the host, so the tools are \
@@ -39,8 +34,8 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "-c shell_environment_policy.set.<NAME>=<value>",
-        why: "hands the board's settings (the seat's pass, the host's socket, the copy's git \
-              setting) to the commands the agent runs; Codex does not pass the pane's own \
+        why: "hands the board's settings (the seat's pass, the host's socket) to the \
+              commands the agent runs; Codex does not pass the pane's own \
               environment on when the person's config says inherit = \"core\"",
     },
     Flag {
@@ -117,16 +112,6 @@ impl Harness for Codex {
             args.push("-c".to_owned());
             args.push(format!("{key}={value}"));
         };
-        if seat.in_copy {
-            // The whole table at once: a dotted key cannot name a folder with a dot in it.
-            set(
-                "projects".to_owned(),
-                format!(
-                    "{{{}={{trust_level=\"trusted\"}}}}",
-                    toml_string(&seat.cwd.to_string_lossy())
-                ),
-            );
-        }
         if let Some(mcp) = seat.mcp {
             let mut env = mcp.env.clone();
             env.push(("CF4_BRIEF".to_owned(), "1".to_owned()));
@@ -217,7 +202,7 @@ mod tests {
         }
     }
 
-    fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
+    fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![
             ("CF4_SEAT".to_owned(), "pass".to_owned()),
             ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
@@ -228,7 +213,6 @@ mod tests {
             model,
             args: own,
             cwd: Path::new("/Users/me/.consensflow4/copies/demo/T-1"),
-            in_copy,
             launch_dir: Path::new("/launch/w1"),
             cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
@@ -248,7 +232,7 @@ mod tests {
 
     #[test]
     fn the_agent_runs_in_the_pane_and_the_update_chooser_is_not_shown() {
-        let spec = launch(false, None, &[], None);
+        let spec = launch(None, &[], None);
         assert_eq!(spec.program, "codex");
         assert_eq!(spec.args[0], "--no-daemon");
         assert_eq!(config(&spec, "check_for_update_on_startup"), Some("false"));
@@ -257,18 +241,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_copy_is_trusted_for_the_launch_named_whole_because_its_path_holds_a_dot() {
-        assert_eq!(config(&launch(false, None, &[], None), "projects"), None);
-        assert_eq!(
-            config(&launch(true, None, &[], None), "projects"),
-            Some("{\"/Users/me/.consensflow4/copies/demo/T-1\"={trust_level=\"trusted\"}}")
-        );
+    fn no_folder_is_trusted_for_the_person() {
+        // Whether Codex trusts the project's folder is the person's own setting.
+        assert_eq!(config(&launch(None, &[], None), "projects"), None);
     }
 
     #[test]
     fn the_board_comes_as_tools_approved_for_the_launch_that_carry_the_role_text() {
         let mcp = board();
-        let spec = launch(true, None, &[], Some(&mcp));
+        let spec = launch(None, &[], Some(&mcp));
         assert_eq!(
             config(&spec, "mcp_servers.cf-board"),
             Some(
@@ -280,14 +261,14 @@ mod tests {
         assert!(spec.briefed);
         // Without the board's server nothing carries the role text: it is read with the
         // first inbox.
-        assert!(!launch(true, None, &[], None).briefed);
+        assert!(!launch(None, &[], None).briefed);
         // The person's own `developer_instructions` are not replaced.
         assert_eq!(config(&spec, "developer_instructions"), None);
     }
 
     #[test]
     fn the_boards_settings_reach_the_agents_commands_by_codexs_own_policy() {
-        let spec = launch(true, None, &[], None);
+        let spec = launch(None, &[], None);
         assert_eq!(config(&spec, "shell_environment_policy.set.CF4_SEAT"), Some("\"pass\""));
         assert_eq!(
             config(&spec, "shell_environment_policy.set.GIT_CONFIG_GLOBAL"),
@@ -304,7 +285,7 @@ mod tests {
 
     #[test]
     fn a_message_is_typed_until_the_thread_is_known_and_then_queued() {
-        let spec = launch(true, Some("gpt-small"), &["-a".to_owned(), "never".to_owned()], None);
+        let spec = launch(Some("gpt-small"), &["-a".to_owned(), "never".to_owned()], None);
         assert_eq!(
             spec.door,
             DeliveryDoor::Command {

@@ -182,14 +182,13 @@ mod tests {
     use super::*;
     use crate::McpServer;
 
-    fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
+    fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
         Claude.launch(&SeatLaunch {
             conversation: None,
             model,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),
-            in_copy,
             launch_dir: Path::new("/launch/w1"),
             cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
@@ -210,7 +209,7 @@ mod tests {
             vec!["--settings".to_owned(), "/their/settings.json".to_owned()],
             vec!["--settings={\"model\":\"x\"}".to_owned()],
         ] {
-            let spec = launch(true, None, &own, None);
+            let spec = launch(None, &own, None);
             assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("--settings")).count(), 1, "{own:?}");
             assert!(spec.args.ends_with(&own), "{:?}", spec.args);
             assert_eq!(spec.last_reply, None);
@@ -231,7 +230,7 @@ mod tests {
             args: vec!["mcp".to_owned()],
             env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
         };
-        let spec = launch(true, Some("haiku"), &["--permission-mode".to_owned(), "plan".to_owned()], Some(&mcp));
+        let spec = launch(Some("haiku"), &["--permission-mode".to_owned(), "plan".to_owned()], Some(&mcp));
         assert_eq!(spec.program, "claude");
         assert_eq!(
             spec.args,
@@ -267,14 +266,11 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_and_the_project_are_launched_alike_and_the_line_is_typed() {
-        // No flag trusts a folder: a copy is a worktree of the project, which Claude Code
-        // trusts when the person has trusted the project.
-        let in_copy = launch(true, None, &[], None);
-        let in_project = launch(false, None, &[], None);
-        assert_eq!(in_copy.args, in_project.args);
+    fn no_flag_trusts_a_folder_and_the_line_is_typed() {
+        // Whether Claude Code trusts the project's folder is the person's own setting.
+        let spec = launch(None, &[], None);
         assert_eq!(
-            in_copy.args,
+            spec.args,
             [
                 "--allowedTools",
                 "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),\
@@ -285,9 +281,9 @@ mod tests {
                 SAID_HOOK,
             ]
         );
-        assert!(in_copy.files.is_empty());
-        assert_eq!(in_copy.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
+        assert!(spec.files.is_empty());
+        assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         // What must reach the agent's commands rides in Claude Code's own environment.
-        assert_eq!(in_copy.env, [("CF4_SEAT".to_owned(), "pass".to_owned())]);
+        assert_eq!(spec.env, [("CF4_SEAT".to_owned(), "pass".to_owned())]);
     }
 }

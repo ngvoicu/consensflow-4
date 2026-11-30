@@ -93,7 +93,6 @@ dependencies = [
  "cf-panes",
  "cf-process",
  "cf-proto",
- "cf-worktrees",
  "serde",
  "serde_json",
  "tempfile",
@@ -147,17 +146,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cf-worktrees"
-version = "4.0.0-alpha.1"
-dependencies = [
- "cf-base",
- "cf-process",
- "cf-proto",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "cf4"
 version = "4.0.0-alpha.1"
 dependencies = [
@@ -169,7 +157,6 @@ dependencies = [
  "cf-ledger",
  "cf-process",
  "cf-proto",
- "cf-worktrees",
  "serde_json",
  "tempfile",
  "tokio",

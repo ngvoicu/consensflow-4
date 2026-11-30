@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SeatView } from "../bindings/SeatView";
-import { acceptedAs, COLUMNS, copyGoneAs, notRunningWords, runsNow, seatLine, seatNow, stoppedOrStartedBut, unsaid } from "./words";
+import { acceptedAs, COLUMNS, notRunningWords, runsNow, seatLine, seatNow, stoppedOrStartedBut, unsaid } from "./words";
 
 const seat = (over: Partial<SeatView>): SeatView => ({
   name: "w1",
@@ -17,33 +17,7 @@ const seat = (over: Partial<SeatView>): SeatView => ({
   ...over,
 });
 
-describe("what the window says of a copy and of a seat it was asked to change", () => {
-  it("says a copy is removed only when it was, and names a branch that is left", () => {
-    expect(copyGoneAs("T-1", { reason: "removed", branch_left: null })).toEqual(["T-1's copy is removed."]);
-    expect(copyGoneAs("T-1", { reason: "removed", branch_left: "cf4/T-1 holds commits" })).toEqual([
-      "T-1's copy is removed.",
-      "Its branch is left: cf4/T-1 holds commits.",
-    ]);
-    const gone = copyGoneAs("T-1", { reason: "notThere", branch_deleted: "cf4/T-1", branch_left: null }).join(" ");
-    expect(gone).toContain("no longer there");
-    expect(gone).not.toContain("is removed");
-    // What was done is said: the branch that was still there is deleted.
-    expect(gone.toLowerCase()).not.toContain("nothing was removed");
-    expect(gone).toContain("Its branch cf4/T-1, which holds nothing the project lacks, is deleted.");
-  });
-
-  it("says after an accept what became of the copy, each of the three ways", () => {
-    const merged = { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: false } as const;
-    expect(acceptedAs("T-1", merged, { reason: "removed", branch_left: "cf4/T-1 holds commits" })).toEqual([
-      "T-1 is merged into the project (0123456789).",
-      "Its copy is removed.",
-      "Its branch is left: cf4/T-1 holds commits.",
-    ]);
-    expect(acceptedAs("T-1", merged, { reason: "notThere", branch_deleted: null, branch_left: null })[1]).toBe(
-      "Its copy was no longer there.",
-    );
-  });
-
+describe("what the window says of an accept and of a seat it was asked to change", () => {
   it("says under a terminal that is not running what it waits for, and not that something will come when nothing will", () => {
     const off = (over: Partial<SeatView>) => notRunningWords(seat({ running: false, paneId: null, ...over }));
     expect(off({})).toEqual(["Its terminal is not running.", "It is started when there is something for it to read."]);
@@ -135,31 +109,7 @@ describe("the window's words", () => {
     expect(seatLine(seat({ harness: "pi", model: "big" }))).toBe("Pi · big");
   });
 
-  it("says what accepting came to, the copy that was kept and why included", () => {
-    expect(
-      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: false }, { reason: "removed", branch_left: null }),
-    ).toEqual(["T-1 is merged into the project (0123456789).", "Its copy is removed."]);
-    // With nothing to land, no merge was made, and none is said.
-    expect(
-      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: true }, { reason: "removed", branch_left: null }),
-    ).toEqual([
-      "T-1 is accepted. Its work changes nothing in the project, so no commit was made in the project (it is at 0123456789).",
-      "Its copy is removed.",
-    ]);
-    expect(
-      acceptedAs(
-        "T-1",
-        { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true, nothing_landed: false },
-        { reason: "kept", explanation: "a program is still working in it (process 7)", blocking_paths: ["build/out"], anyway_removes: true },
-      ),
-    ).toEqual([
-      "T-1 is merged into the project (0123456789).",
-      "Its copy is kept: a program is still working in it (process 7).",
-      "  build/out",
-    ]);
-    expect(acceptedAs("T-2", { status: "conflict", conflicting_paths: ["a.txt", "b.txt"], message: "" }, null)[0]).toBe(
-      "T-2 was not merged: it conflicts with the project in a.txt, b.txt.",
-    );
-    expect(acceptedAs("T-3", { status: "headMoved", expected: "a", actual: "b" }, null)).toHaveLength(2);
+  it("says of an accept that the task is finished and that nothing in the project's folder was changed", () => {
+    expect(acceptedAs("T-1")).toEqual(["T-1 is accepted: it is finished.", "Nothing in the project's folder was changed by accepting it."]);
   });
 });

@@ -308,18 +308,13 @@ function CellsOf({ cells, who, actions }: { cells: Cells; who: string; actions: 
 
 /** A task on the board: its number in the colour of its state, and its result when it has one. */
 export function TaskCard({ task, onOpen }: { task: TaskView; onOpen: () => void }) {
-  const route = task.copy ? task.copy.branch : task.assignee ? null : "nobody yet";
+  const route = task.assignee ? null : "nobody yet";
   return (
     <button type="button" className="card" data-state={task.state} onClick={onOpen}>
       <span className="card-number">{task.id}</span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
       {task.state === "done" ? <span className="card-result">{task.result ?? "Done"}</span> : null}
-      {task.state === "finished" && task.copy ? (
-        <span className="card-result" data-tone="kept">
-          Its copy is kept
-        </span>
-      ) : null}
     </button>
   );
 }

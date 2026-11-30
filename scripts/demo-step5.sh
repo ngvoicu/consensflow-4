@@ -42,7 +42,7 @@ echo "Building the host, the pages and the window..."
 (cd "$ROOT/apps/desktop" && cargo build -q --features pages-inside)
 
 if [ "$HARNESS" = claude ]; then
-    for name in cf4/T-1 "$BRANCH"; do
+    for name in "$BRANCH"; do
         if git -C "$ROOT" rev-parse -q --verify "refs/heads/$name" >/dev/null; then
             echo "This repository already has a branch $name; the demo would use and delete it." >&2
             exit 2
@@ -53,10 +53,7 @@ if [ "$HARNESS" = claude ]; then
 else
     mkdir -p "$DEMO/project"
     cd "$DEMO/project"
-    git init -q -b main
     echo demo > README.md
-    git add README.md
-    git -c user.name=Demo -c user.email=demo@example.com commit -q -m start
 fi
 PROJECT="$(pwd -P)"
 
@@ -67,9 +64,7 @@ finish() {
     wait "$HOST" 2>/dev/null || true
     if [ "$HARNESS" = claude ]; then
         cd "$ROOT"
-        git worktree remove --force "$DEMO/home/copies/project/T-1" 2>/dev/null || true
         git worktree remove --force "$DEMO/project" 2>/dev/null || true
-        git branch -q -D cf4/T-1 2>/dev/null || true
         git branch -q -D "$BRANCH" 2>/dev/null || true
     fi
     echo "The scratch folder is $DEMO"
@@ -78,14 +73,14 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add >/dev/null
-"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
-# The Chief works in the project's own folder, which here is new to the harness.
+# Both seats work in the project's own folder, which here is new to the harness.
 case "$HARNESS" in
     codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
     devin) set -- "$@" --respect-workspace-trust false ;;
     muse)  set -- "$@" --trust-workspace ;;
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
+"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" seat add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" say chief "Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1. Say in the task that the file is to be written directly, with no shell command and no git command. Do not accept it: I will look at it in the window and accept it myself. Tell me when it is done." >/dev/null
 
@@ -94,7 +89,7 @@ echo "The window is opening. In it:"
 echo "  - the Chief's terminal, on the right, is yours to type in"
 echo "  - the eye on the worker's row shows its terminal beside the Chief's; it is read only"
 echo "    until you switch typing on"
-echo "  - when T-1 is Done, click it, look at Changes, and Accept it. The Done column is at the"
+echo "  - when T-1 is Done, click it, read its result, and Accept it. The Done column is at the"
 echo "    board's right: drag the divider between the board and the terminals, or scroll the"
 echo "    board sideways"
 echo "Close the window to end the demo."

@@ -52,9 +52,6 @@ pub struct SeatLaunch<'a> {
     /// Where the pane runs, with no symbolic link in it: a harness that is told which folder
     /// to trust compares the folder as it resolves it.
     pub cwd: &'a Path,
-    /// Whether `cwd` is a copy ConsensFlow made of the project. A copy is trusted for the one
-    /// launch by the harness's own flag; the project's own folder is left to the person.
-    pub in_copy: bool,
     /// A folder the host made for this one launch. The adapter's files go here.
     pub launch_dir: &'a Path,
     /// The `cf4` program, for a hook of the harness's own to run: it leaves what the agent
@@ -269,7 +266,6 @@ mod tests {
                 model: None,
                 args: &own,
                 cwd: Path::new("/work/demo"),
-                in_copy: false,
                 launch_dir: Path::new("/launch/chief"),
                 cf4: Path::new("/bin/cf4"),
                 agent_env: &[],
@@ -369,7 +365,6 @@ mod tests {
                     model: Some("m"),
                     args: &[],
                     cwd: Path::new("/copies/demo/T-1"),
-                    in_copy: true,
                     launch_dir: Path::new("/launch/w1"),
                     cf4: Path::new("/bin/cf4"),
                     agent_env: &agent_env,

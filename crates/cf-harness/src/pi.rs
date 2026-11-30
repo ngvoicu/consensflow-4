@@ -21,11 +21,6 @@ const FLAGS: &[Flag] = &[
               replaced",
     },
     Flag {
-        flag: "--approve",
-        why: "only in a copy ConsensFlow made of the project: trusts the project's own Pi \
-              files there for this one launch; nothing is saved",
-    },
-    Flag {
         flag: "--session-id <a name the board made>",
         why: "the session's name, given as it starts and again when the seat comes back to \
               it; left out when the seat's own arguments say which session it is to be in",
@@ -93,9 +88,6 @@ impl Harness for Pi {
             "--append-system-prompt".to_owned(),
             role.to_string_lossy().into_owned(),
         ];
-        if seat.in_copy {
-            args.push("--approve".to_owned());
-        }
         if let Some(model) = seat.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -166,14 +158,13 @@ mod tests {
     use super::*;
     use crate::McpServer;
 
-    fn launch(in_copy: bool, model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
+    fn launch(model: Option<&str>, own: &[String], mcp: Option<&McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_SEAT".to_owned(), "pass".to_owned())];
         Pi.launch(&SeatLaunch {
             conversation: None,
             model,
             args: own,
             cwd: Path::new("/work/demo"),
-            in_copy,
             launch_dir: Path::new("/launch/w1"),
             cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
@@ -184,7 +175,7 @@ mod tests {
 
     #[test]
     fn the_door_is_a_file_handed_in_by_the_extension_written_for_this_launch() {
-        let spec = launch(false, None, &[], None);
+        let spec = launch(None, &[], None);
         assert_eq!(spec.program, "pi");
         assert_eq!(
             spec.args,
@@ -225,19 +216,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_copy_is_trusted_for_the_launch_and_the_persons_arguments_come_last() {
+    fn no_folder_is_trusted_for_the_person_and_their_arguments_come_last() {
         let own = vec!["--no-session".to_owned()];
-        let in_project = launch(false, Some("openai/small"), &own, None);
-        assert!(!in_project.args.contains(&"--approve".to_owned()));
-        let in_copy = launch(true, Some("openai/small"), &own, None);
+        let plain = launch(Some("openai/small"), &own, None);
+        assert!(!plain.args.contains(&"--approve".to_owned()));
+        let with_its_own = launch(Some("openai/small"), &own, None);
         assert_eq!(
-            in_copy.args,
+            with_its_own.args,
             [
                 "--extension",
                 "/launch/w1/cf4-door.mjs",
                 "--append-system-prompt",
                 "/launch/w1/role.md",
-                "--approve",
                 "--model",
                 "openai/small",
                 "--no-session"
@@ -316,7 +306,7 @@ console.log(JSON.stringify(out))
             args: vec!["mcp".to_owned()],
             env: vec![("CF4_SEAT".to_owned(), "pass".to_owned())],
         };
-        let spec = launch(true, None, &[], Some(&mcp));
+        let spec = launch(None, &[], Some(&mcp));
         let text = spec
             .env
             .iter()
@@ -344,7 +334,6 @@ console.log(JSON.stringify(out))
             model: Some("m"),
             args: &[],
             cwd: Path::new("/work/demo"),
-            in_copy: true,
             launch_dir: Path::new("/launch/w1"),
             cf4: Path::new("/bin/cf4"),
             agent_env: &[],

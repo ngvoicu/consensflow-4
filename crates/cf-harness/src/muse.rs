@@ -17,11 +17,6 @@ const FLAGS: &[Flag] = &[
               reaches the board. The seat's pass is handed to it by name, not written out",
     },
     Flag {
-        flag: "--trust-workspace",
-        why: "only in a copy ConsensFlow made of the project: trusts that folder for this one \
-              run; Muse Code does not save it",
-    },
-    Flag {
         flag: "--model <model>",
         why: "only when the seat names a model",
     },
@@ -59,9 +54,6 @@ impl Harness for Muse {
             args.push("-c".to_owned());
             args.push(format!("mcpServers.{}={server}", mcp.name));
         }
-        if seat.in_copy {
-            args.push("--trust-workspace".to_owned());
-        }
         if let Some(model) = seat.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -88,12 +80,11 @@ mod tests {
 
     use super::*;
 
-    fn launch(in_copy: bool, model: Option<&str>, own: &[String]) -> LaunchSpec {
-        launch_with(in_copy, model, own, None)
+    fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
+        launch_with(model, own, None)
     }
 
     fn launch_with(
-        in_copy: bool,
         model: Option<&str>,
         own: &[String],
         mcp: Option<&crate::McpServer>,
@@ -104,7 +95,6 @@ mod tests {
             model,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),
-            in_copy,
             launch_dir: Path::new("/launch/w1"),
             cf4: Path::new("/bin/cf4"),
             agent_env: &agent_env,
@@ -124,7 +114,7 @@ mod tests {
                 ("CF4_ROLE".to_owned(), "worker".to_owned()),
             ],
         };
-        let spec = launch_with(true, None, &[], Some(&mcp));
+        let spec = launch_with(None, &[], Some(&mcp));
         assert_eq!(spec.args[0], "-c");
         let (key, value) = spec.args[1].split_once('=').unwrap();
         // One server under its own key: the person's own servers are neither read nor named.
@@ -153,21 +143,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_copy_is_trusted_for_the_run_and_the_persons_arguments_come_last() {
-        let in_project = launch(false, None, &[]);
-        assert_eq!(in_project.program, "muse");
-        assert!(in_project.args.is_empty());
+    fn no_folder_is_trusted_for_the_person_and_their_arguments_come_last() {
+        let plain = launch(None, &[]);
+        assert_eq!(plain.program, "muse");
+        assert!(plain.args.is_empty());
         let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
-        let in_copy = launch(true, Some("muse-spark-1.3"), &own);
+        let with_its_own = launch(Some("muse-spark-1.3"), &own);
         assert_eq!(
-            in_copy.args,
-            ["--trust-workspace", "--model", "muse-spark-1.3", "--approval-mode", "never"]
+            with_its_own.args,
+            ["--model", "muse-spark-1.3", "--approval-mode", "never"]
         );
     }
 
     #[test]
     fn the_line_is_typed_and_the_role_text_is_read_with_the_first_inbox() {
-        let spec = launch(true, None, &[]);
+        let spec = launch(None, &[]);
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         assert!(!spec.briefed);
         assert!(spec.files.is_empty());

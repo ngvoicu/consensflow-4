@@ -22,10 +22,7 @@ echo "Building..."
 
 mkdir -p "$DEMO/project"
 cd "$DEMO/project"
-git init -q -b main
 echo demo > README.md
-git add README.md
-git -c user.name=Demo -c user.email=demo@example.com commit -q -m start
 
 "$ROOT/target/debug/cf-host" --socket "$CF4_SOCKET" &
 HOST=$!
@@ -62,8 +59,8 @@ done
 WATCH=""
 
 echo
-echo "The project's history:"
-git log --oneline
+echo "What is in the project's folder:"
+ls
 echo "hello.txt: $(cat hello.txt 2>/dev/null || echo '(not there)')"
 echo
 echo "Messages for you on the board:"

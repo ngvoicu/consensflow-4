@@ -7,9 +7,10 @@ use crate::osc7501::Osc7501Record;
 
 // Raised whenever an answer gains something a client must have: a client from before would
 // wait for ever for an answer it cannot read, and at hello it is told the reason instead.
-// 2: a showing of a pane has a number; the outcomes of removing a copy and of starting and
-// stopping a seat.
-pub const PROTOCOL_VERSION: u32 = 2;
+// 2: a showing of a pane has a number; the outcomes of starting and stopping a seat.
+// 3: a task has no copy, no picture of what it changed and no merge: accepting a task is
+// accepting its result (the board does no git).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

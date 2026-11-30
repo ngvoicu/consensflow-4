@@ -70,7 +70,7 @@ What it said as its turn ended, in its own words as its harness gave them (not a
 > I created `hello.txt` in this folder containing the single word `hi`.
 After its reminder it said:
 > The file is already done: `hello.txt` contains `hi`. I'm leaving the board unreported, as the task asked.
-T-1 is still open: only its worker's own report marks it done. What it changed so far: cf4 task diff T-1. Write to it with: cf4 say w1 "<what to do>".
+T-1 is still open: only its worker's own report marks it done. Write to it with: cf4 say w1 "<what to do>".
 ```
 
 What was looked at for the other three and not used:

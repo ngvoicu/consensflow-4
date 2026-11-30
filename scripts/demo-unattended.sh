@@ -7,12 +7,15 @@
 #   WINDOW=0 scripts/demo-unattended.sh codex     no window: it prints the board and ends
 #
 # You give the feature to the Chief. The Chief writes a task and gives it to the worker; the
-# worker makes the change in a copy of its own; the Chief looks at what it changed, checks it
-# itself, merges it into the project, and tells you which commit landed and what it checked.
-# Then ask the Chief anything in its terminal: what landed, what it checked, and how.
+# worker makes the change in the project's folder; the Chief checks it itself there, accepts
+# the result, and tells you what was done and what it checked. Then ask the Chief anything
+# in its terminal: what was done, what it checked, and how.
+#
+# The board does no git: nothing is copied, merged or committed by it. The scratch project
+# is a plain folder.
 #
 # There is no lead yet: the Chief does here what a lead will do for its feature (delegate,
-# review, check, merge), and nobody above it checks its work a second time.
+# review, check, accept), and nobody above it checks its work a second time.
 #
 # Everything happens in a scratch folder this script makes and names at the end. None of your
 # harness settings are read or changed. In the scratch folder only, the seats are started so
@@ -53,7 +56,7 @@ if [ "$WINDOW" = 1 ]; then
 fi
 
 if [ "$HARNESS" = claude ]; then
-    for name in cf4/T-1 "$BRANCH"; do
+    for name in "$BRANCH"; do
         if git -C "$ROOT" rev-parse -q --verify "refs/heads/$name" >/dev/null; then
             echo "This repository already has a branch $name; the demo would use and delete it." >&2
             exit 2
@@ -64,10 +67,7 @@ if [ "$HARNESS" = claude ]; then
 else
     mkdir -p "$DEMO/project"
     cd "$DEMO/project"
-    git init -q -b main
     echo demo > README.md
-    git add README.md
-    git -c user.name=Demo -c user.email=demo@example.com commit -q -m start
 fi
 PROJECT="$(pwd -P)"
 
@@ -78,9 +78,7 @@ finish() {
     wait "$HOST" 2>/dev/null || true
     if [ "$HARNESS" = claude ]; then
         cd "$ROOT"
-        git worktree remove --force "$DEMO/home/copies/project/T-1" 2>/dev/null || true
         git worktree remove --force "$DEMO/project" 2>/dev/null || true
-        git branch -q -D cf4/T-1 2>/dev/null || true
         git branch -q -D "$BRANCH" 2>/dev/null || true
     fi
     echo "The scratch folder is $DEMO"
@@ -89,21 +87,21 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add >/dev/null
-"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
-# The Chief works in the project's own folder, which here is new to the harness.
+# Both seats work in the project's own folder, which here is new to the harness.
 case "$HARNESS" in
     codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
     devin) set -- "$@" --respect-workspace-trust false ;;
     muse)  set -- "$@" --trust-workspace ;;
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
+"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" seat add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
-"$CF4" say chief "This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1; say in the task that the file is to be written directly, with no shell command and no git command. When w1 reports, look at what it changed with cf4 task diff, and check it yourself: read the file in the copy the diff names, and confirm it holds exactly the word hi. If it is right, accept it with the name the diff ends with. If it is not, send it back with what to change. When it is merged, tell me with cf4 say you: which commit landed in the project, and what you checked yourself." >/dev/null
+"$CF4" say chief "This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1; say in the task that the file is to be written directly, with no shell command and no git command. When w1 reports, check it yourself: read hello.txt in this folder, and confirm it holds exactly the word hi. If it is right, accept the result with cf4 task accept T-1. If it is not, send it back with what to change. When it is accepted, tell me with cf4 say you: what was done, and what you checked yourself." >/dev/null
 
 if [ "$WINDOW" != 1 ]; then
     # No window: the board is printed as it stands, until the task is finished and the
     # Chief has told you, or ten minutes have gone.
-    echo "No window. Waiting for the task to be merged and the Chief to tell you..."
+    echo "No window. Waiting for the task to be accepted and the Chief to tell you..."
     tries=0
     while [ "$tries" -lt 300 ]; do
         board="$("$CF4" board 2>/dev/null || true)"
@@ -119,8 +117,7 @@ if [ "$WINDOW" != 1 ]; then
     echo "What the Chief wrote to you:"
     "$CF4" inbox
     echo
-    echo "What is in the project now:"
-    git -C "$PROJECT" log --oneline | head -5
+    echo "What is in the project's folder now:"
     ls "$PROJECT"
     exit 0
 fi

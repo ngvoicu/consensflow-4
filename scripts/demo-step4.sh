@@ -39,7 +39,7 @@ echo "Building..."
 if [ "$HARNESS" = claude ]; then
     # This run makes two branches in this repository and deletes them at its end. One that
     # is there already is yours, and is left alone.
-    for name in cf4/T-1 "$BRANCH"; do
+    for name in "$BRANCH"; do
         if git -C "$ROOT" rev-parse -q --verify "refs/heads/$name" >/dev/null; then
             echo "This repository already has a branch $name; the demo would use and delete it." >&2
             exit 2
@@ -50,10 +50,7 @@ if [ "$HARNESS" = claude ]; then
 else
     mkdir -p "$DEMO/project"
     cd "$DEMO/project"
-    git init -q -b main
     echo demo > README.md
-    git add README.md
-    git -c user.name=Demo -c user.email=demo@example.com commit -q -m start
 fi
 PROJECT="$(pwd -P)"
 
@@ -67,9 +64,7 @@ finish() {
     if [ "$HARNESS" = claude ]; then
         # Everything this run put into the repository is taken out again.
         cd "$ROOT"
-        git worktree remove --force "$DEMO/home/copies/project/T-1" 2>/dev/null || true
         git worktree remove --force "$DEMO/project" 2>/dev/null || true
-        git branch -q -D cf4/T-1 2>/dev/null || true
         git branch -q -D "$BRANCH" 2>/dev/null || true
     fi
 }
@@ -77,14 +72,14 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add
-"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
-# The Chief works in the project's own folder, which here is new to the harness.
+# Both seats work in the project's own folder, which here is new to the harness.
 case "$HARNESS" in
     codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
     devin) set -- "$@" --respect-workspace-trust false ;;
     muse)  set -- "$@" --trust-workspace ;;
     agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
 esac
+"$CF4" seat add w1 --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
 "$CF4" seat add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@"
 # A seat that asks before a step waits for an answer in its terminal, and nobody is at these.
 # Claude Code asks before a shell command here (it is not started in its never-ask mode: its
@@ -127,8 +122,8 @@ if [ "$asking" -ge 5 ]; then
 fi
 
 echo
-echo "The project's last commits:"
-git log --oneline -3
+echo "What is in the project's folder:"
+ls
 echo "hello.txt: $(cat hello.txt 2>/dev/null || echo '(not there)')"
 echo
 echo "Messages for you on the board:"

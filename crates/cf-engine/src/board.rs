@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use cf_base::time::Clock;
 use cf_ledger::{
-    Accepting, Ledger, LedgerError, Message, NewMessage, NewSeat, Party, Project, Seat, Task,
+    Ledger, LedgerError, Message, NewMessage, NewSeat, Party, Project, Seat, Task,
 };
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::SeatSpec;
 use cf_proto::{
-    MessageKind, MessageView, ProjectView, SeatRole, TaskState, TaskView, WorktreeRecord,
+    MessageKind, MessageView, ProjectView, SeatRole, TaskState, TaskView,
 };
 use thiserror::Error;
 
@@ -63,30 +63,6 @@ impl Caller {
 pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
-}
-
-/// What is left of a task's copy when its merge is found made: the host looks, the board
-/// says it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CopyLeft {
-    /// Its folder is there: kept, since nobody looked at what its terminal left.
-    ItsFolder,
-    /// Its folder is not there, and git still keeps something for the copy: its removal was
-    /// under way. Kept on the board, and said as what it is.
-    NoFolder,
-    /// Nothing: the accept had removed it. The board lists none.
-    Nothing,
-}
-
-/// What became of a merge that was about to be made and was never written down as made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Settled {
-    /// Its commit is in its branch: the task is written down as accepted, its copy kept.
-    Accepted,
-    /// It is not: the merge was not made, and the task waits to be accepted as before.
-    NotMade,
-    /// The project could not be read: it stays written down, to be looked for again.
-    Unknown,
 }
 
 /// Why a worker is not getting on with its task, as whoever decides on the task is told.
@@ -852,8 +828,8 @@ impl Board {
         }
     }
 
-    /// Whether a task may be given to a seat. Nothing is changed: the host makes the task's
-    /// copy first and then calls [`Board::assigned`].
+    /// Whether a task may be given to a seat. Nothing is changed: [`Board::assigned`] does
+    /// that.
     pub fn may_assign(
         &self,
         caller: &Caller,
@@ -886,29 +862,14 @@ impl Board {
         Ok((task, seat))
     }
 
-    /// Records that a task was given to a seat, with the copy made for it, and writes the
-    /// task into the seat's inbox.
-    pub fn assigned(
-        &self,
-        caller: &Caller,
-        task: &Task,
-        seat: &Seat,
-        copy: &WorktreeRecord,
-    ) -> Result<Task, BoardError> {
+    /// Records that a task was given to a seat, and writes the task into the seat's inbox.
+    pub fn assigned(&self, caller: &Caller, task: &Task, seat: &Seat) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.assigned_as_one(caller, task, seat, copy))
+        self.ledger.atomic(|| self.assigned_as_one(caller, task, seat))
     }
 
-    fn assigned_as_one(
-        &self,
-        caller: &Caller,
-        task: &Task,
-        seat: &Seat,
-        copy: &WorktreeRecord,
-    ) -> Result<Task, BoardError> {
+    fn assigned_as_one(&self, caller: &Caller, task: &Task, seat: &Seat) -> Result<Task, BoardError> {
         let now = self.now();
-        self.ledger.copy_put(task.id, copy)?;
         self.ledger.task_set_assignee(task.id, Some(seat.id), now)?;
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
         self.ledger.message_add(
@@ -1004,14 +965,10 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// Whether a task may be accepted. Nothing is changed: the host merges the task's copy
-    /// and then calls [`Board::accepted`].
-    pub fn may_accept(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        task_id: i64,
-    ) -> Result<(Task, WorktreeRecord), BoardError> {
+    /// Whether a task's result may be accepted. Nothing is changed: [`Board::accepted`]
+    /// does that. The work is where its worker did it, in the project's folder: accepting
+    /// changes nothing there.
+    pub fn may_accept(&self, caller: &Caller, project: &Project, task_id: i64) -> Result<Task, BoardError> {
         self.lead(caller, project, "accept a task")?;
         let task = self.task_in(project, task_id)?;
         if task.state == TaskState::Finished {
@@ -1026,175 +983,21 @@ impl Board {
                 task_label(task.id)
             ));
         }
-        let copy = self.ledger.copy_of(task.id)?.ok_or_else(|| {
-            BoardError::NotFound(format!("{} has no copy to merge", task_label(task.id)))
-        })?;
-        Ok((task, copy))
+        Ok(task)
     }
 
-    /// The kept copy the person asks to have removed, and whether they may: theirs alone to
-    /// ask, and only for a task that is finished. A task that is not accepted yet still
-    /// needs its copy.
-    pub fn may_remove_copy(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        task_id: i64,
-    ) -> Result<(Task, WorktreeRecord), BoardError> {
-        Self::person_only(caller, "remove a task's copy")?;
-        let task = self.task_in(project, task_id)?;
-        if task.state != TaskState::Finished {
-            return refused(format!(
-                "{} is not finished: its copy holds work that is not in the project yet",
-                task_label(task.id)
-            ));
-        }
-        let copy = self.ledger.copy_of(task.id)?.ok_or_else(|| {
-            BoardError::NotFound(format!("{} has no copy left to remove", task_label(task.id)))
-        })?;
-        Ok((task, copy))
-    }
-
-    /// Records that a finished task's kept copy is gone.
-    pub fn copy_removed(&self, task_id: i64) -> Result<Task, BoardError> {
-        self.ledger.copy_remove(task_id)?;
-        self.reread(task_id)
-    }
-
-    /// Records that a task's work was merged. `copy_removed` says whether its copy is gone.
-    pub fn accepted(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
+    /// Records that a task's result was accepted: the task is finished.
+    pub fn accepted(&self, task_id: i64) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.accepted_as_one(task_id, copy_removed))
+        self.ledger.atomic(|| self.accepted_as_one(task_id))
     }
 
-    fn accepted_as_one(&self, task_id: i64, copy_removed: bool) -> Result<Task, BoardError> {
+    fn accepted_as_one(&self, task_id: i64) -> Result<Task, BoardError> {
         self.ledger
             .task_set_state(task_id, TaskState::Finished, self.now())?;
-        // Written down as made: nothing of the merge is left to look for.
-        self.ledger.accepting_clear(task_id)?;
         // And the task's conversation is over: nobody comes back to it.
         self.ledger.conversations_forget_for_task(task_id)?;
-        if copy_removed {
-            self.ledger.copy_remove(task_id)?;
-        }
         self.reread(task_id)
-    }
-
-    /// Writes down that a task's merge is about to be made: this commit into this branch,
-    /// asked for by `caller`. Every check has passed by now. It is taken away when the task
-    /// is written down as accepted; one that is still there later is an accept nobody heard
-    /// the end of, and is settled by what the project holds ([`Board::settle_accepting`]).
-    pub fn accepting(
-        &self,
-        task_id: i64,
-        commit: &str,
-        branch: &str,
-        caller: &Caller,
-    ) -> Result<(), BoardError> {
-        let asked_by = match caller {
-            Caller::Seat(seat) => Some(seat.id),
-            Caller::Person => None,
-        };
-        self.ledger
-            .accepting_set(task_id, commit, branch, asked_by, self.now())?;
-        Ok(())
-    }
-
-    /// Settles a merge that was about to be made and was never written down as made, by
-    /// whether its commit is in its branch (`in_branch`; an `Err` is why the project could
-    /// not be read).
-    ///
-    /// In the branch: the merge was made. The task is written down as accepted, and
-    /// whoever asked is told, who was never answered. Its copy is kept, since nobody looked
-    /// at what its terminal left; unless `copy_gone` says the copy had been removed already
-    /// (the accept removes it before the task is written down), and then the board lists
-    /// none. Not in the branch: the merge was not made, and the task waits to be accepted
-    /// as before. Not readable: it stays written down, to be looked for again, and whoever
-    /// asked is told why, once.
-    pub fn settle_accepting(
-        &self,
-        mark: &Accepting,
-        in_branch: Result<bool, String>,
-        copy: CopyLeft,
-    ) -> Result<Settled, BoardError> {
-        // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.settle_accepting_as_one(mark, in_branch, copy))
-    }
-
-    fn settle_accepting_as_one(
-        &self,
-        mark: &Accepting,
-        in_branch: Result<bool, String>,
-        copy_left: CopyLeft,
-    ) -> Result<Settled, BoardError> {
-        let Some(task) = self.ledger.task(mark.task_id)? else {
-            return Ok(Settled::NotMade);
-        };
-        // Whoever asked, if that seat is still on the board; the person otherwise.
-        let asked = match mark.asked_by {
-            Some(seat_id) => self.ledger.seat(seat_id)?.map(|seat| Party::Seat(seat.id)),
-            None => None,
-        };
-        let for_the_person = asked.is_none();
-        let label = task_label(task.id);
-        let note = |body: &str| {
-            self.ledger.message_add(
-                &NewMessage {
-                    project_id: task.project_id,
-                    to: asked.unwrap_or(Party::Person),
-                    from: Party::Board,
-                    task_id: Some(task.id),
-                    kind: MessageKind::Note,
-                    body,
-                    reply_to: None,
-                },
-                self.now(),
-            )
-        };
-        match in_branch {
-            Ok(true) => {
-                // Only a task that still waits to be accepted: one that was written down
-                // meanwhile needs nothing but the mark gone.
-                if task.state == TaskState::Done {
-                    self.ledger
-                        .task_set_state(task.id, TaskState::Finished, self.now())?;
-                    self.ledger.conversations_forget_for_task(task.id)?;
-                    if copy_left == CopyLeft::Nothing {
-                        self.ledger.copy_remove(task.id)?;
-                    }
-                    let copy = self.ledger.copy_of(task.id)?;
-                    let found = match (&copy, copy_left) {
-                        (Some(copy), CopyLeft::ItsFolder) => text::CopyFound::Kept(&copy.path),
-                        (Some(copy), CopyLeft::NoFolder) => {
-                            text::CopyFound::KeptWithNoFolder(&copy.path)
-                        }
-                        _ => text::CopyFound::Gone,
-                    };
-                    note(&text::merged_unwritten_body(
-                        &label,
-                        &mark.commit,
-                        &mark.branch,
-                        &found,
-                        for_the_person,
-                    ))?;
-                }
-                self.ledger.accepting_clear(task.id)?;
-                Ok(Settled::Accepted)
-            }
-            Ok(false) => {
-                self.ledger.accepting_clear(task.id)?;
-                Ok(Settled::NotMade)
-            }
-            Err(why) => {
-                if !mark.told && task.state == TaskState::Done {
-                    note(&text::merge_not_looked_for_body(&label, &mark.branch, &why))?;
-                    self.ledger.accepting_set_told(task.id)?;
-                }
-                Ok(Settled::Unknown)
-            }
-        }
     }
 
     /// Sends a done task back to its seat with what to change.
@@ -1233,11 +1036,6 @@ impl Board {
         }
         let now = self.now();
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
-        // Sent back, it is not being merged: a merge nobody heard the end of was not made,
-        // or the task would not be here to send back with its work still its own.
-        self.ledger.accepting_clear(task.id)?;
-        // And what was looked at was the round that is over: the next is looked at afresh.
-        self.ledger.task_shown_clear(task.id)?;
         self.new_round(task.id)?;
         self.ledger.message_add(
             &NewMessage {
@@ -1649,7 +1447,6 @@ impl Board {
             state: task.state,
             assignee,
             result: task.result.clone(),
-            copy: self.ledger.copy_of(task.id)?,
         })
     }
 
@@ -1707,18 +1504,6 @@ mod tests {
         }
     }
 
-    fn copy_for(task: &Task) -> WorktreeRecord {
-        WorktreeRecord {
-            task_id: task_label(task.id),
-            path: format!("/copies/demo/{}", task_label(task.id)),
-            branch: format!("cf4/{}", task_label(task.id)),
-            base_commit: "abc".to_owned(),
-            carried_paths: Vec::new(),
-            uncopied_main_changes: Vec::new(),
-            git_name: None,
-        }
-    }
-
     /// A task the Chief wrote and gave to the worker.
     fn given(demo: &Demo) -> Task {
         let task = demo
@@ -1730,7 +1515,7 @@ mod tests {
             .may_assign(&demo.chief, &demo.project, task.id, "w1")
             .unwrap();
         demo.board
-            .assigned(&demo.chief, &task, &seat, &copy_for(&task))
+            .assigned(&demo.chief, &task, &seat)
             .unwrap()
     }
 
@@ -1910,14 +1695,12 @@ mod tests {
         assert_eq!(told[0].kind, MessageKind::Result);
         assert_eq!(told[0].body, "T-1 is done: hello.txt says hi");
 
-        let (task, copy) = demo
+        let task = demo
             .board
             .may_accept(&demo.chief, &demo.project, task.id)
             .unwrap();
-        assert_eq!(copy.branch, "cf4/T-1");
-        let finished = demo.board.accepted(task.id, true).unwrap();
+        let finished = demo.board.accepted(task.id).unwrap();
         assert_eq!(finished.state, TaskState::Finished);
-        assert!(demo.board.task_view(&finished).unwrap().copy.is_none());
         // The worker is free for the next task.
         assert!(demo
             .board
@@ -2111,7 +1894,7 @@ mod tests {
         let task = demo.board.task_new(&demo.chief, &demo.project, "Say hi", "Write hi.").unwrap();
         let (task, seat) = demo.board.may_assign(&demo.chief, &demo.project, task.id, "w1").unwrap();
         // Written to it between its task being written and being given.
-        demo.board.assigned(&demo.chief, &task, &seat, &copy_for(&task)).unwrap();
+        demo.board.assigned(&demo.chief, &task, &seat).unwrap();
         demo.board.say(&Caller::Person, &demo.project, "w1", "Use tabs.").unwrap();
         demo.board.say(&demo.chief, &demo.project, "w1", "And be quick.").unwrap();
         let kinds: Vec<MessageKind> = read(&demo, &demo.worker).into_iter().map(|m| m.kind).collect();
@@ -2162,7 +1945,6 @@ mod tests {
             "Worker w1 ended its turn on T-1 without reporting a result",
             "T-1 is still open",
             // Each thing it names is the Chief's to run.
-            "cf4 task diff T-1",
             "cf4 say w1 ",
         ] {
             assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
@@ -2201,7 +1983,6 @@ mod tests {
             "in its own words",
             "not a report",
             "T-1 is still open",
-            "cf4 task diff T-1",
             "cf4 say w1 ",
         ] {
             assert!(body.contains(part), "{part:?} is not in: {body}");
@@ -2588,7 +2369,7 @@ mod tests {
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         let asked = read(&demo, &demo.chief);
         let question = asked.iter().find(|m| m.kind == MessageKind::Question).unwrap().id;
-        demo.board.accepted(task.id, true).unwrap();
+        demo.board.accepted(task.id).unwrap();
         match demo.board.answer(&demo.chief, &demo.project, question, "Yes, add one.") {
             Err(BoardError::Refused(why)) => {
                 assert!(why.contains("w1 asked this about T-1, which is finished"), "{why}");
@@ -2687,7 +2468,7 @@ mod tests {
         read(&demo, &demo.worker);
         demo.board.say(&demo.chief, &demo.project, "w1", "And again.").unwrap();
         assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
-        assert!(read(&demo, &demo.chief)[0].body.contains("What it changed so far: cf4 task diff T-1."));
+        assert!(!read(&demo, &demo.chief)[0].body.contains("cf4 task diff"));
         // A seat that holds no work under way is told of to nobody.
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
@@ -2701,116 +2482,6 @@ mod tests {
         assert!(told[0].body.contains("T-1 is still open: no new result has been reported since it was sent back."), "{}", told[0].body);
         assert!(!told[0].body.contains("nothing was reported"), "{}", told[0].body);
         assert!(!demo.board.tell_of(seat_of(&demo.chief).id, &error).unwrap());
-    }
-
-    #[test]
-    fn a_merge_nobody_heard_the_end_of_is_settled_by_what_the_project_holds() {
-        // The board writes down a merge it is about to make. If the host stops between the
-        // merge and the task being written down as accepted, that is all that is left.
-        let reported = || {
-            let demo = demo();
-            let task = given(&demo);
-            read(&demo, &demo.worker);
-            demo.board.task_finish(&demo.worker, None, "done").unwrap();
-            read(&demo, &demo.chief);
-            demo.board
-                .accepting(task.id, "c0ffee1234567890", "main", &demo.chief)
-                .unwrap();
-            (demo, task)
-        };
-        let mark = |demo: &Demo, task: &Task| demo.board.ledger().accepting_of(task.id).unwrap();
-        let state = |demo: &Demo, task: &Task| demo.board.ledger().task(task.id).unwrap().unwrap().state;
-
-        // In its branch: the merge was made. The task is finished, its copy kept, and the
-        // Chief, who asked and was never answered, is told.
-        let (demo, task) = reported();
-        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::ItsFolder).unwrap();
-        assert_eq!(settled, Settled::Accepted);
-        assert_eq!(state(&demo, &task), TaskState::Finished);
-        assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
-        assert_eq!(mark(&demo, &task), None);
-        let told = read(&demo, &demo.chief);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
-        assert_eq!(
-            told[0].body,
-            "T-1's work is in the project (c0ffee1234, in main). It was being accepted when the \
-             board stopped hearing of it, and the board had not written that down, so you were \
-             not answered. T-1 is finished now. Its copy was kept at /copies/demo/T-1: nothing \
-             there was looked at since. Removing it is the person's to ask."
-        );
-        assert!(read(&demo, &Caller::Person).is_empty());
-        // Asked again, it is said to be merged already.
-        let again = demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap_err();
-        assert!(again.to_string().contains("T-1 is finished: it was accepted before"), "{again}");
-
-        // Not in its branch: the merge was not made. The task waits as before, and nobody
-        // is told anything.
-        let (demo, task) = reported();
-        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false), CopyLeft::ItsFolder).unwrap();
-        assert_eq!(settled, Settled::NotMade);
-        assert_eq!(state(&demo, &task), TaskState::Done);
-        assert_eq!(mark(&demo, &task), None);
-        assert!(read(&demo, &demo.chief).is_empty() && read(&demo, &Caller::Person).is_empty());
-        demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap();
-
-        // The project cannot be read: it stays written down, and whoever asked is told
-        // why, once, however often it is looked for.
-        let (demo, task) = reported();
-        for _ in 0..2 {
-            let unread = Err("the project's folder is not there".to_owned());
-            let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), unread, CopyLeft::ItsFolder).unwrap();
-            assert_eq!(settled, Settled::Unknown);
-        }
-        assert_eq!(state(&demo, &task), TaskState::Done);
-        assert!(mark(&demo, &task).is_some());
-        let told = read(&demo, &demo.chief);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].body.contains("could not be read from the project: the project's folder is not there"), "{}", told[0].body);
-        // Found later, it is settled as any other.
-        let settled = demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::ItsFolder).unwrap();
-        assert_eq!((settled, state(&demo, &task)), (Settled::Accepted, TaskState::Finished));
-
-        // The person asked: the person is told, and how to remove the copy.
-        let (demo, task) = reported();
-        demo.board.accepting(task.id, "c0ffee1234567890", "main", &Caller::Person).unwrap();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::ItsFolder).unwrap();
-        let told = read(&demo, &Caller::Person);
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].body.ends_with("Remove it when you have looked: cf4 copy remove T-1"), "{}", told[0].body);
-        assert!(read(&demo, &demo.chief).is_empty());
-
-        // Its copy had been removed already: the board lists none, and says so.
-        let (demo, task) = reported();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::Nothing).unwrap();
-        assert_eq!(state(&demo, &task), TaskState::Finished);
-        assert!(demo.board.ledger().copy_of(task.id).unwrap().is_none());
-        let told = read(&demo, &demo.chief);
-        assert!(told[0].body.ends_with("T-1 is finished now. Its copy is removed."), "{}", told[0].body);
-        // Its folder gone and git not done with it: kept on the board, and said as that.
-        let (demo, task) = reported();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(true), CopyLeft::NoFolder).unwrap();
-        assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
-        let told = read(&demo, &demo.chief);
-        assert!(
-            told[0].body.ends_with("T-1 is finished now. Its copy's folder (/copies/demo/T-1) is gone, and git still keeps something for the copy. Letting it go is the person's to ask."),
-            "{}",
-            told[0].body
-        );
-        assert!(!told[0].body.contains("was kept at"), "{}", told[0].body);
-        // A merge that was not made leaves the copy on the board, whatever is said of it.
-        let (demo, task) = reported();
-        demo.board.settle_accepting(&mark(&demo, &task).unwrap(), Ok(false), CopyLeft::Nothing).unwrap();
-        assert!(demo.board.ledger().copy_of(task.id).unwrap().is_some());
-
-        // Written down as accepted in the ordinary way, or sent back: nothing is left to
-        // look for.
-        let (demo, task) = reported();
-        demo.board.accepted(task.id, true).unwrap();
-        assert_eq!(mark(&demo, &task), None);
-        let (demo, task) = reported();
-        demo.board.rework(&demo.chief, &demo.project, task.id, "Say hello instead.").unwrap();
-        assert_eq!(mark(&demo, &task), None);
     }
 
     #[test]
@@ -2855,11 +2526,11 @@ mod tests {
         demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
         assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
-        demo.board.accepted(first.id, true).unwrap();
+        demo.board.accepted(first.id).unwrap();
         read(&demo, &demo.chief);
         let second = demo.board.task_new(&demo.chief, &demo.project, "Say bye", "Write bye.").unwrap();
         let (second, seat) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
-        demo.board.assigned(&demo.chief, &second, &seat, &copy_for(&second)).unwrap();
+        demo.board.assigned(&demo.chief, &second, &seat).unwrap();
 
         assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
         assert!(read(&demo, &demo.chief).is_empty());
@@ -2930,7 +2601,6 @@ mod tests {
             "Worker w1, in the middle of T-1, has not read what was last written to it: \
              it was told twice and has not read",
             // The task did reach it, and it may have changed something.
-            "cf4 task diff T-1",
             "cf4 say w1 ",
         ] {
             assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
@@ -3007,7 +2677,7 @@ mod tests {
         let w1 = board.caller(Some("pass-w1")).unwrap();
         let task = board.task_new(&you, &project, "Say hi", "Write hi.").unwrap();
         let (task, seat) = board.may_assign(&you, &project, task.id, "w1").unwrap();
-        let task = board.assigned(&you, &task, &seat, &copy_for(&task)).unwrap();
+        let task = board.assigned(&you, &task, &seat).unwrap();
         board.inbox(&w1, &project).unwrap();
         assert!(board.tell_of(seat.id, &Trouble::TerminalEnded).unwrap());
         let told = board.inbox(&you, &project).unwrap();

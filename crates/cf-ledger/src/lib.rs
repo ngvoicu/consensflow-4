@@ -4,13 +4,13 @@
 use std::cell::Cell;
 use std::path::Path;
 
-use cf_proto::{MessageKind, SeatRole, TaskState, WorktreeRecord};
+use cf_proto::{MessageKind, SeatRole, TaskState};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -29,7 +29,19 @@ const UPGRADES: &[(i64, &str)] = &[
     (13, SEAT_PROCESSES),
     (14, SEAT_PROCESSES_CLOSED),
     (15, SEAT_PROCESSES_TERMINAL),
+    (16, NO_GIT),
 ];
+
+/// The board does no git (the owner, 2026-11-30): a task has no copy of the project, no
+/// picture of what it changed and no merge. What was kept of those goes; a process row
+/// that said "an accept kept the seat's copy with it" says "a host ended its terminal",
+/// which is what that was.
+const NO_GIT: &str = "
+DROP TABLE IF EXISTS task_copies;
+DROP TABLE IF EXISTS task_shown;
+DROP TABLE IF EXISTS accepting;
+UPDATE seat_processes SET closed = 1 WHERE closed = 2;
+";
 
 /// Which terminal a process was written down for: the system's unique id of that
 /// terminal's own program (0 where it was not written). A seat has one terminal after
@@ -158,8 +170,6 @@ pub enum Closed {
     /// close, the host's own orderly end), and ended then what it ends of what the
     /// terminal had started. What still runs was left on purpose or was out of its reach.
     ByAHost,
-    /// An accept kept the seat's copy with it running there, and said so.
-    KeptByAnAccept,
 }
 
 impl Closed {
@@ -167,42 +177,15 @@ impl Closed {
         match self {
             Self::No => 0,
             Self::ByAHost => 1,
-            Self::KeptByAnAccept => 2,
         }
     }
 
     fn read(stored: i64) -> Self {
         match stored {
             0 => Self::No,
-            2 => Self::KeptByAnAccept,
             _ => Self::ByAHost,
         }
     }
-}
-
-/// A merge that was about to be made: see `accepting` in the layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Accepting {
-    pub task_id: i64,
-    /// The copy's commit that was going into the project.
-    pub commit: String,
-    /// The project's branch it was going into.
-    pub branch: String,
-    /// The seat that asked; `None` is the person.
-    pub asked_by: Option<i64>,
-    /// Somebody was told that it could not be looked for.
-    pub told: bool,
-}
-
-fn accepting_row(row: &Row<'_>) -> Raw<Accepting> {
-    let asked_by: i64 = row.get(3)?;
-    Ok(Ok(Accepting {
-        task_id: row.get(0)?,
-        commit: row.get(1)?,
-        branch: row.get(2)?,
-        asked_by: (asked_by != THE_PERSON).then_some(asked_by),
-        told: row.get::<_, i64>(4)? != 0,
-    }))
 }
 
 /// In `conversations.task_id`: the seat's own conversation, not a task's. Tasks are numbered
@@ -289,15 +272,6 @@ CREATE TABLE tasks (
     said          TEXT,
     given_by      INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE task_copies (
-    task_id               INTEGER PRIMARY KEY REFERENCES tasks(id),
-    path                  TEXT NOT NULL,
-    branch                TEXT NOT NULL,
-    base_commit           TEXT NOT NULL,
-    carried_paths         TEXT NOT NULL,
-    uncopied_main_changes TEXT NOT NULL,
-    git_name              TEXT
-);
 CREATE TABLE messages (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -311,20 +285,6 @@ CREATE TABLE messages (
     created_at_ms INTEGER NOT NULL,
     read_at_ms    INTEGER,
     said_unreached INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE task_shown (
-    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    reader  INTEGER NOT NULL,
-    tree    TEXT NOT NULL,
-    PRIMARY KEY (task_id, reader)
-);
-CREATE TABLE accepting (
-    task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    commit_id TEXT NOT NULL,
-    branch    TEXT NOT NULL,
-    asked_by  INTEGER NOT NULL,
-    told      INTEGER NOT NULL DEFAULT 0,
-    at_ms     INTEGER NOT NULL
 );
 CREATE TABLE conversations (
     seat_id INTEGER NOT NULL REFERENCES seats(id) ON DELETE CASCADE,
@@ -1119,17 +1079,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Marks what is written down of a seat's terminals, and that no host has dealt with
-    /// yet, as what an accept kept the seat's copy with: said at the seat's next start, and
-    /// not ended.
-    pub fn seat_processes_kept(&self, seat_id: i64) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE seat_processes SET closed = ?2 WHERE seat_id = ?1 AND closed = 0",
-            params![seat_id, Closed::KeptByAnAccept.stored()],
-        )?;
-        Ok(())
-    }
-
     /// Forgets these of a seat's rows, each by its unique id and version: they name
     /// nothing that runs any more.
     pub fn seat_processes_drop(
@@ -1215,87 +1164,6 @@ impl Ledger {
         Ok(())
     }
 
-    /// Writes down that a task's merge is about to be made: this commit into this branch,
-    /// asked for by this seat (`None`: the person). It takes the place of an earlier one.
-    pub fn accepting_set(
-        &self,
-        task_id: i64,
-        commit: &str,
-        branch: &str,
-        asked_by: Option<i64>,
-        now_ms: u64,
-    ) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "INSERT INTO accepting (task_id, commit_id, branch, asked_by, told, at_ms)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5)
-             ON CONFLICT (task_id) DO UPDATE SET commit_id = excluded.commit_id,
-                 branch = excluded.branch, asked_by = excluded.asked_by, told = 0,
-                 at_ms = excluded.at_ms",
-            params![task_id, commit, branch, asked_by.unwrap_or(THE_PERSON), now_ms as i64],
-        )?;
-        Ok(())
-    }
-
-    /// Takes away what was written of a task's merge under way.
-    pub fn accepting_clear(&self, task_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM accepting WHERE task_id = ?1", [task_id])?;
-        Ok(())
-    }
-
-    /// Writes down that somebody was told a merge under way could not be looked for.
-    pub fn accepting_set_told(&self, task_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("UPDATE accepting SET told = 1 WHERE task_id = ?1", [task_id])?;
-        Ok(())
-    }
-
-    /// Every merge that was about to be made and was never written down as made.
-    pub fn accepting_all(&self) -> Result<Vec<Accepting>, LedgerError> {
-        self.many(
-            "SELECT task_id, commit_id, branch, asked_by, told FROM accepting ORDER BY task_id",
-            [],
-            accepting_row,
-        )
-    }
-
-    /// The merge under way of one task, if one is written down.
-    pub fn accepting_of(&self, task_id: i64) -> Result<Option<Accepting>, LedgerError> {
-        self.one(
-            "SELECT task_id, commit_id, branch, asked_by, told FROM accepting WHERE task_id = ?1",
-            [task_id],
-            accepting_row,
-        )
-    }
-
-    /// Writes down what of a task's work was shown to a reader: the tree their look gave.
-    /// `seat` is the seat that looked; `None` is the person.
-    pub fn task_set_shown(&self, task_id: i64, seat: Option<i64>, tree: &str) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "INSERT INTO task_shown (task_id, reader, tree) VALUES (?1, ?2, ?3)
-             ON CONFLICT (task_id, reader) DO UPDATE SET tree = excluded.tree",
-            params![task_id, seat.unwrap_or(THE_PERSON), tree],
-        )?;
-        Ok(())
-    }
-
-    /// Forgets what every reader was shown of a task's work: it is sent back, and what
-    /// comes of it is looked at afresh.
-    pub fn task_shown_clear(&self, task_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM task_shown WHERE task_id = ?1", [task_id])?;
-        Ok(())
-    }
-
-    /// The tree a reader was last shown of a task's work; `None` when they never looked.
-    pub fn task_shown(&self, task_id: i64, seat: Option<i64>) -> Result<Option<String>, LedgerError> {
-        self.one(
-            "SELECT tree FROM task_shown WHERE task_id = ?1 AND reader = ?2",
-            params![task_id, seat.unwrap_or(THE_PERSON)],
-            |row| Ok(Ok(row.get::<_, String>(0)?)),
-        )
-    }
-
     /// Writes down that somebody was told a message did not get to its seat, or that it
     /// did after all.
     pub fn message_set_said_unreached(&self, id: i64, said: bool) -> Result<(), LedgerError> {
@@ -1322,56 +1190,6 @@ impl Ledger {
     }
 
     // Each task's copy
-
-    pub fn copy_put(&self, task_id: i64, record: &WorktreeRecord) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "INSERT OR REPLACE INTO task_copies
-                 (task_id, path, branch, base_commit, carried_paths, uncopied_main_changes,
-                  git_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                task_id,
-                record.path,
-                record.branch,
-                record.base_commit,
-                list_text(&record.carried_paths),
-                list_text(&record.uncopied_main_changes),
-                record.git_name
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn copy_of(&self, task_id: i64) -> Result<Option<WorktreeRecord>, LedgerError> {
-        self.one(
-            "SELECT path, branch, base_commit, carried_paths, uncopied_main_changes, git_name
-             FROM task_copies WHERE task_id = ?1",
-            [task_id],
-            |row| {
-                let carried: String = row.get(3)?;
-                let uncopied: String = row.get(4)?;
-                let (path, branch, base_commit) = (row.get(0)?, row.get(1)?, row.get(2)?);
-                let git_name: Option<String> = row.get(5)?;
-                Ok((|| {
-                    Ok(WorktreeRecord {
-                        task_id: cf_proto::board::task_label(task_id),
-                        path,
-                        branch,
-                        base_commit,
-                        carried_paths: list(&carried)?,
-                        uncopied_main_changes: list(&uncopied)?,
-                        git_name,
-                    })
-                })())
-            },
-        )
-    }
-
-    pub fn copy_remove(&self, task_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM task_copies WHERE task_id = ?1", [task_id])?;
-        Ok(())
-    }
 
     // Messages
 
@@ -1502,6 +1320,85 @@ impl Ledger {
 mod tests {
     use super::*;
 
+    /// What the board kept of git up to the sixteenth layout, as that layout had it. A
+    /// store of an earlier layout is made in these tests from this build's, which has
+    /// none of the three: they are put back first, and each test then takes away what
+    /// its own layout did not have yet.
+    const BEFORE_NO_GIT: &str = "
+        CREATE TABLE task_copies (
+            task_id               INTEGER PRIMARY KEY REFERENCES tasks(id),
+            path                  TEXT NOT NULL,
+            branch                TEXT NOT NULL,
+            base_commit           TEXT NOT NULL,
+            carried_paths         TEXT NOT NULL,
+            uncopied_main_changes TEXT NOT NULL,
+            git_name              TEXT
+        );
+        CREATE TABLE task_shown (
+            task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            reader  INTEGER NOT NULL,
+            tree    TEXT NOT NULL,
+            PRIMARY KEY (task_id, reader)
+        );
+        CREATE TABLE accepting (
+            task_id   INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            commit_id TEXT NOT NULL,
+            branch    TEXT NOT NULL,
+            asked_by  INTEGER NOT NULL,
+            told      INTEGER NOT NULL DEFAULT 0,
+            at_ms     INTEGER NOT NULL
+        );";
+
+    /// How many of the three tables the board kept of git are in a store.
+    fn kept_of_git(path: &std::path::Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name IN ('task_copies', 'task_shown', 'accepting')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_store_of_the_sixteenth_layout_loses_what_the_board_kept_of_git() {
+        // The board does no git: a copy for each task, what each reader was shown of a
+        // task's changes, and a merge under way are kept no more. A store that has them
+        // opens, with its tasks as they were and without the three.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        let worker = ledger.seat_add(&seat(project.id, "w1", SeatRole::Worker, "pass-w1"), 1).unwrap();
+        let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
+        let seen = SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique: 7, version: 1, closed: Closed::No, terminal: 7 };
+        ledger.seat_process_seen(worker.id, &seen).unwrap();
+        drop(ledger);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
+        old.execute_batch(&format!(
+            "INSERT INTO task_copies VALUES ({id}, '/copies/demo/T-1', 'cf4/T-1', 'abc', '[]', '[]', 'T-1');
+             INSERT INTO task_shown VALUES ({id}, 0, 'tree');
+             INSERT INTO accepting VALUES ({id}, 'c1', 'main', 0, 0, 5);
+             UPDATE seat_processes SET closed = 2;
+             PRAGMA user_version = 16;",
+            id = task.id
+        ))
+        .unwrap();
+        drop(old);
+        assert_eq!(kept_of_git(&path), 3);
+
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.task(task.id).unwrap(), Some(task));
+        // What an accept had kept a copy with is what a host ended the terminal of.
+        assert_eq!(ledger.seat_processes(worker.id).unwrap()[0].closed, Closed::ByAHost);
+        drop(ledger);
+        assert_eq!(kept_of_git(&path), 0);
+        let version: i64 = Connection::open(&path).unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
     fn seat<'a>(project_id: i64, name: &'a str, role: SeatRole, pass: &'a str) -> NewSeat<'a> {
         NewSeat {
             project_id,
@@ -1518,15 +1415,6 @@ mod tests {
     fn what_is_written_is_read_back_after_the_store_is_closed_and_opened() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("deep").join("board.sqlite3");
-        let record = WorktreeRecord {
-            task_id: "T-1".to_owned(),
-            path: "/copies/demo/T-1".to_owned(),
-            branch: "cf4/T-1".to_owned(),
-            base_commit: "abc".to_owned(),
-            carried_paths: vec![".env".to_owned()],
-            uncopied_main_changes: Vec::new(),
-            git_name: Some("T-1".to_owned()),
-        };
         {
             let ledger = Ledger::open(&path).unwrap();
             let project = ledger.project_add("demo", "Demo", "/work/demo", 10).unwrap();
@@ -1538,7 +1426,6 @@ mod tests {
             let task = ledger.task_add(project.id, "Say hi", "Write hi.", 12).unwrap();
             ledger.task_set_assignee(task.id, Some(worker.id), 13).unwrap();
             ledger.task_set_state(task.id, TaskState::Queued, 13).unwrap();
-            ledger.copy_put(task.id, &record).unwrap();
         }
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_by_slug("demo").unwrap().unwrap();
@@ -1549,9 +1436,6 @@ mod tests {
         assert_eq!(worker.args, vec!["--no-session".to_owned()]);
         let task = ledger.open_task_of(worker.id).unwrap().unwrap();
         assert_eq!(task.state, TaskState::Queued);
-        assert_eq!(ledger.copy_of(task.id).unwrap(), Some(record));
-        ledger.copy_remove(task.id).unwrap();
-        assert_eq!(ledger.copy_of(task.id).unwrap(), None);
     }
 
     #[test]
@@ -1682,6 +1566,7 @@ mod tests {
         // As the first layout left it: no rule in the store about a worker's open tasks, a
         // mark on each message for what a terminal was told, and no seat that is stopped.
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
             "DROP INDEX one_open_task_a_seat;
              ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
@@ -1727,6 +1612,7 @@ mod tests {
         drop(Ledger::open(&path).unwrap());
         let old = Connection::open(&path).unwrap();
         assert_eq!(told_marks(&old), 0, "a new store has none");
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
             "ALTER TABLE messages ADD COLUMN pointed_at_ms INTEGER;
              ALTER TABLE seats DROP COLUMN stopped;
@@ -1758,6 +1644,7 @@ mod tests {
         assert!(!worker.stopped);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
             "ALTER TABLE seats DROP COLUMN stopped;
              ALTER TABLE task_copies DROP COLUMN git_name;
@@ -1787,25 +1674,15 @@ mod tests {
     }
 
     #[test]
-    fn a_store_of_the_fourth_layout_gets_copies_whose_name_in_git_is_not_known() {
+    fn a_store_of_the_fourth_layout_is_brought_up_with_its_copies_kept_no_more() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        let record = WorktreeRecord {
-            task_id: cf_proto::board::task_label(task.id),
-            path: "/copies/demo/T-1".to_owned(),
-            branch: "cf4/T-1".to_owned(),
-            base_commit: "abc".to_owned(),
-            carried_paths: Vec::new(),
-            uncopied_main_changes: Vec::new(),
-            git_name: Some("T-11".to_owned()),
-        };
-        ledger.copy_put(task.id, &record).unwrap();
-        assert_eq!(ledger.copy_of(task.id).unwrap(), Some(record.clone()));
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
             "ALTER TABLE task_copies DROP COLUMN git_name;
              ALTER TABLE projects DROP COLUMN description;
@@ -1815,12 +1692,11 @@ mod tests {
         .unwrap();
         drop(old);
 
-        // It opens, the copy is there as before, and git's name for it is not known.
+        // It opens, with its task as before; the copies it kept are kept no more.
         let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(
-            ledger.copy_of(task.id).unwrap(),
-            Some(WorktreeRecord { git_name: None, ..record })
-        );
+        assert_eq!(ledger.task(task.id).unwrap(), Some(task));
+        drop(ledger);
+        assert_eq!(kept_of_git(&path), 0);
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1837,6 +1713,7 @@ mod tests {
         ledger.project_describe(project.id, Some("for the demo")).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
             "ALTER TABLE projects DROP COLUMN description;
              ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes;
@@ -1872,6 +1749,7 @@ mod tests {
         ledger.task_set_told(task.id, true).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("ALTER TABLE tasks DROP COLUMN told; ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 6;")
             .unwrap();
         drop(old);
@@ -1901,6 +1779,7 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().said, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("ALTER TABLE tasks DROP COLUMN said; ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 7;")
             .unwrap();
         drop(old);
@@ -1942,6 +1821,7 @@ mod tests {
         assert!(!ledger.message(message.id).unwrap().unwrap().said_unreached);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("ALTER TABLE messages DROP COLUMN said_unreached; DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 8;")
             .unwrap();
         drop(old);
@@ -1957,30 +1837,23 @@ mod tests {
     }
 
     #[test]
-    fn a_store_of_the_ninth_layout_gets_tasks_nobody_was_shown() {
+    fn a_store_of_the_ninth_layout_is_brought_up_to_this_one() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
-        // The person and a seat each have what they were shown, and the last look counts.
-        assert_eq!(ledger.task_shown(task.id, None).unwrap(), None);
-        ledger.task_set_shown(task.id, None, "tree-a").unwrap();
-        ledger.task_set_shown(task.id, Some(7), "tree-b").unwrap();
-        ledger.task_set_shown(task.id, None, "tree-c").unwrap();
-        assert_eq!(ledger.task_shown(task.id, None).unwrap().as_deref(), Some("tree-c"));
-        assert_eq!(ledger.task_shown(task.id, Some(7)).unwrap().as_deref(), Some("tree-b"));
-        assert_eq!(ledger.task_shown(task.id, Some(8)).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("DROP TABLE task_shown; DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 9;").unwrap();
         drop(old);
 
-        // It opens, the task is there as before, and nobody was shown its work.
+        // It opens, with the task as before; what a reader was shown is kept no more.
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
-        assert_eq!(ledger.task_shown(task.id, None).unwrap(), None);
-        ledger.task_set_shown(task.id, None, "tree-d").unwrap();
+        drop(ledger);
+        assert_eq!(kept_of_git(&path), 0);
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1989,42 +1862,24 @@ mod tests {
     }
 
     #[test]
-    fn a_store_of_the_tenth_layout_gets_no_merge_under_way() {
+    fn a_store_of_the_tenth_layout_is_brought_up_to_this_one() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         let ledger = Ledger::open(&path).unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let task = ledger.task_add(project.id, "Work", "Do it.", 1).unwrap();
         let other = ledger.task_add(project.id, "More", "Do more.", 1).unwrap();
-        // One for a task, the last one written; taken away alone; told once.
-        assert!(ledger.accepting_all().unwrap().is_empty());
-        ledger.accepting_set(task.id, "c1", "main", None, 5).unwrap();
-        ledger.accepting_set_told(task.id).unwrap();
-        ledger.accepting_set(task.id, "c2", "main", Some(7), 6).unwrap();
-        ledger.accepting_set(other.id, "c3", "next", None, 7).unwrap();
-        let first = Accepting { task_id: task.id, commit: "c2".to_owned(), branch: "main".to_owned(), asked_by: Some(7), told: false };
-        let second = Accepting { task_id: other.id, commit: "c3".to_owned(), branch: "next".to_owned(), asked_by: None, told: false };
-        assert_eq!(ledger.accepting_all().unwrap(), [first.clone(), second.clone()]);
-        ledger.accepting_set_told(other.id).unwrap();
-        assert_eq!(ledger.accepting_of(other.id).unwrap(), Some(Accepting { told: true, ..second }));
-        ledger.accepting_clear(other.id).unwrap();
-        assert_eq!(ledger.accepting_all().unwrap(), [first]);
-        assert_eq!(ledger.accepting_of(other.id).unwrap(), None);
-        // A task that is withdrawn takes its own with it.
-        ledger.accepting_set(other.id, "c3", "next", None, 7).unwrap();
-        ledger.task_set_shown(other.id, None, "tree").unwrap();
-        ledger.task_withdraw(other.id).unwrap();
-        assert_eq!(ledger.task(other.id).unwrap(), None);
-        assert_eq!(ledger.accepting_of(other.id).unwrap(), None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("DROP TABLE accepting; DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 10;").unwrap();
         drop(old);
 
         let ledger = Ledger::open(&path).unwrap();
         assert_eq!(ledger.task(task.id).unwrap(), Some(task.clone()));
-        assert!(ledger.accepting_all().unwrap().is_empty());
-        ledger.accepting_set(task.id, "c1", "main", None, 5).unwrap();
+        assert_eq!(ledger.task(other.id).unwrap(), Some(other.clone()));
+        drop(ledger);
+        assert_eq!(kept_of_git(&path), 0);
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -2060,6 +1915,7 @@ mod tests {
         ledger.conversation_set(seat.id, None, "pi", "own").unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("DROP TABLE conversations; ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 11;").unwrap();
         drop(old);
 
@@ -2087,6 +1943,7 @@ mod tests {
         assert_eq!(ledger.task(task.id).unwrap().unwrap().given_by, None);
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("ALTER TABLE tasks DROP COLUMN given_by; DROP TABLE seat_processes; PRAGMA user_version = 12;").unwrap();
         drop(old);
 
@@ -2132,6 +1989,7 @@ mod tests {
         ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("DROP TABLE seat_processes; PRAGMA user_version = 13;").unwrap();
         drop(old);
 
@@ -2142,6 +2000,7 @@ mod tests {
         ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch(
             "ALTER TABLE seat_processes DROP COLUMN terminal; ALTER TABLE seat_processes DROP COLUMN closed; PRAGMA user_version = 14;",
         )
@@ -2154,6 +2013,7 @@ mod tests {
         drop(ledger);
         // A store of the fifteenth layout has the mark, and no terminal with its rows.
         let old = Connection::open(&path).unwrap();
+        old.execute_batch(BEFORE_NO_GIT).unwrap();
         old.execute_batch("ALTER TABLE seat_processes DROP COLUMN terminal; PRAGMA user_version = 15;").unwrap();
         drop(old);
         let ledger = Ledger::open(&path).unwrap();
@@ -2168,16 +2028,6 @@ mod tests {
             ledger.seat_processes(seat.id).unwrap().iter().map(|row| (row.unique, row.closed)).collect()
         };
         assert_eq!(marks(&ledger), [(7, Closed::No), (8, Closed::ByAHost), (9, Closed::No), (10, Closed::No)]);
-        // What an accept kept the seat's copy with: every row no host has dealt with, and
-        // none that one has.
-        ledger.seat_processes_kept(seat.id).unwrap();
-        assert_eq!(
-            marks(&ledger),
-            [(7, Closed::KeptByAnAccept), (8, Closed::ByAHost), (9, Closed::KeptByAnAccept), (10, Closed::KeptByAnAccept)]
-        );
-        // And a host that ends a terminal afterwards leaves what an accept kept as that.
-        ledger.seat_processes_closed(seat.id, 9).unwrap();
-        assert_eq!(marks(&ledger)[2], (9, Closed::KeptByAnAccept));
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))

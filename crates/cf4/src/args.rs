@@ -18,12 +18,10 @@ For an agent in a seat
 For the Chief, and for you
   cf4 board [--watch]                 seats, their live status, and tasks
   cf4 task new \"<title>\" [--brief \"<text>\"] [--to <seat>]
-  cf4 task assign <T-n> <seat>        give a task to a worker; its copy is made
+  cf4 task assign <T-n> <seat>        give a task to a worker
   cf4 task show [T-n]
-  cf4 task diff <T-n>                 what the task changed
-  cf4 task accept <T-n> [--shown <name>]
-                                      merge a done task into the project: the changes its diff
-                                      showed you (named at the diff's end), and no others
+  cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
+                                      in the project's folder already
   cf4 task rework <T-n> \"<note>\"      send a done task back
 
 You only, from a terminal of your own
@@ -41,7 +39,6 @@ You only, from a terminal of your own
                [-- <your own arguments for the harness>]
   cf4 seat change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
                                       what it runs on from its next start, said whole
-  cf4 copy remove <T-n> [--anyway]    remove the copy the board kept when a task was accepted
   cf4 seat stop <name>                end a seat's terminal; it is not started again by itself
   cf4 seat start <name>               let it be started again, and start it now if it has work
 
@@ -108,14 +105,6 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["seat", "change"] => Shape {
             values: &["--harness", "--model"],
-            ..Shape::default()
-        },
-        ["copy", "remove"] => Shape {
-            switches: &["--anyway"],
-            ..Shape::default()
-        },
-        ["task", "accept"] => Shape {
-            values: &["--shown"],
             ..Shape::default()
         },
         ["task", "new"] => Shape {
@@ -507,14 +496,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 name: one(&all, 2, "the seat's name")?.to_owned(),
             })
         }
-        ["copy", "remove"] => {
-            let anyway = line.switch("--anyway");
-            no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::CopyRemove {
-                task_id: one(&all, 2, "the task, as T-<n>")?.to_owned(),
-                anyway,
-            })
-        }
         ["task", "new"] => {
             let brief = line.option("--brief").unwrap_or_default();
             let assignee = line.option("--to");
@@ -538,19 +519,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 task_id: all.get(2).cloned(),
             })
         }
-        ["task", "diff"] => {
-            no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::TaskDiff {
-                task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-                kept_by_caller: false,
-            })
-        }
         ["task", "accept"] => {
-            let shown = line.option("--shown");
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::TaskAccept {
                 task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-                shown,
             })
         }
         ["task", "rework"] => Command::Call(BoardCall::TaskRework {
