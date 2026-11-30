@@ -289,6 +289,7 @@ struct Known {
 enum Left {
     AskedAndGone,
     CouldNotBeEnded,
+    NotReached,
     OnlyListed,
     ByAHostsEnding,
     NotSeen,
@@ -308,10 +309,11 @@ fn left_as(known: &Known, ends: bool) -> Option<Left> {
         return (known.asked && known.of_no_hosts_ending).then_some(Left::AskedAndGone);
     }
     Some(if known.of_no_hosts_ending {
-        if ends {
-            Left::CouldNotBeEnded
-        } else {
-            Left::OnlyListed
+        match (ends, known.asked) {
+            (true, true) => Left::CouldNotBeEnded,
+            // The system did not deliver the asking: it was never asked.
+            (true, false) => Left::NotReached,
+            (false, _) => Left::OnlyListed,
         }
     } else if known.of_a_hosts_ending {
         Left::ByAHostsEnding
@@ -939,6 +941,9 @@ impl BoardRuntime {
                     Left::CouldNotBeEnded => {
                         format!("left running {LEFT_BY}, asked to end, and still running at the last look: {names}")
                     }
+                    Left::NotReached => format!(
+                        "left running {LEFT_BY}, and still running: the board's asking it to end did not reach it: {names}"
+                    ),
                     Left::OnlyListed => format!("left running {LEFT_BY}, and nothing is ended here, only listed: {names}"),
                     Left::ByAHostsEnding => format!(
                         "left running by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"
@@ -2877,6 +2882,9 @@ mod tests {
         assert_eq!(left_as(&known(true, false, false, false), true), None);
         // Asked, and there still.
         assert_eq!(left_as(&known(true, false, true, true), true), Some(Left::CouldNotBeEnded));
+        // Never reached by the asking (the system refused to deliver it), and there still: not
+        // said to have been asked (T-82).
+        assert_eq!(left_as(&known(true, false, false, true), true), Some(Left::NotReached));
         // A host that only lists asks nothing.
         assert_eq!(left_as(&known(true, false, false, true), false), Some(Left::OnlyListed));
         assert_eq!(left_as(&known(true, false, false, false), false), None);
