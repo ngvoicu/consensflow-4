@@ -230,6 +230,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
           {now.text}
         </span>
         <SeatHeld seat={seat} />
+        <SeatNote seat={seat} />
         {unsaid(problem, seat) ? <span className="row-refused">{unsaid(problem, seat)}</span> : null}
         <div className="row-tools">
           {isShown ? (
@@ -258,6 +259,22 @@ export function SeatHeld({ seat }: { seat: SeatView }) {
     return null;
   }
   return <span className="row-held">{seat.running ? `Held: ${seat.held}` : seat.held}</span>;
+}
+
+/**
+ * What the board says of a seat beside its state: what was done about what an earlier
+ * terminal of its left running, that it began a new conversation, and the like. As the
+ * board wrote it.
+ */
+export function SeatNote({ seat }: { seat: SeatView }) {
+  if (!seat.note) {
+    return null;
+  }
+  return (
+    <span className="row-note" role="note">
+      {seat.note}
+    </span>
+  );
 }
 
 function CellsOf({ cells, who, actions }: { cells: Cells; who: string; actions: BoardActions }) {

@@ -140,6 +140,8 @@ describe("the board", () => {
     expect(text(row("w2")?.querySelector(".row-held"))).toBe(gone);
     expect(text(row("w2"))).not.toContain("not running");
     expect(texts(page, "tr[data-seat='w2'] .row-tools .quiet-button")).toEqual(["Start"]);
+    // No note, no line for one.
+    expect(row("w1")?.querySelector(".row-note")).toBeNull();
     expect(text(row("w3")?.querySelector(".row-status"))).toBe("Stopped by you");
     expect(texts(page, "tr[data-seat='w3'] .row-tools .quiet-button")).toEqual(["Start"]);
     // A worker with no task has nothing to start.
@@ -301,6 +303,19 @@ describe("what a task changed", () => {
     expect(texts(bare, ".changes-note")).toEqual([note]);
     // Which is not "nothing is changed": something was just said of the copy.
     expect(texts(bare, ".drawer-hint")).toEqual(["Its work would change nothing in the project."]);
+  });
+
+  it("shows what the board says of a seat on its row, as it stands", () => {
+    // What was done about what a seat's earlier terminal left running is said on the
+    // seat's line. The window showed why a seat was held, and never this: pressed in the
+    // window, Resume ended a worker's old command and said so only on the command line.
+    const said = "left running in its copy by an earlier terminal of its, or by something that terminal had started, and it was ended: sleep (pid 94104)";
+    const seats = [seat("w1", { running: true, paneId: "p1", status: { state: "working" }, note: said }), seat("w2")];
+    const page = drawn(<BoardPage bridge={bridge} board={board(seats, [task(1, "working", "w1")])} actions={actions()} />);
+    const note = page.querySelector("tr[data-seat='w1'] .row-note");
+    expect(text(note)).toBe(said);
+    expect(note?.getAttribute("role")).toBe("note");
+    expect(page.querySelector("tr[data-seat='w2'] .row-note")).toBeNull();
   });
 
   it("says what an accept would do when nothing would change", () => {

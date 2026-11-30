@@ -573,6 +573,7 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 :is(.row-status, .terminal-status)[data-state="out"] { color: var(--danger); }
 /* Why a seat is not getting on: a message held back, a terminal that could not be started. */
 .row-held { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--amber); overflow-wrap: anywhere; }
+.row-note { display: block; margin-top: 4px; font: 400 11px/1.4 var(--mono); color: var(--muted, inherit); overflow-wrap: anywhere; }
 .row-refused { display: block; margin-top: 4px; font: 600 11px/1.4 var(--mono); color: var(--danger); overflow-wrap: anywhere; }
 .row-unread { margin-left: auto; padding: 1px 7px; border: 1px solid rgba(165, 180, 252, .45); border-radius: 999px; font: 600 10px/1.5 var(--mono); color: var(--accent); white-space: nowrap; }
 .row-tools { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
