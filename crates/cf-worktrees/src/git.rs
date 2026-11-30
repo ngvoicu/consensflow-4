@@ -680,14 +680,32 @@ pub fn branch_checked_out(dir: &Path) -> Result<Option<String>, WorktreeError> {
     Ok(head_names(dir)?.map(|full| full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned)))
 }
 
-/// What `dir`'s HEAD names, by its full name as git spells it; `None` when it names a
-/// commit and no branch.
+/// The branch `dir`'s HEAD names, as git resolves it, by its full name as git spells
+/// it; `None` when HEAD names a commit and no branch.
+///
+/// A branch's name may itself be a symbolic ref to another (`alias` for `main`). Git
+/// follows such a chain by itself, or one step at a call, by its version: it is asked
+/// until the name it gives is no symbolic ref.
 fn head_names(dir: &Path) -> Result<Option<String>, WorktreeError> {
-    let args = ["symbolic-ref", "--quiet", "HEAD"];
+    let Some(mut name) = names(dir, "HEAD")? else {
+        return Ok(None);
+    };
+    for _ in 0..8 {
+        match names(dir, &name)? {
+            Some(next) if next != name => name = next,
+            _ => break,
+        }
+    }
+    Ok(Some(name))
+}
+
+/// What a symbolic ref names; `None` when `name` is no symbolic ref.
+fn names(dir: &Path, name: &str) -> Result<Option<String>, WorktreeError> {
+    let args = ["symbolic-ref", "--quiet", name];
     let out = git(dir, &args)?;
     match out.code {
         Some(0) => Ok(Some(as_written(&out.stdout))),
-        // With `--quiet`, 1 is git's word for "HEAD is no symbolic ref".
+        // With `--quiet`, 1 is git's word for "this is no symbolic ref".
         Some(1) => Ok(None),
         _ => Err(WorktreeError::Git {
             cmd: format!("git {}", args.join(" ")),
@@ -696,15 +714,36 @@ fn head_names(dir: &Path) -> Result<Option<String>, WorktreeError> {
     }
 }
 
+/// Which file a path leads to, by the file system's own word; `None` when none is there.
+#[cfg(unix)]
+type WhichFile = (u64, u64);
+
+#[cfg(unix)]
+fn which_file(at: &Path) -> Option<WhichFile> {
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::metadata(at).ok()?;
+    Some((found.dev(), found.ino()))
+}
+
+#[cfg(not(unix))]
+type WhichFile = std::path::PathBuf;
+
+#[cfg(not(unix))]
+fn which_file(at: &Path) -> Option<WhichFile> {
+    std::fs::canonicalize(at).ok()
+}
+
 /// Whether two folders of one repository have **one branch** checked out; when so, the
-/// name each has it by.
+/// name each has it by, as git resolves it.
 ///
-/// One branch: the two names are the same, byte for byte; or git keeps each in a file of
-/// its own and the file system says the two are one file. Git is asked where it keeps
-/// each (`rev-parse --git-path`), and the file system is asked what file that is. No
-/// spelling is compared and no rule of any file system's is known here: on this Mac
-/// `Main` is `main`, `ς` is `Σ` and `CF4/T-1` is `cf4/T-1`, each because the file system
-/// answers with one file for both (T-68, T-69, T-71).
+/// One branch: the two names, as git resolves them, are the same, byte for byte; or git
+/// keeps each in a file of its own and the file system says the two are one file. Git is
+/// asked where it keeps each (`rev-parse --git-path`), and the file system is asked which
+/// file that is: by the disk and the number it has the file under, where it gives those,
+/// and else by the one path it gives for it. No spelling is compared and no rule of any
+/// file system's is known here: on this Mac `Main` is `main`, `ς` is `Σ` and `CF4/T-1`
+/// is `cf4/T-1`, each because the file system answers with one file for both (T-68,
+/// T-69, T-71).
 ///
 /// A branch git keeps in no file of its own (packed with the others, or in a table) is
 /// found by its exact name alone, by git itself: then another spelling is another branch,
@@ -713,10 +752,10 @@ pub fn one_branch_checked_out(a: &Path, b: &Path) -> Result<Option<(String, Stri
     let (Some(its), Some(theirs)) = (head_names(a)?, head_names(b)?) else {
         return Ok(None);
     };
-    let kept_in = |dir: &Path, full: &str| -> Option<std::path::PathBuf> {
+    let kept_in = |dir: &Path, full: &str| -> Option<WhichFile> {
         let said = run_git_text(dir, &["rev-parse", "--git-path", full]).ok()?;
         // Git writes it from the folder it was asked in, or whole.
-        std::fs::canonicalize(dir.join(said)).ok()
+        which_file(&dir.join(said))
     };
     let one = its == theirs || matches!((kept_in(a, &its), kept_in(b, &theirs)), (Some(one), Some(other)) if one == other);
     let short = |full: String| full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned);
