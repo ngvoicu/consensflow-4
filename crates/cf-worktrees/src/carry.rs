@@ -518,21 +518,37 @@ fn drop_under(project_dir: &Path, aside: &Path, rel: &Path, kept: &mut Vec<Strin
             drop_under(project_dir, aside, &rel.join(entry?.file_name()), kept)?;
         }
         // Only when it is empty: a folder is nothing to lose, and one the board made to
-        // set a file aside under is no reason to keep anything.
-        if !rel.as_os_str().is_empty() {
-            let _ = fs::remove_dir(&at);
+        // set a file aside under is no reason to keep anything. One that stays, for what
+        // it still holds, is closed again as it was lent (T-76).
+        if !rel.as_os_str().is_empty() && fs::remove_dir(&at).is_err() {
+            let _ = fs::set_permissions(&at, before.permissions());
         }
         return Ok(());
     }
-    let as_lent = as_the_project_has_it(&project_dir.join(rel), &at, &before);
-    // Looked at once more: a write that came while it was being read.
-    let untouched = fs::symlink_metadata(&at).is_ok_and(|after| same_file_untouched(&before, &after));
-    if as_lent && untouched {
+    if shown_as_the_project_has_it(&project_dir.join(rel), &at, &before, &|| {}) {
         fs::remove_file(&at)?;
     } else {
         kept.push(as_named(rel));
     }
     Ok(())
+}
+
+/// Whether a set-aside file is as the project has it, and neither was written to while
+/// the two were read: each is looked at once more after the comparison. A save that
+/// replaces the project's file is the person's newer text, and the one set aside is then
+/// the last of the older (T-76).
+///
+/// `meanwhile` is called between the comparison and the second looks: nothing, but in the
+/// tests, where it does what another program might at that moment.
+fn shown_as_the_project_has_it(the_projects: &Path, at: &Path, before: &fs::Metadata, meanwhile: &dyn Fn()) -> bool {
+    let the_projects_before = fs::symlink_metadata(the_projects).ok();
+    let as_lent = as_the_project_has_it(the_projects, at, before);
+    meanwhile();
+    as_lent
+        && fs::symlink_metadata(at).is_ok_and(|after| same_file_untouched(before, &after))
+        && the_projects_before
+            .zip(fs::symlink_metadata(the_projects).ok())
+            .is_some_and(|(was, is)| same_file_untouched(&was, &is))
 }
 
 /// Whether two looks at a path found one file that nothing wrote to in between: as long,
@@ -725,6 +741,35 @@ fn copy_link(src: &Path, _dst: &Path) -> Result<(), WorktreeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_set_aside_file_goes_only_when_neither_it_nor_the_projects_was_written_to_meanwhile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (the_projects, aside) = (tmp.path().join("project-note"), tmp.path().join("aside-note"));
+        let both = || {
+            fs::write(&the_projects, "lent\n").unwrap();
+            fs::write(&aside, "lent\n").unwrap();
+            fs::symlink_metadata(&aside).unwrap()
+        };
+        // As the project has it, and nothing written meanwhile.
+        let before = both();
+        assert!(shown_as_the_project_has_it(&the_projects, &aside, &before, &|| {}));
+        // The person saves the project's file meanwhile, as an editor does: a new file
+        // under the old name. The one set aside is the last of the older text (T-76).
+        let before = both();
+        assert!(!shown_as_the_project_has_it(&the_projects, &aside, &before, &|| {
+            let new = tmp.path().join("project-note.new");
+            fs::write(&new, "newer\n").unwrap();
+            fs::rename(&new, &the_projects).unwrap();
+        }));
+        // The same length written into the one set aside meanwhile.
+        let before = both();
+        assert!(!shown_as_the_project_has_it(&the_projects, &aside, &before, &|| fs::write(&aside, "LENT\n").unwrap()));
+        // Not as the project has it.
+        let before = both();
+        fs::write(&the_projects, "other\n").unwrap();
+        assert!(!shown_as_the_project_has_it(&the_projects, &aside, &before, &|| {}));
+    }
 
     #[test]
     fn the_persons_global_ignore_file_is_found_where_git_itself_looks() {

@@ -1562,7 +1562,8 @@ pub fn branch_exists(repo_dir: &Path, branch: &str) -> bool {
 pub const LANDED: &str = "Cf4-Work: ";
 
 /// Makes a commit: `tree` as what it holds, on `parent` and on nothing else, beside the
-/// checkout (no file and no branch is touched, and no hook of the project's is run).
+/// checkout (no file and no branch is touched, and none of the hooks git runs for a commit
+/// is run: `pre-commit`, `commit-msg`, `post-commit`).
 /// Gives its id. Every commit the board makes is made this way, so the board knows the
 /// commit it made and what it stands on, and reads neither back.
 ///

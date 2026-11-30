@@ -6029,7 +6029,8 @@ fn what_was_shown_lands_and_no_commit_hook_of_the_projects_runs_for_the_boards_c
     // The board's commit of a worker's changes ran the project's hooks, as `git commit`
     // does: one that rewrote a file as it was committed made other work than was shown,
     // and the accept was refused for a second look. The board's commit is made of parts
-    // the board names, and runs no hook (as the commit that lands the work never did):
+    // the board names, and runs none of the hooks of a commit (as the commit that lands
+    // the work never did):
     // what was shown is what lands.
     use std::os::unix::fs::PermissionsExt;
     let scene = Scene::new(Door::TypedLine);
