@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -447,54 +446,6 @@ pub fn files_in(dir: &Path, tree: &str, names: &[String]) -> Result<Vec<String>,
         .collect())
 }
 
-/// The id of every blob a commit's tree holds.
-pub fn blob_ids_in(dir: &Path, commit: &str) -> Result<Vec<String>, WorktreeError> {
-    let raw = run_git(dir, &["ls-tree", "-r", "-z", "--full-tree", commit])?;
-    // "<mode> <type> <id>\t<path>", each ended by a NUL.
-    Ok(raw
-        .split(|&b| b == 0)
-        .filter_map(|entry| {
-            let head = entry.split(|&b| b == b'\t').next()?;
-            let mut words = head.split(|&b| b == b' ');
-            let (_, kind, id) = (words.next()?, words.next()?, words.next()?);
-            (kind == b"blob").then(|| String::from_utf8_lossy(id).into_owned())
-        })
-        .collect())
-}
-
-/// Each of `paths` that is a file or a link in a tree: its path, its mode (`120000` for a
-/// link), how long it is, and its blob's id.
-pub fn blobs_in(
-    dir: &Path,
-    tree: &str,
-    paths: &[&str],
-) -> Result<Vec<(String, String, u64, String)>, WorktreeError> {
-    let mut blobs = Vec::new();
-    // Asked for in turns: there may be more paths than one command takes.
-    for some in paths.chunks(200) {
-        let mut args = vec!["ls-tree", "-r", "-l", "-z", "--full-tree", tree, "--"];
-        let named: Vec<String> = some.iter().map(|path| format!(":(top,literal){path}")).collect();
-        args.extend(named.iter().map(String::as_str));
-        let raw = run_git(dir, &args)?;
-        // "<mode> blob <id> <size>\t<path>", each ended by a NUL.
-        for entry in raw.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
-            let entry = String::from_utf8_lossy(entry);
-            let Some((head, path)) = entry.split_once('\t') else {
-                continue;
-            };
-            let mut words = head.split_whitespace();
-            if let (Some(mode), Some("blob"), Some(id), Some(size)) =
-                (words.next(), words.next(), words.next(), words.next())
-            {
-                if let Ok(size) = size.parse() {
-                    blobs.push((path.to_owned(), mode.to_owned(), size, id.to_owned()));
-                }
-            }
-        }
-    }
-    Ok(blobs)
-}
-
 /// How large each of `paths` is in a tree, for those that are files there.
 pub fn sizes_in(
     dir: &Path,
@@ -584,7 +535,11 @@ pub fn tree_of(dir: &Path, commit: &str) -> Result<String, WorktreeError> {
 /// Two looks at a checkout give the same tree when, and only when, a commit of each would
 /// hold the same files: that is what lets "what was shown" be compared with "what is
 /// merged".
-pub fn tree_with(dir: &Path, paths: &[String]) -> Result<String, WorktreeError> {
+///
+/// `gone` are the paths the folder no longer has: each is taken out of the index by its
+/// name. (Told to `git add`, a name that is a folder now, where a file was, takes
+/// everything under the folder with it, a lent file too: T-64.)
+pub fn tree_with(dir: &Path, paths: &[String], gone: &[String]) -> Result<String, WorktreeError> {
     let own_index = run_git_text(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
     let beside = Path::new(&own_index).with_file_name(format!(
         "cf4-shown-index-{}-{}",
@@ -599,6 +554,17 @@ pub fn tree_with(dir: &Path, paths: &[String]) -> Result<String, WorktreeError> 
         git_with_index(dir, &beside, &["read-tree", "HEAD"]).map(|_| ())
     };
     let tree = made.map_err(WorktreeError::from).and_then(|()| {
+        if !gone.is_empty() {
+            let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+            args.extend(gone.iter().map(String::as_str));
+            let out = git_with_index(dir, &beside, &args)?;
+            if !out.success() {
+                return Err(WorktreeError::Git {
+                    cmd: "git update-index --force-remove -- <paths> (in an index of its own)".to_owned(),
+                    stderr: said(&out.stderr),
+                });
+            }
+        }
         if !paths.is_empty() {
             // One path at a time is named, as accept names them: never everything.
             // Each as the name it is: a file called `[ab].txt`, `*.log` or `:notes` is that
@@ -932,6 +898,17 @@ pub fn ancestry(repo_dir: &Path, commit: &str, of: &str) -> Result<bool, Worktre
             stderr: said(&out.stderr),
         }),
     }
+}
+
+/// Takes these paths out of what is staged, each by its name: paths the folder no longer
+/// has. See [`tree_with`].
+pub fn unstage_gone(dir: &Path, gone: &[String]) -> Result<(), WorktreeError> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+    args.extend(gone.iter().map(String::as_str));
+    run_git(dir, &args).map(|_| ())
 }
 
 pub fn stage_individual_paths(dir: &Path, paths: &[String]) -> Result<(), WorktreeError> {
@@ -1485,194 +1462,53 @@ pub fn commit_landing(
     }
 }
 
-/// How many of a branch's own commits are tried, beside those whose message names the
-/// work, to find one that is what merging the work made.
-const HELD_BY_AT_MOST: usize = 60;
-
-/// Whether a branch of the project's holds some work, and when it does not, why not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Holds {
-    /// It does: see [`held_by`].
-    Yes,
-    /// Merging the work there now would change something, or conflict.
-    WouldChange,
-    /// Merging the work there now would change nothing, and yet no commit of the branch's
-    /// is what merging it made: nothing says that the branch ever took it in.
-    NoCommitTookIt,
-    /// Git could not be asked.
-    NotTold,
-}
-
-/// Whether merging `work` into `branch` now would change nothing at all there. What a
-/// look of the work would show is nothing, then. It is **not** by itself that the branch
-/// holds the work: a merge the project has set to keep its own side (`merge=union`, a
-/// driver) changes nothing and takes nothing in.
-fn merging_changes_nothing(repo_dir: &Path, ours: &str, work: &str) -> Option<bool> {
-    match (merge_tree_dry_run(repo_dir, ours, work), tree_of(repo_dir, ours)) {
+/// Whether merging `work` into `branch` now would change nothing at all there: a look of
+/// the work would show nothing to come. `None` when git could not be asked.
+///
+/// It does **not** say that the branch holds the work: a merge the project has set to keep
+/// its own side (`merge=union`, a driver) changes nothing and takes nothing in. So nothing
+/// is ever deleted for this answer. It is asked only of work the board itself accepted,
+/// and can only keep a copy that would otherwise go: one whose landing the person has
+/// taken back since, and whose work a look would show as still to come.
+pub fn merging_changes_nothing(repo_dir: &Path, branch: &str, work: &str) -> Option<bool> {
+    let (Ok(ours), Ok(work)) = (rev_parse_ref(repo_dir, branch), rev_parse_ref(repo_dir, work)) else {
+        return None;
+    };
+    match (merge_tree_dry_run(repo_dir, &ours, &work), tree_of(repo_dir, &ours)) {
         (Ok(MergeDryRun::Clean { tree_oid }), Ok(now)) => Some(tree_oid == now),
         (Ok(MergeDryRun::Conflict { .. }), Ok(_)) => Some(false),
         _ => None,
     }
 }
 
-/// Whether `branch` holds `work` (a copy's or a branch's last commit): what a copy or a
-/// branch may be removed for. Either the work is one of the branch's own commits; or
-/// **both** of these:
+/// Where the board writes down, in the project's own repository, which commit of a task's
+/// copy it showed and accepted: a name of its own, that no branch or tag has.
 ///
-/// - merging it into the branch now would change nothing there (a look of it shows nothing
-///   to come); **and**
-/// - a commit of the branch's own line, made since `since`, **is what merging the work
-///   into its parent makes**, and is not as its parent was. Such a commit is what an
-///   accept lands; so is one the person made of the same merge (a landing they reworded;
-///   the work's commits picked one after the other).
-///
-/// (Work that is at its end as the commit it began from holds nothing, and is held.)
-///
-/// Neither is enough alone:
-///
-/// - That merging now changes nothing: with a merge setting that keeps the project's
-///   side, that is so of work the project never took in, and a branch deleted for it was
-///   the last to hold a worker's commit (T-62).
-/// - That a commit once took it in: the person may have taken it back since (a revert),
-///   and a look then shows the work as still to come (T-60).
-/// - Nor that a commit's message names the work ([`LANDED`]): anyone may write that
-///   line. A commit that carries it is only tried first.
-///
-/// The first is asked first, and the commits are looked through only when it holds: for
-/// work the project does not hold, one merge is tried and no more.
-pub fn held_by(repo_dir: &Path, since: &str, branch: &str, work: &str) -> Holds {
-    if is_ancestor(repo_dir, work, branch) {
-        return Holds::Yes;
-    }
-    let (Ok(ours), Ok(work)) = (rev_parse_ref(repo_dir, branch), rev_parse_ref(repo_dir, work)) else {
-        return Holds::NotTold;
-    };
-    match merging_changes_nothing(repo_dir, &ours, &work) {
-        Some(true) => {}
-        Some(false) => return Holds::WouldChange,
-        None => return Holds::NotTold,
-    }
-    // Work that is, at its end, as the commit it began from: there is nothing in it to
-    // take in, whatever a merge is set to do. (What its own commits held on the way never
-    // reaches the project: an accepted task lands as what it is at its end.)
-    if let Ok(common) = merge_base(repo_dir, &ours, &work) {
-        if let (Ok(at_its_end), Ok(as_it_began)) = (tree_of(repo_dir, &work), tree_of(repo_dir, &common)) {
-            if at_its_end == as_it_began {
-                return Holds::Yes;
-            }
-        }
-    }
-    // The branch's own line since the copy began; when the branch was put back to before
-    // that, since where the two last had a commit in common.
-    let since = if is_ancestor(repo_dir, since, &ours) {
-        since.to_owned()
-    } else {
-        match merge_base(repo_dir, &ours, &work) {
-            Ok(common) => common,
-            Err(_) => return Holds::NoCommitTookIt,
-        }
-    };
-    let range = format!("{since}..{ours}");
-    let named = format!("^{LANDED}{work}$");
-    let listed = |more: &[&str]| -> Vec<String> {
-        let mut args = vec!["rev-list", "--first-parent"];
-        args.extend(more.iter().copied());
-        args.push(&range);
-        run_git_text(repo_dir, &args)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| line.trim().to_owned())
-            .filter(|line| !line.is_empty())
-            .collect()
-    };
-    let count = format!("--max-count={HELD_BY_AT_MOST}");
-    let mut tried: Vec<String> = Vec::new();
-    let named_first = listed(&["--max-count=8", "--grep", &named]);
-    for commit in named_first.into_iter().chain(listed(&[&count])) {
-        if tried.contains(&commit) {
-            continue;
-        }
-        tried.push(commit.clone());
-        let (Ok(holds), Ok(parent)) = (tree_of(repo_dir, &commit), rev_parse_ref(repo_dir, &format!("{commit}^")))
-        else {
-            continue;
-        };
-        // A commit that is as its parent was took nothing in, of anyone's.
-        if tree_of(repo_dir, &parent).is_ok_and(|before| before == holds) {
-            continue;
-        }
-        if matches!(
-            merge_tree_dry_run(repo_dir, &parent, &work),
-            Ok(MergeDryRun::Clean { tree_oid }) if tree_oid == holds
-        ) {
-            return Holds::Yes;
-        }
-    }
-    Holds::NoCommitTookIt
+/// A copy or a branch is removed for **which commit it is**, and never for what a merge
+/// of it would do: its last commit is one of the project's own, or it is this very
+/// commit. (That merging it would change nothing, or that some commit of the project's
+/// looks like its merge, was true of work the project never took in, under a merge
+/// setting that keeps the project's side: T-62, T-64.) A line in a commit's message that
+/// names the work does not count either: anyone may write that line.
+fn accepted_name(task: &str) -> String {
+    format!("refs/cf4/accepted/{task}")
 }
 
-/// As [`git`], for a command that reads its input to the end: given these bytes, and then
-/// the end of its input.
-fn git_given(dir: &Path, args: &[&str], input: &[u8]) -> std::io::Result<Finished> {
-    Program::new("git")
-        .args(args.iter().copied())
-        .cwd(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output_given(input)
-}
-
-/// The id git gives these bytes as a blob, as they are: none of its filters is run (it
-/// is told no path), and nothing is written anywhere.
-pub fn blob_id_of(dir: &Path, bytes: &[u8]) -> Option<String> {
-    let out = git_given(dir, &["hash-object", "--stdin"], bytes).ok()?;
+/// The commit of this task's copy that the board accepted, when it wrote one down.
+pub fn accepted_commit(repo_dir: &Path, task: &str) -> Option<String> {
+    let out = git(repo_dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", accepted_name(task))]).ok()?;
     let id = said(&out.stdout);
     (out.success() && !id.is_empty()).then_some(id)
 }
 
-/// How much is asked of git at once when blobs are read: a blob larger than this is read
-/// by itself.
-const BLOBS_READ_AT_ONCE: u64 = 32 * 1024 * 1024;
+/// Writes down that the board accepted this commit of the task's copy.
+pub fn write_accepted(repo_dir: &Path, task: &str, commit: &str) -> Result<(), WorktreeError> {
+    run_git(repo_dir, &["update-ref", &accepted_name(task), commit]).map(|_| ())
+}
 
-/// What each of these blobs holds, as git stores it: `(id, size)` in, the bytes by id
-/// out. One git for many of them. A blob git does not answer for is not in the answer.
-pub fn blobs_read(dir: &Path, blobs: &[(String, u64)]) -> HashMap<String, Vec<u8>> {
-    let mut read: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut rest = blobs;
-    while !rest.is_empty() {
-        // As many as stay under the limit; one at least.
-        let (mut some, mut size) = (0, 0u64);
-        while some < rest.len() && (some == 0 || size + rest[some].1 <= BLOBS_READ_AT_ONCE) {
-            size += rest[some].1;
-            some += 1;
-        }
-        let (now, later) = rest.split_at(some);
-        rest = later;
-        let asked: String = now.iter().map(|(id, _)| format!("{id}\n")).collect();
-        let Ok(out) = git_given(dir, &["cat-file", "--batch"], asked.as_bytes()) else {
-            continue;
-        };
-        // For each: "<id> <kind> <size>\n", its bytes, and a line end; or "<id> missing\n".
-        let mut left = out.stdout.as_slice();
-        while let Some(end) = left.iter().position(|&byte| byte == b'\n') {
-            let head = String::from_utf8_lossy(&left[..end]).into_owned();
-            left = &left[end + 1..];
-            let mut words = head.split_whitespace();
-            let (Some(id), Some(kind), Some(size)) = (words.next(), words.next(), words.next()) else {
-                continue;
-            };
-            let Ok(size) = size.parse::<usize>() else {
-                break;
-            };
-            if left.len() < size {
-                break;
-            }
-            if kind == "blob" {
-                read.insert(id.to_owned(), left[..size].to_vec());
-            }
-            left = left.get(size + 1..).unwrap_or_default();
-        }
-    }
-    read
+/// Forgets what was written down for a task whose copy is gone.
+pub fn forget_accepted(repo_dir: &Path, task: &str) {
+    let _ = git(repo_dir, &["update-ref", "-d", &accepted_name(task)]);
 }
 
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the

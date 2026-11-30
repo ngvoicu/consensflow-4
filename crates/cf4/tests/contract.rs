@@ -6314,10 +6314,10 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     // task's branch is left, and the answer names the command for it.
     let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
     assert!(gone.contains("T-1's copy is removed"), "{gone}");
-    // The command that git takes for it: its work is in the project as one commit, and its
-    // own commits are not in the project's history, so git itself asks for `-D`.
+    // The command that git takes for it: its last commit is the one that was accepted, and
+    // its own commits are not in the project's history, so git itself asks for `-D`.
     assert!(gone.contains("Its branch is left: ") && gone.contains("git branch -D cf4/T-1"), "{gone}");
-    assert!(gone.contains("its work is in the project"), "{gone}");
+    assert!(gone.contains("its last commit is the one that was accepted"), "{gone}");
     assert!(!copy.exists());
     assert!(scene.board().tasks[0].copy.is_none());
     assert!(git(&scene.project, &["branch", "--list", "cf4/T-1"]).contains("cf4/T-1"));
