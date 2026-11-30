@@ -236,7 +236,8 @@ struct SeenTo {
     /// What was asked to end and is gone, each by its program's name and number: on the
     /// member's line, and told to the agent.
     ended: Vec<String>,
-    /// The other sentences of the member's line: what was left alone, or still ran at the last look.
+    /// The other sentences of the member's line: what was left alone, what still ran at the
+    /// last look, or that what became of it could not be read.
     others: Vec<String>,
 }
 
@@ -909,7 +910,13 @@ impl BoardRuntime {
         for its in live.iter().filter(|its| its.unique != identities.me) {
             let written = of_no_hosts_ending.contains(&its.unique) || of_a_hosts_ending.contains(&its.unique);
             if written || started_by_them.iter().any(|one| one.unique == its.unique) {
-                said.insert(its.unique, name_of(its));
+                // One that was asked to end in another version than it runs in now (it has
+                // become another program since) is named by its number alone (T-82).
+                let named = match signalled_as.get(&its.unique) {
+                    Some((asked_in, _)) if *asked_in != its.version => format!("pid {}", its.pid),
+                    _ => name_of(its),
+                };
+                said.insert(its.unique, named);
             }
         }
         for (unique, (_, name)) in &signalled_as {

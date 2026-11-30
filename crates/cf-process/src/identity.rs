@@ -328,8 +328,8 @@ const NEAR: u64 = 1 << 30;
 /// while a terminal lives, every one of its processes vouches (what a terminal started, and
 /// what that started, is the terminal's, as ConsensFlow 3's close takes it); when a member
 /// is started again, none does: what a leftover that runs no more had started is named,
-/// what one that still runs has started is not spoken of, and neither is taken for the
-/// member's own.
+/// what one that still runs has started is not spoken of unless it was written down
+/// itself, and neither is taken for the member's own through its starter.
 ///
 /// `not` is whoever asks, by its unique id: it is never named, and nothing is theirs
 /// through it. (A host that was started from inside what a terminal left would otherwise
