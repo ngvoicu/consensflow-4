@@ -1471,6 +1471,26 @@ fn live_worker(harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> 
     live_worker_in(None, harness, model, own)
 }
 
+/// What tells a harness, for one launch, that the scratch project's folder is trusted.
+/// Every seat works in the project's own folder, which is new to the harness. Claude Code
+/// takes no such argument: its live tests use a worktree of this repository, which its
+/// owner has trusted. Pi asks nothing.
+fn trusted_for(id: &str, project: &Path) -> Vec<String> {
+    match id {
+        "codex" => vec![
+            "-c".to_owned(),
+            format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
+        ],
+        "devin" => vec!["--respect-workspace-trust".to_owned(), "false".to_owned()],
+        "muse" => vec!["--trust-workspace".to_owned()],
+        "agy" => vec![
+            "--settings".to_owned(),
+            format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// As [`live_worker`], in a project that is a worktree of the repository at `repo`.
 fn live_worker_in(
     repo: Option<&Path>,
@@ -1480,12 +1500,14 @@ fn live_worker_in(
 ) -> Scene {
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
+    let trusted = trusted_for(id, &scene.project);
     let mut add = vec!["seat", "add", "w1", "--harness", id];
     if let Some(model) = model {
         add.extend(["--model", model]);
     }
     add.push("--");
     add.extend(own);
+    add.extend(trusted.iter().map(String::as_str));
     scene.cf4(&add);
     scene.cf4(&[
         "task",
@@ -2380,13 +2402,44 @@ fn live_a_worker_comes_back_in(repo: Option<&Path>, id: &str, model: Option<&str
 fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, own: &[&str], keeps: bool) {
     let words = format!("real {id}");
     let mut scene = Scene::make(repo, |root| Host::apart_as(root, &words));
-    let mut add = vec!["seat", "add", "w1", "--harness", id];
-    if let Some(model) = model {
-        add.extend(["--model", model]);
+    let trusted = trusted_for(id, &scene.project);
+    let seat = |name: &str, role: &str| {
+        let mut add = vec!["seat", "add", name, "--role", role, "--harness", id];
+        if let Some(model) = model {
+            add.extend(["--model", model]);
+        }
+        add.push("--");
+        add.extend(own);
+        add.extend(trusted.iter().map(String::as_str));
+        scene.cf4(&add);
+    };
+    seat("w1", "worker");
+    // With `CF4_LIVE_WITH_CHIEF=1` a real Chief of the same harness works in the same
+    // folder, as every seat does. It has had a turn when the host is killed, so whatever
+    // its harness keeps running is there; what the rule names for it is printed, and its
+    // line after the Resume.
+    let with_chief = Env::from_process().text("CF4_LIVE_WITH_CHIEF") == Some("1");
+    if with_chief {
+        seat("chief", "chief");
+        scene.cf4(&[
+            "say",
+            "chief",
+            "This is a test of coming back after the board's program is killed. Tell me that you are here: run \
+             cf4 say you here (or use the say tool, to you, with the body here). Then end your turn. When a \
+             worker's result is brought to you later, do not accept it and do not answer it: end your turn.",
+        ]);
+        let here = Instant::now() + Duration::from_secs(240);
+        while scene.board().unread_for_you < 1 {
+            assert!(
+                Instant::now() < here,
+                "{id}: the Chief never said it was here\n{}\n{:?}",
+                scene.cf4(&["board"]),
+                scene.cf4_raw(&["screen", "chief"])
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
-    add.push("--");
-    add.extend(own);
-    scene.cf4(&add);
+    let said_so_far = scene.board().unread_for_you;
     // A command of the worker's own that this test knows again by its length.
     let long = format!("sleep 300.{}", 7000 + std::process::id() % 1000);
     let running = || {
@@ -2411,7 +2464,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         "w1",
     ]);
     let ready = Instant::now() + Duration::from_secs(240);
-    while scene.board().unread_for_you < 1 {
+    while scene.board().unread_for_you <= said_so_far {
         assert!(Instant::now() < ready, "{id}: the worker never said it was ready\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -2463,6 +2516,10 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     // anything real is ended on it.
     #[cfg(target_os = "macos")]
     let _ = writeln!(std::io::stdout(), "{}", what_was_left(&scene, "w1", id));
+    #[cfg(target_os = "macos")]
+    if with_chief {
+        let _ = writeln!(std::io::stdout(), "{}", what_was_left(&scene, "chief", id));
+    }
     // Whether the next host ends it or only lists it: only lists, unless this run says
     // otherwise.
     let only_lists = Env::from_process().text("CF4_LIVE_LEFTOVERS") != Some("end");
@@ -2482,7 +2539,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         },
     ]);
     let finished = Instant::now() + Duration::from_secs(300);
-    while scene.task_state("T-1") != Some(TaskState::Done) {
+    while !matches!(scene.task_state("T-1"), Some(TaskState::Done | TaskState::Finished)) {
         if Instant::now() >= finished {
             ends_its_own(&long);
             panic!("{id}: the worker did not finish after it came back\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
@@ -2493,6 +2550,15 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     let word = std::fs::read_to_string(scene.project.join("word.txt")).unwrap_or_default();
     let still = running();
     ends_its_own(&long);
+    if with_chief {
+        let chief = seat_shown(&scene, "chief");
+        let _ = writeln!(
+            std::io::stdout(),
+            "{id}: the Chief, in the same folder: running again: {}; its line's note: {:?}",
+            chief.running,
+            chief.note
+        );
+    }
     let _ = writeln!(
         std::io::stdout(),
         "{id}: resumed ({}); the word it wrote after coming back: {:?}; its line's note: {:?}; of its command, {left} \
@@ -2538,7 +2604,7 @@ fn live_resume_pi() {
 #[ignore = "real Codex turns on the owner's login; run by name"]
 fn live_resume_codex() {
     let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
-    // Never asks, in the scratch copy only, which the adapter trusts for the launch.
+    // Never asks, in the scratch folder only, which the test tells it to trust for the launch.
     live_a_worker_comes_back_in(None, "codex", Some(&model), &["-a", "never", "-s", "workspace-write"]);
 }
 
@@ -4820,6 +4886,7 @@ fn after_a_killed_host_each_seats_own_command_is_ended_and_whatever_else_works_i
     }
     scene.wait_task("T-1", TaskState::Done);
     scene.wait_task("T-2", TaskState::Done);
+    assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and written down for no seat");
     // Each seat's line names its own command, and nobody else's.
     for name in seats {
         assert_eq!(
@@ -4831,7 +4898,6 @@ fn after_a_killed_host_each_seats_own_command_is_ended_and_whatever_else_works_i
             "{name}"
         );
     }
-    assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and written down for no seat");
 }
 
 #[cfg(target_os = "macos")]
@@ -4900,11 +4966,11 @@ fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothin
     scene.wait_task("T-1", TaskState::Done);
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!is_running(mine), "the old command runs on: {said}");
+    assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and not written down for w1");
     assert_eq!(
         said,
         format!("left running in the project's folder by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {mine})")
     );
-    assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and not written down for w1");
     assert!(seat_shown(&scene, "w2").running && seat_shown(&scene, "chief").running);
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
 }

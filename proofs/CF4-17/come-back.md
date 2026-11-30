@@ -1,6 +1,6 @@
 # CF4-17 — Seats come back
 
-**A project opens paused after the host was stopped or killed; one Resume brings back the Chief and each worker with unfinished work; a seat the person stopped stays stopped. On Claude Code, Pi and Codex a worker comes back to its own conversation: seen live through a host killed in the middle of the worker's command. What a seat's earlier terminal left running in the project's folder is ended as the seat comes back, and whatever else works in that folder runs on [test]. Since 2026-11-30 every seat works in the project's folder (the board does no git: `no-git.md`). The rule that was looked at five times by a member who did not write it, passed at the fifth, and was seen live on Codex and Devin ended only in a seat's own copy of its task; with the project's folder in that place it has its tests, and is not yet looked at by another member nor run live. Not built yet: the conversation kept on Devin, Muse Code and `agy`. Resume was pressed in the window's pages against the real host with a real Codex worker that came back; not yet in the built app.**
+**A project opens paused after the host was stopped or killed; one Resume brings back the Chief and each worker with unfinished work; a seat the person stopped stays stopped. On Claude Code, Pi and Codex a worker comes back to its own conversation: seen live through a host killed in the middle of the worker's command. What a seat's earlier terminal left running in the project's folder is ended as the seat comes back, and whatever else works in that folder runs on [test]. Since 2026-11-30 every seat works in the project's folder (the board does no git: `no-git.md`). The rule that was looked at five times by a member who did not write it, passed at the fifth, and was seen live on Codex and Devin ended only in a seat's own copy of its task; with the project's folder in that place it has its tests and one live run (a real Codex Chief and worker in one folder), and is being looked at by another member (T-79). Not built yet: the conversation kept on Devin, Muse Code and `agy`. Resume was pressed in the window's pages against the real host with a real Codex worker that came back; not yet in the built app.**
 
 The third piece of step 6, under way. Run on 2026-11-29 and 30 on macOS 27.0.1; the ending as of `a2a5550`, turned on in the commit after `07f455b`. Written by Claude Fable 5.2.
 
@@ -50,7 +50,21 @@ His words, 2026-11-29: "Projects reopen paused. One Resume brings back the Chief
 
 ## Live: a real worker through a killed host
 
-`live_resume_<harness>` and `live_left_<harness>`, at the commit after `a00c99e`, each on the first run, small models, never-ask only in the scratch folder. The worker is told a word that is written nowhere and asked to run a long command; the host (a process of its own) is killed while it runs; a new host opens the store; one Resume; the worker is asked to write the word. Each run first printed everything the rule named, with how, and everything working in the copy that nothing named. **These runs are of 2026-11-29 and the morning of the 30th, when each worker worked in a copy of its own task:** "its copy" below is that. They are not run again with the worker in the project's folder.
+`live_resume_<harness>` and `live_left_<harness>`, at the commit after `a00c99e`, each on the first run, small models, never-ask only in the scratch folder. The worker is told a word that is written nowhere and asked to run a long command; the host (a process of its own) is killed while it runs; a new host opens the store; one Resume; the worker is asked to write the word. Each run first printed everything the rule named, with how, and everything working in the copy that nothing named. **These runs are of 2026-11-29 and the morning of the 30th, when each worker worked in a copy of its own task:** "its copy" below is that. They are not run again with the worker in the project's folder, but for the one below.
+
+**One folder, a real Chief and a real worker (2026-11-30, Codex on both, `gpt-5.6-luna`, a scratch folder with no git in it)** [live]: `CF4_LIVE=1 CF4_LIVE_WITH_CHIEF=1 cargo test -p cf4 --test contract live_resume_codex -- --ignored --nocapture --exact`, once with the new host only listing and once with `CF4_LIVE_LEFTOVERS=end`. The Chief had had a turn when the host was killed.
+
+| | Only listing | Ending |
+|---|---|---|
+| Named as the worker's after the kill | 1: its own `sleep`, written down itself, working in the project's folder | the same |
+| Named as the Chief's after the kill | 0 (of 10 rows written down for it) | 0 (of 9) |
+| Working in the folder and not the Chief's | 1: the worker's `sleep` | the same |
+| The worker's line after Resume | "left running in the project's folder by an earlier terminal of its, or by something that terminal had started, and nothing is ended here, only listed: sleep (pid 2880)" | "… and it was ended: sleep (pid 67223)" |
+| The Chief's line after Resume | nothing; it runs again | nothing; it runs again |
+| The worker's command at the end | 1 (the test ended it) | 0 |
+| The word the worker wrote after it came back | mango | mango |
+
+What this run is not: one harness, one command, a Chief that ran no command of its own. Whether the Chief came back to its own conversation was not asked. Devin and Muse Code find a conversation by its folder, and two seats of one of them in one folder is not tried.
 
 **First with a host that only lists** (nothing ended), to see what the rule names with each harness:
 

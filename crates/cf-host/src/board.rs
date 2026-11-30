@@ -255,6 +255,55 @@ enum WorksIn {
     NotTold,
 }
 
+/// What is known of one process a seat's earlier terminals left, once everything that is
+/// done about it has been done.
+#[derive(Debug, Clone, Copy)]
+struct Known {
+    place: WorksIn,
+    /// It comes from a terminal no host has dealt with: a killed host's, or one that ended
+    /// by itself.
+    of_no_hosts_ending: bool,
+    /// It comes from a terminal a host itself ended while it lived.
+    of_a_hosts_ending: bool,
+    /// The board asked it to end, and the system delivered that to this very process.
+    asked: bool,
+    /// It runs at the last read.
+    runs: bool,
+}
+
+/// What became of one such process, as it is said on the seat's line. In the order the
+/// sentences are said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Left {
+    Ended,
+    CouldNotBeEnded,
+    OnlyListed,
+    ByAHostsEnding,
+    Elsewhere,
+    NotTold,
+}
+
+/// The one sentence a process is said in, or none. `ends` is whether this host ends at all
+/// (one that only lists asks nothing).
+///
+/// - "It was ended" only of one the board asked to end that runs no more. One that ended
+///   by itself before it was asked is not spoken of.
+/// - What a host itself ended the terminal of is left alone, and so is whatever works
+///   outside the project's folder: said while it runs, and not once it is gone.
+fn left_as(known: &Known, ends: bool) -> Option<Left> {
+    match (known.place, known.runs) {
+        (WorksIn::InTheProject, false) if known.of_no_hosts_ending && known.asked => Some(Left::Ended),
+        (_, false) => None,
+        (WorksIn::InTheProject, true) if known.of_no_hosts_ending => {
+            Some(if ends { Left::CouldNotBeEnded } else { Left::OnlyListed })
+        }
+        (WorksIn::InTheProject, true) if known.of_a_hosts_ending => Some(Left::ByAHostsEnding),
+        (WorksIn::InTheProject, true) => None,
+        (WorksIn::Elsewhere, true) => Some(Left::Elsewhere),
+        (WorksIn::NotTold, true) => Some(Left::NotTold),
+    }
+}
+
 /// One process as it was written down for a seat's terminal: what names it, what a host
 /// has done about it ([`cf_ledger::Closed`]), and which terminal it was written down for
 /// (the unique id of that terminal's own program; 0 where that was not written).
@@ -838,10 +887,7 @@ impl BoardRuntime {
         let mut asked: HashSet<u64> = HashSet::new();
         let began = Instant::now();
         let mut last_looks = 0;
-        let still_there: Vec<u64> = loop {
-            let Some(judged) = judge() else {
-                break Vec::new();
-            };
+        while let Some(judged) = judge() {
             let mut unclosed: Vec<Identity> = Vec::new();
             for (terminal, theirs) in &judged.to_end {
                 self.write_down(seat_id, identities, theirs, *terminal);
@@ -874,7 +920,7 @@ impl BoardRuntime {
                 .collect();
             let past = began.elapsed() >= LEFT_GRACE;
             if to_end.is_empty() || !ends || (past && last_looks >= LEFT_LAST_LOOKS) {
-                break to_end.iter().map(|its| its.unique).collect();
+                break;
             }
             for its in &to_end {
                 if !asked.contains(&its.unique) {
@@ -891,72 +937,62 @@ impl BoardRuntime {
             std::thread::sleep(LEFT_LOOK);
         };
 
-        // What runs now, read once more: of what was placed, what is still there.
-        let live = identity::all().unwrap_or_default();
-        let runs_still = |unique: &u64| live.iter().any(|its| its.unique == *unique);
-        let of = |place: WorksIn, running_only: bool| -> Vec<u64> {
-            let mut ids: Vec<u64> = placed
-                .iter()
-                .filter(|(unique, at)| **at == place && (!running_only || runs_still(unique)))
-                .map(|(unique, _)| *unique)
-                .collect();
-            ids.sort_unstable();
-            ids
-        };
+        // What runs now, read once more, and what became of each of those that were
+        // placed: one process, one sentence or none ([`left_as`]).
+        let mut ids: Vec<u64> = placed.keys().copied().collect();
+        ids.sort_unstable();
         let name = |ids: &[u64]| -> String {
             ids.iter()
                 .filter_map(|id| said.get(id).cloned())
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        // In the project's folder: what came from a terminal no host has dealt with, was
-        // asked here to end, and is gone now, was ended here (one that ended by itself
-        // before it was asked is not spoken of); what came from a terminal a host itself
-        // ended is left alone, and said as that.
-        let ended: Vec<u64> = of(WorksIn::InTheProject, false)
-            .into_iter()
-            .filter(|id| of_no_hosts_ending.contains(id) && asked.contains(id) && !runs_still(id))
-            .collect();
-        let left_by_a_hosts_ending: Vec<u64> = of(WorksIn::InTheProject, true)
-            .into_iter()
-            .filter(|id| !of_no_hosts_ending.contains(id) && of_a_hosts_ending.contains(id))
-            .collect();
-        let (elsewhere, not_told) = (of(WorksIn::Elsewhere, true), of(WorksIn::NotTold, true));
+        let Some(live) = identity::all() else {
+            return (!ids.is_empty()).then(|| {
+                format!(
+                    "found of its earlier terminals, and what became of it could not be read: {}",
+                    name(&ids)
+                )
+            });
+        };
+        let mut by: std::collections::BTreeMap<Left, Vec<u64>> = std::collections::BTreeMap::new();
+        for id in &ids {
+            let known = Known {
+                place: placed[id],
+                of_no_hosts_ending: of_no_hosts_ending.contains(id),
+                of_a_hosts_ending: of_a_hosts_ending.contains(id),
+                asked: asked.contains(id),
+                runs: live.iter().any(|its| its.unique == *id),
+            };
+            if let Some(left) = left_as(&known, ends) {
+                by.entry(left).or_default().push(*id);
+            }
+        }
         // Whose it is, as far as it is known: an earlier terminal of the seat's left it, or
         // something that terminal had started did.
         const BY: &str = "by an earlier terminal of its, or by something that terminal had started";
-        let mut parts: Vec<String> = Vec::new();
-        if !ended.is_empty() {
-            parts.push(format!("left running in the project's folder {BY}, and it was ended: {}", name(&ended)));
-        }
-        if !still_there.is_empty() {
-            parts.push(if ends {
-                format!("left running in the project's folder {BY}, and it could not be ended: {}", name(&still_there))
-            } else {
-                format!(
-                    "left running in the project's folder {BY}, and nothing is ended here, only listed: {}",
-                    name(&still_there)
-                )
-            });
-        }
-        if !left_by_a_hosts_ending.is_empty() {
-            parts.push(format!(
-                "left running in the project's folder by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {}",
-                name(&left_by_a_hosts_ending)
-            ));
-        }
-        if !elsewhere.is_empty() {
-            parts.push(format!(
-                "left running outside the project's folder {BY} (a server it started runs the jobs of whoever calls it), and left alone: {}",
-                name(&elsewhere)
-            ));
-        }
-        if !not_told.is_empty() {
-            parts.push(format!(
-                "left running {BY}, where could not be told, and left alone: {}",
-                name(&not_told)
-            ));
-        }
+        let parts: Vec<String> = by
+            .iter()
+            .map(|(left, ids)| {
+                let names = name(ids);
+                match left {
+                    Left::Ended => format!("left running in the project's folder {BY}, and it was ended: {names}"),
+                    Left::CouldNotBeEnded => {
+                        format!("left running in the project's folder {BY}, and it could not be ended: {names}")
+                    }
+                    Left::OnlyListed => format!(
+                        "left running in the project's folder {BY}, and nothing is ended here, only listed: {names}"
+                    ),
+                    Left::ByAHostsEnding => format!(
+                        "left running in the project's folder by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"
+                    ),
+                    Left::Elsewhere => format!(
+                        "left running outside the project's folder {BY} (a server it started runs the jobs of whoever calls it), and left alone: {names}"
+                    ),
+                    Left::NotTold => format!("left running {BY}, where could not be told, and left alone: {names}"),
+                }
+            })
+            .collect();
         (!parts.is_empty()).then(|| parts.join("; "))
     }
 
@@ -2845,3 +2881,48 @@ impl BoardRuntime {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn known(place: WorksIn, of_no_hosts_ending: bool, asked: bool, runs: bool) -> Known {
+        Known {
+            place,
+            of_no_hosts_ending,
+            of_a_hosts_ending: !of_no_hosts_ending,
+            asked,
+            runs,
+        }
+    }
+
+    #[test]
+    fn it_was_ended_is_said_only_of_what_was_asked_and_is_gone() {
+        use WorksIn::InTheProject;
+        // Asked, and gone: ended. Whether or not it was still there a look earlier.
+        assert_eq!(left_as(&known(InTheProject, true, true, false), true), Some(Left::Ended));
+        // Gone before it was asked: it ended by itself, and nothing is said.
+        assert_eq!(left_as(&known(InTheProject, true, false, false), true), None);
+        // Asked, and there still.
+        assert_eq!(left_as(&known(InTheProject, true, true, true), true), Some(Left::CouldNotBeEnded));
+        // A host that only lists asks nothing.
+        assert_eq!(left_as(&known(InTheProject, true, false, true), false), Some(Left::OnlyListed));
+        assert_eq!(left_as(&known(InTheProject, true, false, false), false), None);
+    }
+
+    #[test]
+    fn what_is_left_alone_is_said_while_it_runs_and_never_as_ended() {
+        use WorksIn::{Elsewhere, InTheProject, NotTold};
+        for ends in [true, false] {
+            // Of a terminal a host itself ended.
+            assert_eq!(left_as(&known(InTheProject, false, false, true), ends), Some(Left::ByAHostsEnding));
+            assert_eq!(left_as(&known(InTheProject, false, false, false), ends), None);
+            // Outside the project's folder, and where could not be told: whichever terminal.
+            for of_no_hosts_ending in [true, false] {
+                assert_eq!(left_as(&known(Elsewhere, of_no_hosts_ending, false, true), ends), Some(Left::Elsewhere));
+                assert_eq!(left_as(&known(NotTold, of_no_hosts_ending, false, true), ends), Some(Left::NotTold));
+                assert_eq!(left_as(&known(Elsewhere, of_no_hosts_ending, false, false), ends), None);
+                assert_eq!(left_as(&known(NotTold, of_no_hosts_ending, false, false), ends), None);
+            }
+        }
+    }
+}
