@@ -1308,30 +1308,49 @@ impl WorktreeManager {
             // commit.
             let made = git::rev_parse_head(copy_path)?;
             if git::rev_parse_head(project_dir)? == made {
+                // First the taking back, with nothing before it that can fail and
+                // return: the names for the reply were read first, and one that could
+                // not be read left the commit on the project's branch with nobody told
+                // (T-73). By `git update-ref`, which moves the branch the copy has
+                // checked out only while it is at the commit just made: a reset moves
+                // whatever is checked out when it runs.
+                at_this_point("the accept's commit is to be taken back");
+                let taken_back = git::run_git_text(copy_path, &["rev-parse", "--verify", &format!("{made}^")])
+                    .and_then(|made_on| git::run_git(copy_path, &["update-ref", "HEAD", &made_on, &made]).map(|_| made_on));
+                // Then what is said, each read now. What cannot be read is said as that.
                 let short = |commit: &str| commit.chars().take(10).collect::<String>();
-                let on = |branch: Option<String>| branch.map_or_else(|| "no branch".to_owned(), |branch| format!("the branch {branch}"));
+                let on = |read: Result<Option<String>, WorktreeError>| match read {
+                    Ok(Some(branch)) => format!("the branch {branch}"),
+                    Ok(None) => "no branch".to_owned(),
+                    Err(_) => "what could not be read".to_owned(),
+                };
                 let moved = format!(
                     "committing its copy's changes (the copy has {} checked out) left the project's folder (which has {}) at that very commit ({})",
-                    on(git::branch_checked_out(copy_path)?),
-                    on(git::branch_checked_out(project_dir)?),
+                    on(git::branch_checked_out(copy_path)),
+                    on(git::branch_checked_out(project_dir)),
                     short(&made)
                 );
-                let taken_back = git::run_git_text(copy_path, &["rev-parse", "--verify", &format!("{made}^")])
-                    .and_then(|made_on| git::run_git(copy_path, &["reset", "--soft", &made_on]).map(|_| made_on));
-                let now = git::rev_parse_head(project_dir)?;
-                return Err(WorktreeError::NotMerged(match taken_back {
-                    Ok(made_on) if now == made_on => format!(
+                let now = git::rev_parse_head(project_dir);
+                return Err(WorktreeError::NotMerged(match (taken_back, now) {
+                    (Ok(made_on), Ok(now)) if now == made_on => format!(
                         "{moved}. The commit was taken back: the project's folder is at the commit it was made on ({}), and the changes are in the copy, staged. Nothing was merged",
                         short(&now)
                     ),
-                    Ok(made_on) => format!(
+                    (Ok(made_on), Ok(now)) => format!(
                         "{moved}. The commit was taken back in the copy, and the project's folder is at {}, which is not the commit it was made on ({}). Nothing was merged",
                         short(&now),
                         short(&made_on)
                     ),
-                    Err(why) => format!(
+                    (Ok(made_on), Err(why)) => format!(
+                        "{moved}. The commit was taken back in the copy, to the commit it was made on ({}); where the project's folder is could not be read ({why}). Nothing was merged",
+                        short(&made_on)
+                    ),
+                    (Err(why), Ok(now)) => format!(
                         "{moved}. The commit could not be taken back ({why}): the project's folder is at {}. Nothing was merged",
                         short(&now)
+                    ),
+                    (Err(why), Err(_)) => format!(
+                        "{moved}. The commit could not be taken back ({why}), and where the project's folder is could not be read. Nothing was merged"
                     ),
                 }));
             }
@@ -1999,8 +2018,7 @@ impl WorktreeManager {
         // Git has removed the folder. Nothing is put back from here on: whatever is at
         // the copy's path now is not the copy.
         at_this_point("git has removed the folder");
-        Self::seen_gone(project_dir, record)?;
-        if let Some(kept) = Self::unless_dropped(&aside) {
+        if let Some(kept) = Self::unless_seen_gone(project_dir, record, &aside).or_else(|| Self::unless_dropped(&aside)) {
             return Ok(kept);
         }
         Ok(RemoveOutcome::Removed {
@@ -2231,14 +2249,35 @@ impl WorktreeManager {
         // the copy's path now is not the copy (put back there, the lent files made a
         // plain folder in the copy's place, which the board then would not touch: T-72).
         at_this_point("git has removed the folder");
-        Self::seen_gone(project_dir, record)?;
-        // The copy is gone. What was set aside was compared with the project's a moment
-        // ago and found the same: it goes now.
-        if let Some(kept) = Self::unless_dropped(&aside) {
+        // The copy is looked for once more, and then what was set aside goes: it was
+        // compared with the project's a moment ago and found the same.
+        if let Some(kept) = Self::unless_seen_gone(project_dir, record, &aside).or_else(|| Self::unless_dropped(&aside)) {
             return Ok(kept);
         }
         Ok(RemoveOutcome::Removed {
             branch_left: self.tidy(project_dir, record, branch).left,
+        })
+    }
+
+    /// Git has reported the copy's folder removed, and it is looked for once more. When
+    /// that look does not find it gone (something is at its path, git lists the checkout
+    /// still, or the look itself failed), the board keeps its line for the copy and says
+    /// what the look gave, and where the files lent to it are set aside when some are.
+    /// As a reply and not an error: an accept turns an error into "kept, and removable
+    /// on your word", which is not so of something that is not known to be the copy
+    /// (T-73).
+    fn unless_seen_gone(project_dir: &Path, record: &WorktreeRecord, aside: &Path) -> Option<RemoveOutcome> {
+        let why = Self::seen_gone(project_dir, record).err()?;
+        let set_aside = match carry::set_aside_there(aside) {
+            Ok(there) if there.is_empty() => String::new(),
+            _ => format!(" The files lent to it are set aside at {}, and stay there.", aside.display()),
+        };
+        Some(RemoveOutcome::Kept {
+            explanation: format!(
+                "git reported its folder removed, and the look after that did not find it gone: {why}.{set_aside} Ask again"
+            ),
+            blocking_paths: Vec::new(),
+            anyway_removes: false,
         })
     }
 
@@ -2284,10 +2323,22 @@ impl WorktreeManager {
         said: RemoveOutcome,
     ) -> Result<RemoveOutcome, WorktreeError> {
         let aside = aside_path(&record.path);
-        if !said.copy_is_gone() {
-            return Ok(said);
-        }
         let there = carry::set_aside_there(&aside)?;
+        if !said.copy_is_gone() {
+            // A copy that is kept for where it is (moved, away, something else at its
+            // path) and has lent files set aside: where those are is said with it.
+            return Ok(match said {
+                RemoveOutcome::Kept { explanation, blocking_paths, anyway_removes } if !there.is_empty() => RemoveOutcome::Kept {
+                    explanation: format!(
+                        "{explanation}; files lent to it are set aside at {}, and stay there",
+                        aside.display()
+                    ),
+                    blocking_paths,
+                    anyway_removes,
+                },
+                other => other,
+            });
+        }
         let changed = carry::changed_since_lent(project_dir, &aside, &there)?;
         if changed.is_empty() {
             return Ok(Self::unless_dropped(&aside).unwrap_or(said));
@@ -3806,7 +3857,8 @@ mod tests {
         // was at its path then, the lent files were put back there: a plain folder with
         // only them in the copy's place, which the board does not touch (T-72). Nothing
         // is put back once git has removed the folder; what was set aside stays where it
-        // is until the board lets go of the copy.
+        // is, and each reply until the board lets go of the copy says where (T-73). No
+        // removal on the person's word is offered for what is not known to be the copy.
         for on_the_persons_word in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let (repo, mgr, rec) = lends(tmp.path(), "kit", &[("kit/settings", "lent\n")]);
@@ -3821,14 +3873,21 @@ mod tests {
                 },
                 || if on_the_persons_word { mgr.remove_copy_anyway(&repo, &rec) } else { mgr.remove_copy(&repo, &rec) },
             );
-            assert!(matches!(&removal, Err(WorktreeError::Git { stderr, .. }) if stderr.contains("the copy is still there")), "{removal:?}");
+            let RemoveOutcome::Kept { explanation, anyway_removes: false, .. } = removal.unwrap() else { panic!("not kept") };
+            assert!(explanation.contains("git reported its folder removed, and the look after that did not find it gone"), "{explanation}");
+            assert!(explanation.contains(&format!("The files lent to it are set aside at {}, and stay there", aside.display())), "{explanation}");
             assert!(!copy.join("kit").exists(), "the lent files were put into a folder that is not the copy");
             assert_eq!(fs::read_to_string(aside.join("kit/settings")).unwrap(), "lent\n");
-            // The folder that is there is not the copy, and is left; so is what was set aside.
-            let (why, _, anyway) = kept_as(mgr.remove_copy(&repo, &rec).unwrap());
-            assert!(why.contains("is not a checkout git has for this task any more") && !anyway, "{why}");
+            // The folder that is there is not the copy, and is left; so is what was set
+            // aside, and where it is is said again. Also asked on the person's word.
+            for anyway in [false, true] {
+                let again = if anyway { mgr.remove_copy_anyway(&repo, &rec).unwrap() } else { mgr.remove_copy(&repo, &rec).unwrap() };
+                let (why, _, anyway_removes) = kept_as(again);
+                assert!(why.contains("is not a checkout git has for this task any more") && !anyway_removes, "{why}");
+                assert!(why.contains(&format!("files lent to it are set aside at {}, and stay there", aside.display())), "{why}");
+            }
             assert_eq!(fs::read_to_string(copy.join("somebody-elses")).unwrap(), "not the copy\n");
-            assert!(aside.exists());
+            assert_eq!(fs::read_to_string(aside.join("kit/settings")).unwrap(), "lent\n");
             // With that folder away, the board lets go, and what was set aside goes: it
             // is as the project has it.
             fs::remove_dir_all(&copy).unwrap();
@@ -3836,6 +3895,65 @@ mod tests {
             assert!(!aside.exists());
             assert_eq!(fs::read_to_string(repo.join("kit/settings")).unwrap(), "lent\n");
         }
+    }
+
+    #[test]
+    fn a_commit_is_taken_back_before_anything_that_may_fail_is_read() {
+        // The names for the take-back's reply were read before the taking back, each
+        // with a way out on an error: one that could not be read left the board's commit
+        // on the project's branch, and the reply was git's error (T-73). Reached here by
+        // breaking what the project's folder has checked out at that very point (a
+        // symbolic ref that names itself in two steps), after a hook of the project's
+        // has switched it to another spelling of the task's branch.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+        let copy = Path::new(&rec.path);
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nunset $(git rev-parse --local-env-vars)\ngit -C '{}' switch -q CF4/T-1 2>/dev/null\nexit 0\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let made_on = git::rev_parse_head(copy).unwrap();
+        fs::write(copy.join("draft"), "the work\n").unwrap();
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let project = repo.clone();
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = reached.clone();
+        let refused = with_this_done(
+            "the accept's commit is to be taken back",
+            move || {
+                seen.set(true);
+                worker_git(&project, &["symbolic-ref", "refs/heads/round", "refs/heads/and-round"]);
+                worker_git(&project, &["symbolic-ref", "refs/heads/and-round", "refs/heads/round"]);
+                worker_git(&project, &["symbolic-ref", "HEAD", "refs/heads/round"]);
+            },
+            || mgr.accept_copy_shown(&repo, &rec, "t", &look.name),
+        );
+        if !reached.get() {
+            return; // a file system that tells CF4/T-1 from cf4/T-1: nothing was moved
+        }
+        assert!(git::branch_checked_out(&repo).is_err(), "the project's folder can still be read");
+        let Err(WorktreeError::NotMerged(why)) = &refused else { panic!("{refused:?}") };
+        assert!(why.contains("(which has what could not be read)"), "{why}");
+        assert!(
+            why.contains(&format!("The commit was taken back in the copy, to the commit it was made on ({}); where the project's folder is could not be read", &made_on[..10])),
+            "{why}"
+        );
+        // The branch the commit was made on is where it was, and the draft is staged.
+        assert_eq!(git::run_git_text(&repo, &["rev-parse", "refs/heads/cf4/T-1"]).unwrap(), made_on);
+        assert_eq!(git::rev_parse_head(copy).unwrap(), made_on);
+        assert_eq!(git::run_git_text(copy, &["diff", "--cached", "--name-only"]).unwrap(), "draft");
+        assert_eq!(fs::read_to_string(copy.join("draft")).unwrap(), "the work\n");
     }
 
     #[test]
