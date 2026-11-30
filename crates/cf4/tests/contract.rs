@@ -834,7 +834,9 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     // Cleanup: the copy is gone, the worker's pane is gone, and nothing is left unread.
     // (The task is written down as finished before its copy is cleaned up, so the board's
     // line for the copy goes a moment after the task shows as finished.)
-    wait(5, "the copy to be removed", || !copy.exists() && scene.board().tasks[0].copy.is_none());
+    // The limit is a guard and no measure: on a busy machine, ending the worker's
+    // terminal and removing the folder took longer than five seconds.
+    wait(30, "the copy to be removed", || !copy.exists() && scene.board().tasks[0].copy.is_none());
     let board = scene.board();
     let worker = board.seats.iter().find(|seat| seat.name == "w1").unwrap();
     assert!(worker.status.is_none(), "{worker:?}");

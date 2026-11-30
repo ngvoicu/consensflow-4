@@ -677,13 +677,16 @@ pub fn rev_parse_ref(dir: &Path, reference: &str) -> Result<String, WorktreeErro
 /// `HEAD` is at a commit); an error when git could not say. Three answers: "no branch is
 /// checked out there" is said only of the second.
 pub fn branch_checked_out(dir: &Path) -> Result<Option<String>, WorktreeError> {
+    Ok(head_names(dir)?.map(|full| full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned)))
+}
+
+/// What `dir`'s HEAD names, by its full name as git spells it; `None` when it names a
+/// commit and no branch.
+fn head_names(dir: &Path) -> Result<Option<String>, WorktreeError> {
     let args = ["symbolic-ref", "--quiet", "HEAD"];
     let out = git(dir, &args)?;
     match out.code {
-        Some(0) => {
-            let full = as_written(&out.stdout);
-            Ok(Some(full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned)))
-        }
+        Some(0) => Ok(Some(as_written(&out.stdout))),
         // With `--quiet`, 1 is git's word for "HEAD is no symbolic ref".
         Some(1) => Ok(None),
         _ => Err(WorktreeError::Git {
@@ -691,6 +694,33 @@ pub fn branch_checked_out(dir: &Path) -> Result<Option<String>, WorktreeError> {
             stderr: said(&out.stderr),
         }),
     }
+}
+
+/// Whether two folders of one repository have **one branch** checked out; when so, the
+/// name each has it by.
+///
+/// One branch: the two names are the same, byte for byte; or git keeps each in a file of
+/// its own and the file system says the two are one file. Git is asked where it keeps
+/// each (`rev-parse --git-path`), and the file system is asked what file that is. No
+/// spelling is compared and no rule of any file system's is known here: on this Mac
+/// `Main` is `main`, `ς` is `Σ` and `CF4/T-1` is `cf4/T-1`, each because the file system
+/// answers with one file for both (T-68, T-69, T-71).
+///
+/// A branch git keeps in no file of its own (packed with the others, or in a table) is
+/// found by its exact name alone, by git itself: then another spelling is another branch,
+/// or none, and the answer here is "not one".
+pub fn one_branch_checked_out(a: &Path, b: &Path) -> Result<Option<(String, String)>, WorktreeError> {
+    let (Some(its), Some(theirs)) = (head_names(a)?, head_names(b)?) else {
+        return Ok(None);
+    };
+    let kept_in = |dir: &Path, full: &str| -> Option<std::path::PathBuf> {
+        let said = run_git_text(dir, &["rev-parse", "--git-path", full]).ok()?;
+        // Git writes it from the folder it was asked in, or whole.
+        std::fs::canonicalize(dir.join(said)).ok()
+    };
+    let one = its == theirs || matches!((kept_in(a, &its), kept_in(b, &theirs)), (Some(one), Some(other)) if one == other);
+    let short = |full: String| full.strip_prefix("refs/heads/").map_or(full.clone(), str::to_owned);
+    Ok(one.then(|| (short(its), short(theirs))))
 }
 
 /// The branch `dir` has checked out, by its own name. Git is asked for the full name: its
