@@ -50,7 +50,7 @@ function host(work: string) {
         if (request.call.shown !== state.work) {
           return { kind: "error", code: "refused", message: "T-3 has changed since you looked at it. Nothing was merged." };
         }
-        return { kind: "board", reply: { reply: "accept", outcome: { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true }, copy: { reason: "removed", branch_left: null }, task: { ...done, state: "finished", copy: null } } };
+        return { kind: "board", reply: { reply: "accept", outcome: { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true, nothing_landed: false }, copy: { reason: "removed", branch_left: null }, task: { ...done, state: "finished", copy: null } } };
       }
       return { kind: "ok" };
     },

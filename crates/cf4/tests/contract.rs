@@ -6409,10 +6409,10 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     // task's branch is left, and the answer names the command for it.
     let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
     assert!(gone.contains("T-1's copy is removed"), "{gone}");
-    // The command that git takes for it: its last commit is the one the board landed, and
-    // its own commits are not in the project's history, so git itself asks for `-D`.
+    // The command that git takes for it: its own commits are not in the project's history
+    // (its work landed as one commit of the board's), so git itself asks for `-D`.
     assert!(gone.contains("Its branch is left: ") && gone.contains("git branch -D cf4/T-1"), "{gone}");
-    assert!(gone.contains("its last commit is the one the board landed"), "{gone}");
+    assert!(gone.contains("with the copy's own commits: they are not in the project's history"), "{gone}");
     assert!(!copy.exists());
     assert!(scene.board().tasks[0].copy.is_none());
     assert!(git(&scene.project, &["branch", "--list", "cf4/T-1"]).contains("cf4/T-1"));
@@ -6807,6 +6807,32 @@ fn a_copy_that_is_made_again_remembers_the_private_files_it_was_lent_then() {
     assert!(!ok, "{said}");
     assert!(refused.contains("only lent to the copy: .env.local"), "{refused}");
     assert_eq!(git(&scene.project, &["ls-files", ".env.local"]), "");
+}
+
+#[test]
+fn an_accept_with_nothing_to_land_does_not_say_that_a_merge_was_made() {
+    // The worker reports with nothing changed. The look said "would change nothing", and
+    // the accept then said "T-1 is merged into the project", naming a commit the project
+    // already had (T-66). What happened is said: accepted, and no commit made. And where
+    // there is something, a merge is still what is said, with its branch left.
+    let scene = Scene::new(Door::TypedLine);
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; cf4 task finish 'nothing to change'"]);
+    scene.seat("w2", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Look", "--brief", "Look, and change nothing.", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w2"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+    let before = git(&scene.project, &["rev-parse", "HEAD"]);
+    assert!(scene.cf4(&["task", "diff", "T-1"]).contains("T-1 would change nothing in the project."));
+    let said = scene.accept("T-1");
+    assert!(!said.contains("merged"), "{said}");
+    assert!(said.contains("T-1 is accepted. Its work changes nothing in the project, so no commit was made"), "{said}");
+    assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), before);
+    let said = scene.accept("T-2");
+    assert!(said.contains("T-2 is merged into the project"), "{said}");
+    // Its branch is left with the copy's own commits, and that is said as what it is.
+    assert!(said.contains("Its branch is left: cf4/T-2 is left, with the copy's own commits"), "{said}");
+    assert!(git(&scene.project, &["branch", "--list", "cf4/T-2"]).contains("cf4/T-2"));
 }
 
 #[test]

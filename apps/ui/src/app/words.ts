@@ -105,7 +105,12 @@ export function stoppedOrStartedBut(reply: BoardReply): string | null {
 export function acceptedAs(task: string, outcome: AcceptOutcome, copy: RemoveOutcome | null): string[] {
   switch (outcome.status) {
     case "merged": {
-      const lines = [`${task} is merged into the project (${outcome.merged_commit.slice(0, 10)}).`];
+      // Said as what happened: with nothing to land, no merge was made.
+      const lines = [
+        outcome.nothing_landed
+          ? `${task} is accepted. Its work changes nothing in the project, so no commit was made (the project is at ${outcome.merged_commit.slice(0, 10)}).`
+          : `${task} is merged into the project (${outcome.merged_commit.slice(0, 10)}).`,
+      ];
       if (copy?.reason === "removed") {
         lines.push("Its copy is removed.", ...branchLeft(copy.branch_left));
       } else if (copy?.reason === "notThere") {

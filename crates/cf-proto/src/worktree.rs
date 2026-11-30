@@ -68,8 +68,13 @@ pub struct WorktreeDiff {
 #[ts(export)]
 pub enum AcceptOutcome {
     Merged {
+        /// The commit the work is in: the one the accept made, or, when there was nothing
+        /// to land, what the project had checked out.
         merged_commit: String,
         committed_leftovers: bool,
+        /// Merging the work changed nothing in the project, and no commit was made.
+        #[serde(default)]
+        nothing_landed: bool,
     },
     Conflict {
         conflicting_paths: Vec<String>,

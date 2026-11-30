@@ -177,9 +177,21 @@ fn branch_left_words(branch_left: Option<&str>) -> String {
 
 fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView) -> String {
     match outcome {
-        AcceptOutcome::Merged { merged_commit, .. } => {
+        AcceptOutcome::Merged {
+            merged_commit,
+            nothing_landed,
+            ..
+        } => {
             let short: String = merged_commit.chars().take(10).collect();
-            let mut out = format!("{} is merged into the project ({short}).", task.id);
+            // Said as what happened: with nothing to land, no merge was made.
+            let mut out = if *nothing_landed {
+                format!(
+                    "{} is accepted. Its work changes nothing in the project, so no commit was made (the project is at {short}).",
+                    task.id
+                )
+            } else {
+                format!("{} is merged into the project ({short}).", task.id)
+            };
             match copy {
                 Some(RemoveOutcome::Kept {
                     explanation,

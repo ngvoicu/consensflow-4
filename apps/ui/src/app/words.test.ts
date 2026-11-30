@@ -33,7 +33,7 @@ describe("what the window says of a copy and of a seat it was asked to change", 
   });
 
   it("says after an accept what became of the copy, each of the three ways", () => {
-    const merged = { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false } as const;
+    const merged = { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: false } as const;
     expect(acceptedAs("T-1", merged, { reason: "removed", branch_left: "cf4/T-1 holds commits" })).toEqual([
       "T-1 is merged into the project (0123456789).",
       "Its copy is removed.",
@@ -137,12 +137,19 @@ describe("the window's words", () => {
 
   it("says what accepting came to, the copy that was kept and why included", () => {
     expect(
-      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false }, { reason: "removed", branch_left: null }),
+      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: false }, { reason: "removed", branch_left: null }),
     ).toEqual(["T-1 is merged into the project (0123456789).", "Its copy is removed."]);
+    // With nothing to land, no merge was made, and none is said.
+    expect(
+      acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: true }, { reason: "removed", branch_left: null }),
+    ).toEqual([
+      "T-1 is accepted. Its work changes nothing in the project, so no commit was made (the project is at 0123456789).",
+      "Its copy is removed.",
+    ]);
     expect(
       acceptedAs(
         "T-1",
-        { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true },
+        { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: true, nothing_landed: false },
         { reason: "kept", explanation: "a program is still working in it (process 7)", blocking_paths: ["build/out"], anyway_removes: true },
       ),
     ).toEqual([

@@ -675,7 +675,9 @@ pub fn status_porcelain_z(
     dir: &Path,
     include_ignored: bool,
 ) -> Result<Vec<StatusEntry>, WorktreeError> {
-    let mut args = vec!["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"];
+    // No renames: a file that was moved is one that went and one that came. (Folded into
+    // one line, the name that went was dropped, and the file stayed in the work: T-66.)
+    let mut args = vec!["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"];
     if include_ignored {
         args.push("--ignored");
     }
@@ -687,7 +689,7 @@ pub fn status_porcelain_z(
 pub fn status_for_a_look(dir: &Path) -> Result<Vec<StatusEntry>, WorktreeError> {
     Ok(status_entries(&look_git(
         dir,
-        &["status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"],
+        &["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=none"],
     )?))
 }
 
@@ -1462,55 +1464,30 @@ pub fn commit_landing(
     }
 }
 
-/// Whether merging `work` into `branch` now would change nothing at all there: a look of
-/// the work would show nothing to come. `None` when git could not be asked.
-///
-/// It does **not** say that the branch holds the work: a merge the project has set to keep
-/// its own side (`merge=union`, a driver) changes nothing and takes nothing in. So nothing
-/// is ever deleted for this answer. It is asked only of work the board itself landed, and
-/// can only keep a copy that would otherwise go: one whose landing the person has taken
-/// back since, and whose work a look would show as still to come.
-pub fn merging_changes_nothing(repo_dir: &Path, branch: &str, work: &str) -> Option<bool> {
-    let (Ok(ours), Ok(work)) = (rev_parse_ref(repo_dir, branch), rev_parse_ref(repo_dir, work)) else {
-        return None;
-    };
-    match (merge_tree_dry_run(repo_dir, &ours, &work), tree_of(repo_dir, &ours)) {
-        (Ok(MergeDryRun::Clean { tree_oid }), Ok(now)) => Some(tree_oid == now),
-        (Ok(MergeDryRun::Conflict { .. }), Ok(_)) => Some(false),
-        _ => None,
+/// Whether some local branch holds this commit: it is that branch's tip, or in its
+/// history. A commit that no branch holds goes when the checkout that has it goes.
+pub fn on_a_branch(repo_dir: &Path, commit: &str) -> bool {
+    run_git_text(repo_dir, &["for-each-ref", "--count=1", "--format=%(refname)", "--contains", commit, "refs/heads"])
+        .is_ok_and(|found| !found.is_empty())
+}
+
+/// The paths under these names that a checkout's own index holds: what is staged there,
+/// and what its last commit has and nothing took out. Asked of the index itself, by name.
+pub fn index_files_under(dir: &Path, names: &[String]) -> Result<Vec<String>, WorktreeError> {
+    let mut found = Vec::new();
+    for some in names.chunks(200) {
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "ls-files", "--cached", "-z", "--"];
+        args.extend(some.iter().map(|name| name.trim_end_matches('/')));
+        let raw = run_git(dir, &args)?;
+        found.extend(
+            raw.split(|&b| b == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned()),
+        );
     }
-}
-
-/// Where the board writes down, in the project's own repository, which commit of a task's
-/// copy it **landed**: a name of its own, that no branch or tag has.
-///
-/// A copy or a branch is removed for **which commit it is**, and never for what a merge
-/// of it would do: its last commit is one of the project's own, or it is this very
-/// commit, which the board showed, was told to accept, and put into the project as a
-/// commit of its own. (That merging it would change nothing, or that some commit of the
-/// project's looks like its merge, was true of work the project never took in, under a
-/// merge setting that keeps the project's side: T-62, T-64.) So an accept that had
-/// nothing to land writes nothing down: all it knows is that a merge changes nothing. And
-/// a line in a commit's message that names the work does not count: anyone may write it.
-fn landed_name(task: &str) -> String {
-    format!("refs/cf4/landed/{task}")
-}
-
-/// The commit of this task's copy that the board landed, when it wrote one down.
-pub fn landed_work(repo_dir: &Path, task: &str) -> Option<String> {
-    let out = git(repo_dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", landed_name(task))]).ok()?;
-    let id = said(&out.stdout);
-    (out.success() && !id.is_empty()).then_some(id)
-}
-
-/// Writes down that the board landed this commit of the task's copy.
-pub fn write_landed(repo_dir: &Path, task: &str, commit: &str) -> Result<(), WorktreeError> {
-    run_git(repo_dir, &["update-ref", &landed_name(task), commit]).map(|_| ())
-}
-
-/// Forgets what was written down for a task whose copy is gone.
-pub fn forget_landed(repo_dir: &Path, task: &str) {
-    let _ = git(repo_dir, &["update-ref", "-d", &landed_name(task)]);
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the
