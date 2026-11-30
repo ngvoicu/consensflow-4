@@ -6876,6 +6876,62 @@ fn an_accept_cut_short_after_its_copy_went_leaves_the_task_finished_and_a_way_on
     assert!(scene.board().tasks[0].copy.is_none());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn an_accept_cut_short_once_the_work_has_landed_leaves_the_task_finished_and_its_copy_kept() {
+    // The work lands first, and only then does the copy take the commit of its changes.
+    // A host that stops between the two leaves the work in the project and the copy with
+    // its changes in no commit of its branch.
+    //
+    // The host is ended here by a hook of the project's, as git moves the task's branch
+    // onto that commit: the first thing done in the copy, after the landing. The hook
+    // refuses the move too, so the copy is as the stop left it.
+    use std::os::unix::fs::PermissionsExt;
+    let mut scene = Scene::apart();
+    scene.seat("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let shown = scene.cf4(&["task", "diff", "T-1"]);
+    let copy = scene.root.join("copies/demo/T-1");
+    let before = git(&scene.project, &["rev-parse", "HEAD"]);
+    let hook = scene.project.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n\
+         if grep ' refs/heads/cf4/T-1$' | grep -qv ' 0000000000000000000000000000000000000000 '; then\n\
+           kill -9 \"$(ps -o ppid= -p $PPID | tr -d ' ')\"\n\
+           exit 1\n\
+         fi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (ok, said, _) = scene.cf4_raw(&["task", "accept", "T-1", "--shown", &shown_in(&shown)]);
+    assert!(!ok, "the host answered: {said}");
+    std::fs::remove_file(&hook).unwrap();
+    scene.kill_host();
+    // The work is in the project, as one commit on what it had; the task's branch has not
+    // moved, and the copy has its file in no commit.
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
+    assert_eq!(git(&scene.project, &["rev-parse", "HEAD^"]), before);
+    assert_eq!(git(&scene.project, &["rev-parse", "refs/heads/cf4/T-1"]), before);
+    assert_eq!(std::fs::read_to_string(copy.join("hello.txt")).unwrap(), "hi\n");
+
+    scene.open_again(&STAND_IN);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    let (ok, _, why) = scene.accept_raw("T-1");
+    assert!(!ok && why.contains("T-1 is finished: it was accepted before"), "{why}");
+    // Its copy is kept for the file, with the way to remove it all the same; that removes it.
+    assert!(scene.board().tasks[0].copy.is_some());
+    let (ok, kept, why) = scene.cf4_raw(&["copy", "remove", "T-1"]);
+    let kept = format!("{kept}{why}");
+    assert!(kept.contains("hello.txt") && kept.contains("cf4 copy remove T-1 --anyway"), "{ok}: {kept}");
+    assert!(copy.exists());
+    scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
+    assert!(!copy.exists() && scene.board().tasks[0].copy.is_none());
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
+}
+
 #[test]
 fn an_accept_with_nothing_to_land_does_not_say_that_a_merge_was_made() {
     // The worker reports with nothing changed. The look said "would change nothing", and
