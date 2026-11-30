@@ -526,14 +526,33 @@ fn drop_under(project_dir: &Path, aside: &Path, rel: &Path, kept: &mut Vec<Strin
     }
     let as_lent = as_the_project_has_it(&project_dir.join(rel), &at, &before);
     // Looked at once more: a write that came while it was being read.
-    let untouched = fs::symlink_metadata(&at)
-        .is_ok_and(|after| after.len() == before.len() && after.modified().ok() == before.modified().ok());
+    let untouched = fs::symlink_metadata(&at).is_ok_and(|after| same_file_untouched(&before, &after));
     if as_lent && untouched {
         fs::remove_file(&at)?;
     } else {
         kept.push(as_named(rel));
     }
     Ok(())
+}
+
+/// Whether two looks at a path found one file that nothing wrote to in between: as long,
+/// and, where the system tells them, the same file by its number and unchanged by the
+/// time the system itself keeps of a change, which a writer cannot set back (the time a
+/// file says it was modified at can be: `touch -r`, a tool that keeps times).
+#[cfg(unix)]
+fn same_file_untouched(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    before.len() == after.len()
+        && before.ino() == after.ino()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+}
+
+#[cfg(not(unix))]
+fn same_file_untouched(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+    before.len() == after.len() && before.modified().ok() == after.modified().ok()
 }
 
 /// Lets a folder be emptied by its owner, the folder alone.
