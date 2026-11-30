@@ -186,7 +186,7 @@ fn accept(outcome: &AcceptOutcome, copy: Option<&RemoveOutcome>, task: &TaskView
             // Said as what happened: with nothing to land, no merge was made.
             let mut out = if *nothing_landed {
                 format!(
-                    "{} is accepted. Its work changes nothing in the project, so no commit was made (the project is at {short}).",
+                    "{} is accepted. Its work changes nothing in the project, so no commit was made in the project (it is at {short}).",
                     task.id
                 )
             } else {

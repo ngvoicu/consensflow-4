@@ -5921,9 +5921,9 @@ fn a_merge_made_just_before_the_host_stopped_is_found_when_it_opens_again() {
     assert!(told.contains("Remove it when you have looked: cf4 copy remove T-1"), "{told}");
     assert_eq!(told.matches("work is in the project").count(), 1, "{told}");
     assert!(Path::new(&copy.path).is_dir());
-    // Asked again, it is said to be merged already; and the copy goes at the person's word.
+    // Asked again, it is said to be accepted already; and the copy goes at the person's word.
     let (ok, _, why) = scene.accept_raw("T-1");
-    assert!(!ok && why.contains("T-1 is finished: it was accepted and merged before"), "{why}");
+    assert!(!ok && why.contains("T-1 is finished: it was accepted before"), "{why}");
     assert!(scene.cf4(&["copy", "remove", "T-1"]).contains("removed"), "copy remove");
     assert!(!Path::new(&copy.path).exists());
 
@@ -6412,7 +6412,7 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     // The command that git takes for it: its own commits are not in the project's history
     // (its work landed as one commit of the board's), so git itself asks for `-D`.
     assert!(gone.contains("Its branch is left: ") && gone.contains("git branch -D cf4/T-1"), "{gone}");
-    assert!(gone.contains("with the copy's own commits: they are not in the project's history"), "{gone}");
+    assert!(gone.contains("cf4/T-1 is left: its last commit (") && gone.contains("is not in main's history"), "{gone}");
     assert!(!copy.exists());
     assert!(scene.board().tasks[0].copy.is_none());
     assert!(git(&scene.project, &["branch", "--list", "cf4/T-1"]).contains("cf4/T-1"));
@@ -6446,7 +6446,12 @@ fn a_kept_copy_whose_worker_left_its_branch(leave: &str) -> (Scene, PathBuf) {
     scene.wait_task("T-1", TaskState::Done);
     let merged = scene.accept("T-1");
     assert!(merged.contains("T-1 is merged into the project"), "{merged}");
-    assert!(merged.contains("Its copy was kept") && merged.contains("kept.tmp"), "{merged}");
+    // Kept for the build file; or, where the worker left it with no branch checked out,
+    // for that, which is asked first.
+    assert!(
+        merged.contains("Its copy was kept") && (merged.contains("kept.tmp") || merged.contains("no branch is checked out there")),
+        "{merged}"
+    );
     assert_eq!(git(&scene.project, &["show", "HEAD:hello.txt"]), "hi\n");
     let copy = scene.root.join("copies/demo/T-1");
     (scene, copy)
@@ -6460,7 +6465,11 @@ fn a_kept_copy_goes_on_the_persons_word_whatever_its_worker_had_checked_out() {
         // the command fails.
         let (ok, _, kept) = scene.cf4_raw(&["copy", "remove", "T-1"]);
         assert!(!ok);
-        assert!(kept.contains("T-1's copy is kept") && kept.contains("kept.tmp"), "{kept}");
+        // (With no branch checked out it is kept for that, which is asked first.)
+        assert!(
+            kept.contains("T-1's copy is kept") && (kept.contains("kept.tmp") || kept.contains("no branch is checked out there")),
+            "{kept}"
+        );
         assert!(kept.contains("cf4 copy remove T-1 --anyway"), "{kept}");
 
         // On the person's word it goes: it is not sent back to the same command.
@@ -6826,12 +6835,12 @@ fn an_accept_with_nothing_to_land_does_not_say_that_a_merge_was_made() {
     assert!(scene.cf4(&["task", "diff", "T-1"]).contains("T-1 would change nothing in the project."));
     let said = scene.accept("T-1");
     assert!(!said.contains("merged"), "{said}");
-    assert!(said.contains("T-1 is accepted. Its work changes nothing in the project, so no commit was made"), "{said}");
+    assert!(said.contains("T-1 is accepted. Its work changes nothing in the project, so no commit was made in the project"), "{said}");
     assert_eq!(git(&scene.project, &["rev-parse", "HEAD"]), before);
     let said = scene.accept("T-2");
     assert!(said.contains("T-2 is merged into the project"), "{said}");
-    // Its branch is left with the copy's own commits, and that is said as what it is.
-    assert!(said.contains("Its branch is left: cf4/T-2 is left, with the copy's own commits"), "{said}");
+    // Its branch is left, and what is said of it is its name, its tip and what was compared.
+    assert!(said.contains("Its branch is left: cf4/T-2 is left: its last commit (") && said.contains("is not in main's history"), "{said}");
     assert!(git(&scene.project, &["branch", "--list", "cf4/T-2"]).contains("cf4/T-2"));
 }
 

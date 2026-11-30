@@ -1016,7 +1016,7 @@ impl Board {
         let task = self.task_in(project, task_id)?;
         if task.state == TaskState::Finished {
             return refused(format!(
-                "{} is finished: it was accepted and merged before",
+                "{} is finished: it was accepted before",
                 task_label(task.id)
             ));
         }
@@ -2742,7 +2742,7 @@ mod tests {
         assert!(read(&demo, &Caller::Person).is_empty());
         // Asked again, it is said to be merged already.
         let again = demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap_err();
-        assert!(again.to_string().contains("T-1 is finished: it was accepted and merged before"), "{again}");
+        assert!(again.to_string().contains("T-1 is finished: it was accepted before"), "{again}");
 
         // Not in its branch: the merge was not made. The task waits as before, and nobody
         // is told anything.

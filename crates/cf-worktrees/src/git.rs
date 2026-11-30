@@ -1464,15 +1464,9 @@ pub fn commit_landing(
     }
 }
 
-/// Whether some local branch holds this commit: it is that branch's tip, or in its
-/// history. A commit that no branch holds goes when the checkout that has it goes.
-pub fn on_a_branch(repo_dir: &Path, commit: &str) -> bool {
-    run_git_text(repo_dir, &["for-each-ref", "--count=1", "--format=%(refname)", "--contains", commit, "refs/heads"])
-        .is_ok_and(|found| !found.is_empty())
-}
-
-/// The paths under these names that a checkout's own index holds: what is staged there,
-/// and what its last commit has and nothing took out. Asked of the index itself, by name.
+/// The paths under these names that a checkout's own index has an entry for: what is
+/// staged there, what is only marked to be added, and what its last commit has and nothing
+/// took out. Asked of the index itself, by name.
 pub fn index_files_under(dir: &Path, names: &[String]) -> Result<Vec<String>, WorktreeError> {
     let mut found = Vec::new();
     for some in names.chunks(200) {

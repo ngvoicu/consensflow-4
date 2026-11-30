@@ -143,7 +143,7 @@ describe("the window's words", () => {
     expect(
       acceptedAs("T-1", { status: "merged", merged_commit: "0123456789abcdef", committed_leftovers: false, nothing_landed: true }, { reason: "removed", branch_left: null }),
     ).toEqual([
-      "T-1 is accepted. Its work changes nothing in the project, so no commit was made (the project is at 0123456789).",
+      "T-1 is accepted. Its work changes nothing in the project, so no commit was made in the project (it is at 0123456789).",
       "Its copy is removed.",
     ]);
     expect(
