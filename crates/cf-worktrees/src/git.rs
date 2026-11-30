@@ -1598,6 +1598,27 @@ pub fn commit_of(
     }
 }
 
+/// Whether `dir`'s index holds each of `paths` as `tree` has it: there with the same
+/// content, or in neither. Each path as the name it is.
+pub fn index_is_as(dir: &Path, tree: &str, paths: &[String]) -> Result<bool, WorktreeError> {
+    for some in paths.chunks(200) {
+        let mut args: Vec<&str> = vec!["--literal-pathspecs", "diff", "--cached", "--quiet", tree, "--"];
+        args.extend(some.iter().map(String::as_str));
+        let out = git(dir, &args)?;
+        match out.code {
+            Some(0) => {}
+            Some(1) => return Ok(false),
+            _ => {
+                return Err(WorktreeError::Git {
+                    cmd: "git diff --cached --quiet <tree> -- <paths>".to_owned(),
+                    stderr: said(&out.stderr),
+                })
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// The tree of what `dir`'s index holds now.
 pub fn write_tree(dir: &Path) -> Result<String, WorktreeError> {
     Ok(run_git_text(dir, &["write-tree"])?.trim().to_owned())

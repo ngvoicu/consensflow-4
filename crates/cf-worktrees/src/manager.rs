@@ -1365,8 +1365,7 @@ impl WorktreeManager {
         let main_untracked_or_ignored = git::status_porcelain_z(project_dir, true)?;
         // Git's status of the project's folder before the landing is asked of git, by
         // each path and what git says of it: looked at again where git stops the landing.
-        let project_as_it_was: Vec<String> =
-            main_untracked_or_ignored.iter().map(|entry| format!("{entry:?}")).collect();
+        let project_as_it_was = main_untracked_or_ignored.clone();
         // A file where the person has a folder, or a folder where the person has a file, is
         // in the way as much as the same name is.
         let in_the_way = |theirs: &str| {
@@ -1456,42 +1455,60 @@ impl WorktreeManager {
                         actual,
                     });
                 }
-                // Git steps the folder forward first and moves the branch after. Where
-                // something refuses the move of the branch (a hook of the project's that
-                // git runs for every such move), the work's files are in the project's
-                // folder by then, in no commit, and the branch is where it was. That is
-                // said as what it is: git's status of the folder is no longer what it
-                // was before the step.
-                let project_now: Option<Vec<String>> = git::status_porcelain_z(project_dir, true)
-                    .ok()
-                    .map(|status| status.iter().map(|entry| format!("{entry:?}")).collect());
-                if project_now.as_ref() != Some(&project_as_it_was) {
-                    return Err(WorktreeError::NotMerged(format!(
-                        "git began the step in the project's folder and did not move its branch: the branch is where it was ({}), and git's status of the folder is not what it was before the step, so files of the work may be there in no commit. Nothing was merged. In git's own words: {stopped}",
-                        expected_head.chars().take(10).collect::<String>()
-                    )));
-                }
                 // Git names the files it will not write over, each on a line of its own
                 // that begins with a tab, whatever language the words around them are in.
-                // With such a line, git stopped for files in the project's folder, and its
-                // words are passed on as the reason, whole. The board names no file out
-                // of them: a name with a line end in it comes as two lines, and three
-                // ways of telling which line is a file each named one that was not in
-                // the way (T-69, T-71, T-74). With no such line, git stopped for a reason
-                // of its own (a signature it wants, a hook of the project's), which is
-                // passed on as git's error.
-                return match &stopped {
-                    WorktreeError::Git { stderr, .. } if stderr.split('\n').any(|line| line.starts_with('\t')) => {
-                        Ok(AcceptOutcome::BlockedByMainFiles {
+                // With such a line, git stopped for files in the project's folder before
+                // it wrote anything, and its words are passed on as the reason, whole.
+                // The board names no file out of them: a name with a line end in it comes
+                // as two lines, and three ways of telling which line is a file each named
+                // one that was not in the way (T-69, T-71, T-74). This is asked first: a
+                // file the person saved a moment before the step is what git names, and
+                // is theirs (T-77).
+                if let WorktreeError::Git { stderr, .. } = &stopped {
+                    if stderr.split('\n').any(|line| line.starts_with('\t')) {
+                        return Ok(AcceptOutcome::BlockedByMainFiles {
                             message: format!(
                                 "git would not make the merge in the project's folder. In git's own words: {}",
                                 stderr.trim_end()
                             ),
                             paths: Vec::new(),
-                        })
+                        });
                     }
-                    _ => Err(stopped),
-                };
+                }
+                // Git steps the folder forward first and moves the branch after. Where
+                // something refuses the move of the branch (a hook of the project's that
+                // git runs for every such move), the work's files are in the project's
+                // folder by then, staged, and the branch is where it was. What is said
+                // is what is read: the folder's index holds the files the work changes
+                // as the work has them.
+                let short: String = expected_head.chars().take(10).collect();
+                let touched: Vec<String> = merge_touched.iter().cloned().collect();
+                if git::index_is_as(project_dir, &merged_tree, &touched).unwrap_or(false) {
+                    return Err(WorktreeError::NotMerged(format!(
+                        "git did not move the project's branch, which is where it was ({short}), and the files the work changes are staged in the project's folder as the work has them, in no commit. Nothing was merged. In git's own words: {stopped}"
+                    )));
+                }
+                // Anything else that git's status of the folder lists otherwise than
+                // before the step, by the names git's status gives.
+                if let Ok(now) = git::status_porcelain_z(project_dir, true) {
+                    let mut otherwise: Vec<&str> = now
+                        .iter()
+                        .filter(|entry| !project_as_it_was.contains(entry))
+                        .chain(project_as_it_was.iter().filter(|entry| !now.contains(entry)))
+                        .map(|entry| entry.path.as_str())
+                        .collect();
+                    otherwise.sort_unstable();
+                    otherwise.dedup();
+                    if !otherwise.is_empty() {
+                        return Err(WorktreeError::NotMerged(format!(
+                            "git did not make the step, and the project's branch is where it was ({short}). Git's status of the project's folder lists these otherwise than before the step: {}. Nothing was merged. In git's own words: {stopped}",
+                            otherwise.join(", ")
+                        )));
+                    }
+                }
+                // Git stopped for a reason of its own (a signature it wants, a hook of
+                // the project's) with the folder as it was: passed on as git's error.
+                return Err(stopped);
             }
         }
         Self::merged(project_dir, &merged_commit, false, copy_path, work.as_ref(), (&to_add, &gone))
@@ -1538,8 +1555,9 @@ impl WorktreeManager {
     ///
     /// Only when the copy is as it was when the work was made a commit of: its changes
     /// make the tree that was committed, and what it has checked out is at the commit
-    /// that one stands on (git moves it only then). Otherwise the copy is left as it is,
-    /// with its changes in no commit of its branch; they are in the project. Says whether
+    /// that one stands on (git moves it only then). Otherwise what it has checked out is
+    /// not moved, and its changes are in no commit of its branch, staged by then or
+    /// not; they are in the project. Says whether
     /// the copy took the commit. Nothing here turns "merged" into anything else.
     ///
     /// The branch that moves is the copy's own or one its worker made. It cannot be the
@@ -4025,6 +4043,25 @@ mod tests {
                 before.expect("the point was not reached")
             });
         }
+        // The person saves a file under a name the work adds, a moment before the step
+        // (here: as the mark is written down). Git refuses before it writes anything, and
+        // names the file. The reply said "files of the work may be there in no commit",
+        // of the person's own file (T-77): git's refusal for files in the way is what is
+        // said, and nothing of the work is in the folder.
+        same_after("the person saves a file of that name a moment before the step", &|repo, mgr, rec| {
+            let copy = Path::new(&rec.path);
+            fs::write(copy.join("work"), "the worker's\n").unwrap();
+            let taken = std::cell::RefCell::new(None);
+            let refused = mgr.accept_copy_marked(repo, rec, "t", None, &mut |_| {
+                fs::write(repo.join("work"), "the person's own\n").unwrap();
+                *taken.borrow_mut() = Some(picture(repo, copy));
+                Ok(())
+            });
+            let Ok(AcceptOutcome::BlockedByMainFiles { message, paths }) = &refused else { panic!("{refused:?}") };
+            assert!(paths.is_empty() && message.contains("\twork\n") && !message.contains("the work changes"), "{message}");
+            assert_eq!(fs::read_to_string(repo.join("work")).unwrap(), "the person's own\n");
+            taken.into_inner().expect("the mark was not asked for")
+        });
         // The **copy** is switched at that point, to another spelling of the project's
         // branch (T-72). The work was made a commit of before that, as it was shown: it
         // lands, by the one move of the project's branch, and no other branch moves. The
@@ -4072,10 +4109,10 @@ mod tests {
             let refused = mgr.accept_copy(&repo, &rec, "t");
             let Err(WorktreeError::NotMerged(why)) = &refused else { panic!("{refused:?}") };
             assert!(
-                why.starts_with(&format!("git began the step in the project's folder and did not move its branch: the branch is where it was ({})", &main_before[..10])),
+                why.starts_with(&format!("git did not move the project's branch, which is where it was ({}), and the files the work changes are staged in the project's folder as the work has them, in no commit", &main_before[..10])),
                 "{why}"
             );
-            assert!(why.contains("files of the work may be there in no commit") && why.contains("reference-transaction"), "{why}");
+            assert!(why.contains("reference-transaction"), "{why}");
             assert_eq!(refs(&repo), refs_before);
             assert_eq!(git::rev_parse_head(&repo).unwrap(), main_before);
             assert_eq!(git::run_git_text(copy, &["status", "--porcelain"]).unwrap(), copy_before);
