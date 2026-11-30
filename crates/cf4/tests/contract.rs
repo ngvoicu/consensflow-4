@@ -5502,6 +5502,94 @@ fn what_an_accept_kept_a_copy_with_after_its_harness_ended_by_itself_is_said_as_
     );
 }
 
+// ---- The fifth look at the ending (T-65): rows per terminal. Its probe, which passed. ----
+
+/// A loop that, once started, starts a job in its own folder each time `go` appears beside
+/// its number file; started as [`a_command_whose_starter_goes`] starts its command (a
+/// session of its own, a starter that goes after 1.5 s). Writes its number into `$1` and
+/// each job's into `$1.job`.
+#[cfg(target_os = "macos")]
+fn a_loop_that_starts_jobs(out: &Path) -> PathBuf {
+    let looping = out.join("loop.sh");
+    std::fs::write(
+        &looping,
+        "echo $$ > \"$1\"\n\
+         while :; do\n\
+           if [ -e \"$1.go\" ]; then rm -f \"$1.go\"\n\
+             perl -e 'open(F,\">\",$ARGV[0]); print F $$; close F; sleep 600' \"$1.job\" &\n\
+           fi\n\
+           sleep 0.2\n\
+         done\n",
+    )
+    .unwrap();
+    let starter = out.join("start-loop.sh");
+    std::fs::write(
+        &starter,
+        format!(
+            "perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sh {} \"$1\" < /dev/null > /dev/null 2>&1 &\nsleep 1.5\n",
+            looping.display()
+        ),
+    )
+    .unwrap();
+    starter
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn what_a_host_ended_terminal_left_starts_a_job_while_the_next_terminal_runs_and_both_are_left_alone() {
+    // w1's first terminal leaves a loop in its copy; the person stops w1 (the host ends
+    // that terminal while it lives: its rows are marked) and starts it again; while the
+    // second terminal is in a turn, the loop starts a job. The job is not written down as
+    // the second terminal's. The host is killed: at Resume the second terminal's
+    // leftovers would be ended, and the loop and its job are left alone and said as left
+    // by a terminal the board itself ended.
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let left = out.join("loop.pid");
+    let job_at = out.join("loop.pid.job");
+    let _ends = EndsItsOwn { files: vec![left.clone(), job_at.clone()], mark: out.to_string_lossy().into_owned() };
+    let starter = a_loop_that_starts_jobs(&out);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox > /dev/null; /bin/sh {} {}; sleep 600", starter.display(), left.display()),
+            "cf4 inbox > /dev/null; sleep 600",
+            "cf4 inbox > /dev/null; cf4 task finish 'back'",
+        ],
+    );
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(20, "the loop to run", || number_in(&left).is_some());
+    let looper = number_in(&left).unwrap();
+    wait(10, "the loop to be written down as w1's", || is_written_down_as(&scene, "w1", looper));
+    std::thread::sleep(Duration::from_secs(2));
+    scene.cf4(&["seat", "stop", "w1"]);
+    assert!(is_running(looper), "the stop ended the loop");
+    scene.cf4(&["seat", "start", "w1"]);
+    wait(20, "w1's second terminal", || seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_secs(2));
+    // The loop starts a job while the second terminal is in its turn.
+    std::fs::write(out.join("loop.pid.go"), "").unwrap();
+    wait(10, "the job to run", || number_in(&job_at).is_some());
+    let job = number_in(&job_at).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let store = store_of(&scene);
+    let project = store.projects().unwrap().remove(0);
+    let seat = store.seat_by_name(project.id, "w1").unwrap().unwrap();
+    let rows = store.seat_processes(seat.id).unwrap();
+    let of = |pid: u32| rows.iter().filter(|row| row.pid == pid).map(|row| (row.terminal, row.closed)).collect::<Vec<_>>();
+    assert!(of(job).is_empty(), "the job was written down: {:?}", of(job));
+    scene.kill_host();
+    std::thread::sleep(Duration::from_secs(1));
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(is_running(looper) && is_running(job), "what a host-ended terminal left was ended: {said}");
+    let alone = said.split("; ").find(|part| part.contains("the board itself ended")).unwrap_or_default();
+    assert!(alone.contains(&format!("(pid {looper})")) && alone.contains(&format!("(pid {job})")), "{said}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn what_an_accept_kept_a_copy_for_is_not_ended_at_the_seats_next_start() {
@@ -6060,10 +6148,17 @@ fn a_look_is_good_for_its_own_task_and_round_and_for_no_other() {
 
     // Sent back and reported again: the look at the round before is over, though the
     // files are the same. With no name, the accept asks for a look.
-    // (Sent back, the task is queued at once: done again is its second report.)
+    // Its second report is waited for by what it says. (Sent back, the task is queued and
+    // may be taken up at once: what state it is in right after says nothing sure, and a
+    // check of that failed on a busy machine: T-65.)
     scene.cf4(&["task", "rework", "T-1", "Look at it once more."]);
-    assert_eq!(scene.task_state("T-1"), Some(TaskState::Queued));
-    scene.wait_task("T-1", TaskState::Done);
+    wait(30, "T-1's second report", || {
+        scene.board().tasks.iter().any(|task| {
+            task.id == "T-1"
+                && task.state == TaskState::Done
+                && task.result.as_deref().is_some_and(|said| said.contains("looked again"))
+        })
+    });
     let (ok, _, why) = scene.cf4_raw(&["task", "accept", "T-1"]);
     assert!(!ok && why.contains("T-1's changes were not shown to you yet"), "{why}");
     assert!(scene.accept("T-1").contains("T-1 is merged into the project"));

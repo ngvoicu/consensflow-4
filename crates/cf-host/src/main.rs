@@ -46,10 +46,14 @@ async fn main() -> ExitCode {
         cf4,
         env,
         harnesses: cf_harness::all(),
-        // Nothing is ended, only listed, until a member who did not write the ending says
-        // it is ready: the first look at it (T-57) found that a build server one seat
-        // started can have another seat's job ended as the first seat's.
-        leftovers: cf_host::Leftovers::ListOnly,
+        // What a seat's earlier terminal left running in the seat's own copy is ended at
+        // the seat's next start, when no host itself ended that terminal (the host was
+        // killed, or the harness ended by itself): `see_to_what_was_left`. Turned on once
+        // a member who did not write it had looked a fifth time and found nothing that
+        // blocks (T-65), and it had been seen with real Codex and Devin
+        // (proofs/CF4-17/come-back.md). One exception is named there for the owner: a
+        // server started inside a seat's own copy goes with the seat's leftovers.
+        leftovers: cf_host::Leftovers::End,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
     // the panes' programs started, before it goes.
