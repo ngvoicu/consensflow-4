@@ -3957,6 +3957,63 @@ mod tests {
     }
 
     #[test]
+    fn the_taking_back_moves_no_branch_that_is_not_at_the_boards_commit() {
+        // The copy is switched once more, between the board's commit and its taking
+        // back, to a branch with a commit of its own. A reset moved whatever was checked
+        // out when it ran: that branch, off its own commit. `git update-ref` is given the
+        // commit the branch must be at, and refuses. The board's commit then stays where
+        // it was made, on the branch the project's folder has too, and the reply says so.
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
+        let copy = Path::new(&rec.path).to_path_buf();
+        worker_git(&copy, &["switch", "-q", "-c", "another"]);
+        committed(&copy, "its-own", "a commit of its own\n");
+        let its_own = git::rev_parse_head(&copy).unwrap();
+        worker_git(&copy, &["switch", "-q", "cf4/T-1"]);
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nunset $(git rev-parse --local-env-vars)\ngit -C '{}' switch -q CF4/T-1 2>/dev/null\nexit 0\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(copy.join("draft"), "the work\n").unwrap();
+        let look = mgr.look_name(&repo, &rec).unwrap();
+        let into = copy.clone();
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = reached.clone();
+        let refused = with_this_done(
+            "the accept's commit is to be taken back",
+            move || {
+                seen.set(true);
+                worker_git(&into, &["switch", "-q", "another"]);
+            },
+            || mgr.accept_copy_shown(&repo, &rec, "t", &look.name),
+        );
+        if !reached.get() {
+            return; // a file system that tells CF4/T-1 from cf4/T-1: nothing was moved
+        }
+        // The branch the copy was switched to is at its own commit still.
+        assert_eq!(git::run_git_text(&repo, &["rev-parse", "refs/heads/another"]).unwrap(), its_own);
+        // The board's commit is where it was made, with the draft in it, and the reply
+        // says that it could not be taken back and where the project's folder is.
+        let made = git::run_git_text(&repo, &["rev-parse", "refs/heads/cf4/T-1"]).unwrap();
+        assert_eq!(git::run_git_text(&repo, &["show", &format!("{made}:draft")]).unwrap(), "the work");
+        let Err(WorktreeError::NotMerged(why)) = &refused else { panic!("{refused:?}") };
+        assert!(why.contains("(the copy has the branch another checked out)"), "{why}");
+        assert!(why.contains("The commit could not be taken back (") && why.contains(&format!("the project's folder is at {}", &made[..10])), "{why}");
+        assert_eq!(git::rev_parse_head(&repo).unwrap(), made);
+    }
+
+    #[test]
     fn a_folder_of_set_aside_files_that_cannot_be_removed_is_said_and_no_removal_is_offered() {
         // The copy is gone, and the folder its lent files were set aside in cannot be
         // removed (here: the folder they are both in is closed to writing in that
