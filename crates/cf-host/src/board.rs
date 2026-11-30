@@ -236,7 +236,7 @@ struct SeenTo {
     /// What was asked to end and is gone, each by its program's name and number: on the
     /// member's line, and told to the agent.
     ended: Vec<String>,
-    /// The other sentences of the member's line: what was left alone, or could not be ended.
+    /// The other sentences of the member's line: what was left alone, or still ran at the last look.
     others: Vec<String>,
 }
 
@@ -825,10 +825,11 @@ impl BoardRuntime {
         let mut name_of = |its: &Identity| -> String {
             names.entry((its.unique, its.version)).or_insert_with(|| verified_name(its)).clone()
         };
-        // By unique id: when the board's asking reached it; and how it was named in the
-        // version it was in when it was last sent a signal that reached it.
+        // By unique id: when the board's asking reached it; and how it is said, by the version
+        // the asking reached. Where what was ended without asking was another version (it had
+        // become another program since), by its number alone: both are true of it.
         let mut asked: HashMap<u64, Instant> = HashMap::new();
-        let mut signalled_as: HashMap<u64, String> = HashMap::new();
+        let mut signalled_as: HashMap<u64, (u32, String)> = HashMap::new();
         let mut not_sendable: HashSet<u64> = HashSet::new();
         let began = Instant::now();
         let mut last_looks = 0;
@@ -851,7 +852,7 @@ impl BoardRuntime {
                         match identity::ask_to_end(its) {
                             Sent::Delivered => {
                                 asked.insert(its.unique, Instant::now());
-                                signalled_as.insert(its.unique, name);
+                                signalled_as.insert(its.unique, (its.version, name));
                                 all_past = false;
                             }
                             // It ended, or started another program, between the read and the
@@ -863,9 +864,12 @@ impl BoardRuntime {
                         }
                     }
                     Some(at) if at.elapsed() >= LEFT_GRACE => {
-                        let name = name_of(its);
                         if identity::end_now(its) == Sent::Delivered {
-                            signalled_as.insert(its.unique, name);
+                            if let Some((asked_in, said)) = signalled_as.get_mut(&its.unique) {
+                                if *asked_in != its.version {
+                                    *said = format!("pid {}", its.pid);
+                                }
+                            }
                         }
                     }
                     Some(_) => all_past = false,
@@ -891,7 +895,7 @@ impl BoardRuntime {
             } else {
                 format!(
                     "asked to end what its earlier terminals left running, and what became of it could not be read: {}",
-                    ids.iter().filter_map(|id| signalled_as.get(id).cloned()).collect::<Vec<_>>().join(", ")
+                    ids.iter().filter_map(|id| signalled_as.get(id).map(|(_, said)| said.clone())).collect::<Vec<_>>().join(", ")
                 )
             }];
             return Some(SeenTo { ended: Vec::new(), others });
@@ -906,7 +910,7 @@ impl BoardRuntime {
                 said.insert(its.unique, name_of(its));
             }
         }
-        for (unique, name) in &signalled_as {
+        for (unique, (_, name)) in &signalled_as {
             said.entry(*unique).or_insert_with(|| name.clone());
         }
         let mut ids: Vec<u64> = said.keys().copied().collect();
@@ -932,7 +936,9 @@ impl BoardRuntime {
                 let names = names_of(ids).join(", ");
                 match left {
                     Left::AskedAndGone => unreachable!("said apart"),
-                    Left::CouldNotBeEnded => format!("left running {LEFT_BY}, and it could not be ended: {names}"),
+                    Left::CouldNotBeEnded => {
+                        format!("left running {LEFT_BY}, asked to end, and still running at the last look: {names}")
+                    }
                     Left::OnlyListed => format!("left running {LEFT_BY}, and nothing is ended here, only listed: {names}"),
                     Left::ByAHostsEnding => format!(
                         "left running by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {names}"

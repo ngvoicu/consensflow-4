@@ -5492,7 +5492,7 @@ fn a_chief_started_on_a_new_conversation_reads_what_was_asked_to_end_with_its_fi
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_leftover_that_starts_another_program_when_asked_is_named_by_that_program() {
+fn a_leftover_that_starts_another_program_when_asked_is_named_by_its_number_alone() {
     let mut scene = Scene::apart();
     let left=scene.out.join("command.pid");
     let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
@@ -5517,7 +5517,10 @@ while (1) { sleep 20; }
     // The same process, by its unique id, running another program.
     assert_eq!(first.unique, second.unique);
     assert_ne!(first.version, second.version);
-    assert!(note.contains(&format!("sleep (pid {pid})")), "{note}");
+    // Asked to end as perl, ended without asking as sleep: by its number alone, which is
+    // true of both (T-81).
+    assert!(note.contains(&format!("gone: pid {pid}")), "{note}");
+    assert!(!note.contains(&format!("perl (pid {pid})")) && !note.contains(&format!("sleep (pid {pid})")), "{note}");
 }
 
 #[cfg(target_os = "macos")]
