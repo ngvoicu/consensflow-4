@@ -1304,7 +1304,7 @@ impl WorktreeManager {
                 let its = git::branch_checked_out(copy_path)?.unwrap_or_default();
                 let the_projects = git::branch_checked_out(project_dir)?.unwrap_or_default();
                 let moved = format!(
-                    "committing its copy's changes moved the branch the project's folder has checked out ({the_projects}) to that commit ({}): it and the copy's branch ({its}) are one branch here",
+                    "committing its copy's changes on {its} left the branch the project's folder has checked out ({the_projects}) at that very commit ({}), where it was not before",
                     short(&made)
                 );
                 let taken_back = git::run_git(copy_path, &["reset", "--soft", &head_now]);
@@ -2175,7 +2175,7 @@ impl WorktreeManager {
         let changed = carry::changed_since_lent(project_dir, &aside, &lent_now).map_err(back_and)?;
         if !changed.is_empty() {
             return Ok(stays(RemoveOutcome::Kept {
-                explanation: "files lent to the copy are not as the project has them now: they changed while the copy was being looked at".to_owned(),
+                explanation: "files lent to the copy are not as the project has them now: compared a second time, once they were set aside for the removal, these differ".to_owned(),
                 blocking_paths: changed,
                 anyway_removes: true,
             }));
@@ -2193,7 +2193,7 @@ impl WorktreeManager {
             .collect();
         if !changed_meanwhile.is_empty() {
             return Ok(stays(RemoveOutcome::Kept {
-                explanation: "the copy changed while it was being looked at: git's status of it, asked again, names these".to_owned(),
+                explanation: "git's status of the copy, asked again once the files lent to it were set aside, names these".to_owned(),
                 blocking_paths: changed_meanwhile,
                 anyway_removes: true,
             }));
@@ -2231,7 +2231,7 @@ impl WorktreeManager {
         }
         Ok(Some(RemoveOutcome::Kept {
             explanation: format!(
-                "an earlier removal of it set files lent to it aside at {} and these are there still: the copy has something under their names again. Keep what you want of each, remove that folder, then ask again",
+                "the folder {}, where a removal sets the files lent to a copy aside, holds these, and the copy has something under their names: they were left there. Keep what you want of each, remove that folder, then ask again",
                 aside.display()
             ),
             blocking_paths: taken,
@@ -2259,7 +2259,7 @@ impl WorktreeManager {
         }
         Ok(RemoveOutcome::Kept {
             explanation: format!(
-                "its folder is gone, and an earlier removal of it set files lent to it aside at {}, which are there still. These are not as the project has them now. Keep what you want of them, remove that folder, then ask again",
+                "its folder is gone, and the folder {}, where a removal sets the files lent to a copy aside, holds these, which are not as the project has them now. Keep what you want of them, remove that folder, then ask again",
                 aside.display()
             ),
             blocking_paths: changed,
@@ -3623,7 +3623,7 @@ mod tests {
             || mgr.remove_copy(&repo, &rec).unwrap(),
         );
         let RemoveOutcome::Kept { explanation, blocking_paths, anyway_removes: false } = &kept else { panic!("{kept:?}") };
-        assert!(explanation.contains("the copy changed while it was being looked at"), "{explanation}");
+        assert!(explanation.contains("git's status of the copy, asked again once the files lent to it were set aside, names these"), "{explanation}");
         assert!(explanation.contains(&format!("what was set aside of them is at {}: z-note", aside.display())), "{explanation}");
         assert_eq!(blocking_paths, &["z-note".to_owned()]);
         assert_eq!(fs::read_to_string(copy.join("z-note")).unwrap(), "saved by its name\n");
@@ -3633,7 +3633,7 @@ mod tests {
         for anyway in [false, true] {
             let again = if anyway { mgr.remove_copy_anyway(&repo, &rec).unwrap() } else { mgr.remove_copy(&repo, &rec).unwrap() };
             let RemoveOutcome::Kept { explanation, blocking_paths, anyway_removes: false } = &again else { panic!("{again:?}") };
-            assert!(explanation.contains("an earlier removal of it set files lent to it aside"), "{explanation}");
+            assert!(explanation.contains("where a removal sets the files lent to a copy aside, holds these, and the copy has something under their names"), "{explanation}");
             assert_eq!(blocking_paths, &["z-note".to_owned()]);
             assert_eq!(fs::read_to_string(copy.join("z-note")).unwrap(), "saved by its name\n");
             assert_eq!(fs::read_to_string(aside.join("z-note")).unwrap(), "old\n");
@@ -4027,8 +4027,7 @@ mod tests {
             return; // a file system that tells CF4/T-1 from cf4/T-1: the hook switched nothing
         }
         let Err(WorktreeError::NotMerged(why)) = &refused else { panic!("{refused:?}") };
-        assert!(why.contains("moved the branch the project's folder has checked out (CF4/T-1)"), "{why}");
-        assert!(why.contains("it and the copy's branch (cf4/T-1) are one branch here"), "{why}");
+        assert!(why.contains("committing its copy's changes on cf4/T-1 left the branch the project's folder has checked out (CF4/T-1) at that very commit"), "{why}");
         assert!(why.contains(&format!("The commit was taken back: the branch is at the commit it was at ({})", &before[..10])), "{why}");
         assert!(prints_no_command(why), "{why}");
         // The project's branch is where it was, and its folder is as its branch has it.
