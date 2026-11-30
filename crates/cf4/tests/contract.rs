@@ -1,5 +1,5 @@
 //! The contract every harness adapter is held to, run against a scripted stand-in: a real
-//! host, real panes, real task copies and the real `cf4` command, with a small program in
+//! host, real panes, the project's own folder and the real `cf4` command, with a small program in
 //! place of the agent. No model is called.
 //!
 //! The stand-in reports its status the way all six harnesses do, and each time it is told it
@@ -613,7 +613,7 @@ impl Scene {
         Self::on(|root| Host::apart(root, &harness))
     }
 
-    /// Kills the host as a crash does. The scene's folder, store and copies stay.
+    /// Kills the host as a crash does. The scene's folder and store stay.
     fn kill_host(&mut self) {
         self.host.kill();
     }
@@ -734,7 +734,7 @@ impl Scene {
         out
     }
 
-    /// The person looks at a task's changes and accepts it: accept merges what was shown.
+    /// The person accepts a task's result.
     fn accept(&self, id: &str) -> String {
         self.cf4(&["task", "accept", id])
     }
@@ -1579,7 +1579,7 @@ fn live_model(variable: &str, small: &str) -> String {
 
 #[test]
 #[ignore = "real Pi turns on the owner's login; run by name"]
-fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_merged() {
+fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_accepted() {
     // Pi's own `--no-session`: no session is saved.
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
     live_worker(Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"]);
@@ -1587,9 +1587,9 @@ fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_merged() {
 
 #[test]
 #[ignore = "real Claude Code turns on the owner's login; run by name"]
-fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     // The project is a worktree of this repository, which its owner has trusted in Claude
-    // Code, on a branch of its own that is deleted at the end. Edits in the copy do not ask;
+    // Code, on a branch of its own that is deleted at the end. Edits there do not ask;
     // the board's own tools never do.
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = std::fs::canonicalize(repo).unwrap();
@@ -1983,8 +1983,8 @@ fn live_queue_agy() {
 }
 
 /// A real Chief accepts a worker's result: it is brought the result, looks at what was
-/// changed, and merges it. Accept merges what was shown, so a Chief that did not look, or
-/// could not find how to accept what it looked at, would leave the task waiting.
+/// done in the project's folder, and accepts it. A Chief that could not find how to accept
+/// would leave the task waiting.
 ///
 /// The worker is the stand-in: what is tried here is the Chief.
 fn live_chief_accepts_in(
@@ -2040,11 +2040,9 @@ fn live_chief_accepts_in(
     let (_, screen, _) = scene.cf4_raw(&["screen", "chief"]);
     let _ = writeln!(
         std::io::stdout(),
-        "{id}: the Chief accepted T-1 after {} s; its screen shows the work named with --shown: {}; \
-         shows a refusal for not having looked: {}",
+        "{id}: the Chief accepted T-1 after {} s; its screen names hello.txt: {}",
         began.elapsed().as_secs(),
-        screen.contains("--shown"),
-        screen.contains("were not shown to you yet")
+        screen.contains("hello.txt")
     );
     record_pane(&scene, &format!("{id}-accept"));
 }
@@ -2357,7 +2355,7 @@ fn what_was_left(scene: &Scene, seat: &str, id: &str) -> String {
     let copy = scene.project.clone();
     let there = cf_process::tree::working_in(&copy).unwrap_or_default();
     let strangers: Vec<u32> = there.into_iter().filter(|pid| named.iter().all(|p| p.pid != *pid)).collect();
-    out.push_str(&format!("  working in its copy and named by nothing: {}\n", strangers.len()));
+    out.push_str(&format!("  working in the project's folder and named by nothing: {}\n", strangers.len()));
     for pid in strangers {
         out.push_str(&format!("  pid {pid} [none] : {}\n", command(pid)));
     }
@@ -2492,7 +2490,7 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         std::thread::sleep(Duration::from_millis(300));
     }
     let w1 = seat_shown(&scene, "w1");
-    let word = std::fs::read_to_string(scene.root.join("copies/demo/T-1/word.txt")).unwrap_or_default();
+    let word = std::fs::read_to_string(scene.project.join("word.txt")).unwrap_or_default();
     let still = running();
     ends_its_own(&long);
     let _ = writeln!(
@@ -2804,7 +2802,7 @@ fn live_timing_other_agy() {
 
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
-fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     // A model that costs nothing on the owner's plan. Never asks, in the scratch copy only.
     let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
     live_worker(
@@ -2816,7 +2814,7 @@ fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
 
 #[test]
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
-fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     // Never asks, and its sandbox stays on: the agent reaches the board by its tools. No
     // effort is named: Muse Code may save one named on its command line as the default.
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
@@ -2829,7 +2827,7 @@ fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
 
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
-fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_merged() {
+fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
     live_worker(
         Arc::new(cf_harness::Agy),
@@ -3922,7 +3920,7 @@ fn a_worker_whose_task_was_accepted_is_not_started_for_a_line_nor_said_to_be() {
 #[test]
 fn a_line_written_just_before_an_accept_is_never_marked_read_unread() {
     // The task is reported; a line is written to its worker and the task accepted at
-    // once, as a Chief does in one turn. The line is typed to the worker while the merge
+    // once, as a Chief does in one turn. The line is typed to the worker while the accept
     // runs, and its read waits for the board; the accept ends its terminal. Carried out
     // after that, the read marked as read what nobody had read.
     let scene = Scene::new(Door::TypedLine);
@@ -4486,9 +4484,6 @@ fn a_worker_stopped_and_started_by_the_person_is_told_of_to_nobody() {
     assert!(scene.cf4(&["inbox"]).contains("T-1 is done"));
 }
 
-// Accept merges what was shown. Whoever accepts looked at the task's changes first, and
-// what is merged is the work that look showed: work that changed since is shown again.
-
 // A host that is killed outright, as a crash kills it, and opened again on the same store.
 
 /// A command of the stand-in agent's that outlives its terminal as Codex's and Devin's
@@ -4582,7 +4577,6 @@ fn running_and_written_down_as(scene: &Scene, seat: &str) -> Vec<u32> {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_stranger_is_not() {
     // The owner, 2026-11-29: "end a surviving process only when ownership is established,
     // leave unrelated processes alone". This is the establishing, and it ends nothing: the
@@ -4631,8 +4625,8 @@ fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_str
     wait(10, "the stand-in to end with its terminal", || !is_running(standin));
     // What the terminal left, as a host that comes later finds it: the command, alone.
     assert_eq!(running_and_written_down_as(&scene, "w1"), [command]);
-    // Both work in the copy's folder. A folder says nothing of whose a process is.
-    let there = cf_process::tree::working_in(&copy).expect("who works in the copy");
+    // Both work in the project's folder. A folder says nothing of whose a process is.
+    let there = cf_process::tree::working_in(&copy).expect("who works in the project's folder");
     assert!(there.contains(&command) && there.contains(&stranger), "{there:?}");
 
     // Opened again on the same store: what was written down is still there, and still
@@ -4666,8 +4660,7 @@ fn a_stranger_working_in(folder: &Path, at: &Path, mark: &Path) -> u32 {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
-fn a_resume_ends_what_the_killed_hosts_terminal_left_in_its_copy_and_leaves_a_stranger_there() {
+fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_the_same_folder() {
     // The owner, 2026-11-29: "kill the host while a worker command is running, reopen,
     // press Resume, and show that the worker continues the same task in the same
     // conversation, its old command is gone, and an unrelated process in the same folder
@@ -4724,24 +4717,271 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_in_its_copy_and_leaves_a_st
     let (first, again) = (lines[0].strip_prefix("new ").unwrap(), lines[1].strip_prefix("taken up ").unwrap());
     assert!(!first.is_empty() && first == again, "{started}");
 
-    // And w1's line says what was ended and what was left alone, each by its number.
+    // And w1's line says what was ended, by its number. Of the stranger nothing is said:
+    // it was never written down for w1's terminal, and working in the same folder makes
+    // it nobody's (every seat works there, and so does the person).
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
-    assert!(
-        said.contains("left running in its copy") && said.contains("and it was ended") && said.contains(&format!("(pid {command})")),
-        "{said}"
+    assert_eq!(
+        said,
+        format!("left running in the project's folder by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {command})")
     );
-    assert!(
-        said.contains("not known to be its own, left alone") && said.contains(&format!("perl (pid {stranger})")),
-        "{said}"
-    );
-    // Of the stranger, the program's name and no more of its command line.
-    assert!(!said.contains("a-stranger"), "{said}");
+    assert!(!said.contains(&format!("(pid {stranger})")) && !said.contains("a-stranger"), "{said}");
     assert!(scene.cf4(&["board"]).contains(&format!("(pid {command})")));
+}
+
+/// Everything that works in the project's folder, or under it, now, and that the store
+/// holds for none of `seats`: each by the system's own id of it. What a start of one of
+/// those seats may not touch.
+#[cfg(target_os = "macos")]
+fn at_work_in_the_folder_and_written_down_for_none_of(scene: &Scene, seats: &[&str]) -> Vec<cf_process::identity::Identity> {
+    use cf_process::identity::{self, Folder};
+    let folder = std::fs::canonicalize(&scene.project).unwrap();
+    let store = store_of(scene);
+    let project = store.projects().unwrap().remove(0);
+    let written: Vec<u64> = seats
+        .iter()
+        .flat_map(|seat| {
+            let seat = store.seat_by_name(project.id, seat).unwrap().unwrap();
+            store.seat_processes(seat.id).unwrap()
+        })
+        .map(|row| row.unique)
+        .collect();
+    identity::all()
+        .unwrap()
+        .into_iter()
+        .filter(|its| !written.contains(&its.unique))
+        .filter(|its| matches!(identity::folder_of(its), Folder::In(dir) if dir.starts_with(&folder)))
+        .collect()
+}
+
+/// Those of `picture` that run no more, or whose number is another process's now.
+#[cfg(target_os = "macos")]
+fn gone_of(picture: &[cf_process::identity::Identity]) -> Vec<String> {
+    picture
+        .iter()
+        .filter(|its| !cf_process::identity::of(its.pid).is_some_and(|now| now.unique == its.unique))
+        .map(|its| format!("pid {}", its.pid))
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
+fn after_a_killed_host_each_seats_own_command_is_ended_and_whatever_else_works_in_the_folder_runs_on() {
+    // Every seat works in the project's folder, and so does the person. The host is killed
+    // while the Chief and two workers each run a command there. At Resume each seat's own
+    // command is ended at that seat's own start, and said on that seat's own line; and
+    // whatever else worked in the folder, or under it, and was written down for no seat
+    // runs on. Not told by the folder: all of them work in the same one.
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let at = |name: &str| out.join(format!("{name}.pid"));
+    let _ends = EndsItsOwn {
+        files: ["chief", "w1", "w2", "person", "person-below"].iter().map(|name| at(name)).collect(),
+        mark: out.to_string_lossy().into_owned(),
+    };
+    let seats = ["chief", "w1", "w2"];
+    for name in seats {
+        let first = format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&at(name).to_string_lossy()));
+        if name == "chief" {
+            scene.seat(name, "chief", &[&first, "cf4 inbox > /dev/null"]);
+        } else {
+            scene.seat(name, "worker", &[&first, "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'"]);
+        }
+    }
+    scene.cf4(&["say", "chief", "Hello."]);
+    scene.cf4(&["task", "new", "One", "--brief", "Run it.", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Two", "--brief", "Run it.", "--to", "w2"]);
+    for name in seats {
+        wait(20, "each seat's command to run", || number_in(&at(name)).is_some());
+    }
+    let command = |name: &str| number_in(&at(name)).unwrap();
+    for name in seats {
+        wait(10, "each command to be written down as its seat's", || is_written_down_as(&scene, name, command(name)));
+    }
+    // The person's own: one in the folder, one under it.
+    std::fs::create_dir_all(scene.project.join("below")).unwrap();
+    let person = a_stranger_working_in(&scene.project, &at("person"), &out.join("a-stranger"));
+    let below = a_stranger_working_in(&scene.project.join("below"), &at("person-below"), &out.join("a-stranger"));
+
+    scene.kill_host();
+    std::thread::sleep(Duration::from_secs(1));
+    for name in seats {
+        assert!(is_running(command(name)), "{name}'s command went with the host");
+    }
+    let picture = at_work_in_the_folder_and_written_down_for_none_of(&scene, &seats);
+    for pid in [person, below] {
+        assert!(picture.iter().any(|its| its.pid == pid), "the picture misses pid {pid}");
+    }
+
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    for name in seats {
+        wait(20, "each seat's command to be ended", || !is_running(command(name)));
+    }
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+    // Each seat's line names its own command, and nobody else's.
+    for name in seats {
+        assert_eq!(
+            seat_shown(&scene, name).note.unwrap_or_default(),
+            format!(
+                "left running in the project's folder by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {})",
+                command(name)
+            ),
+            "{name}"
+        );
+    }
+    assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and written down for no seat");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothing_of_its_neighbours_at_work() {
+    // The host lives. w1's harness crashes with its command running; w2 is at work in the
+    // same folder with a command of its own; the Chief's harness runs there; the person
+    // works there too. w1 is written to and starts again: its old command is ended, and
+    // whatever else works in the folder and was not written down for w1 runs on.
+    let scene = Scene::apart();
+    let out = scene.out.clone();
+    let at = |name: &str| out.join(format!("{name}.pid"));
+    let _ends = EndsItsOwn {
+        files: ["w1", "w2", "person"].iter().map(|name| at(name)).collect(),
+        mark: out.to_string_lossy().into_owned(),
+    };
+    let detach = a_command_whose_starter_goes(&out);
+    scene.seat("chief", "chief", &["cf4 inbox > /dev/null; sleep 600"]);
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $PPID > {}; /bin/sh {} {}; sleep 600",
+                at("w1-standin").display(),
+                detach.display(),
+                at("w1").display()
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'went on'",
+        ],
+    );
+    scene.seat(
+        "w2",
+        "worker",
+        &[&format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&at("w2").to_string_lossy()))],
+    );
+    scene.cf4(&["say", "chief", "Hello."]);
+    scene.cf4(&["task", "new", "One", "--brief", "Run it.", "--to", "w1"]);
+    scene.cf4(&["task", "new", "Two", "--brief", "Run it.", "--to", "w2"]);
+    wait(20, "w1's command to run", || number_in(&at("w1")).is_some());
+    wait(20, "w2's command to run", || number_in(&at("w2")).is_some());
+    let (mine, neighbours) = (number_in(&at("w1")).unwrap(), number_in(&at("w2")).unwrap());
+    wait(10, "w1's command to be written down as w1's", || is_written_down_as(&scene, "w1", mine));
+    wait(10, "w2's command to be written down as w2's", || is_written_down_as(&scene, "w2", neighbours));
+    wait(10, "the Chief to be at work", || seat_shown(&scene, "chief").unread == 0);
+    let person = a_stranger_working_in(&scene.project, &at("person"), &out.join("a-stranger"));
+    std::thread::sleep(Duration::from_secs(2));
+    // The harness crashes: the stand-in, a process of this test's own, is ended outright.
+    let standin = number_in(&at("w1-standin")).unwrap();
+    let named = Program::new("ps").args(["-o", "command=", "-p", &standin.to_string()]).output().unwrap();
+    assert!(String::from_utf8_lossy(&named.stdout).contains("w1.steps"), "not the stand-in: {named:?}");
+    let _ = Program::new("kill").args(["-9", &standin.to_string()]).output();
+    wait(10, "w1's terminal to be seen gone", || !seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(is_running(mine), "the command went with its harness");
+
+    let picture = at_work_in_the_folder_and_written_down_for_none_of(&scene, &["w1"]);
+    for pid in [neighbours, person] {
+        assert!(picture.iter().any(|its| its.pid == pid), "the picture misses pid {pid}");
+    }
+    // The stand-ins of w2 and of the Chief are in it too: beside the two above, at least.
+    assert!(picture.len() >= 4, "{picture:?}");
+
+    // The person writes to w1: it is started again, on the same task.
+    scene.cf4(&["say", "w1", "go on"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!is_running(mine), "the old command runs on: {said}");
+    assert_eq!(
+        said,
+        format!("left running in the project's folder by an earlier terminal of its, or by something that terminal had started, and it was ended: perl (pid {mine})")
+    );
+    assert_eq!(gone_of(&picture), Vec::<String>::new(), "ended, and not written down for w1");
+    assert!(seat_shown(&scene, "w2").running && seat_shown(&scene, "chief").running);
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_server_a_seat_started_in_the_projects_folder_is_ended_at_its_next_start_with_the_jobs_it_runs_for_others() {
+    // What the board cannot tell apart, said as it is. w1's command starts a server that
+    // works in the project's folder. The server runs a job there for w2, which is at work,
+    // and one for the person. w1's harness crashes; w1 is written to and starts again. The
+    // server is w1's by what was written down, it works in the project's folder, and so
+    // what it started there is taken for w1's too: the server and both jobs are ended,
+    // and w1's line names them. Nothing tells a job a server runs for somebody else from
+    // a command of the seat's own. (A server that works in a folder of its own is left
+    // alone with its jobs: the test before this one.)
+    let scene = Scene::apart();
+    let out = scene.out.clone();
+    let _ends = EndsItsOwn {
+        files: vec![out.join("server.pid"), out.join("job.pid"), out.join("job-for-w2.pid")],
+        mark: out.to_string_lossy().into_owned(),
+    };
+    let (client, server) = a_build_server(&out);
+    let (o, project) = (out.display(), scene.project.display());
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $PPID > {o}/w1-standin.pid; /bin/sh {} {} {o} {project}; sleep 600",
+                client.display(),
+                server.display()
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'went on'",
+        ],
+    );
+    scene.seat("w2", "worker", &[&format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600")]);
+    scene.cf4(&["task", "new", "Start", "--brief", "Build.", "--to", "w1"]);
+    wait(20, "the server to run", || number_in(&out.join("server.pid")).is_some());
+    let server_pid = number_in(&out.join("server.pid")).unwrap();
+    wait(10, "the server to be written down as w1's", || is_written_down_as(&scene, "w1", server_pid));
+    // A job for w2, which asks from the project's folder, where it works.
+    scene.cf4(&["task", "new", "Job", "--brief", "Run a job.", "--to", "w2"]);
+    wait(20, "w2's job to run", || number_in(&out.join("job.pid")).is_some());
+    let for_w2 = number_in(&out.join("job.pid")).unwrap();
+    std::fs::rename(out.join("job.pid"), out.join("job-for-w2.pid")).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    // The harness crashes: the stand-in, a process of this test's own, is ended outright.
+    let standin = number_in(&out.join("w1-standin.pid")).unwrap();
+    let named = Program::new("ps").args(["-o", "command=", "-p", &standin.to_string()]).output().unwrap();
+    assert!(String::from_utf8_lossy(&named.stdout).contains("w1.steps"), "not the stand-in: {named:?}");
+    let _ = Program::new("kill").args(["-9", &standin.to_string()]).output();
+    wait(10, "w1's terminal to be seen gone", || !seat_shown(&scene, "w1").running);
+    // A job for the person, asked for once w1's terminal is gone: no terminal of w1's ran
+    // while it was started.
+    std::fs::write(out.join("request"), format!("{project}\n")).unwrap();
+    wait(20, "the person's job to run", || number_in(&out.join("job.pid")).is_some());
+    let for_the_person = number_in(&out.join("job.pid")).unwrap();
+    assert!(is_running(server_pid) && is_running(for_w2) && is_running(for_the_person));
+
+    scene.cf4(&["say", "w1", "go on"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    for pid in [server_pid, for_w2, for_the_person] {
+        assert!(!is_running(pid), "pid {pid} runs on: {said}");
+    }
+    let ended = said.split("; ").find(|part| part.contains("and it was ended")).unwrap_or_default();
+    for pid in [server_pid, for_w2, for_the_person] {
+        assert!(ended.contains(&format!("(pid {pid})")), "{said}");
+    }
+    // w2 itself is not touched: its harness runs, and its task is as it was.
+    assert!(seat_shown(&scene, "w2").running);
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn what_a_left_shell_started_after_the_host_was_killed_is_ended_with_it_though_it_will_not_be_asked() {
     // A shell the worker's agent ran in a session of its own; it starts a command only
     // after the host is gone, so no host ever saw that command, and the command takes no
@@ -4808,8 +5048,8 @@ fn a_server_one_seat_started_does_not_get_another_seats_job_ended() {
     // started lives on in a folder of its own, and runs the next caller's job in the
     // caller's folder (Gradle's daemon, sccache's server). When the first seat was started
     // again, the other seat's job was ended as the first seat's. A server that works
-    // outside the seat's own folders does not vouch for what it starts, and nothing is
-    // ended outside the seat's own copies.
+    // outside the project's folder does not vouch for what it starts, and nothing is
+    // ended outside the project's folder.
     let scene = Scene::new(Door::TypedLine);
     let out = scene.out.clone();
     let _ends = EndsItsOwn {
@@ -4883,11 +5123,10 @@ fn a_server_one_seat_started_does_not_get_another_seats_job_ended() {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn what_ends_by_itself_while_it_is_looked_for_is_not_said_to_be_left_running() {
     // From the first look at the ending (T-57): a leftover that runs short commands, as a
     // build does. A command that had already ended by the time its folder was read was
-    // said to be "left running outside the task copies". It is not spoken of.
+    // said to be left running somewhere else. It is not spoken of.
     let mut scene = Scene::apart();
     let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
     let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.out.to_string_lossy().into_owned() };
@@ -4918,7 +5157,7 @@ fn what_ends_by_itself_while_it_is_looked_for_is_not_said_to_be_left_running() {
     scene.wait_task("T-1", TaskState::Done);
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
     assert!(said.contains("it was ended") && said.contains(&format!("(pid {command})")), "{said}");
-    assert!(!said.contains("outside its copies") && !said.contains("could not be told"), "{said}");
+    assert!(!said.contains("outside the project's folder") && !said.contains("could not be told"), "{said}");
 }
 
 // From the second look at the ending (T-59, at `9d4f33a`): the reviewer's probes, taken
@@ -4954,11 +5193,11 @@ fn a_build_server(out: &Path) -> (PathBuf, PathBuf) {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn after_a_killed_host_a_server_that_works_elsewhere_is_left_with_the_jobs_it_runs_for_others() {
     // The server w1's command started works in a folder of its own, and runs a job for w2
-    // in w2's copy. The host is killed with both seats at work. At Resume the server is
-    // w1's, and is left alone (it works outside w1's copies); w2's job is nobody's to end.
+    // in the project's folder. The host is killed with both seats at work. At Resume the
+    // server is w1's, and is left alone (it works outside the project's folder); w2's job
+    // is nobody's to end.
     let mut scene = Scene::apart();
     let out = scene.out.clone();
     let _ends = EndsItsOwn {
@@ -5002,7 +5241,10 @@ fn after_a_killed_host_a_server_that_works_elsewhere_is_left_with_the_jobs_it_ru
     assert!(is_running(server_pid), "the server, which works in a folder of its own, was ended");
     let said = seat_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!said.contains(&format!("(pid {job})")), "{said}");
-    assert!(said.contains("left running outside its copies") && said.contains(&format!("(pid {server_pid})")), "{said}");
+    assert!(
+        said.contains("left running outside the project's folder") && said.contains(&format!("(pid {server_pid})")),
+        "{said}"
+    );
 }
 
 /// A command that ends up as Codex's and Devin's do once their harness is gone: in a
@@ -5022,7 +5264,6 @@ fn a_command_whose_starter_goes(out: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn after_a_harness_that_ended_by_itself_its_command_is_ended_at_the_seats_next_start() {
     // From the third look at the ending (T-61): the harness ends by itself (a crash) while
     // its agent's command runs in a session of its own. The host sees the terminal end and
@@ -5071,15 +5312,13 @@ fn after_a_harness_that_ended_by_itself_its_command_is_ended_at_the_seats_next_s
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn after_an_orderly_stop_a_command_that_had_lost_its_starter_is_said_at_resume_and_left_alone() {
     // From the third look at the ending (T-61): the host is stopped as the person stops it.
     // It ends what it finds of each terminal; a command that had already lost its starter
     // is out of its reach and runs on. Everything written down had been forgotten at the
     // stop, so at Resume nothing even said it was there. What a host itself ended is
     // marked as that: what still runs of it is said at the seat's next start, and left
-    // alone (the host may have left it on purpose, as it leaves a preview an accept kept
-    // a copy for).
+    // alone (the host may have left it on purpose).
     let mut scene = Scene::apart();
     let out = scene.out.clone();
     let left = out.join("left.pid");
@@ -5148,7 +5387,6 @@ fn a_seat_whose_command_outlives_its_harness(scene: &Scene, left: &Path, standin
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn a_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_doing() {
     // The harness ends by itself while its agent's command runs on. Before the seat's
     // next start, the person stops the seat and starts it again. The stop found no
@@ -5182,7 +5420,6 @@ fn a_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_d
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn an_orderly_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_doing() {
     // The same with the app quit and opened again: the host's orderly end marked every
     // row, of terminals it had not ended too.
@@ -5244,9 +5481,8 @@ fn a_loop_that_starts_jobs(out: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn what_a_host_ended_terminal_left_starts_a_job_while_the_next_terminal_runs_and_both_are_left_alone() {
-    // w1's first terminal leaves a loop in its copy; the person stops w1 (the host ends
+    // w1's first terminal leaves a loop in the project's folder; the person stops w1 (the host ends
     // that terminal while it lives: its rows are marked) and starts it again; while the
     // second terminal is in a turn, the loop starts a job. The job is not written down as
     // the second terminal's. The host is killed: at Resume the second terminal's
@@ -5301,7 +5537,6 @@ fn what_a_host_ended_terminal_left_starts_a_job_while_the_next_terminal_runs_and
 
 #[cfg(target_os = "macos")]
 #[test]
-#[ignore = "what a terminal left: the rule that ends is being redone without task copies"]
 fn a_host_that_only_lists_ends_nothing_and_says_what_it_found() {
     let mut scene = Scene::apart();
     let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
@@ -5430,7 +5665,7 @@ fn a_project_opens_paused_and_one_resume_brings_its_seats_back() {
     assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
 
     // One Resume: the Chief is back and reads what waited; the worker with unfinished work
-    // is back in its copy, is told to go on, and finishes. The seat the person stopped
+    // is back in the project's folder, is told to go on, and finishes. The seat the person stopped
     // stays stopped.
     let resumed = scene.cf4(&["project", "resume"]);
     assert!(resumed.contains("chief") && resumed.contains("w1"), "{resumed}");
@@ -5536,10 +5771,6 @@ fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
     assert!(scene.cf4(&["board"]).contains("note: its conversation could not be taken up"));
     assert_eq!(scene.cf4(&["inbox"]), "Nothing new.\n");
 }
-
-// A merge nobody heard the end of. The board writes down a merge when every check has
-// passed, makes it, and then writes the task down as accepted. A host that stops between
-// the two leaves the work in the project and the task still waiting to be accepted.
 
 /// The scene's store, read while its host is stopped.
 fn store_of(scene: &Scene) -> cf_ledger::Ledger {
@@ -6206,7 +6437,7 @@ fn a_task_is_not_accepted_while_a_terminal_is_being_started_for_its_seat() {
     scene.wait_task("T-1", TaskState::Done);
     wait(10, "the worker's harness to be gone", || !seat_shown(&scene, "w1").running);
 
-    // The next message starts its terminal again, in its copy, and the start is held half
+    // The next message starts its terminal again, and the start is held half
     // way: the board has decided to start it there and has not yet.
     std::fs::write(scene.root.join("hold-launch"), "").unwrap();
     scene.cf4(&["say", "w1", "One more thing."]);
@@ -6288,7 +6519,7 @@ fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_seats_and_ends_with_it
     // The worker's shell has job control, which puts a background job in a group of its own.
     // The harness then ends by itself. Nothing but its session ties the job to the seat: no
     // parent, no terminal, another group. It is still inside the seat's terminal for the
-    // board, it is ended with it, and it does not write into the copy after the copy is gone.
+    // board, and it is ended with it.
     let scene = Scene::new(Door::TypedLine);
     scene.seat(
         "w1",

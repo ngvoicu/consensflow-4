@@ -1,8 +1,8 @@
-//! The board as the host runs it: the rules (`cf-engine`) joined to real panes, real copies
-//! and each harness's adapter.
+//! The board as the host runs it: the rules (`cf-engine`) joined to real panes and each
+//! harness's adapter.
 //!
-//! A seat's pane is started when the seat has something to read and no pane is running: the
-//! Chief's in the project's own folder, a worker's in the copy made for its task. A pane is
+//! A seat's pane is started when the seat has something to read and no pane is running, in
+//! the project's own folder: the Chief's always, a worker's while it holds a task. A pane is
 //! told it has something to read only when `cf_engine::may_point` allows it; the receipt is
 //! the agent's own `cf4 inbox` call.
 
@@ -74,7 +74,7 @@ pub struct BoardConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Leftovers {
     /// What is the seat's, by what was written down while its terminals lived, and works
-    /// in a task's copy is ended. Everything else is left alone and said.
+    /// in the project's folder is ended. What else is the seat's is left alone and said.
     #[default]
     End,
     /// Nothing is ended. What was found is said on the seat's line.
@@ -190,9 +190,7 @@ struct Identities {
     boot: String,
     me: u64,
     /// A signal sent by number and version reaches that process and no other here: tried
-    /// on a child of the host's own. Without it nothing is ended, only listed. (Not read
-    /// while nothing is ended: see [`BoardRuntime::see_to_what_was_left`].)
-    #[allow(dead_code)]
+    /// on a child of the host's own. Without it nothing is ended, only listed.
     signals: bool,
 }
 
@@ -214,34 +212,47 @@ impl Identities {
 /// How long what a seat's earlier terminals left is given to end when asked, before it is
 /// ended without asking; how often it is looked for meanwhile; and how many looks after
 /// that before it is said to be still there.
-/// (Not used while nothing is ended: see [`BoardRuntime::see_to_what_was_left`].)
-#[allow(dead_code)]
 const LEFT_GRACE: Duration = Duration::from_secs(2);
-#[allow(dead_code)]
 const LEFT_LOOK: Duration = Duration::from_millis(100);
-#[allow(dead_code)]
 const LEFT_LAST_LOOKS: u32 = 20;
 
 /// How many rows of a seat's terminals' processes there may be before those that name
 /// nothing any more are forgotten.
 const FORGET_OVER: usize = 256;
 
-/// The folders that are a seat's own: see [`BoardRuntime::folders_of`].
+/// Where a seat works: see [`BoardRuntime::folders_of`].
 #[derive(Default)]
 struct SeatFolders {
-    /// For a Chief, the project's folder.
+    /// The project's folder, where every seat works. `None` when it cannot be read: then
+    /// nothing is in it, nothing vouches, and nothing is ended.
     project: Option<PathBuf>,
 }
 
 impl SeatFolders {
-    /// Whether a process works in a folder of the seat's own, and so vouches for what it
-    /// starts. One that works anywhere else, or of which that cannot be told, does not.
+    /// Whether this folder is the project's, or under it.
+    fn has(&self, dir: &Path) -> bool {
+        self.project.iter().any(|project| dir.starts_with(project))
+    }
+
+    /// Whether a process works in the project's folder, and so vouches for what it starts.
+    /// One that works anywhere else, or of which that cannot be told, does not.
     fn holds(&self, its: &cf_process::identity::Identity) -> bool {
         match cf_process::identity::folder_of(its) {
-            cf_process::identity::Folder::In(dir) => self.project.iter().any(|own| dir.starts_with(own)),
+            cf_process::identity::Folder::In(dir) => self.has(&dir),
             _ => false,
         }
     }
+}
+
+/// Where one of a seat's leftover processes was found to work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorksIn {
+    /// In the project's folder or under it, where the seat works.
+    InTheProject,
+    /// Anywhere else: a folder of its own.
+    Elsewhere,
+    /// The system would not say.
+    NotTold,
 }
 
 /// One process as it was written down for a seat's terminal: what names it, what a host
@@ -500,8 +511,7 @@ impl BoardRuntime {
 
     /// Every terminal that lived when this host began to stop was ended by it, with
     /// whatever it ends of what they started. What still runs of them was left on purpose
-    /// (a program an accept kept a copy for) or was out of the host's reach (a command
-    /// that had lost its starter): a later host says it at the seat's next start, and ends
+    /// or was out of the host's reach (a command that had lost its starter): a later host says it at the seat's next start, and ends
     /// none of it. **Not** the rows of a terminal that had ended by itself before: nobody
     /// ended that one, and its command is ended at the seat's next start.
     pub fn closed(&self) {
@@ -652,20 +662,23 @@ impl BoardRuntime {
             .collect()
     }
 
-    /// The folders that are a seat's own: the copies of the tasks it holds or held, and for
-    /// a Chief the project's folder, where it works. `copies` are the board's: what is
-    /// ended is ended only there.
+    /// Where a seat works: the project's folder, whichever seat it is. A process of a
+    /// seat's terminal vouches for what it starts while it works there, and what is ended
+    /// of a seat's is ended only there.
+    ///
+    /// The folder is not what makes a process a seat's: the person works in it too, and
+    /// so does every other seat. What makes it a seat's is what was written down of the
+    /// seat's own terminal ([`cf_process::identity::theirs`]). The folder only narrows:
+    /// a server that a terminal started and that lives on in a folder of its own (a build
+    /// daemon) is left alone, with every job it runs.
     fn folders_of(&self, seat_id: i64) -> SeatFolders {
         let ledger = self.board.ledger();
         let mut folders = SeatFolders::default();
         let Ok(Some(seat)) = ledger.seat(seat_id) else {
             return folders;
         };
-        let whole = |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
-        if seat.role == SeatRole::Chief {
-            if let Ok(Some(project)) = ledger.project(seat.project_id) {
-                folders.project = Some(whole(&project.dir));
-            }
+        if let Ok(Some(project)) = ledger.project(seat.project_id) {
+            folders.project = std::fs::canonicalize(&project.dir).ok();
         }
         folders
     }
@@ -673,8 +686,8 @@ impl BoardRuntime {
     /// The processes running now that are of a seat's terminals, the one it has and those
     /// it had: by what was written down while they lived, and by nothing else (see
     /// [`cf_process::identity::theirs`]). One of them that runs vouches for what it starts
-    /// only while it works in a folder of the seat's own: a server that a terminal started
-    /// and that lives on somewhere else runs other callers' jobs, and those are theirs.
+    /// only while it works in the project's folder: a server that a terminal started and
+    /// that lives on somewhere else runs other callers' jobs, and those are theirs.
     /// `None` when that cannot be told here.
     fn running_of(&self, seat_id: i64) -> Option<Vec<cf_process::identity::Identity>> {
         let identities = self.identities.as_ref()?;
@@ -719,20 +732,56 @@ impl BoardRuntime {
         }
     }
 
-    /// What a seat's earlier terminals left running, said on the seat's line just before
-    /// its next terminal is started.
+    /// Sees to what a seat's earlier terminals left running, just before its next one is
+    /// started. Returns what there is to say of it on the seat's line.
     ///
-    /// **Listed, and nothing is ended.** What was ended was told from the rest by the copy
-    /// of the task the seat held: a process of the seat's that worked there. The board
-    /// makes no copies now (it does no git), every seat works in the project's folder, and
-    /// a folder tells nobody's process from anybody's. The rule that ends is redone by what
-    /// is written down of a terminal's processes alone; until then what is theirs and still
-    /// runs is named and left alone.
+    /// The owner, 2026-11-29: "Before restarting a seat, the new host should end any
+    /// surviving process it can positively identify as belonging to that seat's previous
+    /// launch. That evidence needs to survive the host crash. If ownership is uncertain,
+    /// leave the process alone, keep the affected seat paused, and show the reason."
+    /// **One difference, which is his to decide:** the seat is started whatever comes of
+    /// this, with the reason on its line. Kept paused, a seat would wait on a build daemon
+    /// that is nobody's fault.
     ///
-    /// Whose: by [`cf_process::identity::theirs`] and what was written down while the
-    /// terminals lived. Never while a terminal of the seat's runs.
+    /// - **Whose:** by [`cf_process::identity::theirs`] and what was written down, in the
+    ///   store, while the terminals lived. Not by a name, a command line or a number, and
+    ///   not by a folder: the person and every other seat work in the project's folder
+    ///   too. One of theirs that runs vouches for what it starts only while it works in
+    ///   the project's folder ([`BoardRuntime::folders_of`]): a build server a terminal
+    ///   started lives on somewhere else and runs other callers' jobs, which are not this
+    ///   seat's.
+    /// - **Terminal by terminal.** Each row is of one terminal. What a host does to the
+    ///   seat's terminal says nothing of an earlier one: a terminal that ended by itself
+    ///   is not made "ended by the board" by a stop, a close or a quit that came later
+    ///   and found no terminal there.
+    /// - **Ended:** what comes from a terminal that **no host itself ended** (the host was
+    ///   killed, or the harness ended by itself with its command still running) **and**
+    ///   works in the project's folder. Of whichever seat: a Chief's too.
+    /// - **Said, and left alone:** what comes from a terminal a host itself ended while it
+    ///   lived (a stop, an accept, the host's own orderly end): the host ended then what
+    ///   it ends, and what still runs was left on purpose or was out of its reach. And
+    ///   the seat's that works anywhere but in the project's folder.
+    /// - **Not spoken of:** whatever works in the project's folder and is not the seat's
+    ///   by what was written down. It is the person's, or another seat's.
+    /// - **What is said of each** is the program's name and its number, and no more of its
+    ///   command line; and of whose it is, only what is known: it was left by an earlier
+    ///   terminal of the seat's **or by something that terminal had started**. A server a
+    ///   terminal started in the project's folder runs the jobs of whoever calls it, and
+    ///   nothing tells one of those from the seat's own: such a job is ended with it.
+    /// - **Where a process works** is read from the system for that very process
+    ///   ([`cf_process::identity::folder_of`]). One that ended by itself meanwhile is not
+    ///   spoken of; one whose folder the system will not tell is said as that.
+    /// - **How:** each is asked by its number and version together, as the read that
+    ///   judged it gave them; the system reaches that very process or nobody. What is to
+    ///   be ended is written down before anything is asked, under the terminal it comes
+    ///   from, so that what was the seat's through a shell is still the seat's once the
+    ///   shell has gone. It is looked for again, read and judged afresh each time; what
+    ///   is still there after [`LEFT_GRACE`] is ended without asking; what is there after
+    ///   that is said.
+    /// - **Never** while a terminal of the seat's runs, and never the host.
     fn see_to_what_was_left(&self, seat_id: i64) -> Option<String> {
-        use cf_process::identity::{self, Folder, Seen};
+        use cf_ledger::Closed;
+        use cf_process::identity::{self, Folder, Identity, Seen, Sent};
         let identities = self.identities.as_ref()?;
         let runs = self
             .programs()
@@ -741,24 +790,174 @@ impl BoardRuntime {
             .filter(|known| known.seat_id == seat_id)
             .filter_map(|known| known.identity)
             .any(|its| identity::of(its.pid).is_some_and(|now| now.unique == its.unique));
-        let rows: Vec<Seen> = self.seen_of(seat_id, identities).iter().map(|row| row.seen).collect();
-        if runs || rows.is_empty() {
+        if runs || self.seen_of(seat_id, identities).is_empty() {
             return None;
         }
         let folders = self.folders_of(seat_id);
-        let live = identity::all()?;
-        let named: Vec<String> = identity::theirs(&live, &rows, Some(identities.me), &|its| folders.holds(its))
-            .iter()
-            // One that ended by itself meanwhile is not spoken of.
-            .filter(|its| !matches!(identity::folder_of(its), Folder::Gone))
-            .map(|its| said_of(its.pid))
+        // What runs; what of it is theirs by everything that is written down; what of it
+        // is theirs by rows a host marked as of a terminal it ended itself; and, terminal
+        // by terminal, what of it is theirs by rows no host has dealt with.
+        struct Judged {
+            named: Vec<Identity>,
+            of_a_terminal_a_host_ended: Vec<Identity>,
+            to_end: Vec<(u64, Vec<Identity>)>,
+        }
+        let judge = || -> Option<Judged> {
+            let live = identity::all()?;
+            let rows = self.seen_of(seat_id, identities);
+            let vouches = |its: &Identity| folders.holds(its);
+            let by = |rows: &[Seen]| identity::theirs(&live, rows, Some(identities.me), &vouches);
+            let every: Vec<Seen> = rows.iter().map(|row| row.seen).collect();
+            let host_ended: Vec<Seen> = rows
+                .iter()
+                .filter(|row| row.closed == Closed::ByAHost)
+                .map(|row| row.seen)
+                .collect();
+            let named = by(&every);
+            let of_a_terminal_a_host_ended = by(&host_ended);
+            let to_end = open_by_terminal(&rows)
+                .into_iter()
+                .map(|(terminal, rows)| (terminal, by(&rows)))
+                .collect();
+            Some(Judged {
+                named,
+                of_a_terminal_a_host_ended,
+                to_end,
+            })
+        };
+        let ends = self.cfg.leftovers == Leftovers::End && identities.signals;
+
+        // By unique id: where each of theirs was found to work, by the read made right
+        // after the read that judged it (one that ended meanwhile is in neither); how each
+        // is said; which of them come from a terminal no host has dealt with; and which
+        // from one a host itself ended.
+        let mut placed: HashMap<u64, WorksIn> = HashMap::new();
+        let mut said: HashMap<u64, String> = HashMap::new();
+        let mut of_no_hosts_ending: HashSet<u64> = HashSet::new();
+        let mut of_a_hosts_ending: HashSet<u64> = HashSet::new();
+        let mut asked: HashSet<u64> = HashSet::new();
+        let began = Instant::now();
+        let mut last_looks = 0;
+        let still_there: Vec<u64> = loop {
+            let Some(judged) = judge() else {
+                break Vec::new();
+            };
+            let mut unclosed: Vec<Identity> = Vec::new();
+            for (terminal, theirs) in &judged.to_end {
+                self.write_down(seat_id, identities, theirs, *terminal);
+                for its in theirs {
+                    if of_no_hosts_ending.insert(its.unique) || unclosed.iter().all(|one| one.unique != its.unique) {
+                        unclosed.push(*its);
+                    }
+                }
+            }
+            unclosed.sort_by_key(|its| its.unique);
+            unclosed.dedup_by_key(|its| its.unique);
+            of_a_hosts_ending.extend(judged.of_a_terminal_a_host_ended.iter().map(|its| its.unique));
+            for its in &judged.named {
+                if placed.contains_key(&its.unique) {
+                    continue;
+                }
+                let place = match identity::folder_of(its) {
+                    // It ended by itself: nothing is said of it.
+                    Folder::Gone => continue,
+                    Folder::In(dir) if folders.has(&dir) => WorksIn::InTheProject,
+                    Folder::In(_) => WorksIn::Elsewhere,
+                    Folder::Unknown => WorksIn::NotTold,
+                };
+                said.insert(its.unique, said_of(its.pid));
+                placed.insert(its.unique, place);
+            }
+            let to_end: Vec<Identity> = unclosed
+                .into_iter()
+                .filter(|its| placed.get(&its.unique) == Some(&WorksIn::InTheProject))
+                .collect();
+            let past = began.elapsed() >= LEFT_GRACE;
+            if to_end.is_empty() || !ends || (past && last_looks >= LEFT_LAST_LOOKS) {
+                break to_end.iter().map(|its| its.unique).collect();
+            }
+            for its in &to_end {
+                if !asked.contains(&its.unique) {
+                    if identity::ask_to_end(its) == Sent::Delivered {
+                        asked.insert(its.unique);
+                    }
+                } else if past {
+                    let _ = identity::end_now(its);
+                }
+            }
+            if past {
+                last_looks += 1;
+            }
+            std::thread::sleep(LEFT_LOOK);
+        };
+
+        // What runs now, read once more: of what was placed, what is still there.
+        let live = identity::all().unwrap_or_default();
+        let runs_still = |unique: &u64| live.iter().any(|its| its.unique == *unique);
+        let of = |place: WorksIn, running_only: bool| -> Vec<u64> {
+            let mut ids: Vec<u64> = placed
+                .iter()
+                .filter(|(unique, at)| **at == place && (!running_only || runs_still(unique)))
+                .map(|(unique, _)| *unique)
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let name = |ids: &[u64]| -> String {
+            ids.iter()
+                .filter_map(|id| said.get(id).cloned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        // In the project's folder: what came from a terminal no host has dealt with, was
+        // asked here to end, and is gone now, was ended here (one that ended by itself
+        // before it was asked is not spoken of); what came from a terminal a host itself
+        // ended is left alone, and said as that.
+        let ended: Vec<u64> = of(WorksIn::InTheProject, false)
+            .into_iter()
+            .filter(|id| of_no_hosts_ending.contains(id) && asked.contains(id) && !runs_still(id))
             .collect();
-        (!named.is_empty()).then(|| {
-            format!(
-                "left running by an earlier terminal of its, or by something that terminal had started, and left alone: {}",
-                named.join(", ")
-            )
-        })
+        let left_by_a_hosts_ending: Vec<u64> = of(WorksIn::InTheProject, true)
+            .into_iter()
+            .filter(|id| !of_no_hosts_ending.contains(id) && of_a_hosts_ending.contains(id))
+            .collect();
+        let (elsewhere, not_told) = (of(WorksIn::Elsewhere, true), of(WorksIn::NotTold, true));
+        // Whose it is, as far as it is known: an earlier terminal of the seat's left it, or
+        // something that terminal had started did.
+        const BY: &str = "by an earlier terminal of its, or by something that terminal had started";
+        let mut parts: Vec<String> = Vec::new();
+        if !ended.is_empty() {
+            parts.push(format!("left running in the project's folder {BY}, and it was ended: {}", name(&ended)));
+        }
+        if !still_there.is_empty() {
+            parts.push(if ends {
+                format!("left running in the project's folder {BY}, and it could not be ended: {}", name(&still_there))
+            } else {
+                format!(
+                    "left running in the project's folder {BY}, and nothing is ended here, only listed: {}",
+                    name(&still_there)
+                )
+            });
+        }
+        if !left_by_a_hosts_ending.is_empty() {
+            parts.push(format!(
+                "left running in the project's folder by a terminal of its that the board itself ended, or by something that terminal had started, and left alone: {}",
+                name(&left_by_a_hosts_ending)
+            ));
+        }
+        if !elsewhere.is_empty() {
+            parts.push(format!(
+                "left running outside the project's folder {BY} (a server it started runs the jobs of whoever calls it), and left alone: {}",
+                name(&elsewhere)
+            ));
+        }
+        if !not_told.is_empty() {
+            parts.push(format!(
+                "left running {BY}, where could not be told, and left alone: {}",
+                name(&not_told)
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     /// Writes down the processes of these seats' terminals as the system tells them apart
@@ -1156,8 +1355,8 @@ impl BoardRuntime {
                 Board::may_resume_or_close(caller, "resume a project")?;
                 self.set_paused(project.id, false);
                 // The person's Start for each seat that has somewhere to work and that they
-                // did not stop: the Chief in the project's folder, a worker in the copy of
-                // the task it holds. The Chief first.
+                // did not stop: the Chief, and a worker that holds a task, each in the
+                // project's folder. The Chief first.
                 let mut seats = board.ledger().seats(project.id)?;
                 seats.sort_by_key(|seat| seat.role != SeatRole::Chief);
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());
@@ -1244,9 +1443,9 @@ impl BoardRuntime {
                     .slots()
                     .get(&seat.id)
                     .is_some_and(|slot| slot.live.is_some());
-                // Started now when it has somewhere to work: the Chief in the project's
-                // folder, a worker in the copy of the task it holds. A worker with no task
-                // is started when it is given one.
+                // Started now when it has work to be started for: the Chief always, a
+                // worker that holds a task. A worker with no task is started when it is
+                // given one.
                 let has_place = self.has_place(&seat);
                 let mut failed = None;
                 if !has_pane && has_place {
@@ -1283,9 +1482,7 @@ impl BoardRuntime {
                 assignee,
             } => match assignee {
                 // Written, then given. A task that could not be given is taken off again,
-                // so that the next try does not make a second one. The store is not held
-                // while git makes the copy: a slow checkout must not stop the board being
-                // read, and a hook of the project's own may ask the board something.
+                // so that the next try does not make a second one.
                 Some(seat) => {
                     let new = board.task_new(caller, project, &title, &brief)?;
                     task(self.assign(caller, project, new.id, &seat).inspect_err(|_| {
@@ -1784,7 +1981,7 @@ impl BoardRuntime {
 
     /// Starts a terminal for a seat that has something to read and none running. This is a
     /// change of the board, made with the board's turn held from the look to the terminal
-    /// being the seat's: a task is never accepted, and its copy never removed, in between.
+    /// being the seat's: a task is never accepted in between.
     fn start_for(self: &Arc<Self>, seat_id: i64) {
         // Not waited for: whoever holds the turn may be accepting this seat's task, and the
         // next pass comes in a moment.
@@ -1812,8 +2009,8 @@ impl BoardRuntime {
         }
     }
 
-    /// Whether a seat has somewhere to be started: the Chief in the project's folder, a
-    /// worker in the copy of the task it holds.
+    /// Whether a seat has work to be started for: the Chief always, a worker while it holds
+    /// a task. Each is started in the project's folder.
     fn has_place(&self, seat: &Seat) -> bool {
         seat.role == SeatRole::Chief
             || self
@@ -2214,7 +2411,7 @@ impl BoardRuntime {
         }
         self.pane_ended(seat_id, &pane_id);
         // A program that ended by itself may have left something running: that is ended
-        // too, so that nothing of a terminal that is gone works on in the seat's copy.
+        // too, so that nothing of a terminal that is gone works on in the project's folder.
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
     }

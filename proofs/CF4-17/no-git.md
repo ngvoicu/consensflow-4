@@ -34,13 +34,13 @@ Run on 2026-11-30 with real Codex on both seats, no window: T-1 finished, `hello
 | The shared types | copies, diffs, accept and removal outcomes; protocol 3 |
 | The adapters | the arguments that trusted a board-made copy for one launch |
 
-In all 58 files, 544 lines added and 15,971 removed. The Rust suite: 339 pass, 0 fail, 65 not run (48 need a real harness, 11 are set aside below). The window's: 175 pass.
+In all 58 files, 544 lines added and 15,971 removed. The Rust suite at the removal: 339 pass, 0 fail, 65 not run (48 need a real harness, 11 were set aside for one commit; they run again, with three more, in the commit after). The window's: 175 pass.
 
-**The contract tests, sorted:** 25 whose subject was git, copies, diffs or merges are deleted; about twenty whose subject is delivery, notes or a seat's life are rewritten for one folder and an accept of a result; 11 about what a killed host's terminal left are set aside until that rule is redone (below).
+**The contract tests, sorted:** 25 whose subject was git, copies, diffs or merges are deleted; about twenty whose subject is delivery, notes or a seat's life are rewritten for one folder and an accept of a result; 11 about what a killed host's terminal left were set aside for one commit (below).
 
 ## Not done, and not claimed
 
-- **What a seat's earlier terminal left running is listed, and nothing is ended.** The rule that ended it told a worker's leftovers by its task's copy. It is redone by what is written down of a terminal's processes alone, in the commit after this one. Until then "its old command is gone" after a Resume does not hold.
+- **What a seat's earlier terminal left** is ended again, in the commit after the removal: the rule that had been looked at five times, with the project's folder where a seat's own copy was (`come-back.md`). What that changes: a Chief's leftovers are ended too; a stranger in the folder is no longer listed; and a server a seat started in the project's folder is ended with every job it runs there, whoever asked. With the project's folder in that place the rule is not yet looked at by another member.
 - **A worker's harness may ask whether the project's folder is trusted,** as the Chief's always could: the board passes no trust argument for the person's own folder. The demo scripts pass them for both seats, for their scratch folder.
 - **Two workers at work at once share one folder** and can write over each other, as in ConsensFlow 3.
 - **The rule for a shared folder is not tried with a real agent** asked to tidy up: whether those words stop what ConsensFlow 3's sentence names (`git stash`, `git checkout`, `git reset --hard`, `git clean`) is not known.

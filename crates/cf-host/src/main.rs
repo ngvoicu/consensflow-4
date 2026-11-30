@@ -45,9 +45,9 @@ async fn main() -> ExitCode {
         cf4,
         env,
         harnesses: cf_harness::all(),
-        // What a seat's earlier terminals left running: listed for now, and nothing ended,
-        // until the rule that ends is redone without task copies (the board does no git):
-        // `see_to_what_was_left`.
+        // What a seat's earlier terminal left running in the project's folder, after a
+        // host was killed or the harness ended by itself, is ended at the seat's next
+        // start: `see_to_what_was_left`.
         leftovers: cf_host::Leftovers::End,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
