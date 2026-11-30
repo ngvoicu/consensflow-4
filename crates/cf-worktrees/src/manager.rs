@@ -145,6 +145,9 @@ impl LentFile {
 const LENT_COMPARED_AT_A_LOOK: u64 = 8 * 1024 * 1024;
 /// And of no more than this many files: opening a file costs more than its bytes.
 const LENT_FILES_COMPARED_AT_A_LOOK: usize = 256;
+/// How many changed lent files a look's note names; of the rest it says how many they are.
+/// (A harness may write a great many files into a folder that is lent.)
+const LENT_NAMED_IN_A_NOTE: usize = 20;
 
 /// The lent files that are not, in the copy, as the project has them now: one that is in
 /// only one of the two, one of another kind, length or mode, a link that says something
@@ -926,9 +929,13 @@ impl WorktreeManager {
         // A lent file is never part of the work. When one is not as the project has it,
         // that is not kept quiet: it is said, by its name and no more.
         if !look.lent_changed.is_empty() {
+            // Each by its name, as far as a note is read; beyond that, how many more.
+            let named: Vec<&str> = look.lent_changed.iter().take(LENT_NAMED_IN_A_NOTE).map(String::as_str).collect();
+            let more = look.lent_changed.len() - named.len();
+            let and_more = if more > 0 { format!(", and {more} more") } else { String::new() };
             notes.push(format!(
-                "Files that are only lent to the copy are not as the project has them now (changed in the copy, or in the project since they were lent). They are left out of the work, as every lent file is: {}.",
-                look.lent_changed.join(", ")
+                "Files that are only lent to the copy are not as the project has them now (changed in the copy, or in the project since they were lent). They are left out of the work, as every lent file is: {}{and_more}.",
+                named.join(", ")
             ));
         }
         if look.lent_not_read_for_changes > 0 {
@@ -1258,7 +1265,9 @@ impl WorktreeManager {
                 commit: expected_head.clone(),
                 branch: branch.clone(),
             })?;
-            return Self::merged(project_dir, record, &copy_head, &expected_head, committed_leftovers);
+            // Nothing was landed, and nothing is written down as landed: that a merge
+            // of this commit changes nothing is no proof that the project holds it.
+            return Self::merged(project_dir, record, None, &expected_head, committed_leftovers);
         }
         // It lands as one commit, made beside the checkout from the tree that was checked:
         // what the look showed, on the project's commit, and nothing else of the copy. The
@@ -1331,7 +1340,7 @@ impl WorktreeManager {
                 });
             }
         }
-        Self::merged(project_dir, record, &copy_head, &merged_commit, committed_leftovers)
+        Self::merged(project_dir, record, Some(&copy_head), &merged_commit, committed_leftovers)
     }
 
     /// The one place that says "merged": only with the work in what the project has checked
@@ -1342,14 +1351,15 @@ impl WorktreeManager {
     /// committed on top of it since, and that commit is the hook's: what is named is
     /// `landed`.
     ///
-    /// `accepted` is the copy's commit that was shown and accepted. It is written down in
-    /// the project's repository ([`git::write_accepted`]): the cleanup removes a copy and
-    /// a branch for being that very commit, and for nothing a merge of them would do.
-    /// Where it cannot be written, the copy is kept later, with that reason.
+    /// `work` is the copy's commit that was shown, accepted and **landed as a commit of
+    /// the board's**; `None` when there was nothing to land. It is written down in the
+    /// project's repository ([`git::write_landed`]): the cleanup removes a copy and a
+    /// branch for being that very commit, and for nothing a merge of them would do. Where
+    /// it is not written, the copy is kept later, with that reason.
     fn merged(
         project_dir: &Path,
         record: &WorktreeRecord,
-        accepted: &str,
+        work: Option<&str>,
         landed: &str,
         committed_leftovers: bool,
     ) -> Result<AcceptOutcome, WorktreeError> {
@@ -1360,7 +1370,9 @@ impl WorktreeManager {
                 landed.chars().take(10).collect::<String>()
             )));
         }
-        let _ = git::write_accepted(project_dir, &record.task_id, accepted);
+        if let Some(work) = work {
+            let _ = git::write_landed(project_dir, &record.task_id, work);
+        }
         Ok(AcceptOutcome::Merged {
             merged_commit: landed.to_owned(),
             committed_leftovers,
@@ -1669,8 +1681,8 @@ impl WorktreeManager {
     ///
     /// The branch is deleted in one case only: after an accept
     /// ([`BranchRule::DeleteWhenMerged`]), and then only for **which commit its tip is**: one
-    /// of the project's own branch, or the very commit the board showed and accepted
-    /// ([`git::accepted_commit`]). Never for what a merge of it would do: under a merge
+    /// of the project's own branch, or the very commit the board showed and landed
+    /// ([`git::landed_work`]). Never for what a merge of it would do: under a merge
     /// setting that keeps the project's side, a merge of a branch nobody looked at changes
     /// nothing, and such a branch was deleted with the only commit that held a worker's
     /// change (T-62, T-64). A tip that is neither is left, and said. The board looks at
@@ -1685,14 +1697,14 @@ impl WorktreeManager {
         let _ = fs::remove_file(git_config_path(&record.path));
         let branch = record.branch.as_str();
         let mut tidied = Tidied::default();
-        // Which commit the board accepted for this task: read, and then forgotten with the
+        // Which commit the board landed for this task: read, and then forgotten with the
         // copy, which is gone.
-        let accepted = git::accepted_commit(project_dir, &record.task_id);
-        git::forget_accepted(project_dir, &record.task_id);
+        let landed = git::landed_work(project_dir, &record.task_id);
+        git::forget_landed(project_dir, &record.task_id);
         let Some(tip) = git::branch_tip(project_dir, branch) else {
             return tidied;
         };
-        let is_the_accepted = accepted.as_deref() == Some(tip.as_str());
+        let is_the_landed = landed.as_deref() == Some(tip.as_str());
         let left = |why: String| Tidied {
             deleted: None,
             left: Some(why),
@@ -1700,13 +1712,13 @@ impl WorktreeManager {
         if rule == BranchRule::Leave {
             // Git deletes with `-d` only a branch whose own commits are in the history it
             // is merged into, and an accepted task's are not: its work landed as one
-            // commit. So for the very commit that was accepted, the word that git takes is
+            // commit. So for the very commit that was landed, the word that git takes is
             // said; for any other, git's own guard is left to judge.
             let in_the_history = git::current_branch(project_dir)
                 .is_ok_and(|own| git::is_ancestor(project_dir, &tip, &format!("refs/heads/{own}")));
-            return left(if is_the_accepted && !in_the_history {
+            return left(if is_the_landed && !in_the_history {
                 format!(
-                    "{branch} is left as it is; its last commit is the one that was accepted, and its own commits are not in the project's history, so when you no longer want it: git branch -D {branch}"
+                    "{branch} is left as it is; its last commit is the one the board landed, and its own commits are not in the project's history, so when you no longer want it: git branch -D {branch}"
                 )
             } else {
                 format!("{branch} is left as it is; when you no longer want it: git branch -d {branch}")
@@ -1738,14 +1750,14 @@ impl WorktreeManager {
                  whether its commits are in the project's branch"
             ));
         };
-        if !is_the_accepted && !git::is_ancestor(project_dir, &tip, &format!("refs/heads/{own}")) {
+        if !is_the_landed && !git::is_ancestor(project_dir, &tip, &format!("refs/heads/{own}")) {
             return left(format!(
-                "{branch} holds commits that are not in the project's branch, and its last commit is not the one that was accepted; to delete it all the same: git branch -D {branch}"
+                "{branch} holds commits that are not in the project's branch, and the board has no record of landing its last commit; to delete it all the same: git branch -D {branch}"
             ));
         }
-        // Its tip is one of the project's own commits, or the very commit that was
-        // accepted. Git goes by the history alone, and an accepted task's commits are not
-        // in it (its work landed as one commit), so git is told to delete it.
+        // Its tip is one of the project's own commits, or the very commit that was landed.
+        // Git goes by the history alone, and a landed task's commits are not in it (its
+        // work landed as one commit), so git is told to delete it.
         match git::run_git(project_dir, &["branch", "-D", branch]) {
             Ok(_) => tidied.deleted = Some(branch.to_owned()),
             Err(refused) => {
@@ -1866,26 +1878,26 @@ impl WorktreeManager {
         let copy_head = git::rev_parse_head(copy_path)?;
         let own = git::current_branch(project_dir)?;
         // By which commit it is, and never by what a merge of it would do: one of the
-        // project's own, or the very commit the board showed and accepted.
+        // project's own, or the very commit the board showed and landed.
         let own_branch = format!("refs/heads/{own}");
         let short: String = copy_head.chars().take(10).collect();
         if !git::is_ancestor(project_dir, &copy_head, &own_branch) {
-            if git::accepted_commit(project_dir, &record.task_id).as_deref() != Some(copy_head.as_str()) {
+            if git::landed_work(project_dir, &record.task_id).as_deref() != Some(copy_head.as_str()) {
                 return Ok(RemoveOutcome::Kept {
                     explanation: format!(
-                        "its last commit ({short}) is not in the project's branch, and the board has not written down that it was accepted"
+                        "its last commit ({short}) is not in the project's branch, and the board has no record of landing it"
                     ),
                     blocking_paths: Vec::new(),
                     anyway_removes: true,
                 });
             }
-            // Accepted. Kept all the same when a look of it would show something to come
+            // Landed. Kept all the same when a look of it would show something to come
             // again: the person has taken its landing back, or changed what it landed.
             // (This can only keep a copy: nothing goes for it.)
             if git::merging_changes_nothing(project_dir, &own_branch, &copy_head) != Some(true) {
                 return Ok(RemoveOutcome::Kept {
                     explanation: format!(
-                        "its last commit ({short}) was accepted, and is not in the project's branch as its own commit; merging it there now would change something or conflict: the project has changed since"
+                        "the board landed its last commit ({short}), which is not in the project's branch as its own commit; merging it there now would change something or conflict: the project has changed since"
                     ),
                     blocking_paths: Vec::new(),
                     anyway_removes: true,
@@ -3005,7 +3017,7 @@ mod tests {
         // Merging the branch would change nothing, and that decides nothing: the commit
         // the board accepted is the one that was checked out, and the branch's is another.
         assert_eq!(git::merging_changes_nothing(&repo, "refs/heads/main", &on_the_branch), Some(true));
-        assert_ne!(git::accepted_commit(&repo, "T-1").as_deref(), Some(on_the_branch.as_str()));
+        assert_ne!(git::landed_work(&repo, "T-1").as_deref(), Some(on_the_branch.as_str()));
         let removed = mgr.remove_copy(&repo, &rec).unwrap();
         // The copy goes: what it had checked out landed. The branch stays, and is said to.
         assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: Some(_) }), "{removed:?}");
@@ -3015,11 +3027,13 @@ mod tests {
     }
 
     #[test]
-    fn work_the_project_took_commit_by_commit_is_held_and_not_said_to_have_landed_as_one() {
+    fn work_the_person_picked_themselves_is_not_said_to_have_landed_as_one_commit() {
         // The person picked the worker's two commits onto the project themselves. The
-        // accept, rightly, had nothing to land. The copy's work is held by the project's
-        // commits: it and its branch go. What is said of a branch that is left does not
-        // tell a history that never was ("as one commit").
+        // accept, rightly, had nothing to land. What was said of the branch told a
+        // history that never was ("its work is in the project, as one commit"). The board
+        // landed nothing, and has no record of landing: the copy is kept, with that
+        // reason, and goes on the person's word; of its branch only git's own guard is
+        // offered.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -3047,46 +3061,64 @@ mod tests {
         assert!(shown_to_be_done(&mgr, &repo, &rec).is_empty());
         assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
         assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
-        // Left on the person's word, the branch is said as what is so.
-        let left = mgr.remove_kept_copy(&repo, &rec).unwrap();
-        let RemoveOutcome::Removed { branch_left: Some(said) } = &left else { panic!("{left:?}") };
-        assert!(said.contains("git branch -D") && !said.contains("as one commit"), "{said}");
+        let kept = mgr.remove_copy(&repo, &rec).unwrap();
+        assert!(
+            matches!(&kept, RemoveOutcome::Kept { explanation, anyway_removes: true, .. } if explanation.contains("the board has no record of landing it")),
+            "{kept:?}"
+        );
+        let gone = mgr.remove_copy_anyway(&repo, &rec).unwrap();
+        let RemoveOutcome::Removed { branch_left: Some(said) } = &gone else { panic!("{gone:?}") };
+        assert!(said.contains("git branch -d ") && !said.contains("as one commit") && !said.contains("landed"), "{said}");
+        assert!(git::branch_exists(&repo, &rec.branch));
     }
 
     #[test]
-    fn work_that_was_taken_back_in_the_copy_itself_holds_nothing_and_its_copy_goes() {
-        // The worker committed a change and then a commit that takes it back. Nothing is
-        // to land, and no commit of the project's is "that merge": there is nothing in
-        // the work to take in. Its copy and branch go as any finished task's.
+    fn an_accept_with_nothing_to_land_is_no_proof_and_the_copy_and_its_branch_stay() {
+        // T-62's case with no other checkout at all. The copy's own commit takes a line
+        // out of the changelog; the project respelled that line, and merges its changelog
+        // with `union`. The merge keeps the project's line: the look shows nothing, and
+        // the accept has nothing to land. Had the accept written that commit down as
+        // landed, the cleanup would have deleted the branch, and the worker's change with
+        // it, on the word of a merge once more. Nothing was landed, so nothing is written
+        // down: the copy and its branch stay, and the reason is what is so.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
         init_repo(&repo);
+        fs::write(repo.join("CHANGELOG"), "first entry\nan obsolete entry\nlast entry\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "CHANGELOG merge=union\n").unwrap();
+        worker_git(&repo, &["add", "CHANGELOG", ".gitattributes"]);
+        worker_git(&repo, &["commit", "-q", "-m", "a changelog"]);
         let mgr = WorktreeManager::new(tmp.path().join("copies"));
         let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
         let copy = Path::new(&rec.path);
-        fs::write(copy.join("tried.txt"), "a try\n").unwrap();
-        worker_git(copy, &["add", "tried.txt"]);
-        worker_git(copy, &["commit", "-q", "-m", "a try"]);
-        worker_git(copy, &["revert", "--no-edit", "HEAD"]);
-        fs::write(repo.join("other.txt"), "other\n").unwrap();
-        worker_git(&repo, &["add", "other.txt"]);
-        worker_git(&repo, &["commit", "-q", "-m", "other"]);
+        fs::write(copy.join("CHANGELOG"), "first entry\nlast entry\n").unwrap();
+        worker_git(copy, &["commit", "-q", "-am", "the obsolete entry goes"]);
+        let work = git::rev_parse_head(copy).unwrap();
+        fs::write(repo.join("CHANGELOG"), "first entry\nan obsolete entry with new spelling\nlast entry\n").unwrap();
+        worker_git(&repo, &["commit", "-q", "-am", "respelled"]);
         let before = git::rev_parse_head(&repo).unwrap();
-        assert!(shown_to_be_done(&mgr, &repo, &rec).is_empty());
-        assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
+        let (look, diff) = mgr.look(&repo, &rec).unwrap();
+        assert!(diff.files.is_empty() && !diff.withheld, "{diff:?}");
+        assert!(matches!(mgr.accept_copy_shown(&repo, &rec, "t", &look.name).unwrap(), AcceptOutcome::Merged { .. }));
         assert_eq!(git::rev_parse_head(&repo).unwrap(), before);
-        let removed = mgr.remove_copy(&repo, &rec).unwrap();
-        assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: None }), "{removed:?}");
+        assert_eq!(git::landed_work(&repo, "T-1"), None);
+        let kept = mgr.remove_copy(&repo, &rec).unwrap();
+        assert!(
+            matches!(&kept, RemoveOutcome::Kept { explanation, anyway_removes: true, .. } if explanation.contains("not in the project's branch") && explanation.contains("no record of landing it")),
+            "{kept:?}"
+        );
+        let holders = git::run_git_text(&repo, &["branch", "--contains", &work]).unwrap();
+        assert!(copy.exists() && holders.contains(&rec.branch), "{holders:?}");
     }
 
     #[test]
     fn a_landing_the_project_reworked_since_keeps_its_copy_and_says_why() {
         // The project renamed a file and the worker changed a line of it: the accept
-        // landed the change under the new name, and its copy goes. Then the project
-        // rewrote that file wholly. Merging the work now would conflict (git no longer
-        // sees the rename): a copy asked about then is kept, for that reason, and goes on
-        // the person's word. Nothing is deleted while a look would still show something.
+        // landed the change under the new name. Before the copy was cleaned up (a build
+        // file kept it), the project rewrote that file wholly. Merging the work now would
+        // conflict: a look would show something again. The copy is kept, for that reason,
+        // and goes on the person's word.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -3096,28 +3128,20 @@ mod tests {
         worker_git(&repo, &["commit", "-q", "-m", "notes"]);
         let mgr = WorktreeManager::new(tmp.path().join("copies"));
         let rec = mgr.create_copy(&repo, "demo", "T-1", None).unwrap();
-        let twin = mgr.create_copy(&repo, "demo", "T-2", None).unwrap();
-        for copy in [&rec, &twin] {
-            fs::write(Path::new(&copy.path).join("notes.txt"), "a\nb\nc\nd\ne\nf\ng\nh, rewritten\n").unwrap();
-        }
+        fs::write(Path::new(&rec.path).join("notes.txt"), "a\nb\nc\nd\ne\nf\ng\nh, rewritten\n").unwrap();
         worker_git(&repo, &["mv", "notes.txt", "guide.txt"]);
         worker_git(&repo, &["commit", "-q", "-m", "renamed"]);
         assert!(matches!(mgr.accept_copy(&repo, &rec, "t").unwrap(), AcceptOutcome::Merged { .. }));
         assert!(fs::read_to_string(repo.join("guide.txt")).unwrap().contains("rewritten"));
-        // Right after the landing its copy and branch go.
-        let removed = mgr.remove_copy(&repo, &rec).unwrap();
-        assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: None }), "{removed:?}");
-
-        // The same work in another copy, asked about after the project rewrote the file.
-        assert!(matches!(mgr.accept_copy(&repo, &twin, "t").unwrap(), AcceptOutcome::Merged { .. }));
+        assert!(git::landed_work(&repo, "T-1").is_some());
         fs::write(repo.join("guide.txt"), "something else altogether\n").unwrap();
         worker_git(&repo, &["commit", "-q", "-am", "rewritten again"]);
-        let kept = mgr.remove_copy(&repo, &twin).unwrap();
+        let kept = mgr.remove_copy(&repo, &rec).unwrap();
         assert!(
-            matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("would change something or conflict")),
+            matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("the board landed its last commit") && explanation.contains("would change something or conflict")),
             "{kept:?}"
         );
-        assert!(matches!(mgr.remove_copy_anyway(&repo, &twin).unwrap(), RemoveOutcome::Removed { .. }));
+        assert!(matches!(mgr.remove_copy_anyway(&repo, &rec).unwrap(), RemoveOutcome::Removed { .. }));
     }
 
     #[test]
@@ -3154,12 +3178,15 @@ mod tests {
         for at in 0..300 {
             fs::write(copy.join(format!("kit/f{at}")), format!("VALUE {at:04}\n")).unwrap();
         }
-        let diff = mgr.diff_worktree(&repo, &rec).unwrap();
+        let (look, diff) = mgr.look(&repo, &rec).unwrap();
         let said = diff.notes.join(" ");
-        let named = (0..300).filter(|at| said.contains(&format!("kit/f{at},")) || said.contains(&format!("kit/f{at}."))).count();
         let not_read = 300 - LENT_FILES_COMPARED_AT_A_LOOK;
-        assert_eq!(named, LENT_FILES_COMPARED_AT_A_LOOK);
+        assert_eq!(look.lent_changed.len(), LENT_FILES_COMPARED_AT_A_LOOK);
         assert!(said.contains(&format!("{not_read} more lent file(s)")) && said.contains("were not read"), "{said}");
+        // The note names the first of them, and says how many more there are.
+        let named = (0..300).filter(|at| said.contains(&format!("kit/f{at},"))).count();
+        assert_eq!(named, LENT_NAMED_IN_A_NOTE, "{said}");
+        assert!(said.contains(&format!(", and {} more.", LENT_FILES_COMPARED_AT_A_LOOK - LENT_NAMED_IN_A_NOTE)), "{said}");
         assert!(!diff.withheld);
 
         // The same by the bytes read: with room for two files of ten bytes, the third is
@@ -3258,26 +3285,24 @@ mod tests {
         assert_eq!(git::merging_changes_nothing(&repo, "refs/heads/main", &draft), Some(true));
         let removed = mgr.remove_copy(&repo, &rec).unwrap();
         let RemoveOutcome::Removed { branch_left: Some(said) } = &removed else { panic!("{removed:?}") };
-        assert!(said.contains("its last commit is not the one that was accepted"), "{said}");
+        assert!(said.contains("the board has no record of landing its last commit"), "{said}");
         let holders = git::run_git_text(&repo, &["branch", "--contains", &draft]).unwrap();
         assert!(holders.contains(&rec.branch), "the branch that held the worker's change was deleted: {holders:?}");
         assert!(fs::read_to_string(repo.join("CHANGELOG")).unwrap().contains("corrected spelling"));
     }
 
     #[test]
-    fn an_accepted_copy_goes_whatever_the_project_has_committed_since_and_nothing_untrue_is_said() {
-        // The person picked the worker's commit themselves; an ignored build file kept
-        // the copy at the accept. Many commits of the project's later the build file is
-        // gone and the copy is asked about again. A search through the project's newest
-        // commits said "no commit there is that merge", which was untrue. Nothing is
-        // searched: the copy's commit is the one that was accepted.
+    fn a_landed_copy_goes_whatever_the_project_has_committed_since() {
+        // An ignored build file kept the copy at the accept. Many commits of the
+        // project's later the build file is gone and the copy is asked about again. A
+        // search through the project's newest commits said, of a landing further back,
+        // "no commit there is that merge", which was untrue. Nothing is searched: the
+        // copy's commit is the one the board landed.
         let tmp = tempfile::tempdir().unwrap();
         let (repo, mgr, rec) = lends(tmp.path(), "", &[]);
         let copy = Path::new(&rec.path);
         committed(copy, "thing", "new work\n");
-        let work = git::rev_parse_head(copy).unwrap();
         committed(&repo, "main_only", "other\n");
-        worker_git(&repo, &["cherry-pick", "-x", &work]);
         fs::write(repo.join(".git/info/exclude"), "build.out\n").unwrap();
         fs::write(copy.join("build.out"), "generated\n").unwrap();
         assert!(matches!(mgr.accept_copy(&repo, &rec, "done").unwrap(), AcceptOutcome::Merged { .. }));
@@ -3290,6 +3315,8 @@ mod tests {
         let removed = mgr.remove_copy(&repo, &rec).unwrap();
         assert!(matches!(&removed, RemoveOutcome::Removed { branch_left: None }), "{removed:?}");
         assert!(!git::branch_exists(&repo, &rec.branch));
+        // And what was written down went with the copy.
+        assert_eq!(git::landed_work(&repo, "T-1"), None);
     }
 
     #[test]
@@ -3449,7 +3476,7 @@ mod tests {
         // Asked to remove it as it stands: its work is not in the project. A commit took
         // it in once, and a look of it shows the file as still to come.
         let kept = mgr.remove_copy(&repo, &two).unwrap();
-        assert!(matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("not in the project") && explanation.contains("not written down that it was accepted")), "{kept:?}");
+        assert!(matches!(&kept, RemoveOutcome::Kept { explanation, .. } if explanation.contains("not in the project") && explanation.contains("no record of landing it")), "{kept:?}");
         assert!(git::branch_exists(&repo, &two.branch));
 
         let before = git::rev_parse_head(&repo).unwrap();

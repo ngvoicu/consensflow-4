@@ -6314,10 +6314,10 @@ fn a_copy_is_not_removed_while_something_the_worker_started_is_still_ending() {
     // task's branch is left, and the answer names the command for it.
     let gone = scene.cf4(&["copy", "remove", "T-1", "--anyway"]);
     assert!(gone.contains("T-1's copy is removed"), "{gone}");
-    // The command that git takes for it: its last commit is the one that was accepted, and
+    // The command that git takes for it: its last commit is the one the board landed, and
     // its own commits are not in the project's history, so git itself asks for `-D`.
     assert!(gone.contains("Its branch is left: ") && gone.contains("git branch -D cf4/T-1"), "{gone}");
-    assert!(gone.contains("its last commit is the one that was accepted"), "{gone}");
+    assert!(gone.contains("its last commit is the one the board landed"), "{gone}");
     assert!(!copy.exists());
     assert!(scene.board().tasks[0].copy.is_none());
     assert!(git(&scene.project, &["branch", "--list", "cf4/T-1"]).contains("cf4/T-1"));
@@ -6733,7 +6733,7 @@ fn a_look_at_a_copy_where_only_a_lent_file_changed_does_not_say_that_nothing_cha
     scene.wait_task("T-1", TaskState::Done);
     let shown = scene.cf4(&["task", "diff", "T-1"]);
     assert!(!shown.contains("has changed nothing yet"), "{shown}");
-    assert!(shown.contains("T-1 has changed nothing that would go into the project."), "{shown}");
+    assert!(shown.contains("T-1 would change nothing in the project."), "{shown}");
     assert!(
         shown.contains("Note: ") && shown.contains("tools.local") && shown.contains("left out of the work"),
         "{shown}"

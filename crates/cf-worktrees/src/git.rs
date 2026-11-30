@@ -1467,9 +1467,9 @@ pub fn commit_landing(
 ///
 /// It does **not** say that the branch holds the work: a merge the project has set to keep
 /// its own side (`merge=union`, a driver) changes nothing and takes nothing in. So nothing
-/// is ever deleted for this answer. It is asked only of work the board itself accepted,
-/// and can only keep a copy that would otherwise go: one whose landing the person has
-/// taken back since, and whose work a look would show as still to come.
+/// is ever deleted for this answer. It is asked only of work the board itself landed, and
+/// can only keep a copy that would otherwise go: one whose landing the person has taken
+/// back since, and whose work a look would show as still to come.
 pub fn merging_changes_nothing(repo_dir: &Path, branch: &str, work: &str) -> Option<bool> {
     let (Ok(ours), Ok(work)) = (rev_parse_ref(repo_dir, branch), rev_parse_ref(repo_dir, work)) else {
         return None;
@@ -1482,33 +1482,35 @@ pub fn merging_changes_nothing(repo_dir: &Path, branch: &str, work: &str) -> Opt
 }
 
 /// Where the board writes down, in the project's own repository, which commit of a task's
-/// copy it showed and accepted: a name of its own, that no branch or tag has.
+/// copy it **landed**: a name of its own, that no branch or tag has.
 ///
 /// A copy or a branch is removed for **which commit it is**, and never for what a merge
 /// of it would do: its last commit is one of the project's own, or it is this very
-/// commit. (That merging it would change nothing, or that some commit of the project's
-/// looks like its merge, was true of work the project never took in, under a merge
-/// setting that keeps the project's side: T-62, T-64.) A line in a commit's message that
-/// names the work does not count either: anyone may write that line.
-fn accepted_name(task: &str) -> String {
-    format!("refs/cf4/accepted/{task}")
+/// commit, which the board showed, was told to accept, and put into the project as a
+/// commit of its own. (That merging it would change nothing, or that some commit of the
+/// project's looks like its merge, was true of work the project never took in, under a
+/// merge setting that keeps the project's side: T-62, T-64.) So an accept that had
+/// nothing to land writes nothing down: all it knows is that a merge changes nothing. And
+/// a line in a commit's message that names the work does not count: anyone may write it.
+fn landed_name(task: &str) -> String {
+    format!("refs/cf4/landed/{task}")
 }
 
-/// The commit of this task's copy that the board accepted, when it wrote one down.
-pub fn accepted_commit(repo_dir: &Path, task: &str) -> Option<String> {
-    let out = git(repo_dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", accepted_name(task))]).ok()?;
+/// The commit of this task's copy that the board landed, when it wrote one down.
+pub fn landed_work(repo_dir: &Path, task: &str) -> Option<String> {
+    let out = git(repo_dir, &["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", landed_name(task))]).ok()?;
     let id = said(&out.stdout);
     (out.success() && !id.is_empty()).then_some(id)
 }
 
-/// Writes down that the board accepted this commit of the task's copy.
-pub fn write_accepted(repo_dir: &Path, task: &str, commit: &str) -> Result<(), WorktreeError> {
-    run_git(repo_dir, &["update-ref", &accepted_name(task), commit]).map(|_| ())
+/// Writes down that the board landed this commit of the task's copy.
+pub fn write_landed(repo_dir: &Path, task: &str, commit: &str) -> Result<(), WorktreeError> {
+    run_git(repo_dir, &["update-ref", &landed_name(task), commit]).map(|_| ())
 }
 
 /// Forgets what was written down for a task whose copy is gone.
-pub fn forget_accepted(repo_dir: &Path, task: &str) {
-    let _ = git(repo_dir, &["update-ref", "-d", &accepted_name(task)]);
+pub fn forget_landed(repo_dir: &Path, task: &str) {
+    let _ = git(repo_dir, &["update-ref", "-d", &landed_name(task)]);
 }
 
 /// Makes the merge commit of `ours` and `theirs`, with `tree` as what it holds, beside the

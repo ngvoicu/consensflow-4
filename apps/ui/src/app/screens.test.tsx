@@ -300,12 +300,12 @@ describe("what a task changed", () => {
     const bare = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [note], conflicts: [], withheld: false }} />);
     expect(texts(bare, ".changes-note")).toEqual([note]);
     // Which is not "nothing is changed": something was just said of the copy.
-    expect(texts(bare, ".drawer-hint")).toEqual(["Nothing in the copy would go into the project yet."]);
+    expect(texts(bare, ".drawer-hint")).toEqual(["Its work would change nothing in the project."]);
   });
 
-  it("says so when nothing is changed yet", () => {
+  it("says what an accept would do when nothing would change", () => {
     const page = drawn(<ChangesOf diff={{ taskId: "T-1", branch: "cf4/T-1", baseCommit: "abc", files: [], patch: "", notes: [], conflicts: [], withheld: false }} />);
-    expect(text(page.body)).toBe("Nothing is changed in the copy yet.");
+    expect(text(page.body)).toBe("Its work would change nothing in the project.");
   });
 
   it("says that the changes are not shown, and why, of work that is not drawn", () => {
