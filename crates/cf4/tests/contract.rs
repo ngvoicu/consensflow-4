@@ -4778,7 +4778,7 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
     // The agent is told, with its first read, what was ended, so that it runs it again.
     assert!(
         scene.out("w1-read.txt").contains(&format!(
-            "They were asked to end as this terminal started, and are gone: perl (pid {command}). Look at what they had finished, and run again what you still need."
+            "They were asked to end before this terminal started, and are gone: perl (pid {command}). Look at what they had finished, and run again what you still need."
         )),
         "{}",
         scene.out("w1-read.txt")
@@ -5425,7 +5425,7 @@ fn a_leftover_that_finishes_by_itself_when_asked_is_not_said_to_have_been_ended(
     assert!(!said.contains("it was ended"), "{said}");
     assert!(said.contains(&format!("asked to end, and it is gone: perl (pid {job})")), "{said}");
     let told = scene.out("w1-read.txt");
-    assert!(told.contains(&format!("They were asked to end as this terminal started, and are gone: perl (pid {job}).")), "{told}");
+    assert!(told.contains(&format!("They were asked to end before this terminal started, and are gone: perl (pid {job}).")), "{told}");
     assert!(!told.contains("What they would have printed is gone"), "{told}");
 }
 
@@ -5462,7 +5462,7 @@ fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() 
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(said.contains("could not be taken up") && said.contains(&format!("(pid {command})")), "{said}");
     let told = scene.out("w1-read.txt");
-    assert!(told.contains(&format!("They were asked to end as this terminal started, and are gone: perl (pid {command}).")), "{told}");
+    assert!(told.contains(&format!("They were asked to end before this terminal started, and are gone: perl (pid {command}).")), "{told}");
 }
 
 // From the look at the rule as it now is (T-80): the reviewer's probes, as it wrote them.
@@ -6273,7 +6273,7 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
     // Nothing of its earlier terminal was ended, and nothing of that is said to it.
-    assert!(!scene.out("w1-read.txt").contains("asked to end as this terminal started"), "{}", scene.out("w1-read.txt"));
+    assert!(!scene.out("w1-read.txt").contains("asked to end before this terminal started"), "{}", scene.out("w1-read.txt"));
     let w2 = member_shown(&scene, "w2");
     assert!(!w2.running && w2.stopped, "{w2:?}");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));

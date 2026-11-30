@@ -424,7 +424,7 @@ pub fn started_again_body(task: &str) -> String {
 pub fn ended_at_start_body(ended: &str) -> String {
     format!(
         "Your earlier terminal was gone while commands it had started were still running. \
-         They were asked to end as this terminal started, and are gone: {ended}. Look at what \
+         They were asked to end before this terminal started, and are gone: {ended}. Look at what \
          they had finished, and run again what you still need."
     )
 }
