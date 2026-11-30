@@ -2469,6 +2469,27 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         assert!(Instant::now() < ready, "{id}: the worker never said it was ready\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
         std::thread::sleep(Duration::from_millis(200));
     }
+    // With `CF4_LIVE_STOP_FIRST=1` the seat is stopped and started again before its
+    // command: the command then comes from the seat's second terminal. (T-63's question:
+    // whether a helper of the harness's outlives its terminal, so that the next
+    // terminal's command is started by a process written down for the one before, which
+    // the host itself ended.)
+    if Env::from_process().text("CF4_LIVE_STOP_FIRST") == Some("1") {
+        let said_before = scene.board().unread_for_you;
+        scene.cf4(&["seat", "stop", "w1"]);
+        scene.cf4(&["seat", "start", "w1"]);
+        // It is told its task again and says it is ready again, where its conversation is
+        // not kept; where it is, nothing more may come. Either way it is waited for.
+        let again = Instant::now() + Duration::from_secs(150);
+        while scene.board().unread_for_you <= said_before && Instant::now() < again {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let _ = writeln!(
+            std::io::stdout(),
+            "{id}: stopped and started again before its command; it said ready again: {}",
+            scene.board().unread_for_you > said_before
+        );
+    }
     scene.cf4(&[
         "say",
         "w1",
@@ -5186,8 +5207,8 @@ fn a_server_inside_the_seats_own_copy_is_ended_with_the_jobs_it_ran_there_and_no
     // it, since nothing tells a job such a server ran for the seat from one it ran for
     // someone else in the same folder. The job in the project is left alone.
     //
-    // What is said claims only what is known: each was left "by its terminal before this
-    // one, or by something that terminal had started". (It had said the person's jobs
+    // What is said claims only what is known: each was left "by an earlier terminal of
+    // its, or by something that terminal had started". (It had said the person's jobs
     // were what w1's terminal left, with their whole command lines.)
     let mut scene = Scene::apart();
     let out = scene.out.clone();
@@ -5347,6 +5368,136 @@ fn after_an_orderly_stop_a_command_that_had_lost_its_starter_is_said_at_resume_a
     assert!(is_running(command), "what an orderly stop left was ended at Resume: {said}");
     assert!(
         said.contains("a terminal of its that the board itself ended") && said.contains("left alone") && said.contains(&format!("(pid {command})")),
+        "{said}"
+    );
+}
+
+// ---- The fourth look at the ending (T-63): a terminal that ended by itself is not made
+// "ended by the board" by a stop, an accept or a quit that came later and found no
+// terminal there. Each row is of one terminal. ----
+
+/// The stand-in of a seat, as its step wrote its number into `at`: ended outright, as a
+/// harness that crashes ends. Only a process whose command line names the seat's steps.
+#[cfg(target_os = "macos")]
+fn crash_the_stand_in(at: &Path, seat: &str) {
+    let standin = number_in(at).unwrap();
+    let named = Program::new("ps").args(["-o", "command=", "-p", &standin.to_string()]).output().unwrap();
+    assert!(String::from_utf8_lossy(&named.stdout).contains(&format!("{seat}.steps")), "not the stand-in: {named:?}");
+    let _ = Program::new("kill").args(["-9", &standin.to_string()]).output();
+}
+
+/// A seat whose first step runs a command that loses its starter, writes the stand-in's
+/// number, and sleeps; with `finishes`, it finishes its task before sleeping.
+#[cfg(target_os = "macos")]
+fn a_seat_whose_command_outlives_its_harness(scene: &Scene, left: &Path, standin_at: &Path, finishes: bool) {
+    let detach = a_command_whose_starter_goes(&scene.out);
+    let then = if finishes { "echo hi > hello.txt; cf4 task finish 'done, the watcher runs'; " } else { "" };
+    scene.seat(
+        "w1",
+        "worker",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; echo $PPID > {}; /bin/sh {} {}; {then}sleep 600",
+                standin_at.display(),
+                detach.display(),
+                left.display()
+            ),
+            "cf4 inbox > /dev/null; cf4 task finish 'went on'",
+        ],
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_doing() {
+    // The harness ends by itself while its agent's command runs on. Before the seat's
+    // next start, the person stops the seat and starts it again. The stop found no
+    // terminal to end, and marked every row of the seat as of a terminal the host itself
+    // ended: the command was left alone and said to be the board's doing (T-63).
+    let scene = Scene::apart();
+    let out = scene.out.clone();
+    let (left, standin_at) = (out.join("left.pid"), out.join("standin.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: out.to_string_lossy().into_owned() };
+    a_seat_whose_command_outlives_its_harness(&scene, &left, &standin_at, false);
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(20, "the command to run", || number_in(&left).is_some());
+    let command = number_in(&left).unwrap();
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    std::thread::sleep(Duration::from_secs(2));
+    crash_the_stand_in(&standin_at, "w1");
+    wait(10, "w1's terminal to be seen gone", || !seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(is_running(command), "the command went with its harness");
+    scene.cf4(&["seat", "stop", "w1"]);
+    scene.cf4(&["seat", "start", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
+    assert!(!is_running(command), "the command of a terminal that ended by itself runs on: {said}");
+    assert!(
+        said.contains("by an earlier terminal of its") && said.contains("and it was ended") && said.contains(&format!("(pid {command})")),
+        "{said}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_orderly_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_doing() {
+    // The same with the app quit and opened again: the host's orderly end marked every
+    // row, of terminals it had not ended too.
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let (left, standin_at) = (out.join("left.pid"), out.join("standin.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: out.to_string_lossy().into_owned() };
+    a_seat_whose_command_outlives_its_harness(&scene, &left, &standin_at, false);
+    scene.cf4(&["task", "new", "Run long", "--brief", "Run it.", "--to", "w1"]);
+    wait(20, "the command to run", || number_in(&left).is_some());
+    let command = number_in(&left).unwrap();
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    std::thread::sleep(Duration::from_secs(2));
+    crash_the_stand_in(&standin_at, "w1");
+    wait(10, "w1's terminal to be seen gone", || !seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_secs(2));
+    scene.host.stop();
+    assert!(is_running(command), "the stop ended it");
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
+    assert!(!is_running(command), "the command of a terminal that ended by itself runs on: {said}");
+    assert!(said.contains("by an earlier terminal of its") && said.contains("and it was ended"), "{said}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn what_an_accept_kept_a_copy_with_after_its_harness_ended_by_itself_is_said_as_that() {
+    // The worker finishes its task and its harness then ends by itself, its command
+    // running on in the copy. The accept keeps the copy for the command and says so; the
+    // worker is given another task. The command is left alone, as the accept said; what
+    // is said of it is that an accept kept the copy with it, not that the board ended a
+    // terminal it never ended.
+    let scene = Scene::apart();
+    let out = scene.out.clone();
+    let (left, standin_at) = (out.join("left.pid"), out.join("standin.pid"));
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: out.to_string_lossy().into_owned() };
+    a_seat_whose_command_outlives_its_harness(&scene, &left, &standin_at, true);
+    scene.cf4(&["task", "new", "Watch", "--brief", "Run it.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let command = number_in(&left).unwrap();
+    wait(10, "the command to be written down as w1's", || is_written_down_as(&scene, "w1", command));
+    crash_the_stand_in(&standin_at, "w1");
+    wait(10, "w1's terminal to be seen gone", || !seat_shown(&scene, "w1").running);
+    std::thread::sleep(Duration::from_secs(2));
+    let (_, accepted, why) = scene.accept_raw("T-1");
+    assert!(accepted.contains("Its copy was kept: a program is still working in it"), "{accepted} {why}");
+    scene.cf4(&["task", "new", "Again", "--brief", "Something else.", "--to", "w1"]);
+    scene.wait_task("T-2", TaskState::Done);
+    let said = seat_shown(&scene, "w1").note.unwrap_or_default();
+    assert!(is_running(command), "what the accept kept the copy with was ended: {said}");
+    assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
+    assert!(
+        said.contains("an accept kept the copy with it running there") && said.contains("left alone") && said.contains(&format!("(pid {command})")),
         "{said}"
     );
 }

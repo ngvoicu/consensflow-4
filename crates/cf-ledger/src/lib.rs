@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// What a store of an earlier layout needs to become the next one, by the layout it has.
 const UPGRADES: &[(i64, &str)] = &[
@@ -28,7 +28,17 @@ const UPGRADES: &[(i64, &str)] = &[
     (12, TASK_GIVEN_BY),
     (13, SEAT_PROCESSES),
     (14, SEAT_PROCESSES_CLOSED),
+    (15, SEAT_PROCESSES_TERMINAL),
 ];
+
+/// Which terminal a process was written down for: the system's unique id of that
+/// terminal's own program (0 where it was not written). A seat has one terminal after
+/// another, and what is so of one is not so of the next: a host that ends the seat's
+/// terminal marks that terminal's rows, and not those of an earlier one that ended by
+/// itself with its command still running.
+const SEAT_PROCESSES_TERMINAL: &str = "
+ALTER TABLE seat_processes ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0;
+";
 
 /// Whether the terminal a process was written down for was ended by a host itself (a stop,
 /// an accept, the host's own orderly end), which then ended what it ends of what the
@@ -129,9 +139,45 @@ pub struct SeenProcess {
     pub unique: u64,
     /// Its version then: with the number, one process at one moment.
     pub version: u32,
-    /// The terminal it was written down for was ended by a host itself: see
-    /// `SEAT_PROCESSES_CLOSED`.
-    pub closed: bool,
+    /// Whether a host has dealt with what it names: see [`Closed`].
+    pub closed: Closed,
+    /// The terminal it was written down for, by the unique id of the terminal's own
+    /// program; 0 where that was not written.
+    pub terminal: u64,
+}
+
+/// What a host has done about a process that was written down for a seat's terminal. What
+/// is marked is said at the seat's next start and left alone; what is not is ended there,
+/// where it works in the seat's own copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closed {
+    /// Nothing: no host ended its terminal (the host was killed, or the terminal ended by
+    /// itself), and no accept looked at what it left.
+    No,
+    /// A host itself ended its terminal while that terminal lived (a stop, an accept, a
+    /// close, the host's own orderly end), and ended then what it ends of what the
+    /// terminal had started. What still runs was left on purpose or was out of its reach.
+    ByAHost,
+    /// An accept kept the seat's copy with it running there, and said so.
+    KeptByAnAccept,
+}
+
+impl Closed {
+    fn stored(self) -> i64 {
+        match self {
+            Self::No => 0,
+            Self::ByAHost => 1,
+            Self::KeptByAnAccept => 2,
+        }
+    }
+
+    fn read(stored: i64) -> Self {
+        match stored {
+            0 => Self::No,
+            2 => Self::KeptByAnAccept,
+            _ => Self::ByAHost,
+        }
+    }
 }
 
 /// A merge that was about to be made: see `accepting` in the layout.
@@ -294,6 +340,7 @@ CREATE TABLE seat_processes (
     unique_id INTEGER NOT NULL,
     version   INTEGER NOT NULL,
     closed    INTEGER NOT NULL DEFAULT 0,
+    terminal  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (seat_id, boot, unique_id, version)
 );
 CREATE INDEX messages_unread ON messages (to_seat, read_at_ms);
@@ -1018,14 +1065,16 @@ impl Ledger {
     /// however often it is seen.
     pub fn seat_process_seen(&self, seat_id: i64, seen: &SeenProcess) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "INSERT OR IGNORE INTO seat_processes (seat_id, boot, pid, unique_id, version)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO seat_processes (seat_id, boot, pid, unique_id, version, closed, terminal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 seat_id,
                 seen.boot,
                 i64::from(seen.pid),
                 seen.unique.cast_signed(),
-                i64::from(seen.version)
+                i64::from(seen.version),
+                seen.closed.stored(),
+                seen.terminal.cast_signed()
             ],
         )?;
         Ok(())
@@ -1034,18 +1083,19 @@ impl Ledger {
     /// Every process that was written down for a seat's terminals.
     pub fn seat_processes(&self, seat_id: i64) -> Result<Vec<SeenProcess>, LedgerError> {
         self.many(
-            "SELECT boot, pid, unique_id, version, closed FROM seat_processes WHERE seat_id = ?1
+            "SELECT boot, pid, unique_id, version, closed, terminal FROM seat_processes WHERE seat_id = ?1
              ORDER BY unique_id, version",
             [seat_id],
             |row| {
                 let (pid, unique, version): (i64, i64, i64) = (row.get(1)?, row.get(2)?, row.get(3)?);
-                let closed: i64 = row.get(4)?;
+                let (closed, terminal): (i64, i64) = (row.get(4)?, row.get(5)?);
                 Ok(Ok(SeenProcess {
                     boot: row.get(0)?,
                     pid: u32::try_from(pid).unwrap_or(0),
                     unique: unique.cast_unsigned(),
                     version: u32::try_from(version).unwrap_or(0),
-                    closed: closed != 0,
+                    closed: Closed::read(closed),
+                    terminal: terminal.cast_unsigned(),
                 }))
             },
         )
@@ -1058,18 +1108,25 @@ impl Ledger {
         Ok(())
     }
 
-    /// Marks what is written down of a seat's terminals as of a terminal a host itself
-    /// ended: what still runs of it is said at the seat's next start, and not ended.
-    pub fn seat_processes_closed(&self, seat_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("UPDATE seat_processes SET closed = 1 WHERE seat_id = ?1", [seat_id])?;
+    /// Marks what is written down for **one terminal** of a seat's as of a terminal a host
+    /// itself ended: what still runs of it is said at the seat's next start, and not
+    /// ended. Rows of the seat's other terminals stay as they are.
+    pub fn seat_processes_closed(&self, seat_id: i64, terminal: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE seat_processes SET closed = ?3 WHERE seat_id = ?1 AND terminal = ?2 AND closed = 0",
+            params![seat_id, terminal.cast_signed(), Closed::ByAHost.stored()],
+        )?;
         Ok(())
     }
 
-    /// As [`Ledger::seat_processes_closed`], for every seat: the host ended every terminal
-    /// as it stopped.
-    pub fn seat_processes_closed_all(&self) -> Result<(), LedgerError> {
-        self.conn()?.execute("UPDATE seat_processes SET closed = 1", [])?;
+    /// Marks what is written down of a seat's terminals, and that no host has dealt with
+    /// yet, as what an accept kept the seat's copy with: said at the seat's next start, and
+    /// not ended.
+    pub fn seat_processes_kept(&self, seat_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE seat_processes SET closed = ?2 WHERE seat_id = ?1 AND closed = 0",
+            params![seat_id, Closed::KeptByAnAccept.stored()],
+        )?;
         Ok(())
     }
 
@@ -2052,7 +2109,7 @@ mod tests {
         let seat = ledger
             .seat_add(&NewSeat { project_id: project.id, name: "w1", role: SeatRole::Worker, harness: "pi", model: None, args: &[], pass: "p" }, 1)
             .unwrap();
-        let seen = |unique: u64, version: u32| SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique, version, closed: false };
+        let seen = |unique: u64, version: u32| SeenProcess { boot: "boot-1".to_owned(), pid: 4242, unique, version, closed: Closed::No, terminal: 7 };
         // Each identity once, however often it is seen; a unique id of the whole 64 bits.
         ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
         ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
@@ -2065,7 +2122,7 @@ mod tests {
         assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 2);
         ledger.seat_process_seen(seat.id, &seen(7, 2)).unwrap();
         // Another run of the machine: its rows go, and this run's stay.
-        let earlier = SeenProcess { boot: "boot-0".to_owned(), pid: 4242, unique: 7, version: 1, closed: false };
+        let earlier = SeenProcess { boot: "boot-0".to_owned(), pid: 4242, unique: 7, version: 1, closed: Closed::No, terminal: 7 };
         ledger.seat_process_seen(seat.id, &earlier).unwrap();
         assert_eq!(ledger.seat_processes(seat.id).unwrap().len(), 4);
         ledger.seat_processes_forget_other_runs("boot-1").unwrap();
@@ -2085,16 +2142,42 @@ mod tests {
         ledger.seat_process_seen(seat.id, &seen(7, 1)).unwrap();
         drop(ledger);
         let old = Connection::open(&path).unwrap();
-        old.execute_batch("ALTER TABLE seat_processes DROP COLUMN closed; PRAGMA user_version = 14;").unwrap();
+        old.execute_batch(
+            "ALTER TABLE seat_processes DROP COLUMN terminal; ALTER TABLE seat_processes DROP COLUMN closed; PRAGMA user_version = 14;",
+        )
+        .unwrap();
         drop(old);
         let ledger = Ledger::open(&path).unwrap();
-        assert_eq!(ledger.seat_processes(seat.id).unwrap(), [seen(7, 1)]);
-        ledger.seat_processes_closed(seat.id).unwrap();
-        ledger.seat_process_seen(seat.id, &seen(8, 1)).unwrap();
-        let rows = ledger.seat_processes(seat.id).unwrap();
-        assert_eq!(rows.iter().map(|row| (row.unique, row.closed)).collect::<Vec<_>>(), [(7, true), (8, false)]);
-        ledger.seat_processes_closed_all().unwrap();
-        assert!(ledger.seat_processes(seat.id).unwrap().iter().all(|row| row.closed));
+        // And of no terminal that is known: the terminal was not written then.
+        let of_no_terminal = SeenProcess { terminal: 0, ..seen(7, 1) };
+        assert_eq!(ledger.seat_processes(seat.id).unwrap(), std::slice::from_ref(&of_no_terminal));
+        drop(ledger);
+        // A store of the fifteenth layout has the mark, and no terminal with its rows.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("ALTER TABLE seat_processes DROP COLUMN terminal; PRAGMA user_version = 15;").unwrap();
+        drop(old);
+        let ledger = Ledger::open(&path).unwrap();
+        assert_eq!(ledger.seat_processes(seat.id).unwrap(), [of_no_terminal]);
+        // Marked terminal by terminal: a host that ended one terminal says nothing of the
+        // rows of another, and a row written afterwards is not marked.
+        ledger.seat_process_seen(seat.id, &SeenProcess { terminal: 8, ..seen(8, 1) }).unwrap();
+        ledger.seat_process_seen(seat.id, &SeenProcess { terminal: 9, ..seen(9, 1) }).unwrap();
+        ledger.seat_processes_closed(seat.id, 8).unwrap();
+        ledger.seat_process_seen(seat.id, &SeenProcess { terminal: 8, ..seen(10, 1) }).unwrap();
+        let marks = |ledger: &Ledger| -> Vec<(u64, Closed)> {
+            ledger.seat_processes(seat.id).unwrap().iter().map(|row| (row.unique, row.closed)).collect()
+        };
+        assert_eq!(marks(&ledger), [(7, Closed::No), (8, Closed::ByAHost), (9, Closed::No), (10, Closed::No)]);
+        // What an accept kept the seat's copy with: every row no host has dealt with, and
+        // none that one has.
+        ledger.seat_processes_kept(seat.id).unwrap();
+        assert_eq!(
+            marks(&ledger),
+            [(7, Closed::KeptByAnAccept), (8, Closed::ByAHost), (9, Closed::KeptByAnAccept), (10, Closed::KeptByAnAccept)]
+        );
+        // And a host that ends a terminal afterwards leaves what an accept kept as that.
+        ledger.seat_processes_closed(seat.id, 9).unwrap();
+        assert_eq!(marks(&ledger)[2], (9, Closed::KeptByAnAccept));
         let version: i64 = Connection::open(&path)
             .unwrap()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
