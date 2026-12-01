@@ -12,7 +12,7 @@
 # person runs has; each press is refused where a person could not make it
 # (scripts/mac-app/page-helpers.js). Neither the pointer, the keyboard nor the screen is used.
 #
-#   scripts/app-run.sh [harness]          pi (the default), codex, claude
+#   scripts/app-run.sh [harness]          pi (the default), codex, claude, devin, muse
 #   WINDOWS_HOST=<ssh host> scripts/app-run.sh [harness]
 #                                         the same, in the Windows window on that machine
 #                                         (scripts/app-run-windows.sh)
@@ -247,6 +247,9 @@ make_project
 case "$HARNESS" in
   codex) ARGS=$(printf '%s\n%s' "-c" "projects={\"$PROJECT\"={trust_level=\"trusted\"}}") ;;
   claude) ARGS=$(printf '%s\n%s' "--permission-mode" "default") ;;
+  # Each told to trust the project's folder for this launch only, as scripts/demo-lead.sh does.
+  devin) ARGS=$(printf '%s\n%s' "--respect-workspace-trust" "false") ;;
+  muse) ARGS="--trust-workspace" ;;
   *) ARGS=${HARNESS_ARGS:-} ;;
 esac
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
