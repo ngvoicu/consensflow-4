@@ -64,8 +64,8 @@ fn program_found(search: Option<&OsStr>, extensions: Option<&OsStr>, name: &str)
             .collect(),
         _ => vec![name.to_owned()],
     };
-    let is_a_path = name.contains('/') || (extensions.is_some() && name.contains('\\'));
-    if is_a_path {
+    // A path, as this system writes one, is more than a name: `C:\x\pi.cmd`, `./pi`, `/bin/sh`.
+    if Path::new(name).components().count() > 1 {
         return names.into_iter().map(PathBuf::from).find(|path| path.is_file());
     }
     std::env::split_paths(search?).find_map(|dir| names.iter().map(|name| dir.join(name)).find(|path| path.is_file()))

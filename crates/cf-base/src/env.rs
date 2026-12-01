@@ -42,9 +42,23 @@ impl Env {
         }
     }
 
-    /// A variable exactly as it was set, an empty value included.
+    /// A variable exactly as it was set, an empty value included. On Windows a variable's name
+    /// is the same however its letters are written: `PATH` is the `Path` Windows sets.
     pub fn os(&self, name: &str) -> Option<&OsStr> {
-        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        self.named(name, cfg!(windows))
+    }
+
+    fn named(&self, name: &str, any_case: bool) -> Option<&OsStr> {
+        if let Some(value) = self.vars.get(OsStr::new(name)) {
+            return Some(value.as_os_str());
+        }
+        if !any_case {
+            return None;
+        }
+        self.vars
+            .iter()
+            .find(|(key, _)| key.to_str().is_some_and(|key| key.eq_ignore_ascii_case(name)))
+            .map(|(_, value)| value.as_os_str())
     }
 
     /// A variable's value when it is set, not empty and valid Unicode.
@@ -113,6 +127,14 @@ mod tests {
         // No home known: no folder is made up, and ConsensFlow 3's variable means nothing here.
         let unknown = Env::from_pairs([("CONSENSFLOW_HOME", "/home/u/.consensflow")]);
         assert_eq!(unknown.cf_home(), None);
+    }
+
+    #[test]
+    fn on_windows_a_name_is_found_however_its_letters_are_written() {
+        let env = Env::from_pairs([("Path", r"C:\Windows"), ("PATHEXT", ".EXE")]);
+        assert_eq!(env.named("PATH", true), Some(OsStr::new(r"C:\Windows")));
+        assert_eq!(env.named("PathExt", true), Some(OsStr::new(".EXE")));
+        assert_eq!(env.named("PATH", false), None);
     }
 
     #[test]
