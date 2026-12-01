@@ -6,7 +6,8 @@
 #   WINDOWS_HOST=<ssh host> scripts/windows-tests.sh
 #
 # What runs there: cf-base's and cf-host's tests, whole; cf-process's Windows tests
-# (`windows::`); cf-panes' Windows tests (`windows_tests`). The other tests of cf-process and
+# (`windows::`); cf-panes' Windows tests (`windows_tests`), with Microsoft's newer ConPTY beside
+# them. The other tests of cf-process and
 # cf-panes start `/bin/sh` and read `ps`, and hold on Unix only. Exits 1 when any fails.
 set -eu
 
@@ -29,6 +30,10 @@ for line in sys.stdin:
 }
 
 DIR="$(ssh -o BatchMode=yes "$WINDOWS_HOST" '$d = Join-Path $env:LOCALAPPDATA "Temp\cf4-win-demo\tests"; New-Item -ItemType Directory -Force $d | Out-Null; $d.Replace("\", "/")' | tr -d '\r')"
+# Microsoft's newer ConPTY beside the test programs (scripts/windows-conpty.sh): cf-panes' test
+# of a harness's status question needs it, as the host does.
+. "$ROOT/scripts/windows-conpty.sh"
+put_conpty "$WINDOWS_HOST" "$DIR"
 failed=0
 for spec in "cf-base:" "cf-host:" "cf-process:windows::" "cf-panes:windows_tests"; do
     crate="${spec%%:*}"
