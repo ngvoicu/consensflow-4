@@ -10,6 +10,7 @@ members = [
     "crates/cf-harness",
     "crates/cf-host",
     "crates/cf4",
+    "crates/cf-conpty",
 ]
 # The window's shell is a workspace of its own (apps/desktop): it is built with the UI's
 # pages inside it, and nothing here needs them.
@@ -44,6 +45,12 @@ ts-rs = { version = "12.0.1", features = ["serde-compat"] }
 vt100 = "0.15"
 windows-sys = "0.61"
 uuid = { version = "1", default-features = false, features = ["v4"] }
+# Microsoft's console host package (cf-conpty): its SHA-256, and the zip it is, deflated. Only
+# that codec, through flate2 (its default backend, miniz_oxide, in Rust), as ConsensFlow 3
+# pins it.
+flate2 = "1"
+sha2 = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

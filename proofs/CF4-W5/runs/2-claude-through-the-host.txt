@@ -1,0 +1,29 @@
+Claude Code 2.1.329 as a project's Chief, through ConsensFlow's own host on zeewin2 (Windows 11 build
+26200, session 0 over ssh), with Microsoft.Windows.Console.ConPTY 1.25.260930003 (ConsensFlow 3's pin,
+SHA-256 02b07b349af66d801159bdf9e440d4a1ce78bb951f37fc8609731665afdae7ee, put beside cf-host.exe by
+scripts/windows-conpty.sh). A new plain folder; cf4 project add; cf4 team add chief --role chief
+--harness claude --model haiku; cf4 say chief "Hello."; the board looked at every half second for 25 s.
+2026-12-01 22:29.
+
+Session 0; Claude Code 2.1.329 (Claude Code)
+What the board showed of the Chief, each time it changed:
++ 0 s chief  chief  claude  reports nothing; see: cf4 screen chief  1 unread  held: its harness has not reported idle yet
++ 1 s chief  chief  claude  blocked: trust this folder  1 unread  held: its harness has not reported idle yet
+Its terminal (cf4 screen chief), the lines that are not empty:
+ Accessing workspace:
+ ~\AppData\Local\Temp\cf4-win-claude-board\run-20261201-222906\project
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ ❯ No, exit
+   Yes, I trust this folder
+ Enter to confirm · Esc to cancel
+What the host said as it started (host.err):
+cf-host: terminals use the ConPTY beside this program (~\AppData\Local\Temp\cf4-win-demo\bin): every harness's status question is answered
+Settings files, names and times only:
+  same:    ~\.claude.json  2026-12-01 22:20:14.938
+  same:    ~\.claude\settings.json  2026-11-18 11:11:27.937
+
+The question was not answered (it would save the folder's trust in Claude Code's own settings): the
+host was stopped, and nothing was saved.

@@ -6,3 +6,6 @@ apps/ui/dist/
 apps/desktop/target/
 apps/desktop/gen/
 .playwright-mcp/
+# Packages fetched for a build (Microsoft's console host for Windows: cf-conpty), checked by
+# their pinned SHA-256 each time they are used.
+.cache/
