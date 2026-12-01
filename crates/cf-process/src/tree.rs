@@ -17,6 +17,10 @@
 //! What cannot be found: a process that started a session of its own (a daemon) when nobody
 //! in the tree could be seen to have started it. The system keeps no trace of where such a
 //! one came from.
+//!
+//! On Windows the reading of the list and the signals here are not used: `crate::windows`
+//! does the same with a job and the system's own list.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use std::collections::HashSet;
 use std::thread::JoinHandle;
@@ -405,9 +409,9 @@ pub fn is_under(pid: u32, roots: &[Root]) -> Option<bool> {
     Some(under(&all, pid, on_terminal.as_deref(), roots, std::process::id()))
 }
 
-#[cfg(not(unix))]
-pub fn is_under(_pid: u32, _roots: &[Root]) -> Option<bool> {
-    None
+#[cfg(windows)]
+pub fn is_under(pid: u32, roots: &[Root]) -> Option<bool> {
+    crate::windows::is_under(pid, roots)
 }
 
 /// The process `pid`, a program this one has just started, as the system knows it: for
@@ -432,15 +436,24 @@ pub fn known(pid: u32) -> Option<Root> {
     })
 }
 
-#[cfg(not(unix))]
-pub fn known(_pid: u32) -> Option<Root> {
-    None
+#[cfg(windows)]
+pub fn known(pid: u32) -> Option<Root> {
+    crate::windows::known(pid)
 }
 
 /// As [`known`], for a program this one has just started as the leader of a session of its
 /// own, as a terminal's program is. Its session and its group are its own number by that,
 /// whether or not it can still be asked: one that has ended and is not yet collected still
 /// has its number and its start time, and no longer says what session it was in.
+///
+/// On Windows, where there are no sessions of that kind, it is put in a job of its own, and so
+/// is everything it starts from then on.
+#[cfg(windows)]
+pub fn known_session_leader(pid: u32) -> Option<Root> {
+    crate::windows::known_terminal_program(pid)
+}
+
+#[cfg(unix)]
 pub fn known_session_leader(pid: u32) -> Option<Root> {
     known(pid).map(|root| Root {
         group: pid,
@@ -674,10 +687,10 @@ pub fn end(root: &Root) -> Ending {
         .map_or(Ending::Unknown, Ending::Under)
 }
 
-/// Ending a tree on Windows is done with a Job Object, which this crate does not have yet.
-#[cfg(not(unix))]
-pub fn end(_root: &Root) -> Ending {
-    Ending::Unknown
+/// On Windows, the root's job is ended, and whatever is found under it by who started it.
+#[cfg(windows)]
+pub fn end(root: &Root) -> Ending {
+    crate::windows::end(root)
 }
 
 #[cfg(test)]

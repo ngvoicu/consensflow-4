@@ -4,6 +4,8 @@
 
 pub mod identity;
 pub mod tree;
+#[cfg(windows)]
+mod windows;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
