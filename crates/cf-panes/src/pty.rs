@@ -170,7 +170,7 @@ impl PaneHandle {
 
         // The terminal is opened and its program started under cf-process's lock, like every
         // other process start.
-        let (pair, mut child) = cf_process::while_starting(|| {
+        let (pair, child) = cf_process::while_starting(|| {
             let pair = pty_system
                 .openpty(size)
                 .map_err(|e| PaneError::OpenPty(e.to_string()))?;
@@ -196,6 +196,9 @@ impl PaneHandle {
             .master
             .take_writer()
             .map_err(|e| PaneError::OpenPty(e.to_string()))?;
+        let master = Arc::new(Mutex::new(pair.master));
+        // How the end of the program is waited for, once the terminal has ended.
+        let program_ended = crate::ending::program_end(child, &master);
 
         let pane_id = Uuid::new_v4().to_string();
         let state = Arc::new(Mutex::new(SharedState {
@@ -282,10 +285,7 @@ impl PaneHandle {
                     }
                 }
 
-                let exit_code = child
-                    .wait()
-                    .ok()
-                    .map(|status| i32::try_from(status.exit_code()).unwrap_or(1));
+                let exit_code = program_ended();
                 if let Ok(mut guard) = reader_state.lock() {
                     guard.alive = false;
                     guard.exit_code = exit_code;
@@ -300,7 +300,7 @@ impl PaneHandle {
         Ok(Self {
             pane_id,
             state,
-            master: Arc::new(Mutex::new(pair.master)),
+            master,
             writer,
             killer: Arc::new(Mutex::new(Some(killer))),
             child: program,

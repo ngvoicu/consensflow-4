@@ -1,0 +1,32 @@
+#!/bin/sh
+# ConsensFlow 4 on Windows, run from this Mac: a Chief gives one task to one worker and
+# receives its result, on a Windows machine you reach by ssh, with no click from you.
+#
+#   scripts/demo-windows.sh                 the machine named zeewin2 in your ssh settings
+#   WINDOWS_HOST=<ssh host> scripts/demo-windows.sh
+#   LIMIT=<seconds> MODEL=<pi model> scripts/demo-windows.sh
+#
+# It builds cf-host.exe and cf4.exe here for 64-bit Windows (with mingw-w64), copies them and
+# scripts/demo-windows.ps1 into a folder of its own on that machine
+# (%LOCALAPPDATA%\Temp\cf4-win-demo), and runs the demo there. Both team members are Pi, on
+# the login Pi already has on that machine. The exit code is the demo's verdict.
+set -eu
+
+WINDOWS_HOST="${WINDOWS_HOST:-zeewin2}"
+MODEL="${MODEL:-openai/gpt-5.6-luna}"
+LIMIT="${LIMIT:-300}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET=x86_64-pc-windows-gnu
+
+echo "Building cf-host.exe and cf4.exe for Windows..."
+(cd "$ROOT" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+    cargo build -q --release --target "$TARGET" -p cf-host -p cf4)
+
+# The folder as that machine names it.
+DIR="$(ssh -o BatchMode=yes "$WINDOWS_HOST" '$d = Join-Path $env:LOCALAPPDATA "Temp\cf4-win-demo"; New-Item -ItemType Directory -Force "$d\bin" | Out-Null; $d.Replace("\", "/")' | tr -d '\r')"
+echo "Copying them to $WINDOWS_HOST:$DIR ..."
+scp -q "$ROOT/target/$TARGET/release/cf-host.exe" "$ROOT/target/$TARGET/release/cf4.exe" "$WINDOWS_HOST:$DIR/bin/"
+scp -q "$ROOT/scripts/demo-windows.ps1" "$WINDOWS_HOST:$DIR/demo-windows.ps1"
+
+echo "Running the demo there..."
+ssh -o BatchMode=yes "$WINDOWS_HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \"$DIR/demo-windows.ps1\" -Bin \"$DIR/bin\" -Model \"$MODEL\" -Limit $LIMIT"

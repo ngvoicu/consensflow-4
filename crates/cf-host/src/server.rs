@@ -10,12 +10,12 @@ use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::board::{BoardConfig, BoardRuntime};
 use crate::lease::DesktopLeaseManager;
 use crate::registry::PaneRegistry;
+use crate::wire::{Accepted, Listener};
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -207,7 +207,7 @@ impl HostServer {
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
-        let listener = UnixListener::bind(&self.socket_path).map_err(|source| ServerError::Bind {
+        let mut listener = Listener::bind(&self.socket_path).map_err(|source| ServerError::Bind {
             path: self.socket_path.clone(),
             source,
         })?;
@@ -257,13 +257,13 @@ impl HostServer {
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer)) => {
                             let panes = Arc::clone(&self.panes);
                             let leases = Arc::clone(&self.leases);
                             let shutdown = self.shutdown_tx.clone();
                             let board = board.clone();
                             tokio::spawn(async move {
-                                handle_client(stream, panes, leases, board, shutdown).await;
+                                handle_client(stream, peer, panes, leases, board, shutdown).await;
                             });
                         }
                         Err(_) => break,
@@ -401,21 +401,17 @@ async fn forward_pane(
 }
 
 async fn handle_client(
-    stream: UnixStream,
+    stream: Accepted,
+    // Who is on the other end, as the system says: an agent's commands are started under a
+    // pane's program, the person's are not.
+    peer: Option<u32>,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
 ) {
-    // Who is on the other end, as the system says: an agent's commands are started under a
-    // pane's program, the person's are not.
-    let peer = stream
-        .peer_cred()
-        .ok()
-        .and_then(|cred| cred.pid())
-        .and_then(|pid| u32::try_from(pid).ok());
     let mut from_a_pane: Option<bool> = None;
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(256);
 
     let writer_task = tokio::spawn(async move {

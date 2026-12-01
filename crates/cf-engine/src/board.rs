@@ -208,7 +208,7 @@ impl Board {
         // as a folder of the project it is written in, and the write went there.
         // A folder, and nothing else: a file names no project, nor does a link to one,
         // which leads into whatever project the file is in.
-        let leads_to = std::fs::canonicalize(asked)
+        let leads_to = cf_base::paths::canonical(asked)
             .ok()
             .filter(|leads_to| leads_to.is_dir());
         let Some(leads_to) = leads_to else {

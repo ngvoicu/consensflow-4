@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::server::WireFrame;
@@ -35,8 +34,8 @@ impl HostClient {
         socket_path: impl AsRef<Path>,
         client_name: impl Into<String>,
     ) -> Result<(Self, HostResponse), ClientError> {
-        let stream = UnixStream::connect(socket_path).await?;
-        let (read_half, mut write_half) = stream.into_split();
+        let stream = crate::wire::connect(socket_path.as_ref()).await?;
+        let (read_half, mut write_half) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(128);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -131,12 +130,14 @@ impl HostClient {
     }
 }
 
-#[cfg(test)]
+// Unix sockets and `/bin/sh` throughout.
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::{Duration, Instant};
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
+    use tokio::net::UnixStream;
 
     use super::*;
     use crate::server::HostServer;

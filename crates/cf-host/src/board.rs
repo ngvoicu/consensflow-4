@@ -306,18 +306,12 @@ fn refused(why: impl std::fmt::Display) -> BoardError {
 }
 
 fn find_program(env: &Env, name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        let path = PathBuf::from(name);
-        return path.is_file().then_some(path);
-    }
-    std::env::split_paths(env.os("PATH")?)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    cf_base::paths::program_on_path(env.os("PATH"), env.os("PATHEXT"), name)
 }
 
 /// A folder as the board names it: resolved, so that two spellings of one folder are one.
 fn resolved(dir: &str) -> String {
-    std::fs::canonicalize(dir)
+    cf_base::paths::canonical(dir)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| dir.to_owned())
 }
@@ -1692,11 +1686,7 @@ impl BoardRuntime {
 
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
-        let mut path = cf4_dir.as_os_str().to_owned();
-        if let Some(rest) = self.cfg.env.os("PATH") {
-            path.push(":");
-            path.push(rest);
-        }
+        let path = cf_base::paths::with_first(cf4_dir, self.cfg.env.os("PATH"));
         let role = member.role.word();
         let agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
@@ -1715,7 +1705,7 @@ impl BoardRuntime {
             ],
         };
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
-        let cwd = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
+        let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
         // Chief, a lead across its features), its task's for a worker. One that was kept under
         // this harness is taken up; with none, a new one is named. None is added when the
