@@ -95,7 +95,8 @@ if [ -n "${WINDOWS_HOST:-}" ]; then
 fi
 # ---------------------------------------------------------------------------------------------
 
-log() { echo "$*" >> "$OUT/steps.log"; }
+# printf, not echo: sh's echo takes the \c of a Windows path as "say no more".
+log() { printf '%s\n' "$*" >> "$OUT/steps.log"; }
 # A question about the board, in Python: b is the board; T(id), M(name) and F() (the Lead's
 # feature) find one thing on it; ready(name) is a member whose harness says it waits for input:
 # idle when it starts, done when a turn has ended.
@@ -123,8 +124,8 @@ finish() {
   echo "kept: $OUT"
   exit "$code"
 }
-pass() { echo "PASS  $*" | tee -a "$OUT/verdict.txt"; }
-fail() { echo "FAIL  $*" | tee -a "$OUT/verdict.txt"; finish 1; }
+pass() { printf 'PASS  %s\n' "$*" | tee -a "$OUT/verdict.txt"; }
+fail() { printf 'FAIL  %s\n' "$*" | tee -a "$OUT/verdict.txt"; finish 1; }
 FINISHED=
 # A step that stops the run without its own verdict (a command failing under set -e) still says so.
 on_exit() {
@@ -141,24 +142,40 @@ trap 'exit 130' INT TERM
 
 # A harness's own permission prompt, seen apart from the board's approvals: each member that waits
 # for the person in its terminal has its strip in For you (with the approvals' strip beside it
-# when one waits), and is answered there, "Yes" once. A question to trust a folder fails the run:
-# answered, it would be saved in the harness's own settings.
+# when one waits), and is answered there as a person would: its terminal shown, a worker's opened
+# for typing (it is read only until then), "1" ("Yes", this once), and closed for typing again.
+# Only a permission question is answered: a question to trust a folder fails the run (answered,
+# it would be saved), and a harness's other dialogs (news of a setting it changed) are closed with
+# Esc, choosing nothing. The same question back three times, answered, fails the run.
 PROMPTS=0
+LAST_PROMPT=
+SAME_PROMPT=0
 answer_prompts() {
   blocked=$(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and (m['status'] or {}).get('state')=='blocked'))")
   for name in $blocked; do
     msg=$(q "print((M('$name')['status'] or {}).get('msg') or '')")
     case "$msg" in *[Tt]rust*) fail "$name asks to trust a folder ($msg): not answered, it would be saved" ;; esac
+    if [ "$name: $msg" = "$LAST_PROMPT" ]; then SAME_PROMPT=$((SAME_PROMPT + 1)); else SAME_PROMPT=0; fi
+    LAST_PROMPT="$name: $msg"
+    [ "$SAME_PROMPT" -lt 3 ] || fail "$name asks the same again after it was answered three times: $msg"
     sleep 1
     strips=$(door "return { terminal: window.__t.text('.foryou .strip[data-kind=terminal] .strip-title'), approval: window.__t.text('.foryou .strip[data-kind=approval] .strip-title'), approvalsOn: true }")
     case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) ;; *) fail "$name waits in its terminal ($msg), and For you has no strip for it: $strips" ;; esac
     PROMPTS=$((PROMPTS + 1))
     cf screen "$name" > "$OUT/prompt-$PROMPTS-$name.txt" 2>&1 || true
-    log "harness permission prompt $PROMPTS, $name: $msg; For you: $strips"
+    log "harness prompt $PROMPTS, $name: $msg; For you: $strips"
     door "window.__t.btnWhere('Show terminal', '.foryou .strip[data-kind=terminal]', '@$name'); return 1" > /dev/null || fail "no Show terminal for $name"
     sleep 1
-    door "return window.__t.type('$name', '1')" > /dev/null || fail "$name's terminal could not be typed in"
-    log "answered it in $name's terminal: 1 (Yes, this once)"
+    opened=$(door "const card = document.querySelector('article[data-member=\"$name\"]'); const sw = card && [...card.querySelectorAll('button[role=switch]')].find((b) => b.textContent.trim() === 'Read only'); if (sw) { window.__t.btnWhere('Read only', 'article[data-member=\"$name\"]', '@$name'); return 'opened'; } return 'open'")
+    case "$msg" in
+      approve*) key=1; what="1 (Yes, this once)" ;;
+      *) key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
+    esac
+    door "return window.__t.type('$name', $(printf '%s' "$key" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'))" > /dev/null || fail "$name's terminal could not be typed in"
+    log "answered it in $name's terminal: $what"
+    if [ "$opened" = '"opened"' ]; then
+      door "window.__t.btnWhere('Typing: on', 'article[data-member=\"$name\"]', '@$name'); return 1" > /dev/null || true
+    fi
     sleep 3
   done
 }
@@ -226,7 +243,7 @@ make_project
 case "$HARNESS" in
   codex) ARGS=$(printf '%s\n%s' "-c" "projects={\"$PROJECT\"={trust_level=\"trusted\"}}") ;;
   claude) ARGS=$(printf '%s\n%s' "--permission-mode" "default") ;;
-  *) ARGS= ;;
+  *) ARGS=${HARNESS_ARGS:-} ;;
 esac
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
 
@@ -370,7 +387,7 @@ grep -q -w 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/l
 pass "12 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
 
 if [ "$PROMPTS" -gt 0 ]; then
-  pass "13 $PROMPTS harness permission prompt(s), each with its own strip in For you beside the board's approvals, answered in the terminal (steps.log)"
+  pass "13 $PROMPTS harness prompt(s), each with its own strip in For you beside the board's approvals, answered in the terminal (steps.log)"
 fi
 cf messages --all > "$OUT/messages.txt"
 finish 0

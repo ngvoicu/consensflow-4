@@ -386,6 +386,7 @@ version = "4.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cf-base",
  "cf-process",
  "cf-proto",
  "portable-pty",

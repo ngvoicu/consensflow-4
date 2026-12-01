@@ -1,0 +1,122 @@
+# The Windows layer of scripts/app-run.sh, sourced by it when WINDOWS_HOST names a Windows
+# machine in your ssh settings: the same run, in the ConsensFlow 4 window on that machine, driven
+# from this Mac.
+#
+#   WINDOWS_HOST=zeewin2 scripts/app-run.sh pi
+#
+# It builds cf-desktop.exe (with the test door), cf-host.exe and cf4.exe here for 64-bit Windows
+# with mingw-w64, and copies them, WebView2Loader.dll, Microsoft's console host
+# (scripts/windows-conpty.sh) and scripts/windows-app/*.ps1 into
+# %LOCALAPPDATA%\Temp\cf4-win-app\bin there. Each run has a folder of its own beside it, with
+# the window's home and the project.
+#
+# How the window is reached: ssh lands in the machine's session 0, where WebView2 cannot make the
+# window's view ("Invalid window handle", HRESULT 0x80070578): the window needs the desktop. Once,
+# on the Windows desktop, in PowerShell, start the agent that opens windows there when asked
+# (scripts/windows-app/desktop-agent.ps1; it is copied there by the first run, which stops and
+# says so when no agent is running):
+#
+#   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Temp\cf4-win-app\bin\desktop-agent.ps1"
+#
+# Each window is asked of it by a file (scripts/windows-app/ask-open.ps1), and every press goes
+# through the window's door, a named pipe (scripts/windows-app/door.ps1), from this Mac over ssh.
+# Nothing is set on the machine beyond that folder: no scheduled task, no setting.
+#
+# The harnesses' settings files there: names and times only, before and after the run
+# (settings-before.txt, settings-after.txt in the run's out folder).
+
+WIN=$WINDOWS_HOST
+WTARGET=x86_64-pc-windows-gnu
+# A PowerShell command on the Windows machine; its output with Windows' line ends taken out.
+win() { ssh -o BatchMode=yes "$WIN" "$1" | tr -d '\r'; }
+
+WBASE=$(win '(Join-Path $env:LOCALAPPDATA "Temp\cf4-win-app")')
+[ -n "$WBASE" ] || { echo "$WIN does not answer over ssh" >&2; exit 2; }
+WBIN=$WBASE\\bin
+WRUN=$WBASE\\$(basename "$RUN")
+PIPE=cf4-door-$(basename "$RUN" | tr -dc 'a-zA-Z0-9')
+# printf, not echo: echo takes the \c of a Windows path as "say no more".
+printf 'on %s: %s\n' "$WIN" "$WRUN"
+
+case "$HARNESS" in
+  # As scripts/e2e-windows.ps1 runs Pi.
+  pi) HARNESS_ARGS=$(printf '%s\n%s' --thinking low) ;;
+esac
+
+build_all() {
+  (cd "$ROOT" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc cargo build -q --release --target "$WTARGET" -p cf-host -p cf4)
+  (cd "$ROOT/apps/ui" && pnpm build > /dev/null 2>&1)
+  (cd "$ROOT/apps/desktop" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc CARGO_TARGET_DIR=target/test-door \
+    cargo build -q --release --target "$WTARGET" --features pages-inside,test-door)
+}
+
+# The harnesses' settings files on the machine: names and times only.
+settings_times() {
+  win '$h = $env:USERPROFILE; @("$h\.pi\agent\settings.json", "$h\.pi\agent\models.json", "$h\.codex\config.toml", "$h\.claude.json", "$h\.claude\settings.json") | ForEach-Object { if (Test-Path -LiteralPath $_) { "{0}  {1:yyyy-MM-dd HH:mm:ss.fff}" -f $_.Replace($h, "~"), (Get-Item -LiteralPath $_).LastWriteTime } else { "{0}  (none)" -f $_.Replace($h, "~") } }'
+}
+
+# The programs copied over, the run's folder made, and the project in it.
+make_project() {
+  win "New-Item -ItemType Directory -Force '$WBIN', '$WRUN\\home', '$WRUN\\project' | Out-Null"
+  wbin=$(printf '%s' "$WBIN" | tr '\\' '/')
+  scp -q "$ROOT/target/$WTARGET/release/cf-host.exe" "$ROOT/target/$WTARGET/release/cf4.exe" \
+    "$ROOT/apps/desktop/target/test-door/$WTARGET/release/cf-desktop.exe" \
+    "$ROOT/apps/desktop/target/test-door/$WTARGET/release/WebView2Loader.dll" \
+    "$ROOT/scripts/windows-app/door.ps1" "$ROOT/scripts/windows-app/ask-open.ps1" "$ROOT/scripts/windows-app/desktop-agent.ps1" "$WIN:$wbin/"
+  . "$ROOT/scripts/windows-conpty.sh"
+  put_conpty "$WIN" "$wbin" > /dev/null
+  PROJECT=$WRUN\\project
+  win "Set-Content -NoNewline -Path '$PROJECT\\README.md' -Value 'demo'"
+  settings_times > "$OUT/settings-before.txt"
+  win "(Get-Process -Id \$PID).SessionId" | sed 's/^/ssh session: /' >> "$OUT/where.txt"
+}
+remove_project() {
+  # The run's folder is kept there; the settings' times are taken once.
+  [ -f "$OUT/settings-after.txt" ] || settings_times > "$OUT/settings-after.txt" 2> /dev/null || true
+}
+
+door() {
+  line64=$(python3 -c 'import base64, json, sys; print(base64.b64encode(json.dumps({"js": sys.argv[1]}).encode()).decode())' "$1")
+  ssh -o BatchMode=yes "$WIN" "powershell -NoProfile -ExecutionPolicy Bypass -File '$WBIN\\door.ps1' -Pipe $PIPE -Line64 $line64" \
+    | tr -d '\r' | python3 -c 'import json, sys
+text = sys.stdin.read().strip()
+said = json.loads(text) if text else {"ok": False, "value": "no answer from the door"}
+print(said["value"] if said.get("ok") else "FAILED: " + said.get("value", ""))
+sys.exit(0 if said.get("ok") else 1)'
+}
+
+# cf4 there, on the run's home, in the project. Each argument goes over in single quotes.
+cf() {
+  args=""
+  for a in "$@"; do args="$args '$(printf '%s' "$a" | sed "s/'/''/g")'"; done
+  win "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \$env:CF4_SOCKET = '$WRUN\\home\\host.sock'; & '$WBIN\\cf4.exe' --project '$PROJECT'$args; exit \$LASTEXITCODE"
+}
+
+DESKTOP_AGENT='powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Temp\cf4-win-app\bin\desktop-agent.ps1"'
+# The window, opened on the desktop by the agent there, with its door up.
+open_window() {
+  said=$(win "powershell -NoProfile -ExecutionPolicy Bypass -File '$WBIN\\ask-open.ps1' -HomeDir '$WRUN\\home' -Pipe $PIPE")
+  case "$said" in
+    "no agent"*) fail "no desktop agent runs on $WIN: once, on its desktop, in PowerShell: $DESKTOP_AGENT" ;;
+  esac
+  APP=$(printf '%s\n' "$said" | sed -n 's/^pid //p')
+  log "window opened on the desktop: $(printf '%s' "$said" | tr '\n' ' ')"
+  printf '%s\n' "$said" | sed -n 's/^session /window session: /p' >> "$OUT/where.txt"
+  [ -n "$APP" ] || fail "the window opened no door: $said"
+}
+quit_window() {
+  if [ -n "$APP" ]; then
+    win "Stop-Process -Id $APP -Force -ErrorAction SilentlyContinue; foreach (\$i in 1..30) { if (-not (Get-Process -Id $APP -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 300 }" > /dev/null || true
+  fi
+  APP=
+}
+stop_host() {
+  win "\$env:CONSENSFLOW4_HOME = '$WRUN\\home'; & '$WBIN\\cf4.exe' host stop" > /dev/null 2>&1 || true
+}
+put_file() {
+  b64=$(printf "$2" | base64)
+  win "[IO.File]::WriteAllBytes('$PROJECT\\$1', [Convert]::FromBase64String('$b64'))"
+}
+get_file() {
+  win "[Convert]::ToBase64String([IO.File]::ReadAllBytes('$PROJECT\\$1'))" | tr -d '\n' | base64 -d
+}
