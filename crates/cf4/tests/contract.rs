@@ -2249,12 +2249,19 @@ fn live_chief_judges_in(
     let began = Instant::now();
     let deadline = began + Duration::from_secs(300);
     while scene.task_state("T-1") != Some(TaskState::Finished) {
-        assert!(
-            Instant::now() < deadline,
-            "{id}: the Chief did not accept T-1\n{}\n{:?}",
-            scene.cf4(&["board"]),
-            scene.cf4_raw(&["screen", "chief"])
-        );
+        if Instant::now() >= deadline {
+            // What the stand-in worker took and did, turn by turn, beside the board and both screens.
+            let kept = |what: &str| std::fs::read_to_string(scene.root.join(format!("w1.steps.{what}"))).unwrap_or_default();
+            panic!(
+                "{id}: the Chief did not accept T-1\n{}\n{:?}\nw1: {:?}\nw1 typed lines: {}\nw1 turns: {} ({})",
+                scene.cf4(&["board"]),
+                scene.cf4_raw(&["screen", "chief"]),
+                scene.cf4_raw(&["screen", "w1"]),
+                kept("lines"),
+                kept("turn"),
+                kept("how")
+            );
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
     // Accepted as the file now is: the right one, by the demo verdict's own rule (its bytes,
