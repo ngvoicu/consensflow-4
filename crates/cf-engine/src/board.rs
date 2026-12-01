@@ -1650,13 +1650,12 @@ impl Board {
     }
 
     /// A lead's open features it is to be asked of as its turn ends: with nothing to read,
-    /// no task it gave still out, and no question of its own unanswered (about any of its
-    /// features), each open feature it
+    /// no task it gave still out, and no question of its own unanswered about any feature
+    /// still open, each open feature it
     /// was not asked of yet (in this round of it).
     fn to_ask_whether_finished(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
         if !self.ledger.unread_for_member(lead.id)?.is_empty()
             || !self.ledger.open_tasks_given_by(lead.id)?.is_empty()
-            || !self.ledger.unanswered_questions_from(lead.id)?.is_empty()
         {
             return Ok(Vec::new());
         }
@@ -1666,6 +1665,15 @@ impl Board {
         }
         let mut open: Vec<Task> = in_hand.into_iter().collect();
         open.extend(self.ledger.reopened_of(lead.id)?);
+        // A question pending about any feature still open: nothing is asked. One about a
+        // feature finished since, or about none, holds nothing back.
+        let pending = self.ledger.unanswered_questions_from(lead.id)?;
+        if pending
+            .iter()
+            .any(|question| question.task_id.is_some_and(|id| open.iter().any(|task| task.id == id)))
+        {
+            return Ok(Vec::new());
+        }
         open.retain(|task| !task.nudged);
         open.sort_by_key(|task| task.id);
         Ok(open)
@@ -2191,6 +2199,25 @@ mod tests {
         l.board.ask(&l.lead, Some(a.id), "Line end?").unwrap();
         assert!(!l.board.turn_end_counts(lead).unwrap());
         assert!(!l.board.turn_ended(lead).unwrap());
+    }
+
+    #[test]
+    fn a_question_about_a_feature_finished_since_does_not_silence_the_lead_for_its_next() {
+        let l = leads(true);
+        let lead = member_of(&l.lead).id;
+        let a = l.feature_built_by("A", &l.w1);
+        l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+        l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        l.board.ask(&l.lead, Some(a.id), "Line end too?").unwrap();
+        // The Chief says it rather than answering the question, and the lead finishes A.
+        l.board.say(l.chief(), &l.project, "lead1", "Yes, no line end.").unwrap();
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        l.board.task_finish(&l.lead, Some(a.id), "hello.txt holds hi").unwrap();
+        // B, quiet with nothing out: the question about A, finished, holds nothing back.
+        l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+        assert!(l.board.turn_end_counts(lead).unwrap());
+        assert!(l.board.turn_ended(lead).unwrap());
     }
 
     #[test]

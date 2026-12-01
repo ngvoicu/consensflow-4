@@ -542,5 +542,20 @@ mod tests {
                 BoardCall::TaskFinish { task_id: None, result: "x".to_owned() }
             ]
         );
+        // A lead's question names the feature it is about, and its finish names the feature.
+        let mut called = Vec::new();
+        let ask = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask","arguments":{"question":"Line end?","task_id":"T-1"}}});
+        let finish = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"fixed","task_id":"T-1"}}});
+        talk_as(MemberRole::Lead, &[ask, finish], &mut |call| {
+            called.push(call);
+            Ok("done".to_owned())
+        });
+        assert_eq!(
+            called,
+            vec![
+                BoardCall::Ask { question: "Line end?".to_owned(), task_id: Some("T-1".to_owned()) },
+                BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "fixed".to_owned() }
+            ]
+        );
     }
 }
