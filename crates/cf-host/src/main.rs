@@ -15,6 +15,11 @@ fn refuse(why: impl std::fmt::Display) -> ExitCode {
 async fn main() -> ExitCode {
     // The one read of the environment; everything below is handed what it needs.
     let env = Env::from_process();
+    // On Windows, which ConPTY its terminals use: Windows' own drops the answer to the status
+    // question of Claude Code, Muse Code and agy (`cf_panes::conpty`).
+    if let Some(line) = cf_panes::conpty::said() {
+        let _ = writeln!(std::io::stderr(), "cf-host: {line}");
+    }
 
     let mut args = std::env::args().skip(1);
     let mut socket_path: Option<PathBuf> = None;

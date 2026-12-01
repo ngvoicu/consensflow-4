@@ -23,5 +23,10 @@ cf-base.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# For the program a Windows test starts in a pane: its console's modes, as a program that reads
+# raw keys sets them.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [lints]
 workspace = true

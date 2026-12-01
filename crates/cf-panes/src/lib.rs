@@ -1,3 +1,4 @@
+pub mod conpty;
 mod ending;
 pub mod modes;
 pub mod pty;
