@@ -925,23 +925,29 @@ impl Board {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
             };
-            let to = self.ledger.member_by_name(project.id, member)?;
+            // To the member it was first given to or has now: a task moved since to another
+            // worker is the same task. The same words given to another worker on purpose are
+            // another task.
+            let to = self.ledger.member_by_name(project.id, member)?.map(|to| to.id);
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
                     && task.brief == brief.trim()
                     && task.given_by == giver
-                    && to.as_ref().is_some_and(|to| task.assignee == Some(to.id))
+                    && to.is_some()
+                    && (task.assignee == to || task.first_given_to == to)
                     && !matches!(task.state, TaskState::Backlog | TaskState::Finished | TaskState::Checked)
             });
             if let Some(same) = same {
+                let holder = self.party_name(Party::Member(same.assignee.unwrap_or_default()))?;
                 let state = match same.state {
-                    TaskState::Lined => "it waits in line",
-                    TaskState::Queued => "it has not read it yet",
-                    TaskState::Done => "it reported it done",
-                    _ => "it holds it",
+                    TaskState::Lined => format!("it waits in line for {holder}"),
+                    TaskState::Queued => format!("{holder} has not read it yet"),
+                    TaskState::Done => format!("{holder} reported it done"),
+                    _ => format!("{holder} holds it"),
                 };
+                let moved = if holder == member { String::new() } else { format!(", given to {holder} since") };
                 return refused(format!(
-                    "{member} already has {} from you, with this title and brief ({state}). Nothing new was made",
+                    "{} is this task, from you, with this title and brief{moved} ({state}). Nothing new was made",
                     task_label(same.id)
                 ));
             }
@@ -1096,6 +1102,14 @@ impl Board {
                 ));
             }
         }
+        // Moved to the line it is in already (the move made again): it keeps its place.
+        if task.state == TaskState::Lined && task.assignee == Some(member.id) {
+            return refused(format!(
+                "{} is already in line for {}; it keeps its place",
+                task_label(task.id),
+                member.name
+            ));
+        }
         Ok((task, member))
     }
 
@@ -1111,7 +1125,8 @@ impl Board {
         // Busy: it waits in line for the worker, and goes to it when the worker is free.
         let busy = self.ledger.open_task_of(member.id)?.is_some_and(|open| open.id != task.id);
         if busy {
-            self.ledger.task_set_state(task.id, TaskState::Lined, now)?;
+            // At the end of its line: the line keeps the order tasks went into it.
+            self.ledger.task_line_up(task.id, now)?;
             return self.reread(task.id);
         }
         self.given_now(task, member, caller.party())
@@ -2235,7 +2250,7 @@ mod tests {
         let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1") else {
             panic!("the same task twice")
         };
-        assert!(why.contains("w1 already has T-5 from you") && why.contains("waits in line"), "{why}");
+        assert!(why.contains("T-5 is this task, from you") && why.contains("waits in line for w1"), "{why}");
         assert_eq!(second.assignee, Some(member_of(&w1).id));
         assert_eq!(board.ledger().unread_for_member(member_of(&w1).id).unwrap().len(), 1);
         assert_eq!(board.ledger().open_task_of(member_of(&w1).id).unwrap().map(|t| t.id), Some(first.id));
@@ -2261,6 +2276,86 @@ mod tests {
         assert_eq!(board.ledger().unread_for_member(member_of(&w2).id).unwrap().len(), 1);
         // A feature given to a lead that holds one is still refused: a lead holds one at a time.
         assert!(board.task_new_given(&you, &project, "Another", "", "lead1").is_err());
+    }
+
+    /// A project with two leads and three workers, each lead with a feature open.
+    fn two_leads_three_workers() -> (Board, Project, [Caller; 5]) {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let project = board.project_add(&you, "/work/q", None).unwrap();
+        for (name, role) in [("lead1", MemberRole::Lead), ("lead2", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker), ("w3", MemberRole::Worker)] {
+            board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        }
+        let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+        let callers = [who("lead1"), who("lead2"), who("w1"), who("w2"), who("w3")];
+        board.feature_open(&callers[0], &project, "One", "").unwrap();
+        board.feature_open(&callers[1], &project, "Two", "").unwrap();
+        (board, project, callers)
+    }
+
+    #[test]
+    fn a_workers_line_keeps_the_order_tasks_went_into_it_not_the_order_they_were_written() {
+        let (board, project, [l1, l2, w1, w2, _w3]) = two_leads_three_workers();
+        let busy = board.task_new_given(&l1, &project, "In hand", "", "w1").unwrap();
+        board.task_new_given(&l2, &project, "w2's", "", "w2").unwrap();
+        // Written first, given later: it goes into w1's line after the one given before it.
+        let written_first = board.task_new(&l1, &project, "Written first", "").unwrap();
+        let went_in_first = board.task_new_given(&l2, &project, "Went in first", "", "w1").unwrap();
+        let (task, member) = board.may_assign(&l1, &project, written_first.id, "w1").unwrap();
+        board.assigned(&l1, &task, &member).unwrap();
+        // One moved from w2's line into w1's goes to the back of w1's, whenever it was written.
+        let moved = board.task_new_given(&l2, &project, "Moved", "", "w2").unwrap();
+        assert_eq!(moved.state, TaskState::Lined);
+        let (task, member) = board.may_assign(&l2, &project, moved.id, "w1").unwrap();
+        board.assigned(&l2, &task, &member).unwrap();
+
+        let mut order = Vec::new();
+        let mut holds = busy.id;
+        for _ in 0..3 {
+            board.inbox(&w1, &project).unwrap();
+            board.task_finish(&w1, Some(holds), "done").unwrap();
+            let owner = if board.reread(holds).unwrap().given_by == Some(member_of(&l1).id) { &l1 } else { &l2 };
+            board.accepted(board.may_accept(owner, &project, holds).unwrap().id).unwrap();
+            holds = board.ledger().open_task_of(member_of(&w1).id).unwrap().unwrap().id;
+            order.push(holds);
+        }
+        assert_eq!(order, [went_in_first.id, written_first.id, moved.id]);
+        let _ = w2;
+    }
+
+    #[test]
+    fn a_task_given_again_after_it_was_moved_to_another_worker_is_the_same_task_and_keeps_its_place() {
+        let (board, project, [l1, _l2, _w1, _w2, _w3]) = two_leads_three_workers();
+        board.task_new_given(&l1, &project, "Keeps w1 busy", "", "w1").unwrap();
+        board.task_new_given(&l1, &project, "Keeps w2 busy", "", "w2").unwrap();
+        // Given to w1 (busy: in line), then moved by its lead to w3, which is free.
+        let original = board.task_new_given(&l1, &project, "Say hi", "Write hi.", "w1").unwrap();
+        assert_eq!(original.state, TaskState::Lined);
+        let (task, member) = board.may_assign(&l1, &project, original.id, "w3").unwrap();
+        board.assigned(&l1, &task, &member).unwrap();
+        let before = board.ledger().tasks(project.id).unwrap();
+        // The first call made again (its answer lost): the same task, now with w3. Nothing new.
+        let Err(BoardError::Refused(why)) = board.task_new_given(&l1, &project, "Say hi", "Write hi.", "w1") else {
+            panic!("the same task made again")
+        };
+        assert!(why.contains(&task_label(original.id)) && why.contains("w3"), "{why}");
+        assert_eq!(board.ledger().tasks(project.id).unwrap(), before);
+        // The same words to a worker it was never given to are given on purpose: another task.
+        let on_purpose = board.task_new_given(&l1, &project, "Say hi", "Write hi.", "w2").unwrap();
+        assert_ne!(on_purpose.id, original.id);
+
+        // Moved to a worker that is busy, and the move made again: it keeps its place in line.
+        let other = board.task_new_given(&l1, &project, "Say bye", "Write bye.", "w2").unwrap();
+        let ahead = board.task_new_given(&l1, &project, "Say yes", "Write yes.", "w1").unwrap();
+        let (task, member) = board.may_assign(&l1, &project, other.id, "w1").unwrap();
+        board.assigned(&l1, &task, &member).unwrap();
+        let line_before = board.ledger().tasks(project.id).unwrap();
+        let Err(BoardError::Refused(why)) = board.may_assign(&l1, &project, other.id, "w1") else {
+            panic!("the same move made again")
+        };
+        assert!(why.contains("already in line for w1"), "{why}");
+        assert_eq!(board.ledger().tasks(project.id).unwrap(), line_before);
+        assert_eq!(board.ledger().next_in_line(member_of(&_w1).id).unwrap().map(|t| t.id), Some(ahead.id));
     }
 
     #[test]

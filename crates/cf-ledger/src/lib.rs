@@ -10,10 +10,18 @@ use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
-/// The store's layout as this code reads and writes it. One layout, made whole when the
-/// store is new: no store of ConsensFlow 4 was kept before this one, so there is nothing to
-/// bring up, and a store of an earlier layout of this alpha is refused (it is a scratch one).
-const SCHEMA_VERSION: i64 = 21;
+/// The store's layout as this code reads and writes it, made whole when the store is new.
+const SCHEMA_VERSION: i64 = 22;
+
+/// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
+/// board layout before asking me to put a real project on it"). A store of it or of a later
+/// one is copied aside and brought up to [`SCHEMA_VERSION`] by [`UPGRADES`], in one change; one
+/// of an earlier layout of this alpha is refused. Each kept layout is in `layouts/`, as it
+/// was made new, never changed: a test brings each up and compares it with a new store.
+const KEPT_FROM: i64 = 21;
+
+/// What brings a store from one layout to the next: the first from [`KEPT_FROM`].
+const UPGRADES: &[&str] = &[include_str!("../upgrades/22.sql")];
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -49,6 +57,8 @@ CREATE TABLE members (
 -- member that gave it (a coordinator), or 0 for the person: whoever gave it hears what
 -- comes of it and decides on it. checked: what the Chief (or the person) recorded it
 -- verified itself of a lead's finished feature; checked_by: who, 0 for the person.
+-- lined_seq: when it went into its worker's line, as a count over the store: the order of the
+-- line. first_given_to: the member it was first given to (0 for none), whoever has it now.
 CREATE TABLE tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -64,7 +74,9 @@ CREATE TABLE tasks (
     said          TEXT,
     given_by      INTEGER NOT NULL DEFAULT 0,
     checked       TEXT,
-    checked_by    INTEGER NOT NULL DEFAULT 0
+    checked_by    INTEGER NOT NULL DEFAULT 0,
+    lined_seq     INTEGER NOT NULL DEFAULT 0,
+    first_given_to INTEGER NOT NULL DEFAULT 0
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -253,6 +265,8 @@ pub struct Task {
     pub changed_at_ms: u64,
     /// What was recorded as verified of a lead's finished feature, while it is checked.
     pub check: Option<Check>,
+    /// The member it was first given to, whoever has it now.
+    pub first_given_to: Option<i64>,
 }
 
 /// A check of a lead's feature: what was verified, by whom.
@@ -424,7 +438,7 @@ const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
-     checked, checked_by";
+     checked, checked_by, first_given_to";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached";
 
@@ -475,6 +489,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let changed: i64 = row.get(11)?;
     let checked: Option<String> = row.get(12)?;
     let checked_by: i64 = row.get(13)?;
+    let first_given_to: i64 = row.get(14)?;
     Ok(state_from(&state).map(|state| Task {
         id,
         project_id,
@@ -492,6 +507,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
             what,
             by: if checked_by == THE_PERSON { Party::Person } else { Party::Member(checked_by) },
         }),
+        first_given_to: (first_given_to != 0).then_some(first_given_to),
     }))
 }
 
@@ -534,6 +550,17 @@ impl Ledger {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // A store of a kept layout is copied aside, as it is, before it is brought up: kept
+        // beside it as `<file>.layout-<n>`, and never written over.
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if (KEPT_FROM..SCHEMA_VERSION).contains(&found) {
+            let mut kept = path.as_os_str().to_owned();
+            kept.push(format!(".layout-{found}"));
+            let kept = std::path::PathBuf::from(kept);
+            if !kept.exists() {
+                conn.execute("VACUUM INTO ?1", [kept.to_string_lossy()])?;
+            }
+        }
         Self::prepared(conn)
     }
 
@@ -552,6 +579,18 @@ impl Ledger {
                 ))?;
             }
             SCHEMA_VERSION => {}
+            kept if (KEPT_FROM..SCHEMA_VERSION).contains(&kept) => {
+                // Brought up a layout at a time, all of it in one change.
+                let steps: Vec<&str> = UPGRADES
+                    .iter()
+                    .skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX))
+                    .copied()
+                    .collect();
+                conn.execute_batch(&format!(
+                    "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                    steps.join("\n")
+                ))?;
+            }
             newer if newer > SCHEMA_VERSION => {
                 return Err(LedgerError::Newer {
                     found: newer,
@@ -826,6 +865,7 @@ impl Ledger {
             given_by: None,
             changed_at_ms: now_ms,
             check: None,
+            first_given_to: None,
         })
     }
 
@@ -869,10 +909,22 @@ impl Ledger {
         )
     }
 
-    /// The first task in line for a worker: the oldest given to it while it was busy.
+    /// Puts a task at the end of its worker's line: in line, after every task that went into
+    /// a line before it.
+    pub fn task_line_up(&self, id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET state = 'lined', updated_at_ms = ?2,
+                 lined_seq = (SELECT COALESCE(MAX(lined_seq), 0) + 1 FROM tasks)
+             WHERE id = ?1",
+            params![id, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// The first task in line for a worker: the one that went into its line first.
     pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
-            &format!("SELECT {TASK_COLS} FROM tasks WHERE assignee = ?1 AND state = 'lined' ORDER BY id LIMIT 1"),
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE assignee = ?1 AND state = 'lined' ORDER BY lined_seq, id LIMIT 1"),
             [member_id],
             task_row,
         )
@@ -930,6 +982,7 @@ impl Ledger {
         Ok(())
     }
 
+    /// Gives a task to a member; the first member it is given to is kept as that.
     pub fn task_set_assignee(
         &self,
         id: i64,
@@ -937,7 +990,9 @@ impl Ledger {
         now_ms: u64,
     ) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE tasks SET assignee = ?2, updated_at_ms = ?3 WHERE id = ?1",
+            "UPDATE tasks SET assignee = ?2, updated_at_ms = ?3,
+                 first_given_to = CASE WHEN first_given_to = 0 THEN COALESCE(?2, 0) ELSE first_given_to END
+             WHERE id = ?1",
             params![id, member_id, ms(now_ms)],
         )?;
         Ok(())
@@ -1558,6 +1613,102 @@ mod tests {
         let refused = Ledger::open(&path).err().expect("an earlier layout was opened");
         assert!(matches!(refused, LedgerError::Older { found: 17, known: SCHEMA_VERSION }));
         assert!(refused.to_string().contains("move it away and a new one is made"), "{refused}");
+    }
+
+    /// A store made new at a kept layout, with a project, a member and two tasks waiting in
+    /// line for it (the later-written one first in line), as that layout wrote them.
+    fn a_store_of_layout(path: &std::path::Path, version: i64) {
+        let layout = std::fs::read_to_string(format!("{}/layouts/{version}.sql", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(&format!("BEGIN; {layout} PRAGMA user_version = {version}; COMMIT;")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'kept', 'Kept', '/work/kept', 1);
+             INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms) VALUES (1, 1, 'w1', 'worker', 'pi', '[]', 'p-1', 1);
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms) VALUES
+               (1, 1, 'In hand', '', 'working', 1, 1, 1),
+               (2, 1, 'Written first', '', 'lined', 1, 2, 2),
+               (3, 1, 'Written second', '', 'lined', 1, 3, 3);
+             INSERT INTO messages (project_id, to_member, task_id, kind, body, created_at_ms) VALUES (1, 1, 1, 'task', 'T-1: In hand', 1);",
+        )
+        .unwrap();
+    }
+
+    /// The tables, their columns and the indexes of a store, as SQLite describes them.
+    fn layout_of(conn: &Connection) -> Vec<String> {
+        let mut said = Vec::new();
+        let names: Vec<(String, String)> = conn
+            .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (kind, name) in names {
+            if kind == "table" {
+                let columns: Vec<String> = conn
+                    .prepare(&format!("PRAGMA table_info({name})"))
+                    .unwrap()
+                    .query_map([], |row| {
+                        Ok(format!(
+                            "{}:{}:{}:{:?}:{}",
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, i64>(5)?
+                        ))
+                    })
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                said.push(format!("table {name} {}", columns.join(" ")));
+            } else {
+                let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |row| row.get(0)).unwrap();
+                said.push(format!("{kind} {name} {}", sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")));
+            }
+        }
+        said
+    }
+
+    #[test]
+    fn a_store_of_a_kept_layout_is_brought_up_whole_and_a_copy_of_it_is_kept_beside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        a_store_of_layout(&path, 21);
+        let store = Ledger::open(&path).unwrap();
+        // What it held is there, read as this layout reads it.
+        assert_eq!(store.projects().unwrap().len(), 1);
+        assert_eq!(store.members(1).unwrap()[0].name, "w1");
+        assert_eq!(store.open_task_of(1).unwrap().map(|t| t.id), Some(1));
+        assert_eq!(store.unread_for_member(1).unwrap().len(), 1);
+        // Tasks that were in line keep the order they had: the store then knew only the
+        // order they were written in.
+        assert_eq!(store.next_in_line(1).unwrap().map(|t| t.id), Some(2));
+        drop(store);
+        // A copy of the store as it was, beside it, untouched.
+        let kept = tmp.path().join("board.sqlite3.layout-21");
+        let old = Connection::open(&kept).unwrap();
+        assert_eq!(old.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 21);
+        assert_eq!(old.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+        // Opened again, it is the current layout, and nothing is brought up or copied twice.
+        let again = Connection::open(&path).unwrap();
+        assert_eq!(again.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+        drop(again);
+        drop(Ledger::open(&path).unwrap());
+    }
+
+    #[test]
+    fn every_kept_layout_brought_up_is_the_layout_a_new_store_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = Ledger::in_memory().unwrap();
+        let want = layout_of(&fresh.conn().unwrap());
+        assert_eq!(UPGRADES.len(), usize::try_from(SCHEMA_VERSION - KEPT_FROM).unwrap(), "one upgrade a layout since the first kept");
+        for version in KEPT_FROM..SCHEMA_VERSION {
+            let path = tmp.path().join(format!("board-{version}.sqlite3"));
+            a_store_of_layout(&path, version);
+            let store = Ledger::open(&path).unwrap();
+            assert_eq!(layout_of(&store.conn().unwrap()), want, "layout {version} brought up");
+        }
     }
 
     #[test]

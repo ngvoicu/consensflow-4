@@ -1395,7 +1395,7 @@ fn a_task_given_whose_answer_was_lost_is_not_made_twice_by_its_retry() {
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
 
     let (ok, _, why) = scene.cf4_raw(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
-    assert!(!ok && why.contains("w1 already has T-1 from you"), "{why}");
+    assert!(!ok && why.contains("T-1 is this task, from you"), "{why}");
     let board = scene.board();
     assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
     assert_eq!((board.tasks[0].id.as_str(), board.tasks[0].assignee.as_deref()), ("T-1", Some("w1")));
