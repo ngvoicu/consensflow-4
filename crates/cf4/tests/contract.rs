@@ -7110,6 +7110,45 @@ fn work_given_by_role_and_tier_goes_to_a_free_member_of_them_or_waits_in_their_l
     assert!(scene.cf4_raw(&["team", "tier", "w1", "hard"]).2.contains("a work tier is critical, complex, standard or light"));
 }
 
+/// `cf4 relay`, as ssh runs it on the host's computer: what comes on its input reaches the host
+/// as it comes, and the host's answer comes out on its output while its input is still open; it
+/// ends when its input ends.
+#[test]
+fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
+    use std::io::{BufRead as _, BufReader};
+    let scene = Scene::new(Door::TypedLine);
+    let socket = scene.host.socket.to_string_lossy().into_owned();
+    let mut relay = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        .args(["--socket", socket.as_str(), "relay"])
+        .spawn_piped()
+        .unwrap();
+    let mut to_relay = relay.stdin.take().unwrap();
+    let from_relay = relay.stdout.take().unwrap();
+    writeln!(to_relay, r#"{{"frame":"request","id":1,"op":"hello","protocol_version":{},"client_name":"relay-test"}}"#, cf_proto::PROTOCOL_VERSION).unwrap();
+    to_relay.flush().unwrap();
+    // Read on a thread: a relay that never answers fails the test, it does not hang it.
+    let (tell, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(from_relay).read_line(&mut line);
+        let _ = tell.send(line);
+    });
+    let answer = heard.recv_timeout(Duration::from_secs(10));
+    // Its input ends: so does the relay.
+    drop(to_relay);
+    let ended = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        relay.try_wait().ok().flatten().is_some()
+    });
+    if !ended {
+        let _ = relay.kill();
+        let _ = relay.wait();
+    }
+    let answer = answer.expect("no answer came out of the relay within 10 s");
+    assert!(answer.contains(r#""kind":"hello""#) && answer.contains(r#""id":1"#), "{answer}");
+    assert!(ended, "the relay did not end when its input ended");
+}
+
 /// Through the host: a task given by tier while every member of the tier is stopped waits in
 /// their line; when the person starts one of them, it is given the task and reads it.
 #[test]

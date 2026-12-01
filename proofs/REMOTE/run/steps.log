@@ -1,0 +1,12 @@
+01:32:58 window open on the Mac, on zeewin2's host: "ConsensFlow 4"
+01:32:59 Start project pressed: 1
+01:32:59 lead1 (Pi, on Windows) running and idle
+01:33:01 brief typed into lead1's terminal in the Mac window
+01:33:06 a question came to you: Which single word should hello.txt contain?
+01:33:09 answered in the Mac window's inbox: m-2 · answer from you to lead1
+01:33:11 the Mac window quit; lead1 is working
+01:33:21 while no window was open: T-1 finished by lead1
+01:33:22 hello.txt on Windows, bytes: 104 105 10
+01:33:27 window opened again; cards: ["T-1Add hello.txtFinished by Lead"]
+01:33:27 lead1's terminal in the reopened Mac window:        1 lines, the last: "" 
+01:33:28 took 37 s

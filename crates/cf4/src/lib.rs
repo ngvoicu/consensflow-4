@@ -13,6 +13,8 @@ use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
 pub mod args;
 pub mod demo;
 pub mod mcp;
+#[cfg(unix)]
+pub mod remote;
 pub mod render;
 
 use args::{Command, Invocation};
@@ -153,6 +155,33 @@ fn leave_what_was_said(input: &mut dyn BufRead, to: Option<&Path>) {
     }
 }
 
+/// Whether these arguments run `cf4 relay`, which reads and writes its own input and output.
+pub fn is_relay(args: &[String], cwd: &Path) -> bool {
+    args::parse(args, cwd).is_ok_and(|invocation| invocation.command == Command::Relay)
+}
+
+/// Serves the host of another computer on `socket`, through `ssh <ssh> <far…>`: until it cannot.
+#[cfg(unix)]
+fn remote(socket: &Path, ssh: &str, far: &[String], err: &mut dyn Write) -> u8 {
+    let program = cf_process::Program::new("ssh")
+        .args(["-o", "BatchMode=yes", "-T", ssh])
+        .args(far.iter().cloned());
+    let _ = writeln!(err, "cf4: the host of {ssh} is served on {}", socket.display());
+    match remote::serve(socket, &program) {
+        Ok(()) => 0,
+        Err(why) => {
+            let _ = writeln!(err, "cf4: {} cannot be served: {why}", socket.display());
+            2
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn remote(_socket: &Path, _ssh: &str, _far: &[String], err: &mut dyn Write) -> u8 {
+    let _ = writeln!(err, "cf4 remote runs where a Unix socket can be made: the Mac and Linux");
+    2
+}
+
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
     invocation
         .socket
@@ -216,6 +245,20 @@ pub fn run(
         let _ = writeln!(err, "cf4: could not start");
         return 2;
     };
+    match &invocation.command {
+        // On the host's computer, run there by ssh: until either side ends.
+        Command::Relay => {
+            return match runtime.block_on(cf_host::relay::relay_stdio(&socket)) {
+                Ok(()) => 0,
+                Err(why) => {
+                    let _ = writeln!(err, "cf4: no ConsensFlow host is running on {}: {why}", socket.display());
+                    2
+                }
+            };
+        }
+        Command::Remote { ssh, far } => return remote(&socket, ssh, far, err),
+        _ => {}
+    }
     let line = match runtime.block_on(HostClient::connect(&socket, "cf4")) {
         Ok((client, _hello)) => Line {
             client,
@@ -258,8 +301,8 @@ pub fn run(
         }
     };
     match invocation.command {
-        // Both were done above, with no host asked.
-        Command::Help | Command::TurnSaid { .. } => 0,
+        // Each was done above, with no line of cf4's own to the host.
+        Command::Help | Command::TurnSaid { .. } | Command::Relay | Command::Remote { .. } => 0,
         Command::Mcp => {
             let role = env
                 .text("CF4_ROLE")

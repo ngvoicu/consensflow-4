@@ -93,6 +93,11 @@ pub enum Command {
     Board { watch: bool },
     Screen { member: String },
     HostStop,
+    /// Run on the host's computer by ssh: this program's input and output joined to the host.
+    Relay,
+    /// The host of another computer, reached through `ssh <ssh>` running `far` there (`cf4
+    /// relay`), served on this computer's `--socket`.
+    Remote { ssh: String, far: Vec<String> },
     Call(BoardCall),
 }
 
@@ -432,6 +437,20 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["host", "stop"] => {
             no_more(&all, 2, &written)?;
             Command::HostStop
+        }
+        ["relay", ..] => {
+            no_more(&all, 1, "relay")?;
+            Command::Relay
+        }
+        ["remote", ..] => {
+            no_more(&words, 2, "remote")?;
+            if after.is_empty() {
+                return Err("say what to run there, after --: cf4 remote <ssh host> -- <cf4 there> relay --socket <its host's socket>".to_owned());
+            }
+            Command::Remote {
+                ssh: one(&words, 1, "the ssh host")?.to_owned(),
+                far: after.clone(),
+            }
         }
         ["board" | "status", ..] => {
             no_more(&all, 1, verb[0])?;

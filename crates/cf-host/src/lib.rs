@@ -2,6 +2,7 @@ pub mod board;
 pub mod client;
 pub mod lease;
 pub mod registry;
+pub mod relay;
 pub mod server;
 pub mod wire;
 

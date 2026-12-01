@@ -1,0 +1,6 @@
+project (C:\Users\<you>\AppData\Local\Temp\cf4-remote\project)
+Team
+  lead1  lead (own hands)  pi  idle (turn ended)
+Tasks
+  T-1  finished by lead1  lead1  Add hello.txt
+For you: 1 unread; read with: cf4 inbox

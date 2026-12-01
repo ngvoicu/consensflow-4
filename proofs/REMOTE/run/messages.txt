@@ -1,0 +1,11 @@
+m-1 · question from lead1 to you
+Which single word should hello.txt contain?
+---
+m-2 · answer from you to lead1
+hi
+---
+m-3 · result from lead1 to you · T-1
+T-1 is finished by its lead, lead1: Created hello.txt containing the single word "hi"; verified its contents by reading the file.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside whatever it is doing now.
+---
