@@ -369,7 +369,8 @@ pass "11 reopened with history intact: $(grep -c '^m-' "$OUT/messages-after.txt"
 door "return window.__t.type('lead1', 'Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.')" > /dev/null
 sleep 1
 door "return window.__t.type('lead1', '\r')" > /dev/null
-wait_for 60 "lead1 to start answering" "(M('lead1')['status'] or {}).get('state')=='working'"
+# Started on it: at work, or already done (a quick model answers between two looks).
+wait_for 60 "lead1 to start answering" "(M('lead1')['status'] or {}).get('state') in ('working', 'done')"
 wait_for 180 "lead1 to answer" "ready('lead1')"
 cf screen lead1 > "$OUT/lead1-screen.txt" 2>&1 || true
 # Only what follows the question counts: the defect is on the screen already, from earlier turns.
