@@ -17,7 +17,9 @@
 #   2. You brief the lead (with the window: type to lead1 in its terminal; without: the script
 #      writes the brief to it). The lead puts A on the board, gives the writing of hello.txt
 #      to a worker, reads the file itself when the worker reports, accepts the worker's task
-#      and finishes A. Finishing frees it: it starts B (bye.txt) at once.
+#      and finishes A. Finishing frees it: it starts B (bye.txt) at once. B has one step more
+#      than A (a second worker reads bye.txt on its own), so that B is still under way when
+#      the Chief is back.
 #   3. When A is finished and B is in the lead's hand, the script checks that exactly one
 #      message waits for the Chief, A's result. It then changes hello.txt to "hi!": a defect
 #      planted for the Chief to find on its own. Then it starts the Chief.
@@ -118,7 +120,7 @@ add_member w2 worker "$@"
 # The lead's terminal is started now, for you to brief it there.
 "$CF4" team start lead1 >/dev/null
 
-BRIEF="Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task. Then finish the feature and go straight on to the next. The Chief is away and will check your results when it is back."
+BRIEF="Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task; then finish the feature and go straight on to the next. For B, before you finish it, also give the other worker a task to read bye.txt on its own and report its exact bytes, and accept that too. The Chief is away and will check your results when it is back."
 
 # The second half: A's one result for the Chief, the planted defect, the Chief back, and the
 # verdict on the rest. Writes the verdict's lines to $DEMO/verdict.txt; exits 0 when it passed.
@@ -168,7 +170,8 @@ if [ "$WINDOW" != 0 ]; then
         echo "The window's pages, in a browser: CF4_DEV_BRIDGE=1 CF4_SOCKET=$CF4_SOCKET pnpm -C $ROOT/apps/ui dev"
         wait "$WATCH" || true
     else
-        "$ROOT/apps/desktop/target/debug/cf-desktop"
+        # However the window ends, the verdict is said below.
+        "$ROOT/apps/desktop/target/debug/cf-desktop" || true
     fi
     if kill -0 "$WATCH" 2>/dev/null; then
         kill "$WATCH" 2>/dev/null || true

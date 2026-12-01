@@ -1,0 +1,104 @@
+NOTE (chief): run as scripts/demo-lead.sh pi, with the built app. lead1 was briefed by one board message (cf4 say lead1, the brief the script printed) instead of typing. After the verdict passed, I ended the app with a signal; the script then stopped with exit 143 before printing the verdict (fixed since: the verdict is said however the app ends).
+
+Building the host, the pages and the window...
+$ tsc --noEmit -p tsconfig.json && vite build
+(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+  - import "./src/host/protocol" without a file extension (devBridge.ts:13:46). Add the file extension
+Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+[plugin builtin:vite-reporter] 
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+
+The window is opening. The Chief is stopped: it is away until the lead has finished A and started B.
+Type this to lead1, in its terminal (the eye on its row shows it), and press Enter:
+
+  Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task; then finish the feature and go straight on to the next. For B, before you finish it, also give the other worker a task to read bye.txt on its own and report its exact bytes, and accept that too. The Chief is away and will check your results when it is back.
+
+Then nothing needs a click. When A is finished and B started, the script plants a defect
+in hello.txt and starts the Chief. You can ask the Chief, in its terminal, what it checked
+itself. Close the window to end the demo.
+DEMO PASSED: lead1 finished T-1 while the Chief was away, and it was brought to the Chief once (m-4). The Chief sent its defect back (m-9) while T-3 was under way. lead1 finished T-1 again (m-10), and the Chief checked it: "Verified hello.txt directly with `wc -c` (2 bytes) and `xxd -p` (6869), confirming exactly `hi` with no trailing newline.". T-3 was finished (m-16) and checked: "Verified bye.txt directly with `wc -c` (3 bytes) and `xxd -p` (627965), confirming exactly `bye` with no trailing newline.". hello.txt holds hi; bye.txt holds bye. You wrote 1 message(s), and clicked nothing.
+scripts/demo-lead.sh: line 189:  9258 Terminated: 15          "$ROOT/apps/desktop/target/debug/cf-desktop"
+The scratch folder is /tmp/cf4-lead.xA4vJy (every message of the run: /tmp/cf4-lead.xA4vJy/messages.txt)
+exit 143
+
+== The verdict ==
+LEAD AWAY: lead1 finished T-1 while the Chief was stopped, and has T-3 in hand; one message waits for the Chief: T-1's result.
+Planted: hello.txt now holds "hi!", a defect in T-1 for the Chief to find on its own.
+Starting the Chief; waiting up to 600 s for it to send the defect back, T-1 to be fixed beside T-3, and both to be checked...
+DEMO PASSED: lead1 finished T-1 while the Chief was away, and it was brought to the Chief once (m-4). The Chief sent its defect back (m-9) while T-3 was under way. lead1 finished T-1 again (m-10), and the Chief checked it: "Verified hello.txt directly with `wc -c` (2 bytes) and `xxd -p` (6869), confirming exactly `hi` with no trailing newline.". T-3 was finished (m-16) and checked: "Verified bye.txt directly with `wc -c` (3 bytes) and `xxd -p` (627965), confirming exactly `bye` with no trailing newline.". hello.txt holds hi; bye.txt holds bye. You wrote 1 message(s), and clicked nothing.
+
+== Every message of the run (cf4 messages --all) ==
+m-1 · note from you to lead1
+Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task; then finish the feature and go straight on to the next. For B, before you finish it, also give the other worker a task to read bye.txt on its own and report its exact bytes, and accept that too. The Chief is away and will check your results when it is back.
+---
+m-2 · task from lead1 to w1 · T-2
+T-2: Write hello.txt
+
+Create /private/tmp/cf4-lead.xA4vJy/project/hello.txt containing exactly the two bytes for the word hi, with no trailing newline or other bytes. Do not modify other files.
+---
+m-3 · result from w1 to lead1 · T-2
+T-2 is done: Created hello.txt containing exactly hi (2 bytes, no trailing newline).
+---
+m-4 · result from lead1 to chief · T-1
+T-1 is finished by its lead, lead1: Feature A requested hello.txt with exactly hi; worker created it, I verified the file is exactly 2 bytes (hex 6869) with no newline, and accepted T-2.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-1 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-1 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-5 · note from board to you
+The Chief (chief) has not read what was last written to it: you stopped it. What its workers report waits there until it reads. The board starts no team member that was stopped. Start it with: cf4 team start chief.
+---
+m-6 · task from lead1 to w1 · T-4
+T-4: Write bye.txt
+
+Create /private/tmp/cf4-lead.xA4vJy/project/bye.txt containing exactly the three bytes for the word bye, with no trailing newline or other bytes. Do not modify other files.
+---
+m-7 · note from board to you · T-1
+The Chief (chief) has now read what had not got to it: T-1 is with it. What was said of it before is over.
+---
+m-8 · result from w1 to lead1 · T-4
+T-4 is done: Created bye.txt containing exactly the three bytes "bye" with no trailing newline.
+---
+m-9 · task from chief to lead1 · T-1
+T-1, which you finished, is sent back by chief: hello.txt is incorrect: verified with `wc -c` and `xxd -p` that it is 4 bytes (`6869210a`, i.e. `hi!\n`). It must be exactly 2 bytes `6869` (`hi` with no newline).
+
+Fix it, yourself or with a worker, and check it yourself. Then finish it again, naming it: cf4 task finish T-1 "<what you changed, and what you checked>". T-3 stays in your hand as it is: go on with it as well, and finish it as its own, naming it.
+---
+m-10 · result from lead1 to chief · T-1
+T-1 is finished by its lead, lead1: Fixed hello.txt by replacing incorrect hi! newline content with exactly hi; verified independently with wc -c (2) and xxd -p (6869), no trailing newline.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-1 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-1 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-11 · note from chief to you · T-1
+T-1, finished by lead1, is checked. What I verified myself: Verified hello.txt directly with `wc -c` (2 bytes) and `xxd -p` (6869), confirming exactly `hi` with no trailing newline.
+---
+m-12 · task from lead1 to w2 · T-5
+T-5: Independently verify bye.txt
+
+Read bye.txt independently and report its exact bytes (including length and hex representation). Do not modify any files.
+---
+m-13 · result from w2 to lead1 · T-5
+T-5 is done: bye.txt exact bytes: length 3; hex 627ye
+---
+m-14 · task from lead1 to w2 · T-5
+T-5 needs more work: Your report has malformed hex `627ye`. Re-read bye.txt and report exact length and valid byte-for-byte representation, e.g. hex should be 627965 if correct. Do not modify files.
+---
+m-15 · result from w2 to lead1 · T-5
+T-5 is done: Correction: bye.txt exact bytes length 3, hex 627965 (b'bye'); prior result contained a typo.
+---
+m-16 · result from lead1 to chief · T-3
+T-3 is finished by its lead, lead1: Feature B completed: worker created bye.txt; I verified it is exactly 3 bytes (hex 627965, bye, no newline), accepted T-4, and accepted independent worker byte verification T-5 after correcting its typo.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-3 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-3 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-17 · note from chief to you · T-3
+T-3, finished by lead1, is checked. What I verified myself: Verified bye.txt directly with `wc -c` (3 bytes) and `xxd -p` (627965), confirming exactly `bye` with no trailing newline.
+---
+
+== Settings files, names and times only: before / after ==
+11c11
+< 2026-12-01 20:27:01  ~/.claude.json
+---
+> 2026-12-01 20:28:57  ~/.claude.json

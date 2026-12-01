@@ -10,7 +10,9 @@ scripts/demo-lead.sh pi
 
 The window opens. The Chief is stopped, and lead1's terminal is running (the eye on its row shows it). Type the brief the script prints into lead1's terminal and press Enter:
 
-> Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task. Then finish the feature and go straight on to the next. The Chief is away and will check your results when it is back.
+> Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task; then finish the feature and go straight on to the next. For B, before you finish it, also give the other worker a task to read bye.txt on its own and report its exact bytes, and accept that too. The Chief is away and will check your results when it is back.
+
+B has one worker step more than A, so that it is still under way when the Chief is back (runs 4 and 5; runs 1 to 3 had a B as short as A, and the defect reached the lead one Lead turn before B's finish).
 
 Nothing needs a click after that.
 
@@ -31,18 +33,20 @@ Without the window: `WINDOW=0 scripts/demo-lead.sh pi`. The script then writes t
 
 ## What ran
 
-On this Mac, at `6248b8f` plus the script in this commit. Every team member was Pi 1.7.0 with `openai/gpt-5.6-luna` and `--thinking low`: a Chief, lead1, and workers w1 and w2. Each run had a new plain folder with no git.
+On this Mac, at `6248b8f` and later. Every team member was Pi 1.7.0 with `openai/gpt-5.6-luna` and `--thinking low`: a Chief, lead1, and workers w1 and w2. Each run had a new plain folder with no git.
 
 | Run | Verdict | Brief to the Lead | Time | What the Chief recorded it verified |
 |---|---|---|---|---|
 | `runs/pi-1-passed.log` | **DEMO PASSED** | `cf4 say lead1` (`WINDOW=0`) | about 80 s | A: "Verified independently with Python: hello.txt raw bytes are exactly b'hi' (2 bytes)…"; B: the same for bye.txt |
 | `runs/pi-2-passed-script-edited-mid-run.log` | **DEMO PASSED** | `cf4 say lead1` (`WINDOW=0`) | about 70 s | A: "Verified independently with wc -c and xxd: hello.txt is exactly 2 bytes, hex 68 69…"; B: the same for bye.txt. Afterwards the script exited 1, because I edited it while it ran (`sh` reads a script as it goes). The verdict line above that is the run's own |
+| `runs/pi-4-app-passed.log` | **DEMO PASSED** | one board message (`cf4 say lead1`), with `scripts/demo-lead.sh pi` and the built app open | about 2.5 min | A: "Verified hello.txt directly with `wc -c` (2 bytes) and `xxd -p` (6869)…"; B: the same for bye.txt (627965). The defect (m-9) went back long before B's result (m-16). Afterwards I ended the app with a signal and the script stopped before printing the verdict (exit 143); it now prints it however the app ends |
+| `runs/pi-5-passed.log` | **DEMO PASSED**, exit 0 | `cf4 say lead1` (`WINDOW=0`), the final script | about 2 min | A: "Verified hello.txt directly: read shows `hi`; `wc -c` reports 2 bytes…". The defect (m-8) reached lead1 before B's first worker had reported |
 | `runs/pi-3-window-pages-passed.log` | **DEMO PASSED** | typed into lead1's terminal in the window's pages (`WINDOW=pages`, in a test browser) | about 50 s from Enter | A: "Read hello.txt directly; it contains exactly `hi` with no exclamation mark or extra content."; B: "Read bye.txt directly; it contains exactly `bye`…". You wrote 0 board messages |
 
-**In all three runs, in this order** (from `cf4 messages --all`, kept in each log):
+**In all five runs, in this order** (from `cf4 messages --all`, kept in each log):
 
 1. lead1 gave A's file to w1, read it, accepted w1's task, and finished A, while the Chief was stopped. The one message for the Chief was A's result.
-2. lead1 opened B at once and gave its file to w1.
+2. lead1 opened B at once and gave its file to w1 (in runs 4 and 5, then a second task to w2 to read bye.txt on its own).
 3. The script changed hello.txt to `hi!` and started the Chief.
 4. The Chief was brought A's result once. It read the file's bytes on its own and sent the defect to lead1 with `cf4 task rework`. Run 1's defect, in the Chief's words: "hello.txt is incorrect: verified with Python that raw bytes are b'hi!\n' (4 bytes), not exactly b'hi'".
 5. B and w1's task under it went on unchanged. lead1 fixed hello.txt itself and finished A again by name, which brought the Chief one new result. The Chief checked A.
@@ -52,7 +56,9 @@ Each check reached the person as a note from the Chief. The board's other two no
 
 **No harness settings file changed** in any run, apart from `~/.claude.json`, which the Claude Code session running the checks writes itself (names and times only).
 
-**The window** (`pictures/`), in the window's own pages, against run 3's host:
+**The built app** (`pictures/app-chief-checks-b.png`, run 4): the Chief, in its own terminal, runs `wc -c` and `xxd -p` on bye.txt and records its check with `task_check`.
+
+**The window's pages** (`pictures/`), against run 3's host:
 - lead1's terminal as it finishes A;
 - the board while A is sent back: T-1 marked **Reopened** under Working, beside T-3;
 - T-1's drawer once checked: "Checked by Chief", with what the Chief verified.
@@ -85,8 +91,9 @@ On the stand-in harness (`crates/cf4/tests/contract.rs`, `crates/cf-engine/src/b
 
 ## Not tried, or known
 
+- **A message of yours fails the verdict.** Anything you write on the board beyond the brief counts as a relay. To ask the Chief what it checked, type in its terminal.
 - **The board's ask was not seen live.** Each real Lead finished its features itself. The ask is tested on the stand-in only.
-- **Who fixed A:** in all three runs lead1 fixed the one-byte defect itself, which its role allows ("yourself or with a worker"). w2 was never used: w1 was free each time.
+- **Who fixed A:** in all five runs lead1 fixed the one-byte defect itself, which its role allows ("yourself or with a worker"). w2 was never used: w1 was free each time.
 - **The defect was planted** by the script. That the Chief went to the file's bytes on its own was its own choice: the board's result text leaves what to check to it.
 - **Only Pi ran this demo live.** Codex ran the earlier one-feature demo (`one-lead-demo.md`).
 - **The window** puts a lead's row among the workers, under "Workers". Coordinators still have no place of their own (LEAD-17).
