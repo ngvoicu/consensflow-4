@@ -1,0 +1,8 @@
+program: cmd.exe ["/c", "exit", "3"]
+env added (names): []
+ran for: 12028 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=0 da1=0 dsr=1
+root status at the end: None
+states reported, in order: []
+line typed after idle: false

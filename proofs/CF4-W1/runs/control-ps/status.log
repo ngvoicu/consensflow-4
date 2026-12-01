@@ -1,0 +1,5 @@
++00000ms spawned powershell.exe ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "control.ps1"] program=None
++00189ms root state=Working kind=None app=None msg=None subs=0
++01246ms root state=Idle kind=None app=None msg=Some("hi") subs=0
++02262ms root state=Done kind=None app=None msg=None subs=0
++03262ms root state=Blocked kind=Some(Permission) app=None msg=None subs=0

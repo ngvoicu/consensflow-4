@@ -1,0 +1,8 @@
+program: powershell.exe ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "control.ps1"]
+env added (names): []
+ran for: 20080 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=1 da1=0 dsr=1
+root status at the end: Some(Osc7501Record { state: Blocked, kind: Some(Permission), app: None, id: None, progress: None, msg: None })
+states reported, in order: ["Working", "Idle", "Done", "Blocked"]
+line typed after idle: false
