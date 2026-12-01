@@ -12,7 +12,7 @@
 # person runs has; each press is refused where a person could not make it
 # (scripts/mac-app/page-helpers.js). Neither the pointer, the keyboard nor the screen is used.
 #
-#   scripts/app-run.sh [harness]          pi (the default), codex, claude, devin, muse
+#   scripts/app-run.sh [harness]          pi (the default), codex, claude, devin, muse, agy
 #   WINDOWS_HOST=<ssh host> scripts/app-run.sh [harness]
 #                                         the same, in the Windows window on that machine
 #                                         (scripts/app-run-windows.sh)
@@ -155,25 +155,32 @@ answer_prompts() {
   blocked=$(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and (m['status'] or {}).get('state')=='blocked'))")
   for name in $blocked; do
     msg=$(q "print((M('$name')['status'] or {}).get('msg') or '')")
+    kind=$(q "print((M('$name')['status'] or {}).get('kind') or '')")
     case "$msg" in *[Tt]rust*) fail "$name asks to trust a folder ($msg): not answered, it would be saved" ;; esac
-    if [ "$name: $msg" = "$LAST_PROMPT" ]; then SAME_PROMPT=$((SAME_PROMPT + 1)); else SAME_PROMPT=0; fi
-    LAST_PROMPT="$name: $msg"
-    [ "$SAME_PROMPT" -lt 3 ] || fail "$name asks the same again after it was answered three times: $msg"
     sleep 1
     strips=$(door "return { terminal: window.__t.text('.foryou .strip[data-kind=terminal] .strip-title'), approval: window.__t.text('.foryou .strip[data-kind=approval] .strip-title') }")
     approvals_on=$(q "print('on' if b['project']['approvals'] else 'off')")
     case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) ;; *) fail "$name waits in its terminal ($msg), and For you has no strip for it: $strips" ;; esac
     PROMPTS=$((PROMPTS + 1))
     cf screen "$name" > "$OUT/prompt-$PROMPTS-$name.txt" 2>&1 || true
-    log "harness prompt $PROMPTS, $name: $msg; human approval $approvals_on; For you: $strips"
+    # The same question back, by what its screen shows (the words a harness reports may be the
+    # same for each of its calls: Devin's "Running command").
+    seen=$(grep -v '^[[:space:]]*$' "$OUT/prompt-$PROMPTS-$name.txt" | tail -12 | cksum)
+    if [ "$name: $seen" = "$LAST_PROMPT" ]; then SAME_PROMPT=$((SAME_PROMPT + 1)); else SAME_PROMPT=0; fi
+    LAST_PROMPT="$name: $seen"
+    [ "$SAME_PROMPT" -lt 3 ] || fail "$name asks the same again after it was answered three times: $msg (prompt-$PROMPTS-$name.txt)"
+    log "harness prompt $PROMPTS, $name ($kind): $msg; human approval $approvals_on; For you: $strips"
     door "window.__t.btnWhere('Show terminal', '.foryou .strip[data-kind=terminal]', '@$name'); return 1" > /dev/null || fail "no Show terminal for $name"
     sleep 1
     opened=$(door "const card = document.querySelector('article[data-member=\"$name\"]'); const sw = card && [...card.querySelectorAll('button[role=switch]')].find((b) => b.textContent.trim() === 'Read only'); if (sw) { window.__t.btnWhere('Read only', 'article[data-member=\"$name\"]', '@$name'); return 'opened'; } return 'open'")
-    case "$HARNESS:$msg" in
-      *:approve*) key=1; what="1 (Yes, this once)" ;;
+    # How each harness's own permission question is answered "yes, this once", by the kind of
+    # wait it reports: Claude Code's "1. Yes"; Devin's "Allow", its scope already "Once", confirmed.
+    case "$HARNESS:$kind:$msg" in
+      claude:*:approve*) key=1; what="1 (Yes, this once)" ;;
+      devin:permission:*) key=$(printf '\r'); what="Enter (Allow, Once: its own choice as shown)" ;;
       # Claude Code's own news of a setting it changed: closed, nothing chosen.
-      "claude:dialog open") key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
-      *) fail "$name waits in its terminal for something this run does not answer: $msg" ;;
+      "claude:"*":dialog open") key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
+      *) fail "$name waits in its terminal for something this run does not answer ($kind): $msg" ;;
     esac
     door "return window.__t.type('$name', $(printf '%s' "$key" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'))" > /dev/null || fail "$name's terminal could not be typed in"
     log "answered it in $name's terminal: $what"
@@ -203,10 +210,16 @@ window_up() {
   sleep 3
   door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
 }
-# The host stopped, and seen to be.
+# The host stopped, and seen to be: it ends every terminal first, which takes longer on Windows.
 host_down() {
   stop_host
-  ! cf project list > /dev/null 2>&1 || fail "the host still answers after it was stopped"
+  n=0
+  while cf project list > /dev/null 2>&1; do
+    n=$((n + 1))
+    [ "$n" -le 30 ] || fail "the host still answers 30 s after it was stopped"
+    sleep 1
+  done
+  [ "$n" -eq 0 ] || log "the host stopped answering $n s after it was asked to stop"
 }
 # Approves, in Review, the first message waiting for approval, and logs which.
 approve_one() {
@@ -250,6 +263,7 @@ case "$HARNESS" in
   # Each told to trust the project's folder for this launch only, as scripts/demo-lead.sh does.
   devin) ARGS=$(printf '%s\n%s' "--respect-workspace-trust" "false") ;;
   muse) ARGS="--trust-workspace" ;;
+  agy) ARGS=$(printf '%s\n%s' "--settings" "{\"trustedWorkspaces\":[\"$PROJECT\"]}") ;;
   *) ARGS=${HARNESS_ARGS:-} ;;
 esac
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
