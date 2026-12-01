@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { HostEvent } from "../bindings/HostEvent";
 import type { HostResponse } from "../bindings/HostResponse";
 import { ShellLink, type ShellCalls } from "./link";
+import { PROTOCOL_VERSION } from "./protocol";
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
-const hello: HostResponse = { kind: "hello", protocol_version: 4, host_version: "4.0.0-alpha.1", host_pid: 7 };
+const hello: HostResponse = { kind: "hello", protocol_version: PROTOCOL_VERSION, host_version: "4.0.0-alpha.1", host_pid: 7 };
 const settle = (ms = 0) => new Promise((done) => setTimeout(done, ms));
 
 function shell() {

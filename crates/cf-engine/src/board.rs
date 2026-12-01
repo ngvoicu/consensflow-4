@@ -1157,6 +1157,18 @@ impl Board {
         if note.trim().is_empty() {
             return refused("say what to change");
         }
+        // A finished feature comes back to its lead only while the lead holds no other.
+        if task.state == TaskState::Finished {
+            if let Some(other) = self.ledger.open_task_of(member_id)? {
+                let lead = self.party_name(Party::Member(member_id))?;
+                return refused(format!(
+                    "{lead} holds {} now; a lead holds one feature at a time. Send the defect when \
+                     it has finished {}, or write to it: cf4 say {lead} \"<the defect>\"",
+                    task_label(other.id),
+                    task_label(other.id)
+                ));
+            }
+        }
         let now = self.now();
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
         self.new_round(task.id)?;

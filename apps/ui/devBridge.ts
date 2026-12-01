@@ -10,8 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Plugin } from "vite";
 
-// The host's protocol as these pages speak it (cf-proto, PROTOCOL_VERSION).
-const PROTOCOL = 2;
+import { PROTOCOL_VERSION as PROTOCOL } from "./src/host/protocol";
 
 // A frame on the host's socket: one line of JSON, with the request, the answer or the event
 // laid flat beside what kind of frame it is.

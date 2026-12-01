@@ -19,6 +19,7 @@ import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import { type Bridge, toBase64 } from "../host/bridge";
 import { PaneSession, type Screen } from "./paneSession";
+import { PROTOCOL_VERSION } from "../host/protocol";
 
 const HOST_BIN = process.env.CF4_HOST_BIN ?? "";
 
@@ -58,7 +59,7 @@ class Connection implements Bridge {
       one.once("error", refused);
     });
     const connection = new Connection(socket);
-    const hello = await connection.request({ op: "hello", protocol_version: 4, client_name: "the window's tests" });
+    const hello = await connection.request({ op: "hello", protocol_version: PROTOCOL_VERSION, client_name: "the window's tests" });
     if (hello.kind !== "hello") throw new Error(`the host refused the hello: ${JSON.stringify(hello)}`);
     connection.wire = [];
     return connection;

@@ -5964,6 +5964,9 @@ put('p0',$$);sleep 30;"#).unwrap();
             execs+=1;if note.contains(&format!("perl (pid {pid})")) {wrong.push(pid);}
         }
     }
+    // What this run tried: how many children became the other program and ran as it, unasked.
+    // With none, the run shows nothing of what the test is for.
+    println!("children that ran as another program unasked: {execs}");
     assert!(wrong.is_empty(), "{execs} became another program unasked; named by the program they were: {wrong:?}\nthe line: {note}");
 }
 
@@ -6853,6 +6856,43 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
     // One result for the Chief; the finish made a second time was refused, and queued none.
     assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
+}
+
+/// A feature given to a lead as a task: the lead finishes it, the Chief accepts it. Sent back
+/// after the lead has opened another, it is refused in words: a lead holds one feature at a
+/// time.
+#[test]
+fn a_feature_given_to_a_lead_comes_back_to_it_only_while_it_holds_no_other() {
+    let scene = Scene::new(Door::TypedLine);
+    let (rework, chief_read) = (scene.o("rework.txt"), scene.o("chief-read.txt"));
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            &format!("cf4 inbox > {chief_read} && cf4 task accept T-1 > /dev/null"),
+            &format!("cf4 inbox > /dev/null; cf4 task rework T-1 'hello.txt must also say bye' > {rework} 2>&1"),
+        ],
+    );
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote and read it myself' > /dev/null",
+            "cf4 inbox > /dev/null && cf4 feature open 'Next' --brief 'another feature' > /dev/null",
+        ],
+    );
+    // Given by the person, as a task: the lead holds it, and its result goes to the Chief.
+    let given = scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
+    assert!(given.starts_with("T-1  queued  lead1  Say hi"), "{given}");
+    scene.wait_task("T-1", TaskState::Finished);
+    assert!(scene.out("chief-read.txt").contains("T-1 is finished by its lead, lead1"), "{}", scene.out("chief-read.txt"));
+    scene.cf4(&["say", "lead1", "Open the next one."]);
+    scene.wait_task("T-2", TaskState::Working);
+    scene.cf4(&["say", "chief", "Send T-1 back."]);
+    wait(20, "the Chief's send-back", || !scene.out("rework.txt").is_empty());
+    let said = scene.out("rework.txt");
+    assert!(said.contains("lead1 holds T-2 now; a lead holds one feature at a time"), "{said}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
 }
 
 /// Who decides what: a coordinator decides on what it owns and on nothing else.

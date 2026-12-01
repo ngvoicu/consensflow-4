@@ -196,3 +196,20 @@ pub enum HostEvent {
         listed: bool,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::PROTOCOL_VERSION;
+
+    /// The window's pages say the wire's version in one place of their own; it is this one.
+    #[test]
+    fn the_windows_pages_speak_the_wires_version() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/ui/src/host/protocol.ts");
+        let text = std::fs::read_to_string(path).unwrap();
+        let said = text
+            .lines()
+            .find_map(|line| line.strip_prefix("export const PROTOCOL_VERSION = "))
+            .and_then(|rest| rest.trim_end_matches(';').parse::<u32>().ok());
+        assert_eq!(said, Some(PROTOCOL_VERSION), "{path}");
+    }
+}
