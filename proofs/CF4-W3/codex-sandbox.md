@@ -30,6 +30,7 @@
 | `runs/2-codex-refused-over-ssh.log` (`scripts/demo-windows.sh codex`) | The demo as it now is, over SSH | Stops at once, saying why, and prints the line to run in a PowerShell window on the desktop. Exit 3. Nothing started |
 | `runs/3-pi-passed-script-error.log` | The Pi demo, first try of the changed script | The verdict passed in 22 s. The script then asked for w1's screen after its terminal had ended, and reported a failure. Fixed |
 | `runs/4-pi-passed.log`, `runs/5-pi-passed.log` | The Pi demo with the changed script | **DEMO PASSED** in 26 s and 25 s; `hello.txt` is `68 69`; 11 processes, 0 left |
+| (not kept whole; its verdict line below) | The Pi demo from main after the merge (`dce434a`: wire version 6, store layout 19, the Lead's finish and check) | **DEMO PASSED**: "T-1 is finished, hello.txt holds hi, and the Chief wrote to you after accepting it (m-4)". 11 processes, 0 left; no settings file changed |
 
 **Settings files** (names and times only): none changed in any run. They were checked before and after each run, as in CF4-W2.
 
