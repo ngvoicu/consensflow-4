@@ -145,8 +145,9 @@ trap 'exit 130' INT TERM
 # when one waits), and is answered there as a person would: its terminal shown, a worker's opened
 # for typing (it is read only until then), "1" ("Yes", this once), and closed for typing again.
 # Only a permission question is answered: a question to trust a folder fails the run (answered,
-# it would be saved), and a harness's other dialogs (news of a setting it changed) are closed with
-# Esc, choosing nothing. The same question back three times, answered, fails the run.
+# it would be saved); Claude Code's other dialog ("dialog open": news of a setting it changed) is
+# closed with Esc, choosing nothing; anything else this run does not know fails it. The same
+# question back three times, answered, fails the run.
 PROMPTS=0
 LAST_PROMPT=
 SAME_PROMPT=0
@@ -159,17 +160,20 @@ answer_prompts() {
     LAST_PROMPT="$name: $msg"
     [ "$SAME_PROMPT" -lt 3 ] || fail "$name asks the same again after it was answered three times: $msg"
     sleep 1
-    strips=$(door "return { terminal: window.__t.text('.foryou .strip[data-kind=terminal] .strip-title'), approval: window.__t.text('.foryou .strip[data-kind=approval] .strip-title'), approvalsOn: true }")
+    strips=$(door "return { terminal: window.__t.text('.foryou .strip[data-kind=terminal] .strip-title'), approval: window.__t.text('.foryou .strip[data-kind=approval] .strip-title') }")
+    approvals_on=$(q "print('on' if b['project']['approvals'] else 'off')")
     case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) ;; *) fail "$name waits in its terminal ($msg), and For you has no strip for it: $strips" ;; esac
     PROMPTS=$((PROMPTS + 1))
     cf screen "$name" > "$OUT/prompt-$PROMPTS-$name.txt" 2>&1 || true
-    log "harness prompt $PROMPTS, $name: $msg; For you: $strips"
+    log "harness prompt $PROMPTS, $name: $msg; human approval $approvals_on; For you: $strips"
     door "window.__t.btnWhere('Show terminal', '.foryou .strip[data-kind=terminal]', '@$name'); return 1" > /dev/null || fail "no Show terminal for $name"
     sleep 1
     opened=$(door "const card = document.querySelector('article[data-member=\"$name\"]'); const sw = card && [...card.querySelectorAll('button[role=switch]')].find((b) => b.textContent.trim() === 'Read only'); if (sw) { window.__t.btnWhere('Read only', 'article[data-member=\"$name\"]', '@$name'); return 'opened'; } return 'open'")
-    case "$msg" in
-      approve*) key=1; what="1 (Yes, this once)" ;;
-      *) key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
+    case "$HARNESS:$msg" in
+      *:approve*) key=1; what="1 (Yes, this once)" ;;
+      # Claude Code's own news of a setting it changed: closed, nothing chosen.
+      "claude:dialog open") key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
+      *) fail "$name waits in its terminal for something this run does not answer: $msg" ;;
     esac
     door "return window.__t.type('$name', $(printf '%s' "$key" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'))" > /dev/null || fail "$name's terminal could not be typed in"
     log "answered it in $name's terminal: $what"
