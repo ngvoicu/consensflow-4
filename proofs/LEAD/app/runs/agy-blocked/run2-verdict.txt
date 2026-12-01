@@ -1,0 +1,4 @@
+PASS  1 team: one Lead (agy) and one standard worker from the New project form, no Chief
+PASS  2 approvals: Human approval required, from Project settings
+FAIL  lead1 waits in its terminal for something this run does not answer (permission): Approve Bash: cf4 --help && cf4 ask --help
+VERDICT: failed

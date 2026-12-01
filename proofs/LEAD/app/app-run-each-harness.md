@@ -11,6 +11,9 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 | Pi (`openai/gpt-5.6-luna`) | ✅ 12 of 12 at `df28149`, after the fix of the session variables (`runs/complete-pi-head/`); before it, 3 runs ([complete Pi run](complete-pi-run.md)) | yes | none: Pi asks none | "You chose 'hi'; you sent back the defect that it contained an exclamation mark (hi!) instead of exactly hi." |
 | Codex (its own model) | ✅ 12 of 12 at `bf2fc62`, before that fix (`runs/complete-codex/`) | yes | none: trusted for this launch (`-c projects=…`), it asked nothing | "You chose hi and sent it back because hello.txt contained hi! with an extra exclamation mark." |
 | Claude Code (Haiku) | ✅ 13 of 13 at `8f05af6`, after that fix (`runs/complete-claude/`) | yes | **3, while board approvals were on**, each answered in its terminal | "You chose 'hi', and the defect sent back was that the file held 'hi!' with an exclamation mark (it also had a trailing newline)." |
+| Muse Code (its own model) | ✅ 12 of 12 at `91893db` (`runs/complete-muse/`) | yes | none: trusted for this launch (`--trust-workspace`) | "You chose 'hi'; the defect was hello.txt held 'hi!' instead of exactly 'hi'." |
+| Devin (its own model) | ◐ 11 of 12 at `91893db` (`runs/complete-devin-11-of-12/`) | yes | **17**, one for each board command (`cf4 ask`, `cf4 inbox`, `cf4 feature open` …), each answered "Allow, Once" | ✗ "the word and defect aren't present in this conversation": ConsensFlow 4 keeps no Devin conversation (`Named::NotKept`), so a Devin Lead starts afresh after a restart |
+| agy | ✗ stopped at step 2 (`runs/agy-blocked/`) | | | not reached |
 
 ## The harness's own permission prompts, while board approvals were on (Claude Code)
 
@@ -66,3 +69,25 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 - **Claude Code.** `~/.claude/settings.json` kept its time.
 - **`~/.claude.json`.** It changed in every run. It is Claude Code's own record of sessions, kept also by the Claude Code session that ran these tests.
 - **Pi.** Its settings file changed once, during [the small real project](real-project-wordfreq.md), with Pi's own bookkeeping.
+
+## Devin, Muse Code and agy (2026-12-02)
+
+**Muse Code: all 12 steps.**
+- It was trusted for its launch only (`--trust-workspace`) and asked nothing.
+- `~/.config/muse/settings.json` kept its time.
+
+**Devin: 11 of 12.**
+- **It asks before every board command.** In its default permission mode Devin asks "Allow / Bypass mode / Deny, Once" before each `cf4` command. The run answered each "Allow, Once" with Enter, 17 times.
+- **Why only Devin.** It has no per-launch list of allowed commands, only modes (`auto`, `accept-edits`, `smart`, `dangerous`), so it cannot let the board's own commands through as Claude Code does.
+- **The first two runs failed on my script.**
+  - It did not yet know Devin's question.
+  - Then it took three different commands, all reported as "Running command", for one question asked again.
+- **The last step fails for a real reason.** The Devin adapter keeps no conversation, so the Lead came back afresh after the restart. ConsensFlow 3 takes Devin's conversations up; this is to be ported.
+
+**agy: not run through.** `agy models` worked on your Mac.
+1. **Run 1:** agy asked to trust the folder, and the run left that unanswered. The trusted folder had been given as `/tmp/…` where agy works in `/private/tmp/…`. Fixed.
+2. **Run 2:** agy was trusted, and asked its own permission question: "1. Yes, run command", where option 3 would persist to its settings. The run did not know it yet. Fixed: "1", once.
+3. **Run 3:** lead1 said "Sign in required", a minute after run 2 was signed in.
+   - agy keeps its login in the Keychain and refreshes it as it starts. Several starts close together may have upset that.
+   - No more agy runs were made, so as not to risk the login.
+   - Its settings file (`~/.gemini/antigravity-cli/settings.json`) kept its time in all three.

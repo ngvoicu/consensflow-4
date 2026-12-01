@@ -1,0 +1,4 @@
+PASS  1 team: one Lead (agy) and one standard worker from the New project form, no Chief
+PASS  2 approvals: Human approval required, from Project settings
+FAIL  lead1 asks to trust a folder (Trust this folder?): not answered, it would be saved
+VERDICT: failed

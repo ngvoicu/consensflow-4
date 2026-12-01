@@ -1,0 +1,13 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt to exactly hi
+
+Fix hello.txt in the project root: it currently holds "hi!" (with an exclamation mark) and must hold exactly "hi".
+
+Requirements:
+- File path: hello.txt at project root (/private/tmp/cf4-app-run.PKwAYw/project/hello.txt)
+- Content after fix: exactly the single word "hi" (a trailing newline is acceptable; no exclamation mark, no other words or text)
+- Do not modify any other files
+
+This is a rework of feature T-1. When done, report what you changed so the lead can verify by reading the file.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

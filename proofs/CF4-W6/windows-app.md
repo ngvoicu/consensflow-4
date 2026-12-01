@@ -85,3 +85,24 @@ Nothing of these runs is left on the machine. Their folders were removed, and no
 - **The rest passed as before:** the assignment, a question and its answer, a file change, a wrong file sent back, the verified correction, and the reopen with every message, the Chief back in its own conversation.
 - **Nothing left behind.** No process was left running, and the harness settings files kept their times.
 - **One run before it failed on my script, not the board.** `cf4 approvals` listed "m-5 · result from w1 to chief · T-1", but PowerShell reads cf4's UTF-8 "·" in the console's own code page, so a match that included the "·" missed it. The match now leaves it out.
+
+## The app scenario in the Windows window, on the desktop (2026-12-02)
+
+The owner said "you do it", so I created one scheduled task on zeewin2 (`cf4-desktop-agent`). It had no trigger and no stored password, and ran as you, only in your logged-in desktop session (session 1). It started the desktop agent, and `WINDOWS_HOST=zeewin2 scripts/app-run.sh pi` drove the real window there.
+
+**Two runs; in both, steps 1 to 8 passed in the window on the desktop:**
+- the team from the New project form, and human approval switched on;
+- the Lead's question answered in the inbox;
+- the handoff waiting until approved in Review;
+- the feature finished with hello.txt holding hi;
+- a wrong file sent back from the card.
+
+**Step 9 failed in both.** After the window was closed, `cf4 host stop` did not stop the host the window had started.
+- In the first run the board was read right after the stop. In the second, after 30 s of asking each second, it still answered.
+- A host started over ssh (session 0), with no terminals, stopped within 3 s of the same command, asked by its home.
+- So a host started from the desktop window, with Pi terminals running under Microsoft's console host, does not end within 30 s. To be looked into on its own; not looked into further today.
+
+**Cleaned up.**
+- The task was stopped and deleted (`Unregister-ScheduledTask`).
+- The agent was asked to stop, and both runs' folders were removed.
+- No `cf-desktop` or `cf-host` process of ours was left; only the `bin` folder stays.

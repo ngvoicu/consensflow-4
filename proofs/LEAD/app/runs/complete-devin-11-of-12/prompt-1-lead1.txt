@@ -1,0 +1,24 @@
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.15.14
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+ Pro · 100% remaining (resets in 8h 45m)
+
+❭ Please get a file named hello.txt added to this project, 
+  holding a single word. Before anything else, ask me which word 
+  with cf4 ask, and wait for my answer. Then put the feature on 
+  the board, give the writing of the file to a standard worker by
+  its tier (not by name), read the file yourself when it reports,
+  and finish the feature. Any later change to the file also goes 
+  to a standard worker by tier.
+
+ ⏺ Running command
+ └ $ cf4 ask "Which single word should hello.txt contain?"
+
+❭ Allow       ← ◼◼◼◼ → Once     Exec(cf4 ask)                    
+  Bypass mode
+  Deny
+
+↑↓ select · ←→ 1-4 scope · e edit · ↵ confirm · esc cancel

@@ -40,9 +40,9 @@ Last updated 2026-12-02.
 | **Pi** | ✅ all five, and the reopen, 3 runs ([complete Pi run](LEAD/app/complete-pi-run.md)) · a small real project ([wordfreq](LEAD/app/real-project-wordfreq.md)) | ✅ all five ([Lead demo, 5 runs](LEAD/finish-and-check.md)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✅ all five, board approval and the reopen, on today's build ([run](CF4-W6/runs/e2e-pi-with-approval-passed.log)); earlier, 2 runs ([W5 run 3](CF4-W5/runs/3-e2e-pi-passed.log), [run 4](CF4-W5/runs/4-e2e-pi-passed.log)) |
 | **Codex** | ✅ all five, and the reopen: 12 of 12 ([each harness](LEAD/app/app-run-each-harness.md)) | ✅ all five but a question to you ([two-feature Lead demo](LEAD/runs/codex-1-passed.log)) | ✗ | ◐ assignment and file change from the desktop ([W3 run 6](CF4-W3/runs/6-codex-desktop-passed.txt)); question and answer over ssh ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)); send-back and correction ✗ |
 | **Claude Code** | ✅ all five, the reopen in its own conversation, and 3 of its permission prompts answered: 13 of 13 ([each harness](LEAD/app/app-run-each-harness.md)) | ◐ 2026-11-29, on the board as it then was ([CF4-17](CF4-17/answer.md)) · the reopen in its own conversation needed the fix of 2026-12-02 (a parent session's variables) | ✗ | ◐ its first report reaches the board ("trust this folder"). **Blocked:** a folder you trust in it, once, on the desktop (the line is in `scripts/e2e-windows.sh`) |
-| **Devin** | ✗ | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ not tried |
-| **Muse Code** | ✗ | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ **Blocked:** it never asks the status question on Windows |
-| **agy** | ✗ | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ **Blocked:** a sign-in on the desktop |
+| **Devin** | ◐ 11 of 12: all five and the reopen of the board, but its Lead does not come back in its own conversation (not kept for Devin yet); it asks before every board command ([each harness](LEAD/app/app-run-each-harness.md)) | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ not tried |
+| **Muse Code** | ✅ all five, and the reopen in its own conversation: 12 of 12 ([each harness](LEAD/app/app-run-each-harness.md)) | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ **Blocked:** it never asks the status question on Windows |
+| **agy** | ✗ stopped at step 2: trusted and answered, then "Sign in required" a minute later; not run again, to spare its login ([each harness](LEAD/app/app-run-each-harness.md)) | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ **Blocked:** a sign-in on the desktop |
 
 ## 3. One mixed-harness project with three Leads
 
@@ -53,7 +53,7 @@ Last updated 2026-12-02.
 ## What blocks a full day
 
 **On the Mac, from the app.** You can run a project for a day with Pi, Codex or Claude Code. What is missing:
-1. **Devin, Muse Code and agy** have not run the app scenario on today's build.
+1. **Devin** keeps no conversation across a restart, and asks you before each board command; **agy** stopped at sign-in. Muse Code passes.
 2. **Reopening with several Leads mid-work** is not run live; one Lead with work pending across a host restart is.
 3. **Own hands** is shown only in the window's pages run in a browser, not in the built window.
 4. **ConsensFlow 3's other five roles** are not built (frontend designer, architect, researcher, integrator, image designer), nor backups or quota.

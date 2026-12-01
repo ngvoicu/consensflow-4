@@ -1,0 +1,39 @@
+harness prompt 1, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 2, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 3, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+approved in the window: ["task from @lead1 to @w1 · T-2"]
+harness prompt 4, w1 (permission): Running command; human approval on; For you: {"terminal":["@w1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in w1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 5, w1 (permission): Running command; human approval on; For you: {"terminal":["@w1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in w1's terminal: Enter (Allow, Once: its own choice as shown)
+approved in the window: ["result from @w1 to @lead1 · T-2"]
+harness prompt 6, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 7, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 8, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 9, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+pressed Resume after the restart
+approved in the window: ["task from @lead1 to @w1 · T-3"]
+harness prompt 10, w1 (permission): Running command; human approval on; For you: {"terminal":["@w1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in w1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 11, w1 (permission): Running command; human approval on; For you: {"terminal":["@w1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in w1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 12, w1 (permission): Running command; human approval on; For you: {"terminal":["@w1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in w1's terminal: Enter (Allow, Once: its own choice as shown)
+approved in the window: ["result from @w1 to @lead1 · T-3"]
+harness prompt 13, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 14, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 15, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 16, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
+harness prompt 17, lead1 (permission): Running command; human approval on; For you: {"terminal":["@lead1 waits for you in its terminal: Running command"],"approval":[]}
+answered it in lead1's terminal: Enter (Allow, Once: its own choice as shown)
