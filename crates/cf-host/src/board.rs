@@ -1093,7 +1093,10 @@ impl BoardRuntime {
                     again,
                 })
             }
-            BoardCall::Ask { question } => message(board.ask(caller, &question)?),
+            BoardCall::Ask { question, task_id } => {
+                let id = task_id.as_deref().map(Self::task_id).transpose()?;
+                message(board.ask(caller, id, &question)?)
+            }
             BoardCall::Answer { message_id, body } => {
                 let id = parse_label('m', &message_id).ok_or_else(|| {
                     BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)"))

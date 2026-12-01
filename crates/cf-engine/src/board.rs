@@ -665,22 +665,49 @@ impl Board {
         Ok(messages)
     }
 
-    /// A question from a member: a worker's goes to the Chief, the Chief's to the person.
-    pub fn ask(&self, caller: &Caller, question: &str) -> Result<Message, BoardError> {
+    /// A question from a member about the work it holds: `task`, named, or with none named
+    /// the one it holds. It goes to whoever owns that work: a worker's to the coordinator
+    /// that gave its task, a lead's to the Chief (the person, with no Chief), the Chief's to
+    /// the person. A lead with a feature sent back to it beside the one in its hand names
+    /// which feature it asks about; a question about the one sent back changes nothing of
+    /// the one in its hand.
+    pub fn ask(&self, caller: &Caller, task: Option<i64>, question: &str) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
         self.ledger
-            .atomic(|| self.ask_as_one(caller, question))
+            .atomic(|| self.ask_as_one(caller, task, question))
     }
 
-    fn ask_as_one(&self, caller: &Caller, question: &str) -> Result<Message, BoardError> {
+    fn ask_as_one(&self, caller: &Caller, task_id: Option<i64>, question: &str) -> Result<Message, BoardError> {
         let Caller::Member(member) = caller else {
             return refused("ask is for a team member; to write to a team member, use: cf4 say <name> <text>");
         };
         let now = self.now();
-        let task = self.ledger.open_task_of(member.id)?;
+        let task = match task_id {
+            Some(id) => {
+                let named = self.ledger.task(id)?.filter(|task| {
+                    task.assignee == Some(member.id)
+                        && !matches!(task.state, TaskState::Backlog | TaskState::Finished | TaskState::Checked)
+                });
+                match named {
+                    Some(task) => Some(task),
+                    None => {
+                        return refused(format!(
+                            "{} holds no open {}; a question is about work it holds",
+                            member.name,
+                            task_label(id)
+                        ))
+                    }
+                }
+            }
+            None => self.the_one_meant(member, "name the feature your question is about", |t| {
+                format!("cf4 ask {t} \"<your question>\"")
+            })?,
+        };
         // A question goes to whoever owns the work it is about.
         let to = self.answers_to(member, task.as_ref())?;
         if let Some(task) = &task {
+            // The work in its hand waits for the answer. A feature sent back is not in its
+            // hand: it stays as it is, and so does the feature that is.
             if matches!(task.state, TaskState::Queued | TaskState::Working) {
                 self.ledger.task_set_state(task.id, TaskState::Waiting, now)?;
             }
@@ -1029,7 +1056,9 @@ impl Board {
         }
         let task = match task_id {
             Some(id) => self.ledger.task(id)?,
-            None => self.the_one_to_finish(member)?,
+            None => self.the_one_meant(member, "name the one you finish", |t| {
+                format!("cf4 task finish {t} \"<its result>\"")
+            })?,
         };
         let Some(task) = task.filter(|task| task.assignee == Some(member.id)) else {
             return Err(BoardError::NotFound(if member.role == MemberRole::Chief {
@@ -1091,9 +1120,15 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// The task a member's finish that names none is of: the one in its hand. A lead with a
-    /// feature sent back to it names which it finishes: which is not guessed.
-    fn the_one_to_finish(&self, member: &Member) -> Result<Option<Task>, BoardError> {
+    /// The task a member's finish or question that names none is about: the one in its
+    /// hand. A lead with a feature sent back to it beside another names which one: which is
+    /// not guessed: the refusal says `name_it`, and the `command` for each.
+    fn the_one_meant(
+        &self,
+        member: &Member,
+        name_it: &str,
+        command: impl Fn(&str) -> String,
+    ) -> Result<Option<Task>, BoardError> {
         let in_hand = self.ledger.open_task_of(member.id)?;
         if member.role != MemberRole::Lead {
             return Ok(in_hand);
@@ -1105,11 +1140,12 @@ impl Board {
         }
         open.sort_by_key(|task| task.id);
         let names: Vec<String> = open.iter().map(|task| task_label(task.id)).collect();
+        let commands: Vec<String> = names.iter().map(|name| command(name)).collect();
         refused(format!(
-            "{} holds {} open; name the one you finish: cf4 task finish {} \"<its result>\"",
+            "{} holds {} open; {name_it}: {}",
             member.name,
             text::and_list(&names),
-            names.join(" | ")
+            commands.join(", or ")
         ))
     }
 
@@ -1614,11 +1650,13 @@ impl Board {
     }
 
     /// A lead's open features it is to be asked of as its turn ends: with nothing to read,
-    /// no task it gave still out, and no question of its own waiting, each open feature it
+    /// no task it gave still out, and no question of its own unanswered (about any of its
+    /// features), each open feature it
     /// was not asked of yet (in this round of it).
     fn to_ask_whether_finished(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
         if !self.ledger.unread_for_member(lead.id)?.is_empty()
             || !self.ledger.open_tasks_given_by(lead.id)?.is_empty()
+            || !self.ledger.unanswered_questions_from(lead.id)?.is_empty()
         {
             return Ok(Vec::new());
         }
@@ -2075,12 +2113,92 @@ mod tests {
         assert!(l.board.ledger().unread_for_person(l.project.id).unwrap().is_empty());
     }
 
+    /// A lead that holds B with A sent back to it: A finished, checked and reopened with a
+    /// defect the lead has read; B open, with its task (T-4) out with w2.
+    fn a_reopened_beside_b(l: &Leads) -> (Task, Task, Task) {
+        let a = l.feature_built_by("A", &l.w1);
+        l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+        let b = l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+        let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
+        l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
+        assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap().len(), 1, "the defect, read");
+        (l.board.reread(a.id).unwrap(), l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap())
+    }
+
+    #[test]
+    fn a_question_about_a_reopened_feature_leaves_the_feature_in_hand_as_it_was_and_its_answer_returns_to_it() {
+        let l = leads(true);
+        let (a, b, b_task) = a_reopened_beside_b(&l);
+        // Which feature is not guessed: a question that names none is refused, naming both.
+        let Err(BoardError::Refused(why)) = l.board.ask(&l.lead, None, "Which bytes?") else {
+            panic!("a question is about one feature")
+        };
+        assert!(why.contains("T-1") && why.contains("T-3") && why.contains("cf4 ask T-"), "{why}");
+
+        let asked = l.board.ask(&l.lead, Some(a.id), "Is a line end after hi a defect too?").unwrap();
+        assert_eq!((asked.task_id, asked.to), (Some(a.id), Party::Member(member_of(l.chief()).id)));
+        // A stays sent back; B and its worker's task are as they were.
+        assert_eq!(l.board.reread(a.id).unwrap().state, TaskState::Reopened);
+        assert_eq!((l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap()), (b.clone(), b_task.clone()));
+
+        let answer = l.board.answer(l.chief(), &l.project, asked.id, "Yes: exactly the two bytes hi.").unwrap();
+        assert_eq!((answer.task_id, answer.to), (Some(a.id), Party::Member(member_of(&l.lead).id)));
+        let read = l.board.inbox(&l.lead, &l.project).unwrap();
+        assert_eq!((read.len(), read[0].kind, read[0].task_id), (1, MessageKind::Answer, Some(a.id)));
+        assert_eq!(l.board.reread(a.id).unwrap().state, TaskState::Reopened);
+        assert_eq!((l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap()), (b, b_task));
+
+        // A question about B, named, is B's: B waits for its answer.
+        let about_b = l.board.ask(&l.lead, Some(3), "Bye with a capital B?").unwrap();
+        assert_eq!(about_b.task_id, Some(3));
+        assert_eq!(l.board.reread(3).unwrap().state, TaskState::Waiting);
+        // And a lead asks only about what it holds.
+        assert!(matches!(l.board.ask(&l.lead, Some(2), "w1's?"), Err(BoardError::Refused(_))));
+    }
+
+    #[test]
+    fn no_lead_is_asked_whether_it_is_finished_while_a_question_of_its_is_outstanding() {
+        let l = leads(true);
+        let lead = member_of(&l.lead).id;
+        // A sent back while the lead holds nothing else, and its question about A put.
+        let a = l.feature_built_by("A", &l.w1);
+        l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+        l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi!").unwrap();
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        let asked = l.board.ask(&l.lead, None, "Is a line end a defect too?").unwrap();
+        assert_eq!(asked.task_id, Some(a.id), "the one open feature, unnamed");
+        assert!(!l.board.turn_end_counts(lead).unwrap());
+        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(l.unread_for(&l.lead).is_empty());
+
+        // Answered and read: now, quiet with A open, it is asked once.
+        l.board.answer(l.chief(), &l.project, asked.id, "Yes.").unwrap();
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        assert!(l.board.turn_ended(lead).unwrap());
+        let nudge = l.unread_for(&l.lead);
+        assert_eq!((nudge.len(), nudge[0].kind, nudge[0].task_id), (1, MessageKind::Nudge, Some(a.id)));
+
+        // With B in hand and a question about reopened A outstanding: nothing either.
+        let l = leads(true);
+        let (a, _, _) = a_reopened_beside_b(&l);
+        let lead = member_of(&l.lead).id;
+        // B's task reported and accepted, and the report read: nothing is out.
+        l.board.inbox(&l.w2, &l.project).unwrap();
+        let done = l.board.task_finish(&l.w2, None, "written").unwrap();
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        l.board.accepted(l.board.may_accept(&l.lead, &l.project, done.id).unwrap().id).unwrap();
+        assert!(l.board.turn_end_counts(lead).unwrap(), "without the question, it would be asked");
+        l.board.ask(&l.lead, Some(a.id), "Line end?").unwrap();
+        assert!(!l.board.turn_end_counts(lead).unwrap());
+        assert!(!l.board.turn_ended(lead).unwrap());
+    }
+
     #[test]
     fn a_lead_waiting_for_an_answer_is_not_asked_whether_it_is_finished() {
         let l = leads(true);
         let lead = member_of(&l.lead).id;
         l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
-        l.board.ask(&l.lead, "Which file?").unwrap();
+        l.board.ask(&l.lead, None, "Which file?").unwrap();
         assert!(!l.board.turn_end_counts(lead).unwrap());
         assert!(!l.board.turn_ended(lead).unwrap());
         assert!(l.unread_for(&l.lead).is_empty());
@@ -2779,7 +2897,7 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.ask(&demo.worker, "Which greeting?").unwrap();
+        demo.board.ask(&demo.worker, None, "Which greeting?").unwrap();
         assert!(!demo.board.turn_ended(worker).unwrap());
         let asked = read(&demo, &demo.chief);
         assert_eq!(asked.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Question]);
@@ -2949,7 +3067,7 @@ mod tests {
         let demo = demo();
         let task = given(&demo);
         read(&demo, &demo.worker);
-        demo.board.ask(&demo.worker, "Add a README too?").unwrap();
+        demo.board.ask(&demo.worker, None, "Add a README too?").unwrap();
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         let asked = read(&demo, &demo.chief);
         let question = asked.iter().find(|m| m.kind == MessageKind::Question).unwrap().id;
@@ -3376,7 +3494,7 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
 
-        let question = demo.board.ask(&demo.worker, "Which greeting?").unwrap();
+        let question = demo.board.ask(&demo.worker, None, "Which greeting?").unwrap();
         assert_eq!(question.to, Party::Member(member_of(&demo.chief).id));
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Waiting);
         // A member that waits for an answer is not nudged.
@@ -3401,7 +3519,7 @@ mod tests {
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
 
         // The Chief's own question goes to the person.
-        let up = demo.board.ask(&demo.chief, "Ship it?").unwrap();
+        let up = demo.board.ask(&demo.chief, None, "Ship it?").unwrap();
         assert_eq!(up.to, Party::Person);
         let mine = demo.board.inbox(&Caller::Person, &demo.project).unwrap();
         assert_eq!(mine.len(), 1);

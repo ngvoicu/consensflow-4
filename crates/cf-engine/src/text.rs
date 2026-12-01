@@ -55,7 +55,8 @@ pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&
     let mut text = format!(
         "{task}, which you finished, is sent back by {by}: {defect}\n\nFix it, yourself or with a \
          worker, and check it yourself. Then finish it again, naming it: cf4 task finish {task} \
-         \"<what you changed, and what you checked>\"."
+         \"<what you changed, and what you checked>\". To ask about it: cf4 ask {task} \
+         \"<your question>\"."
     );
     if let Some(in_hand) = in_hand {
         text.push_str(&format!(

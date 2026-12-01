@@ -1204,6 +1204,20 @@ impl Ledger {
         )
     }
 
+    /// The questions a member put that nobody has answered yet, oldest first.
+    pub fn unanswered_questions_from(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages AS q
+                 WHERE q.from_member = ?1 AND q.kind = 'question'
+                   AND NOT EXISTS (SELECT 1 FROM messages AS a WHERE a.reply_to = q.id AND a.kind = 'answer')
+                 ORDER BY q.id"
+            ),
+            [member_id],
+            message_row,
+        )
+    }
+
     /// Every message of a project, to anyone, oldest first.
     pub fn messages_of(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(

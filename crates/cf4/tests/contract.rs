@@ -6899,6 +6899,112 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
 }
 
+/// Through the host: a lead holding B, with A sent back to it, asks about A by naming it. The
+/// question goes to the Chief about A; B and its worker's task stay as they were (B is not
+/// made to wait); the Chief's answer comes back to the lead about A.
+#[test]
+fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_about_a() {
+    let scene = Scene::new(Door::TypedLine);
+    let (asked, answer, go_b) = (scene.o("asked.txt"), scene.o("answer.txt"), scene.o("go-b"));
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null && cf4 task rework T-1 'hello.txt must hold exactly hi' > /dev/null",
+            "cf4 inbox > q.txt && cf4 answer \"$(sed -n 's/^\\(m-[0-9]*\\) · question.*/\\1/p' q.txt)\" 'Yes: exactly the two bytes hi.' > /dev/null",
+        ],
+    );
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            LEAD_OPENS_AND_GIVES,
+            &format!(
+                "{LEAD_CHECKS_AND_FINISHES} && cf4 feature open 'Say bye' --brief 'bye.txt holding bye' > /dev/null && \
+                 cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null"
+            ),
+            &format!("cf4 inbox > /dev/null && cf4 ask T-1 'Is a line end after hi a defect too?' > {asked} 2>&1"),
+            &format!("cf4 inbox > {answer}"),
+        ],
+    );
+    scene.member("w1", "worker", &[WORKER_WRITES_HI]);
+    scene.member(
+        "w2",
+        "worker",
+        &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
+    );
+    scene.cf4(&["say", "lead1", "A, then B."]);
+    wait(30, "the lead's question", || scene.out("asked.txt").contains("is sent to chief"));
+    // A stays sent back; B is not made to wait, and its worker's task is as it was.
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Reopened));
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
+    assert_eq!(scene.task_state("T-4"), Some(TaskState::Working));
+    wait(30, "the answer", || scene.out("answer.txt").contains("answer from chief · T-1"));
+    assert!(scene.out("answer.txt").contains("Yes: exactly the two bytes hi."), "{}", scene.out("answer.txt"));
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Reopened));
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
+    assert_eq!(scene.task_state("T-4"), Some(TaskState::Working));
+    // In the store: the question and its answer are both about T-1.
+    std::fs::write(&go_b, "").unwrap();
+    let store = store_of(&scene);
+    let project = store.projects().unwrap()[0].id;
+    let about: Vec<(cf_proto::MessageKind, Option<i64>)> = store
+        .messages_of(project)
+        .unwrap()
+        .iter()
+        .filter(|m| matches!(m.kind, cf_proto::MessageKind::Question | cf_proto::MessageKind::Answer))
+        .map(|m| (m.kind, m.task_id))
+        .collect();
+    assert_eq!(about, [(cf_proto::MessageKind::Question, Some(1)), (cf_proto::MessageKind::Answer, Some(1))]);
+}
+
+/// Through the host: a lead with A sent back to it asks about A while the Chief is away. While
+/// the question is outstanding, the board asks the lead nothing, however its turns end; once
+/// the answer is read and the lead goes quiet with A open, it is asked once.
+#[test]
+fn no_finish_reminder_reaches_a_lead_while_its_question_is_outstanding() {
+    let scene = Scene::new(Door::TypedLine);
+    let (asked, nudged) = (scene.o("asked.txt"), scene.o("nudged.txt"));
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null",
+            "cf4 inbox > q.txt && cf4 answer \"$(sed -n 's/^\\(m-[0-9]*\\) · question.*/\\1/p' q.txt)\" 'Yes: exactly the two bytes hi.' > /dev/null",
+        ],
+    );
+    scene.cf4(&["team", "stop", "chief"]);
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi' > /dev/null",
+            &format!("cf4 inbox > /dev/null && cf4 ask 'Is a line end after hi a defect too?' > {asked} 2>&1"),
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > {nudged}"),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Get hello.txt holding hi added."]);
+    scene.wait_task("T-1", TaskState::Finished);
+    // You send it back; the lead asks the Chief, which is away.
+    scene.cf4(&["task", "rework", "T-1", "hello.txt must hold exactly hi"]);
+    wait(20, "the lead's question", || scene.out("asked.txt").contains("is sent to chief"));
+    std::thread::sleep(Duration::from_millis(2500));
+    let store = store_of(&scene);
+    let project = store.projects().unwrap()[0].id;
+    let nudges = |store: &cf_ledger::Ledger| {
+        store.messages_of(project).unwrap().iter().filter(|m| m.kind == cf_proto::MessageKind::Nudge).count()
+    };
+    assert_eq!(nudges(&store), 0, "no reminder while the question is outstanding");
+    assert!(waiting_for(&scene, "lead1").is_empty());
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Reopened));
+    // Answered: the lead reads it and goes quiet with T-1 open, and is asked once.
+    scene.cf4(&["team", "start", "chief"]);
+    wait(30, "the board's question", || scene.out("nudged.txt").contains("Is it finished?"));
+    assert!(scene.out("nudged.txt").contains("nudge from board · T-1"), "{}", scene.out("nudged.txt"));
+    assert_eq!(nudges(&store_of(&scene)), 1);
+}
+
 /// A lead whose turn ends with its feature open, nothing of its own out and no question
 /// waiting is asked once, by the board, whether the feature is finished; asking finishes
 /// nothing, and nothing goes to the Chief. With each way a harness hands over what the agent

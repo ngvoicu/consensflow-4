@@ -11,7 +11,9 @@ For an agent on the team
   cf4 inbox                           read what is new for you
   cf4 task show                       read the task you hold again
   cf4 task finish \"<result>\"          report your task's result, in one line
-  cf4 ask \"<question>\"                ask the Chief (the Chief asks the person)
+  cf4 ask [T-n] \"<question>\"          ask whoever gave you your work (the Chief asks the
+                                      person); a lead names the feature it is about when one
+                                      was sent back to it
   cf4 answer <m-n> \"<answer>\"         answer a question put to you
   cf4 say <name|you> \"<text>\"         write to a team member, or to the person (\"you\")
 
@@ -421,9 +423,23 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 Command::Call(BoardCall::ForYou)
             }
         }
-        ["ask", ..] => Command::Call(BoardCall::Ask {
-            question: text_of(&all[1..], "the question")?,
-        }),
+        ["ask", ..] => {
+            // A lead names the feature its question is about first, as a finish does; named
+            // before `--` only.
+            let before = words.get(1..).unwrap_or(&[]);
+            let (task_id, before) = match before.split_first() {
+                Some((first, more))
+                    if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) =>
+                {
+                    (Some(first.clone()), more)
+                }
+                _ => (None, before),
+            };
+            Command::Call(BoardCall::Ask {
+                question: text_of(&[before, after.as_slice()].concat(), "the question")?,
+                task_id,
+            })
+        }
         ["say", ..] => Command::Call(BoardCall::Say {
             to: one(&all, 1, "who to write to")?.to_owned(),
             body: text_of(all.get(2..).unwrap_or(&[]), "the text")?,
@@ -862,8 +878,19 @@ mod tests {
         assert_eq!(
             call(&["ask", "Which greeting?"]),
             BoardCall::Ask {
-                question: "Which greeting?".to_owned()
+                question: "Which greeting?".to_owned(),
+                task_id: None
             }
+        );
+        assert_eq!(
+            call(&["ask", "T-1", "Is", "a", "line", "end", "a", "defect?"]),
+            BoardCall::Ask { question: "Is a line end a defect?".to_owned(), task_id: Some("T-1".to_owned()) }
+        );
+        // A question that is only a task's name is the question, and one after -- is all text.
+        assert_eq!(call(&["ask", "T-1"]), BoardCall::Ask { question: "T-1".to_owned(), task_id: None });
+        assert_eq!(
+            call(&["ask", "--", "T-1", "or", "T-2?"]),
+            BoardCall::Ask { question: "T-1 or T-2?".to_owned(), task_id: None }
         );
         assert_eq!(
             call(&["answer", "m-4", "Use", "hi."]),

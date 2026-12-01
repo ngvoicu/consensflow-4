@@ -343,8 +343,12 @@ pub enum BoardCall {
     /// Every message in the project, to anyone and from anyone, read or not, oldest first.
     /// Marks nothing read. The person's alone.
     Log,
+    /// A question about the work the caller holds: `task_id`, or with none the one in its
+    /// hand. A lead names the feature when one was sent back to it beside another.
     Ask {
         question: String,
+        #[serde(default)]
+        task_id: Option<String>,
     },
     Answer {
         message_id: String,

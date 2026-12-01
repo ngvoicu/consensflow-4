@@ -21,10 +21,21 @@ fn tools(role: MemberRole) -> Value {
     let ask = json!({
         "name": "ask",
         "description": if chief { "Ask the person a question." } else { "Ask the Chief a question when you are blocked." },
-        "inputSchema": {
-            "type": "object",
-            "properties": { "question": text("Your question") },
-            "required": ["question"]
+        "inputSchema": if role == MemberRole::Lead {
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": text("Your question"),
+                    "task_id": text("The feature it is about (T-<n>): needed when one was sent back to you; without it, the one you hold")
+                },
+                "required": ["question"]
+            })
+        } else {
+            json!({
+                "type": "object",
+                "properties": { "question": text("Your question") },
+                "required": ["question"]
+            })
         }
     });
     let say = json!({
@@ -209,6 +220,7 @@ fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall
         },
         "ask" => BoardCall::Ask {
             question: need("question")?,
+            task_id: may("task_id")?,
         },
         "answer" => BoardCall::Answer {
             message_id: need("message_id")?,
