@@ -1,20 +1,29 @@
 #!/bin/sh
 # One complete run inside the built window, against real agents, with human approval required:
-# a plain-folder project with one Lead and one worker made with the New project form; a question
-# answered in the inbox; each handoff between team members approved in Review; a wrong file sent
-# back from the feature's card; the correction checked; the app quit and the host stopped with an
-# approval still waiting, and opened again; then closed, quit, stopped and opened once more with
-# the history the same byte for byte, and the Lead asked what it remembers.
+# a plain-folder project with one Lead and one standard worker made with the New project form; a
+# question answered in the inbox; each handoff between team members approved in Review; a wrong
+# file sent back from the feature's card; the app quit and the host stopped with an approval still
+# waiting, and opened again; the correction checked; then closed, quit, stopped and opened once
+# more with the history the same byte for byte, and the Lead asked what it remembers. A harness's
+# own permission prompt on the way is seen apart from the board's approvals and answered in its
+# terminal, once ("Yes"); a question to trust a folder is never answered: it would be saved.
 #
 # The window is a build with the test door (apps/desktop/src/test_door.rs), which no build the
 # person runs has; each press is refused where a person could not make it
 # (scripts/mac-app/page-helpers.js). Neither the pointer, the keyboard nor the screen is used.
 #
-#   scripts/app-run.sh [harness]          harness: pi (the default), claude, codex, ...
+#   scripts/app-run.sh [harness]          pi (the default), codex, claude
+#   WINDOWS_HOST=<ssh host> scripts/app-run.sh [harness]
+#                                         the same, in the Windows window on that machine
+#                                         (scripts/app-run-windows.sh)
 #
-#   MODEL=<model>   the model for both (pi: openai/gpt-5.6-luna; others: the harness's own)
+#   MODEL=<model>   the model for both (pi: openai/gpt-5.6-luna; claude: haiku; codex: its own)
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
+#
+# Codex is told to trust the project's folder for this launch only (-c projects=...). Claude Code
+# has no such flag: its project is a worktree of this repository, whose trust it takes, and the
+# worktree is removed at the end.
 #
 # What it saw is kept in the run's folder (its path is printed first): verdict.txt, steps.log,
 # messages and boards at each reopen, the Lead's last screen. It ends 0 only when every step passed.
@@ -22,25 +31,70 @@ set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HARNESS=${1:-pi}
-if [ "$HARNESS" = pi ]; then MODEL=${MODEL:-openai/gpt-5.6-luna}; else MODEL=${MODEL:-}; fi
+case "$HARNESS" in
+  pi) MODEL=${MODEL:-openai/gpt-5.6-luna} ;;
+  claude) MODEL=${MODEL:-haiku} ;;
+  *) MODEL=${MODEL:-} ;;
+esac
 LIMIT=${LIMIT:-600}
 RUN=$(mktemp -d /tmp/cf4-app-run.XXXXXX)
 OUT=$RUN/out
-mkdir -p "$RUN/project" "$OUT"
-echo demo > "$RUN/project/README.md"
+mkdir -p "$OUT"
 echo "run: $RUN"
 
-if [ "${BUILD:-1}" != 0 ]; then
+# ---- The platform: what differs between this Mac and a Windows machine. --------------------
+# PROJECT is the project's folder as the window and the host see it. scripts/app-run-windows.sh
+# defines each of these again for a Windows machine.
+
+# Makes the project's folder, with a README, and sets PROJECT.
+make_project() {
+  PROJECT=$RUN/project
+  if [ "$HARNESS" = claude ]; then
+    git -C "$ROOT" worktree add -q --detach "$PROJECT" HEAD
+  else
+    mkdir -p "$PROJECT"
+  fi
+  echo demo > "$PROJECT/README.md"
+}
+remove_project() {
+  if [ "$HARNESS" = claude ]; then git -C "$ROOT" worktree remove --force "$PROJECT" 2> /dev/null || true; fi
+}
+build_all() {
   (cd "$ROOT" && cargo build -q)
   (cd "$ROOT/apps/ui" && pnpm build > /dev/null 2>&1)
   (cd "$ROOT/apps/desktop" && CARGO_TARGET_DIR=target/test-door cargo build -q --features pages-inside,test-door)
-fi
-WINDOW=$ROOT/apps/desktop/target/test-door/debug/cf-desktop
-CF4=$ROOT/target/debug/cf4
-
-APP=
+}
+# Runs a piece of script in the window's page, and prints its value.
 door() { python3 "$ROOT/scripts/mac-app/door.py" "$RUN/door.sock" "$1"; }
-cf() { CF4_SOCKET="$RUN/home/host.sock" "$CF4" --project "$RUN/project" "$@"; }
+cf() { CF4_SOCKET="$RUN/home/host.sock" "$ROOT/target/debug/cf4" --project "$PROJECT" "$@"; }
+# Opens the window on the run's home, and waits for its door.
+open_window() {
+  rm -f "$RUN/door.sock"
+  CONSENSFLOW4_HOME="$RUN/home" CF4_HOST_BIN="$ROOT/target/debug/cf-host" CF4_TEST_DOOR="$RUN/door.sock" \
+    "$ROOT/apps/desktop/target/test-door/debug/cf-desktop" >> "$RUN/app.log" 2>&1 &
+  APP=$!
+  n=0
+  until [ -S "$RUN/door.sock" ]; do
+    n=$((n + 1))
+    [ "$n" -le 60 ] || fail "the window opened no door within 60 s"
+    sleep 1
+  done
+}
+quit_window() {
+  if [ -n "$APP" ]; then kill "$APP" 2> /dev/null || true; wait "$APP" 2> /dev/null || true; fi
+  APP=
+}
+stop_host() { CONSENSFLOW4_HOME="$RUN/home" "$ROOT/target/debug/cf4" host stop > /dev/null 2>&1 || true; }
+# A file of the project: written with printf's escapes, and read.
+put_file() { printf "$2" > "$PROJECT/$1"; }
+get_file() { cat "$PROJECT/$1"; }
+APP=
+
+if [ -n "${WINDOWS_HOST:-}" ]; then
+  . "$ROOT/scripts/app-run-windows.sh"
+fi
+# ---------------------------------------------------------------------------------------------
+
 log() { echo "$*" >> "$OUT/steps.log"; }
 # A question about the board, in Python: b is the board; T(id), M(name) and F() (the Lead's
 # feature) find one thing on it; ready(name) is a member whose harness says it waits for input:
@@ -57,13 +111,14 @@ $1"
 holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
 
 stop_all() {
-  if [ -n "$APP" ]; then kill "$APP" 2> /dev/null || true; wait "$APP" 2> /dev/null || true; APP=; fi
-  CONSENSFLOW4_HOME="$RUN/home" "$CF4" host stop > /dev/null 2>&1 || true
+  quit_window
+  stop_host
 }
 finish() {
   code=$1
   FINISHED=1
   stop_all
+  remove_project
   if [ "$code" = 0 ]; then echo "VERDICT: passed" | tee -a "$OUT/verdict.txt"; else echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"; fi
   echo "kept: $OUT"
   exit "$code"
@@ -76,6 +131,7 @@ on_exit() {
   code=$?
   if [ -z "$FINISHED" ]; then
     stop_all
+    remove_project
     echo "FAIL  the run stopped at a step that did not finish (exit $code); see $OUT/steps.log and $RUN/app.log" | tee -a "$OUT/verdict.txt"
     echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"
   fi
@@ -83,38 +139,52 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-# Waits up to $1 seconds for the board to hold $3; fails with $2 when it does not.
+# A harness's own permission prompt, seen apart from the board's approvals: each member that waits
+# for the person in its terminal has its strip in For you (with the approvals' strip beside it
+# when one waits), and is answered there, "Yes" once. A question to trust a folder fails the run:
+# answered, it would be saved in the harness's own settings.
+PROMPTS=0
+answer_prompts() {
+  blocked=$(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and (m['status'] or {}).get('state')=='blocked'))")
+  for name in $blocked; do
+    msg=$(q "print((M('$name')['status'] or {}).get('msg') or '')")
+    case "$msg" in *[Tt]rust*) fail "$name asks to trust a folder ($msg): not answered, it would be saved" ;; esac
+    sleep 1
+    strips=$(door "return { terminal: window.__t.text('.foryou .strip[data-kind=terminal] .strip-title'), approval: window.__t.text('.foryou .strip[data-kind=approval] .strip-title'), approvalsOn: true }")
+    case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) ;; *) fail "$name waits in its terminal ($msg), and For you has no strip for it: $strips" ;; esac
+    PROMPTS=$((PROMPTS + 1))
+    cf screen "$name" > "$OUT/prompt-$PROMPTS-$name.txt" 2>&1 || true
+    log "harness permission prompt $PROMPTS, $name: $msg; For you: $strips"
+    door "window.__t.btnWhere('Show terminal', '.foryou .strip[data-kind=terminal]', '@$name'); return 1" > /dev/null || fail "no Show terminal for $name"
+    sleep 1
+    door "return window.__t.type('$name', '1')" > /dev/null || fail "$name's terminal could not be typed in"
+    log "answered it in $name's terminal: 1 (Yes, this once)"
+    sleep 3
+  done
+}
+
+# Waits up to $1 seconds for the board to hold $3; fails with $2 when it does not. A harness's
+# prompt on the way is answered.
 wait_for() {
   n=0
   while [ "$n" -lt "$1" ]; do
     if holds "$3"; then return 0; fi
+    answer_prompts
     sleep 2
     n=$((n + 2))
   done
   fail "$2: not within $1 s"
 }
 
-open_window() {
-  rm -f "$RUN/door.sock"
-  CONSENSFLOW4_HOME="$RUN/home" CF4_HOST_BIN="$ROOT/target/debug/cf-host" CF4_TEST_DOOR="$RUN/door.sock" \
-    "$WINDOW" >> "$RUN/app.log" 2>&1 &
-  APP=$!
-  n=0
-  until [ -S "$RUN/door.sock" ]; do
-    n=$((n + 1))
-    [ "$n" -le 60 ] || fail "the window opened no door within 60 s"
-    sleep 1
-  done
+# The window opened, and the helpers in its page.
+window_up() {
+  open_window
   sleep 3
   door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
 }
-quit_window() {
-  kill "$APP" 2> /dev/null || true
-  wait "$APP" 2> /dev/null || true
-  APP=
-}
-stop_host() {
-  CONSENSFLOW4_HOME="$RUN/home" "$CF4" host stop > /dev/null 2>&1 || true
+# The host stopped, and seen to be.
+host_down() {
+  stop_host
   ! cf project list > /dev/null 2>&1 || fail "the host still answers after it was stopped"
 }
 # Approves, in Review, the first message waiting for approval, and logs which.
@@ -134,25 +204,36 @@ until_finished() {
     state=$(q "f=F(); print((f['state'] if f else 'none') + ' ' + str(b['approvalsForYou']) + ' ' + str(b['unreadForYou']))")
     set -- $state
     if [ "$1" = finished ]; then
-      python3 -c "import sys; sys.exit(0 if open(sys.argv[1]).read() in ('hi', 'hi\n') else 1)" "$RUN/project/hello.txt" \
-        || fail "$2: the feature was finished with hello.txt holding $(od -c "$RUN/project/hello.txt" | head -1)"
+      get_file hello.txt > "$OUT/hello.txt" 2> /dev/null || true
+      python3 -c "import sys; sys.exit(0 if open(sys.argv[1], 'rb').read() in (b'hi', b'hi\n', b'hi\r\n') else 1)" "$OUT/hello.txt" \
+        || fail "the feature was finished with hello.txt holding $(od -c "$OUT/hello.txt" | head -1)"
       return 0
     fi
     if [ "$3" -gt 0 ]; then fail "an unexpected question came to you: $(cf inbox 2>&1 | head -3)"; fi
     if [ "$2" -gt 0 ]; then approve_one; fi
+    answer_prompts
     sleep 2
     n=$((n + 2))
   done
   fail "the feature was not finished within $LIMIT s"
 }
 
+if [ "${BUILD:-1}" != 0 ]; then build_all; fi
+make_project
+# The harness's own arguments for both members, one on each line, as the form takes them.
+case "$HARNESS" in
+  codex) ARGS=$(printf '%s\n%s' "-c" "projects={\"$PROJECT\"={trust_level=\"trusted\"}}") ;;
+  *) ARGS= ;;
+esac
+ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
+
 # 1. The team, from the New project form.
-open_window
+window_up
 door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New project"
-door "const t = window.__t; t.set('input[name=directory]', '$RUN/project'); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
+door "const t = window.__t; t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
-door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); if ('$MODEL') { t.set('input[aria-label=\"Model for lead 1\"]', '$MODEL'); t.set('input[aria-label=\"Model for worker 1\"]', '$MODEL'); } t.btn('Start project', 'dialog'); return 1" > /dev/null \
+door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); if ('$MODEL') { t.set('input[aria-label=\"Model for lead 1\"]', '$MODEL'); t.set('input[aria-label=\"Model for worker 1\"]', '$MODEL'); } if ($ARGS_JS) { t.set('textarea[aria-label=\"Arguments for lead 1\"]', $ARGS_JS); t.set('textarea[aria-label=\"Arguments for worker 1\"]', $ARGS_JS); } t.btn('Start project', 'dialog'); return 1" > /dev/null \
   || fail "Start project was not pressed"
 wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
 holds "M('w1')['role']=='worker' and M('w1')['tier']=='standard'" || fail "w1 is not a standard worker"
@@ -204,7 +285,7 @@ door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
 pass "7 $FEATURE finished by lead1 with hello.txt holding hi; its one result read in the inbox"
 
 # 7. A wrong file, sent back from the feature's card.
-printf 'hi!\n' > "$RUN/project/hello.txt"
+put_file hello.txt 'hi!\n'
 door "window.__t.card('$FEATURE'); return 1" > /dev/null || fail "$FEATURE's card could not be opened"
 sleep 1
 door "window.__t.set('textarea[aria-label=\"The defect, and how to see it\"]', 'hello.txt holds hi! (with an exclamation mark): it must hold exactly hi.'); window.__t.btn('Send it back', '.drawer'); return 1" > /dev/null \
@@ -219,8 +300,8 @@ wait_for "$LIMIT" "the fix's handoff to wait for approval" "b['approvalsForYou']
 cf messages --all > "$OUT/messages-pending.txt"
 cf approvals > "$OUT/approvals-pending.txt"
 quit_window
-stop_host
-open_window
+host_down
+window_up
 cf messages --all > "$OUT/messages-pending-after.txt"
 cf approvals > "$OUT/approvals-pending-after.txt"
 cmp -s "$OUT/messages-pending.txt" "$OUT/messages-pending-after.txt" || fail "the messages changed across the host's restart"
@@ -254,8 +335,8 @@ cf messages --all > "$OUT/messages-before.txt"
 door "window.__t.btn('Close', '.command-bar'); return 1" > /dev/null || fail "Close was not pressed"
 wait_for 30 "the project to pause" "b['project']['paused']"
 quit_window
-stop_host
-open_window
+host_down
+window_up
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
 wait_for 120 "lead1 to come back ready" "M('lead1')['running'] and ready('lead1')"
 cf board > "$OUT/board-after.txt"
@@ -285,5 +366,8 @@ grep -q -w 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/l
   || fail "lead1's answer does not name the word and the defect: $(cut -c1-200 "$OUT/lead1-answer.txt")"
 pass "12 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
 
+if [ "$PROMPTS" -gt 0 ]; then
+  pass "13 $PROMPTS harness permission prompt(s), each with its own strip in For you beside the board's approvals, answered in the terminal (steps.log)"
+fi
 cf messages --all > "$OUT/messages.txt"
 finish 0

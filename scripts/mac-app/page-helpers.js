@@ -50,6 +50,15 @@ window.__t = (() => {
       }
       throw new Error(`button ${text}: ${why.join("; ")}`);
     },
+    /** Presses the button whose words are `text` inside the one of `sel` whose words hold `has`. */
+    btnWhere: (text, sel, has) => {
+      const box = [...document.querySelectorAll(sel)].find((one) => one.textContent.includes(has));
+      if (!box) throw new Error(`no ${sel} with ${has}`);
+      const button = [...box.querySelectorAll("button")].find((b) => b.textContent.trim() === text && !b.disabled);
+      if (!button) throw new Error(`no button ${text} in ${sel} with ${has}`);
+      reachable(button, `button ${text}`).click();
+      return text;
+    },
     /** Fills a field, a text area or a choice, as typing or choosing it would. */
     set: (sel, value) => {
       const el = reachable(one(sel), sel);
