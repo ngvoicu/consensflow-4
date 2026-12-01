@@ -1,0 +1,59 @@
+# MVP1: a real project for a day, from the desktop app (checklist, kept up to date)
+
+The owner, 2026-12-01: "For MVP1, I want to run a real project for a day entirely from the desktop app on Mac or Windows. I can set up the team in a plain folder, brief a Lead, choose 'do with your own hands' or delegate, route work by role and tier, handle questions and approvals, send work back, and reopen the app with its history and pending work intact." The owner's words are kept in `.specs/inputs/coordination/owner-2026-12-01-mvp1.txt`.
+
+✅ shown with real agents (the run is linked) · ◐ partly, or on an earlier build · ✗ not yet, with what blocks it
+
+Last updated 2026-12-01, at `98b29a7`.
+
+## 1. The day, from the app
+
+| | Mac | Windows |
+|---|---|---|
+| Open the app | ✅ `scripts/app.sh` builds and opens it on your own home ([picture](LEAD/app/pictures/app-opened-by-scripts-app-sh.png)) | ✗ **The app is not built for Windows.** Only the host and `cf4` are (cross-built). Blocks every Windows row below that says "from the app" |
+| Set up the team in a plain folder | ✅ New project: no Chief, one to three leads, workers ([solo](LEAD/app/runs/solo.log), [three leads](LEAD/app/runs/three-leads.log)). The form ran in the window's pages in a test browser; the built app shows the same pages | ✗ no app. From the command line: ✅ a Chief and a worker on Pi and on Codex ([W2](CF4-W2/chief-and-worker.md), [W3](CF4-W3/codex-sandbox.md)) |
+| Brief a Lead | ✅ typed into the lead's terminal ([solo](LEAD/app/runs/solo.log)) | ✗ no app; no lead run on Windows yet |
+| Do with your own hands, or delegate | ✅ both ([solo](LEAD/app/runs/solo.log) delegates, [solo2](LEAD/app/runs/solo2.log) does it itself); a switch on the lead's terminal, told once per change (stand-in test) | ✗ no app |
+| Route work by role and tier | ✗ **Not built.** The board knows roles (Chief, lead, worker), and the coordinator names the worker itself. ConsensFlow 3's tiers (critical, complex, standard, light for every role, with the coordinator choosing the tier and the board choosing the member) are not in ConsensFlow 4 | ✗ the same |
+| Questions | ✅ a worker's question to its lead, answered by that lead ([three leads](LEAD/app/runs/three-leads.log)). ◐ a lead's question to the Chief or to you: stand-in tests only. ◐ answering from the window's inbox: built, not run today | ◐ a Codex worker's questions, answered by a Codex Chief through the board over SSH; that run failed for a sandbox reason ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)) |
+| Approvals (a harness's permission prompt) | ◐ the board shows "Waiting for you" and holds back what would type into it, and you answer in the terminal. Not run today | ◐ Claude Code's trust question was shown as waiting, through the board ([W4](CF4-W4/status-reply.md)) |
+| Send work back | ✅ the Chief sent a defect to a lead and checked the fix, 5 runs on Pi ([proof](LEAD/finish-and-check.md)). ◐ you sending back from a feature's drawer: built and tested, not run live | ✗ |
+| Reopen the app with history and pending work | ◐ Close, Quit, Reopen, Resume and a killed host, in the built app, with a Chief and a worker ([CF4-17](CF4-17/app-close-reopen-resume.md)). Leads: kept across a killed host on the stand-in only | ✗ no app |
+
+## 2. Each harness: assignment, question and answer, file change, send-back, verified correction
+
+| | Mac | Windows |
+|---|---|---|
+| **Pi** | ✅ assignment, file, send-back, verified correction ([Lead demo, 5 runs](LEAD/finish-and-check.md)) · ✅ question and answer ([three leads](LEAD/app/runs/three-leads.log)) | ✅ assignment, file change ([W2](CF4-W2/chief-and-worker.md)) · ✗ question, send-back, correction: not run |
+| **Codex** | ✅ assignment, file, send-back, verified correction ([one-lead demo, defect round](LEAD/one-lead-demo.md)) · ✅ question and answer ([three leads](LEAD/app/runs/three-leads.log)) | ✅ assignment, file change, from the desktop ([W3 run 6](CF4-W3/runs/6-codex-desktop-passed.txt)) · ✅ question and answer over SSH ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)) · ✗ send-back, correction. Over SSH its sandbox writes nothing; from the desktop it works |
+| **Claude Code** | ◐ assignment, file, send-back and correction passed on 2026-11-29, on the board as it then was, with a copy per task and git ([CF4-17](CF4-17/answer.md)) · ✗ question and answer · to be run again on today's board | ◐ its status reaches the board through the newer ConPTY ([W4](CF4-W4/status-reply.md)) · ✗ the rest. **Blocked:** it needs a folder it trusts (about half a day), and the newer ConPTY shipped with the host (a download: your yes) |
+| **Devin** | ◐ as Claude Code, 2026-11-29 · ✗ question and answer | ✗ not tried |
+| **Muse Code** | ◐ as Claude Code, 2026-11-29 · ✗ question and answer | ✗ **Blocked:** on Windows, Muse Code never asks the status question, with either ConPTY. It needs a Muse change or another way to report; no estimate |
+| **agy** | ◐ as Claude Code, 2026-11-29 · ✗ question and answer | ✗ **Blocked:** a sign-in on the desktop first, then about a day ([W4](CF4-W4/status-reply.md)) |
+
+A run that shows all five items for one harness in one project, on today's board, is still to be written: one live test per harness (worker and coordinator on that harness, with a planted defect), run on each OS.
+
+## 3. One mixed-harness project with three Leads
+
+| | Mac | Windows |
+|---|---|---|
+| Three leads, mixed harnesses, a shared worker's question reaching the right lead | ✅ lead1 Pi, lead2 Codex, lead3 Pi, w1 Pi, w2 Codex: w1 worked for lead3 and then lead1, and each question went to the lead that gave the task ([three leads](LEAD/app/runs/three-leads.log), [board](LEAD/app/pictures/three-leads-board.png)) | ✗ no app. From the command line it could run with Pi and Codex on the desktop; not run |
+
+## What blocks a full day
+
+1. **Windows has no app.** The desktop app is built for the Mac only.
+2. **Routing by role and tier is not built.**
+3. **A busy worker:**
+   - a lead that names one is told who is free, or to give the task later;
+   - nothing waits in line for the worker, and the lead is not told when it frees.
+4. **The six-harness matrix on today's board.** Only Pi and Codex have shown all five items today, and only on the Mac.
+5. **Windows harnesses:**
+   - Claude Code: a trusted folder, and the ConPTY files;
+   - agy: a sign-in;
+   - Muse Code: no status question;
+   - Devin: untried.
+6. **Not run live today:**
+   - you answering a question or an approval from the window;
+   - you sending a feature back from its drawer;
+   - reopening the app with leads mid-work.
+7. **The app is built from source** (`scripts/app.sh`), unsigned. A store from an earlier build of this alpha is refused, not read.

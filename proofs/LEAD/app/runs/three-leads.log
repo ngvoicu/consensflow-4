@@ -1,0 +1,88 @@
+Made in the window's New project form (pages in a test browser, through the dev server's bridge): a plain folder, no Chief, lead1 Pi, lead2 Codex, lead3 Pi, w1 Pi, w2 Codex (Codex with -a never -s workspace-write and the folder trusted for the launch, typed into its arguments box). Each lead briefed by typing into its terminal.
+
+== The board ==
+three (/private/tmp/cf4-three.UhDA2N/three)
+Team
+  lead1  lead  pi  idle (turn ended)
+  lead2  lead  codex  idle (turn ended)
+  lead3  lead  pi  idle (turn ended)
+  w1  worker  pi  not running
+  w2  worker  codex  not running
+Tasks
+  T-1  finished by lead3  lead3  Add three.txt
+  T-2  finished  w1  Write three.txt
+  T-3  finished by lead2  lead2  Add two.txt
+  T-4  finished  w2  Write two.txt after ask
+  T-5  finished by lead1  lead1  Add one.txt
+  T-6  finished  w1  Write one.txt after asking
+For you: 3 unread; read with: cf4 inbox
+
+== The verdict (cf4-demo-verdict --leads-sharing) ==
+DEMO PASSED: each lead finished its feature with a worker it shared, each worker's question came to the lead that gave its task, and each result came to you once: lead1: T-5 by w1 (1 question(s) to it); lead2: T-3 by w2 (1 question(s) to it); lead3: T-1 by w1 (1 question(s) to it)
+
+== The files ==
+one.txt:  o n e 
+
+two.txt:  t w o \n 
+
+three.txt:  t h r e e 
+
+
+== Every message (cf4 messages --all) ==
+m-1 · task from lead3 to w1 · T-2
+T-2: Write three.txt
+
+In the project folder, add three.txt containing exactly the single word requested by the lead. Before writing or changing anything, use cf4 ask to ask the lead which word to write. After the lead answers, write the file with that word and report completion.
+---
+m-2 · question from w1 to lead3 · T-2
+Which single word should I write to three.txt?
+---
+m-3 · task from lead2 to w2 · T-4
+T-4: Write two.txt after ask
+
+Before writing anything, use cf4 ask to ask the lead which word to write. Wait for the answer. When the lead answers, write two.txt containing exactly that word, then report completion.
+---
+m-4 · answer from lead3 to w1 · T-2
+three
+---
+m-5 · result from w1 to lead3 · T-2
+T-2 is done: Created three.txt containing exactly the single word “three”.
+---
+m-6 · question from w2 to lead2 · T-4
+Which word should I write to two.txt?
+---
+m-7 · task from lead1 to w1 · T-6
+T-6: Write one.txt after asking
+
+Create one.txt in the project containing exactly the single word requested. Before writing anything, use cf4 ask to ask lead1 which word to write. Do not create or modify one.txt until lead1 answers. After receiving the answer, write exactly that word to one.txt and report completion.
+---
+m-8 · result from lead3 to you · T-1
+T-1 is finished by its lead, lead3: Added three.txt containing exactly the single word “three”; verified its contents by reading the file, and accepted worker T-2 after verification.
+
+This is the feature's one result; lead3 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead3, beside whatever it is doing now.
+---
+m-9 · question from w1 to lead1 · T-6
+Lead1, which single word should I write to one.txt?
+---
+m-10 · answer from lead1 to w1 · T-6
+one
+---
+m-11 · answer from lead2 to w2 · T-4
+two
+---
+m-12 · result from w1 to lead1 · T-6
+T-6 is done: Created one.txt containing exactly the word one.
+---
+m-13 · result from lead1 to you · T-5
+T-5 is finished by its lead, lead1: Added one.txt containing exactly the single word “one”; verified by reading the file after accepting worker task T-6.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-5 on the board, or run: cf4 task check T-5 "<what you verified>". To send a defect back, open T-5, or run: cf4 task rework T-5 "<the defect>". It goes to lead1, beside whatever it is doing now.
+---
+m-14 · result from w2 to lead2 · T-4
+T-4 is done: Wrote two.txt containing exactly: two
+---
+m-15 · result from lead2 to you · T-3
+T-3 is finished by its lead, lead2: Requested two.txt was created by worker w2 after the required cf4 ask/answer; verified the file is exactly four bytes, 'two' plus newline, with no extra content.
+
+This is the feature's one result; lead2 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-3 on the board, or run: cf4 task check T-3 "<what you verified>". To send a defect back, open T-3, or run: cf4 task rework T-3 "<the defect>". It goes to lead2, beside whatever it is doing now.
+---

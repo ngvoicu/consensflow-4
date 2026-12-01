@@ -1,0 +1,18 @@
+== solo2: what the window made (cf4 board) ==
+solo2 (/private/tmp/cf4-solo.kqjzFk/solo2)
+Team
+  lead1  lead (own hands)  pi  idle (turn ended)
+  w1  worker  pi  not running
+Tasks
+  T-5  finished by lead1  lead1  Add hello.txt
+For you: 1 unread; read with: cf4 inbox
+
+== The verdict ==
+DEMO PASSED: lead1 finished T-5 with no Chief, with its own hands: no task given to a worker; its one result came to you (m-7): T-5 is finished by its lead, lead1: Added hello.txt containing exactly hi; verified its contents and 2-byte size with read and shell checks.; hello.txt holds hi
+
+== Every message (cf4 messages --all) ==
+m-7 · result from lead1 to you · T-5
+T-5 is finished by its lead, lead1: Added hello.txt containing exactly hi; verified its contents and 2-byte size with read and shell checks.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-5 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-5 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
