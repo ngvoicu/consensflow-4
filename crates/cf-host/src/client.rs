@@ -584,6 +584,7 @@ mod tests {
             env: cf_base::env::Env::from_pairs([("HOME", tmp.path().join("home").into_os_string())]),
             harnesses: Vec::new(),
             leftovers: crate::Leftovers::default(),
+            crash_at: None,
         };
         let first_sock = tmp.path().join("first.sock");
         let first = Arc::new(HostServer::new(&first_sock).with_board(config()));

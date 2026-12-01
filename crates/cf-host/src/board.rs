@@ -56,6 +56,9 @@ fn only_looks(call: &BoardCall) -> bool {
     )
 }
 
+/// The exit code of a host a test stopped at a step of a change (`BoardConfig::crash_at`).
+pub const CRASHED: i32 = 86;
+
 /// What the host needs to run a board.
 pub struct BoardConfig {
     pub ledger_path: PathBuf,
@@ -67,6 +70,9 @@ pub struct BoardConfig {
     pub harnesses: Vec<Arc<dyn Harness>>,
     /// What is done about what a member's earlier terminals left running.
     pub leftovers: Leftovers,
+    /// A named step of a change at which the host ends at once, as a crash does: for a test
+    /// of what a crash there leaves. `None` outside a test.
+    pub crash_at: Option<String>,
 }
 
 /// What is done, just before a member's terminal starts, about what its earlier terminals
@@ -482,7 +488,15 @@ impl BoardRuntime {
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let ledger = Ledger::open(&cfg.ledger_path)?;
-        let board = Board::new(ledger, Arc::new(SystemClock));
+        let mut board = Board::new(ledger, Arc::new(SystemClock));
+        if let Some(at) = cfg.crash_at.clone() {
+            // At once, with nothing run on the way out: a change not yet kept is not kept.
+            board = board.stopping_at(Arc::new(move |step| {
+                if step == at {
+                    std::process::exit(CRASHED);
+                }
+            }));
+        }
         let harnesses = cfg
             .harnesses
             .iter()
@@ -1491,13 +1505,11 @@ impl BoardRuntime {
                 brief,
                 assignee,
             } => match assignee {
-                // Written, then given. A task that could not be given is taken off again,
-                // so that the next try does not make a second one.
+                // Written and given in one change, or not at all.
                 Some(member) => {
-                    let new = board.task_new(caller, project, &title, &brief)?;
-                    task(self.assign(caller, project, new.id, &member).inspect_err(|_| {
-                        let _ = board.ledger().task_withdraw(new.id);
-                    })?)
+                    let given = board.task_new_given(caller, project, &title, &brief, &member)?;
+                    board.step("a task given, not yet answered");
+                    task(given)
                 }
                 None => task(board.task_new(caller, project, &title, &brief)?),
             },

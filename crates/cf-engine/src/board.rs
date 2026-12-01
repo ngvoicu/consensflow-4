@@ -63,7 +63,12 @@ impl Caller {
 pub struct Board {
     ledger: Ledger,
     clock: Arc<dyn Clock>,
+    stop: Option<StopAt>,
 }
+
+/// What is done as a change reaches one of its named steps: a test's host ends there, as a
+/// crash would, to show what a crash at that step leaves. A board has none outside a test.
+pub type StopAt = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Why a worker is not getting on with its task, as whoever decides on the task is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +134,21 @@ fn member_name_is_plain(name: &str) -> bool {
 
 impl Board {
     pub fn new(ledger: Ledger, clock: Arc<dyn Clock>) -> Self {
-        Self { ledger, clock }
+        Self { ledger, clock, stop: None }
+    }
+
+    /// A board that does `stop` at each named step of a change: for a test of a crash there.
+    #[must_use]
+    pub fn stopping_at(mut self, stop: StopAt) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// A named step of a change, where a test may stop the process.
+    pub fn step(&self, name: &'static str) {
+        if let Some(stop) = &self.stop {
+            stop(name);
+        }
     }
 
     pub fn ledger(&self) -> &Ledger {
@@ -773,6 +792,26 @@ impl Board {
                 self.ledger.task_set_given_by(task.id, Some(member.id))?;
             }
             self.reread(task.id)
+        })
+    }
+
+    /// A task written and given to a worker in one change, with its brief in the worker's
+    /// inbox: kept whole, or not at all. A call interrupted on its way leaves nothing, and
+    /// made again it makes one task; one whose answer was lost is refused when made again,
+    /// since the worker holds the task already.
+    pub fn task_new_given(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        member: &str,
+    ) -> Result<Task, BoardError> {
+        self.ledger.atomic(|| {
+            let task = self.task_new(caller, project, title, brief)?;
+            self.step("a task written, not yet given");
+            let (task, member) = self.may_assign(caller, project, task.id, member)?;
+            self.assigned(caller, &task, &member)
         })
     }
 

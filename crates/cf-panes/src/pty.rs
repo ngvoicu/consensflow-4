@@ -764,14 +764,16 @@ while [ ! -s left.pid ]; do sleep 0.05; done"#
     #[tokio::test]
     async fn a_job_in_a_group_of_its_own_left_by_a_program_that_ended_is_ended_with_its_pane() {
         // A shell with job control puts its background job in a group of its own while the
-        // shell still runs, and then ends normally. The job would save a file a moment
-        // later. Closing the pane ends it, and the wait says so only once it is gone.
+        // shell still runs, and then ends normally. The job would save a file as soon as the
+        // test says so, after the pane is closed. Closing the pane ends it, and the wait says
+        // so only once it is gone. (The job waits for the word and not for a time: on a busy
+        // machine a time could run out before the pane is closed.)
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
         cfg.args = vec![
             "-c".to_owned(),
             r#"set -m
-sh -c 'trap "" HUP; echo $$ > job.pid; sleep 1.7; echo final > saved' </dev/null >/dev/null 2>&1 &
+sh -c 'trap "" HUP; echo $$ > job.pid; while [ ! -e go ]; do sleep 0.02; done; echo final > saved' </dev/null >/dev/null 2>&1 &
 while [ ! -s job.pid ]; do sleep 0.02; done
 "#
             .to_owned(),
@@ -789,7 +791,8 @@ while [ ! -s job.pid ]; do sleep 0.02; done
         }
         assert!(!still, "the job outlived the pane that was said to have ended");
         assert!(ended);
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        std::fs::write(tmp.path().join("go"), "").unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!tmp.path().join("saved").exists(), "it saved after the wait was over");
     }
 

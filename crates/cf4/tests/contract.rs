@@ -334,6 +334,7 @@ fn board_config(root: &Path, harnesses: Vec<Arc<dyn Harness>>, env: Env) -> Boar
         env,
         harnesses,
         leftovers: cf_host::Leftovers::End,
+        crash_at: None,
     }
 }
 
@@ -381,6 +382,8 @@ fn the_host_as_a_process_of_its_own() {
     if env.text("CF4_TEST_LEFTOVERS") == Some("list") {
         config.leftovers = cf_host::Leftovers::ListOnly;
     }
+    // A test can have a host that ends at once at a named step of a change, as a crash does.
+    config.crash_at = env.text("CF4_TEST_CRASH_AT").map(str::to_owned);
     let server = HostServer::new(root.join("host.sock")).with_board(config);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -421,6 +424,16 @@ impl Host {
     /// As [`Host::apart_with`]; with `first`, a folder whose programs the host finds before
     /// any other of the same name.
     fn apart_finding_first(root: &Path, words: &str, only_lists: bool, first: Option<&Path>) -> Self {
+        Self::apart_all(root, words, only_lists, first, None)
+    }
+
+    /// As [`Host::apart`], a host that ends at once, as a crash does, when a change reaches
+    /// the step named `crash_at`.
+    fn apart_crashing_at(root: &Path, words: &str, crash_at: &str) -> Self {
+        Self::apart_all(root, words, false, None, Some(crash_at))
+    }
+
+    fn apart_all(root: &Path, words: &str, only_lists: bool, first: Option<&Path>, crash_at: Option<&str>) -> Self {
         let socket = root.join("host.sock");
         let path = Env::from_process().text("PATH").unwrap_or_default().to_owned();
         let path = first.map_or(path.clone(), |first| format!("{}:{path}", first.display()));
@@ -435,6 +448,7 @@ impl Host {
             .env("CF4_TEST_HOST_ROOT", root)
             .env("CF4_TEST_HOST_HARNESS", words)
             .env("CF4_TEST_LEFTOVERS", if only_lists { "list" } else { "end" })
+            .env("CF4_TEST_CRASH_AT", crash_at.unwrap_or_default())
             .env("PATH", path)
             .output()
             .unwrap();
@@ -455,6 +469,13 @@ impl Host {
             here: None,
             apart: Some((pid, words.to_owned())),
         }
+    }
+
+    /// Waits until a host that is a process of its own has ended by itself, as one a test
+    /// stopped at a step of a change does.
+    fn wait_ended(&mut self) {
+        let (pid, _) = self.apart.take().expect("only a host that is a process of its own ends by itself");
+        wait(10, "the host to end", || !is_running(pid));
     }
 
     /// Ends a host that is a process of its own as a crash does: at once, with nothing
@@ -611,6 +632,13 @@ impl Scene {
     fn apart() -> Self {
         let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
         Self::on(|root| Host::apart(root, &harness))
+    }
+
+    /// A scene whose host is a process of its own that ends at once, as a crash does, when a
+    /// change reaches the step named `step`.
+    fn apart_crashing_at(step: &str) -> Self {
+        let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+        Self::on(|root| Host::apart_crashing_at(root, &harness.words(), step))
     }
 
     /// Kills the host as a crash does. The scene's folder and store stay.
@@ -1234,6 +1262,48 @@ fn a_change_of_the_list_of_projects_is_announced_as_one() {
     std::fs::write(other.join("README.md"), "other\n").unwrap();
     scene.cf4(&["project", "add", &other.to_string_lossy()]);
     assert_eq!(heard(), [true]);
+}
+
+/// A task written and given in one call (`cf4 task new --to`) is one change. A host that
+/// ends between the writing and the giving keeps nothing of it, and the call made again
+/// makes one task, given, with its brief in the worker's inbox once.
+#[test]
+fn a_task_given_as_it_is_written_is_kept_whole_or_not_at_all_and_its_retry_makes_one() {
+    let mut scene = Scene::apart_crashing_at("a task written, not yet given");
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let (ok, _, _) = scene.cf4_raw(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    assert!(!ok, "the host ended before it answered");
+    scene.host.wait_ended();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+
+    let board = scene.board();
+    assert!(board.tasks.is_empty(), "nothing of the interrupted call is kept: {:?}", board.tasks);
+    assert_eq!(member_shown(&scene, "w1").unread, 0, "and nothing is in w1's inbox");
+
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    let board = scene.board();
+    assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
+    assert_eq!((board.tasks[0].assignee.as_deref(), board.tasks[0].state), (Some("w1"), TaskState::Queued));
+    assert_eq!(member_shown(&scene, "w1").unread, 1, "its brief, once");
+}
+
+/// A task written and given by a host that ends before it answers: the call made again is
+/// refused, naming the task the worker holds, and the board has the one task.
+#[test]
+fn a_task_given_whose_answer_was_lost_is_not_made_twice_by_its_retry() {
+    let mut scene = Scene::apart_crashing_at("a task given, not yet answered");
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let (ok, _, _) = scene.cf4_raw(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    assert!(!ok, "the host ended before it answered");
+    scene.host.wait_ended();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+
+    let (ok, _, why) = scene.cf4_raw(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    assert!(!ok && why.contains("w1 still holds T-1"), "{why}");
+    let board = scene.board();
+    assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
+    assert_eq!((board.tasks[0].id.as_str(), board.tasks[0].assignee.as_deref()), ("T-1", Some("w1")));
+    assert_eq!(member_shown(&scene, "w1").unread, 1, "its brief, once");
 }
 
 #[test]

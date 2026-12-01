@@ -50,6 +50,7 @@ async fn main() -> ExitCode {
         // while that terminal lived, and the agent is told so with its first read (the
         // owner's yes of 2026-11-30): `see_to_what_was_left`.
         leftovers: cf_host::Leftovers::End,
+        crash_at: None,
     });
     // Asked to end (Ctrl-C, or a polite signal), the host closes every pane, and everything
     // the panes' programs started, before it goes.
