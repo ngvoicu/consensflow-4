@@ -255,6 +255,67 @@ pub fn lead_demo(
     ))
 }
 
+/// The one-lead project with no Chief, as the person makes it in the window: `lead` has
+/// finished a feature whose file holds exactly the word; its one result came to the person
+/// (and no other result about it); with its own hands on it gave no worker a task, and with
+/// it off it gave at least one. Passed names the feature.
+pub fn lead_alone(lead: &str, asked: Asked<'_>, own_hands: bool, board: &BoardView, log: &[MessageView], file: Option<&[u8]>) -> Verdict {
+    if board.members.iter().any(|m| m.role == MemberRole::Chief) {
+        return Verdict::Failed("the project has a Chief: this is the one with a lead and no Chief".to_owned());
+    }
+    let Some(feature) = board
+        .tasks
+        .iter()
+        .find(|t| t.assignee.as_deref() == Some(lead) && matches!(t.state, TaskState::Finished | TaskState::Checked))
+    else {
+        let held = board.tasks.iter().find(|t| t.assignee.as_deref() == Some(lead));
+        return Verdict::Waiting(match held {
+            Some(t) => format!("{lead} holds {}, which is {}", t.id, state_of(t)),
+            None => format!("{lead} has opened no feature yet"),
+        });
+    };
+    let Some(bytes) = file else {
+        return Verdict::Failed(format!("{} is finished, but there is no {} in the project's folder", feature.id, asked.file));
+    };
+    if !holds_exactly(bytes, asked.word) {
+        return Verdict::Failed(format!("{} is finished, but {} holds \"{}\" and not \"{}\"", feature.id, asked.file, shown(bytes), asked.word));
+    }
+    let results: Vec<&MessageView> = log
+        .iter()
+        .filter(|m| m.kind == MessageKind::Result && m.task_id.as_deref() == Some(feature.id.as_str()))
+        .collect();
+    let Some(result) = results.iter().find(|m| m.to == cf_proto::board::PERSON) else {
+        return Verdict::Failed(format!("{} is finished, and its result did not come to you", feature.id));
+    };
+    if results.len() != 1 {
+        return Verdict::Failed(format!("{} results of {} were written, where one was to come to you", results.len(), feature.id));
+    }
+    let given: Vec<&MessageView> = log
+        .iter()
+        .filter(|m| m.kind == MessageKind::Task && m.from == lead && m.to != lead)
+        .collect();
+    match (own_hands, given.as_slice()) {
+        (true, []) | (false, [_, ..]) => Verdict::Passed(format!(
+            "{lead} finished {} with no Chief, {}; its one result came to you ({}): {}; {} holds {}",
+            feature.id,
+            if own_hands {
+                "with its own hands: no task given to a worker".to_owned()
+            } else {
+                format!("having given {} task(s) to workers", given.len())
+            },
+            result.id,
+            result.body.lines().next().unwrap_or_default(),
+            asked.file,
+            asked.word
+        )),
+        (true, [first, ..]) => Verdict::Failed(format!(
+            "{lead}'s own hands is on, and it gave a worker a task ({} to {})",
+            first.id, first.to
+        )),
+        (false, []) => Verdict::Failed(format!("{lead}'s own hands is off, and it gave no worker a task")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +512,28 @@ mod tests {
         assert!(matches!(lead_demo("lead1", a, b, &fixing, &[a1.clone(), defect.clone()], good), Verdict::Waiting(_)));
         let b_open = lead_board(false, &[("T-1", Checked, true), ("T-3", Finished, false)]);
         assert!(matches!(lead_demo("lead1", a, b, &b_open, &[a1, defect, a2, b1], good), Verdict::Waiting(why) if why.contains("T-3")));
+    }
+
+    #[test]
+    fn a_lead_alone_passes_with_one_result_to_you_and_its_hands_as_set() {
+        use TaskState::*;
+        let asked = Asked { task: "T-1", file: "hello.txt", word: "hi" };
+        let mut view = lead_board(false, &[("T-1", Finished, false)]);
+        view.members.retain(|m| m.role != MemberRole::Chief);
+        let to_you = sent("m-4", "lead1", "you", MessageKind::Result, "T-1", 10);
+        let gave = sent("m-2", "lead1", "w1", MessageKind::Task, "T-2", 5);
+        let good = Some(&b"hi"[..]);
+        assert!(matches!(lead_alone("lead1", asked, true, &view, std::slice::from_ref(&to_you), good), Verdict::Passed(_)));
+        assert!(matches!(lead_alone("lead1", asked, false, &view, &[gave.clone(), to_you.clone()], good), Verdict::Passed(_)));
+        // Hands on and a task given; hands off and none; the result elsewhere; the wrong bytes.
+        assert!(matches!(lead_alone("lead1", asked, true, &view, &[gave, to_you.clone()], good), Verdict::Failed(_)));
+        assert!(matches!(lead_alone("lead1", asked, false, &view, std::slice::from_ref(&to_you), good), Verdict::Failed(_)));
+        let elsewhere = sent("m-4", "lead1", "lead2", MessageKind::Result, "T-1", 10);
+        assert!(matches!(lead_alone("lead1", asked, true, &view, &[elsewhere], good), Verdict::Failed(_)));
+        assert!(matches!(lead_alone("lead1", asked, true, &view, &[to_you], Some(b"hi!")), Verdict::Failed(_)));
+        // Not finished yet: waited for.
+        let mut working = lead_board(false, &[("T-1", Working, false)]);
+        working.members.retain(|m| m.role != MemberRole::Chief);
+        assert!(matches!(lead_alone("lead1", asked, true, &working, &[], None), Verdict::Waiting(_)));
     }
 }

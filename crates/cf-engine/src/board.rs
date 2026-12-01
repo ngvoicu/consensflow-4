@@ -1174,7 +1174,7 @@ impl Board {
                 task_id: Some(task.id),
                 kind: MessageKind::Result,
                 body: &if member.role == MemberRole::Lead {
-                    text::feature_result_body(&task_label(task.id), &member.name, result.trim())
+                    text::feature_result_body(&task_label(task.id), &member.name, result.trim(), to == Party::Person)
                 } else {
                     text::result_body(&task_label(task.id), result.trim())
                 },
@@ -2373,6 +2373,8 @@ mod tests {
         let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
         assert_eq!(told.len(), 1);
         assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(a.id)));
+        // Said to the person as the person's: no word of telling the person.
+        assert!(told[0].body.contains("open T-1 on the board") && !told[0].body.contains("tells the person"), "{}", told[0].body);
         assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
 
         let checked = l.board.task_check(&Caller::Person, &l.project, a.id, "read it myself").unwrap();

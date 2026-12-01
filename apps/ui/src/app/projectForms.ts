@@ -63,6 +63,21 @@ export function specOf(draft: MemberDraft, role: MemberSpec["role"]): MemberSpec
   };
 }
 
+/**
+ * The project to show when the list of projects changes: the one shown, while it is in the
+ * list; the one just started, until the list has heard of it; otherwise the first. `null`
+ * keeps what is shown.
+ */
+export function projectToShow(listed: string[] | null, shown: string | null, justStarted: string | null): string | null {
+  if (!listed || listed.length === 0 || (shown !== null && listed.includes(shown))) {
+    return null;
+  }
+  if (shown !== null && shown === justStarted) {
+    return null;
+  }
+  return listed[0] ?? null;
+}
+
 /** The most leads a project has; the board refuses more. */
 export const LEADS_MOST = 3;
 

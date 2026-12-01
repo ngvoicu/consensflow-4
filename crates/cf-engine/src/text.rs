@@ -74,9 +74,18 @@ pub fn result_body(task: &str, result: &str) -> String {
     format!("{task} is done: {result}")
 }
 
-/// A lead's feature, finished by its lead: its one result, for the Chief (or the person) to
-/// check as it sees fit. The lead has gone on to its next.
-pub fn feature_result_body(task: &str, lead: &str, result: &str) -> String {
+/// A lead's feature, finished by its lead: its one result, for the Chief (or, with no Chief,
+/// the person: `for_person`) to check as it sees fit. The lead has gone on to its next.
+pub fn feature_result_body(task: &str, lead: &str, result: &str, for_person: bool) -> String {
+    if for_person {
+        return format!(
+            "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result; \
+             {lead} is free for its next feature. What you check of it is yours to decide. To record \
+             what you verified, open {task} on the board, or run: cf4 task check {task} \"<what you \
+             verified>\". To send a defect back, open {task}, or run: cf4 task rework {task} \"<the \
+             defect>\". It goes to {lead}, beside whatever it is doing now."
+        );
+    }
     format!(
         "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result; \
          {lead} is free for its next feature. What you check of it, and when, is yours to decide. \

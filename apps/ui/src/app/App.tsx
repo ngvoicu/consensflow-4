@@ -10,7 +10,7 @@ import { waitingForYou } from "./lanes";
 import { boardWithin, type Folds, keep, keepFolds, kept, keptFolds, keptShare, type Panel, SHARE, shareFor, toggled } from "./layout";
 import { FoldButton, Problem } from "./parts";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
-import { isMenuKey } from "./projectForms";
+import { isMenuKey, projectToShow } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { TaskDrawer } from "./TaskDrawer";
@@ -61,9 +61,16 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const main = useRef<HTMLElement>(null);
   const boardBox = useRef<HTMLElement>(null);
 
+  // A project just started is shown at once, before the list of projects has heard of it.
+  const justStarted = useRef<string | null>(null);
   useEffect(() => {
-    if (projects && projects.length > 0 && !projects.some((one) => one.slug === project)) {
-      setProject(projects[0]?.slug ?? null);
+    const listed = projects?.map((one) => one.slug) ?? null;
+    if (project !== null && listed?.includes(project) && justStarted.current === project) {
+      justStarted.current = null;
+    }
+    const next = projectToShow(listed, project, justStarted.current);
+    if (next !== null) {
+      setProject(next);
     }
   }, [projects, project]);
 
@@ -361,6 +368,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
           bridge={link}
           chooseFolder={chooseFolder}
           onStarted={(started, words) => {
+            justStarted.current = started.slug;
             setProject(started.slug);
             setOpenTask(null);
             setSaid(words);

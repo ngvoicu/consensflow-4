@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
-import { argsFromLines, draftOf, isMenuKey, linesFromArgs, menuItemAfter, nameFromFolder, placedWithin, specOf } from "./projectForms";
+import { argsFromLines, draftOf, isMenuKey, linesFromArgs, menuItemAfter, nameFromFolder, placedWithin, specOf, projectToShow } from "./projectForms";
 
 describe("a harness's arguments in a dialog", () => {
   it("are one on each line, each as it is written", () => {
@@ -31,6 +31,19 @@ describe("a member in a dialog", () => {
     expect(specOf({ name: "chief", harness: "claude", model: " opus ", args: "", ownHands: false }, "chief")).toEqual({ name: "chief", role: "chief", harness: "claude", model: "opus", args: [], ownHands: false });
     // Own hands is a Chief's or a lead's: a worker's is never sent as on.
     expect(specOf({ name: "lead1", harness: "pi", model: "", args: "", ownHands: true }, "lead").ownHands).toBe(true);
+  });
+});
+
+describe("the project shown", () => {
+  it("is the one just started, before the list of projects has heard of it", () => {
+    // Started, and not in the list yet: kept. (It went back to the first, and a brief typed
+    // next went to the other project's lead.)
+    expect(projectToShow(["solo"], "solo2", "solo2")).toBeNull();
+    expect(projectToShow(["solo", "solo2"], "solo2", "solo2")).toBeNull();
+    // One that is gone from the list: the first.
+    expect(projectToShow(["solo"], "gone", null)).toBe("solo");
+    expect(projectToShow(["solo"], null, null)).toBe("solo");
+    expect(projectToShow([], null, null)).toBeNull();
   });
 });
 
