@@ -18,7 +18,8 @@ use crate::osc7501::Osc7501Record;
 // carries its check; every message of a project can be listed.
 // 7: a Chief's or a lead's "do with your own hands"; a project's leads are started with it,
 // and those that could not be are said.
-pub const PROTOCOL_VERSION: u32 = 7;
+// 8: a task given to a worker that is busy waits in line for it.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

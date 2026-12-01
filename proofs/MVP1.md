@@ -43,9 +43,7 @@ A run that shows all five items for one harness in one project, on today's board
 
 1. **Windows has no app.** The desktop app is built for the Mac only.
 2. **Routing by role and tier is not built.**
-3. **A busy worker:**
-   - a lead that names one is told who is free, or to give the task later;
-   - nothing waits in line for the worker, and the lead is not told when it frees.
+3. **A busy worker** (your yes of 2026-12-01): a task given to a worker that holds another now waits in line and goes to it, in order, when its task is accepted (engine and host tests). Not yet seen with real agents.
 4. **The six-harness matrix on today's board.** Only Pi and Codex have shown all five items today, and only on the Mac.
 5. **Windows harnesses:**
    - Claude Code: a trusted folder, and the ConPTY files;

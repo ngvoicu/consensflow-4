@@ -13,7 +13,7 @@ use thiserror::Error;
 /// The store's layout as this code reads and writes it. One layout, made whole when the
 /// store is new: no store of ConsensFlow 4 was kept before this one, so there is nothing to
 /// bring up, and a store of an earlier layout of this alpha is refused (it is a scratch one).
-const SCHEMA_VERSION: i64 = 20;
+const SCHEMA_VERSION: i64 = 21;
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -113,9 +113,9 @@ CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
 -- A team member holds one task in hand at a time: a worker its task, a lead its feature. A
 -- lead's features that are finished, checked or sent back to it are not in its hand. The
 -- board's rules say so before they write; the store says so too, for the call that got past
--- the rules.
+-- the rules. A task in line for a busy worker is not in its hand either.
 CREATE UNIQUE INDEX one_open_task_a_member ON tasks (assignee)
-    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished', 'checked', 'reopened');
+    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened');
 ";
 
 /// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
@@ -358,6 +358,7 @@ fn state_text(state: TaskState) -> &'static str {
         TaskState::Queued => "queued",
         TaskState::Working => "working",
         TaskState::Waiting => "waiting",
+        TaskState::Lined => "lined",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
         TaskState::Checked => "checked",
@@ -371,6 +372,7 @@ fn state_from(text: &str) -> Result<TaskState, LedgerError> {
         "queued" => Ok(TaskState::Queued),
         "working" => Ok(TaskState::Working),
         "waiting" => Ok(TaskState::Waiting),
+        "lined" => Ok(TaskState::Lined),
         "done" => Ok(TaskState::Done),
         "finished" => Ok(TaskState::Finished),
         "checked" => Ok(TaskState::Checked),
@@ -859,9 +861,18 @@ impl Ledger {
         self.one(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'finished', 'checked', 'reopened')
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened')
                  ORDER BY id LIMIT 1"
             ),
+            [member_id],
+            task_row,
+        )
+    }
+
+    /// The first task in line for a worker: the oldest given to it while it was busy.
+    pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
+        self.one(
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE assignee = ?1 AND state = 'lined' ORDER BY id LIMIT 1"),
             [member_id],
             task_row,
         )

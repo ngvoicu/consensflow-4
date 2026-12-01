@@ -51,6 +51,9 @@ pub enum TaskState {
     Working,
     /// Its member asked a question and waits for the answer.
     Waiting,
+    /// Given to a worker that holds another task: it waits in line, and goes to the worker,
+    /// in the order given, when the one it holds is accepted.
+    Lined,
     /// Its member reported the result; not accepted yet.
     Done,
     /// A worker's task: its result accepted. A lead's feature: finished by its lead, which

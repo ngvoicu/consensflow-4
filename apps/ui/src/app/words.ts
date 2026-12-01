@@ -17,15 +17,16 @@ export const COLUMNS: Array<{ state: TaskState; title: string }> = [
 
 /**
  * The column a task is shown in. A lead's feature checked by the Chief is with the finished;
- * one sent back to its lead is with the work under way.
+ * one sent back to its lead is with the work under way; one waiting in line for a busy worker
+ * is with the queued.
  */
 export function columnOf(state: TaskState): TaskState {
-  return state === "checked" ? "finished" : state === "reopened" ? "working" : state;
+  return state === "checked" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
 }
 
-/** Whether a task is in its holder's hand: given to it, and not finished, checked or sent back. */
+/** Whether a task is in its holder's hand: given to it, and not in line, finished, checked or sent back. */
 export function inHand(task: TaskView): boolean {
-  return task.state !== "finished" && task.state !== "checked" && task.state !== "reopened";
+  return task.state !== "lined" && task.state !== "finished" && task.state !== "checked" && task.state !== "reopened";
 }
 
 /**
@@ -38,6 +39,8 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
       return task.checked?.by === "you" ? "Checked by you" : "Checked by Chief";
     case "reopened":
       return "Reopened";
+    case "lined":
+      return holder ? `In line for @${holder.name}` : "In line";
     case "finished":
       return holder?.role === "lead" ? "Finished by Lead" : "Finished";
     default:

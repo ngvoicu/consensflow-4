@@ -653,6 +653,7 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 /* Whose a lead's feature's state is: finished by its lead, checked by the Chief, sent back. */
 .card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); }
 .card[data-state="reopened"] .card-mark { color: var(--amber); }
+.card[data-state="lined"] .card-mark { color: var(--muted); }
 .card-result {
   grid-area: result;
   padding-bottom: 6px;

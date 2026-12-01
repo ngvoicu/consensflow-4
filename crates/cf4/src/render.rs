@@ -15,6 +15,7 @@ fn state_word(state: TaskState) -> &'static str {
         TaskState::Queued => "queued",
         TaskState::Working => "working",
         TaskState::Waiting => "waiting",
+        TaskState::Lined => "in line",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
         TaskState::Checked => "checked",
@@ -99,7 +100,7 @@ pub fn board(view: &BoardView) -> String {
                 task.assignee.as_deref() == Some(member.name.as_str())
                     && !matches!(
                         task.state,
-                        TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Reopened
+                        TaskState::Backlog | TaskState::Lined | TaskState::Finished | TaskState::Checked | TaskState::Reopened
                     )
             })
             .map(|task| format!("  holds {}", task.id))

@@ -33,7 +33,7 @@ export interface Lanes {
   workers: Lane[];
 }
 
-const empty = (): Cells => ({ backlog: [], queued: [], working: [], waiting: [], done: [], finished: [], checked: [], reopened: [] });
+const empty = (): Cells => ({ backlog: [], queued: [], lined: [], working: [], waiting: [], done: [], finished: [], checked: [], reopened: [] });
 
 export function lanesOf(board: BoardView): Lanes {
   const workers: Lane[] = board.members

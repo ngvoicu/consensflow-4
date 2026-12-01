@@ -1383,7 +1383,8 @@ fn a_task_given_as_it_is_written_is_kept_whole_or_not_at_all_and_its_retry_makes
 }
 
 /// A task written and given by a host that ends before it answers: the call made again is
-/// refused, naming the task the worker holds, and the board has the one task.
+/// refused, naming the task the worker already has from the same giver, and the board has the
+/// one task.
 #[test]
 fn a_task_given_whose_answer_was_lost_is_not_made_twice_by_its_retry() {
     let mut scene = Scene::apart_crashing_at("a task given, not yet answered");
@@ -1394,7 +1395,7 @@ fn a_task_given_whose_answer_was_lost_is_not_made_twice_by_its_retry() {
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
 
     let (ok, _, why) = scene.cf4_raw(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
-    assert!(!ok && why.contains("w1 still holds T-1"), "{why}");
+    assert!(!ok && why.contains("w1 already has T-1 from you"), "{why}");
     let board = scene.board();
     assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
     assert_eq!((board.tasks[0].id.as_str(), board.tasks[0].assignee.as_deref()), ("T-1", Some("w1")));
@@ -7030,6 +7031,29 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
     assert_eq!(scene.cf4(&["messages"]).matches("result from lead1 · T-1").count(), 1);
 }
 
+/// Through the host: a task given to a worker that holds another waits in line, out of its
+/// hand and out of its inbox; when the one it holds is accepted, the next in line goes to it,
+/// and its terminal reads it.
+#[test]
+fn a_task_for_a_busy_worker_waits_in_line_and_reaches_it_when_its_task_is_accepted() {
+    let scene = Scene::new(Door::TypedLine);
+    let second = scene.o("second.txt");
+    scene.member(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null && cf4 task finish 'did A' > /dev/null", &format!("cf4 inbox > {second} && cf4 task finish 'did B' > /dev/null")],
+    );
+    scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--to", "w1"]);
+    let lined = scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--to", "w1"]);
+    assert!(lined.starts_with("T-2  in line  w1  B"), "{lined}");
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Lined));
+    assert!(waiting_for(&scene, "w1").is_empty(), "nothing of B reached w1 while it held A");
+    scene.accept("T-1");
+    scene.wait_task("T-2", TaskState::Done);
+    assert!(scene.out("second.txt").contains("T-2: B"), "{}", scene.out("second.txt"));
+}
+
 /// A lead's own hands is the project's, kept across a host that was killed.
 #[test]
 fn own_hands_is_kept_across_a_host_that_was_killed() {
@@ -7675,7 +7699,7 @@ fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {
 }
 
 #[test]
-fn calls_made_at_the_same_moment_give_a_worker_one_task_and_leave_none_behind() {
+fn calls_made_at_the_same_moment_give_a_worker_one_task_and_line_up_the_rest() {
     // An agent's harness makes tool calls side by side; so can two people's hands.
     let scene = Scene::new(Door::TypedLine);
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
@@ -7687,19 +7711,15 @@ fn calls_made_at_the_same_moment_give_a_worker_one_task_and_leave_none_behind() 
         })
         .collect();
     let ended = at_once(&scene, calls);
-
-    let given: Vec<&(bool, String)> = ended.iter().filter(|(ok, _)| *ok).collect();
-    assert_eq!(given.len(), 1, "{ended:?}");
-    for (ok, said) in &ended {
-        if !ok {
-            assert!(said.contains("w1 still holds"), "{said}");
-        }
-    }
-    // One task, held by the worker. A call that was refused wrote nothing: no task waits in
-    // the backlog to be made a second time by whoever tries again.
+    assert!(ended.iter().all(|(ok, _)| *ok), "{ended:?}");
+    // Four tasks: one in the worker's hand and its brief in its inbox, once; three in line,
+    // none twice and none lost.
     let board = scene.board();
-    assert_eq!(board.tasks.len(), 1, "{:?}", board.tasks);
-    assert_eq!(board.tasks[0].assignee.as_deref(), Some("w1"));
+    assert_eq!(board.tasks.len(), 4, "{:?}", board.tasks);
+    assert!(board.tasks.iter().all(|task| task.assignee.as_deref() == Some("w1")));
+    let in_hand = board.tasks.iter().filter(|task| task.state != TaskState::Lined).count();
+    assert_eq!(in_hand, 1, "{:?}", board.tasks);
+    assert_eq!(member_shown(&scene, "w1").unread, 1);
 }
 
 #[test]

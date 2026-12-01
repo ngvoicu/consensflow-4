@@ -77,6 +77,7 @@ describe("the board's rows", () => {
     expect(Object.fromEntries(Object.entries(lane?.cells ?? {}).map(([state, held]) => [state, held.map((one) => one.id)]))).toEqual({
       backlog: [],
       queued: ["T-1"],
+      lined: [],
       working: ["T-2"],
       waiting: ["T-3"],
       done: ["T-4"],
@@ -84,6 +85,14 @@ describe("the board's rows", () => {
       checked: [],
       reopened: [],
     });
+  });
+
+  it("shows a task waiting in line for a busy worker with the queued, out of its hand", () => {
+    const tasks = [task(1, "working", "w1"), task(2, "lined", "w1")];
+    const lane = lanesOf(board([member("w1", "worker")], tasks)).workers[0];
+    expect(lane?.cells.working.map((one) => one.id)).toEqual(["T-1"]);
+    expect(lane?.cells.queued.map((one) => one.id)).toEqual(["T-2"]);
+    expect(holdsTask(board([member("w1", "worker")], [task(2, "lined", "w1")]), member("w1", "worker"))).toBe(false);
   });
 
   it("shows a lead's checked feature with the finished, and one sent back with the work under way", () => {

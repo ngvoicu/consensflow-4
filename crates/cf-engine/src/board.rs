@@ -918,6 +918,33 @@ impl Board {
         member: &str,
     ) -> Result<Task, BoardError> {
         self.ledger.atomic(|| {
+            // The same task, from the same giver, to the same member, while the first is still
+            // open: a call made again (its answer lost), or the same call twice. Nothing new is
+            // made, now that a busy worker's tasks wait in line rather than being refused.
+            let giver = match caller {
+                Caller::Member(member) => Some(member.id),
+                Caller::Person => None,
+            };
+            let to = self.ledger.member_by_name(project.id, member)?;
+            let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
+                task.title == title.trim()
+                    && task.brief == brief.trim()
+                    && task.given_by == giver
+                    && to.as_ref().is_some_and(|to| task.assignee == Some(to.id))
+                    && !matches!(task.state, TaskState::Backlog | TaskState::Finished | TaskState::Checked)
+            });
+            if let Some(same) = same {
+                let state = match same.state {
+                    TaskState::Lined => "it waits in line",
+                    TaskState::Queued => "it has not read it yet",
+                    TaskState::Done => "it reported it done",
+                    _ => "it holds it",
+                };
+                return refused(format!(
+                    "{member} already has {} from you, with this title and brief ({state}). Nothing new was made",
+                    task_label(same.id)
+                ));
+            }
             let task = self.task_new(caller, project, title, brief)?;
             self.step("a task written, not yet given");
             let (task, member) = self.may_assign(caller, project, task.id, member)?;
@@ -1035,11 +1062,16 @@ impl Board {
     ) -> Result<(Task, Member), BoardError> {
         self.lead(caller, project, "give out a task")?;
         let task = self.task_in(project, task_id)?;
-        if task.state != TaskState::Backlog {
-            return refused(format!(
-                "{} is already given out",
-                task_label(task.id)
-            ));
+        match task.state {
+            TaskState::Backlog => {}
+            // One waiting in line is given again, to another worker, by whoever gave it.
+            TaskState::Lined => self.owns(caller, &task, "give out")?,
+            _ => {
+                return refused(format!(
+                    "{} is already given out",
+                    task_label(task.id)
+                ))
+            }
         }
         let member = self
             .ledger
@@ -1053,26 +1085,16 @@ impl Board {
             MemberRole::Lead => return refused("a lead gives its tasks to workers; a feature is given to a lead by the person or the Chief"),
             MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
         }
-        if let Some(open) = self.ledger.open_task_of(member.id)? {
-            // Workers are shared: who is free now is said, so that the task goes to one.
-            let mut free = Vec::new();
-            for other in self.ledger.members(project.id)? {
-                if other.role == MemberRole::Worker && self.ledger.open_task_of(other.id)?.is_none() {
-                    free.push(other.name);
-                }
+        // A worker that is busy has the task wait in line for it ([`Board::assigned`]); a lead
+        // holds one feature at a time.
+        if member.role == MemberRole::Lead {
+            if let Some(open) = self.ledger.open_task_of(member.id)? {
+                return refused(format!(
+                    "{} holds {} still; a lead holds one feature at a time",
+                    member.name,
+                    task_label(open.id)
+                ));
             }
-            let then = if free.is_empty() {
-                "No worker is free now: write the task without --to, and give it when one has \
-                 finished: cf4 task assign <T-n> <worker>"
-                    .to_owned()
-            } else {
-                format!("Free now: {}", text::and_list(&free))
-            };
-            return refused(format!(
-                "{} still holds {}; a worker holds one task at a time. {then}",
-                member.name,
-                task_label(open.id)
-            ));
         }
         Ok((task, member))
     }
@@ -1086,12 +1108,25 @@ impl Board {
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         let now = self.now();
         self.ledger.task_set_assignee(task.id, Some(member.id), now)?;
+        // Busy: it waits in line for the worker, and goes to it when the worker is free.
+        let busy = self.ledger.open_task_of(member.id)?.is_some_and(|open| open.id != task.id);
+        if busy {
+            self.ledger.task_set_state(task.id, TaskState::Lined, now)?;
+            return self.reread(task.id);
+        }
+        self.given_now(task, member, caller.party())
+    }
+
+    /// A task goes to its member now: given, and written into the member's inbox, from
+    /// whoever gave it.
+    fn given_now(&self, task: &Task, member: &Member, from: Party) -> Result<Task, BoardError> {
+        let now = self.now();
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
         self.ledger.message_add(
             &NewMessage {
                 project_id: task.project_id,
                 to: Party::Member(member.id),
-                from: caller.party(),
+                from,
                 task_id: Some(task.id),
                 kind: MessageKind::Task,
                 body: &text::task_body(&task_label(task.id), &task.title, &task.brief),
@@ -1100,6 +1135,22 @@ impl Board {
             now,
         )?;
         self.reread(task.id)
+    }
+
+    /// A worker that is free is given the first task waiting in line for it, from whoever
+    /// gave that task. Nothing for a worker that holds one, or has none in line.
+    fn give_next_in_line(&self, member_id: i64) -> Result<(), BoardError> {
+        let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role == MemberRole::Worker) else {
+            return Ok(());
+        };
+        if self.ledger.open_task_of(member.id)?.is_some() {
+            return Ok(());
+        }
+        if let Some(next) = self.ledger.next_in_line(member.id)? {
+            let from = next.given_by.map_or(Party::Person, Party::Member);
+            self.given_now(&next, &member, from)?;
+        }
+        Ok(())
     }
 
     fn reread(&self, task_id: i64) -> Result<Task, BoardError> {
@@ -1162,6 +1213,12 @@ impl Board {
                 return refused(format!(
                     "{} is finished already: its result went on when you finished it. It comes back \
                      to you only if it is sent back",
+                    task_label(task.id)
+                ))
+            }
+            TaskState::Lined => {
+                return refused(format!(
+                    "{} waits in line for you, behind the task you hold: finish that one first",
                     task_label(task.id)
                 ))
             }
@@ -1345,7 +1402,12 @@ impl Board {
             .task_set_state(task_id, TaskState::Finished, self.now())?;
         // And the task's conversation is over: nobody comes back to it.
         self.ledger.conversations_forget_for_task(task_id)?;
-        self.reread(task_id)
+        let task = self.reread(task_id)?;
+        // Its worker is free: the first task waiting in line for it goes to it, in this change.
+        if let Some(holder) = task.assignee {
+            self.give_next_in_line(holder)?;
+        }
+        Ok(task)
     }
 
     /// Sends a done task back to its member with what to change.
@@ -2105,16 +2167,10 @@ mod tests {
         let f2 = board.feature_open(&l2, &project, "Two", "two.txt").unwrap();
         let f3 = board.feature_open(&l3, &project, "Three", "three.txt").unwrap();
         let t1 = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
-        // w1 is lead1's now: lead2 is told who is free, in words, and nothing is written.
-        let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w1") else {
-            panic!("a busy worker")
-        };
-        assert!(why.contains("w1 still holds T-4") && why.contains("Free now: w2"), "{why}");
         let t2 = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w2").unwrap();
-        let Err(BoardError::Refused(why)) = board.task_new_given(&l3, &project, "three.txt", "Write three.", "w2") else {
-            panic!("a busy worker")
-        };
-        assert!(why.contains("No worker is free now"), "{why}");
+        // Both workers busy: lead3's task waits in line for w2.
+        let t3 = board.task_new_given(&l3, &project, "three.txt", "Write three.", "w2").unwrap();
+        assert_eq!(t3.state, TaskState::Lined);
 
         // w1's question goes to lead1, which gave its task; w2's result to lead2.
         board.inbox(&w1, &project).unwrap();
@@ -2138,7 +2194,8 @@ mod tests {
         board.task_finish(&l1, Some(f1.id), "one.txt holds one").unwrap();
         board.accepted(board.may_accept(&l2, &project, done2.id).unwrap().id).unwrap();
         board.task_finish(&l2, Some(f2.id), "two.txt holds two").unwrap();
-        let t3 = board.task_new_given(&l3, &project, "three.txt", "Write three.", "w2").unwrap();
+        // w2 free: lead3's task, in line, went to it.
+        assert_eq!(board.reread(t3.id).unwrap().state, TaskState::Queued);
         board.inbox(&w2, &project).unwrap();
         let done3 = board.task_finish(&w2, None, "wrote three").unwrap();
         assert_eq!(done3.id, t3.id);
@@ -2154,6 +2211,56 @@ mod tests {
             .map(|m| m.task_id)
             .collect();
         assert_eq!(results, [Some(f1.id), Some(f2.id), Some(f3.id)]);
+    }
+
+    #[test]
+    fn a_task_for_a_busy_worker_waits_in_line_and_goes_to_it_when_it_is_free() {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let project = board.project_add(&you, "/work/line", None).unwrap();
+        for (name, role) in [("lead1", MemberRole::Lead), ("lead2", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker)] {
+            board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        }
+        let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+        let (l1, l2, w1, w2) = (who("lead1"), who("lead2"), who("w1"), who("w2"));
+        board.feature_open(&l1, &project, "One", "").unwrap();
+        board.feature_open(&l2, &project, "Two", "").unwrap();
+        let first = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
+        // w1 is busy: lead2's task waits in line for it, and so does the next; nothing reaches
+        // w1 yet, and neither is in its hand.
+        let second = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w1").unwrap();
+        let third = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1").unwrap();
+        assert_eq!((first.state, second.state, third.state), (TaskState::Queued, TaskState::Lined, TaskState::Lined));
+        // The same task from the same lead again (a call made twice) makes nothing new.
+        let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1") else {
+            panic!("the same task twice")
+        };
+        assert!(why.contains("w1 already has T-5 from you") && why.contains("waits in line"), "{why}");
+        assert_eq!(second.assignee, Some(member_of(&w1).id));
+        assert_eq!(board.ledger().unread_for_member(member_of(&w1).id).unwrap().len(), 1);
+        assert_eq!(board.ledger().open_task_of(member_of(&w1).id).unwrap().map(|t| t.id), Some(first.id));
+        // A task in line is out: lead2 is not asked whether its feature is finished.
+        assert!(!board.turn_end_counts(member_of(&l2).id).unwrap());
+
+        // w1 reports, lead1 accepts: in the same change the first in line goes to w1, from lead2.
+        board.inbox(&w1, &project).unwrap();
+        board.task_finish(&w1, None, "wrote one").unwrap();
+        board.accepted(board.may_accept(&l1, &project, first.id).unwrap().id).unwrap();
+        assert_eq!(board.reread(second.id).unwrap().state, TaskState::Queued);
+        assert_eq!(board.reread(third.id).unwrap().state, TaskState::Lined);
+        let given = board.ledger().unread_for_member(member_of(&w1).id).unwrap();
+        assert_eq!(given.len(), 1);
+        assert_eq!((given[0].kind, given[0].task_id, given[0].from), (MessageKind::Task, Some(second.id), Party::Member(member_of(&l2).id)));
+
+        // The next in line is given by its own lead to a worker that is free, or stays; nobody
+        // else moves it.
+        assert!(board.may_assign(&l1, &project, third.id, "w2").is_err());
+        let (task, member) = board.may_assign(&l2, &project, third.id, "w2").unwrap();
+        let moved = board.assigned(&l2, &task, &member).unwrap();
+        assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(member_of(&w2).id)));
+        assert_eq!(board.ledger().unread_for_member(member_of(&w2).id).unwrap().len(), 1);
+        // A feature given to a lead that holds one is still refused: a lead holds one at a time.
+        assert!(board.task_new_given(&you, &project, "Another", "", "lead1").is_err());
     }
 
     #[test]
@@ -2707,10 +2814,13 @@ mod tests {
             .board
             .task_new(&demo.chief, &demo.project, "Second", "")
             .unwrap();
-        let busy = demo
-            .board
-            .may_assign(&demo.chief, &demo.project, second.id, "w1");
-        assert!(matches!(busy, Err(BoardError::Refused(why)) if why.contains("T-1")));
+        // Busy: the second waits in line, out of its hand, which holds the first alone.
+        let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
+        let lined = demo.board.assigned(&demo.chief, &task, &member).unwrap();
+        assert_eq!(lined.state, TaskState::Lined);
+        assert_eq!(demo.board.ledger().open_task_of(member.id).unwrap().map(|t| t.id), Some(first.id));
+        // Finishing the one in line is refused: it is not in its hand yet.
+        assert!(matches!(demo.board.task_finish(&demo.worker, Some(second.id), "x"), Err(BoardError::Refused(_))));
         let again = demo
             .board
             .may_assign(&demo.chief, &demo.project, first.id, "w1");
