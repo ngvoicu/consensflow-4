@@ -1,0 +1,51 @@
+=== Claude Code 2.1.329 in a scratch folder, ConPTY: inbox ===
+program: ~\.local\bin\claude.exe ["--model", "haiku"]
+env added (names): []
+ran for: 25015 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=1 da1=0 dsr=1
+root status at the end: None
+states reported, in order: []
+line typed after idle: false
+--- reports ---
++00000ms spawned ~\.local\bin\claude.exe ["--model", "haiku"] program=Some("Root { pid: 18384, started: \"134406258919879990\", tty: None, group: 18384, session: 18384 }")
+--- settings files (names and times) changed ---
+=> 2026-12-01 21:11:33.134  ~\.claude.json
+<= 2026-12-01 16:20:14.676  ~\.claude.json
+
+=== Claude Code 2.1.329 in a scratch folder, ConPTY: sideload ===
+program: ~\.local\bin\claude.exe ["--model", "haiku"]
+env added (names): []
+ran for: 25099 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=1 da1=2 dsr=1
+root status at the end: Some(Osc7501Record { state: Blocked, kind: Some(Permission), app: Some("claude-code"), id: None, progress: None, msg: Some("trust this folder") })
+states reported, in order: ["Blocked"]
+line typed after idle: false
+--- reports ---
++00000ms spawned ~\.local\bin\claude.exe ["--model", "haiku"] program=Some("Root { pid: 53992, started: \"134406259176707781\", tty: None, group: 53992, session: 53992 }")
++00721ms root state=Blocked kind=Some(Permission) app=Some("claude-code") msg=Some("trust this folder") subs=0
+--- settings files (names and times) changed ---
+
+=== Muse Code 1.4.23 (muse-bin-1.4.23-R8977.1.exe --trust-workspace --approval-mode never), ConPTY: inbox ===
+program: ~\AppData\Local\Programs\muse\muse-bin-1.4.23-R8977.1.exe ["--trust-workspace", "--approval-mode", "never"]
+env added (names): []
+ran for: 75035 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=0 da1=0 dsr=1
+root status at the end: None
+states reported, in order: []
+line typed after idle: false
+--- settings files changed ---
+
+=== Muse Code 1.4.23 (muse-bin-1.4.23-R8977.1.exe --trust-workspace --approval-mode never), ConPTY: sideload ===
+program: ~\AppData\Local\Programs\muse\muse-bin-1.4.23-R8977.1.exe ["--trust-workspace", "--approval-mode", "never"]
+env added (names): []
+ran for: 75091 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=0 da1=1 dsr=1
+root status at the end: None
+states reported, in order: []
+line typed after idle: false
+--- settings files changed ---
+

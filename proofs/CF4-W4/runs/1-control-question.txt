@@ -1,0 +1,30 @@
+=== control program (query-reply.js under node), ConPTY: inbox ===
+--- what the program heard on its input ---
+isTTY=true
+hex=1b5b3f36313b363b373b32313b32323b32333b32343b32383b33323b343263
+text="\u001b[?61;6;7;21;22;23;24;28;32;42c"
+--- the pane ---
+program: node.exe ["query-reply.js", "C:\\Users\\AGV\\AppData\\Local\\Temp\\cf4-win-status-2026-12-01\\runs\\q-inbox.out"]
+env added (names): []
+ran for: 4107 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=1 da1=0 dsr=1
+root status at the end: Some(Osc7501Record { state: Done, kind: None, app: None, id: None, progress: None, msg: None })
+states reported, in order: ["Done"]
+line typed after idle: false
+
+=== control program (query-reply.js under node), ConPTY: sideload ===
+--- what the program heard on its input ---
+isTTY=true
+hex=1b5d373530313b3f3a7374617465733d69646c652c776f726b696e672c646f6e652c626c6f636b65642c6572726f723a6b696e64733d7065726d697373696f6e2c7175657374696f6e2c61757468071b5b3f36323b63
+text="\u001b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\u0007\u001b[?62;c"
+--- the pane ---
+program: node.exe ["query-reply.js", "C:\\Users\\AGV\\AppData\\Local\\Temp\\cf4-win-status-2026-12-01\\runs\\q-sideload.out"]
+env added (names): []
+ran for: 4105 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=1 da1=2 dsr=1
+root status at the end: Some(Osc7501Record { state: Done, kind: None, app: None, id: None, progress: None, msg: None })
+states reported, in order: ["Done"]
+line typed after idle: false
+

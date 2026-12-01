@@ -1,0 +1,13 @@
+Whether each harness can run from an ssh logon on zeewin2 (session 0), one small turn each:
+
+agy 1.5.14: agy -p "Reply with the single word ok." --print-timeout 90s --model gemini-4-hydrogen-low
+  --settings <a settings file of this launch: trustedWorkspaces = the scratch folder>
+  -> "Authentication required. Please visit the URL to log in" (a Google sign-in link, not kept
+     here), "Waiting for authentication (timeout 60s)", "authentication timed out", exit 1 in 61 s.
+  Not signed in from this logon. Nothing was signed in.
+
+Muse Code 1.4.23: muse-bin-1.4.23-R8977.1.exe exec "Reply with the single word ok."
+  -> "ok", exit 0 in 13 s. Settings files: none changed.
+
+Claude Code 2.1.329: not checked by a turn of its own; its terminal reached its own first
+  question (trust this folder), which needs no sign-in.

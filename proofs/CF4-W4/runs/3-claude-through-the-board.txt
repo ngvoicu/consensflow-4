@@ -1,0 +1,21 @@
+Claude Code 2.1.329 as a project's Chief, through ConsensFlow's own host on zeewin2 (Windows 11 build
+26200, session 0 over ssh), with Microsoft's ConPTY 1.25.2603.03002 beside cf-host.exe (copied from
+Visual Studio Code's install on that machine). A new plain folder; cf4 project add; cf4 team add chief
+--role chief --harness claude --model haiku; cf4 say chief "Hello."; the board looked at each second.
+
+What the board showed of the Chief (cf4 board):
++1 s  chief chief claude blocked: trust this folder 1 unread held: its harness has not reported idle yet
+
+Its terminal (cf4 screen chief), first lines:
+ Accessing workspace:
+ ~\AppData\Local\Temp\cf4-win-status-2026-12-01\board-claude-211829\project
+ Quick safety check: Is this a project you created or one you trust? ...
+ ❯ No, exit
+   Yes, I trust this folder
+
+The question was not answered: the host was stopped (cf4 host stop), and no trust was saved.
+
+What the host said as it started (host.err):
+cf-host: terminals use the ConPTY beside this program (~\AppData\Local\Temp\cf4-win-demo\bin): every harness's status question is answered
+
+Settings files (names and times only): none changed in this run.
