@@ -469,6 +469,12 @@ impl Board {
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
     }
 
+    /// A member the person started again: free, it is given the first task in line for it, in
+    /// its own line or its role and tier's.
+    pub fn member_started(&self, member_id: i64) -> Result<(), BoardError> {
+        self.ledger.atomic(|| self.give_next_in_line(member_id))
+    }
+
     /// A member's work tier, changed by the person: what it is given from now. A task waiting in
     /// the line of its role and new tier goes to it at once, if it is free.
     pub fn member_tier(&self, caller: &Caller, project: &Project, name: &str, tier: Tier) -> Result<Member, BoardError> {
@@ -481,6 +487,34 @@ impl Board {
             return refused(format!("a {} has no work tier: a tier is a worker's, a reviewer's, an advisor's or a tester's", member.role.word()));
         }
         self.ledger.atomic(|| {
+            // The last of its tier, moved away while a task waits in that tier's line, would
+            // leave the task to nobody.
+            let was = member.tier.unwrap_or_default();
+            if was != tier {
+                let others = self
+                    .ledger
+                    .members(project.id)?
+                    .into_iter()
+                    .any(|other| other.id != member.id && other.role == member.role && other.tier.unwrap_or_default() == was);
+                let route = Route { role: member.role, tier: was, asked: None };
+                let waiting = self.ledger.tasks(project.id)?.into_iter().find(|task| {
+                    task.state == TaskState::Lined
+                        && task.assignee.is_none()
+                        && task.route.is_some_and(|r| (r.role, r.tier) == (route.role, route.tier))
+                });
+                if let (false, Some(waiting)) = (others, waiting) {
+                    return refused(format!(
+                        "{} waits in line for the {}, and {} is the last of them: give it to a member by name first \
+                         (cf4 task assign {} <name>), or add another {} {}",
+                        task_label(waiting.id),
+                        Self::route_words(&route),
+                        member.name,
+                        task_label(waiting.id),
+                        was.word(),
+                        member.role.word()
+                    ));
+                }
+            }
             self.ledger.member_set_tier(member.id, tier)?;
             self.give_next_in_line(member.id)?;
             self.ledger
@@ -2714,6 +2748,26 @@ mod tests {
         // The person's alone, and never a lead's.
         assert!(board.member_tier(&lead, &project, "w2", Tier::Light).is_err());
         assert!(board.member_tier(&you, &project, "lead1", Tier::Light).unwrap_err().to_string().contains("a lead has no work tier"));
+    }
+
+    #[test]
+    fn the_last_member_of_a_tier_is_not_moved_away_while_a_task_waits_in_that_tiers_line() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
+        // Moved away, nobody would ever take T-3.
+        let you = Caller::Person;
+        let refused = board.member_tier(&you, &project, "w1", Tier::Light).unwrap_err();
+        assert!(
+            refused.to_string().contains("T-3 waits in line for the standard workers, and w1 is the last of them"),
+            "{refused}"
+        );
+        assert_eq!(board.ledger().member_by_name(project.id, "w1").unwrap().unwrap().tier, Some(Tier::Standard));
+        // With another of the tier, it may go.
+        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap();
+        // w2 took T-3 at once; w1 may move now, nothing waits.
+        assert_eq!(board.member_tier(&you, &project, "w1", Tier::Light).unwrap().tier, Some(Tier::Light));
     }
 
     #[test]

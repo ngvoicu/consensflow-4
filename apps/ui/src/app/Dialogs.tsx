@@ -1,12 +1,15 @@
 import { useEffect, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
+import type { MemberRole } from "../bindings/MemberRole";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
+import type { Tier } from "../bindings/Tier";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
 import { TaskCard } from "./Board";
 import { Dialog } from "./parts";
+import { roleWords, TAKING_ROLES, takesTasks, TIERS } from "./projectForms";
 import { harnessName } from "./words";
 
 /**
@@ -193,6 +196,18 @@ export function Messages({
   );
 }
 
+/** The roles and tiers the team has, of members that take tasks: the most critical first, by role. */
+export function routesOf(board: BoardView): Array<{ role: MemberRole; tier: Tier }> {
+  const seen = new Map<string, { role: MemberRole; tier: Tier }>();
+  for (const one of board.members) {
+    if (one.tier && takesTasks(one.role)) {
+      seen.set(`${one.role}:${one.tier}`, { role: one.role, tier: one.tier });
+    }
+  }
+  const at = (route: { role: MemberRole; tier: Tier }) => TAKING_ROLES.findIndex((one) => one.role === route.role) * 4 + TIERS.indexOf(route.tier);
+  return [...seen.values()].sort((a, b) => at(a) - at(b));
+}
+
 /** A new task: written here, on the board at once; given to a worker now or later. */
 export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: Bridge; board: BoardView; onClose: () => void; onChanged: () => void }) {
   const [title, setTitle] = useState("");
@@ -200,13 +215,22 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  // Who a task may be given to: a worker, or a lead for a feature of its own.
+  // Who a task may be given to: a member by name (a lead for a feature of its own), or the role
+  // and tier of those the team has, of whom the board gives it to a free one.
   const workers = board.members.filter((one) => one.role !== "chief");
+  const routes = routesOf(board);
 
   const add = async () => {
     setBusy(true);
     setProblem(null);
-    const answer = await ask(bridge, board.project.slug, { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: member || null, tier: null, role: null });
+    const route = member.startsWith("route:") ? member.slice("route:".length).split(":") : null;
+    const answer = await ask(
+      bridge,
+      board.project.slug,
+      route
+        ? { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: null, role: route[0] as MemberRole, tier: route[1] as Tier }
+        : { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: member || null, tier: null, role: null },
+    );
     setBusy(false);
     if (answer.ok) {
       onChanged();
@@ -226,7 +250,7 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
         }}
       >
         <h2 id="new-task-title">New task</h2>
-        <p className="dialog-help">It is on the board at once. A task given to a worker gets a copy of the project of its own; one given to nobody waits in the backlog.</p>
+        <p className="dialog-help">It is on the board at once, and its member works in the project's own folder. Given by role and tier, the board gives it to a free member of them, or it waits in their line; given to nobody, it waits in the backlog.</p>
         <label>
           Title
           <input autoFocus required value={title} onChange={(event) => setTitle(event.target.value)} autoComplete="off" />
@@ -239,11 +263,22 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
           Give it to
           <select value={member} onChange={(event) => setMember(event.target.value)}>
             <option value="">nobody yet (it waits in the backlog)</option>
-            {workers.map((worker) => (
-              <option key={worker.name} value={worker.name}>
-                @{worker.name} · {harnessName(worker.harness)}
-              </option>
-            ))}
+            {routes.length > 0 ? (
+              <optgroup label="By role and tier: the board picks a free one">
+                {routes.map(({ role, tier }) => (
+                  <option key={`${role}:${tier}`} value={`route:${role}:${tier}`}>
+                    a {tier} {role}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+            <optgroup label="By name">
+              {workers.map((worker) => (
+                <option key={worker.name} value={worker.name}>
+                  @{worker.name} · {roleWords(worker)} · {harnessName(worker.harness)}
+                </option>
+              ))}
+            </optgroup>
           </select>
         </label>
         {problem ? (

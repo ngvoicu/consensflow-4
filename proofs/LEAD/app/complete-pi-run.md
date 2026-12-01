@@ -92,6 +92,10 @@ These are the same steps, one command at a time, with the window shown on the de
   - both at once.
 - **Still to show live:** a harness with permission prompts (Claude Code or Codex) running under human approval.
 
+## The previous layout, on real data
+
+Run 1's store was of layout 23. A copy of it was opened by today's build: every message the same, a copy of the store as it was kept beside it, and w1 a standard worker ([store-upgrade.md](store-upgrade.md)).
+
 ## Files
 
 - **`runs/complete-pi-tiers/`**, run 3: the same files as run 2, and `routes.txt` (each task's role and tier, and each member's tier).

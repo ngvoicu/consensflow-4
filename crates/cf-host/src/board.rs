@@ -895,6 +895,9 @@ impl BoardRuntime {
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
                 board.ledger().member_set_stopped(member.id, false)?;
+                // Free, it takes what waits in line for it: one given by its tier while each of
+                // the tier was stopped among them.
+                board.member_started(member.id)?;
                 // The person's own try: what comes of it is said anew.
                 if let Some(slot) = self.slots().get_mut(&member.id) {
                     slot.told_unread = false;

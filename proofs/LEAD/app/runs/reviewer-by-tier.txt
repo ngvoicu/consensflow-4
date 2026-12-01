@@ -1,0 +1,25 @@
+# A Pi reviewer given a review by role and tier, through the host and cf4 (2026-12-01, at e935408 plus the two fixes)
+
+$ cf4 team add r1 --role reviewer --tier complex --harness pi --model openai/gpt-5.6-luna
+$ cf4 team add w1 --tier standard --harness pi --model openai/gpt-5.6-luna
+$ printf 'hi!
+' > hello.txt   # the defect for it to find
+$ cf4 task new "Review hello.txt" --brief "..." --tier critical --role reviewer
+
+$ cf4 board
+project (/private<run>/project)
+Team
+  r1  complex reviewer  pi  idle (turn ended)  holds T-1
+  w1  standard worker  pi  not running
+Tasks
+  T-1  done  r1  Review hello.txt
+For you: 1 unread; read with: cf4 inbox
+
+$ cf4 task show T-1
+T-1  done  r1  Review hello.txt
+Given by role and tier to r1, a complex reviewer. No reviewer is critical: it went to the nearest tier held, complex.
+hello.txt in this project is meant to hold exactly the single word hi, nothing else. Review it and report what you find, with how to see it.
+Result: hello.txt contains `hi!` (including an exclamation mark), not exactly the single word `hi`; see it with `cat hello.txt` or `read hello.txt`.
+
+hello.txt after the review, against its checksum before: <run>/project/hello.txt: OK
+r1's role text begins: You are a reviewer on a ConsensFlow board. You work in this 

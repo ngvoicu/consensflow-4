@@ -7104,6 +7104,25 @@ fn work_given_by_role_and_tier_goes_to_a_free_member_of_them_or_waits_in_their_l
     scene.wait_task("T-2", TaskState::Done);
     assert!(scene.out("r1-second.txt").contains("T-2: Review B"), "{}", scene.out("r1-second.txt"));
     assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-2").and_then(|t| t.assignee.clone()).as_deref(), Some("r1"));
+    // The person changes a member's tier, at once; a lead's is refused.
+    assert!(scene.cf4(&["team", "tier", "w1", "complex"]).contains("w1"));
+    assert!(scene.cf4(&["board"]).contains("  w1  complex worker  scripted"), "{}", scene.cf4(&["board"]));
+    assert!(scene.cf4_raw(&["team", "tier", "w1", "hard"]).2.contains("a work tier is critical, complex, standard or light"));
+}
+
+/// Through the host: a task given by tier while every member of the tier is stopped waits in
+/// their line; when the person starts one of them, it is given the task and reads it.
+#[test]
+fn a_task_waiting_for_a_tier_whose_members_are_all_stopped_goes_to_the_first_started() {
+    let scene = Scene::new(Door::TypedLine);
+    let read = scene.o("w1-read.txt");
+    scene.member_tiered("w1", "worker", "standard", &[&format!("cf4 inbox > {read} && cf4 task finish 'did it' > /dev/null")]);
+    scene.cf4(&["team", "stop", "w1"]);
+    let lined = scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--tier", "standard"]);
+    assert!(lined.starts_with("T-1  in line  the standard workers  A"), "{lined}");
+    scene.cf4(&["team", "start", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("w1-read.txt").contains("T-1: A"), "{}", scene.out("w1-read.txt"));
 }
 
 /// Through the host, with human approval required: the Chief's task for w1 waits for the

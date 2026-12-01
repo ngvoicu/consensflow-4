@@ -4,7 +4,7 @@ The owner, 2026-12-01: "For MVP1, I want to run a real project for a day entirel
 
 ✅ shown with real agents (the run is linked) · ◐ partly, or on an earlier build · ✗ not yet, with what blocks it
 
-Last updated 2026-12-01 (late), after `eb863d3`.
+Last updated 2026-12-01 (late), at the commit after `e935408`.
 
 ## 1. The day, from the app
 
@@ -14,7 +14,17 @@ Last updated 2026-12-01 (late), after `eb863d3`.
 | Set up the team in a plain folder | ✅ New project: no Chief, one to three leads, workers ([solo](LEAD/app/runs/solo.log), [three leads](LEAD/app/runs/three-leads.log)). ✅ In the built window: a Lead and a worker from the New project form, then human approval from Project settings ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✗ no app. From the command line: ✅ a Chief and a worker on Pi and on Codex ([W2](CF4-W2/chief-and-worker.md), [W3](CF4-W3/codex-sandbox.md)) |
 | Brief a Lead | ✅ typed into the lead's terminal ([solo](LEAD/app/runs/solo.log)) | ✗ no app; no lead run on Windows yet |
 | Do with your own hands, or delegate | ✅ both ([solo](LEAD/app/runs/solo.log) delegates, [solo2](LEAD/app/runs/solo2.log) does it itself); a switch on the lead's terminal, told once per change (stand-in test) | ✗ no app |
-| Route work by role and tier | ✅ ConsensFlow 3's model, for the roles worker, reviewer, advisor and tester, with the four tiers you give each member (in the New project form, Project settings, or `cf4 team add --tier`, `cf4 team tier`). A Lead names the role and tier (`cf4 task new … --tier standard --role reviewer`), and the board gives it to a free member of them. With each busy, the task waits in their line for the first free. A tier nobody holds goes to the nearest held, and the answer says so. Live: a Pi Lead gave both its tasks by tier in the built window ([run 3](LEAD/app/complete-pi-run.md)). Stand-in: 7 board tests and a contract test through the host. ✗ ConsensFlow 3's other roles (frontend designer, architect, researcher, integrator, image designer), backups, quota | ✗ no app. The host and `cf4` have it once they are built again for Windows |
+| Route work by role and tier | ✅ ConsensFlow 3's model, for the roles worker, reviewer, advisor and tester, with the four tiers you give each member (in the New project form, Project settings, or `cf4 team add --tier`, `cf4 team tier`). A Lead names the role and tier (`cf4 task new … --tier standard --role reviewer`), and the board gives it to a free member of them. With each busy, the task waits in their line for the first free. A tier nobody holds goes to the nearest held, and the answer says so. You give by role and tier from New task too.
+
+**Live:**
+- **a worker:** a Pi Lead gave both its tasks by tier in the built window ([run 3](LEAD/app/complete-pi-run.md));
+- **a reviewer:** a Pi reviewer was given a review by tier through the host. It went to the nearest tier held, reported the planted `hi!`, and left the file as it was ([record](LEAD/app/runs/reviewer-by-tier.txt)).
+
+**Stand-in only:** an advisor and a tester; changing a tier from Project settings. Covered by 9 board tests, 3 contract tests through the host, and a test of the New project form, which is not sent until a worker's tier is chosen.
+
+**Never stuck:** a task that waits for a tier whose members are all stopped goes to the first one started, and the last member of a tier cannot be moved away while a task waits for it.
+
+✗ ConsensFlow 3's other roles (frontend designer, architect, researcher, integrator, image designer), backups, quota | ✗ no app. The host and `cf4` have it once they are built again for Windows |
 | Questions | ✅ a worker's question to its lead, answered by that lead ([three leads](LEAD/app/runs/three-leads.log)). ✅ a Lead's question to you, answered from the built window's inbox ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ from the command line, not the app: a Pi worker's question, answered by a Pi Chief, 2 runs ([W5](CF4-W5/conpty-and-e2e.md)). ◐ a Codex worker's questions over SSH, in a run that failed for a sandbox reason ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)) |
 | Board approvals (what team members write to each other waits for you) | ✅ in the built window: each handoff and result between a Lead and a worker waited, and was approved in For you → Review; yours never waited ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✗ no app. Built since the Windows end-to-end script was written: its approval step still passes over it, and it is to be run again on today's build |
 | A harness's permission prompt | ◐ the board shows "Waiting for you" and holds back what would type into it, and you answer in the terminal; it has its own strip in For you, apart from board approvals (a window test). Not run live today: Pi asks no permissions | ◐ Claude Code's trust question was shown as waiting, through the board, with ConsensFlow 3's ConPTY files ([W5 run 2](CF4-W5/runs/2-claude-through-the-host.txt)) |
