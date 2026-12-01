@@ -118,6 +118,7 @@ dependencies = [
 name = "cf-panes"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "anyhow",
  "base64",
  "cf-base",
  "cf-process",

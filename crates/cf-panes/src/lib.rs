@@ -1,3 +1,4 @@
+mod ending;
 pub mod modes;
 pub mod pty;
 pub mod ring;

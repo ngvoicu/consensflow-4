@@ -14,6 +14,10 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 uuid.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# The error type of portable-pty's own traits, for the closed terminal that stands in for one.
+anyhow = "1"
+
 [dev-dependencies]
 cf-base.workspace = true
 tempfile.workspace = true
