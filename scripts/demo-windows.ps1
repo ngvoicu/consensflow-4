@@ -1,10 +1,18 @@
 # ConsensFlow 4 on Windows: a Chief gives one task to one worker and receives its result,
-# with no click from you. Both are Pi, on your own login, on a small model.
+# with no click from you. Both are Pi, or both are Codex, on your own login, on a small model.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File demo-windows.ps1 -Bin <folder with cf-host.exe and cf4.exe>
+#   powershell -NoProfile -ExecutionPolicy Bypass -File demo-windows.ps1 -Bin <folder with cf-host.exe and cf4.exe> [-Harness pi|codex]
 #
 # Usually run from the Mac with scripts/demo-windows.sh, which builds the two programs, copies
 # them and this script to the Windows machine, and runs it there.
+#
+# Codex runs with its own sandbox on (-s workspace-write) and asks nothing (-a never), the
+# project's folder trusted for this launch only. Its Windows sandbox starts its programs on a
+# desktop of its own, which a logon with no desktop (an SSH logon, Windows' session 0) cannot
+# give them: there PowerShell and Codex's own file writer end before they start (0xC0000142),
+# and its elevated sandbox never hears from its runner. So with Codex this script is run in a
+# PowerShell window on the Windows desktop; from a logon with no desktop it stops at once and
+# says so, unless -AnySession is given (to see that failure through the board).
 #
 # You give the feature to the Chief. The Chief writes a task and gives it to the worker; the
 # worker writes the file in the project's folder; the Chief checks it itself there, accepts
@@ -21,10 +29,23 @@
 # before and after. The board does no git: the project is a plain folder.
 param(
     [Parameter(Mandatory = $true)][string]$Bin,
-    [string]$Model = "openai/gpt-5.6-luna",
-    [int]$Limit = 300
+    [ValidateSet("pi", "codex")][string]$Harness = "pi",
+    [string]$Model = "",
+    [int]$Limit = 300,
+    [switch]$AnySession
 )
 $ErrorActionPreference = "Stop"
+
+if (-not $Model) { $Model = if ($Harness -eq "codex") { "gpt-5.6-luna" } else { "openai/gpt-5.6-luna" } }
+$session = (Get-Process -Id $PID).SessionId
+if ($Harness -eq "codex" -and $session -eq 0 -and -not $AnySession) {
+    "This logon has no desktop (Windows session 0, as an SSH logon has), and Codex's Windows sandbox"
+    "cannot start its programs here: PowerShell and Codex's own file writer end before they start."
+    "Run this in a PowerShell window on the Windows desktop instead:"
+    ""
+    "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$($MyInvocation.MyCommand.Path)`" -Bin `"$Bin`" -Harness codex -Limit $Limit"
+    exit 3
+}
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $run = Join-Path $here ("run-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
@@ -73,10 +94,19 @@ try {
 
     Push-Location $project
     & $cf4 project add | Out-Null
-    # Pi's own arguments come after `--`, passed as they are.
-    $own = @("--", "--no-session", "--thinking", "low")
-    $worker = @("team", "add", "w1", "--harness", "pi", "--model", $Model) + $own
-    $chief = @("team", "add", "chief", "--role", "chief", "--harness", "pi", "--model", $Model) + $own
+    # The harness's own arguments come after `--`, passed as they are. Codex's: its sandbox on,
+    # no question asked, and this folder trusted for this launch only, as a TOML literal
+    # string (single quotes: a Windows path holds backslashes, which a TOML basic string reads
+    # as escapes). Its effort is a bare word: Codex reads a value that is not TOML as text.
+    $own = if ($Harness -eq "codex") {
+        @("--", "-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=low",
+            "-c", ("projects={'" + (Get-Location).Path + "'={trust_level='trusted'}}"))
+    } else {
+        @("--", "--no-session", "--thinking", "low")
+    }
+    $worker = @("team", "add", "w1", "--harness", $Harness, "--model", $Model) + $own
+    $chief = @("team", "add", "chief", "--role", "chief", "--harness", $Harness, "--model", $Model) + $own
+    "Session $session; $Harness, $Model; their own arguments: $($own[1..($own.Count - 1)] -join ' ')"
     & $cf4 @worker | Out-Null
     & $cf4 @chief | Out-Null
     & $cf4 say chief ("This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt " +
@@ -94,8 +124,17 @@ try {
     $judge = Start-Process -FilePath (Join-Path $Bin "cf4-demo-verdict.exe") -ArgumentList @("`"$project`"", "$Limit") `
         -PassThru -NoNewWindow -RedirectStandardOutput $verdictOut -RedirectStandardError (Join-Path $run "verdict.err")
     $null = $judge.Handle
+    # What the board shows, each time it changes: each team member's status as its terminal
+    # reports it (working, idle, idle once its turn ended), and each task's state.
+    $timeline = New-Object System.Collections.Generic.List[string]
+    $shown = @{}
     while (-not $judge.HasExited) {
         foreach ($p in Tree-Of $hostProcess.Id) { $seen["$($p.ProcessId)|$($p.CreationDate.Ticks)"] = $p }
+        $at = [int]((Get-Date) - $began).TotalSeconds
+        foreach ($line in ((Board) -split "`r?`n" | Where-Object { $_ -match '^\s+(\S+)\s' })) {
+            $key = ($line.Trim() -split '\s+')[0]
+            if ($shown[$key] -ne $line) { $shown[$key] = $line; $timeline.Add(("+{0,3} s {1}" -f $at, $line.Trim())) }
+        }
         Start-Sleep -Seconds 1
     }
     $judge.WaitForExit()
@@ -106,8 +145,21 @@ try {
     ""
     "What was written to you (nothing is marked read):"
     & $cf4 --project $project messages 2>&1 | Out-String
+    "What the board showed, each time it changed:"
+    $timeline
+    ""
     "What is in the project's folder now:"
     Get-ChildItem $project | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+    $hello = Join-Path $project "hello.txt"
+    if (Test-Path -LiteralPath $hello) { "hello.txt, its bytes: " + (([System.IO.File]::ReadAllBytes($hello) | ForEach-Object { "{0:x2}" -f $_ }) -join " ") }
+    # What each terminal still running shows. A worker's terminal ends when its task is
+    # accepted: it has nothing to show then.
+    foreach ($name in @("w1", "chief")) {
+        ""
+        "What ${name}'s terminal shows now:"
+        $screen = try { & $cf4 --project $project screen $name 2>$null | Out-String } catch { $null }
+        if ($LASTEXITCODE -eq 0 -and $screen) { $screen } else { "  (no terminal is running)" }
+    }
 }
 catch {
     "DEMO FAILED: $_"
