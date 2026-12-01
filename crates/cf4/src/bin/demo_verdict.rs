@@ -36,6 +36,7 @@ fn main() -> ExitCode {
         Some("--lead-away") => return lead_away(&env, &args[1..]),
         Some("--lead-demo") => return lead_demo(&env, &args[1..]),
         Some("--lead-alone") => return lead_alone(&env, &args[1..]),
+        Some("--leads-sharing") => return leads_sharing(&env, &args[1..]),
         _ => {}
     }
     let Some(project) = args.first().map(PathBuf::from) else {
@@ -164,6 +165,38 @@ fn lead_alone(env: &Env, args: &[String]) -> ExitCode {
             Ok((board, log)) => {
                 let bytes = std::fs::read(project.join(asked.file)).ok();
                 cf4::demo::lead_alone(lead, asked, own_hands, &board, &log, bytes.as_deref())
+            }
+            Err(why) => Verdict::Waiting(format!("the board does not answer: {why}")),
+        },
+        |what| format!("DEMO PASSED: {what}"),
+    )
+}
+
+fn leads_sharing(env: &Env, args: &[String]) -> ExitCode {
+    let (Some(project), Some(limit)) = (args.first().map(PathBuf::from), args.get(1)) else {
+        let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict --leads-sharing <project folder> <seconds> <lead>:<file>:<word>...");
+        return ExitCode::from(2);
+    };
+    let parts: Vec<Vec<&str>> = args[2..].iter().map(|one| one.splitn(3, ':').collect()).collect();
+    let leads: Vec<(&str, Asked<'_>)> = parts
+        .iter()
+        .filter_map(|p| match p.as_slice() {
+            [lead, file, word] => Some((*lead, Asked { task: "", file, word })),
+            _ => None,
+        })
+        .collect();
+    if leads.len() != args.len() - 2 || leads.is_empty() {
+        let _ = writeln!(io::stderr(), "each lead is written <lead>:<file>:<word>");
+        return ExitCode::from(2);
+    }
+    wait_for(
+        env,
+        &project,
+        limit.parse().unwrap_or(900),
+        || match board_and_log(env, &project) {
+            Ok((board, log)) => {
+                let files: Vec<Option<Vec<u8>>> = leads.iter().map(|(_, a)| std::fs::read(project.join(a.file)).ok()).collect();
+                cf4::demo::leads_sharing(&leads, &board, &log, &files)
             }
             Err(why) => Verdict::Waiting(format!("the board does not answer: {why}")),
         },

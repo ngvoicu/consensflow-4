@@ -316,6 +316,80 @@ pub fn lead_alone(lead: &str, asked: Asked<'_>, own_hands: bool, board: &BoardVi
     }
 }
 
+/// Leads sharing workers, with no Chief: each lead (`leads`: its name and what it was asked)
+/// gave work to a worker, a worker asked it a question about that work and the question came
+/// to it (and no question to a lead other than the one that gave the task), it finished its
+/// feature with the file's bytes right, and its one result came to the person.
+pub fn leads_sharing(leads: &[(&str, Asked<'_>)], board: &BoardView, log: &[MessageView], files: &[Option<Vec<u8>>]) -> Verdict {
+    // Who gave each task: the writer of the message that gave it.
+    let giver = |task: &str| {
+        log.iter()
+            .find(|m| m.kind == MessageKind::Task && m.task_id.as_deref() == Some(task))
+            .map(|m| m.from.as_str())
+    };
+    for question in log.iter().filter(|m| m.kind == MessageKind::Question) {
+        let Some(task) = question.task_id.as_deref() else { continue };
+        if let Some(gave) = giver(task).filter(|gave| leads.iter().any(|(lead, _)| lead == gave)) {
+            if question.to != gave {
+                return Verdict::Failed(format!(
+                    "{}'s question about {task} ({}) went to {}, and {task} was {gave}'s",
+                    question.from, question.id, question.to
+                ));
+            }
+        }
+    }
+    let mut said = Vec::new();
+    for ((lead, asked), file) in leads.iter().zip(files) {
+        let Some(feature) = board
+            .tasks
+            .iter()
+            .find(|t| t.assignee.as_deref() == Some(*lead) && matches!(t.state, TaskState::Finished | TaskState::Checked))
+        else {
+            return Verdict::Waiting(format!("{lead} has not finished a feature"));
+        };
+        match file.as_deref() {
+            Some(bytes) if holds_exactly(bytes, asked.word) => {}
+            Some(bytes) => return Verdict::Failed(format!("{lead} finished {}, and {} holds \"{}\"", feature.id, asked.file, shown(bytes))),
+            None => return Verdict::Failed(format!("{lead} finished {}, and there is no {}", feature.id, asked.file)),
+        }
+        let results = log
+            .iter()
+            .filter(|m| m.kind == MessageKind::Result && m.task_id.as_deref() == Some(feature.id.as_str()))
+            .count();
+        let to_you = log.iter().any(|m| {
+            m.kind == MessageKind::Result && m.task_id.as_deref() == Some(feature.id.as_str()) && m.to == cf_proto::board::PERSON
+        });
+        if results != 1 || !to_you {
+            return Verdict::Failed(format!("{} result(s) of {lead}'s {} were written, and one was to come to you", results, feature.id));
+        }
+        let gave: Vec<&str> = log
+            .iter()
+            .filter(|m| m.kind == MessageKind::Task && m.from == *lead && m.to != *lead)
+            .filter_map(|m| m.task_id.as_deref())
+            .collect();
+        let workers: Vec<&str> = log
+            .iter()
+            .filter(|m| m.kind == MessageKind::Task && m.from == *lead && m.to != *lead)
+            .map(|m| m.to.as_str())
+            .collect();
+        if gave.is_empty() {
+            return Verdict::Failed(format!("{lead} finished {} and gave no worker a task", feature.id));
+        }
+        let asked_it = log
+            .iter()
+            .filter(|m| m.kind == MessageKind::Question && m.to == *lead && m.task_id.as_deref().is_some_and(|t| gave.contains(&t)))
+            .count();
+        if asked_it == 0 {
+            return Verdict::Failed(format!("{lead} finished {}, and no worker asked it a question about its work", feature.id));
+        }
+        said.push(format!("{lead}: {} by {} ({} question(s) to it)", feature.id, workers.join("+"), asked_it));
+    }
+    Verdict::Passed(format!(
+        "each lead finished its feature with a worker it shared, each worker's question came to the lead that gave its task, and each result came to you once: {}",
+        said.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +609,34 @@ mod tests {
         let mut working = lead_board(false, &[("T-1", Working, false)]);
         working.members.retain(|m| m.role != MemberRole::Chief);
         assert!(matches!(lead_alone("lead1", asked, true, &working, &[], None), Verdict::Waiting(_)));
+    }
+
+    #[test]
+    fn leads_sharing_fail_when_a_question_reaches_another_lead() {
+        use TaskState::*;
+        let one = Asked { task: "", file: "one.txt", word: "one" };
+        let two = Asked { task: "", file: "two.txt", word: "two" };
+        let mut view = lead_board(false, &[("T-1", Finished, false)]);
+        view.members.retain(|m| m.role != MemberRole::Chief);
+        view.tasks.push(TaskView { assignee: Some("lead2".to_owned()), id: "T-2".to_owned(), ..view.tasks[0].clone() });
+        let log = vec![
+            sent("m-1", "lead1", "w1", MessageKind::Task, "T-3", 1),
+            sent("m-2", "lead2", "w1", MessageKind::Task, "T-4", 2),
+            sent("m-3", "w1", "lead1", MessageKind::Question, "T-3", 3),
+            sent("m-4", "w1", "lead2", MessageKind::Question, "T-4", 4),
+            sent("m-5", "lead1", "you", MessageKind::Result, "T-1", 5),
+            sent("m-6", "lead2", "you", MessageKind::Result, "T-2", 6),
+        ];
+        let files = [Some(b"one".to_vec()), Some(b"two\n".to_vec())];
+        let leads = [("lead1", one), ("lead2", two)];
+        assert!(matches!(leads_sharing(&leads, &view, &log, &files), Verdict::Passed(_)));
+        // w1's question about lead2's task, to lead1.
+        let mut wrong = log.clone();
+        wrong[3] = sent("m-4", "w1", "lead1", MessageKind::Question, "T-4", 4);
+        assert!(matches!(leads_sharing(&leads, &view, &wrong, &files), Verdict::Failed(why) if why.contains("was lead2's")));
+        // No question to lead2.
+        let mut quiet = log.clone();
+        quiet.remove(3);
+        assert!(matches!(leads_sharing(&leads, &view, &quiet, &files), Verdict::Failed(why) if why.contains("no worker asked it")));
     }
 }

@@ -1054,8 +1054,22 @@ impl Board {
             MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
         }
         if let Some(open) = self.ledger.open_task_of(member.id)? {
+            // Workers are shared: who is free now is said, so that the task goes to one.
+            let mut free = Vec::new();
+            for other in self.ledger.members(project.id)? {
+                if other.role == MemberRole::Worker && self.ledger.open_task_of(other.id)?.is_none() {
+                    free.push(other.name);
+                }
+            }
+            let then = if free.is_empty() {
+                "No worker is free now: write the task without --to, and give it when one has \
+                 finished: cf4 task assign <T-n> <worker>"
+                    .to_owned()
+            } else {
+                format!("Free now: {}", text::and_list(&free))
+            };
             return refused(format!(
-                "{} still holds {}; a worker holds one task at a time",
+                "{} still holds {}; a worker holds one task at a time. {then}",
                 member.name,
                 task_label(open.id)
             ));
@@ -2074,6 +2088,72 @@ mod tests {
         assert!(with.contains("own hands is on") && !with.contains("own hands is off"), "{with}");
         assert!(without.contains("own hands is off") && !without.contains("own hands is on"), "{without}");
         assert!(!text::role_brief(MemberRole::Worker, false).contains("own hands"));
+    }
+
+    #[test]
+    fn three_leads_share_two_workers_and_each_hears_only_of_the_work_it_gave() {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let project = board.project_add(&you, "/work/three", None).unwrap();
+        for (name, role) in [("lead1", MemberRole::Lead), ("lead2", MemberRole::Lead), ("lead3", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker)] {
+            board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        }
+        let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
+        let (l1, l2, l3, w1, w2) = (who("lead1"), who("lead2"), who("lead3"), who("w1"), who("w2"));
+        let id = |caller: &Caller| member_of(caller).id;
+        let f1 = board.feature_open(&l1, &project, "One", "one.txt").unwrap();
+        let f2 = board.feature_open(&l2, &project, "Two", "two.txt").unwrap();
+        let f3 = board.feature_open(&l3, &project, "Three", "three.txt").unwrap();
+        let t1 = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
+        // w1 is lead1's now: lead2 is told who is free, in words, and nothing is written.
+        let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w1") else {
+            panic!("a busy worker")
+        };
+        assert!(why.contains("w1 still holds T-4") && why.contains("Free now: w2"), "{why}");
+        let t2 = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w2").unwrap();
+        let Err(BoardError::Refused(why)) = board.task_new_given(&l3, &project, "three.txt", "Write three.", "w2") else {
+            panic!("a busy worker")
+        };
+        assert!(why.contains("No worker is free now"), "{why}");
+
+        // w1's question goes to lead1, which gave its task; w2's result to lead2.
+        board.inbox(&w1, &project).unwrap();
+        let q = board.ask(&w1, None, "Which word?").unwrap();
+        assert_eq!(q.to, Party::Member(id(&l1)));
+        // Nobody else answers it, or decides on another lead's task.
+        assert!(matches!(board.answer(&l2, &project, q.id, "two"), Err(BoardError::NotAllowed(_))));
+        board.inbox(&w2, &project).unwrap();
+        let done2 = board.task_finish(&w2, None, "wrote two").unwrap();
+        assert!(board.may_accept(&l1, &project, done2.id).is_err());
+        assert!(board.may_accept(&l3, &project, done2.id).is_err());
+        assert_eq!(board.ledger().unread_for_member(id(&l2)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Result, Some(t2.id))]);
+        assert_eq!(board.ledger().unread_for_member(id(&l1)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Question, Some(t1.id))]);
+        assert!(board.ledger().unread_for_member(id(&l3)).unwrap().is_empty());
+
+        // Each finishes its own; w2, free again, takes lead3's.
+        board.answer(&l1, &project, q.id, "one").unwrap();
+        board.inbox(&w1, &project).unwrap();
+        let done1 = board.task_finish(&w1, None, "wrote one").unwrap();
+        board.accepted(board.may_accept(&l1, &project, done1.id).unwrap().id).unwrap();
+        board.task_finish(&l1, Some(f1.id), "one.txt holds one").unwrap();
+        board.accepted(board.may_accept(&l2, &project, done2.id).unwrap().id).unwrap();
+        board.task_finish(&l2, Some(f2.id), "two.txt holds two").unwrap();
+        let t3 = board.task_new_given(&l3, &project, "three.txt", "Write three.", "w2").unwrap();
+        board.inbox(&w2, &project).unwrap();
+        let done3 = board.task_finish(&w2, None, "wrote three").unwrap();
+        assert_eq!(done3.id, t3.id);
+        board.accepted(board.may_accept(&l3, &project, done3.id).unwrap().id).unwrap();
+        board.task_finish(&l3, Some(f3.id), "three.txt holds three").unwrap();
+        // With no Chief, the person is brought the three results, one for each feature.
+        let results: Vec<Option<i64>> = board
+            .ledger()
+            .messages_for_person(project.id)
+            .unwrap()
+            .iter()
+            .filter(|m| m.kind == MessageKind::Result)
+            .map(|m| m.task_id)
+            .collect();
+        assert_eq!(results, [Some(f1.id), Some(f2.id), Some(f3.id)]);
     }
 
     #[test]
