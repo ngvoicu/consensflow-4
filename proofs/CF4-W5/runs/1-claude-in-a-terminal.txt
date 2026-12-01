@@ -1,0 +1,11 @@
+program: ~\.local\bin\claude.exe ["--model", "haiku"]
+env added (names): []
+ran for: 120063 ms
+exited by itself: false, exit code: None, ended by the probe: true
+queries the pane answered: osc7501=1 da1=2 dsr=1
+root status at the end: Some(Osc7501Record { state: Blocked, kind: Some(Permission), app: Some("claude-code"), id: None, progress: None, msg: Some("trust this folder") })
+states reported, in order: ["Blocked"]
+line typed after idle: false
+
++00000ms spawned ~\.local\bin\claude.exe ["--model", "haiku"] program=Some("Root { pid: 22396, started: \"134406302691058289\", tty: None, group: 22396, session: 22396 }")
++01921ms root state=Blocked kind=Some(Permission) app=Some("claude-code") msg=Some("trust this folder") subs=0
