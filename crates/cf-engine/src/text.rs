@@ -14,6 +14,7 @@ pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 pub fn role_brief(role: MemberRole) -> &'static str {
     match role {
         MemberRole::Chief => concat!(include_str!("../roles/chief.md"), include_str!("../roles/one-folder.md")),
+        MemberRole::Lead => concat!(include_str!("../roles/lead.md"), include_str!("../roles/one-folder.md")),
         MemberRole::Worker => concat!(include_str!("../roles/worker.md"), include_str!("../roles/one-folder.md")),
     }
 }
@@ -28,6 +29,16 @@ pub fn task_body(task: &str, title: &str, brief: &str) -> String {
 
 pub fn result_body(task: &str, result: &str) -> String {
     format!("{task} is done: {result}")
+}
+
+/// A lead's feature, finished: its one result, for the Chief (or the person) to check.
+pub fn feature_result_body(task: &str, lead: &str, result: &str) -> String {
+    format!(
+        "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result. \
+         Check it on your own before you decide: read the actual files, and run what shows it \
+         works. When you have accepted it or sent it back, tell the person what you checked \
+         yourself: cf4 say you \"<what you checked, and how>\"."
+    )
 }
 
 pub fn rework_body(task: &str, note: &str) -> String {

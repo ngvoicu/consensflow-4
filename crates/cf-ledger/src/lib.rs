@@ -321,15 +321,13 @@ impl Drop for Begun<'_> {
 }
 
 fn role_text(role: MemberRole) -> &'static str {
-    match role {
-        MemberRole::Chief => "chief",
-        MemberRole::Worker => "worker",
-    }
+    role.word()
 }
 
 fn role_from(text: &str) -> Result<MemberRole, LedgerError> {
     match text {
         "chief" => Ok(MemberRole::Chief),
+        "lead" => Ok(MemberRole::Lead),
         "worker" => Ok(MemberRole::Worker),
         other => Err(LedgerError::Unknown(format!("team member role {other:?}"))),
     }

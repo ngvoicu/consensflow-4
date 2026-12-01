@@ -15,7 +15,12 @@ For an agent on the team
   cf4 answer <m-n> \"<answer>\"         answer a question put to you
   cf4 say <name|you> \"<text>\"         write to a team member, or to the person (\"you\")
 
-For the Chief, and for you
+For a lead
+  cf4 feature open \"<title>\" [--brief \"<text>\"]
+                                      put the feature you were briefed on onto the board: you
+                                      hold it; cf4 task finish sends its one result to the Chief
+
+For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
   cf4 task new \"<title>\" [--brief \"<text>\"] [--to <name>]
   cf4 task assign <T-n> <name>        give a task to a worker
@@ -37,7 +42,7 @@ You only, from a terminal of your own
   cf4 harnesses                       the harnesses this host runs, and which are installed
   cf4 messages                        everything written to you in this project, read or not;
                                       nothing is marked read
-  cf4 team add <name> --harness <harness> [--role chief|worker] [--model <model>]
+  cf4 team add <name> --harness <harness> [--role chief|lead|worker] [--model <model>]
                [-- <your own arguments for the harness>]
   cf4 team change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
                                       what it runs on from its next start, said whole
@@ -111,6 +116,11 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["task", "new"] => Shape {
             values: &["--brief", "--to"],
+            text_from: Some(2),
+            ..Shape::default()
+        },
+        ["feature", "open"] => Shape {
+            values: &["--brief"],
             text_from: Some(2),
             ..Shape::default()
         },
@@ -450,7 +460,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             let role = match line.option("--role").as_deref() {
                 None | Some("worker") => MemberRole::Worker,
                 Some("chief") => MemberRole::Chief,
-                Some(other) => return Err(format!("a team member's role is chief or worker, not {other}")),
+                Some("lead") => MemberRole::Lead,
+                Some(other) => return Err(format!("a team member's role is chief, lead or worker, not {other}")),
             };
             let harness = line
                 .option("--harness")
@@ -511,6 +522,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 assignee,
             })
         }
+        ["feature", "open"] => Command::Call(BoardCall::FeatureOpen {
+            title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
+            brief: line.option("--brief").unwrap_or_default(),
+        }),
         ["task", "assign"] => {
             no_more(&all, 4, &written)?;
             Command::Call(BoardCall::TaskAssign {
@@ -796,6 +811,10 @@ mod tests {
     fn an_agents_commands_read_as_their_calls() {
         assert_eq!(call(&["inbox"]), BoardCall::Inbox);
         assert_eq!(call(&["messages"]), BoardCall::ForYou);
+        assert_eq!(
+            call(&["feature", "open", "Say", "hi", "--brief", "Write hi."]),
+            BoardCall::FeatureOpen { title: "Say hi".to_owned(), brief: "Write hi.".to_owned() }
+        );
         assert_eq!(
             call(&["task", "finish", "hello.txt", "says", "hi"]),
             BoardCall::TaskFinish {

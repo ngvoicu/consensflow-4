@@ -1,8 +1,13 @@
 //! `cf4-demo-verdict <project folder> [seconds] [file] [word] [task]`: waits for a demo's
 //! feature and says whether it landed (`cf4::demo::look`). Exits 0 when it did; 1 at once
 //! when the task was accepted with the file missing or wrong, and otherwise when the time is up
-//! (600 seconds when none are given), with the reason and the board. The host is the one
-//! `cf4` would use (`CF4_SOCKET`). It only reads.
+//! (600 seconds when none are given), with the reason and the board.
+//!
+//! `cf4-demo-verdict --lead-finished <lead> <project folder> [seconds]`: waits for the lead's
+//! feature to be finished while the Chief is stopped, with exactly one message waiting for the
+//! Chief (`cf4::demo::lead_finished`), and prints `FEATURE T-<n>` last when it is.
+//!
+//! The host is the one `cf4` would use (`CF4_SOCKET`). It only reads.
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -17,6 +22,9 @@ fn main() -> ExitCode {
     // The one read of the environment.
     let env = Env::from_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--lead-finished") {
+        return lead_finished(&env, &args[1..]);
+    }
     let Some(project) = args.first().map(PathBuf::from) else {
         let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict <project folder> [seconds] [file] [word] [task]");
         return ExitCode::from(2);
@@ -46,6 +54,37 @@ fn main() -> ExitCode {
             Verdict::Failed(why) => return failed(&env, &project, &why),
             Verdict::Waiting(what) if began.elapsed() >= Duration::from_secs(limit) => {
                 return failed(&env, &project, &format!("after {limit} s, {what}."));
+            }
+            Verdict::Waiting(_) => std::thread::sleep(Duration::from_secs(1)),
+        }
+    }
+}
+
+fn lead_finished(env: &Env, args: &[String]) -> ExitCode {
+    let (Some(lead), Some(project)) = (args.first(), args.get(1).map(PathBuf::from)) else {
+        let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict --lead-finished <lead> <project folder> [seconds]");
+        return ExitCode::from(2);
+    };
+    let limit = args.get(2).and_then(|secs| secs.parse().ok()).unwrap_or(600);
+    let began = Instant::now();
+    loop {
+        let verdict = match call(env, &project, &["board"]) {
+            Ok(BoardReply::Board { board }) => cf4::demo::lead_finished(&board, lead),
+            Ok(_) => Verdict::Waiting("the board answered something else".to_owned()),
+            Err(why) => Verdict::Waiting(format!("the board does not answer: {why}")),
+        };
+        match verdict {
+            Verdict::Passed(feature) => {
+                let mut out = io::stdout().lock();
+                let _ = writeln!(
+                    out,
+                    "LEAD DONE: {lead} finished {feature} while the Chief was stopped; one message waits for the Chief, its result.\nFEATURE {feature}"
+                );
+                return ExitCode::SUCCESS;
+            }
+            Verdict::Failed(why) => return failed(env, &project, &why),
+            Verdict::Waiting(what) if began.elapsed() >= Duration::from_secs(limit) => {
+                return failed(env, &project, &format!("after {limit} s, {what}."));
             }
             Verdict::Waiting(_) => std::thread::sleep(Duration::from_secs(1)),
         }

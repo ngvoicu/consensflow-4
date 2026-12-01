@@ -261,13 +261,15 @@ pub fn run(
         // Both were done above, with no host asked.
         Command::Help | Command::TurnSaid { .. } => 0,
         Command::Mcp => {
-            let chief = env.text("CF4_ROLE") == Some("chief");
+            let role = match env.text("CF4_ROLE") {
+                Some("chief") => cf_proto::MemberRole::Chief,
+                Some("lead") => cf_proto::MemberRole::Lead,
+                _ => cf_proto::MemberRole::Worker,
+            };
             let served = mcp::Served {
-                chief,
+                role,
                 session_key: env.text("CF4_SESSION_META"),
-                brief: env
-                    .text("CF4_BRIEF")
-                    .map(|_| cf_engine::text::role_brief(if chief { cf_proto::MemberRole::Chief } else { cf_proto::MemberRole::Worker })),
+                brief: env.text("CF4_BRIEF").map(|_| cf_engine::text::role_brief(role)),
             };
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;

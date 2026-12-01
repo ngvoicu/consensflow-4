@@ -116,7 +116,7 @@ export function Dock({
             bridge={bridge}
             project={project}
             member={member}
-            inHand={member.role === "chief" || holdsTask(board, member)}
+            inHand={member.role !== "worker" || holdsTask(board, member)}
             since={since}
             lit={lit === member.name}
             onKeys={() => setLit(member.name)}

@@ -3,13 +3,14 @@
 
 use std::io::{BufRead, Write};
 
-use cf_proto::BoardCall;
+use cf_proto::{BoardCall, MemberRole};
 use serde_json::{json, Value};
 
 const PROTOCOL: &str = "2025-06-18";
 
 /// The tools a member is offered: the ones its role may use, and no others.
-fn tools(chief: bool) -> Value {
+fn tools(role: MemberRole) -> Value {
+    let chief = role == MemberRole::Chief;
     let text = |what: &str| json!({ "type": "string", "description": what });
     let nothing = json!({ "type": "object", "properties": {} });
     let inbox = json!({
@@ -28,7 +29,7 @@ fn tools(chief: bool) -> Value {
     });
     let say = json!({
         "name": "say",
-        "description": if chief {
+        "description": if role.coordinates() {
             "Write to a team member by its name, or to the person as \"you\"."
         } else {
             "Write to the Chief by its name, or to the person as \"you\"."
@@ -39,7 +40,7 @@ fn tools(chief: bool) -> Value {
             "required": ["to", "body"]
         }
     });
-    if !chief {
+    if role == MemberRole::Worker {
         return json!([
             inbox,
             {
@@ -71,12 +72,37 @@ fn tools(chief: bool) -> Value {
             }
         })
     };
-    json!([
+    let held = [
+        json!({
+            "name": "task_show",
+            "description": "Read the feature you hold again: its brief and its state.",
+            "inputSchema": nothing
+        }),
+        json!({
+            "name": "task_finish",
+            "description": "Finish the feature you hold, in one line: what was asked, what changed, what you checked and how, any gap you know of. Its one result goes to the Chief. It does what the command `cf4 task finish` does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "result": text("The result, in one line") },
+                "required": ["result"]
+            }
+        }),
+    ];
+    let open = json!({
+        "name": "feature_open",
+        "description": "Put the feature you were briefed on onto the board: you hold it, and its one result goes to the Chief when you finish it. It does what the command `cf4 feature open` does.",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "title": text("A short title"), "brief": text("What was asked, complete") },
+            "required": ["title", "brief"]
+        }
+    });
+    let mut list = vec![
         inbox,
-        { "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing },
-        {
+        json!({ "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing }),
+        json!({
             "name": "task_new",
-            "description": "Write a task and, with `to`, give it to a worker. The worker gets its own copy of the project.",
+            "description": "Write a task and, with `to`, give it to a worker. The worker works in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -86,8 +112,8 @@ fn tools(chief: bool) -> Value {
                 },
                 "required": ["title", "brief"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "task_assign",
             "description": "Give a task that is in the backlog to a worker.",
             "inputSchema": {
@@ -95,12 +121,12 @@ fn tools(chief: bool) -> Value {
                 "properties": { "task_id": text("The task (T-<n>)"), "member": text("The worker's name") },
                 "required": ["task_id", "member"]
             }
-        },
+        }),
         task(
             "task_accept",
             "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there.",
         ),
-        {
+        json!({
             "name": "task_rework",
             "description": "Send a done task back to its worker with what to change.",
             "inputSchema": {
@@ -108,8 +134,8 @@ fn tools(chief: bool) -> Value {
                 "properties": { "task_id": text("The task (T-<n>)"), "note": text("What to change") },
                 "required": ["task_id", "note"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "answer",
             "description": "Answer a question that was put to you.",
             "inputSchema": {
@@ -117,14 +143,19 @@ fn tools(chief: bool) -> Value {
                 "properties": { "message_id": text("The question (m-<n>)"), "body": text("Your answer") },
                 "required": ["message_id", "body"]
             }
-        },
+        }),
         ask,
-        say
-    ])
+        say,
+    ];
+    if role == MemberRole::Lead {
+        list.insert(2, open);
+        list.extend(held);
+    }
+    Value::Array(list)
 }
 
-fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, String> {
-    let offered = tools(chief)
+fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, String> {
+    let offered = tools(role)
         .as_array()
         .is_some_and(|list| list.iter().any(|tool| tool["name"] == name));
     if !offered {
@@ -178,6 +209,10 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
         "task_accept" => BoardCall::TaskAccept {
             task_id: need("task_id")?,
         },
+        "feature_open" => BoardCall::FeatureOpen {
+            title: need("title")?,
+            brief: need("brief")?,
+        },
         "task_rework" => BoardCall::TaskRework {
             task_id: need("task_id")?,
             note: need("note")?,
@@ -189,8 +224,8 @@ fn call_for(chief: bool, name: &str, arguments: &Value) -> Result<BoardCall, Str
 /// Whom the server serves, and what its harness needs of it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Served<'a> {
-    /// Whose tools are offered: the Chief's, or a worker's.
-    pub chief: bool,
+    /// Whose tools are offered: the Chief's, a lead's or a worker's.
+    pub role: MemberRole,
     /// For a harness that names the agent's session with each tool call: the name it goes by
     /// in the call's `_meta`. What is found there is handed to the board with the call.
     pub session_key: Option<&'a str>,
@@ -199,16 +234,16 @@ pub struct Served<'a> {
     pub brief: Option<&'a str>,
 }
 
-/// Serves until stdin ends. `chief` says whose tools are offered. `board` makes one call and
+/// Serves until stdin ends. `role` says whose tools are offered. `board` makes one call and
 /// gives back its reply as text, or why it was refused.
 pub fn serve(
     input: &mut dyn BufRead,
     out: &mut dyn Write,
-    chief: bool,
+    role: MemberRole,
     board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
 ) -> u8 {
     let served = Served {
-        chief,
+        role,
         ..Served::default()
     };
     serve_as(input, out, &served, &mut |call, _session| board(call))
@@ -222,7 +257,7 @@ pub fn serve_as(
     board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
 ) -> u8 {
     let Served {
-        chief,
+        role,
         session_key,
         brief,
     } = *served;
@@ -255,7 +290,7 @@ pub fn serve_as(
                 Ok(result)
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools(chief) })),
+            "tools/list" => Ok(json!({ "tools": tools(role) })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
@@ -263,7 +298,7 @@ pub fn serve_as(
                     .and_then(|key| params.get("_meta")?.get(key)?.as_str())
                     .map(str::to_owned);
                 let called =
-                    call_for(chief, name, &arguments).and_then(|call| board(call, session));
+                    call_for(role, name, &arguments).and_then(|call| board(call, session));
                 let (text, failed) = match called {
                     Ok(text) => (text, false),
                     Err(why) => (why, true),
@@ -287,17 +322,17 @@ mod tests {
     use super::*;
 
     fn talk(lines: &[Value], board: &mut dyn FnMut(BoardCall) -> Result<String, String>) -> Vec<Value> {
-        talk_as(false, lines, board)
+        talk_as(MemberRole::Worker, lines, board)
     }
 
     fn talk_as(
-        chief: bool,
+        role: MemberRole,
         lines: &[Value],
         board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
     ) -> Vec<Value> {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut out = Vec::new();
-        assert_eq!(serve(&mut input.as_bytes(), &mut out, chief, board), 0);
+        assert_eq!(serve(&mut input.as_bytes(), &mut out, role, board), 0);
         String::from_utf8(out)
             .unwrap()
             .lines()
@@ -421,7 +456,7 @@ mod tests {
         };
 
         let mut seen = Vec::new();
-        let chief = talk_as(true, &[list.clone(), finish.clone(), accept.clone()], &mut |call| {
+        let chief = talk_as(MemberRole::Chief, &[list.clone(), finish.clone(), accept.clone()], &mut |call| {
             seen.push(call);
             Ok("done".to_owned())
         });
@@ -444,12 +479,35 @@ mod tests {
 
         // A worker is not offered the Chief's tools; the board would refuse them anyway.
         let mut asked = 0;
-        let worker = talk_as(false, &[list, accept], &mut |_| {
+        let worker = talk_as(MemberRole::Worker, &[list, accept], &mut |_| {
             asked += 1;
             Ok("done".to_owned())
         });
         assert!(!names(&worker[0]).contains(&"task_accept".to_owned()));
         assert_eq!(worker[1]["result"]["isError"], true);
         assert_eq!(asked, 0);
+
+        // A lead coordinates and holds its feature: the Chief's tools, opening a feature, and
+        // reading and finishing the one it holds.
+        let open = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feature_open","arguments":{"title":"Say hi","brief":"hello.txt"}}});
+        let mut called = Vec::new();
+        let lead = talk_as(MemberRole::Lead, &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), open, finish], &mut |call| {
+            called.push(call);
+            Ok("done".to_owned())
+        });
+        assert_eq!(
+            names(&lead[0]),
+            [
+                "inbox_read", "board_show", "feature_open", "task_new", "task_assign", "task_accept", "task_rework",
+                "answer", "ask", "say", "task_show", "task_finish"
+            ]
+        );
+        assert_eq!(
+            called,
+            vec![
+                BoardCall::FeatureOpen { title: "Say hi".to_owned(), brief: "hello.txt".to_owned() },
+                BoardCall::TaskFinish { task_id: None, result: "x".to_owned() }
+            ]
+        );
     }
 }

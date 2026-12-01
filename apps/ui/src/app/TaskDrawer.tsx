@@ -28,7 +28,8 @@ export function TaskDrawer({
   const [said, setSaid] = useState<string[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
-  const workers = board.members.filter((member) => member.role === "worker");
+  // Who a task may be given to: a worker, or a lead for a feature of its own.
+  const workers = board.members.filter((member) => member.role !== "chief");
   const [member, setMember] = useState(workers[0]?.name ?? "");
   const holder = board.members.find((one) => one.name === task.assignee);
   const run = async (call: Parameters<typeof ask>[2], after?: (reply: Extract<Awaited<ReturnType<typeof ask>>, { ok: true }>["reply"]) => void) => {

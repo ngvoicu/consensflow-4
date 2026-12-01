@@ -233,13 +233,31 @@ impl Board {
         match caller {
             Caller::Person => Ok(()),
             Caller::Member(member)
-                if member.role == MemberRole::Chief && member.project_id == project.id =>
+                if member.role.coordinates() && member.project_id == project.id =>
             {
                 Ok(())
             }
             Caller::Member(_) => Err(BoardError::NotAllowed(format!(
-                "only the Chief or the person may {doing}"
+                "only the Chief, a lead or the person may {doing}"
             ))),
+        }
+    }
+
+    /// Whether the caller decides on a task: the person always, a coordinator on what it
+    /// owns ([`Board::owner_of`]) and on nothing else.
+    fn owns(&self, caller: &Caller, task: &Task, doing: &str) -> Result<(), BoardError> {
+        let Caller::Member(member) = caller else {
+            return Ok(());
+        };
+        match self.owner_of(task)? {
+            Party::Member(owner) if owner == member.id => Ok(()),
+            Party::Member(owner) => {
+                let name = self.party_name(Party::Member(owner))?;
+                refused(format!("{} is {name}'s to {doing}: its result goes to {name}", task_label(task.id)))
+            }
+            Party::Person | Party::Board => {
+                refused(format!("{} is the person's to {doing}", task_label(task.id)))
+            }
         }
     }
 
@@ -815,6 +833,46 @@ impl Board {
         })
     }
 
+    /// A lead opens the feature it was briefed on: a task it holds itself, at work at once and
+    /// with nothing to read, written in one change. What comes of it goes to the Chief
+    /// ([`Board::owner_of`]).
+    pub fn feature_open(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+    ) -> Result<Task, BoardError> {
+        let lead = match caller {
+            Caller::Member(member) if member.role == MemberRole::Lead && member.project_id == project.id => member,
+            Caller::Member(_) => return Err(BoardError::NotAllowed("only a lead opens a feature".to_owned())),
+            Caller::Person => {
+                return refused(
+                    "a lead opens its own feature; to give one to a lead, run: cf4 task new \"<title>\" \
+                     --brief \"<text>\" --to <lead>",
+                )
+            }
+        };
+        if title.trim().is_empty() {
+            return refused("a feature needs a title");
+        }
+        self.ledger.atomic(|| {
+            if let Some(open) = self.ledger.open_task_of(lead.id)? {
+                return refused(format!(
+                    "{} holds {} still; a lead holds one feature at a time",
+                    lead.name,
+                    task_label(open.id)
+                ));
+            }
+            let now = self.now();
+            let task = self.ledger.task_add(project.id, title.trim(), brief.trim(), now)?;
+            self.ledger.task_set_given_by(task.id, Some(lead.id))?;
+            self.ledger.task_set_assignee(task.id, Some(lead.id), now)?;
+            self.ledger.task_set_state(task.id, TaskState::Working, now)?;
+            self.reread(task.id)
+        })
+    }
+
     /// Who owns a piece of work: whoever hears what comes of it (its result, a question,
     /// that its worker forgot to report, was not reached, or its harness failed) and decides
     /// on it. The coordinator that gave the task, while it is a coordinator of the project
@@ -822,10 +880,17 @@ impl Board {
     ///
     /// The one place that says so. A project has one coordinator today, its Chief, so the
     /// answer is what it always was; with leads, each lead's tasks answer to that lead.
+    ///
+    /// A task a lead holds is its feature: it answers to the project's Chief, or with no
+    /// Chief to the person, and never to the lead itself, whoever opened it.
     pub fn owner_of(&self, task: &Task) -> Result<Party, BoardError> {
-        if let Some(giver) = task.given_by {
+        let held_by_a_lead = match task.assignee {
+            Some(holder) => self.ledger.member(holder)?.is_some_and(|member| member.role == MemberRole::Lead),
+            None => false,
+        };
+        if let Some(giver) = task.given_by.filter(|_| !held_by_a_lead) {
             let still_coordinates = self.ledger.member(giver)?.is_some_and(|member| {
-                member.project_id == task.project_id && member.role == MemberRole::Chief
+                member.project_id == task.project_id && member.role.coordinates()
             });
             if still_coordinates {
                 return Ok(Party::Member(giver));
@@ -888,8 +953,13 @@ impl Board {
             .ledger
             .member_by_name(project.id, member)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {member}")))?;
-        if member.role != MemberRole::Worker {
-            return refused("a task is given to a worker; the Chief gives tasks out");
+        match member.role {
+            MemberRole::Worker => {}
+            // A feature is given to a lead by the person or the Chief; a lead gives its
+            // tasks to workers.
+            MemberRole::Lead if !matches!(caller, Caller::Member(giver) if giver.role == MemberRole::Lead) => {}
+            MemberRole::Lead => return refused("a lead gives its tasks to workers; a feature is given to a lead by the person or the Chief"),
+            MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
         }
         if let Some(open) = self.ledger.open_task_of(member.id)? {
             return refused(format!(
@@ -985,6 +1055,7 @@ impl Board {
         let now = self.now();
         self.ledger.task_set_result(task.id, result.trim(), now)?;
         self.ledger.task_set_state(task.id, TaskState::Done, now)?;
+        self.step("a task reported, its result not yet queued");
         self.ledger.task_set_told(task.id, false)?;
         self.ledger.task_set_said(task.id, None)?;
         // A result goes to whoever owns the work.
@@ -996,7 +1067,11 @@ impl Board {
                 from: Party::Member(member.id),
                 task_id: Some(task.id),
                 kind: MessageKind::Result,
-                body: &text::result_body(&task_label(task.id), result.trim()),
+                body: &if member.role == MemberRole::Lead {
+                    text::feature_result_body(&task_label(task.id), &member.name, result.trim())
+                } else {
+                    text::result_body(&task_label(task.id), result.trim())
+                },
                 reply_to: None,
             },
             now,
@@ -1010,6 +1085,7 @@ impl Board {
     pub fn may_accept(&self, caller: &Caller, project: &Project, task_id: i64) -> Result<Task, BoardError> {
         self.lead(caller, project, "accept a task")?;
         let task = self.task_in(project, task_id)?;
+        self.owns(caller, &task, "accept")?;
         if task.state == TaskState::Finished {
             return refused(format!(
                 "{} is finished: it was accepted before",
@@ -1061,7 +1137,15 @@ impl Board {
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "send a task back")?;
         let task = self.task_in(project, task_id)?;
-        if task.state != TaskState::Done {
+        self.owns(caller, &task, "send back")?;
+        // A lead's feature is sent back also after it was accepted: a defect found later
+        // reopens it, and the lead finishes it again.
+        let a_leads = match task.assignee {
+            Some(holder) => self.ledger.member(holder)?.is_some_and(|member| member.role == MemberRole::Lead),
+            None => false,
+        };
+        let may = task.state == TaskState::Done || (a_leads && task.state == TaskState::Finished);
+        if !may {
             return refused(format!(
                 "{} is not reported as done; only a done task is sent back",
                 task_label(task.id)

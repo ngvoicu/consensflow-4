@@ -95,6 +95,37 @@ pub fn look(asked: Asked<'_>, board: &BoardView, for_you: &[MessageView], file: 
     }
 }
 
+/// The lead's half of the one-lead demo: the feature `lead` holds is reported finished
+/// while the project's Chief is stopped, and exactly one message waits for the Chief, which
+/// can only be the feature's result (the board queues it in the same change as the finish).
+/// Passed names the feature (`T-<n>`).
+pub fn lead_finished(board: &BoardView, lead: &str) -> Verdict {
+    let Some(chief) = board.members.iter().find(|m| m.role == MemberRole::Chief) else {
+        return Verdict::Failed("the project has no Chief".to_owned());
+    };
+    if !chief.stopped {
+        return Verdict::Failed("the Chief is not stopped: the lead was to finish while the Chief was away".to_owned());
+    }
+    let feature = board.tasks.iter().find(|t| {
+        t.assignee.as_deref() == Some(lead) && matches!(t.state, TaskState::Done | TaskState::Finished)
+    });
+    let Some(feature) = feature else {
+        let held = board.tasks.iter().find(|t| t.assignee.as_deref() == Some(lead));
+        return Verdict::Waiting(match held {
+            Some(t) => format!("{lead} holds {}, which is {}", t.id, serde_json::to_string(&t.state).unwrap_or_default().trim_matches('"')),
+            None => format!("{lead} has opened no feature yet"),
+        });
+    };
+    match chief.unread {
+        1 => Verdict::Passed(feature.id.clone()),
+        0 => Verdict::Failed(format!("{} is finished, and nothing waits for the Chief", feature.id)),
+        more => Verdict::Failed(format!(
+            "{} is finished, and {more} messages wait for the Chief, where its one result was to",
+            feature.id
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

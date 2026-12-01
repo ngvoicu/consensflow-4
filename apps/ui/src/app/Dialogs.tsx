@@ -117,7 +117,8 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  const workers = board.members.filter((one) => one.role === "worker");
+  // Who a task may be given to: a worker, or a lead for a feature of its own.
+  const workers = board.members.filter((one) => one.role !== "chief");
 
   const add = async () => {
     setBusy(true);

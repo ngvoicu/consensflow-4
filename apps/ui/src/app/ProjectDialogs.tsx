@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { HarnessView } from "../bindings/HarnessView";
 import type { ProjectView } from "../bindings/ProjectView";
+import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
@@ -332,7 +333,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
   const members = [...board.members.filter((member) => member.role === "chief"), ...board.members.filter((member) => member.role !== "chief")];
   const hasChief = members.some((member) => member.role === "chief");
   // The member whose form is open, or "new" for the one being added.
-  const [open, setOpen] = useState<{ member: string | null; draft: MemberDraft; role: "chief" | "worker" } | null>(null);
+  const [open, setOpen] = useState<{ member: string | null; draft: MemberDraft; role: MemberRole } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [said, setSaid] = useState<string | null>(null);
@@ -461,7 +462,7 @@ function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void
     <tr>
       <td>
         <span className="member-name">{member.role === "chief" ? "Chief of Staff" : `@${member.name}`}</span>
-        <span className="member-meta">{member.role === "chief" ? ` ${member.name}` : " worker"}</span>
+        <span className="member-meta">{member.role === "chief" ? ` ${member.name}` : ` ${member.role}`}</span>
       </td>
       <td className="member-meta">
         {harnessName(member.harness)}

@@ -12,7 +12,9 @@ use crate::osc7501::Osc7501Record;
 // accepting its result (the board does no git).
 // 4: what was a seat is a member, in every name on the wire (the owner's "team" and "team
 // members").
-pub const PROTOCOL_VERSION: u32 = 4;
+// 5: a team member may be a lead; a task says when it last changed; what was written to the
+// person can be listed without being read.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

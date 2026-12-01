@@ -938,6 +938,7 @@ impl BoardRuntime {
                 }
                 None => task(board.task_new(caller, project, &title, &brief)?),
             },
+            BoardCall::FeatureOpen { title, brief } => task(board.feature_open(caller, project, &title, &brief)?),
             BoardCall::TaskAssign { task_id, member } => {
                 task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?)
             }
@@ -1152,7 +1153,13 @@ impl BoardRuntime {
             )));
         }
         let finished = self.board.accepted(task.id)?;
-        if let Some(member_id) = task.assignee {
+        // A worker's terminal was started for its task and ends with it. A lead's is its own
+        // across its features, as the Chief's is, and goes on.
+        let holder = match task.assignee {
+            Some(member_id) => self.board.ledger().member(member_id)?,
+            None => None,
+        };
+        if let Some(member_id) = holder.filter(|member| member.role == MemberRole::Worker).map(|member| member.id) {
             // No new terminal is started for the member meanwhile: that is a change of the
             // board, and this call holds the board's turn.
             self.end_pane(member_id);
@@ -1475,10 +1482,10 @@ impl BoardRuntime {
         }
     }
 
-    /// Whether a member has work to be started for: the Chief always, a worker while it holds
-    /// a task. Each is started in the project's folder.
+    /// Whether a member has work to be started for: a coordinator (the Chief, a lead) always,
+    /// a worker while it holds a task. Each is started in the project's folder.
     fn has_place(&self, member: &Member) -> bool {
-        member.role == MemberRole::Chief
+        member.role.coordinates()
             || self
                 .board
                 .ledger()
@@ -1612,7 +1619,7 @@ impl BoardRuntime {
     /// Where a member's pane runs: in the project's folder, every member. The board makes no
     /// folder for anybody. A worker that holds no task has no pane.
     fn place(&self, member: &Member, project: &Project) -> Result<PathBuf, String> {
-        if member.role != MemberRole::Chief {
+        if !member.role.coordinates() {
             self.board
                 .ledger()
                 .open_task_of(member.id)
@@ -1690,11 +1697,7 @@ impl BoardRuntime {
             path.push(":");
             path.push(rest);
         }
-        let role = if member.role == MemberRole::Chief {
-            "chief"
-        } else {
-            "worker"
-        };
+        let role = member.role.word();
         let agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
             ("CF4_MEMBER".to_owned(), member.pass.clone()),
@@ -1714,11 +1717,11 @@ impl BoardRuntime {
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = std::fs::canonicalize(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
-        // Chief), its task's for a worker. One that was kept under this harness is taken
-        // up; with none, a new one is named. None is added when the member's own arguments
-        // already say which conversation it is to be in.
+        // Chief, a lead across its features), its task's for a worker. One that was kept under
+        // this harness is taken up; with none, a new one is named. None is added when the
+        // member's own arguments already say which conversation it is to be in.
         let of_task = match member.role {
-            MemberRole::Chief => None,
+            MemberRole::Chief | MemberRole::Lead => None,
             MemberRole::Worker => ledger
                 .open_task_of(member.id)
                 .map_err(|e| e.to_string())?
@@ -2185,7 +2188,7 @@ impl BoardRuntime {
             // is gone in the middle of its task. The person starts it.
             // Only of a member that has somewhere to be started: the Chief, or a worker that
             // holds a task.
-            let has_place = member.role == MemberRole::Chief
+            let has_place = member.role.coordinates()
                 || ledger.open_task_of(member.id)?.is_some();
             if running || member.stopped || !has_place {
                 None

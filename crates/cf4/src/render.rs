@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use cf_engine::text::guidance;
 use cf_proto::board::PERSON;
 use cf_proto::{
-    BoardReply, BoardView, MessageKind, MessageView, ProgramState, MemberRole, MemberView, TaskState,
+    BoardReply, BoardView, MessageKind, MessageView, ProgramState, MemberView, TaskState,
     TaskView,
 };
 
@@ -76,10 +76,7 @@ pub fn board(view: &BoardView) -> String {
         out.push_str("  none yet; add one with: cf4 team add <name> --harness <harness>\n");
     }
     for member in &view.members {
-        let role = match member.role {
-            MemberRole::Chief => "chief",
-            MemberRole::Worker => "worker",
-        };
+        let role = member.role.word();
         let holds = view
             .tasks
             .iter()
@@ -355,6 +352,7 @@ mod tests {
     use cf_proto::ProjectView;
 
     use super::*;
+    use cf_proto::MemberRole;
 
     fn note(kind: MessageKind, to: &str, task: Option<&str>) -> MessageView {
         MessageView {

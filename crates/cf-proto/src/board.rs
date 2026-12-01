@@ -10,12 +10,33 @@ pub const PERSON: &str = "you";
 /// The name a message carries when the board itself wrote it.
 pub const BOARD: &str = "board";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum MemberRole {
     Chief,
+    /// A coordinator that owns one feature at a time: it gives tasks to workers, decides on
+    /// their results, and finishes the feature; its result goes to the Chief.
+    Lead,
+    #[default]
     Worker,
+}
+
+impl MemberRole {
+    /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
+    /// what comes of them.
+    pub fn coordinates(self) -> bool {
+        matches!(self, Self::Chief | Self::Lead)
+    }
+
+    /// The role as it is written: `chief`, `lead`, `worker`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Chief => "chief",
+            Self::Lead => "lead",
+            Self::Worker => "worker",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -260,6 +281,12 @@ pub enum BoardCall {
     TaskAssign {
         task_id: String,
         member: String,
+    },
+    /// A lead opens the feature it was briefed on: a task it holds, at work at once. Its
+    /// result goes to the Chief.
+    FeatureOpen {
+        title: String,
+        brief: String,
     },
     /// One task. With none named, the task the calling member holds.
     TaskShow {
