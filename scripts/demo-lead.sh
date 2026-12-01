@@ -1,40 +1,43 @@
 #!/bin/sh
-# ConsensFlow 4: one Lead builds a feature while the Chief is away, and the Chief checks it
-# when it is back. A Chief, a lead and one worker on any of the six harnesses, on your own
-# login, on small models.
+# ConsensFlow 4: a Lead finishes feature A and starts feature B while the Chief is away. The
+# Chief, brought back, is brought A's one result, finds a defect in A, and sends it straight
+# back to the Lead while B is under way; the Lead fixes A beside B, and the Chief checks both.
+# A Chief, a lead and two workers, on your own login, on small models.
 #
-#   scripts/demo-lead.sh codex                claude | codex | pi | devin | muse | agy
-#   MODEL=<model> scripts/demo-lead.sh codex
-#   WINDOW=0 scripts/demo-lead.sh codex       no window: the lead is briefed for you, and the
+#   scripts/demo-lead.sh pi                   pi | codex | claude | devin | muse | agy
+#   MODEL=<model> scripts/demo-lead.sh pi
+#   WINDOW=0 scripts/demo-lead.sh pi          no window: the lead is briefed for you, and the
 #                                             board is printed at the end
-#   LIMIT=<seconds> scripts/demo-lead.sh codex   how long each half may take (900 by default)
-#   WINDOW=0 DEFECT=1 scripts/demo-lead.sh codex  and then you ask the Chief to send lead1 a
-#                                             defect: the lead fixes it, the Chief checks again
+#   LIMIT=<seconds> scripts/demo-lead.sh pi   how long each half may take (900 by default)
+#   WINDOW=pages scripts/demo-lead.sh pi      the window's pages in a browser instead of the
+#                                             app, through the dev server's bridge to this run
 #
 # What happens:
-#   1. The Chief is stopped first: it is away for the whole of the lead's work.
+#   1. The Chief is stopped first: it is away until the lead has finished A and started B.
 #   2. You brief the lead (with the window: type to lead1 in its terminal; without: the script
-#      writes the brief to it). The lead puts the feature on the board, gives the writing of
-#      hello.txt to the worker w1, reads the file itself when w1 reports, accepts w1's task and
-#      finishes the feature. Nobody clicks anything.
-#   3. When the lead has finished, the script checks that exactly one message waits for the
-#      Chief, the feature's result, and starts the Chief.
-#   4. The Chief reads that one result, checks hello.txt on its own, accepts the feature or
-#      sends a defect back to the lead, and tells you what it checked.
-#   5. Ask the Chief, in its terminal, what it checked itself. Ask it to send a defect back to
-#      the lead ("send lead1 this defect: hello.txt must also say bye on a second line"), and
-#      the lead fixes it and finishes again: the Chief is brought one new result.
+#      writes the brief to it). The lead puts A on the board, gives the writing of hello.txt
+#      to a worker, reads the file itself when the worker reports, accepts the worker's task
+#      and finishes A. Finishing frees it: it starts B (bye.txt) at once.
+#   3. When A is finished and B is in the lead's hand, the script checks that exactly one
+#      message waits for the Chief, A's result. It then changes hello.txt to "hi!": a defect
+#      planted for the Chief to find on its own. Then it starts the Chief.
+#   4. The Chief is brought A's result once. What it checks is its own decision; the board
+#      does not ask it to check anything. Finding the defect, it sends it back to lead1 with
+#      cf4 task rework. B stays in the lead's hand as it was; the lead fixes A beside it and
+#      finishes A again, which brings the Chief one new result. The Chief records what it
+#      verified with cf4 task check: the board shows "Checked by Chief" and tells you.
 #
-# It fails, with the reason, when the lead has not finished in time, when anything but the
-# feature's one result waits for the Chief, when the feature is accepted with hello.txt not
-# holding exactly the word hi, or when the Chief has not written to you since it accepted it
-# (cf4-demo-verdict).
+# It fails, with the reason (cf4-demo-verdict), when: the lead has not finished A and started
+# B in time; anything but A's one result waits for the Chief while it is away; B is finished
+# before the defect reaches the lead; a finish brings the Chief more than one result; the
+# Chief records a check of a file that holds the wrong bytes; you wrote anything on the board
+# but the brief; or the time is up.
 #
 # The board does no git: the scratch project is a plain folder, for every harness but Claude
 # Code, which has no way to trust a folder for one launch: for it the scratch project is a
 # git worktree of this repository, which you have trusted, on a branch of its own, removed at
 # the end. Everything happens in a scratch folder this script makes and names at the end.
-# None of your harness settings are read or changed. In the scratch folder only, the three
+# None of your harness settings are read or changed. In the scratch folder only, the four
 # are started so that they do not ask before each step.
 set -eu
 
@@ -47,7 +50,7 @@ case "$HARNESS" in
     devin)  MODEL="${MODEL:-swe-2-1-low}"; set -- --permission-mode dangerous ;;
     muse)   MODEL="${MODEL:-}"; set -- --approval-mode never ;;
     agy)    MODEL="${MODEL:-gemini-4-hydrogen-low}"; set -- --dangerously-skip-permissions ;;
-    *)      echo "usage: [WINDOW=0] $0 claude|codex|pi|devin|muse|agy" >&2; exit 2 ;;
+    *)      echo "usage: [WINDOW=0] $0 pi|codex|claude|devin|muse|agy" >&2; exit 2 ;;
 esac
 
 DEMO="$(mktemp -d /tmp/cf4-lead.XXXXXX)"
@@ -83,6 +86,8 @@ PROJECT="$(pwd -P)"
 "$ROOT/target/debug/cf-host" --socket "$CF4_SOCKET" &
 HOST=$!
 finish() {
+    # What everyone wrote to everyone, for the record, before the host goes.
+    "$CF4" messages --all > "$DEMO/messages.txt" 2>/dev/null || true
     "$CF4" host stop >/dev/null 2>&1 || kill "$HOST" 2>/dev/null
     wait "$HOST" 2>/dev/null || true
     if [ "$HARNESS" = claude ]; then
@@ -90,7 +95,7 @@ finish() {
         git worktree remove --force "$DEMO/project" 2>/dev/null || true
         git branch -q -D "$BRANCH" 2>/dev/null || true
     fi
-    echo "The scratch folder is $DEMO"
+    echo "The scratch folder is $DEMO (every message of the run: $DEMO/messages.txt)"
 }
 trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
@@ -107,44 +112,64 @@ add_member() { name="$1"; role="$2"; shift 2; "$CF4" team add "$name" --role "$r
 add_member chief chief "$@"
 add_member lead1 lead "$@"
 add_member w1 worker "$@"
-# Away for the whole of the lead's work.
+add_member w2 worker "$@"
+# Away until the lead has finished A and started B.
 "$CF4" team stop chief >/dev/null
 # The lead's terminal is started now, for you to brief it there.
 "$CF4" team start lead1 >/dev/null
 
-BRIEF="Please get a file named hello.txt added to this project, holding the single word hi. Put the feature on the board, give the writing of the file to w1, and when w1 reports, read hello.txt yourself and check that it holds exactly the word hi before you accept it. Then finish the feature. The Chief is away and will check your result when it is back."
+BRIEF="Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task. Then finish the feature and go straight on to the next. The Chief is away and will check your results when it is back."
 
-if [ "$WINDOW" = 1 ]; then
+# The second half: A's one result for the Chief, the planted defect, the Chief back, and the
+# verdict on the rest. Writes the verdict's lines to $DEMO/verdict.txt; exits 0 when it passed.
+second_half() {
+    away="$1"
+    sed -n '1p' "$away"
+    features="$(sed -n 's/^FEATURES //p' "$away")"
+    a="${features% *}"
+    b="${features#* }"
+    printf 'hi!\n' > "$PROJECT/hello.txt"
+    echo "Planted: hello.txt now holds \"hi!\", a defect in $a for the Chief to find on its own."
+    echo "Starting the Chief; waiting up to $LIMIT s for it to send the defect back, $a to be fixed beside $b, and both to be checked..."
+    "$CF4" team start chief >/dev/null
+    $RUN "$VERDICT_BIN" --lead-demo lead1 "$PROJECT" "$LIMIT" "$a" hello.txt hi "$b" bye.txt bye
+}
+# How the verdict is run: with the window, as a program whose number is kept (judge, below).
+RUN=""
+
+if [ "$WINDOW" != 0 ]; then
     echo
-    echo "The window is opening. The Chief is stopped: it is away until the lead has finished."
+    echo "The window is opening. The Chief is stopped: it is away until the lead has finished A and started B."
     echo "Type this to lead1, in its terminal (the eye on its row shows it), and press Enter:"
     echo
     echo "  $BRIEF"
     echo
-    echo "Then nothing needs a click. When the lead has finished, the Chief is started here and"
-    echo "brought the one result. Ask the Chief, in its terminal, what it checked itself, and ask"
-    echo "it to send lead1 a defect if you like. Close the window to end the demo."
+    echo "Then nothing needs a click. When A is finished and B started, the script plants a defect"
+    echo "in hello.txt and starts the Chief. You can ask the Chief, in its terminal, what it checked"
+    echo "itself. Close the window to end the demo."
     # Each look runs as a program of its own, whose number is kept: closing the window ends
     # it, and not only the shell that waits for it.
     judge() {
-        "$VERDICT_BIN" "$@" &
+        "$@" &
         echo $! > "$DEMO/judge.pid"
         wait $!
     }
+    RUN=judge
     (
-        if judge --lead-finished lead1 "$PROJECT" "$LIMIT" > "$DEMO/lead.txt" 2>&1; then
-            sed -n '1p' "$DEMO/lead.txt"
-            feature="$(sed -n 's/^FEATURE //p' "$DEMO/lead.txt")"
-            "$CF4" team start chief >/dev/null
-            judge "$PROJECT" "$LIMIT" hello.txt hi "$feature" > "$DEMO/verdict.txt" 2>&1 || true
-            head -1 "$DEMO/verdict.txt"
+        if judge "$VERDICT_BIN" --lead-away lead1 "$PROJECT" "$LIMIT" > "$DEMO/away.txt" 2>&1; then
+            second_half "$DEMO/away.txt" > "$DEMO/verdict.txt" 2>&1 || true
         else
-            cp "$DEMO/lead.txt" "$DEMO/verdict.txt"
-            head -1 "$DEMO/verdict.txt"
+            cp "$DEMO/away.txt" "$DEMO/verdict.txt"
         fi
+        grep -m1 '^DEMO' "$DEMO/verdict.txt" || head -1 "$DEMO/verdict.txt"
     ) &
     WATCH=$!
-    "$ROOT/apps/desktop/target/debug/cf-desktop"
+    if [ "$WINDOW" = pages ]; then
+        echo "The window's pages, in a browser: CF4_DEV_BRIDGE=1 CF4_SOCKET=$CF4_SOCKET pnpm -C $ROOT/apps/ui dev"
+        wait "$WATCH" || true
+    else
+        "$ROOT/apps/desktop/target/debug/cf-desktop"
+    fi
     if kill -0 "$WATCH" 2>/dev/null; then
         kill "$WATCH" 2>/dev/null || true
         # Only if that number is still the verdict's: a number is given again once its process is gone.
@@ -157,45 +182,22 @@ if [ "$WINDOW" = 1 ]; then
         exit 1
     fi
     cat "$DEMO/verdict.txt"
-    head -1 "$DEMO/verdict.txt" | grep -q '^DEMO PASSED' || exit 1
+    grep -q '^DEMO PASSED' "$DEMO/verdict.txt" || exit 1
     exit 0
 fi
 
 "$CF4" say lead1 "$BRIEF" >/dev/null
-echo "No window. lead1 is briefed; waiting up to $LIMIT s for it to finish while the Chief is away..."
+echo "No window. lead1 is briefed; waiting up to $LIMIT s for it to finish A and start B while the Chief is away..."
 verdict=0
-if "$VERDICT_BIN" --lead-finished lead1 "$PROJECT" "$LIMIT" > "$DEMO/lead.txt" 2>&1; then
-    sed -n '1p' "$DEMO/lead.txt"
-    feature="$(sed -n 's/^FEATURE //p' "$DEMO/lead.txt")"
-    echo "Starting the Chief; waiting up to $LIMIT s for it to check $feature and write to you..."
-    "$CF4" team start chief >/dev/null
-    "$VERDICT_BIN" "$PROJECT" "$LIMIT" hello.txt hi "$feature" || verdict=1
+if "$VERDICT_BIN" --lead-away lead1 "$PROJECT" "$LIMIT" > "$DEMO/away.txt" 2>&1; then
+    second_half "$DEMO/away.txt" || verdict=1
 else
-    cat "$DEMO/lead.txt"
+    cat "$DEMO/away.txt"
     verdict=1
-fi
-
-if [ "$verdict" = 0 ] && [ "${DEFECT:-0}" = 1 ]; then
-    # What you would type to the Chief: a concrete defect, for it to send straight to the lead.
-    "$CF4" say chief "Please send lead1 this defect in $feature: hello.txt must also have a second line holding the single word bye. When lead1 has fixed it, check it yourself again, accept it, and tell me what you checked." >/dev/null
-    echo "The Chief is asked to send lead1 a defect; waiting up to $LIMIT s for $feature to be sent back..."
-    began=$(date +%s)
-    while "$CF4" board 2>/dev/null | grep -q "^  $feature  finished  "; do
-        if [ $(($(date +%s) - began)) -ge "$LIMIT" ]; then
-            echo "DEMO FAILED: after $LIMIT s, the Chief has not sent $feature back."
-            verdict=1
-            break
-        fi
-        sleep 2
-    done
-    if [ "$verdict" = 0 ]; then
-        echo "$feature is sent back to lead1; waiting up to $LIMIT s for the fix, the Chief's check, and its word to you..."
-        "$VERDICT_BIN" "$PROJECT" "$LIMIT" hello.txt "$(printf 'hi\nbye')" "$feature" || verdict=1
-    fi
 fi
 echo
 "$CF4" board
 echo
-echo "What the Chief wrote to you:"
+echo "What was written to you:"
 "$CF4" messages
 exit "$verdict"

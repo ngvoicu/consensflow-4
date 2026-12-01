@@ -1,5 +1,7 @@
 # One Lead builds a feature while the Chief is away (2026-12-01)
 
+> Later the same day the board changed (`finish-and-check.md`): a Lead's finish shows "Finished by Lead" and frees it; the Chief records what it verified with `cf4 task check`, not `cf4 task accept`; a defect goes back beside the feature in hand. `scripts/demo-lead.sh` now runs that two-feature demo. What follows is the earlier run, as it was.
+
 The owner, 2026-12-01: "I brief a Lead in a plain folder. It delegates to a worker, checks the work, and finishes the feature while the Chief is offline. When the Chief returns, it receives exactly one result, can tell me what it independently checked, and can send a defect back to the Lead. With approvals off, I should never have to relay a message or click Accept."
 
 ## To run it
