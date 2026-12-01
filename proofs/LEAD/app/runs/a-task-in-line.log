@@ -1,0 +1,43 @@
+One Pi lead (lead1) and one Pi worker (w1), no Chief, made with cf4; lead1 briefed to give both tasks to w1 at once. The board each time T-n changed (every 2 s):
+ T-1 working lead1 Add one.txt and two.txt| T-2 queued w1 Create one.txt| T-3 in line w1 Create two.txt|
+ T-1 working lead1 Add one.txt and two.txt| T-2 working w1 Create one.txt| T-3 in line w1 Create two.txt|
+ T-1 working lead1 Add one.txt and two.txt| T-2 done w1 Create one.txt| T-3 in line w1 Create two.txt|
+ T-1 working lead1 Add one.txt and two.txt| T-2 finished w1 Create one.txt| T-3 queued w1 Create two.txt|
+ T-1 working lead1 Add one.txt and two.txt| T-2 finished w1 Create one.txt| T-3 working w1 Create two.txt|
+ T-1 working lead1 Add one.txt and two.txt| T-2 finished w1 Create one.txt| T-3 done w1 Create two.txt|
+ T-1 working lead1 Add one.txt and two.txt| T-2 finished w1 Create one.txt| T-3 finished w1 Create two.txt|
+ T-1 finished by lead1 lead1 Add one.txt and two.txt| T-2 finished w1 Create one.txt| T-3 finished w1 Create two.txt|
+END
+
+[exited with code 0]
+
+== Every message (cf4 messages --all) ==
+m-1 · note from you to lead1
+Please get two files added to this project: one.txt holding the single word one, and two.txt holding the single word two. Put the feature on the board, then give both tasks to w1 right away, one task for each file, before w1 has done either; then wait. When w1 reports each, read the file yourself and accept it. When both are right, finish the feature.
+---
+m-2 · task from lead1 to w1 · T-2
+T-2: Create one.txt
+
+Create one.txt in the project containing exactly the single word `one` (with a normal trailing newline). Do not modify other files.
+---
+m-3 · result from w1 to lead1 · T-2
+T-2 is done: Created one.txt containing exactly `one` followed by a trailing newline.
+---
+m-4 · task from lead1 to w1 · T-3
+T-3: Create two.txt
+
+Create two.txt in the project containing exactly the single word `two` (with a normal trailing newline). Do not modify other files.
+---
+m-5 · result from w1 to lead1 · T-3
+T-3 is done: Created two.txt containing exactly `two` followed by a normal trailing newline.
+---
+m-6 · result from lead1 to you · T-1
+T-1 is finished by its lead, lead1: Added one.txt containing exactly `one` and two.txt containing exactly `two`; read and verified both files, and accepted tasks T-2 and T-3.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside whatever it is doing now.
+---
+== The files ==
+one.txt:            o   n   e  \n                                                
+
+two.txt:            t   w   o  \n                                                
+
