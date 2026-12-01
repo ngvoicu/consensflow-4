@@ -1,0 +1,11 @@
+$ scripts/demo-windows.sh codex
+Building cf-host.exe, cf4.exe and cf4-demo-verdict.exe for Windows...
+Copying them to zeewin2:C:/Users/AGV/AppData/Local/Temp/cf4-win-demo ...
+Running the demo there...
+This logon has no desktop (Windows session 0, as an SSH logon has), and Codex's Windows sandbox
+cannot start its programs here: PowerShell and Codex's own file writer end before they start.
+Run this in a PowerShell window on the Windows desktop instead:
+
+  powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\AGV\AppData\Local\Temp\cf4-win-demo\demo-windows.ps1" -Bin "C:/Users/AGV/AppData/Local/Temp/cf4-win-demo/bin" -Harness codex -Limit 300
+
+The script's own exit code is 3; ssh hands back 1. Nothing was started.

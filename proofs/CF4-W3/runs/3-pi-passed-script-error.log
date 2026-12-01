@@ -1,0 +1,54 @@
+Building cf-host.exe, cf4.exe and cf4-demo-verdict.exe for Windows...
+Copying them to zeewin2:C:/Users/AGV/AppData/Local/Temp/cf4-win-demo ...
+Running the demo there...
+Session 0; pi, openai/gpt-5.6-luna; their own arguments: --no-session --thinking low
+The Chief has the feature. Waiting up to 300 s for T-1 to be accepted and the Chief to tell you...
+
+After 22 s:
+DEMO PASSED: T-1 is finished, hello.txt holds hi, and the Chief wrote to you after accepting it (m-4): Task T-1 was completed and accepted. w1 wrote hello.txt directly with hi; I checked hello.txt myself and confirmed it contains exactly the word hi.
+
+What was written to you (nothing is marked read):
+m-4 · note from chief
+Task T-1 was completed and accepted. w1 wrote hello.txt directly with hi; I checked hello.txt myself and confirmed it contains exactly the word hi.
+
+What the board showed, each time it changed:
++  0 s w1  worker  pi  not running
++  0 s chief  chief  pi  idle  1 unread  held: it has only just become idle
++  0 s none yet
++  2 s chief  chief  pi  working  1 unread  held: it is working
++  5 s chief  chief  pi  working
++  7 s w1  worker  pi  idle  holds T-1  1 unread  held: it has only just become idle
++  7 s T-1  queued  w1  Create hello.txt
++  9 s w1  worker  pi  working  holds T-1  1 unread  held: it is working
++ 10 s w1  worker  pi  working  holds T-1
++ 10 s T-1  working  w1  Create hello.txt
++ 11 s chief  chief  pi  idle (turn ended)
++ 13 s chief  chief  pi  idle (turn ended)  1 unread
++ 13 s T-1  done  w1  Create hello.txt
++ 15 s chief  chief  pi  working  1 unread  held: it is working
++ 16 s w1  worker  pi  idle (turn ended)  holds T-1
++ 16 s chief  chief  pi  working
++ 19 s w1  worker  pi  not running
++ 19 s T-1  finished  w1  Create hello.txt
+
+What is in the project's folder now:
+
+Name      Length
+----      ------
+hello.txt      2
+README.md      6
+
+
+
+hello.txt, its bytes: 68 69
+
+What w1's terminal shows now:
+DEMO FAILED: cf4: w1 has no terminal running
+Processes the run started: 11; still running after the host stopped: 0
+Settings files, names and times only:
+  same:    ~\.pi\agent\settings.json  2026-12-01 12:58:16.834
+  same:    ~\.pi\agent\models.json  (none)
+  same:    ~\.codex\config.toml  2026-11-27 23:11:13.920
+  same:    ~\.claude.json  2026-12-01 16:20:14.676
+  same:    ~\.claude\settings.json  2026-11-18 11:11:27.937
+The scratch folder is C:\Users\AGV\AppData\Local\Temp\cf4-win-demo\run-20261201-201806

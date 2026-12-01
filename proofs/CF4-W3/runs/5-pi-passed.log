@@ -1,0 +1,96 @@
+Building cf-host.exe, cf4.exe and cf4-demo-verdict.exe for Windows...
+Copying them to zeewin2:C:/Users/AGV/AppData/Local/Temp/cf4-win-demo ...
+Running the demo there...
+Session 0; pi, openai/gpt-5.6-luna; their own arguments: --no-session --thinking low
+The Chief has the feature. Waiting up to 300 s for T-1 to be accepted and the Chief to tell you...
+
+After 25 s:
+DEMO PASSED: T-1 is finished, hello.txt holds hi, and the Chief wrote to you after accepting it (m-4): T-1 was completed and accepted. w1 added hello.txt directly, and I checked the file myself: it contains exactly the single word �?ohi�??.
+
+What was written to you (nothing is marked read):
+m-4 · note from chief
+T-1 was completed and accepted. w1 added hello.txt directly, and I checked the file myself: it contains exactly the single word “hi”.
+
+What the board showed, each time it changed:
++  1 s w1  worker  pi  not running
++  1 s chief  chief  pi  idle  1 unread  held: it has only just become idle
++  1 s none yet
++  2 s chief  chief  pi  working  1 unread  held: it is working
++  3 s chief  chief  pi  working
++  7 s w1  worker  pi  idle  holds T-1  1 unread
++  7 s T-1  queued  w1  Create hello.txt
++  8 s w1  worker  pi  working  holds T-1  1 unread  held: it is working
++  8 s chief  chief  pi  idle (turn ended)
++ 10 s w1  worker  pi  working  holds T-1
++ 10 s T-1  working  w1  Create hello.txt
++ 16 s chief  chief  pi  working  1 unread  held: it is working
++ 16 s T-1  done  w1  Create hello.txt
++ 17 s w1  worker  pi  idle (turn ended)  holds T-1
++ 17 s chief  chief  pi  working
++ 23 s w1  worker  pi  not running
++ 23 s T-1  finished  w1  Create hello.txt
+
+What is in the project's folder now:
+
+Name      Length
+----      ------
+hello.txt      2
+README.md      6
+
+
+
+hello.txt, its bytes: 68 69
+
+What w1's terminal shows now:
+  (no terminal is running)
+
+What chief's terminal shows now:
+
+
+ Task T-1 was assigned to w1 as requested.
+
+
+ Read your board inbox with cf4 inbox.
+
+
+
+ cf-board/inbox_read
+
+ m-3 · result from w1 · T-1
+ T-1 is done: Created hello.txt containing exactly hi.
+
+ Accept it with: cf4 task accept T-1, or send it back with: cf4 task rework T-1 "<what to change>".
+
+
+ Planning file read inspection
+
+
+ read hello.txt:1-10
+
+
+
+ cf-board/task_accept task_id="T-1"
+
+ T-1 is accepted: it is finished. Nothing in the project's folder was changed by accepting it.
+
+
+
+ cf-board/say to="you" body="T-1 was completed and accepted. w1 added hello.txt directly, and I checked the fil...      
+
+ m-4 is sent to you.
+
+
+── ⠴ Working ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-demo\run-20261201-201944\project
+↑6.6k ↓280 R13k CH93.0% $0.002 (sub) 1.1%/272k (auto)                                                 gpt-5.6-luna • low
+
+Processes the run started: 11; still running after the host stopped: 0
+Settings files, names and times only:
+  same:    ~\.pi\agent\settings.json  2026-12-01 12:58:16.834
+  same:    ~\.pi\agent\models.json  (none)
+  same:    ~\.codex\config.toml  2026-11-27 23:11:13.920
+  same:    ~\.claude.json  2026-12-01 16:20:14.676
+  same:    ~\.claude\settings.json  2026-11-18 11:11:27.937
+The scratch folder is C:\Users\AGV\AppData\Local\Temp\cf4-win-demo\run-20261201-201944
