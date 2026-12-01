@@ -3,6 +3,7 @@ pub mod client;
 pub mod lease;
 pub mod registry;
 pub mod server;
+pub mod wire;
 
 pub use board::{BoardConfig, BoardRuntime, Leftovers};
 pub use client::{ClientError, HostClient};
