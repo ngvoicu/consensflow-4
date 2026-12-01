@@ -1,8 +1,10 @@
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use cf_base::env::Env;
 use cf_proto::Osc7501Record;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use thiserror::Error;
@@ -43,6 +45,8 @@ pub struct PaneConfig {
     pub args: Vec<String>,
     pub cwd: String,
     pub env: Vec<(String, String)>,
+    /// The environment the program starts from, before `env`: the host's own when `None`.
+    pub inherit: Option<Vec<(OsString, OsString)>>,
     pub cols: u16,
     pub rows: u16,
     pub ring_capacity: usize,
@@ -55,6 +59,7 @@ impl PaneConfig {
             args: Vec::new(),
             cwd: cwd.into(),
             env: Vec::new(),
+            inherit: None,
             cols: 120,
             rows: 40,
             ring_capacity: DEFAULT_RING_CAPACITY,
@@ -153,6 +158,18 @@ impl PaneHandle {
         // As a shell would: the program is told the folder it is started in. Left as the
         // host's own, PWD names wherever the host was started, and a program that goes by it
         // (`agy` does) takes that for its folder.
+        // What the program inherits: the host's environment (or the one it was given), with
+        // nothing of a harness session the host was itself started from.
+        cmd.env_clear();
+        let base: Vec<(OsString, OsString)> = match &config.inherit {
+            Some(base) => base.clone(),
+            None => Env::from_process().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
+        };
+        for (name, value) in base {
+            if !crate::session_variables::is_session_variable(&name) {
+                cmd.env(name, value);
+            }
+        }
         cmd.env("PWD", &config.cwd);
         cmd.env("TERM", "xterm-256color");
         // Strip inherited ConsensFlow 3 env vars so v4 panes never leak into a v3 board.
@@ -487,6 +504,44 @@ mod tests {
     use cf_proto::ProgramState;
 
     use super::*;
+
+    /// A host started from inside a harness's own session (an agent's shell, a test run) hands
+    /// its terminals nothing of that session: a Claude Code given the parent's
+    /// `CLAUDE_CODE_CHILD_SESSION` saves no transcript, so its conversation is not taken up
+    /// again (seen live, 2026-12-02). Its configuration goes through.
+    #[tokio::test]
+    async fn a_terminal_inherits_nothing_of_a_harness_session_the_host_was_started_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().to_string());
+        cfg.args = vec!["-c".to_owned(), "env; printf 'ENV_DONE\n'".to_owned()];
+        let mut base: Vec<(OsString, OsString)> = Env::from_process()
+            .iter()
+            .filter(|(name, _)| *name == "PATH" || *name == "HOME")
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        for (name, value) in [
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_CHILD_SESSION", "1"),
+            ("CLAUDE_CODE_SESSION_ID", "the-parents"),
+            ("CLAUDE_CODE_MESSAGING_TOKEN", "the-parents"),
+            ("CODEX_THREAD_ID", "the-parents"),
+            ("PI_SESSION_ID", "the-parents"),
+            ("MUSE_SESSION_ID", "the-parents"),
+            ("CHISEL_SESSION_DB", "/the/parents"),
+            ("CLAUDE_CONFIG_DIR", "/kept/config"),
+            ("CODEX_HOME", "/kept/codex"),
+        ] {
+            base.push((name.into(), value.into()));
+        }
+        cfg.inherit = Some(base);
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let exited = ended_within(&pane, Duration::from_secs(5)).await;
+        let text = String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
+        assert!(exited && text.contains("ENV_DONE"), "{text:?}");
+        assert!(!text.contains("the-parents") && !text.contains("/the/parents") && !text.contains("CLAUDECODE="), "{text:?}");
+        assert!(!text.contains("CLAUDE_CODE_CHILD_SESSION"), "{text:?}");
+        assert!(text.contains("CLAUDE_CONFIG_DIR=/kept/config") && text.contains("CODEX_HOME=/kept/codex"), "{text:?}");
+    }
 
     #[tokio::test]
     async fn answers_osc7501_probe_before_da1_on_real_pty_and_records_status() {

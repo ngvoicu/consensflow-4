@@ -3,6 +3,7 @@ mod ending;
 pub mod modes;
 pub mod pty;
 pub mod ring;
+pub mod session_variables;
 pub mod terminal_queries;
 
 pub use pty::{PaneConfig, PaneError, PaneEvent, PaneHandle, PaneSnapshot};

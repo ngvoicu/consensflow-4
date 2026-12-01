@@ -1,0 +1,91 @@
+//! The variables a harness's CLI sets to mark a session of its own, which every program it starts
+//! inherits: who the session is, how to reach it, what it runs on. A ConsensFlow started from
+//! inside such a session (an agent's shell, a test run, the app opened from one) would hand them
+//! to every terminal: a Claude Code given `CLAUDE_CODE_CHILD_SESSION` saves no transcript, so its
+//! conversation cannot be taken up again (seen in ConsensFlow 4 on 2026-12-02); one given the
+//! parent's `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` is taken for it, and the messaging socket
+//! and token reach into the parent. Configuration is no part of it (`CLAUDE_CONFIG_DIR`,
+//! `CLAUDE_CODE_USE_BEDROCK`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`) and goes through.
+//!
+//! ConsensFlow 3's list, as it read it from each harness's binary and held it live
+//! (`cf-proto/src/agents.rs`, `Harness::session_variables`, T-971 and T-1024).
+
+use std::ffi::OsStr;
+
+const SESSION_VARIABLES: &[&str] = &[
+    // Claude Code
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "AI_AGENT",
+    "TRACEPARENT",
+    // Codex
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_TOOL_CALL_ID",
+    "CODEX_CI",
+    "CODEX_VERSION",
+    "CODEX_NETWORK_PROXY_ACTIVE",
+    "CODEX_PERMISSION_PROFILE",
+    "CODEX_PLUGIN_METRICS_OUTPUT",
+    // Pi
+    "PI_CODING_AGENT",
+    "PI_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
+    // Devin
+    "WINDSURF_CASCADE_TERMINAL",
+    "DEVIN_DISABLE_HISTEXPAND",
+    "DEVIN_TRACEPARENT",
+    "CHISEL_SESSION_DB",
+    // Muse Code
+    "MUSE_SESSION_ID",
+    "MUSE_THREAD_ID",
+    "MUSE_CURRENT_SESSION_LOG",
+    "MUSE_HUMAN_CONFIRMATION",
+    "MUSE_RELEASE_INFO",
+    "MUSE_TOOL_USE_ID",
+    "CLAUDE_CODE_TOOL_USE_ID",
+    "TRACESTATE",
+    // agy
+    "GEMINI_CLI",
+];
+
+/// Whether `name` marks a session of some harness's own, as the system compares names: on
+/// Windows in any case.
+pub fn is_session_variable(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    SESSION_VARIABLES
+        .iter()
+        .any(|marked| if cfg!(windows) { marked.eq_ignore_ascii_case(name) } else { *marked == name })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_is_marked_and_a_setting_is_not() {
+        for name in ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CODEX_THREAD_ID", "PI_SESSION_ID", "CHISEL_SESSION_DB", "GEMINI_CLI"] {
+            assert!(is_session_variable(OsStr::new(name)), "{name}");
+        }
+        for name in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CODEX_HOME", "PI_CODING_AGENT_DIR", "ANTHROPIC_API_KEY", "PATH"] {
+            assert!(!is_session_variable(OsStr::new(name)), "{name}");
+        }
+        assert_eq!(is_session_variable(OsStr::new("claudecode")), cfg!(windows));
+    }
+}

@@ -221,8 +221,11 @@ until_finished() {
 if [ "${BUILD:-1}" != 0 ]; then build_all; fi
 make_project
 # The harness's own arguments for both members, one on each line, as the form takes them.
+# Claude Code asks before it writes a file only in its default mode: given here for this launch
+# (it saves nothing), whatever mode the person's own settings start it in.
 case "$HARNESS" in
   codex) ARGS=$(printf '%s\n%s' "-c" "projects={\"$PROJECT\"={trust_level=\"trusted\"}}") ;;
+  claude) ARGS=$(printf '%s\n%s' "--permission-mode" "default") ;;
   *) ARGS= ;;
 esac
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
