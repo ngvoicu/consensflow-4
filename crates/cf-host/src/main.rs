@@ -33,7 +33,10 @@ async fn main() -> ExitCode {
     let path = socket_path.unwrap_or_else(|| home.join("host.sock"));
     // The `cf4` command the agents run sits beside this program unless another is named.
     let Some(cf4) = cf4.or_else(|| {
-        let beside = std::env::current_exe().ok()?.parent()?.join("cf4");
+        let beside = std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join(format!("cf4{}", std::env::consts::EXE_SUFFIX));
         beside.is_file().then_some(beside)
     }) else {
         return refuse("the cf4 command is not beside this program; name it with --cf4 <path>");
