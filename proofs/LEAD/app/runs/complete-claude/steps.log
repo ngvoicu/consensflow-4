@@ -1,0 +1,11 @@
+harness prompt 1, lead1: approve Bash: cf4 feature open "Add hello.txt holding one word" --brief "Add a file named hello.txt to the project, holding a single word: hi. The file's content is the word alone."; For you: {"terminal":["@lead1 waits for you in its terminal: approve Bash: cf4 feature open \"Add hello.txt holding one word\" --brief \"Add a file named hello.txt to the project, holding a single word: hi. The file's content is the word alone.\""],"approval":[],"approvalsOn":true}
+answered it in lead1's terminal: 1 (Yes, this once)
+approved in the window: ["task from @lead1 to @w1 · T-2"]
+harness prompt 2, w1: approve Write: /private/tmp/cf4-app-run.6bgjd6/project/hello.txt; For you: {"terminal":["@w1 waits for you in its terminal: approve Write: /private/tmp/cf4-app-run.6bgjd6/project/hello.txt"],"approval":[],"approvalsOn":true}
+answered it in w1's terminal: 1 (Yes, this once)
+approved in the window: ["result from @w1 to @lead1 · T-2"]
+pressed Resume after the restart
+approved in the window: ["task from @lead1 to @w1 · T-3"]
+harness prompt 3, w1: approve Bash: od -c hello.txt && printf 'hi' > hello.txt && od -c hello.txt && wc -c hello.txt; For you: {"terminal":["@w1 waits for you in its terminal: approve Bash: od -c hello.txt && printf 'hi' > hello.txt && od -c hello.txt && wc -c hello.txt"],"approval":[],"approvalsOn":true}
+answered it in w1's terminal: 1 (Yes, this once)
+approved in the window: ["result from @w1 to @lead1 · T-3"]

@@ -1,0 +1,12 @@
+test_case_is_ignored_and_apostrophes_stay_in_words (test_wordfreq.WordfreqTests.test_case_is_ignored_and_apostrophes_stay_in_words) ... ok
+test_count_words_normalizes_case (test_wordfreq.WordfreqTests.test_count_words_normalizes_case) ... ok
+test_empty_file_has_no_output (test_wordfreq.WordfreqTests.test_empty_file_has_no_output) ... ok
+test_missing_file_returns_error_exit_one (test_wordfreq.WordfreqTests.test_missing_file_returns_error_exit_one) ... ok
+test_n_limits_output (test_wordfreq.WordfreqTests.test_n_limits_output) ... ok
+test_punctuation_separates_words (test_wordfreq.WordfreqTests.test_punctuation_separates_words) ... ok
+test_ties_are_sorted_alphabetically (test_wordfreq.WordfreqTests.test_ties_are_sorted_alphabetically) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.575s
+
+OK

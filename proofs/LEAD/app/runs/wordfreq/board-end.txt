@@ -1,0 +1,12 @@
+project (/private/tmp/cf4-wordfreq.772A0p/project)
+Team
+  lead1  lead  pi  working
+  w1  standard worker  pi  not running
+  r1  complex reviewer  pi  not running
+  t1  standard tester  pi  not running
+Tasks
+  T-1  finished by lead1  lead1  Build wordfreq command-line tool
+  T-2  finished  w1  Implement wordfreq tool and tests
+  T-3  finished  r1  Review wordfreq implementation
+  T-4  finished  t1  Test wordfreq tool independently
+For you: 1 unread; read with: cf4 inbox

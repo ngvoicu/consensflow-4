@@ -1,0 +1,1 @@
+You chose "hi", and you sent back a defect that the file held "hi!" with an exclamation mark instead of exactly "hi".

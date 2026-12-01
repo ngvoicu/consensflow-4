@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt to hold exactly hi
+
+In the project folder, overwrite hello.txt so its entire content is exactly the two characters: h i. It currently holds 'hi!' followed by a newline. Remove the exclamation mark and the newline. The final file must be 2 bytes: h, i, with no trailing newline. Report back when written.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

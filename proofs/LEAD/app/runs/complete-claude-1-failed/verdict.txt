@@ -1,0 +1,13 @@
+PASS  1 team: one Lead (claude) and one standard worker from the New project form, no Chief
+PASS  2 approvals: Human approval required, from Project settings
+PASS  3 brief typed; lead1 asked you first: Which single word should hello.txt hold?
+PASS  4 question answered in the inbox
+PASS  5 assign: lead1's task to w1 waits for approval; w1 not started; given by role and tier: yes
+PASS  6 handoff approved in Review; w1 started
+PASS  7 T-1 finished by lead1 with hello.txt holding hi; its one result read in the inbox
+PASS  8 wrong file sent back from T-1's card; T-1 reopened
+PASS  9 pending work intact: app quit and host stopped with an approval waiting; opened again, it still waits
+PASS  10 correction finished by lead1 and checked by you from its card
+PASS  11 reopened with history intact: 9 messages the same byte for byte; T-1 still checked
+FAIL  lead1's answer does not name the word and the defect: ∴ I'm checking the question about which word I picked for hello.txt and what defect I reported. Nothing earlier in this conversation records either, so I don't have that answer and will say so. ⏺ I do
+VERDICT: failed

@@ -1,0 +1,8 @@
+project (/private/tmp/cf4-wordfreq.772A0p/project)
+Team
+  lead1  lead  pi  idle
+  w1  standard worker  pi  not running
+  r1  complex reviewer  pi  not running
+  t1  standard tester  pi  not running
+Tasks
+  none yet

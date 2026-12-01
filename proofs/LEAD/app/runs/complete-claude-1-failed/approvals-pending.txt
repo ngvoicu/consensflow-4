@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt to exactly hi
+
+In the project folder root, the file hello.txt currently contains 'hi!' followed by a newline (4 bytes). Change it so its entire content is exactly the two characters: h i, with no exclamation mark, no newline, and nothing else. Do not change any other file. Report when done, with the byte check you ran.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

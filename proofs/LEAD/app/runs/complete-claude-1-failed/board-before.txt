@@ -1,0 +1,8 @@
+project (/private/tmp/cf4-app-run.EQzhcW/project)
+Team
+  lead1  lead  claude  idle (turn ended): T-1 hello.txt finished; T-3 accepted, board clear  note: its conversation could not be taken up; it was started on a new one
+  w1  standard worker  claude  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  finished  w1  Fix hello.txt to exactly hi

@@ -1,0 +1,8 @@
+T-1 Build wordfreq command-line tool - - -
+T-2 Implement wordfreq tool and tests worker standard -
+T-3 Review wordfreq implementation reviewer complex -
+T-4 Test wordfreq tool independently tester standard -
+lead1 lead -
+w1 worker standard
+r1 reviewer complex
+t1 tester standard

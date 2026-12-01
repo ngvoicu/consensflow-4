@@ -1,0 +1,8 @@
+PASS  1 team: one Lead (claude) and one standard worker from the New project form, no Chief
+PASS  2 approvals: Human approval required, from Project settings
+PASS  3 brief typed; lead1 asked you first: Which single word should hello.txt hold?
+PASS  4 question answered in the inbox
+PASS  5 assign: lead1's task to w1 waits for approval; w1 not started; given by role and tier: yes
+PASS  6 handoff approved in Review; w1 started
+FAIL  no Show terminal for w1
+VERDICT: failed

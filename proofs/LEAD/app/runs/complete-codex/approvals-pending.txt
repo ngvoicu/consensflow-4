@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Correct hello.txt for T-1
+
+For returned feature T-1, correct the project-root hello.txt so its entire contents are the two lowercase bytes hi. Remove the reported exclamation mark and any trailing whitespace. Verify the bytes and report back.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

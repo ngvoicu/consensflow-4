@@ -1,0 +1,13 @@
+harness prompt 1, lead1: dialog open; For you: {"terminal":["@lead1 waits for you in its terminal: dialog open"],"approval":[],"approvalsOn":true}
+answered it in lead1's terminal: Esc (closed, nothing chosen)
+harness prompt 2, lead1: approve Bash: cf4 feature open "Add hello.txt" --brief "Add a file named hello.txt to the project, holding a single word: hi. Later changes to the file also go to a standard worker by tier."; For you: {"terminal":["@lead1 waits for you in its terminal: approve Bash: cf4 feature open \"Add hello.txt\" --brief \"Add a file named hello.txt to the project, holding a single word: hi. Later changes to the file also go to a standard worker by tier.\""],"approval":[],"approvalsOn":true}
+answered it in lead1's terminal: 1 (Yes, this once)
+approved in the window: ["task from @lead1 to @w1 · T-2"]
+harness prompt 3, w1: approve Bash: ls -la hello.txt 2>&1; printf 'hi\n' > hello.txt && cat -A hello.txt && git status --short; For you: {"terminal":["@w1 waits for you in its terminal: approve Bash: ls -la hello.txt 2>&1; printf 'hi\\n' > hello.txt && cat -A hello.txt && git status --short"],"approval":[],"approvalsOn":true}
+answered it in w1's terminal: 1 (Yes, this once)
+approved in the window: ["result from @w1 to @lead1 · T-2"]
+pressed Resume after the restart
+approved in the window: ["task from @lead1 to @w1 · T-3"]
+harness prompt 4, w1: approve Bash: od -c hello.txt && printf 'hi\n' > hello.txt && od -c hello.txt && wc -c hello.txt && git status --short; For you: {"terminal":["@w1 waits for you in its terminal: approve Bash: od -c hello.txt && printf 'hi\\n' > hello.txt && od -c hello.txt && wc -c hello.txt && git status --short"],"approval":[],"approvalsOn":true}
+answered it in w1's terminal: 1 (Yes, this once)
+approved in the window: ["result from @w1 to @lead1 · T-3"]

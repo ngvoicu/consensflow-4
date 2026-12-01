@@ -1,0 +1,37 @@
+m-1 · question from lead1 to you
+Which single word should hello.txt hold?
+---
+m-2 · answer from you to lead1
+hi
+---
+m-3 · task from lead1 to w1 · T-2
+T-2: Write hello.txt
+
+In the project folder, create a file named hello.txt whose entire content is the single word: hi (followed by a newline). Do not create or change any other file. Report when done, naming the path of the file.
+---
+m-4 · result from w1 to lead1 · T-2
+T-2 is done: Created hello.txt in the project folder (/private/tmp/cf4-app-run.8RLcWm/project/hello.txt) containing 'hi' and a newline; no other file changed.
+---
+m-5 · result from lead1 to you · T-1
+T-1 is finished by its lead, lead1: Added hello.txt to the project holding the single word hi (with a newline). Checked by reading the file myself: 3 bytes, 'hi\n'; git status shows hello.txt as the only new file from this work (README.md was already untracked before).
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside whatever it is doing now.
+---
+m-6 · task from you to lead1 · T-1
+T-1, which you finished, is sent back by you: hello.txt holds hi! (with an exclamation mark): it must hold exactly hi.
+
+Fix it, yourself or with a worker, and check it yourself. Then finish it again, naming it: cf4 task finish T-1 "<what you changed, and what you checked>". To ask about it: cf4 ask T-1 "<your question>".
+---
+m-7 · task from lead1 to w1 · T-3
+T-3: Correct hello.txt to exactly hi
+
+In the project folder, the file hello.txt must hold exactly the word: hi followed by a single newline (bytes: h i \n). It currently holds 'hi!' followed by a newline. Change only hello.txt, so that its entire content is 'hi\n'. Do not change any other file. Report when done, and state the bytes you wrote.
+---
+m-8 · result from w1 to lead1 · T-3
+T-3 is done: hello.txt now holds exactly 'hi\n' (3 bytes: 68 69 0a); no other file touched
+---
+m-9 · result from lead1 to you · T-1
+T-1 is finished by its lead, lead1: Corrected hello.txt back to exactly 'hi' plus a newline, after the board reported it held 'hi!'. Worker w1 made the change (T-3) and I checked it myself: 3 bytes, 68 69 0a; git status shows hello.txt as the only new file from this work (README.md was already untracked).
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside whatever it is doing now.
+---

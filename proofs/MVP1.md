@@ -2,64 +2,74 @@
 
 The owner, 2026-12-01: "For MVP1, I want to run a real project for a day entirely from the desktop app on Mac or Windows. I can set up the team in a plain folder, brief a Lead, choose 'do with your own hands' or delegate, route work by role and tier, handle questions and approvals, send work back, and reopen the app with its history and pending work intact." The owner's words are kept in `.specs/inputs/coordination/owner-2026-12-01-mvp1.txt`.
 
-✅ shown with real agents (the run is linked) · ◐ partly, or on an earlier build · ✗ not yet, with what blocks it
+On 2026-12-02 he added: "Keep desktop and CLI results separate in the MVP checklist so we can see exactly what I can use on each platform."
 
-Last updated 2026-12-01 (late), at the commit after `e935408`.
+**Marks:**
+- ✅ shown with real agents (the run is linked)
+- ◐ partly: on an earlier build, or with the stand-in harness only
+- ✗ not yet, with what blocks it
 
-## 1. The day, from the app
+**The four columns:**
+- **The app** is the built ConsensFlow 4 window: you click and type in it.
+- **The command line** is the host with `cf4` in a terminal, with no window.
 
-| | Mac | Windows |
-|---|---|---|
-| Open the app | ✅ `scripts/app.sh` builds and opens it on your own home ([picture](LEAD/app/pictures/app-opened-by-scripts-app-sh.png)) | ✗ **The app is not built for Windows.** Only the host and `cf4` are (cross-built). Blocks every Windows row below that says "from the app" |
-| Set up the team in a plain folder | ✅ New project: no Chief, one to three leads, workers ([solo](LEAD/app/runs/solo.log), [three leads](LEAD/app/runs/three-leads.log)). ✅ In the built window: a Lead and a worker from the New project form, then human approval from Project settings ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✗ no app. From the command line: ✅ a Chief and a worker on Pi and on Codex ([W2](CF4-W2/chief-and-worker.md), [W3](CF4-W3/codex-sandbox.md)) |
-| Brief a Lead | ✅ typed into the lead's terminal ([solo](LEAD/app/runs/solo.log)) | ✗ no app; no lead run on Windows yet |
-| Do with your own hands, or delegate | ✅ both ([solo](LEAD/app/runs/solo.log) delegates, [solo2](LEAD/app/runs/solo2.log) does it itself); a switch on the lead's terminal, told once per change (stand-in test) | ✗ no app |
-| Route work by role and tier | ✅ ConsensFlow 3's model, for the roles worker, reviewer, advisor and tester, with the four tiers you give each member (in the New project form, Project settings, or `cf4 team add --tier`, `cf4 team tier`). A Lead names the role and tier (`cf4 task new … --tier standard --role reviewer`), and the board gives it to a free member of them. With each busy, the task waits in their line for the first free. A tier nobody holds goes to the nearest held, and the answer says so. You give by role and tier from New task too.
+What a column shows is what you can do on that platform, that way, today. The app runs scripted by its test door (`scripts/app-run.sh`), which presses only what a person could press. They were run in a build that has the door; the build you run (`scripts/app.sh`) has none, and is the same code otherwise.
 
-**Live:**
-- **a worker:** a Pi Lead gave both its tasks by tier in the built window ([run 3](LEAD/app/complete-pi-run.md));
-- **a reviewer:** a Pi reviewer was given a review by tier through the host. It went to the nearest tier held, reported the planted `hi!`, and left the file as it was ([record](LEAD/app/runs/reviewer-by-tier.txt)).
+Last updated 2026-12-02.
 
-**Stand-in only:** an advisor and a tester; changing a tier from Project settings. Covered by 9 board tests, 3 contract tests through the host, and a test of the New project form, which is not sent until a worker's tier is chosen.
+## 1. The day
 
-**Never stuck:** a task that waits for a tier whose members are all stopped goes to the first one started, and the last member of a tier cannot be moved away while a task waits for it.
-
-✗ ConsensFlow 3's other roles (frontend designer, architect, researcher, integrator, image designer), backups, quota | ✗ no app. The host and `cf4` have it once they are built again for Windows |
-| Questions | ✅ a worker's question to its lead, answered by that lead ([three leads](LEAD/app/runs/three-leads.log)). ✅ a Lead's question to you, answered from the built window's inbox ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ from the command line, not the app: a Pi worker's question, answered by a Pi Chief, 2 runs ([W5](CF4-W5/conpty-and-e2e.md)). ◐ a Codex worker's questions over SSH, in a run that failed for a sandbox reason ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)) |
-| Board approvals (what team members write to each other waits for you) | ✅ in the built window: each handoff and result between a Lead and a worker waited, and was approved in For you → Review; yours never waited ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✗ no app. Built since the Windows end-to-end script was written: its approval step still passes over it, and it is to be run again on today's build |
-| A harness's permission prompt | ◐ the board shows "Waiting for you" and holds back what would type into it, and you answer in the terminal; it has its own strip in For you, apart from board approvals (a window test). Not run live today: Pi asks no permissions | ◐ Claude Code's trust question was shown as waiting, through the board, with ConsensFlow 3's ConPTY files ([W5 run 2](CF4-W5/runs/2-claude-through-the-host.txt)) |
-| Send work back | ✅ the Chief sent a defect to a lead and checked the fix, 5 runs on Pi ([proof](LEAD/finish-and-check.md)). ✅ you, from a feature's card in the built window, then recording what you verified of the fix ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ from the command line, not the app: a Pi Chief found a wrong file planted before it read the result, sent it back, and accepted the correction after reading it, 2 runs ([W5](CF4-W5/conpty-and-e2e.md)) |
-| Reopen the app with history and pending work | ✅ in the built window: the app quit **and the host stopped** with a handoff waiting for approval; opened again, it still waited, and the messages were the same byte for byte; then closed, quit, stopped and opened again, the history the same and the Lead recalling the word and the defect ([complete Pi run](LEAD/app/complete-pi-run.md)). ◐ Close, Quit, Reopen, Resume and a killed host, in the built app, with a Chief and a worker ([CF4-17](CF4-17/app-close-reopen-resume.md)). Two leads and no Chief across a killed host: both back with one Resume (one holding nothing, ready to brief), a lead in its own conversation, what you wrote while paused waiting, a worker mid-task going on: stand-in test only (`a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_killed`) | ✗ no app. From the command line: ✅ the host stopped and started again, the project resumed, its task and every message as they were, and the Pi Chief back in its own conversation (it recalled the word it had given), 2 runs ([W5](CF4-W5/conpty-and-e2e.md)) |
+| | Mac: the app | Mac: the command line | Windows: the app | Windows: the command line |
+|---|---|---|---|---|
+| **Start it** | ✅ `scripts/app.sh` builds it and opens it on your home | ✅ `cf-host` and `cf4` (`cargo build`) | ◐ `cf-desktop.exe` is cross-built here with its pages inside, and copied to zeewin2 ([W6](CF4-W6/windows-app.md)). Started over ssh it cannot open: session 0 has no desktop for WebView2. On the desktop it waits for one line from you (below) | ✅ cross-built `cf-host.exe` and `cf4.exe`, with Microsoft's console host pinned and hash-checked beside them ([W5](CF4-W5/conpty-and-e2e.md)) |
+| **The team in a plain folder** | ✅ New project: no Chief, a Lead, a standard worker; human approval from Project settings ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ `cf4 project add`, `cf4 team add … --role … --tier …` ([reviewer by tier](LEAD/app/runs/reviewer-by-tier.txt)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✅ a Chief and a worker on Pi and on Codex ([W2](CF4-W2/chief-and-worker.md), [W3](CF4-W3/codex-sandbox.md)) |
+| **Brief a Lead** | ✅ typed into its terminal in the window ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ `cf4 say lead1 …` ([Lead demo](LEAD/finish-and-check.md)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✗ no Lead run on Windows yet; a Chief briefed with `cf4 say` ✅ ([W5](CF4-W5/conpty-and-e2e.md)) |
+| **Own hands, or delegate** | ◐ both, in the window's pages run in a browser, not the built window ([solo, solo2](LEAD/app/from-the-window.md)); the switch on a Lead's terminal | ✅ `cf4 team hands lead1 on\|off` (contract test, stand-in) · ✅ delegate, live ([Lead demo](LEAD/finish-and-check.md)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✗ |
+| **Route work by role and tier** | ✅ tiers chosen in New project; a Pi Lead gave both its tasks by tier ([run 3](LEAD/app/complete-pi-run.md)); New task gives by role and tier | ✅ `cf4 task new … --tier --role`; a Pi reviewer given a review by tier went to the nearest tier held, found the planted `hi!`, changed nothing ([record](LEAD/app/runs/reviewer-by-tier.txt)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✗ not run on Windows; the host and `cf4` have it |
+| **Questions** | ✅ a Lead's question to you, answered in the window's inbox ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ `cf4 inbox`, `cf4 answer` · a worker's question to its lead, answered by that lead (three leads, in the window's pages) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✅ a Pi worker's question, answered by a Pi Chief, 2 runs ([W5](CF4-W5/conpty-and-e2e.md)) |
+| **Board approvals** (what team members write to each other waits for you) | ✅ each handoff and result approved in For you → Review; yours never waited ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ `cf4 approvals`, `cf4 approve`, `cf4 decline` (contract test, stand-in) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✗ the Windows end-to-end script passes over its approval step; not run on today's build |
+| **A harness's permission prompt** | ✅ Claude Code asked 3 times while board approvals were on. Each showed as its own strip in For you, beside the approvals' strip, and was answered in its terminal. A worker's terminal had to be opened for typing first; it is read only until you do ([each harness](LEAD/app/app-run-each-harness.md)) | ◐ the board shows the member "blocked"; you answer in its terminal (`cf4 screen` shows it) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ◐ Claude Code's trust question shown as waiting, through the board ([W5 run 2](CF4-W5/runs/2-claude-through-the-host.txt)) |
+| **Send work back** | ✅ from a feature's card, then the check recorded ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ `cf4 task rework`, `cf4 task check`; the Chief sent a defect to a Lead and checked the fix, 5 runs ([Lead demo](LEAD/finish-and-check.md)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✅ a Pi Chief sent back a planted wrong file and accepted the correction, 2 runs ([W5](CF4-W5/conpty-and-e2e.md)) |
+| **Reopen with history and pending work** | ✅ the app quit and the host stopped with an approval waiting, which still waited when it opened; then closed, quit, stopped, opened: 9 messages the same byte for byte, the Lead recalling them ([complete Pi run](LEAD/app/complete-pi-run.md)) | ✅ `cf4 host stop`, start, `cf4 project resume`; a real store of the previous layout opened with every message the same ([store upgrade](LEAD/app/store-upgrade.md)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✅ the host stopped and started, the project resumed whole, the Pi Chief recalling its word, 2 runs ([W5](CF4-W5/conpty-and-e2e.md)) |
+| **A small real project** | ✅ Pi: a Lead, a standard worker, a complex reviewer and a standard tester built a word-frequency tool with 7 tests. Every task was given by role and tier; I ran the tests and the tool myself ([wordfreq](LEAD/app/real-project-wordfreq.md)) | ◐ the same through `cf4`: not run apart | ✗ | ✗ |
 
 ## 2. Each harness: assignment, question and answer, file change, send-back, verified correction
 
-| | Mac | Windows |
-|---|---|---|
-| **Pi** | ✅ assignment, file, send-back, verified correction ([Lead demo, 5 runs](LEAD/finish-and-check.md)) · ✅ question and answer ([three leads](LEAD/app/runs/three-leads.log)) | ✅ all five in one run, from the command line: assignment, question and answer, file change, send-back of a wrong file, verified correction; and reopened with history. 2 runs, 49 s and 48 s ([W5 run 3](CF4-W5/runs/3-e2e-pi-passed.log), [run 4](CF4-W5/runs/4-e2e-pi-passed.log)) |
-| **Codex** | ✅ assignment, file, send-back, verified correction ([two-feature Lead demo on Codex](LEAD/runs/codex-1-passed.log)) · ✅ question and answer ([three leads](LEAD/app/runs/three-leads.log)) | ✅ assignment, file change, from the desktop ([W3 run 6](CF4-W3/runs/6-codex-desktop-passed.txt)) · ✅ question and answer over SSH ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)) · ✗ send-back, correction. Over SSH its sandbox writes nothing; from the desktop it works |
-| **Claude Code** | ◐ assignment, file, send-back and correction passed on 2026-11-29, on the board as it then was, with a copy per task and git ([CF4-17](CF4-17/answer.md)) · ✗ question and answer · to be run again on today's board | ◐ with ConsensFlow 3's pinned ConPTY files beside the host, its first report reaches the board: "blocked: trust this folder", at 1 s ([W5 run 1](CF4-W5/runs/1-claude-in-a-terminal.txt), [run 2](CF4-W5/runs/2-claude-through-the-host.txt)) · ✗ idle, working, turn ended and the rest. **Blocked:** a folder it trusts, which only you can make (one line on the desktop, in `scripts/e2e-windows.sh`); then `scripts/e2e-windows.sh claude`, about an hour |
-| **Devin** | ◐ as Claude Code, 2026-11-29 · ✗ question and answer | ✗ not tried |
-| **Muse Code** | ◐ as Claude Code, 2026-11-29 · ✗ question and answer | ✗ **Blocked:** on Windows, Muse Code never asks the status question, with either ConPTY. It needs a Muse change or another way to report; no estimate |
-| **agy** | ◐ as Claude Code, 2026-11-29 · ✗ question and answer | ✗ **Blocked:** a sign-in on the desktop first, then about a day ([W4](CF4-W4/status-reply.md)) |
-
-A run that shows all five items for one harness in one project, on today's board, is still to be written: one live test per harness (worker and coordinator on that harness, with a planted defect), run on each OS.
+| | Mac: the app | Mac: the command line | Windows: the app | Windows: the command line |
+|---|---|---|---|---|
+| **Pi** | ✅ all five, and the reopen, 3 runs ([complete Pi run](LEAD/app/complete-pi-run.md)) · a small real project ([wordfreq](LEAD/app/real-project-wordfreq.md)) | ✅ all five ([Lead demo, 5 runs](LEAD/finish-and-check.md)) | ✗ **Waits on you:** the window is built for Windows, but opens only on the desktop ([W6](CF4-W6/windows-app.md)) | ✅ all five and the reopen, 2 runs ([W5 run 3](CF4-W5/runs/3-e2e-pi-passed.log), [run 4](CF4-W5/runs/4-e2e-pi-passed.log)) |
+| **Codex** | ✅ all five, and the reopen: 12 of 12 ([each harness](LEAD/app/app-run-each-harness.md)) | ✅ all five but a question to you ([two-feature Lead demo](LEAD/runs/codex-1-passed.log)) | ✗ | ◐ assignment and file change from the desktop ([W3 run 6](CF4-W3/runs/6-codex-desktop-passed.txt)); question and answer over ssh ([W3 run 1](CF4-W3/runs/1-over-ssh-messages.txt)); send-back and correction ✗ |
+| **Claude Code** | ✅ all five, the reopen in its own conversation, and 3 of its permission prompts answered: 13 of 13 ([each harness](LEAD/app/app-run-each-harness.md)) | ◐ 2026-11-29, on the board as it then was ([CF4-17](CF4-17/answer.md)) · the reopen in its own conversation needed the fix of 2026-12-02 (a parent session's variables) | ✗ | ◐ its first report reaches the board ("trust this folder"). **Blocked:** a folder you trust in it, once, on the desktop (the line is in `scripts/e2e-windows.sh`) |
+| **Devin** | ✗ | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ not tried |
+| **Muse Code** | ✗ | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ **Blocked:** it never asks the status question on Windows |
+| **agy** | ✗ | ◐ 2026-11-29 ([CF4-17](CF4-17/answer.md)) | ✗ | ✗ **Blocked:** a sign-in on the desktop |
 
 ## 3. One mixed-harness project with three Leads
 
-| | Mac | Windows |
-|---|---|---|
-| Three leads, mixed harnesses, a shared worker's question reaching the right lead | ✅ lead1 Pi, lead2 Codex, lead3 Pi, w1 Pi, w2 Codex: w1 worked for lead3 and then lead1, and each question went to the lead that gave the task ([three leads](LEAD/app/runs/three-leads.log), [board](LEAD/app/pictures/three-leads-board.png)) | ✗ no app. From the command line it could run with Pi and Codex on the desktop; not run |
+| | Mac: the app | Mac: the command line | Windows: the app | Windows: the command line |
+|---|---|---|---|---|
+| Three Leads, mixed harnesses, a shared worker's question reaching the right Lead | ◐ lead1 Pi, lead2 Codex, lead3 Pi, w1 Pi, w2 Codex, each question to the Lead that gave the task, in the window's pages run in a browser ([three leads](LEAD/app/runs/three-leads.log)); you ran three real Leads sharing one worker yourself | ◐ the same model through the host, stand-in only | ✗ | ✗ |
 
 ## What blocks a full day
 
-1. **Windows has no app.** The desktop app is built for the Mac only.
-2. **Routing by role and tier** is built for four roles (worker, reviewer, advisor, tester), not yet for ConsensFlow 3's other five, nor backups or quota.
-3. **A busy worker** (your yes of 2026-12-01): a task given to a worker that holds another waits in line and goes to it when its task is accepted. Seen with real agents ([run](LEAD/app/runs/a-task-in-line.log)); you ran three real Leads sharing one worker yourself. Since then the line keeps the order tasks went into it, and a retry after a task was moved finds the task, not a copy (two regression tests, `a718978`).
-4. **The six-harness matrix on today's board.** Only Pi and Codex have shown all five items today, and only on the Mac.
-5. **Windows harnesses:**
-   - Claude Code: a folder you have trusted in it (the ConPTY files now ship: ConsensFlow 3's pin, hash-checked);
-   - agy: a sign-in;
-   - Muse Code: no status question;
-   - Devin: untried.
-6. **Not run live today:** reopening the app with several leads mid-work; a harness's permission prompt under human approval (Pi asks none).
-7. **The app is built from source** (`scripts/app.sh`), unsigned. A store of this alpha's layouts 21 to 23 is brought up whole when the app opens, with a copy of it as it was kept beside it (`board.sqlite3.layout-<n>`); an earlier one is refused. You have no ConsensFlow 4 store yet (`~/.consensflow4` is not there), so a real project starts on the current layout.
+**On the Mac, from the app.** You can run a project for a day with Pi, Codex or Claude Code. What is missing:
+1. **Devin, Muse Code and agy** have not run the app scenario on today's build.
+2. **Reopening with several Leads mid-work** is not run live; one Lead with work pending across a host restart is.
+3. **Own hands** is shown only in the window's pages run in a browser, not in the built window.
+4. **ConsensFlow 3's other five roles** are not built (frontend designer, architect, researcher, integrator, image designer), nor backups or quota.
+5. **The app is unsigned** and built from source (`scripts/app.sh`).
+
+**On Windows, from the app.** Nothing yet. The window is built, and the Pi scenario is ready to run from the Mac, including the approval left pending across a host restart. It waits on one line pasted on the Windows desktop, in PowerShell, left open:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Temp\cf4-win-app\bin\desktop-agent.ps1"
+
+That starts a small agent which opens the test window on the desktop when the Mac asks. It starts only that window, from its own folder, on a home in its own folder; it saves nothing and stops after two idle hours. Then: `WINDOWS_HOST=zeewin2 scripts/app-run.sh pi`.
+
+**On Windows, from the command line.**
+- Pi works: all five, and the reopen.
+- Codex works only from the desktop.
+- Claude Code waits on a folder you trust in it, once, on the desktop.
+- agy needs a sign-in.
+- Muse Code never reports its status there.
+- Devin has not been tried.
+- The end-to-end script still passes over its board-approval step.

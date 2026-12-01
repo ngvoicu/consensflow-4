@@ -1,0 +1,45 @@
+
+  I haven't opened the feature or created any task yet. Once you
+  answer, I'll put it on the board, have a standard worker write
+  the file, and check the result myself before finishing the
+  feature.
+
+✻ Brewed for 4s · done 12:40 AM
+
+❯ Read your board inbox with cf4 inbox.                          
+
+⏺ Bash(cf4 inbox)
+  ⎿  m-2 · answer from the person · answers m-1
+     hi
+
+∴ I've confirmed the answer is "hi," a single word, so there's 
+  nothing ambiguous left to resolve. Next I'll open the feature 
+  and start the standard worker task.
+
+⏺ The answer is "hi", so I'll put the feature on the board.
+
+⏺ Bash(cf4 feature open "Add hello.txt holding one word" --brief
+  "Add a file named hello.txt to the project, holding a single
+  word: hi. The file's content is the word alone.")
+  ⎿  Waiting…
+
+─────────────────────────────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you — choose "switch 
+ to auto mode" below
+ Open the hello.txt feature on the board
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ cf4 feature open "Add hello.txt holding one word" --brief
+ │ "Add a file named hello.txt to the project, holding a single
+ │ word: hi. The file's content is the word alone."
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: cf4 feature *
+   3. Yes, and switch to auto mode · auto mode handles these 
+      prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend

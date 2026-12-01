@@ -1,0 +1,45 @@
+
+
+⏺ Bash(cf4 inbox)
+  ⎿  m-2 · answer from the person · answers m-1
+     hi
+
+∴ I'm settling on "hi" as the answer, since it's a single word 
+  and that works. Next I'll open the feature, hand the task to a 
+  standard-tier worker, read the file, and wrap up.
+
+⏺ The answer is "hi", so the word is hi. I'll open the feature on
+  the board, then give the write to a standard worker.
+
+⏺ Bash(cf4 feature open "Add hello.txt" --brief "Add a file named
+  hello.txt to the project, holding a single word: hi. Later
+  changes to the file also go to a standard worker by tier.")
+  ⎿  Waiting…
+
+⏺ Bash(cf4 task new "Write hello.txt" --brief "In the project
+  folder, create a file named hello.txt whose entire content is
+  the single word: hi (followed by a newline). Do not create or
+  change any other file. Report when done, naming the path of the
+  file." --tier standard --role worker)
+  ⎿  Waiting…
+
+─────────────────────────────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you — choose "switch 
+ to auto mode" below
+ Open the hello.txt feature on the board
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ cf4 feature open "Add hello.txt" --brief "Add a file named
+ │ hello.txt to the project, holding a single word: hi. Later
+ │ changes to the file also go to a standard worker by tier."
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: cf4 feature *
+   3. Yes, and switch to auto mode · auto mode handles these 
+      prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend
