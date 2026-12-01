@@ -766,20 +766,25 @@ impl BoardRuntime {
                     member: self.member_view(&member, true)?,
                 })
             }
+            BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
+                member: self.member_view(&board.member_tier(caller, project, &name, tier)?, true)?,
+            }),
             BoardCall::MemberAdd {
                 name,
                 role,
+                tier,
                 harness,
                 model,
                 args,
             } => {
                 self.known_harness(&harness)?;
                 let pass = format!("s-{}", Uuid::new_v4());
-                let member = board.member_add(
+                let member = board.member_add_tiered(
                     caller,
                     project,
                     &name,
                     role,
+                    tier,
                     &harness,
                     model.as_deref(),
                     &args,
@@ -944,14 +949,31 @@ impl BoardRuntime {
                 title,
                 brief,
                 assignee,
-            } => match assignee {
+                tier,
+                role,
+            } => match (assignee, tier) {
+                (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
                 // Written and given in one change, or not at all.
-                Some(member) => {
+                (Some(member), None) => {
+                    if role.is_some() {
+                        return Err(refused("a role is named with a tier (--tier); to give it to a member, name only the member"));
+                    }
                     let given = board.task_new_given(caller, project, &title, &brief, &member)?;
                     board.step("a task given, not yet answered");
                     task(given)
                 }
-                None => task(board.task_new(caller, project, &title, &brief)?),
+                // The board picks the member: one of the role (a worker's with none) and tier.
+                (None, Some(tier)) => {
+                    let given = board.task_new_routed(caller, project, &title, &brief, role.unwrap_or_default(), tier)?;
+                    board.step("a task given, not yet answered");
+                    task(given)
+                }
+                (None, None) => {
+                    if role.is_some() {
+                        return Err(refused("name the tier too (--tier critical, complex, standard or light)"));
+                    }
+                    task(board.task_new(caller, project, &title, &brief)?)
+                }
             },
             BoardCall::FeatureOpen { title, brief } => task(board.feature_open(caller, project, &title, &brief)?),
             BoardCall::TaskAssign { task_id, member } => {
@@ -1224,7 +1246,7 @@ impl BoardRuntime {
             Some(member_id) => self.board.ledger().member(member_id)?,
             None => None,
         };
-        if let Some(member_id) = holder.filter(|member| member.role == MemberRole::Worker).map(|member| member.id) {
+        if let Some(member_id) = holder.filter(|member| member.role.takes_tasks()).map(|member| member.id) {
             // No new terminal is started for the member meanwhile: that is a change of the
             // board, and this call holds the board's turn.
             self.end_pane(member_id);
@@ -1789,7 +1811,7 @@ impl BoardRuntime {
         // member's own arguments already say which conversation it is to be in.
         let of_task = match member.role {
             MemberRole::Chief | MemberRole::Lead => None,
-            MemberRole::Worker => ledger
+            _ => ledger
                 .open_task_of(member.id)
                 .map_err(|e| e.to_string())?
                 .map(|task| task.id),
@@ -2331,6 +2353,7 @@ impl BoardRuntime {
             name: member.name.clone(),
             role: member.role,
             own_hands: member.own_hands,
+            tier: member.tier,
             harness: member.harness.clone(),
             model: member.model.clone(),
             args: member.args.clone(),

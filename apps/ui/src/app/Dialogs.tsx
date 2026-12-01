@@ -206,7 +206,7 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
   const add = async () => {
     setBusy(true);
     setProblem(null);
-    const answer = await ask(bridge, board.project.slug, { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: member || null });
+    const answer = await ask(bridge, board.project.slug, { call: "taskNew", title: title.trim(), brief: brief.trim(), assignee: member || null, tier: null, role: null });
     setBusy(false);
     if (answer.ok) {
       onChanged();

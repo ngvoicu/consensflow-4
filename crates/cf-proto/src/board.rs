@@ -18,24 +18,98 @@ pub enum MemberRole {
     /// A coordinator that owns one feature at a time: it gives tasks to workers, decides on
     /// their results, and finishes the feature; its result goes to the Chief.
     Lead,
+    /// Takes tasks and does them in the project's folder.
     #[default]
     Worker,
+    /// Takes tasks to review work: reads it, tries it, and reports what it found, with the
+    /// evidence. Changes nothing in the project's folder.
+    Reviewer,
+    /// Takes questions: looks into them and answers with what it found and what it advises.
+    /// Changes nothing in the project's folder.
+    Advisor,
+    /// Takes tasks to test: runs the work and reports what passed and what failed. Changes
+    /// nothing in the project's folder but the tests it is asked to write.
+    Tester,
 }
 
 impl MemberRole {
+    /// The roles that take tasks from a coordinator, as they are listed.
+    pub const TAKING: [MemberRole; 4] = [Self::Worker, Self::Reviewer, Self::Advisor, Self::Tester];
+
     /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
     /// what comes of them.
     pub fn coordinates(self) -> bool {
         matches!(self, Self::Chief | Self::Lead)
     }
 
-    /// The role as it is written: `chief`, `lead`, `worker`.
+    /// Whether it takes tasks from a coordinator: every role but the Chief and a lead. Each
+    /// has a work tier.
+    pub fn takes_tasks(self) -> bool {
+        !self.coordinates()
+    }
+
+    /// The role as it is written: `chief`, `lead`, `worker`, `reviewer`, `advisor`, `tester`.
     pub fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
             Self::Lead => "lead",
             Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+            Self::Advisor => "advisor",
+            Self::Tester => "tester",
         }
+    }
+
+    /// The role a word names.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Chief, Self::Lead].into_iter().chain(Self::TAKING).find(|role| role.word() == word)
+    }
+}
+
+/// A work tier: which members of a role a task is for, the most critical first. The person
+/// gives each member that takes tasks its tier; a coordinator names the role and tier of a
+/// task, and the board gives it to a free member of them. An allocation, not a rank of models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Tier {
+    Critical,
+    Complex,
+    #[default]
+    Standard,
+    Light,
+}
+
+impl Tier {
+    /// The four, the most critical first.
+    pub const ALL: [Tier; 4] = [Self::Critical, Self::Complex, Self::Standard, Self::Light];
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Critical => "critical",
+            Self::Complex => "complex",
+            Self::Standard => "standard",
+            Self::Light => "light",
+        }
+    }
+
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tier| tier.word() == word)
+    }
+
+    /// The tiers to try for a task asked for this one, nearest first: itself, then one up (more
+    /// critical) before one down, then two up before two down.
+    pub fn nearest_first(self) -> Vec<Tier> {
+        let at = self as i32;
+        let mut order = vec![self];
+        for step in 1..4 {
+            for there in [at - step, at + step] {
+                if let Some(tier) = usize::try_from(there).ok().and_then(|i| Self::ALL.get(i)) {
+                    order.push(*tier);
+                }
+            }
+        }
+        order
     }
 }
 
@@ -128,6 +202,10 @@ pub struct MemberSpec {
     /// the person asks. Off unless the person turns it on.
     #[serde(default)]
     pub own_hands: bool,
+    /// For a member that takes tasks: its work tier; standard when none is named. A Chief and
+    /// a lead have none.
+    #[serde(default)]
+    pub tier: Option<Tier>,
 }
 
 /// A harness this host can run a member on.
@@ -150,6 +228,8 @@ pub struct MemberView {
     /// A Chief's or a lead's "do with your own hands": on, it does the work itself.
     #[serde(default)]
     pub own_hands: bool,
+    /// A member that takes tasks: its work tier. A Chief and a lead have none.
+    pub tier: Option<Tier>,
     pub harness: String,
     pub model: Option<String>,
     /// The person's own launch arguments for this member, passed to the harness as they are.
@@ -198,6 +278,22 @@ pub struct TaskView {
     /// What the Chief (the person, with no Chief) recorded it verified itself of a lead's
     /// finished feature, and who: there while the feature is checked.
     pub checked: Option<CheckView>,
+    /// The role and tier it was given by, when the board picked its member: with no member
+    /// yet, it waits in that tier's line for the first of them to be free.
+    pub routed: Option<RouteView>,
+}
+
+/// The role and tier a task was given by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RouteView {
+    pub role: MemberRole,
+    /// The tier it went to.
+    pub tier: Tier,
+    /// The tier asked for, when nobody of the role holds it and it went to the nearest one
+    /// held.
+    pub asked: Option<Tier>,
 }
 
 /// A check of a lead's feature, as it was recorded.
@@ -301,6 +397,9 @@ pub enum BoardCall {
     MemberAdd {
         name: String,
         role: MemberRole,
+        /// For a member that takes tasks: its work tier; standard when none is named.
+        #[serde(default)]
+        tier: Option<Tier>,
         harness: String,
         model: Option<String>,
         args: Vec<String>,
@@ -313,6 +412,11 @@ pub enum BoardCall {
         harness: String,
         model: Option<String>,
         args: Vec<String>,
+    },
+    /// A member's work tier, changed at once: what it is given from now. The person's alone.
+    MemberTier {
+        name: String,
+        tier: Tier,
     },
     /// Ends a member's terminal and keeps it from being started for a message, until
     /// `MemberStart`. The person's alone.
@@ -351,10 +455,16 @@ pub enum BoardCall {
         to: String,
         body: String,
     },
+    /// A task written, and given: to the member named (`assignee`), or to a free member of
+    /// the role (a worker when none is named) and tier named, whom the board picks.
     TaskNew {
         title: String,
         brief: String,
         assignee: Option<String>,
+        #[serde(default)]
+        tier: Option<Tier>,
+        #[serde(default)]
+        role: Option<MemberRole>,
     },
     TaskAssign {
         task_id: String,

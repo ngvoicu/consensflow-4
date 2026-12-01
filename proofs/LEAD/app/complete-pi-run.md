@@ -2,11 +2,28 @@
 
 The owner: "give me one complete Pi run inside the built Mac app: assign work, answer a question, approve a handoff, send back a wrong file, verify the correction, and reopen with history intact. Track board approvals separately from harness permissions."
 
-**Verdict: passed, twice.**
-- Run 1 was by hand, step by step.
-- Run 2 was the script, `scripts/app-run.sh pi`, and is the run of record.
-- Both used real Pi agents (`openai/gpt-5.6-luna`) in a plain folder with no git, at `1b5a2c4` plus the test door below.
-- Both ran in **a build of the window with a test door added** (the `test-door` feature), not in the build you run. The window's pages, the shell and the host are the same code in both builds.
+**Verdict: passed, three times.**
+- Run 1 was by hand, step by step, at `1b5a2c4` plus the test door below.
+- Run 2 was the script, `scripts/app-run.sh pi`, on the same build.
+- **Run 3 is the run of record:** the script again, with role and tier routing built. The worker was made a standard worker in the form, and the Lead gave both its tasks by role and tier.
+- All three used real Pi agents (`openai/gpt-5.6-luna`) in a plain folder with no git.
+- All three ran in **a build of the window with a test door added** (the `test-door` feature), not in the build you run. The window's pages, the shell and the host are the same code in both builds.
+
+## Run 3: with routing by role and tier (the run of record)
+
+`scripts/app-run.sh pi`. It ran the same twelve steps as run 2 (below), with two changes:
+
+- **The worker's tier.** In the New project form it chose "standard" from the worker's Tier box, which starts empty.
+- **The brief.** It asked the Lead to give the file "to a standard worker by its tier (not by name)".
+
+What it showed:
+
+- **Every step passed** (`runs/complete-pi-tiers/verdict.txt`).
+- **The Lead routed by tier itself.** It gave both tasks, the file (T-2) and its fix (T-3), as a worker of the standard tier, and the board gave each to w1. The routes were read from a copy of the store (`runs/complete-pi-tiers/routes.txt`).
+- **Step 12.** lead1 answered: "You chose 'hi'; you sent back the defect that it contained an exclamation mark (hi!) instead of exactly hi."
+  - The question wrapped over two lines on the screen, so the script's cut missed it, and its check for "hi" matched the question's own "which".
+  - The answer above passes on its own. The judge now joins the screen into one line before it cuts, and looks for "hi" as a word.
+  - Tried on the saved screens of runs 2 and 3, it pulls out exactly each answer. A wrong answer fails it.
 
 ## How the window was driven
 
@@ -27,7 +44,7 @@ The owner: "give me one complete Pi run inside the built Mac app: assign work, a
   - the New task button (the Lead made its own tasks).
 - **Where this came from.** ConsensFlow 3 tests its page in a browser and judges the product through processes, files and HTTP. Driving the built window itself is new in ConsensFlow 4.
 
-## Run 2: `scripts/app-run.sh pi` (the run of record)
+## Run 2: `scripts/app-run.sh pi`
 
 Human approval was required for the whole run. Every step is judged by the script, which stops at the first that fails. Its words are in `runs/complete-pi-scripted/verdict.txt`.
 
@@ -77,6 +94,7 @@ These are the same steps, one command at a time, with the window shown on the de
 
 ## Files
 
+- **`runs/complete-pi-tiers/`**, run 3: the same files as run 2, and `routes.txt` (each task's role and tier, and each member's tier).
 - **`runs/complete-pi-scripted/`**, run 2:
   - `verdict.txt` and `steps.log` (which message was approved, in order);
   - the messages and what waited, before and after the restart with pending work;

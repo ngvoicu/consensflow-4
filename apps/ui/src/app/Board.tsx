@@ -9,6 +9,7 @@ import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, l
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
 import { COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, unsaid } from "./words";
+import { roleWords } from "./projectForms";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -179,7 +180,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
               <div className="group-line">
                 <button type="button" className="fold-group" aria-expanded={!folded} onClick={fold}>
                   <Icon paths={ICONS.fold} />
-                  <span className="group-name">{lanes.workers.some((lane) => lane.member.role === "lead") ? "Leads and workers" : "Workers"}</span>
+                  <span className="group-name">{lanes.workers.some((lane) => lane.member.role === "lead") ? "Leads and team" : "Team"}</span>
                   <span className="group-count">
                     {lanes.workers.length} {lanes.workers.length === 1 ? "team member" : "team members"}
                   </span>
@@ -241,7 +242,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
           ) : null}
         </div>
         <span className="row-meta">
-          <span className="meta-role">{member.role}</span> · {memberLine(member)}
+          <span className="meta-role">{roleWords(member)}</span> · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
         <span className="row-status" data-state={now.lamp}>
@@ -330,7 +331,7 @@ function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; h
  * sent back (`holder`: the member whose row it is in).
  */
 export function TaskCard({ task, holder, onOpen }: { task: TaskView; holder?: MemberView | null | undefined; onOpen: () => void }) {
-  const route = task.assignee ? null : "nobody yet";
+  const route = task.assignee || task.routed ? null : "nobody yet";
   const whose = task.state === "checked" || task.state === "reopened" || task.state === "lined" || (task.state === "finished" && holder?.role === "lead");
   return (
     <button type="button" className="card" data-state={task.state} onClick={onOpen}>

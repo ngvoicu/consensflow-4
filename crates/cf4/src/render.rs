@@ -6,7 +6,7 @@ use cf_engine::text::guidance;
 use cf_proto::board::PERSON;
 use cf_proto::{
     BoardReply, BoardView, MemberRole, MessageKind, MessageView, ProgramState, MemberView,
-    TaskState, TaskView,
+    RouteView, TaskState, TaskView,
 };
 
 fn state_word(state: TaskState) -> &'static str {
@@ -71,14 +71,39 @@ fn task_state(task: &TaskView, members: &[MemberView]) -> String {
     }
 }
 
+/// "complex reviewers": the members a task given by role and tier is for.
+fn route_words(route: &RouteView) -> String {
+    format!("{} {}s", route.tier.word(), route.role.word())
+}
+
 fn task_line(task: &TaskView, members: &[MemberView]) -> String {
-    format!(
-        "{}  {}  {}  {}",
-        task.id,
-        task_state(task, members),
-        task.assignee.as_deref().unwrap_or("nobody"),
-        task.title
-    )
+    // One waiting in the line of a role and tier is nobody's yet: it is theirs.
+    let holder = match (&task.assignee, &task.routed) {
+        (Some(name), _) => name.clone(),
+        (None, Some(route)) => format!("the {}", route_words(route)),
+        (None, None) => "nobody".to_owned(),
+    };
+    format!("{}  {}  {}  {}", task.id, task_state(task, members), holder, task.title)
+}
+
+/// How a task given by role and tier went: to whom, or into whose line; and the tier asked,
+/// when it went to the nearest one held.
+fn route_line(task: &TaskView) -> Option<String> {
+    let route = task.routed.as_ref()?;
+    let went = match (&task.assignee, task.state) {
+        (None, _) => format!("It waits in line for the {}: each of them is busy. The first free takes it.", route_words(route)),
+        (Some(name), TaskState::Lined) => format!("It waits in line for {name}."),
+        (Some(name), _) => format!("Given by role and tier to {name}, a {} {}.", route.tier.word(), route.role.word()),
+    };
+    Some(match route.asked {
+        Some(asked) => format!(
+            "{went} No {} is {}: it went to the nearest tier held, {}.",
+            route.role.word(),
+            asked.word(),
+            route.tier.word()
+        ),
+        None => went,
+    })
 }
 
 pub fn board(view: &BoardView) -> String {
@@ -92,7 +117,11 @@ pub fn board(view: &BoardView) -> String {
         out.push_str("  none yet; add one with: cf4 team add <name> --harness <harness>\n");
     }
     for member in &view.members {
-        let role = member.role.word();
+        // "standard worker": a member that takes tasks with its tier.
+        let role = match member.tier {
+            Some(tier) => format!("{} {}", tier.word(), member.role.word()),
+            None => member.role.word().to_owned(),
+        };
         let holds = view
             .tasks
             .iter()
@@ -362,6 +391,9 @@ pub fn reply(reply: &BoardReply) -> String {
             // Shown alone, without the team: its state in the board's own word.
             let mut out = task_line(task, &[]);
             out.push('\n');
+            if let Some(route) = route_line(task) {
+                let _ = writeln!(out, "{route}");
+            }
             if !task.brief.is_empty() {
                 let _ = writeln!(out, "{}", task.brief);
             }
@@ -537,6 +569,7 @@ mod tests {
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         let member = |running: bool| MemberView {
             own_hands: false,
+            tier: None,
             stopped: false,
             note: None,
             started_on: None,
@@ -571,8 +604,9 @@ mod tests {
 
     #[test]
     fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
-        let member = |name: &str, role, held: Option<&str>| MemberView {
+        let member = |name: &str, role: MemberRole, held: Option<&str>| MemberView {
             own_hands: false,
+            tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
             stopped: false,
             note: None,
             started_on: None,
@@ -601,6 +635,7 @@ mod tests {
                 member("w1", MemberRole::Worker, Some("you have unsent text in its terminal")),
             ],
             tasks: vec![TaskView {
+                routed: None,
                 id: "T-1".to_owned(),
                 title: "Say hi".to_owned(),
                 brief: String::new(),
@@ -616,7 +651,7 @@ mod tests {
         });
         assert!(text.contains("  chief  chief  pi  not running\n"), "{text}");
         assert!(
-            text.contains("  w1  worker  pi  not running  holds T-1  1 unread  held: you have unsent text in its terminal\n"),
+            text.contains("  w1  standard worker  pi  not running  holds T-1  1 unread  held: you have unsent text in its terminal\n"),
             "{text}"
         );
         assert!(text.contains("  T-1  queued  w1  Say hi\n"), "{text}");

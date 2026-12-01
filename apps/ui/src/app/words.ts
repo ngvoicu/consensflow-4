@@ -40,7 +40,8 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
     case "reopened":
       return "Reopened";
     case "lined":
-      return holder ? `In line for @${holder.name}` : "In line";
+      // One given by role and tier while each of them was busy waits in their line, nobody's yet.
+      return holder ? `In line for @${holder.name}` : task.routed ? `In line for the ${task.routed.tier} ${task.routed.role}s` : "In line";
     case "finished":
       return holder?.role === "lead" ? "Finished by Lead" : "Finished";
     default:
@@ -60,7 +61,7 @@ export function memberNow(member: MemberView, holdsTask = true): { text: string;
     if (member.stopped) {
       return { text: "Stopped by you", lamp: "closed" };
     }
-    return { text: member.role === "worker" && !holdsTask ? "Ready for a task" : "Terminal closed", lamp: "closed" };
+    return { text: member.role !== "chief" && member.role !== "lead" && !holdsTask ? "Ready for a task" : "Terminal closed", lamp: "closed" };
   }
   const status = member.status;
   if (!status) {
@@ -91,7 +92,7 @@ export function notRunningWords(member: MemberView, holdsTask = true): [string, 
   if (member.stopped) {
     return ["You stopped it.", "It is not started for a message until you start it."];
   }
-  if (member.role === "worker" && !holdsTask) {
+  if (member.role !== "chief" && member.role !== "lead" && !holdsTask) {
     // A worker's terminal is started for the task it holds: with no task it has none.
     return ["It holds no task.", member.held ?? "Its terminal is started when it is given one."];
   }

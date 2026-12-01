@@ -1,8 +1,27 @@
 // What the project dialogs and the project's menu work out for themselves. The rules are
 // the board's: a name that is refused is refused there, and said where it was typed.
 
+import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
+import type { Tier } from "../bindings/Tier";
+
+/** The roles that take tasks from the Chief or a lead, as they are listed. */
+export type TakingRole = "worker" | "reviewer" | "advisor" | "tester";
+export const TAKING_ROLES: Array<{ role: TakingRole; does: string }> = [
+  { role: "worker", does: "changes the project's files" },
+  { role: "reviewer", does: "reviews work and reports what it found" },
+  { role: "advisor", does: "answers a question" },
+  { role: "tester", does: "runs and tests" },
+];
+
+/** The four work tiers, the most critical first. */
+export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
+
+/** Whether a member takes tasks: every role but the Chief and a lead. Each has a tier. */
+export function takesTasks(role: MemberRole): boolean {
+  return role !== "chief" && role !== "lead";
+}
 
 /** The most a project's name and description hold; the board refuses more. */
 export const NAME_MOST = 100;
@@ -46,21 +65,40 @@ export interface MemberDraft {
   args: string;
   /** A Chief's or a lead's "do with your own hands". */
   ownHands: boolean;
+  /** For a member that takes tasks: its role, and its tier, which the person chooses. */
+  role: TakingRole;
+  tier: Tier | "";
 }
 
 export function draftOf(member: MemberView): MemberDraft {
-  return { name: member.name, harness: member.harness, model: member.model ?? "", args: linesFromArgs(member.args), ownHands: member.ownHands };
+  return {
+    name: member.name,
+    harness: member.harness,
+    model: member.model ?? "",
+    args: linesFromArgs(member.args),
+    ownHands: member.ownHands,
+    role: takesTasks(member.role) ? (member.role as TakingRole) : "worker",
+    tier: member.tier ?? "",
+  };
 }
 
-export function specOf(draft: MemberDraft, role: MemberSpec["role"]): MemberSpec {
+/** A member as it is asked for: the Chief, a lead, or one that takes tasks (of its draft's role and tier). */
+export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): MemberSpec {
+  const role: MemberRole = kind === "taking" ? draft.role : kind;
   return {
     name: draft.name.trim(),
     role,
     harness: draft.harness,
     model: draft.model.trim() === "" ? null : draft.model.trim(),
     args: argsFromLines(draft.args),
-    ownHands: role !== "worker" && draft.ownHands,
+    ownHands: !takesTasks(role) && draft.ownHands,
+    tier: kind === "taking" && draft.tier !== "" ? draft.tier : null,
   };
+}
+
+/** "standard reviewer": a member's role, with its tier when it takes tasks. */
+export function roleWords(member: { role: MemberRole; tier: Tier | null }): string {
+  return member.tier ? `${member.tier} ${member.role}` : member.role;
 }
 
 /**

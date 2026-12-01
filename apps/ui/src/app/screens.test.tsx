@@ -14,7 +14,7 @@ import type { TaskView } from "../bindings/TaskView";
 import type { Bridge } from "../host/bridge";
 import { type BoardActions, BoardPage } from "./Board";
 import { Messages, StackDialog } from "./Dialogs";
-import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, MemberFields } from "./ProjectDialogs";
+import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, MemberFields, RoleAndTier } from "./ProjectDialogs";
 import { ProjectMenu } from "./ProjectMenu";
 import { Dock, TerminalCard } from "./Dock";
 import { TaskDrawer } from "./TaskDrawer";
@@ -33,6 +33,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   unread: 0,
   held: null,
   stopped: false, startedOn: null, note: null, ownHands: false,
+  tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   ...over,
 });
 const chief = (over: Partial<MemberView> = {}) => member("chief", { role: "chief", harness: "claude", model: "opus", ...over });
@@ -45,6 +46,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   result: null,
   changedAtMs: 0,
   checked: null,
+  routed: null,
   ...over,
 });
 const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false, approvals: false }, members, tasks, unreadForYou, approvalsForYou: 0, change: 1 });
@@ -71,10 +73,10 @@ describe("the board", () => {
 
   it("has a row for each worker under the workers' band, and none for the Chief while no task is on it", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("w1"), member("w2", { harness: "pi", model: null })])} actions={actions()} />);
-    expect(text(page.querySelector(".group-name"))).toBe("Workers");
+    expect(text(page.querySelector(".group-name"))).toBe("Team");
     expect(text(page.querySelector(".group-count"))).toBe("2 team members");
     expect(texts(page, "tr[data-role='worker'] .row-name")).toEqual(["@w1", "@w2"]);
-    expect(texts(page, "tr[data-role='worker'] .row-meta")).toEqual(["worker · Codex · small", "worker · Pi"]);
+    expect(texts(page, "tr[data-role='worker'] .row-meta")).toEqual(["standard worker · Codex · small", "standard worker · Pi"]);
     expect(page.querySelector("tr[data-role='chief']")).toBeNull();
     expect([...page.querySelectorAll("tr[data-role='worker']")].map((row) => row.getAttribute("data-shade"))).toEqual(["odd", "even"]);
   });
@@ -151,7 +153,7 @@ describe("the board", () => {
 
   it("says of a lead that it is a lead", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("lead1", { role: "lead" }), member("w1")])} actions={actions()} />);
-    expect(texts(page, "tr[data-member] .row-meta")).toEqual(["lead · Codex · small", "worker · Codex · small"]);
+    expect(texts(page, "tr[data-member] .row-meta")).toEqual(["lead · Codex · small", "standard worker · Codex · small"]);
     expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-role")).toBe("lead");
   });
 
@@ -195,7 +197,7 @@ describe("the board", () => {
     const changed = member("w1", { harness: "pi", model: "big", running: true, paneId: "p1", status: { state: "idle" }, startedOn: "codex (small)" });
     const page = drawn(<BoardPage bridge={bridge} board={board([changed, member("w2")], [task(1, "working", "w1")])} actions={actions()} />);
     const row = page.querySelector("tr[data-member='w1']");
-    expect(text(row?.querySelector(".row-meta"))).toBe("worker · Pi · big, from its next start");
+    expect(text(row?.querySelector(".row-meta"))).toBe("standard worker · Pi · big, from its next start");
     expect(text(row?.querySelector(".row-runs"))).toBe("Its terminal runs Codex · small");
     expect(text(row?.querySelector(".row-status"))).toBe("Idle");
     expect(page.querySelector("tr[data-member='w2'] .row-runs")).toBeNull();
@@ -441,8 +443,8 @@ describe("a project's menu and its dialogs", () => {
     expect(text(page.querySelector("h2"))).toBe("Project settings");
     expect(texts(page, ".staff tbody tr")).toEqual([
       "Chief of Staff chiefClaude Code · opusnoneChange",
-      "@w1 workerCodex · small-a neverChange",
-      "@w2 workerPinoneChange",
+      "@w1 standard workerCodex · small-a neverChange",
+      "@w2 standard workerPinoneChange",
     ]);
     expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change w1", "Change w2"]);
     // A worker can be added, a lead up to three, the Chief only where there is none.
@@ -460,7 +462,7 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     // In a plain browser there is no dialog of the system's to choose with: the path is typed.
     expect(page.querySelector(".folder-pick button")).toBeNull();
-    expect(texts(page, "legend")).toEqual(["The Chief", "Leads", "Workers"]);
+    expect(texts(page, "legend")).toEqual(["The Chief", "Leads", "Workers, reviewers, advisors and testers"]);
     // A Chief by default, which can be left out for leads alone; each with its own hands.
     expect(page.querySelector("input[aria-label='This project has a Chief']")?.hasAttribute("checked")).toBe(true);
     expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
@@ -472,12 +474,31 @@ describe("a project's menu and its dialogs", () => {
     expect(text(inApp.querySelector(".folder-pick button"))).toBe("Choose…");
   });
 
+  it("asks each worker for its role and its tier, the tier unchosen until the person chooses it", () => {
+    const page = drawn(<RoleAndTier draft={{ name: "w1", harness: "pi", model: "", args: "", ownHands: false, role: "worker", tier: "" }} onChange={nothing} about="worker 1" />);
+    expect(texts(page, "select[aria-label='Role of worker 1'] option")).toEqual([
+      "worker: changes the project's files",
+      "reviewer: reviews work and reports what it found",
+      "advisor: answers a question",
+      "tester: runs and tests",
+    ]);
+    const tier = page.querySelector<HTMLSelectElement>("select[aria-label='Tier of worker 1']");
+    expect(tier?.hasAttribute("required")).toBe(true);
+    expect(tier?.value).toBe("");
+    expect(texts(page, "select[aria-label='Tier of worker 1'] option")).toEqual(["choose one", "critical", "complex", "standard", "light"]);
+    // One chosen is shown chosen, with no empty choice left.
+    const chosen = drawn(<RoleAndTier draft={{ name: "r1", harness: "pi", model: "", args: "", ownHands: false, role: "reviewer", tier: "complex" }} onChange={nothing} about="worker 2" />);
+    expect(texts(chosen, "select[aria-label='Tier of worker 2'] option")).toEqual(["critical", "complex", "standard", "light"]);
+    expect(chosen.querySelector("select[aria-label='Role of worker 2'] option[selected]")?.textContent).toBe("reviewer: reviews work and reports what it found");
+    expect(chosen.querySelector("select[aria-label='Tier of worker 2'] option[selected]")?.textContent).toBe("complex");
+  });
+
   it("marks a harness that is not found on this computer, and shows one the host does not list as it is", () => {
     const harnesses = [
       { id: "claude", installed: true },
       { id: "devin", installed: false },
     ];
-    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", args: "", ownHands: false }} harnesses={harnesses} onChange={nothing} about="w1" />);
+    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", args: "", ownHands: false, role: "worker", tier: "" }} harnesses={harnesses} onChange={nothing} about="w1" />);
     expect(texts(page, "option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);
     expect(page.querySelector("textarea")?.getAttribute("aria-label")).toBe("Arguments for w1");
   });

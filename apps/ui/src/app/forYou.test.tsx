@@ -27,6 +27,7 @@ const worker = (blocked: boolean): MemberView => ({
   startedOn: null,
   note: null,
   ownHands: false,
+  tier: "standard",
 });
 
 const board = (blocked: boolean, approvals: number): BoardView => ({

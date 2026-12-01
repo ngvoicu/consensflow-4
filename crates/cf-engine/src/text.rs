@@ -20,6 +20,9 @@ pub fn role_brief(role: MemberRole, own_hands: bool) -> String {
             MemberRole::Chief => include_str!("../roles/chief.md"),
             MemberRole::Lead => include_str!("../roles/lead.md"),
             MemberRole::Worker => include_str!("../roles/worker.md"),
+            MemberRole::Reviewer => include_str!("../roles/reviewer.md"),
+            MemberRole::Advisor => include_str!("../roles/advisor.md"),
+            MemberRole::Tester => include_str!("../roles/tester.md"),
         },
         include_str!("../roles/one-folder.md"),
     );

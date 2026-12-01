@@ -19,17 +19,17 @@ const BOARD: BoardView = {
   change: 1,
   unreadForYou: 1, approvalsForYou: 0,
   members: [
-    { name: "chief", role: "chief", harness: "claude", model: "opus", args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false },
-    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, note: null, ownHands: false },
-    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false },
-    { name: "w3", role: "worker", harness: "devin", model: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false },
+    { name: "chief", role: "chief", harness: "claude", model: "opus", args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: null },
+    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
+    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
+    { name: "w3", role: "worker", harness: "devin", model: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
   ],
   tasks: [
-    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: 0, checked: null },
-    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, changedAtMs: 0, checked: null },
-    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, changedAtMs: 0, checked: null },
-    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", changedAtMs: 0, checked: null },
-    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass.", changedAtMs: 0, checked: null },
+    { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null },
+    { id: "T-6", title: "Store each household's time zone", brief: "Add households.time_zone (an IANA name) and fill it at sign-up.", state: "queued", assignee: "w3", result: null, changedAtMs: 0, checked: null, routed: null },
+    { id: "T-4", title: "Shopping list page: add, check off, clear done", brief: "The page beside the pantry page, against the list API.", state: "working", assignee: "w1", result: null, changedAtMs: 0, checked: null, routed: null },
+    { id: "T-5", title: "Quantities with decimals round to whole numbers", brief: "Find where the page formats quantities and fix it.", state: "done", assignee: "w2", result: "Formatting keeps one decimal; 3 tests added.", changedAtMs: 0, checked: null, routed: null },
+    { id: "T-2", title: "Shopping list API: add, check off, clear", brief: "", state: "finished", assignee: "w1", result: "64 tests pass.", changedAtMs: 0, checked: null, routed: null },
   ],
 };
 

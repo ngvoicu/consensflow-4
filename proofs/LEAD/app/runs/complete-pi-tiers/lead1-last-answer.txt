@@ -1,0 +1,1 @@
+You chose “hi”; you sent back the defect that it contained an exclamation mark (`hi!`) instead of exactly `hi`.

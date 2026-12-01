@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, Write};
 
-use cf_proto::{BoardCall, MemberRole};
+use cf_proto::{BoardCall, MemberRole, Tier};
 use serde_json::{json, Value};
 
 const PROTOCOL: &str = "2025-06-18";
@@ -51,7 +51,7 @@ fn tools(role: MemberRole) -> Value {
             "required": ["to", "body"]
         }
     });
-    if role == MemberRole::Worker {
+    if role.takes_tasks() {
         return json!([
             inbox,
             {
@@ -116,13 +116,15 @@ fn tools(role: MemberRole) -> Value {
         json!({ "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing }),
         json!({
             "name": "task_new",
-            "description": "Write a task and, with `to`, give it to a worker. The worker works in the project's folder.",
+            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), and the board gives it to a free member of them, or it waits in their line; or with `to`, to one member by name. Members work in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "title": text("A short title"),
                     "brief": text("What to do, complete enough to be done alone"),
-                    "to": text("The worker's name")
+                    "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
+                    "role": { "type": "string", "enum": ["worker", "reviewer", "advisor", "tester"], "description": "Who does it: a worker changes the project's files; a reviewer reviews and reports; an advisor answers a question; a tester runs and tests. A worker when none is named" },
+                    "to": text("A member's name, to give it to that member instead")
                 },
                 "required": ["title", "brief"]
             }
@@ -234,6 +236,16 @@ fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall
             title: need("title")?,
             brief: need("brief")?,
             assignee: may("to")?,
+            tier: may("tier")?
+                .map(|word| Tier::from_word(&word).ok_or(format!("a work tier is critical, complex, standard or light, not {word}")))
+                .transpose()?,
+            role: may("role")?
+                .map(|word| {
+                    MemberRole::from_word(&word)
+                        .filter(|role| role.takes_tasks())
+                        .ok_or(format!("a task's role is worker, reviewer, advisor or tester, not {word}"))
+                })
+                .transpose()?,
         },
         "task_assign" => BoardCall::TaskAssign {
             task_id: need("task_id")?,

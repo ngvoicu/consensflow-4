@@ -7,7 +7,8 @@ import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Dialog } from "./parts";
-import { argsFromLines, DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, specOf } from "./projectForms";
+import { argsFromLines, DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, roleWords, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
+import type { Tier } from "../bindings/Tier";
 import { harnessName } from "./words";
 
 /** The harnesses this host runs, asked for as a dialog opens. */
@@ -196,7 +197,41 @@ export function MemberFields({ draft, harnesses, onChange, about }: { draft: Mem
   );
 }
 
-const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", args: "", ownHands: false });
+const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", args: "", ownHands: false, role: "worker", tier: "" });
+
+/**
+ * A member that takes tasks: its role (what it does) and its work tier (which tasks it takes).
+ * The tier starts unchosen, and is the person's to choose: nothing gives a model a tier.
+ */
+export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draft: MemberDraft; onChange: (draft: MemberDraft) => void; about: string; tierOnly?: boolean }) {
+  return (
+    <>
+      {tierOnly ? null : (
+        <label>
+          Role
+          <select aria-label={`Role of ${about}`} value={draft.role} onChange={(event) => onChange({ ...draft, role: event.target.value as TakingRole })}>
+            {TAKING_ROLES.map(({ role, does }) => (
+              <option key={role} value={role}>
+                {role}: {does}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        Tier
+        <select aria-label={`Tier of ${about}`} value={draft.tier} onChange={(event) => onChange({ ...draft, tier: event.target.value as Tier | "" })} required>
+          {draft.tier === "" ? <option value="">choose one</option> : null}
+          {TIERS.map((tier) => (
+            <option key={tier} value={tier}>
+              {tier}
+            </option>
+          ))}
+        </select>
+      </label>
+    </>
+  );
+}
 
 /** A Chief's or a lead's "do with your own hands", as a form asks for it. */
 export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onChange: (draft: MemberDraft) => void; about: string }) {
@@ -254,7 +289,7 @@ export function NewProjectDialog({
       call: "projectStart",
       dir: dir.trim(),
       name: name.trim() === "" ? null : name.trim(),
-      members: [...(hasChief ? [specOf(chief, "chief")] : []), ...leads.map((lead) => specOf(lead, "lead")), ...workers.map((worker) => specOf(worker, "worker"))],
+      members: [...(hasChief ? [specOf(chief, "chief")] : []), ...leads.map((lead) => specOf(lead, "lead")), ...workers.map((worker) => specOf(worker, "taking"))],
     });
     setBusy(false);
     if (!answer.ok) {
@@ -350,8 +385,10 @@ export function NewProjectDialog({
           </div>
         </fieldset>
         <fieldset className="project-section">
-          <legend>Workers</legend>
-          <p className="dialog-help">A worker does one task at a time, in the project's own folder, given by the Chief or by a lead. More can be added later, in Project settings.</p>
+          <legend>Workers, reviewers, advisors and testers</legend>
+          <p className="dialog-help">
+            Each takes one task at a time, in the project's own folder. Its role is what it does; its tier (critical, complex, standard, light) is which tasks it takes: the Chief or a lead names the role and tier a task needs, and the board gives it to a free member of them. More can be added later, in Project settings.
+          </p>
           {workers.map((worker, at) => (
             <fieldset key={at} className="staff-add">
               <legend>Worker {at + 1}</legend>
@@ -359,6 +396,7 @@ export function NewProjectDialog({
                 Name
                 <input aria-label={`Name of worker ${at + 1}`} value={worker.name} onChange={(event) => setWorkers((was) => was.map((one, i) => (i === at ? { ...one, name: event.target.value } : one)))} required autoComplete="off" spellCheck={false} />
               </label>
+              <RoleAndTier draft={worker} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
               <MemberFields draft={worker} harnesses={harnesses} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
               <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((_, i) => i !== at))}>
                 Take out
@@ -403,7 +441,9 @@ export function NewProjectDialog({
 export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { bridge: Bridge; board: BoardView; onChanged: () => void; onClose: () => void }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const project = board.project;
-  const order = (member: MemberView) => (member.role === "chief" ? 0 : member.role === "lead" ? 1 : 2);
+  // The Chief, the leads, then by role and tier, the most critical first, as ConsensFlow 3 lists them.
+  const order = (member: MemberView) =>
+    member.role === "chief" ? 0 : member.role === "lead" ? 1 : 2 + TAKING_ROLES.findIndex((one) => one.role === member.role) * 4 + TIERS.indexOf(member.tier ?? "standard");
   const members = [...board.members].sort((a, b) => order(a) - order(b));
   const hasChief = members.some((member) => member.role === "chief");
   const leadCount = members.filter((member) => member.role === "lead").length;
@@ -420,19 +460,29 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     setBusy(true);
     setRefusal(null);
     setSaid(null);
-    const spec = specOf(open.draft, open.role);
+    const spec = specOf(open.draft, takesTasks(open.role) ? "taking" : open.role === "chief" ? "chief" : "lead");
     const answer =
       open.member === null
-        ? await ask(bridge, project.slug, { call: "memberAdd", name: spec.name, role: spec.role, harness: spec.harness, model: spec.model, args: spec.args })
+        ? await ask(bridge, project.slug, { call: "memberAdd", name: spec.name, role: spec.role, tier: spec.tier, harness: spec.harness, model: spec.model, args: spec.args })
         : await ask(bridge, project.slug, { call: "memberChange", name: open.member, harness: spec.harness, model: spec.model, args: spec.args });
     if (!answer.ok) {
       setBusy(false);
       setRefusal(answer.why);
       return;
     }
+    // A member's tier, where it is not what it was: what it is given from now.
+    const tierWas = board.members.find((member) => member.name === open.member)?.tier ?? null;
+    if (open.member !== null && spec.tier !== null && spec.tier !== tierWas) {
+      const tier = await ask(bridge, project.slug, { call: "memberTier", name: open.member, tier: spec.tier });
+      if (!tier.ok) {
+        setBusy(false);
+        setRefusal(tier.why);
+        return;
+      }
+    }
     // A Chief's or a lead's own hands, where it is not what it was: told to it, once.
     const was = board.members.find((member) => member.name === (open.member ?? spec.name))?.ownHands ?? false;
-    if (open.role !== "worker" && spec.ownHands !== was) {
+    if (!takesTasks(open.role) && spec.ownHands !== was) {
       const hands = await ask(bridge, project.slug, { call: "memberHands", name: spec.name, own_hands: spec.ownHands });
       if (!hands.ok) {
         setBusy(false);
@@ -496,8 +546,9 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                   <input aria-label="Name of the team member" value={open.draft.name} onChange={(event) => setOpen({ ...open, draft: { ...open.draft, name: event.target.value } })} required autoComplete="off" spellCheck={false} autoFocus />
                 </label>
               ) : null}
+              {takesTasks(open.role) ? <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} tierOnly={open.member !== null} /> : null}
               <MemberFields draft={open.draft} harnesses={harnesses} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />
-              {open.role === "worker" ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
+              {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
               <button type="submit" className="primary-button" disabled={busy}>
                 {open.member === null ? "Add" : "Save"}
               </button>
@@ -582,7 +633,7 @@ function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void
       <td>
         <span className="member-name">{member.role === "chief" ? "Chief of Staff" : `@${member.name}`}</span>
         <span className="member-meta">
-          {member.role === "chief" ? ` ${member.name}` : ` ${member.role}`}
+          {member.role === "chief" ? ` ${member.name}` : ` ${roleWords(member)}`}
           {member.ownHands ? " · own hands" : ""}
         </span>
       </td>

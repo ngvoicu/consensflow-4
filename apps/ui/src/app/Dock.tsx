@@ -9,6 +9,7 @@ import { useStopStart } from "./hooks";
 import { holdsTask } from "./lanes";
 import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
 import { notRunningWords, runsNow, memberLine, memberNow, unsaid } from "./words";
+import { takesTasks } from "./projectForms";
 
 /** Gives a card's terminal the keyboard, without the browser moving the row to it. */
 function giveKeyboard(card: HTMLElement): void {
@@ -47,7 +48,7 @@ export function Dock({
   const project = board.project.slug;
   const chief = board.members.find((member) => member.role === "chief");
   const leads = board.members.filter((member) => member.role === "lead");
-  const members = shown.map((name) => board.members.find((member) => member.name === name && member.role === "worker")).filter((member): member is MemberView => member !== undefined);
+  const members = shown.map((name) => board.members.find((member) => member.name === name && takesTasks(member.role))).filter((member): member is MemberView => member !== undefined);
   const cards = [...(chief ? [chief] : []), ...leads, ...members];
   const stage = useRef<HTMLElement>(null);
   const map = useRef<HTMLElement>(null);
@@ -119,7 +120,7 @@ export function Dock({
             bridge={bridge}
             project={project}
             member={member}
-            inHand={member.role !== "worker" || holdsTask(board, member)}
+            inHand={!takesTasks(member.role) || holdsTask(board, member)}
             since={since}
             lit={lit === member.name}
             onKeys={() => setLit(member.name)}
@@ -158,7 +159,7 @@ export function TerminalCard({
   onChanged: () => void;
 }) {
   const isChief = member.role === "chief";
-  const coordinates = member.role !== "worker";
+  const coordinates = !takesTasks(member.role);
   const [handsProblem, setHandsProblem] = useState<string | null>(null);
   // Its own hands, turned by the person: it is told, once.
   const turnHands = async () => {
@@ -174,7 +175,7 @@ export function TerminalCard({
   // to answer a question it shows, or to press a key where a line would not start. The
   // board's own messages do not come through here: the host writes them into the terminal.
   // The Chief's and a lead's take the person's keys from the start: the person talks to them.
-  const talkedTo = member.role !== "worker";
+  const talkedTo = !takesTasks(member.role);
   const [typing, setTyping] = useState(talkedTo);
   const [notSent, setNotSent] = useState<string | null>(null);
   // Stopping ends the terminal and whatever it is doing: asked twice.

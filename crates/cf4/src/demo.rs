@@ -408,6 +408,7 @@ mod tests {
     fn member(name: &str, role: MemberRole) -> MemberView {
         MemberView {
             own_hands: false,
+            tier: None,
             name: name.to_owned(),
             role,
             harness: "scripted".to_owned(),
@@ -436,6 +437,7 @@ mod tests {
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {
+                routed: None,
                 id: "T-1".to_owned(),
                 title: "Say hi".to_owned(),
                 brief: String::new(),
@@ -509,6 +511,7 @@ mod tests {
         view.tasks = tasks
             .iter()
             .map(|(id, state, checked)| TaskView {
+                routed: None,
                 id: (*id).to_owned(),
                 title: (*id).to_owned(),
                 brief: String::new(),

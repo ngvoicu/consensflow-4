@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
-import { acceptedAs, COLUMNS, notRunningWords, runsNow, memberLine, memberNow, stoppedOrStartedBut, unsaid } from "./words";
+import type { TaskView } from "../bindings/TaskView";
+import { acceptedAs, COLUMNS, notRunningWords, runsNow, memberLine, memberNow, stoppedOrStartedBut, unsaid, stateWords } from "./words";
 
 const member = (over: Partial<MemberView>): MemberView => ({
   name: "w1",
@@ -14,6 +15,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   unread: 0,
   held: null,
   stopped: false, startedOn: null, note: null, ownHands: false,
+  tier: "standard",
   ...over,
 });
 
@@ -111,5 +113,15 @@ describe("the window's words", () => {
 
   it("says of an accept that the task is finished and that nothing in the project's folder was changed", () => {
     expect(acceptedAs("T-1")).toEqual(["T-1 is accepted: it is finished.", "Nothing in the project's folder was changed by accepting it."]);
+  });
+});
+
+describe("a task given by role and tier", () => {
+  const task = (over: Partial<TaskView>): TaskView => ({ id: "T-2", title: "Review B", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null, ...over });
+
+  it("waits, while each of them is busy, in their line, and says whose", () => {
+    expect(stateWords(task({ routed: { role: "reviewer", tier: "complex", asked: "critical" } }))).toBe("In line for the complex reviewers");
+    expect(stateWords(task({ assignee: "w1" }), member({ name: "w1" }))).toBe("In line for @w1");
+    expect(stateWords(task({}))).toBe("In line");
   });
 });

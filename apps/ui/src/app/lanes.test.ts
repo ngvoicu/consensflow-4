@@ -17,6 +17,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   unread: 0,
   held: null,
   stopped: false, startedOn: null, note: null, ownHands: false,
+  tier: role === "chief" || role === "lead" ? null : "standard",
 });
 
 const task = (n: number, state: TaskState, assignee: string | null): TaskView => ({
@@ -28,6 +29,7 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
   result: null,
   changedAtMs: 0,
   checked: null,
+  routed: null,
 });
 
 const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({

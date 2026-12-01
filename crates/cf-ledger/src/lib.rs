@@ -5,13 +5,13 @@
 use std::cell::Cell;
 use std::path::Path;
 
-use cf_proto::{Approval, MessageKind, MemberRole, TaskState};
+use cf_proto::{Approval, MemberRole, MessageKind, TaskState, Tier};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -21,7 +21,11 @@ const SCHEMA_VERSION: i64 = 23;
 const KEPT_FROM: i64 = 21;
 
 /// What brings a store from one layout to the next: the first from [`KEPT_FROM`].
-const UPGRADES: &[&str] = &[include_str!("../upgrades/22.sql"), include_str!("../upgrades/23.sql")];
+const UPGRADES: &[&str] = &[
+    include_str!("../upgrades/22.sql"),
+    include_str!("../upgrades/23.sql"),
+    include_str!("../upgrades/24.sql"),
+];
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -38,7 +42,8 @@ CREATE TABLE projects (
 );
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
--- or a lead's 'do with your own hands', set by the person.
+-- or a lead's 'do with your own hands', set by the person. tier: the work tier of a member that
+-- takes tasks (critical, complex, standard, light); none for a Chief or a lead.
 CREATE TABLE members (
     id            INTEGER PRIMARY KEY,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -51,6 +56,7 @@ CREATE TABLE members (
     created_at_ms INTEGER NOT NULL,
     stopped       INTEGER NOT NULL DEFAULT 0,
     own_hands     INTEGER NOT NULL DEFAULT 0,
+    tier          TEXT,
     UNIQUE (project_id, name)
 );
 -- A task. told: whoever decides on it was told, in this round, that its worker is not
@@ -61,6 +67,9 @@ CREATE TABLE members (
 -- verified itself of a lead's finished feature; checked_by: who, 0 for the person.
 -- lined_seq: when it went into its worker's line, as a count over the store: the order of the
 -- line. first_given_to: the member it was first given to (0 for none), whoever has it now.
+-- route_role, route_tier: the role and tier it was given by, when the board picked its member;
+-- with no member yet it waits in that tier's line. route_asked: the tier asked, when it went to
+-- the nearest one held.
 CREATE TABLE tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -78,7 +87,10 @@ CREATE TABLE tasks (
     checked       TEXT,
     checked_by    INTEGER NOT NULL DEFAULT 0,
     lined_seq     INTEGER NOT NULL DEFAULT 0,
-    first_given_to INTEGER NOT NULL DEFAULT 0
+    first_given_to INTEGER NOT NULL DEFAULT 0,
+    route_role    TEXT,
+    route_tier    TEXT,
+    route_asked   TEXT
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -233,6 +245,8 @@ pub struct Member {
     pub stopped: bool,
     /// A Chief's or a lead's "do with your own hands".
     pub own_hands: bool,
+    /// The work tier of a member that takes tasks; none for a Chief or a lead.
+    pub tier: Option<Tier>,
 }
 
 /// A member as it is first written down.
@@ -245,6 +259,7 @@ pub struct NewMember<'a> {
     pub model: Option<&'a str>,
     pub args: &'a [String],
     pub pass: &'a str,
+    pub tier: Option<Tier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +289,17 @@ pub struct Task {
     pub check: Option<Check>,
     /// The member it was first given to, whoever has it now.
     pub first_given_to: Option<i64>,
+    /// The role and tier it was given by, when the board picked its member.
+    pub route: Option<Route>,
+}
+
+/// The role and tier a task was given by: the tier it went to, and the one asked when that
+/// was not held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub role: MemberRole,
+    pub tier: Tier,
+    pub asked: Option<Tier>,
 }
 
 /// A check of a lead's feature: what was verified, by whom.
@@ -369,12 +395,12 @@ fn role_text(role: MemberRole) -> &'static str {
 }
 
 fn role_from(text: &str) -> Result<MemberRole, LedgerError> {
-    match text {
-        "chief" => Ok(MemberRole::Chief),
-        "lead" => Ok(MemberRole::Lead),
-        "worker" => Ok(MemberRole::Worker),
-        other => Err(LedgerError::Unknown(format!("team member role {other:?}"))),
-    }
+    MemberRole::from_word(text).ok_or_else(|| LedgerError::Unknown(format!("team member role {text:?}")))
+}
+
+fn tier_from(text: Option<String>) -> Result<Option<Tier>, LedgerError> {
+    text.map(|text| Tier::from_word(&text).ok_or_else(|| LedgerError::Unknown(format!("work tier {text:?}"))))
+        .transpose()
 }
 
 fn state_text(state: TaskState) -> &'static str {
@@ -446,10 +472,10 @@ fn list_text(items: &[String]) -> String {
 }
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description, approvals";
-const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands";
+const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
-     checked, checked_by, first_given_to";
+     checked, checked_by, first_given_to, route_role, route_tier, route_asked";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached, approval";
 
@@ -474,6 +500,7 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
     let (harness, model, pass) = (row.get(4)?, row.get(5)?, row.get(7)?);
     let stopped: i64 = row.get(8)?;
     let own_hands: i64 = row.get(9)?;
+    let tier: Option<String> = row.get(10)?;
     Ok((|| {
         Ok(Member {
             id,
@@ -486,6 +513,7 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
             pass,
             stopped: stopped != 0,
             own_hands: own_hands != 0,
+            tier: tier_from(tier)?,
         })
     })())
 }
@@ -502,6 +530,18 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let checked: Option<String> = row.get(12)?;
     let checked_by: i64 = row.get(13)?;
     let first_given_to: i64 = row.get(14)?;
+    let (route_role, route_tier, route_asked): (Option<String>, Option<String>, Option<String>) =
+        (row.get(15)?, row.get(16)?, row.get(17)?);
+    let route = (|| -> Result<Option<Route>, LedgerError> {
+        let (Some(role), Some(tier)) = (route_role, tier_from(route_tier)?) else {
+            return Ok(None);
+        };
+        Ok(Some(Route { role: role_from(&role)?, tier, asked: tier_from(route_asked)? }))
+    })();
+    let route = match route {
+        Ok(route) => route,
+        Err(e) => return Ok(Err(e)),
+    };
     Ok(state_from(&state).map(|state| Task {
         id,
         project_id,
@@ -520,6 +560,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
             by: if checked_by == THE_PERSON { Party::Person } else { Party::Member(checked_by) },
         }),
         first_given_to: (first_given_to != 0).then_some(first_given_to),
+        route,
     }))
 }
 
@@ -775,8 +816,8 @@ impl Ledger {
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 member.project_id,
                 member.name,
@@ -785,7 +826,8 @@ impl Ledger {
                 member.model,
                 list_text(member.args),
                 member.pass,
-                ms(now_ms)
+                ms(now_ms),
+                member.tier.map(Tier::word)
             ],
         )?;
         Ok(Member {
@@ -799,6 +841,7 @@ impl Ledger {
             pass: member.pass.to_owned(),
             stopped: false,
             own_hands: false,
+            tier: member.tier,
         })
     }
 
@@ -899,6 +942,7 @@ impl Ledger {
             changed_at_ms: now_ms,
             check: None,
             first_given_to: None,
+            route: None,
         })
     }
 
@@ -954,13 +998,51 @@ impl Ledger {
         Ok(())
     }
 
-    /// The first task in line for a worker: the one that went into its line first.
+    /// The first task in line for a member that takes tasks: in its own line, or in the line of
+    /// its role and tier (one given by them while each of them was busy), whichever went in
+    /// first.
     pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
-            &format!("SELECT {TASK_COLS} FROM tasks WHERE assignee = ?1 AND state = 'lined' ORDER BY lined_seq, id LIMIT 1"),
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE state = 'lined' AND (assignee = ?1 OR (assignee IS NULL AND EXISTS (
+                     SELECT 1 FROM members m WHERE m.id = ?1 AND m.project_id = tasks.project_id
+                         AND m.role = tasks.route_role AND m.tier = tasks.route_tier)))
+                 ORDER BY lined_seq, id LIMIT 1"
+            ),
             [member_id],
             task_row,
         )
+    }
+
+    /// A member's work tier.
+    pub fn member_set_tier(&self, id: i64, tier: Tier) -> Result<(), LedgerError> {
+        self.conn()?.execute("UPDATE members SET tier = ?2 WHERE id = ?1", params![id, tier.word()])?;
+        Ok(())
+    }
+
+    /// Writes down the role and tier a task is given by.
+    pub fn task_set_route(&self, id: i64, route: Option<Route>) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET route_role = ?2, route_tier = ?3, route_asked = ?4 WHERE id = ?1",
+            params![
+                id,
+                route.map(|route| role_text(route.role)),
+                route.map(|route| route.tier.word()),
+                route.and_then(|route| route.asked).map(Tier::word)
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// How many tasks a member was given, ever: those it holds or held, and those first given to
+    /// it.
+    pub fn tasks_taken_by(&self, member_id: i64) -> Result<i64, LedgerError> {
+        Ok(self.conn()?.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE assignee = ?1 OR first_given_to = ?1",
+            [member_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// A lead's features that were sent back to it after they were finished, oldest first.
@@ -1428,6 +1510,7 @@ mod tests {
             model: None,
             args: &[],
             pass,
+            tier: None,
         }
     }
 
@@ -1563,6 +1646,7 @@ mod tests {
                 model: None,
                 args: &[],
                 pass: "pass-w1",
+                tier: None,
             }, 1)
             .unwrap();
         let first = ledger.task_add(project.id, "One", "", 2).unwrap();
@@ -1620,6 +1704,7 @@ mod tests {
                     model: Some("small"),
                     args: &["-a".to_owned(), "never".to_owned()],
                     pass: "s-1",
+                    tier: None,
                 },
                 1,
             )
@@ -1743,6 +1828,8 @@ mod tests {
         // What it held is there, read as this layout reads it.
         assert_eq!(store.projects().unwrap().len(), 1);
         assert_eq!(store.members(1).unwrap()[0].name, "w1");
+        // A worker of a layout that had no tiers is a standard one.
+        assert_eq!(store.members(1).unwrap()[0].tier, Some(Tier::Standard));
         assert_eq!(store.open_task_of(1).unwrap().map(|t| t.id), Some(1));
         assert_eq!(store.unread_for_member(1).unwrap().len(), 1);
         // Tasks that were in line keep the order they had: the store then knew only the

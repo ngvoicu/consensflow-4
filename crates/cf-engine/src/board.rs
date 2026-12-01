@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use cf_base::time::Clock;
 use cf_ledger::{
-    Check, Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Task,
+    Check, Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Route, Task,
 };
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::MemberSpec;
 use cf_proto::{
-    Approval, CheckView, MessageKind, MessageView, ProjectView, MemberRole, TaskState, TaskView,
+    Approval, CheckView, MessageKind, MessageView, ProjectView, MemberRole, RouteView, TaskState, TaskView, Tier,
 };
 use thiserror::Error;
 
@@ -371,11 +371,12 @@ impl Board {
             let project = self.project_add(caller, dir, name)?;
             let mut added = Vec::with_capacity(members.len());
             for (member, pass) in members.iter().zip(passes) {
-                let mut new = self.member_add(
+                let mut new = self.member_add_tiered(
                     caller,
                     &project,
                     &member.name,
                     member.role,
+                    member.tier,
                     &member.harness,
                     member.model.as_deref(),
                     &member.args,
@@ -468,7 +469,28 @@ impl Board {
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
     }
 
-    /// Adds a member. `pass` is the fresh pass the host made for it.
+    /// A member's work tier, changed by the person: what it is given from now. A task waiting in
+    /// the line of its role and new tier goes to it at once, if it is free.
+    pub fn member_tier(&self, caller: &Caller, project: &Project, name: &str, tier: Tier) -> Result<Member, BoardError> {
+        Self::person_only(caller, "change a team member's tier")?;
+        let member = self
+            .ledger
+            .member_by_name(project.id, name)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+        if !member.role.takes_tasks() {
+            return refused(format!("a {} has no work tier: a tier is a worker's, a reviewer's, an advisor's or a tester's", member.role.word()));
+        }
+        self.ledger.atomic(|| {
+            self.ledger.member_set_tier(member.id, tier)?;
+            self.give_next_in_line(member.id)?;
+            self.ledger
+                .member(member.id)?
+                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+        })
+    }
+
+    /// Adds a member, of the standard tier when it takes tasks. `pass` is the fresh pass the
+    /// host made for it.
     #[allow(clippy::too_many_arguments)]
     pub fn member_add(
         &self,
@@ -481,7 +503,30 @@ impl Board {
         args: &[String],
         pass: &str,
     ) -> Result<Member, BoardError> {
+        self.member_add_tiered(caller, project, name, role, None, harness, model, args, pass)
+    }
+
+    /// Adds a member of a tier: one that takes tasks has one (standard when none is named), a
+    /// Chief or a lead none. A task that waits in the line of its role and tier goes to it at
+    /// once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn member_add_tiered(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        role: MemberRole,
+        tier: Option<Tier>,
+        harness: &str,
+        model: Option<&str>,
+        args: &[String],
+        pass: &str,
+    ) -> Result<Member, BoardError> {
         Self::person_only(caller, "add a team member")?;
+        if role.coordinates() && tier.is_some() {
+            return refused(format!("a {} has no work tier: a tier is a worker's, a reviewer's, an advisor's or a tester's", role.word()));
+        }
+        let tier = role.takes_tasks().then(|| tier.unwrap_or_default());
         if !member_name_is_plain(name) {
             return refused(format!(
                 "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or \
@@ -511,8 +556,13 @@ impl Board {
             model,
             args,
             pass,
+            tier,
         };
-        Ok(self.ledger.member_add(&member, self.now())?)
+        self.ledger.atomic(|| {
+            let member = self.ledger.member_add(&member, self.now())?;
+            self.give_next_in_line(member.id)?;
+            Ok(member)
+        })
     }
 
     /// Writes a message. Under human approval required, what one team member writes to another
@@ -704,7 +754,7 @@ impl Board {
                     .is_some_and(|other| other.role == MemberRole::Chief),
                 Party::Person | Party::Board => true,
             };
-            if member.role == MemberRole::Worker && !to_chief {
+            if member.role.takes_tasks() && !to_chief {
                 return Err(BoardError::NotAllowed(
                     "a worker writes to the Chief or to the person".to_owned(),
                 ));
@@ -722,7 +772,7 @@ impl Board {
                 // where nobody reads.
                 None => {
                     let reader = self.ledger.member(id)?;
-                    if let Some(worker) = reader.filter(|member| member.role == MemberRole::Worker) {
+                    if let Some(worker) = reader.filter(|member| member.role.takes_tasks()) {
                         return refused(format!(
                             "{name} holds no task, and a worker with no task has no terminal \
                              to read in. Put what it should know into its next task: cf4 \
@@ -826,7 +876,7 @@ impl Board {
                 };
                 self.read_after_all(member, about.as_ref())?;
                 // What its worker does from here is told of anew.
-                if member.role == MemberRole::Worker {
+                if member.role.takes_tasks() {
                     if let Some(task) = self.ledger.open_task_of(member.id)? {
                         self.ledger.task_set_told(task.id, false)?;
                     }
@@ -950,7 +1000,7 @@ impl Board {
             let worker = self
                 .ledger
                 .member(asker)?
-                .filter(|member| member.role == MemberRole::Worker);
+                .filter(|member| member.role.takes_tasks());
             if let Some(worker) = worker {
                 if self.ledger.open_task_of(worker.id)?.is_none() {
                     let about = question.task_id.map_or_else(
@@ -1062,6 +1112,117 @@ impl Board {
             let (task, member) = self.may_assign(caller, project, task.id, member)?;
             self.assigned(caller, &task, &member)
         })
+    }
+
+    /// A task written and given by role and tier, in one change: the board gives it to a free
+    /// member of them, or with each of them busy it waits in their line, and goes to the first
+    /// of them that is free. A tier nobody of the role holds goes to the nearest one held, the
+    /// next one up before the next one down. Made again (its answer lost), nothing new is made.
+    pub fn task_new_routed(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        title: &str,
+        brief: &str,
+        role: MemberRole,
+        asked: Tier,
+    ) -> Result<Task, BoardError> {
+        self.lead(caller, project, "give out a task")?;
+        if !role.takes_tasks() {
+            return refused(format!(
+                "a task is given by role and tier to a worker, a reviewer, an advisor or a tester; a {} is given its work by name",
+                role.word()
+            ));
+        }
+        self.ledger.atomic(|| {
+            let route = self.route_for(project, role, asked)?;
+            let giver = match caller {
+                Caller::Member(member) => Some(member.id),
+                Caller::Person => None,
+            };
+            // The same task, from the same giver, by the same role and tier, while the first is
+            // still open: whichever member has it now, or none yet.
+            let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
+                task.title == title.trim()
+                    && task.brief == brief.trim()
+                    && task.given_by == giver
+                    && task.route.is_some_and(|was| (was.role, was.tier) == (route.role, route.tier))
+                    && !matches!(task.state, TaskState::Backlog | TaskState::Finished | TaskState::Checked)
+            });
+            if let Some(same) = same {
+                let state = match (same.state, same.assignee) {
+                    (TaskState::Lined, None) => format!("it waits in line for the {}", Self::route_words(&route)),
+                    (_, Some(holder)) => format!("{} has it", self.party_name(Party::Member(holder))?),
+                    (_, None) => "it is given".to_owned(),
+                };
+                return refused(format!(
+                    "{} is this task, from you, with this title and brief, for the {} ({state}). Nothing new was made",
+                    task_label(same.id),
+                    Self::route_words(&route)
+                ));
+            }
+            let task = self.task_new(caller, project, title, brief)?;
+            self.ledger.task_set_route(task.id, Some(route))?;
+            let task = self.reread(task.id)?;
+            match self.free_member_for(project, &route)? {
+                Some(member) => self.assigned_as_one(caller, &task, &member),
+                None => {
+                    // Each of them busy: it waits in their line, for the first that is free.
+                    self.ledger.task_line_up(task.id, self.now())?;
+                    self.reread(task.id)
+                }
+            }
+        })
+    }
+
+    /// "complex reviewers": the members a route names.
+    pub fn route_words(route: &Route) -> String {
+        format!("{} {}s", route.tier.word(), route.role.word())
+    }
+
+    /// The tier a task asked for a role goes to: that tier when somebody of the role holds it,
+    /// or the nearest one held.
+    fn route_for(&self, project: &Project, role: MemberRole, asked: Tier) -> Result<Route, BoardError> {
+        let held: Vec<Tier> = self
+            .ledger
+            .members(project.id)?
+            .into_iter()
+            .filter(|member| member.role == role)
+            .map(|member| member.tier.unwrap_or_default())
+            .collect();
+        if held.is_empty() {
+            return refused(format!(
+                "no team member is a {}: add one, or give the task to a member by name with --to",
+                role.word()
+            ));
+        }
+        let tier = asked.nearest_first().into_iter().find(|tier| held.contains(tier)).unwrap_or(asked);
+        Ok(Route { role, tier, asked: (tier != asked).then_some(asked) })
+    }
+
+    /// Who of a role and tier takes a task now: a free one (holding no open task, and not
+    /// stopped by the person). Of those, as ConsensFlow 3 picks: the harness whose members of
+    /// this role and tier have taken the fewest tasks, so their work is shared across harnesses;
+    /// then the member that has taken the fewest; then the earliest added.
+    fn free_member_for(&self, project: &Project, route: &Route) -> Result<Option<Member>, BoardError> {
+        let mut of_tier = Vec::new();
+        for member in self.ledger.members(project.id)? {
+            if member.role == route.role && member.tier.unwrap_or_default() == route.tier {
+                let taken = self.ledger.tasks_taken_by(member.id)?;
+                of_tier.push((member, taken));
+            }
+        }
+        let by_harness = |harness: &str| -> i64 {
+            of_tier.iter().filter(|(member, _)| member.harness == harness).map(|(_, taken)| taken).sum()
+        };
+        let mut free = Vec::new();
+        for (member, taken) in &of_tier {
+            if !member.stopped && self.ledger.open_task_of(member.id)?.is_none() {
+                free.push((by_harness(&member.harness), *taken, member.id, member.clone()));
+            }
+        }
+        free.sort_by_key(|(harness_taken, taken, id, _)| (*harness_taken, *taken, *id));
+        Ok(free.into_iter().next().map(|(_, _, _, member)| member))
     }
 
     /// A lead opens the feature it was briefed on: a task it holds itself, at work at once and
@@ -1190,12 +1351,13 @@ impl Board {
             .member_by_name(project.id, member)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {member}")))?;
         match member.role {
-            MemberRole::Worker => {}
             // A feature is given to a lead by the person or the Chief; a lead gives its
             // tasks to workers.
             MemberRole::Lead if !matches!(caller, Caller::Member(giver) if giver.role == MemberRole::Lead) => {}
             MemberRole::Lead => return refused("a lead gives its tasks to workers; a feature is given to a lead by the person or the Chief"),
             MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
+            // A worker, a reviewer, an advisor or a tester.
+            _ => {}
         }
         // A worker that is busy has the task wait in line for it ([`Board::assigned`]); a lead
         // holds one feature at a time.
@@ -1258,17 +1420,26 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// A worker that is free is given the first task waiting in line for it, from whoever
-    /// gave that task. Nothing for a worker that holds one, or has none in line.
+    /// A member that takes tasks and is free is given the first task waiting in line for it,
+    /// in its own line or its role and tier's, from whoever gave that task. Nothing for one that
+    /// holds a task, is stopped, or has none in line.
     fn give_next_in_line(&self, member_id: i64) -> Result<(), BoardError> {
-        let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role == MemberRole::Worker) else {
+        let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role.takes_tasks()) else {
             return Ok(());
         };
         if self.ledger.open_task_of(member.id)?.is_some() {
             return Ok(());
         }
         if let Some(next) = self.ledger.next_in_line(member.id)? {
+            // One in the line of its role and tier is this member's from now.
+            if next.assignee.is_none() {
+                if member.stopped {
+                    return Ok(());
+                }
+                self.ledger.task_set_assignee(next.id, Some(member.id), self.now())?;
+            }
             let from = next.given_by.map_or(Party::Person, Party::Member);
+            let next = self.reread(next.id)?;
             self.given_now(&next, &member, from)?;
         }
         Ok(())
@@ -1663,7 +1834,7 @@ impl Board {
             let Some(member) = self.ledger.member(member_id)? else {
                 return Ok(false);
             };
-            if member.role != MemberRole::Worker {
+            if !member.role.takes_tasks() {
                 return Ok(false);
             }
             match self.ledger.open_task_of(member.id)? {
@@ -1679,7 +1850,7 @@ impl Board {
         let Some(member) = self.ledger.member(member_id)? else {
             return Ok(false);
         };
-        Ok(member.role == MemberRole::Worker
+        Ok(member.role.takes_tasks()
             && self.ledger.open_task_of(member.id)?.is_some_and(|task| {
                 matches!(
                     task.state,
@@ -1847,7 +2018,7 @@ impl Board {
         if member.role == MemberRole::Lead {
             return Ok(!self.to_ask_whether_finished(&member)?.is_empty());
         }
-        if member.role != MemberRole::Worker {
+        if !member.role.takes_tasks() {
             return Ok(false);
         }
         let Some(task) = self.ledger.open_task_of(member.id)? else {
@@ -1868,7 +2039,7 @@ impl Board {
             let Some(member) = self.ledger.member(member_id)? else {
                 return Ok(false);
             };
-            if member.role != MemberRole::Worker {
+            if !member.role.takes_tasks() {
                 return Ok(false);
             }
             let Some(task) = self.ledger.open_task_of(member.id)? else {
@@ -1902,7 +2073,7 @@ impl Board {
     /// The task a worker holds that is under way, when the worker has nothing to read: a
     /// worker in that state with no terminal is waiting for the person to start it.
     pub fn under_way_with_nothing_to_read(&self, member: &Member) -> Result<Option<Task>, BoardError> {
-        if member.role != MemberRole::Worker || !self.ledger.unread_for_member(member.id)?.is_empty() {
+        if !member.role.takes_tasks() || !self.ledger.unread_for_member(member.id)?.is_empty() {
             return Ok(None);
         }
         Ok(self
@@ -1978,7 +2149,7 @@ impl Board {
         if member.role == MemberRole::Lead {
             return self.lead_turn_ended(&member);
         }
-        if member.role != MemberRole::Worker {
+        if !member.role.takes_tasks() {
             return Ok(false);
         }
         let Some(task) = self.ledger.open_task_of(member.id)? else {
@@ -2078,6 +2249,7 @@ impl Board {
                 }),
                 None => None,
             },
+            routed: task.route.map(|route| RouteView { role: route.role, tier: route.tier, asked: route.asked }),
         })
     }
 
@@ -2401,6 +2573,167 @@ mod tests {
         (board, project, callers)
     }
 
+    /// A project with a lead, and members of roles and tiers, each `(name, role, tier, harness)`.
+    fn tiered(staff: &[(&str, MemberRole, Tier, &str)]) -> (Board, Project, Caller) {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let project = board.project_add(&you, "/work/tiers", None).unwrap();
+        board.member_add(&you, &project, "lead1", MemberRole::Lead, "pi", None, &[], "p-lead1").unwrap();
+        for (name, role, tier, harness) in staff {
+            board
+                .member_add_tiered(&you, &project, name, *role, Some(*tier), harness, None, &[], &format!("p-{name}"))
+                .unwrap();
+        }
+        let lead = board.caller(Some("p-lead1")).unwrap();
+        board.feature_open(&lead, &project, "The feature", "").unwrap();
+        (board, project, lead)
+    }
+
+    fn holder(board: &Board, task: &Task) -> Option<String> {
+        task.assignee.map(|id| board.ledger().member(id).unwrap().unwrap().name)
+    }
+
+    #[test]
+    fn a_task_given_by_role_and_tier_goes_to_a_free_member_of_them_and_not_of_another() {
+        let (board, project, lead) = tiered(&[
+            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+            ("w-complex", MemberRole::Worker, Tier::Complex, "pi"),
+            ("r-complex", MemberRole::Reviewer, Tier::Complex, "pi"),
+        ]);
+        let task = board.task_new_routed(&lead, &project, "Build it", "", MemberRole::Worker, Tier::Complex).unwrap();
+        assert_eq!(holder(&board, &task).as_deref(), Some("w-complex"));
+        assert_eq!(task.state, TaskState::Queued);
+        assert_eq!(task.route, Some(Route { role: MemberRole::Worker, tier: Tier::Complex, asked: None }));
+        let review = board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Complex).unwrap();
+        assert_eq!(holder(&board, &review).as_deref(), Some("r-complex"));
+        // Its brief is in that member's inbox, from the lead.
+        let read = board.inbox(&board.caller(Some("p-r-complex")).unwrap(), &project).unwrap();
+        assert_eq!((read.len(), read[0].task_id), (1, Some(review.id)));
+    }
+
+    #[test]
+    fn with_each_member_of_the_tier_busy_the_task_waits_in_their_line_for_the_first_free() {
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w2", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+        ]);
+        let first = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        let second = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!([holder(&board, &first), holder(&board, &second)], [Some("w1".to_owned()), Some("w2".to_owned())]);
+        // Both busy: the third waits in the standard workers' line, nobody's yet; a free light
+        // worker does not take it.
+        let third = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!((third.state, third.assignee), (TaskState::Lined, None));
+        // The first of them free takes it: w2 here, whose task is accepted first.
+        let w2 = board.caller(Some("p-w2")).unwrap();
+        board.task_finish(&w2, None, "done").unwrap();
+        let done = board.may_accept(&lead, &project, second.id).unwrap();
+        board.accepted(done.id).unwrap();
+        let third = board.reread(third.id).unwrap();
+        assert_eq!((third.state, holder(&board, &third).as_deref()), (TaskState::Queued, Some("w2")));
+        assert_eq!(board.ledger().unread_for_member(member_of(&w2).id).unwrap().last().and_then(|m| m.task_id), Some(third.id));
+    }
+
+    #[test]
+    fn a_tier_routed_task_made_again_is_the_same_task_whoever_holds_it_now() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Standard, "pi")]);
+        let task = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
+        // Made again (its answer lost): nothing new, though the board would pick w2 now.
+        let again = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap_err();
+        assert!(again.to_string().contains("T-2 is this task, from you, with this title and brief, for the standard workers (w1 has it). Nothing new was made"), "{again}");
+        // One waiting in the tier's line, made again, is that one too.
+        board.task_new_routed(&lead, &project, "Other", "", MemberRole::Worker, Tier::Standard).unwrap();
+        let lined = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!(lined.state, TaskState::Lined);
+        let again = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap_err();
+        assert!(again.to_string().contains("it waits in line for the standard workers"), "{again}");
+        assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 4, "the feature and three tasks; nothing made twice");
+        // The same words for another tier, on purpose, are another task.
+        board.member_add_tiered(&Caller::Person, &project, "w-light", MemberRole::Worker, Some(Tier::Light), "pi", None, &[], "p-wl").unwrap();
+        board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Light).unwrap();
+        assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_tier_nobody_of_the_role_holds_goes_to_the_nearest_held_one_up_before_one_down() {
+        let (board, project, lead) = tiered(&[
+            ("r-critical", MemberRole::Reviewer, Tier::Critical, "pi"),
+            ("r-standard", MemberRole::Reviewer, Tier::Standard, "pi"),
+        ]);
+        // Complex is held by nobody: critical (up) and standard (down) are as near; up first.
+        let task = board.task_new_routed(&lead, &project, "Review", "", MemberRole::Reviewer, Tier::Complex).unwrap();
+        assert_eq!(holder(&board, &task).as_deref(), Some("r-critical"));
+        assert_eq!(task.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Critical, asked: Some(Tier::Complex) }));
+        // Light: standard is nearest.
+        let light = board.task_new_routed(&lead, &project, "Glance", "", MemberRole::Reviewer, Tier::Light).unwrap();
+        assert_eq!(holder(&board, &light).as_deref(), Some("r-standard"));
+        assert_eq!(Tier::Standard.nearest_first(), vec![Tier::Standard, Tier::Complex, Tier::Light, Tier::Critical]);
+        // No member of a role at all: refused, with what to do.
+        let none = board.task_new_routed(&lead, &project, "Test", "", MemberRole::Tester, Tier::Standard).unwrap_err();
+        assert!(none.to_string().contains("no team member is a tester: add one, or give the task to a member by name"), "{none}");
+        // A coordinator is not given work by tier.
+        assert!(board.task_new_routed(&lead, &project, "Lead it", "", MemberRole::Lead, Tier::Standard).is_err());
+    }
+
+    #[test]
+    fn of_the_free_members_of_a_tier_the_harness_that_took_fewest_goes_first_then_the_member() {
+        let (board, project, lead) = tiered(&[
+            ("pi-a", MemberRole::Worker, Tier::Standard, "pi"),
+            ("pi-b", MemberRole::Worker, Tier::Standard, "pi"),
+            ("codex-a", MemberRole::Worker, Tier::Standard, "codex"),
+        ]);
+        // Each one finished and accepted at once, so all three are free each time.
+        let mut went = Vec::new();
+        for n in 0..6 {
+            let task = board.task_new_routed(&lead, &project, &format!("T{n}"), "", MemberRole::Worker, Tier::Standard).unwrap();
+            let name = holder(&board, &task).unwrap();
+            let who = board.caller(Some(&format!("p-{name}"))).unwrap();
+            board.task_finish(&who, None, "done").unwrap();
+            let done = board.may_accept(&lead, &project, task.id).unwrap();
+            board.accepted(done.id).unwrap();
+            went.push(name);
+        }
+        // pi-a (earliest), then codex (its harness had taken none), then pi-b (pi's members
+        // tied with codex at one; pi-b had taken fewest), and round again.
+        assert_eq!(went, ["pi-a", "codex-a", "pi-b", "codex-a", "pi-a", "codex-a"]);
+    }
+
+    #[test]
+    fn a_member_whose_tier_the_person_changes_is_given_by_its_new_tier_at_once() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Complex, "pi"), ("w2", MemberRole::Worker, Tier::Light, "pi")]);
+        board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
+        let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
+        assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
+        let you = Caller::Person;
+        let w2 = board.member_tier(&you, &project, "w2", Tier::Complex).unwrap();
+        assert_eq!(w2.tier, Some(Tier::Complex));
+        let waits = board.reread(waits.id).unwrap();
+        assert_eq!((waits.state, holder(&board, &waits).as_deref()), (TaskState::Queued, Some("w2")));
+        // The person's alone, and never a lead's.
+        assert!(board.member_tier(&lead, &project, "w2", Tier::Light).is_err());
+        assert!(board.member_tier(&you, &project, "lead1", Tier::Light).unwrap_err().to_string().contains("a lead has no work tier"));
+    }
+
+    #[test]
+    fn a_member_added_of_a_tier_takes_the_task_waiting_in_its_line_and_a_lead_has_no_tier() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Complex, "pi")]);
+        board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
+        let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
+        assert_eq!(waits.state, TaskState::Lined);
+        let you = Caller::Person;
+        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), "pi", None, &[], "p-w2").unwrap();
+        let waits = board.reread(waits.id).unwrap();
+        assert_eq!((waits.state, holder(&board, &waits).as_deref()), (TaskState::Queued, Some("w2")));
+        // A worker added with no tier named is a standard one; a lead with one is refused.
+        let w3 = board.member_add(&you, &project, "w3", MemberRole::Worker, "pi", None, &[], "p-w3").unwrap();
+        assert_eq!(w3.tier, Some(Tier::Standard));
+        let lead2 = board.member_add_tiered(&you, &project, "lead2", MemberRole::Lead, Some(Tier::Complex), "pi", None, &[], "p-l2").unwrap_err();
+        assert!(lead2.to_string().contains("a lead has no work tier"), "{lead2}");
+        assert_eq!(board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap().tier, None);
+    }
+
     #[test]
     fn a_workers_line_keeps_the_order_tasks_went_into_it_not_the_order_they_were_written() {
         let (board, project, [l1, l2, w1, w2, _w3]) = two_leads_three_workers();
@@ -2537,6 +2870,7 @@ mod tests {
             model: None,
             args: Vec::new(),
             own_hands: false,
+            tier: None,
         };
         let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
         let Err(BoardError::Refused(why)) = board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1)) else {
@@ -2938,6 +3272,7 @@ mod tests {
             model: None,
             args: Vec::new(),
             own_hands: false,
+            tier: None,
         };
         let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
 

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use cf_proto::{BoardCall, MemberRole};
+use cf_proto::{BoardCall, MemberRole, Tier};
 
 pub const USAGE: &str = "\
 cf4: the ConsensFlow board from the command line
@@ -26,7 +26,11 @@ For a lead
 
 For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
-  cf4 task new \"<title>\" [--brief \"<text>\"] [--to <name>]
+  cf4 task new \"<title>\" [--brief \"<text>\"] [--to <name> | --tier <tier> [--role <role>]]
+                                      give it to a member by name, or by tier (critical,
+                                      complex, standard, light) and role (worker, reviewer,
+                                      advisor, tester; a worker with none): the board gives
+                                      it to a free member of them, or it waits in their line
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -58,8 +62,12 @@ You only, from a terminal of your own
   cf4 messages                        everything written to you in this project, read or not;
                                       nothing is marked read
   cf4 messages --all                  every message in this project, to anyone
-  cf4 team add <name> --harness <harness> [--role chief|lead|worker] [--model <model>]
+  cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [-- <your own arguments for the harness>]
+                                      role: chief, lead, worker (the default), reviewer,
+                                      advisor, tester; a worker, reviewer, advisor or tester
+                                      has a tier (standard unless named)
+  cf4 team tier <name> <tier>         a member's work tier, from now
   cf4 team change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
                                       what it runs on from its next start, said whole
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
@@ -129,7 +137,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             ..Shape::default()
         },
         ["team", "add"] => Shape {
-            values: &["--role", "--harness", "--model"],
+            values: &["--role", "--tier", "--harness", "--model"],
             ..Shape::default()
         },
         ["team", "change"] => Shape {
@@ -137,7 +145,7 @@ fn shape_of(verb: &[&str]) -> Shape {
             ..Shape::default()
         },
         ["task", "new"] => Shape {
-            values: &["--brief", "--to"],
+            values: &["--brief", "--to", "--tier", "--role"],
             text_from: Some(2),
             ..Shape::default()
         },
@@ -151,6 +159,24 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["task", "rework" | "check"] => text(3),
         _ => Shape::default(),
     }
+}
+
+/// A role as it is written; a worker when none is.
+fn role_of(word: Option<String>) -> Result<MemberRole, String> {
+    match word {
+        None => Ok(MemberRole::Worker),
+        Some(word) => MemberRole::from_word(&word).ok_or_else(|| {
+            format!("a team member's role is chief, lead, worker, reviewer, advisor or tester, not {word}")
+        }),
+    }
+}
+
+/// A work tier as it is written.
+fn tier_of(word: Option<String>) -> Result<Option<Tier>, String> {
+    word.map(|word| {
+        Tier::from_word(&word).ok_or_else(|| format!("a work tier is critical, complex, standard or light, not {word}"))
+    })
+    .transpose()
 }
 
 /// A command line, read once from left to right.
@@ -497,12 +523,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["team", "add"] => {
-            let role = match line.option("--role").as_deref() {
-                None | Some("worker") => MemberRole::Worker,
-                Some("chief") => MemberRole::Chief,
-                Some("lead") => MemberRole::Lead,
-                Some(other) => return Err(format!("a team member's role is chief, lead or worker, not {other}")),
-            };
+            let role = role_of(line.option("--role"))?;
+            let tier = tier_of(line.option("--tier"))?;
             let harness = line
                 .option("--harness")
                 .ok_or("say which harness the team member runs: --harness <harness>")?;
@@ -512,6 +534,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             Command::Call(BoardCall::MemberAdd {
                 name: one(&words, 2, "the team member's name")?.to_owned(),
                 role,
+                tier,
                 harness,
                 model,
                 args: after,
@@ -578,6 +601,15 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
             })
         }
+        ["team", "tier"] => {
+            no_more(&all, 4, &written)?;
+            let tier = tier_of(Some(one(&all, 3, "the tier: critical, complex, standard or light")?.to_owned()))?
+                .ok_or("say the tier: critical, complex, standard or light")?;
+            Command::Call(BoardCall::MemberTier {
+                name: one(&all, 2, "the team member's name")?.to_owned(),
+                tier,
+            })
+        }
         ["team", "hands"] => {
             no_more(&all, 4, &written)?;
             let own_hands = match one(&all, 3, "on or off")? {
@@ -593,10 +625,14 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["task", "new"] => {
             let brief = line.option("--brief").unwrap_or_default();
             let assignee = line.option("--to");
+            let tier = tier_of(line.option("--tier"))?;
+            let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
             Command::Call(BoardCall::TaskNew {
                 title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
                 brief,
                 assignee,
+                tier,
+                role,
             })
         }
         ["feature", "open"] => Command::Call(BoardCall::FeatureOpen {
@@ -784,19 +820,21 @@ mod tests {
                 title: "Document output".to_owned(),
                 brief: "--json".to_owned(),
                 assignee: Some("alpha".to_owned()),
+                tier: None,
+                role: None,
             })
         );
         assert_eq!(
             call(&["task", "new", "A", "--brief=--to", "--to=w1"]),
-            BoardCall::TaskNew { title: "A".to_owned(), brief: "--to".to_owned(), assignee: Some("w1".to_owned()) }
+            BoardCall::TaskNew { title: "A".to_owned(), brief: "--to".to_owned(), assignee: Some("w1".to_owned()), tier: None, role: None }
         );
         assert_eq!(
             call(&["task", "new", "A", "--brief", "--"]),
-            BoardCall::TaskNew { title: "A".to_owned(), brief: "--".to_owned(), assignee: None }
+            BoardCall::TaskNew { title: "A".to_owned(), brief: "--".to_owned(), assignee: None, tier: None, role: None }
         );
         assert_eq!(
             call(&["task", "new", "--to", "w1", "Fix", "it", "--brief", "As said."]),
-            BoardCall::TaskNew { title: "Fix it".to_owned(), brief: "As said.".to_owned(), assignee: Some("w1".to_owned()) }
+            BoardCall::TaskNew { title: "Fix it".to_owned(), brief: "As said.".to_owned(), assignee: Some("w1".to_owned()), tier: None, role: None }
         );
 
         // A word with two dashes that is no option of the command is not run as text: a
@@ -972,6 +1010,7 @@ mod tests {
             BoardCall::MemberAdd {
                 name: "w1".to_owned(),
                 role: MemberRole::Worker,
+                tier: None,
                 harness: "pi".to_owned(),
                 model: Some("openai/small".to_owned()),
                 args: vec!["--no-session".to_owned(), "--thinking".to_owned(), "off".to_owned()],
@@ -992,7 +1031,9 @@ mod tests {
             BoardCall::TaskNew {
                 title: "Say hi".to_owned(),
                 brief: "Write hi.".to_owned(),
-                assignee: Some("w1".to_owned())
+                assignee: Some("w1".to_owned()),
+                tier: None,
+                role: None,
             }
         );
         assert_eq!(
@@ -1009,6 +1050,13 @@ mod tests {
         );
         assert!(parsed(&["task", "check", "T-1"]).is_err());
         assert_eq!(call(&["team", "hands", "lead1", "on"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: true });
+        assert_eq!(call(&["team", "tier", "w1", "complex"]), BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex });
+        assert!(parsed(&["team", "tier", "w1", "hard"]).is_err());
+        assert_eq!(
+            call(&["task", "new", "Look", "--tier", "light", "--role", "reviewer"]),
+            BoardCall::TaskNew { title: "Look".to_owned(), brief: String::new(), assignee: None, tier: Some(Tier::Light), role: Some(MemberRole::Reviewer) }
+        );
+        assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());
         assert_eq!(call(&["project", "approvals", "on"]), BoardCall::ProjectApprovals { on: true });
         assert_eq!(call(&["approvals"]), BoardCall::Approvals);
         assert_eq!(call(&["approve", "m-3"]), BoardCall::Approve { message_id: "m-3".to_owned() });

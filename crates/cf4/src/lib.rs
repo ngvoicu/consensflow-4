@@ -261,11 +261,10 @@ pub fn run(
         // Both were done above, with no host asked.
         Command::Help | Command::TurnSaid { .. } => 0,
         Command::Mcp => {
-            let role = match env.text("CF4_ROLE") {
-                Some("chief") => cf_proto::MemberRole::Chief,
-                Some("lead") => cf_proto::MemberRole::Lead,
-                _ => cf_proto::MemberRole::Worker,
-            };
+            let role = env
+                .text("CF4_ROLE")
+                .and_then(cf_proto::MemberRole::from_word)
+                .unwrap_or(cf_proto::MemberRole::Worker);
             // The role's text, with "do with your own hands" as it was when the terminal
             // was started.
             let brief = env

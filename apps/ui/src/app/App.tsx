@@ -10,7 +10,7 @@ import { waitingForYou } from "./lanes";
 import { boardWithin, type Folds, keep, keepFolds, kept, keptFolds, keptShare, type Panel, SHARE, shareFor, toggled } from "./layout";
 import { FoldButton, Problem } from "./parts";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
-import { isMenuKey, projectToShow } from "./projectForms";
+import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
 import { type Back, type ProjectAction, ProjectMenu } from "./ProjectMenu";
 import { InboxRead, type InboxShown } from "../state/inboxRead";
 import { TaskDrawer } from "./TaskDrawer";
@@ -188,7 +188,8 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
       return;
     }
     // The Chief's and the leads' terminals are always in the dock: they are only brought into view.
-    const isWorker = board.members.find((one) => one.name === member)?.role === "worker";
+    const role = board.members.find((one) => one.name === member)?.role;
+    const isWorker = role !== undefined && takesTasks(role);
     if (isWorker && !shown.includes(member)) {
       setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
     }

@@ -152,10 +152,11 @@ door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New proje
 door "const t = window.__t; t.set('input[name=directory]', '$RUN/project'); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
-door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); if ('$MODEL') { t.set('input[aria-label=\"Model for lead 1\"]', '$MODEL'); t.set('input[aria-label=\"Model for worker 1\"]', '$MODEL'); } t.btn('Start project', 'dialog'); return 1" > /dev/null \
+door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); if ('$MODEL') { t.set('input[aria-label=\"Model for lead 1\"]', '$MODEL'); t.set('input[aria-label=\"Model for worker 1\"]', '$MODEL'); } t.btn('Start project', 'dialog'); return 1" > /dev/null \
   || fail "Start project was not pressed"
 wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
-pass "1 team: one Lead ($HARNESS) and one worker from the New project form, no Chief"
+holds "M('w1')['role']=='worker' and M('w1')['tier']=='standard'" || fail "w1 is not a standard worker"
+pass "1 team: one Lead ($HARNESS) and one standard worker from the New project form, no Chief"
 
 # 2. Human approval, from Project settings.
 door "window.__t.btn('Project settings'); return 1" > /dev/null
@@ -167,7 +168,7 @@ pass "2 approvals: Human approval required, from Project settings"
 
 # 3. The brief, typed into the Lead's terminal; the Lead asks first.
 wait_for 120 "lead1 to be idle before it is typed to" "ready('lead1')"
-door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to w1, read the file yourself when w1 reports, and finish the feature. Any later change to the file also goes to w1.')" > /dev/null || fail "lead1's terminal could not be typed in"
+door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to a standard worker by its tier (not by name), read the file yourself when it reports, and finish the feature. Any later change to the file also goes to a standard worker by tier.')" > /dev/null || fail "lead1's terminal could not be typed in"
 sleep 1
 door "return window.__t.type('lead1', '\r')" > /dev/null
 wait_for "$LIMIT" "lead1's question" "b['unreadForYou']>0"
@@ -187,7 +188,8 @@ pass "4 question answered in the inbox"
 wait_for "$LIMIT" "a handoff to wait for approval" "b['approvalsForYou']>0"
 cf approvals | head -1 | grep -q "task from lead1 to w1" || fail "what waits is not lead1's task to w1: $(cf approvals | head -1)"
 holds "not M('w1')['running']" || fail "w1 started before the handoff was approved"
-pass "5 assign: lead1's task to w1 waits for approval; w1 not started"
+ROUTED=$(q "print('yes' if any(t['routed'] and t['routed']['role']=='worker' and t['routed']['tier']=='standard' for t in b['tasks']) else 'no')")
+pass "5 assign: lead1's task to w1 waits for approval; w1 not started; given by role and tier: $ROUTED"
 approve_one
 wait_for 60 "w1 to start once approved" "M('w1')['running']"
 pass "6 handoff approved in Review; w1 started"
@@ -272,14 +274,14 @@ cf screen lead1 > "$OUT/lead1-screen.txt" 2>&1 || true
 # Only what follows the question counts: the defect is on the screen already, from earlier turns.
 python3 - "$OUT/lead1-screen.txt" > "$OUT/lead1-answer.txt" << 'EOF'
 import re, sys
-screen = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-at = screen.rfind("Without using any tool")
-after = screen[at:] if at >= 0 else ""
-# The question itself, which may wrap over lines, is not the answer.
-after = after.split("Answer in one short line.", 1)[-1]
-print(re.sub(r"\s+", " ", after).strip())
+# The screen as one line: the question wraps over lines as the terminal is wide.
+screen = re.sub(r"\s+", " ", open(sys.argv[1], encoding="utf-8", errors="replace").read())
+end = "Answer in one short line."
+at = screen.rfind(end)
+# Only what follows the question is the answer; with no question seen, there is none.
+print(screen[at + len(end):].strip() if at >= 0 else "")
 EOF
-grep -q 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/lead1-answer.txt" \
+grep -q -w 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/lead1-answer.txt" \
   || fail "lead1's answer does not name the word and the defect: $(cut -c1-200 "$OUT/lead1-answer.txt")"
 pass "12 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
 
