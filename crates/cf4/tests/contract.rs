@@ -5923,6 +5923,12 @@ fn a_preview_left_by_a_stop_is_said_once_when_the_member_comes_back_on_a_new_con
 #[cfg(target_os = "macos")]
 #[test]
 fn a_leftover_that_became_another_program_is_named_by_the_program_it_was_when_it_was_ended() {
+    // Each child's TERM handler runs the moment TERM arrives (`safe(0)`), and writes that it
+    // was asked. Perl's ordinary handler waits for a safe point, and an `exec` in between
+    // loses it. A TERM the system took for perl while the exec was under way reaches the new
+    // program before it runs a line, and ends it: the board asked perl then. The new program
+    // writes that it started first of all, so only a child that ran as it counts as one that
+    // became another program unasked.
     let mut scene=Scene::apart();let out=scene.out.clone();let dir=out.display();
     let paths:Vec<_>=(0..=48).map(|n|out.join(format!("p{n}"))).collect();
     let _ends=EndsItsOwn{files:paths.clone(),mark:scene.o("")};
@@ -5930,10 +5936,10 @@ fn a_leftover_that_became_another_program_is_named_by_the_program_it_was_when_it
     std::fs::write(&script,r#"use POSIX;use Time::HiRes qw(time sleep);
 POSIX::setsid();my $d=shift;sub put {my ($n,$v)=@_;open(my $f,">","$d/$n");print $f $v;close $f;}
 for my $n (1..48){my $p=fork();die unless defined $p;if(!$p){
-$SIG{TERM}=sub{put("asked$n","perl");exit;};put("p$n",$$);
+my $act=POSIX::SigAction->new(sub{put("asked$n","perl");POSIX::_exit(0);});$act->safe(0);POSIX::sigaction(POSIX::SIGTERM(),$act);put("p$n",$$);
 my $t;while(!defined $t){if(open(my $f,"<","$d/start")){$t=<$f>;close $f;}sleep 0.002;}
 while(time() < $t+($n%17)*0.018){sleep 0.001;}put("exec$n","sleep");
-exec '/bin/sleep','15';put("failed$n","failed");exit;}}
+exec '/bin/sh','-c','echo started > "$0"; exec /bin/sleep 15',"$d/started$n";put("failed$n","failed");exit;}}
 put('p0',$$);sleep 30;"#).unwrap();
     scene.member("w1","worker",&[&format!("cf4 inbox >/dev/null; perl {} {dir}",script.display()),"cf4 inbox >/dev/null; cf4 task finish done"]);
     scene.cf4(&["task","new","One","--brief","Run.","--to","w1"]);
@@ -5950,11 +5956,15 @@ put('p0',$$);sleep 30;"#).unwrap();
     let note=member_shown(&scene,"w1").note.unwrap_or_default();let mut wrong=Vec::new();let mut execs=0;
     for (n, path) in paths.iter().enumerate().skip(1) {let pid=number_in(path).unwrap();
         assert!(!is_running(pid));
-        if out.join(format!("exec{n}")).exists() && !out.join(format!("failed{n}")).exists() && !out.join(format!("asked{n}")).exists(){
+        // Ran as the other program: it began it and wrote so. A TERM the board sent to perl
+        // as the exec was under way ends the new program before it writes anything; the
+        // board asked perl then, and says so truly.
+        let ran_as_another = out.join(format!("started{n}")).exists();
+        if out.join(format!("exec{n}")).exists() && ran_as_another && !out.join(format!("failed{n}")).exists() && !out.join(format!("asked{n}")).exists(){
             execs+=1;if note.contains(&format!("perl (pid {pid})")) {wrong.push(pid);}
         }
     }
-    assert!(wrong.is_empty(), "{execs} became another program unasked; named by the program they were: {wrong:?}");
+    assert!(wrong.is_empty(), "{execs} became another program unasked; named by the program they were: {wrong:?}\nthe line: {note}");
 }
 
 #[cfg(target_os = "macos")]
