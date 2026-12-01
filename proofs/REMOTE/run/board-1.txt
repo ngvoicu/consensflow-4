@@ -1,0 +1,5 @@
+project (C:\Users\<you>\AppData\Local\Temp\cf4-remote\project)
+Team
+  lead1  lead (own hands)  pi  idle
+Tasks
+  none yet

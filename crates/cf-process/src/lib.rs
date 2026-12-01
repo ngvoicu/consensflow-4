@@ -119,6 +119,29 @@ impl Program {
         ))
     }
 
+    /// Starts the program with its input and output piped to the caller, and its errors where
+    /// the caller's go, for as long as the caller holds it: a program spoken to, such as ssh
+    /// carrying a connection to another computer. The caller waits for it, or ends it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the single place a process is started"
+    )]
+    pub fn spawn_piped(&self) -> std::io::Result<std::process::Child> {
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        while_starting(|| command.spawn())
+    }
+
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
     /// one still running then is ended, and `None` is returned. What it wrote is not kept.
     #[allow(
