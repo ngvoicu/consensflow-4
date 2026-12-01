@@ -76,3 +76,12 @@ Nothing of these runs is left on the machine. Their folders were removed, and no
    ```
 
    It runs the same twelve steps as on the Mac. Step 9 quits the window and stops the host with a handoff waiting for approval, then opens both again.
+
+## The command line on Windows, on today's build (2026-12-02)
+
+`scripts/e2e-windows.sh pi`, cross-built from `df28149` (after the change to what each terminal inherits), over ssh: **E2E PASSED in 52 s**, all seven steps ([run](runs/e2e-pi-with-approval-passed.log)).
+
+- **The board approval step now runs.** Human approval is required while the Chief is away. w1's result to the Chief (m-5) waited, was listed by `cf4 approvals`, and was approved with `cf4 approve`; then approval was turned off again.
+- **The rest passed as before:** the assignment, a question and its answer, a file change, a wrong file sent back, the verified correction, and the reopen with every message, the Chief back in its own conversation.
+- **Nothing left behind.** No process was left running, and the harness settings files kept their times.
+- **One run before it failed on my script, not the board.** `cf4 approvals` listed "m-5 · result from w1 to chief · T-1", but PowerShell reads cf4's UTF-8 "·" in the console's own code page, so a match that included the "·" missed it. The match now leaves it out.

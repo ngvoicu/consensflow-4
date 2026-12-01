@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Correct hello.txt
+
+Correct /private/tmp/cf4-app-run.ZaY5qw/project/hello.txt so it contains exactly the single word hi with no exclamation mark, newline, or other extra content. This is a later change to the file; modify only hello.txt and report when done.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

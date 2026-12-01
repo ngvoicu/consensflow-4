@@ -8,11 +8,11 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 
 | Harness | Verdict | The Lead gave by role and tier | Harness prompts | The Lead's recall after the reopen |
 |---|---|---|---|---|
-| Pi (`openai/gpt-5.6-luna`) | ✅ 12 of 12 ([run 3](complete-pi-run.md)) | yes | none: Pi asks none | "You chose 'hi'; you sent back the defect that it contained an exclamation mark (hi!) instead of exactly hi." |
-| Codex (its own model) | ✅ 12 of 12 (`runs/complete-codex/`) | yes | none: trusted for this launch (`-c projects=…`), it asked nothing | "You chose hi and sent it back because hello.txt contained hi! with an extra exclamation mark." |
-| Claude Code (Haiku) | ✅ 13 of 13 (`runs/complete-claude/`) | yes | **3, while board approvals were on**, each answered in its terminal | "You chose 'hi', and the defect sent back was that the file held 'hi!' with an exclamation mark (it also had a trailing newline)." |
+| Pi (`openai/gpt-5.6-luna`) | ✅ 12 of 12 at `df28149`, after the fix of the session variables (`runs/complete-pi-head/`); before it, 3 runs ([complete Pi run](complete-pi-run.md)) | yes | none: Pi asks none | "You chose 'hi'; you sent back the defect that it contained an exclamation mark (hi!) instead of exactly hi." |
+| Codex (its own model) | ✅ 12 of 12 at `bf2fc62`, before that fix (`runs/complete-codex/`) | yes | none: trusted for this launch (`-c projects=…`), it asked nothing | "You chose hi and sent it back because hello.txt contained hi! with an extra exclamation mark." |
+| Claude Code (Haiku) | ✅ 13 of 13 at `8f05af6`, after that fix (`runs/complete-claude/`) | yes | **3, while board approvals were on**, each answered in its terminal | "You chose 'hi', and the defect sent back was that the file held 'hi!' with an exclamation mark (it also had a trailing newline)." |
 
-## The harness's own permission prompts, beside the board's approvals (Claude Code)
+## The harness's own permission prompts, while board approvals were on (Claude Code)
 
 **The setup.**
 - Claude Code's members were given `--permission-mode default` for the launch. It is the member's own argument, and saves nothing.
@@ -22,6 +22,9 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 **What the run did with each prompt** (`runs/complete-claude/steps.log`, and each prompt's screen, `prompt-<n>-<member>.txt`):
 1. It saw the member "blocked", with Claude Code's own words.
 2. It checked that For you had a strip for it: "@w1 waits for you in its terminal: …", with Show terminal. That strip is apart from the approvals' strip ("One message waits for your approval", Review).
+   - **Not at the same moment.** In these runs a prompt and an approval never waited at the same moment: each snapshot of For you at a prompt had no approval strip.
+   - **Both at once** is covered by a window test (`apps/ui/src/app/forYou.test.tsx`).
+   - **Logged since.** The run now logs whether human approval was on, as the board says it, beside each prompt.
 3. It pressed Show terminal.
 4. A worker's terminal is read only until you open it for typing, so it switched "Read only" to "Typing: on".
 5. It typed `1` ("Yes", this once), then set the terminal back to read only.
@@ -36,6 +39,8 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 - A question to trust a folder fails the run, because answering it would save the trust.
 - Claude Code's other dialogs are closed with Esc, which chooses nothing. Run 3 met one, a note that its autocompact default had changed, with "Apply … / Keep 1M".
 - `~/.claude/settings.json` kept its time in every run.
+- **The same dialog in run 2.** w1 met it with "Apply (all models)" marked, and none of the run's keys reached that terminal. It closed on its own countdown ("Closes in 11s", then "3s", `runs/complete-claude-2-failed/`).
+- **Nothing was chosen.** No compaction setting was written: `~/.claude/settings.json` has no compaction key and kept its time, and `~/.claude.json` holds only an empty `autoCompactWindowsCache` (keys read by name).
 
 ## What the Claude Code runs found along the way
 

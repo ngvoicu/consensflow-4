@@ -1,0 +1,13 @@
+PASS  1 team: one Lead (pi) and one standard worker from the New project form, no Chief
+PASS  2 approvals: Human approval required, from Project settings
+PASS  3 brief typed; lead1 asked you first: Which single word should hello.txt contain?
+PASS  4 question answered in the inbox
+PASS  5 assign: lead1's task to w1 waits for approval; w1 not started; given by role and tier: yes
+PASS  6 handoff approved in Review; w1 started
+PASS  7 T-1 finished by lead1 with hello.txt holding hi; its one result read in the inbox
+PASS  8 wrong file sent back from T-1's card; T-1 reopened
+PASS  9 pending work intact: app quit and host stopped with an approval waiting; opened again, it still waits
+PASS  10 correction finished by lead1 and checked by you from its card
+PASS  11 reopened with history intact: 9 messages the same byte for byte; T-1 still checked
+PASS  12 lead1 remembers the word and the defect after the reopen: You chose “hi”; you sent back the defect that it contained an exclamation mark (hi!) instead of exactly hi. TPS 18.2 tok
+VERDICT: passed
