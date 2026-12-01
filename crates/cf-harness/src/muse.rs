@@ -5,7 +5,8 @@
 //! runs the agent's commands in a sandbox that keeps them from the host's socket, so the
 //! board reaches the agent as an MCP server, added for the run beside the person's own. Muse
 //! Code does not hand a server's instructions to its model: the agent reads the member's role
-//! text with its first inbox.
+//! text with its first inbox. It hands the server its session's id, so the board hears the
+//! session with the agent's first call, and takes it up with `muse resume`.
 
 use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
 
@@ -20,7 +21,25 @@ const FLAGS: &[Flag] = &[
         flag: "--model <model>",
         why: "only when the team member names a model",
     },
+    Flag {
+        flag: "resume <session>",
+        why: "Muse Code's own command for coming back to a session, when the team member comes \
+              back to its own: by the id Muse Code gave it, which the board heard from the \
+              agent's first call",
+    },
+    Flag {
+        flag: "CF4_SESSION_FROM=MUSE_SESSION_ID",
+        why: "in the pane's environment, handed by name to the board's server: tells it which \
+              variable names Muse Code's session, so the board hears it; added only where the \
+              board keeps the session",
+    },
 ];
+
+/// The variable Muse Code names the agent's session in, for the MCP servers it starts.
+const SESSION_IN_ENV: &str = "MUSE_SESSION_ID";
+
+/// Which variable names the session, to the board's `cf4` command and server.
+const CF4_SESSION_FROM: &str = "CF4_SESSION_FROM";
 
 pub struct Muse;
 
@@ -33,14 +52,31 @@ impl Harness for Muse {
         FLAGS
     }
 
+    /// By `muse --help`: its `resume` command says which session it is to be in, and
+    /// `--no-session-log` keeps none.
+    fn names_a_conversation(&self, own_args: &[String]) -> bool {
+        own_args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| arg == "resume" || arg == "--no-session-log")
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         let mut env = member.agent_env.to_vec();
+        // Kept where the board asks for it: Muse Code names the session, and the board's
+        // server is told which variable holds that name.
+        let kept = member.conversation.is_some();
+        let from = (CF4_SESSION_FROM.to_owned(), SESSION_IN_ENV.to_owned());
         if let Some(mcp) = member.mcp {
             // The server's settings ride in the pane's environment and are passed on by
             // name: Muse Code takes a value there only as one whole `${NAME}`.
             let mut by_name = serde_json::Map::new();
-            for pair in &mcp.env {
+            let mut server_env = mcp.env.clone();
+            if kept {
+                server_env.push(from.clone());
+            }
+            for pair in &server_env {
                 if !env.contains(pair) {
                     env.push(pair.clone());
                 }
@@ -58,10 +94,18 @@ impl Harness for Muse {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        if let Some(crate::Conversation::TakeUp { name }) = member.conversation {
+            // Root options may stand on either side of `resume`.
+            args.push("resume".to_owned());
+            args.push(name.to_owned());
+        }
+        if kept && !env.contains(&from) {
+            env.push(from);
+        }
         args.extend(member.args.iter().cloned());
 
         LaunchSpec {
-            conversation: crate::Named::NotKept,
+            conversation: if kept { crate::Named::FromTheAgent } else { crate::Named::NotKept },
             program: "muse".to_owned(),
             args,
             env,
@@ -153,6 +197,56 @@ mod tests {
             with_its_own.args,
             ["--model", "muse-spark-1.3", "--approval-mode", "never"]
         );
+    }
+
+    #[test]
+    fn its_session_is_named_by_muse_and_heard_from_the_boards_server() {
+        // Muse Code hands an MCP server its session's id in MUSE_SESSION_ID (seen with a
+        // probe server on 2026-12-01). The board's server is told which variable that is, by
+        // name like its other settings, and a session is taken up with `muse resume <id>`.
+        let mcp = crate::McpServer {
+            name: "cf-board".to_owned(),
+            command: "/app/cf4".to_owned(),
+            args: vec!["mcp".to_owned()],
+            env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
+        };
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        let launched = |conversation: Option<crate::Conversation<'_>>, own: &[String]| {
+            Muse.launch(&MemberLaunch {
+                conversation,
+                model: None,
+                args: own,
+                cwd: Path::new("/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/bin/cf4"),
+                agent_env: &agent_env,
+                mcp: Some(&mcp),
+                role_brief: "You are a worker.",
+            })
+        };
+        let from = ("CF4_SESSION_FROM".to_owned(), "MUSE_SESSION_ID".to_owned());
+        let server_env = |spec: &LaunchSpec| -> serde_json::Value {
+            let (_, value) = spec.args[1].split_once('=').unwrap();
+            serde_json::from_str::<serde_json::Value>(value).unwrap()["env"].clone()
+        };
+        let new = launched(Some(crate::Conversation::New { name: "made-by-the-host" }), &[]);
+        assert_eq!(new.conversation, crate::Named::FromTheAgent);
+        assert!(new.env.contains(&from), "{:?}", new.env);
+        assert_eq!(server_env(&new)["CF4_SESSION_FROM"], "${CF4_SESSION_FROM}");
+        assert!(!new.args.iter().any(|arg| arg == "made-by-the-host" || arg == "resume"), "{:?}", new.args);
+        let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
+        let again = launched(Some(crate::Conversation::TakeUp { name: "s-1" }), &own);
+        assert_eq!(again.conversation, crate::Named::FromTheAgent);
+        assert_eq!(again.args[2..], ["resume", "s-1", "--approval-mode", "never"]);
+        // Asked for none, none is kept and nothing is added.
+        let none = launched(None, &[]);
+        assert_eq!(none.conversation, crate::Named::NotKept);
+        assert!(!none.env.iter().any(|(name, _)| name == "CF4_SESSION_FROM"));
+        assert!(server_env(&none).get("CF4_SESSION_FROM").is_none());
+        // The person's own arguments that say which session, or that none is kept.
+        assert!(Muse.names_a_conversation(&["resume".to_owned(), "x".to_owned()]));
+        assert!(Muse.names_a_conversation(&["--no-session-log".to_owned()]));
+        assert!(!Muse.names_a_conversation(&own));
     }
 
     #[test]

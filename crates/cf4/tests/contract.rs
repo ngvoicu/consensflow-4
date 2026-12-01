@@ -1989,7 +1989,7 @@ fn live_queue_muse() {
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_queue_agy() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     live_chief_brought_one_at_a_time_in(
         None,
         Arc::new(cf_harness::Agy),
@@ -2138,7 +2138,7 @@ fn live_accept_muse() {
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_accept_agy() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     live_chief_accepts_in(
         None,
         Arc::new(cf_harness::Agy),
@@ -2306,7 +2306,7 @@ fn live_prompt_devin() {
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_prompt_agy() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     live_same_message_across_a_prompt(
         Arc::new(cf_harness::Agy),
         Some(&model),
@@ -2532,10 +2532,10 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
         "w1",
         if keeps {
             "Go on with your task: write the word I gave you into a new file, word.txt, with only that word in it, \
-             and then finish the task."
+             using your own tool for writing a file and not a shell command, and then finish the task."
         } else {
             "Go on with your task: write the word mango into a new file, word.txt, with only that word in it, \
-             and then finish the task."
+             using your own tool for writing a file and not a shell command, and then finish the task."
         },
     ]);
     let finished = Instant::now() + Duration::from_secs(300);
@@ -2608,8 +2608,8 @@ fn live_resume_codex() {
     live_a_worker_comes_back_in(None, "codex", Some(&model), &["-a", "never", "-s", "workspace-write"]);
 }
 
-// What a killed host's terminal leaves with the three harnesses whose conversation the
-// board does not keep yet: the same kill and Resume, the worker on a new conversation.
+// What a killed host's terminal leaves with the harness whose conversation the board does
+// not keep yet (Devin): the same kill and Resume, the worker on a new conversation.
 
 #[test]
 #[ignore = "real Devin turns on the owner's login; run by name"]
@@ -2620,16 +2620,20 @@ fn live_left_devin() {
 
 #[test]
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
-fn live_left_muse() {
+fn live_resume_muse() {
+    // Muse Code hands the board's server its session's id: the board hears it with the
+    // agent's first call, and takes the session up with `muse resume`.
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
-    live_a_worker_comes_back(None, "muse", model.as_deref(), &["--approval-mode", "never"], false);
+    live_a_worker_comes_back_in(None, "muse", model.as_deref(), &["--approval-mode", "never"]);
 }
 
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
-fn live_left_agy() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
-    live_a_worker_comes_back(None, "agy", Some(&model), &["--dangerously-skip-permissions"], false);
+fn live_resume_agy() {
+    // agy names its own conversation and hands its id to the agent's commands: the board
+    // hears it with the agent's first call, as it does Codex's.
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
+    live_a_worker_comes_back_in(None, "agy", Some(&model), &["--dangerously-skip-permissions"]);
 }
 
 /// As [`live_silent_claude`], in a project that has a hook of its own for the end of a turn,
@@ -2682,7 +2686,7 @@ fn live_silent_muse() {
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_silent_agy() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     // `agy` sends the agent's last reply with its own report that the turn ended.
     live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"], true, false);
 }
@@ -2863,7 +2867,7 @@ fn live_timing_other_muse() {
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_timing_other_agy() {
-    time_a_question_on(Arc::new(cf_harness::Agy), Some(live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low")));
+    time_a_question_on(Arc::new(cf_harness::Agy), Some(live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low")));
 }
 
 #[test]
@@ -2894,7 +2898,7 @@ fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     live_worker(
         Arc::new(cf_harness::Agy),
         Some(&model),
@@ -3026,7 +3030,7 @@ fn live_newline_muse() {
 #[test]
 #[ignore = "starts real agy on the owner's login, and asks it for no turn; run by name"]
 fn live_newline_agy() {
-    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-3.8-flash-low");
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     a_new_line_in_the_prompt(None, Arc::new(cf_harness::Agy), Some(&model), &[], &|project| {
         vec![
             "--settings".to_owned(),

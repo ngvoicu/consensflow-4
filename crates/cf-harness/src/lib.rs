@@ -305,8 +305,20 @@ mod tests {
         assert_eq!(again.args[again.args.len() - 2..], ["resume".to_owned(), name.to_owned()]);
         assert_eq!(again.conversation, Named::FromTheAgent);
         assert_eq!(launched(&codex, None).conversation, Named::NotKept);
-        // The three whose conversation is learnt another way keep none yet.
-        for harness in all().iter().filter(|harness| !["claude", "pi", "codex"].contains(&harness.id())) {
+        // agy names its own conversation too, and hands its id to the agent's commands: heard
+        // from the agent, and taken up with `--conversation <name>`.
+        let agy = crate::agy::Agy;
+        assert_eq!(launched(&agy, Some(Conversation::New { name })).conversation, Named::FromTheAgent);
+        let again = launched(&agy, Some(Conversation::TakeUp { name }));
+        assert_eq!(again.args[..2], ["--conversation".to_owned(), name.to_owned()]);
+        assert_eq!(launched(&agy, None).conversation, Named::NotKept);
+        // Muse Code too, by the id it hands the board's server; taken up with `resume <name>`.
+        let muse = crate::muse::Muse;
+        assert_eq!(launched(&muse, Some(Conversation::New { name })).conversation, Named::FromTheAgent);
+        let again = launched(&muse, Some(Conversation::TakeUp { name }));
+        assert!(again.args.windows(2).any(|pair| pair == ["resume".to_owned(), name.to_owned()]));
+        // Devin, whose session is learnt another way, keeps none yet.
+        for harness in all().iter().filter(|harness| !["claude", "pi", "codex", "agy", "muse"].contains(&harness.id())) {
             assert_eq!(launched(harness.as_ref(), Some(Conversation::New { name })).conversation, Named::NotKept, "{}", harness.id());
         }
     }
