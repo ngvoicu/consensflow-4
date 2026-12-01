@@ -158,7 +158,9 @@ export function TerminalCard({
   // A worker's terminal is looked at, not typed into, until the person opens it for typing:
   // to answer a question it shows, or to press a key where a line would not start. The
   // board's own messages do not come through here: the host writes them into the terminal.
-  const [typing, setTyping] = useState(isChief);
+  // The Chief's and a lead's take the person's keys from the start: the person talks to them.
+  const talkedTo = member.role !== "worker";
+  const [typing, setTyping] = useState(talkedTo);
   const [notSent, setNotSent] = useState<string | null>(null);
   // Stopping ends the terminal and whatever it is doing: asked twice.
   const [stopping, setStopping] = useState(false);
@@ -172,7 +174,7 @@ export function TerminalCard({
       data-role={member.role}
       data-member={member.name}
       data-focused={lit ? "true" : undefined}
-      data-typing={!isChief && typing ? "open" : undefined}
+      data-typing={!talkedTo && typing ? "open" : undefined}
       aria-label={`${title}'s terminal`}
       onFocusCapture={onKeys}
     >
@@ -185,7 +187,7 @@ export function TerminalCard({
               {member.unread} unread
             </span>
           ) : null}
-          {isChief ? null : (
+          {talkedTo ? null : (
             <button
               type="button"
               role="switch"

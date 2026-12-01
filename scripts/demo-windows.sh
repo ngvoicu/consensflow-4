@@ -6,7 +6,8 @@
 #   WINDOWS_HOST=<ssh host> scripts/demo-windows.sh
 #   LIMIT=<seconds> MODEL=<pi model> scripts/demo-windows.sh
 #
-# It builds cf-host.exe and cf4.exe here for 64-bit Windows (with mingw-w64), copies them and
+# It builds cf-host.exe, cf4.exe and the demo's verdict (cf4-demo-verdict.exe, the same rules
+# as on the Mac) here for 64-bit Windows (with mingw-w64), copies them and
 # scripts/demo-windows.ps1 into a folder of its own on that machine
 # (%LOCALAPPDATA%\Temp\cf4-win-demo), and runs the demo there. Both team members are Pi, on
 # the login Pi already has on that machine. The exit code is the demo's verdict.
@@ -18,14 +19,15 @@ LIMIT="${LIMIT:-300}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET=x86_64-pc-windows-gnu
 
-echo "Building cf-host.exe and cf4.exe for Windows..."
+echo "Building cf-host.exe, cf4.exe and cf4-demo-verdict.exe for Windows..."
 (cd "$ROOT" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
     cargo build -q --release --target "$TARGET" -p cf-host -p cf4)
 
 # The folder as that machine names it.
 DIR="$(ssh -o BatchMode=yes "$WINDOWS_HOST" '$d = Join-Path $env:LOCALAPPDATA "Temp\cf4-win-demo"; New-Item -ItemType Directory -Force "$d\bin" | Out-Null; $d.Replace("\", "/")' | tr -d '\r')"
 echo "Copying them to $WINDOWS_HOST:$DIR ..."
-scp -q "$ROOT/target/$TARGET/release/cf-host.exe" "$ROOT/target/$TARGET/release/cf4.exe" "$WINDOWS_HOST:$DIR/bin/"
+scp -q "$ROOT/target/$TARGET/release/cf-host.exe" "$ROOT/target/$TARGET/release/cf4.exe" \
+    "$ROOT/target/$TARGET/release/cf4-demo-verdict.exe" "$WINDOWS_HOST:$DIR/bin/"
 scp -q "$ROOT/scripts/demo-windows.ps1" "$WINDOWS_HOST:$DIR/demo-windows.ps1"
 
 echo "Running the demo there..."

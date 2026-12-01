@@ -211,7 +211,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
   // stopped it, or when its terminal is gone in the middle of its task.
   const startable = !member.running && (member.stopped || inHand);
   return (
-    <tr data-shade={lane.shade} data-role="worker" data-member={member.name}>
+    <tr data-shade={lane.shade} data-role={member.role} data-member={member.name}>
       <th className="row-head" scope="row">
         <div className="row-title">
           <Lamp state={now.lamp} />
@@ -223,7 +223,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
           ) : null}
         </div>
         <span className="row-meta">
-          <span className="meta-role">worker</span> · {memberLine(member)}
+          <span className="meta-role">{member.role}</span> · {memberLine(member)}
         </span>
         {runsNow(member) ? <span className="row-runs">{runsNow(member)}</span> : null}
         <span className="row-status" data-state={now.lamp}>

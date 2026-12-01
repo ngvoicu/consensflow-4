@@ -109,6 +109,8 @@ add_member lead1 lead "$@"
 add_member w1 worker "$@"
 # Away for the whole of the lead's work.
 "$CF4" team stop chief >/dev/null
+# The lead's terminal is started now, for you to brief it there.
+"$CF4" team start lead1 >/dev/null
 
 BRIEF="Please get a file named hello.txt added to this project, holding the single word hi. Put the feature on the board, give the writing of the file to w1, and when w1 reports, read hello.txt yourself and check that it holds exactly the word hi before you accept it. Then finish the feature. The Chief is away and will check your result when it is back."
 
@@ -122,12 +124,19 @@ if [ "$WINDOW" = 1 ]; then
     echo "Then nothing needs a click. When the lead has finished, the Chief is started here and"
     echo "brought the one result. Ask the Chief, in its terminal, what it checked itself, and ask"
     echo "it to send lead1 a defect if you like. Close the window to end the demo."
+    # Each look runs as a program of its own, whose number is kept: closing the window ends
+    # it, and not only the shell that waits for it.
+    judge() {
+        "$VERDICT_BIN" "$@" &
+        echo $! > "$DEMO/judge.pid"
+        wait $!
+    }
     (
-        if "$VERDICT_BIN" --lead-finished lead1 "$PROJECT" "$LIMIT" > "$DEMO/lead.txt" 2>&1; then
+        if judge --lead-finished lead1 "$PROJECT" "$LIMIT" > "$DEMO/lead.txt" 2>&1; then
             sed -n '1p' "$DEMO/lead.txt"
             feature="$(sed -n 's/^FEATURE //p' "$DEMO/lead.txt")"
             "$CF4" team start chief >/dev/null
-            "$VERDICT_BIN" "$PROJECT" "$LIMIT" hello.txt hi "$feature" > "$DEMO/verdict.txt" 2>&1 || true
+            judge "$PROJECT" "$LIMIT" hello.txt hi "$feature" > "$DEMO/verdict.txt" 2>&1 || true
             head -1 "$DEMO/verdict.txt"
         else
             cp "$DEMO/lead.txt" "$DEMO/verdict.txt"
@@ -138,6 +147,12 @@ if [ "$WINDOW" = 1 ]; then
     "$ROOT/apps/desktop/target/debug/cf-desktop"
     if kill -0 "$WATCH" 2>/dev/null; then
         kill "$WATCH" 2>/dev/null || true
+        # Only if that number is still the verdict's: a number is given again once its process is gone.
+        pid="$(cat "$DEMO/judge.pid" 2>/dev/null || true)"
+        case "$(ps -p "${pid:-0}" -o comm= 2>/dev/null)" in
+            *cf4-demo-verdict) kill "$pid" 2>/dev/null || true ;;
+        esac
+        wait "$WATCH" 2>/dev/null || true
         echo "DEMO NOT DONE: the window was closed before the verdict."
         exit 1
     fi

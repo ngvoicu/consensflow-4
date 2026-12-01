@@ -107,6 +107,12 @@ describe("the board", () => {
     expect(text(cell?.querySelector(".stack-count"))).toBe("5");
   });
 
+  it("says of a lead that it is a lead", () => {
+    const page = drawn(<BoardPage bridge={bridge} board={board([chief(), member("lead1", { role: "lead" }), member("w1")])} actions={actions()} />);
+    expect(texts(page, "tr[data-member] .row-meta")).toEqual(["lead · Codex · small", "worker · Codex · small"]);
+    expect(page.querySelector("tr[data-member='lead1']")?.getAttribute("data-role")).toBe("lead");
+  });
+
   it("offers to show a worker's terminal, or to hide the one that is shown", () => {
     const page = drawn(<BoardPage bridge={bridge} board={board([member("w1"), member("w2")])} actions={actions(["w2"])} />);
     expect(page.querySelector("tr[data-member='w1'] .row-tools button")?.getAttribute("aria-label")).toBe("Show @w1's terminal");
@@ -199,6 +205,13 @@ describe("a terminal's card", () => {
     expect(page.querySelector("[role='switch']")).toBeNull();
     expect(page.querySelector(".terminal-head .icon-button")).toBeNull();
     expect(text(page.querySelector(".terminal-meta"))).toBe("Claude Code · opus");
+  });
+
+  it("is a lead's to type in from the start, as the Chief's is: the person briefs a lead there", () => {
+    const page = card(member("lead1", { role: "lead" }));
+    expect(text(page.querySelector(".terminal-name"))).toBe("@lead1");
+    expect(page.querySelector("[role='switch']")).toBeNull();
+    expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("lead");
   });
 
   it("is read only for a worker until the person switches typing on, and can be hidden", () => {

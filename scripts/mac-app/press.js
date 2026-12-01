@@ -24,7 +24,10 @@ function run(argv) {
   walk(wins[0], 0);
   if (argv.length === 0) return found.map(function (f) { return f.name; }).join(" | ");
   var hits = found.filter(function (f) { return f.name === argv[0]; });
-  if (hits.length !== 1) return "buttons named " + argv[0] + ": " + hits.length + " (" + found.map(function (f) { return f.name; }).join(" | ") + ")";
+  // The tree can hand the same button over by two ways: one button is one place and size.
+  var where = function (f) { try { return JSON.stringify([f.el.position(), f.el.size()]); } catch (x) { return "?"; } };
+  var places = hits.map(where).filter(function (p, i, all) { return all.indexOf(p) === i; });
+  if (hits.length === 0 || places.length !== 1 || places[0] === "?") return "buttons named " + argv[0] + ": " + hits.length + " in " + places.length + " places (" + found.map(function (f) { return f.name; }).join(" | ") + ")";
   hits[0].el.actions.byName("AXPress").perform();
   return "pressed " + argv[0];
 }

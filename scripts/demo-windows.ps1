@@ -10,8 +10,10 @@
 # worker writes the file in the project's folder; the Chief checks it itself there, accepts
 # the result, and tells you what was done and what it checked.
 #
-# It passes when T-1 is finished, hello.txt holds exactly "hi", and something from the team
-# waits for you. It fails at once if T-1 was accepted with the file missing or wrong, and
+# The verdict is cf4-demo-verdict.exe, with the same rules as on the Mac: it passes when T-1
+# is finished, hello.txt holds exactly the bytes of the word hi (one line end after it or
+# none), and the Chief wrote to you after it accepted T-1 (an earlier line of the Chief's does
+# not count). It fails at once if T-1 was accepted with the file missing or wrong, and
 # otherwise when the time is up. The exit code says which.
 #
 # Everything happens in a new folder under this script's own folder, named at the end. None
@@ -64,7 +66,6 @@ $hostProcess = Start-Process -FilePath (Join-Path $Bin "cf-host.exe") -ArgumentL
     -RedirectStandardOutput (Join-Path $run "host.out") -RedirectStandardError (Join-Path $run "host.err")
 $seen = @{}
 $verdict = 1
-$reason = ""
 try {
     $up = $false
     foreach ($i in 1..100) { & $cf4 harnesses *> $null; if ($LASTEXITCODE -eq 0) { $up = $true; break }; Start-Sleep -Milliseconds 200 }
@@ -88,33 +89,23 @@ try {
     "The Chief has the feature. Waiting up to $Limit s for T-1 to be accepted and the Chief to tell you..."
 
     $began = Get-Date
-    $finished = $false
-    while ($true) {
+    # The verdict runs beside this loop, which writes down what the run starts meanwhile.
+    $verdictOut = Join-Path $run "verdict.txt"
+    $judge = Start-Process -FilePath (Join-Path $Bin "cf4-demo-verdict.exe") -ArgumentList @("`"$project`"", "$Limit") `
+        -PassThru -NoNewWindow -RedirectStandardOutput $verdictOut -RedirectStandardError (Join-Path $run "verdict.err")
+    $null = $judge.Handle
+    while (-not $judge.HasExited) {
         foreach ($p in Tree-Of $hostProcess.Id) { $seen["$($p.ProcessId)|$($p.CreationDate.Ticks)"] = $p }
-        $now = Board
-        if (-not $finished -and $now -match "(?m)^  T-1  finished  ") {
-            $finished = $true
-            $file = Join-Path $project "hello.txt"
-            if (-not (Test-Path $file)) { $reason = "T-1 was accepted, but there is no hello.txt in the project's folder."; break }
-            $got = [IO.File]::ReadAllText($file)
-            if ($got -ne "hi" -and $got -ne "hi`n" -and $got -ne "hi`r`n") { $reason = "T-1 was accepted, but hello.txt holds `"$got`" and not `"hi`"."; break }
-        }
-        if ($finished -and $now -match "(?m)^For you: ") { $verdict = 0; break }
-        if (((Get-Date) - $began).TotalSeconds -ge $Limit) {
-            if ($finished) { $reason = "after $Limit s, T-1 is finished, but nothing from the team waits for you." }
-            else { $reason = "after $Limit s, T-1 is not finished." }
-            break
-        }
         Start-Sleep -Seconds 1
     }
+    $judge.WaitForExit()
+    $verdict = $judge.ExitCode
     ""
     "After $([int]((Get-Date) - $began).TotalSeconds) s:"
-    if ($verdict -eq 0) { "DEMO PASSED: T-1 is finished, hello.txt holds hi, and the Chief wrote to you." }
-    else { "DEMO FAILED: $reason" }
+    Get-Content $verdictOut
     ""
-    Board
-    "What the Chief wrote to you:"
-    & $cf4 --project $project inbox 2>&1 | Out-String
+    "What was written to you (nothing is marked read):"
+    & $cf4 --project $project messages 2>&1 | Out-String
     "What is in the project's folder now:"
     Get-ChildItem $project | Select-Object Name, Length | Format-Table -AutoSize | Out-String
 }
