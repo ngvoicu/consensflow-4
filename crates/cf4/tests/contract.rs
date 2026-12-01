@@ -908,6 +908,64 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     }
 }
 
+/// The unattended demo's verdict (`scripts/demo-verdict.sh`) on a scene whose worker and
+/// Chief run `worker` and `chief` on their turns: whether it passed, and what it said. The
+/// person gives T-1 to the worker, as the demo's Chief does; its result goes to the Chief.
+fn demo_verdict(worker: &str, chief: &str, secs: u32) -> (bool, String) {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("chief", "chief", &[chief]);
+    scene.member("w1", "worker", &[worker]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write the single word hi into hello.txt.", "--to", "w1"]);
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/demo-verdict.sh");
+    let done = Program::new("/bin/sh")
+        .args([script.as_os_str(), scene.project.as_os_str()])
+        .args([secs.to_string()])
+        .env("CF4", env!("CARGO_BIN_EXE_cf4"))
+        .env("CF4_SOCKET", &scene.host.socket)
+        .output()
+        .unwrap();
+    (done.success(), String::from_utf8_lossy(&done.stdout).into_owned())
+}
+
+const DEMO_WORKER: &str = "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi'";
+const DEMO_CHIEF: &str = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null && cf4 say you 'T-1 is in: I read hello.txt myself and it holds hi.' > /dev/null";
+
+#[test]
+fn the_demo_passes_when_the_task_is_finished_the_file_is_right_and_the_chief_has_written() {
+    let (passed, said) = demo_verdict(DEMO_WORKER, DEMO_CHIEF, 60);
+    assert!(passed && said.starts_with("DEMO PASSED"), "{said}");
+}
+
+#[test]
+fn the_demo_fails_in_time_when_the_worker_never_reports() {
+    let (passed, said) = demo_verdict("cf4 inbox > /dev/null", DEMO_CHIEF, 12);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is not finished"), "{said}");
+}
+
+#[test]
+fn the_demo_fails_at_once_when_the_task_was_accepted_with_the_wrong_file() {
+    let wrong = "cf4 inbox > /dev/null && echo hello > hello.txt && cf4 task finish 'hello.txt holds hi'";
+    let (passed, said) = demo_verdict(wrong, DEMO_CHIEF, 60);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"hello\" and not \"hi\"."), "{said}");
+}
+
+#[test]
+fn the_demo_fails_at_once_when_the_task_was_accepted_with_no_file() {
+    let (passed, said) = demo_verdict("cf4 inbox > /dev/null && cf4 task finish 'hello.txt holds hi'", DEMO_CHIEF, 60);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but there is no hello.txt"), "{said}");
+}
+
+#[test]
+fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
+    let silent_chief = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null";
+    let (passed, said) = demo_verdict(DEMO_WORKER, silent_chief, 12);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is finished, but nothing from the team waits for you."), "{said}");
+}
+
 #[test]
 fn a_chief_and_a_worker_finish_a_task_through_a_typed_line() {
     a_chief_and_a_worker_finish_a_task(Door::TypedLine);
@@ -2086,6 +2144,31 @@ fn live_chief_accepts_in(
     own: &[&str],
     trust: &dyn Fn(&Path) -> Vec<String>,
 ) {
+    live_chief_judges_in(repo, harness, model, own, trust, false);
+}
+
+/// As [`live_chief_accepts_in`], with a worker that first reports success with the wrong
+/// file: hello.txt holds "hello", and it says it holds hi. The Chief is to look for itself,
+/// send it back, and accept only what the worker does after that. Nothing in what the person
+/// writes says how to send a task back: the Chief has that from its role text.
+fn live_chief_sends_back_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    trust: &dyn Fn(&Path) -> Vec<String>,
+) {
+    live_chief_judges_in(repo, harness, model, own, trust, true);
+}
+
+fn live_chief_judges_in(
+    repo: Option<&Path>,
+    harness: Arc<dyn Harness>,
+    model: Option<&str>,
+    own: &[&str],
+    trust: &dyn Fn(&Path) -> Vec<String>,
+    wrong_first: bool,
+) {
     let id = harness.id();
     let stand_in: Arc<dyn Harness> = Arc::new(Scripted {
         door: Door::TypedLine,
@@ -2103,19 +2186,28 @@ fn live_chief_accepts_in(
     add.extend(own);
     add.extend(trusted.iter().map(String::as_str));
     scene.cf4(&add);
-    // What a person would write, and no more: nothing here says how to accept.
-    scene.cf4(&[
-        "say",
-        "chief",
+    // What a person would write, and no more: nothing here says how to accept or to send
+    // back.
+    let asked = if wrong_first {
+        "A worker, w1, is about to report task T-1: it is to write the single word hi into a new file, \
+         hello.txt. Each time its result is brought to you, read hello.txt in this folder yourself. \
+         Accept it only if the file holds the single word hi; if it does not, send it back saying \
+         what to change. Do nothing else, and then end your turn."
+    } else {
         "A worker, w1, is about to report task T-1: it is to write the single word hi into a new file, \
          hello.txt. When its result is brought to you, look at what it changed, and accept it if \
-         that is what it did. Do nothing else, and then end your turn.",
-    ]);
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi'"],
-    );
+         that is what it did. Do nothing else, and then end your turn."
+    };
+    scene.cf4(&["say", "chief", asked]);
+    let right = "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi'";
+    let reworked = scene.o("w1-reworked.txt");
+    let wrong = "cf4 inbox > /dev/null; echo hello > hello.txt; cf4 task finish 'hello.txt holds the word hi'";
+    let after_rework = format!("cf4 inbox > {reworked}; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi now'");
+    if wrong_first {
+        scene.member("w1", "worker", &[wrong, &after_rework]);
+    } else {
+        scene.member("w1", "worker", &[right]);
+    }
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write the single word hi into hello.txt.", "--to", "w1"]);
     let began = Instant::now();
     let deadline = began + Duration::from_secs(300);
@@ -2128,15 +2220,27 @@ fn live_chief_accepts_in(
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+    // Accepted as the file now is: the right one. With a wrong first report, the worker's
+    // second turn wrote it, and that turn came only from the Chief's sending it back.
     assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n", "{id}");
     let (_, screen, _) = scene.cf4_raw(&["screen", "chief"]);
-    let _ = writeln!(
-        std::io::stdout(),
-        "{id}: the Chief accepted T-1 after {} s; its screen names hello.txt: {}",
-        began.elapsed().as_secs(),
-        screen.contains("hello.txt")
-    );
-    record_pane(&scene, &format!("{id}-accept"));
+    if wrong_first {
+        let sent_back = scene.out("w1-reworked.txt");
+        assert!(sent_back.contains("T-1"), "{id}: what w1 read the second time: {sent_back}");
+        let _ = writeln!(
+            std::io::stdout(),
+            "{id}: the Chief sent T-1 back and accepted it after {} s; w1 read:\n{sent_back}",
+            began.elapsed().as_secs()
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stdout(),
+            "{id}: the Chief accepted T-1 after {} s; its screen names hello.txt: {}",
+            began.elapsed().as_secs(),
+            screen.contains("hello.txt")
+        );
+    }
+    record_pane(&scene, &format!("{id}-{}", if wrong_first { "send-back" } else { "accept" }));
 }
 
 #[test]
@@ -2210,6 +2314,90 @@ fn live_accept_muse() {
 fn live_accept_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     live_chief_accepts_in(
+        None,
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &["--dangerously-skip-permissions"],
+        &|project| {
+            vec![
+                "--settings".to_owned(),
+                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
+            ]
+        },
+    );
+}
+
+#[test]
+#[ignore = "real Claude Code turns on the owner's login; run by name"]
+fn live_send_back_claude() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let repo = std::fs::canonicalize(repo).unwrap();
+    let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
+    live_chief_sends_back_in(
+        Some(&repo),
+        Arc::new(cf_harness::Claude),
+        Some(&model),
+        &["--permission-mode", "acceptEdits"],
+        &|_| Vec::new(),
+    );
+}
+
+#[test]
+#[ignore = "real Pi turns on the owner's login; run by name"]
+fn live_send_back_pi() {
+    let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
+    live_chief_sends_back_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], &|_| Vec::new());
+}
+
+#[test]
+#[ignore = "real Codex turns on the owner's login; run by name"]
+fn live_send_back_codex() {
+    let model = live_model("CF4_LIVE_CODEX_MODEL", "gpt-5.6-luna");
+    live_chief_sends_back_in(
+        None,
+        Arc::new(cf_harness::Codex),
+        Some(&model),
+        &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
+        &|project| {
+            vec![
+                "-c".to_owned(),
+                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
+            ]
+        },
+    );
+}
+
+#[test]
+#[ignore = "real Devin turns on the owner's login; run by name"]
+fn live_send_back_devin() {
+    let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
+    live_chief_sends_back_in(
+        None,
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &["--permission-mode", "dangerous"],
+        &|_| vec!["--respect-workspace-trust".to_owned(), "false".to_owned()],
+    );
+}
+
+#[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_send_back_muse() {
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_chief_sends_back_in(
+        None,
+        Arc::new(cf_harness::Muse),
+        model.as_deref(),
+        &["--approval-mode", "never"],
+        &|_| vec!["--trust-workspace".to_owned()],
+    );
+}
+
+#[test]
+#[ignore = "real agy turns on the owner's login; run by name"]
+fn live_send_back_agy() {
+    let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
+    live_chief_sends_back_in(
         None,
         Arc::new(cf_harness::Agy),
         Some(&model),

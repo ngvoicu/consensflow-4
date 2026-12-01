@@ -5,6 +5,12 @@
 #   scripts/demo-unattended.sh codex          claude | codex | pi | devin | muse | agy
 #   MODEL=<model> scripts/demo-unattended.sh codex
 #   WINDOW=0 scripts/demo-unattended.sh codex     no window: it prints the board and ends
+#   LIMIT=<seconds> scripts/demo-unattended.sh codex   how long it may take (600 by default)
+#
+# It fails, with the reason, when T-1 is not finished in time, when it was accepted with
+# hello.txt missing or not holding the single word hi, or when the Chief has not written to
+# you once it is finished (scripts/demo-verdict.sh). Without a window it then exits 1; with
+# one, it says so here at once and exits 1 when the window is closed.
 #
 # You give the feature to the Chief. The Chief writes a task and gives it to the worker; the
 # worker makes the change in the project's folder; the Chief checks it itself there, accepts
@@ -98,19 +104,12 @@ esac
 "$CF4" team add chief --role chief --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null
 "$CF4" say chief "This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1; say in the task that the file is to be written directly, with no shell command and no git command. When w1 reports, check it yourself: read hello.txt in this folder, and confirm it holds exactly the word hi. If it is right, accept the result with cf4 task accept T-1. If it is not, send it back with what to change. When it is accepted, tell me with cf4 say you: what was done, and what you checked yourself." >/dev/null
 
+LIMIT="${LIMIT:-600}"
 if [ "$WINDOW" != 1 ]; then
-    # No window: the board is printed as it stands, until the task is finished and the
-    # Chief has told you, or ten minutes have gone.
-    echo "No window. Waiting for the task to be accepted and the Chief to tell you..."
-    tries=0
-    while [ "$tries" -lt 300 ]; do
-        board="$("$CF4" board 2>/dev/null || true)"
-        if printf '%s' "$board" | grep -q "T-1  finished" && printf '%s' "$board" | grep -q "For you:"; then
-            break
-        fi
-        tries=$((tries + 1))
-        sleep 2
-    done
+    # No window: the verdict is waited for, and the board is printed as it stands.
+    echo "No window. Waiting up to $LIMIT s for the task to be accepted and the Chief to tell you..."
+    verdict=0
+    CF4="$CF4" "$ROOT/scripts/demo-verdict.sh" "$PROJECT" "$LIMIT" || verdict=1
     echo
     "$CF4" board
     echo
@@ -119,8 +118,13 @@ if [ "$WINDOW" != 1 ]; then
     echo
     echo "What is in the project's folder now:"
     ls "$PROJECT"
-    exit 0
+    exit "$verdict"
 fi
+
+# With the window: the verdict is said here as soon as it is known; the window stays open.
+CF4="$CF4" "$ROOT/scripts/demo-verdict.sh" "$PROJECT" "$LIMIT" > "$DEMO/verdict.txt" 2>&1 &
+VERDICT=$!
+(while kill -0 "$VERDICT" 2>/dev/null; do sleep 1; done; head -1 "$DEMO/verdict.txt") &
 
 echo
 echo "The window is opening. Nothing needs a click. In it:"
@@ -130,3 +134,10 @@ echo "  - when the Chief has told you (For you, at the top), type to it in its t
 echo "    the right: ask what landed, and what it checked itself"
 echo "Close the window to end the demo."
 "$ROOT/apps/desktop/target/debug/cf-desktop"
+if kill -0 "$VERDICT" 2>/dev/null; then
+    kill "$VERDICT" 2>/dev/null || true
+    echo "DEMO NOT DONE: the window was closed before the verdict."
+    exit 1
+fi
+cat "$DEMO/verdict.txt"
+head -1 "$DEMO/verdict.txt" | grep -q '^DEMO PASSED' || exit 1
