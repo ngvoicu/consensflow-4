@@ -1174,25 +1174,27 @@ impl Board {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
             };
-            // The same task, from the same giver, by the same role and tier, while the first is
-            // still open: whichever member has it now, or none yet.
+            // The same task, from the same giver, asked of the same role and tier, while the first
+            // is still open: whichever member has it now, or none yet, and wherever the tier asked
+            // went then or would go now. Two tiers asked on purpose are two tasks, though both
+            // fall back to the same members.
             let same = self.ledger.tasks(project.id)?.into_iter().find(|task| {
                 task.title == title.trim()
                     && task.brief == brief.trim()
                     && task.given_by == giver
-                    && task.route.is_some_and(|was| (was.role, was.tier) == (route.role, route.tier))
+                    && task.route.is_some_and(|was| was.role == role && was.asked.unwrap_or(was.tier) == asked)
                     && !matches!(task.state, TaskState::Backlog | TaskState::Finished | TaskState::Checked)
             });
-            if let Some(same) = same {
+            if let Some((same, was)) = same.and_then(|same| same.route.map(|was| (same, was))) {
                 let state = match (same.state, same.assignee) {
-                    (TaskState::Lined, None) => format!("it waits in line for the {}", Self::route_words(&route)),
+                    (TaskState::Lined, None) => format!("it waits in line for the {}", Self::route_words(&was)),
                     (_, Some(holder)) => format!("{} has it", self.party_name(Party::Member(holder))?),
                     (_, None) => "it is given".to_owned(),
                 };
                 return refused(format!(
                     "{} is this task, from you, with this title and brief, for the {} ({state}). Nothing new was made",
                     task_label(same.id),
-                    Self::route_words(&route)
+                    Self::route_words(&was)
                 ));
             }
             let task = self.task_new(caller, project, title, brief)?;
@@ -2688,6 +2690,38 @@ mod tests {
         board.member_add_tiered(&Caller::Person, &project, "w-light", MemberRole::Worker, Some(Tier::Light), "pi", None, &[], "p-wl").unwrap();
         board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Light).unwrap();
         assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn a_retry_after_a_member_of_the_tier_asked_joins_is_the_same_task() {
+        // Critical was asked; nobody held it, so it went to the complex reviewer.
+        let (board, project, lead) = tiered(&[("r-complex", MemberRole::Reviewer, Tier::Complex, "pi")]);
+        let first = board.task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical).unwrap();
+        assert_eq!(first.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Complex, asked: Some(Tier::Critical) }));
+        // A critical reviewer joins; the same call made again (its answer lost) is that task.
+        board
+            .member_add_tiered(&Caller::Person, &project, "r-critical", MemberRole::Reviewer, Some(Tier::Critical), "pi", None, &[], "p-rc")
+            .unwrap();
+        let again = board.task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical).unwrap_err();
+        assert!(again.to_string().contains("T-2 is this task, from you, with this title and brief") && again.to_string().contains("Nothing new was made"), "{again}");
+        assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 2, "the feature and the one review");
+    }
+
+    #[test]
+    fn two_tiers_asked_on_purpose_that_fall_back_to_the_same_worker_are_two_tasks() {
+        // Only a standard worker: critical and light both go to the standard tier.
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let critical = board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap();
+        let light = board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap();
+        assert_ne!(critical.id, light.id);
+        assert_eq!(critical.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Critical))));
+        assert_eq!(light.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Light))));
+        // w1 holds the first; the second waits in the standard workers' line.
+        assert_eq!(holder(&board, &critical).as_deref(), Some("w1"));
+        assert_eq!((light.state, light.assignee), (TaskState::Lined, None));
+        // Each, asked again, is itself.
+        assert!(board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap_err().to_string().contains(&format!("{} is this task", task_label(light.id))));
+        assert!(board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap_err().to_string().contains(&format!("{} is this task", task_label(critical.id))));
     }
 
     #[test]
