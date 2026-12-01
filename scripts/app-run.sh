@@ -263,7 +263,8 @@ case "$HARNESS" in
   # Each told to trust the project's folder for this launch only, as scripts/demo-lead.sh does.
   devin) ARGS=$(printf '%s\n%s' "--respect-workspace-trust" "false") ;;
   muse) ARGS="--trust-workspace" ;;
-  agy) ARGS=$(printf '%s\n%s' "--settings" "{\"trustedWorkspaces\":[\"$PROJECT\"]}") ;;
+  # agy trusts a folder by its real path (/tmp is /private/tmp on a Mac), as the board names it.
+  agy) ARGS=$(printf '%s\n%s' "--settings" "{\"trustedWorkspaces\":[\"$(cd "$PROJECT" && pwd -P)\"]}") ;;
   *) ARGS=${HARNESS_ARGS:-} ;;
 esac
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
