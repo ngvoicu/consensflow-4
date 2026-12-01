@@ -6978,6 +6978,58 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
     assert!(cf4(&["board"]).contains("lead1  lead  scripted"));
 }
 
+/// A project with two leads and no Chief, across a host that was killed: opened again it is
+/// paused, with lead1's feature and its worker's task as they were; what you wrote while it was
+/// paused waits; one Resume brings back both leads (lead2 holds nothing, and is there for you to
+/// brief), lead1 in its own conversation, and the worker in the middle of its task, which goes
+/// on; lead1 finishes, and its one result comes to you.
+#[test]
+fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_killed() {
+    let mut scene = Scene::apart();
+    let (after, lead2_read) = (scene.o("lead1-after.txt"), scene.o("lead2-read.txt"));
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            "cf4 inbox > /dev/null && cf4 feature open 'One' --brief 'one.txt holding one' > /dev/null && cf4 task new 'Write one' --brief 'Write one into one.txt.' --to w1 > /dev/null",
+            &format!("cf4 inbox > {after}"),
+            "cf4 inbox > /dev/null && grep -qx one one.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'one.txt holds one' > /dev/null",
+        ],
+    );
+    scene.member("lead2", "lead", &[&format!("cf4 inbox > {lead2_read}")]);
+    scene.member(
+        "w1",
+        "worker",
+        &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; echo one > one.txt; cf4 task finish 'wrote one'"],
+    );
+    scene.cf4(&["say", "lead1", "Get one.txt holding one added."]);
+    scene.wait_task("T-2", TaskState::Working);
+
+    scene.kill_host();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    let board = scene.cf4(&["board"]);
+    assert!(board.contains("Paused"), "{board}");
+    assert_eq!((scene.task_state("T-1"), scene.task_state("T-2")), (Some(TaskState::Working), Some(TaskState::Working)));
+    // Written while paused: it waits, and nobody is started for it.
+    scene.cf4(&["say", "lead1", "Are you there?"]);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!member_shown(&scene, "lead1").running);
+
+    let resumed = scene.cf4(&["project", "resume"]);
+    assert!(resumed.contains("lead1") && resumed.contains("lead2") && resumed.contains("w1"), "{resumed}");
+    wait(20, "lead1 to read what waited", || scene.out("lead1-after.txt").contains("Are you there?"));
+    // In its own conversation: started on a name, and taken up on that same name.
+    let started = std::fs::read_to_string(scene.root.join("lead1.steps.conversations")).unwrap();
+    let lines: Vec<&str> = started.lines().collect();
+    assert_eq!(lines.len(), 2, "{started}");
+    assert_eq!(lines[1].strip_prefix("taken up "), lines[0].strip_prefix("new "), "{started}");
+    // lead2, holding nothing, is up for you to brief.
+    assert!(member_shown(&scene, "lead2").running);
+    // The worker goes on, and lead1's feature comes to you once.
+    wait(30, "lead1's finish", || scene.cf4(&["board"]).contains("T-1  finished by lead1"));
+    assert_eq!(scene.cf4(&["messages"]).matches("result from lead1 · T-1").count(), 1);
+}
+
 /// A lead's own hands is the project's, kept across a host that was killed.
 #[test]
 fn own_hands_is_kept_across_a_host_that_was_killed() {

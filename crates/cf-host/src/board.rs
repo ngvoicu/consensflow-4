@@ -810,8 +810,8 @@ impl BoardRuntime {
                 Board::may_resume_or_close(caller, "resume a project")?;
                 self.set_paused(project.id, false);
                 // The person's Start for each member that has somewhere to work and that they
-                // did not stop: the Chief, and a worker that holds a task, each in the
-                // project's folder. The Chief first.
+                // did not stop: the Chief and the leads, and a worker that holds a task, each in
+                // the project's folder. The Chief first.
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());

@@ -248,8 +248,8 @@ pub enum BoardCall {
     ProjectList,
     /// A project with its staff, all of it or nothing: the folder is added as a project and
     /// each member is added to it, and then its Chief's terminal is started. The person's alone.
-    /// Brings a paused project back: its Chief, and each worker that holds unfinished
-    /// work, each in its own conversation. A member the person stopped stays stopped. The
+    /// Brings a paused project back: its Chief and its leads, and each worker that holds
+    /// unfinished work, each in its own conversation. A member the person stopped stays stopped. The
     /// person's alone.
     ProjectResume,
     /// Ends every terminal of the project, and pauses it. No member is marked as stopped: one
