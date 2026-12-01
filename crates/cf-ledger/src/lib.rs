@@ -13,7 +13,7 @@ use thiserror::Error;
 /// The store's layout as this code reads and writes it. One layout, made whole when the
 /// store is new: no store of ConsensFlow 4 was kept before this one, so there is nothing to
 /// bring up, and a store of an earlier layout of this alpha is refused (it is a scratch one).
-const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_VERSION: i64 = 20;
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -27,7 +27,8 @@ CREATE TABLE projects (
     description   TEXT
 );
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
--- One the person stopped stays stopped when the host is started again.
+-- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
+-- or a lead's 'do with your own hands', set by the person.
 CREATE TABLE members (
     id            INTEGER PRIMARY KEY,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -39,6 +40,7 @@ CREATE TABLE members (
     pass          TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
     stopped       INTEGER NOT NULL DEFAULT 0,
+    own_hands     INTEGER NOT NULL DEFAULT 0,
     UNIQUE (project_id, name)
 );
 -- A task. told: whoever decides on it was told, in this round, that its worker is not
@@ -210,6 +212,8 @@ pub struct Member {
     pub pass: String,
     /// The person stopped it: its terminal is not started until they start it again.
     pub stopped: bool,
+    /// A Chief's or a lead's "do with your own hands".
+    pub own_hands: bool,
 }
 
 /// A member as it is first written down.
@@ -415,7 +419,7 @@ fn list_text(items: &[String]) -> String {
 }
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
-const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
+const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by";
@@ -441,6 +445,7 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
     let (id, project_id, name) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let (harness, model, pass) = (row.get(4)?, row.get(5)?, row.get(7)?);
     let stopped: i64 = row.get(8)?;
+    let own_hands: i64 = row.get(9)?;
     Ok((|| {
         Ok(Member {
             id,
@@ -452,6 +457,7 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
             args: list(&args)?,
             pass,
             stopped: stopped != 0,
+            own_hands: own_hands != 0,
         })
     })())
 }
@@ -686,6 +692,12 @@ impl Ledger {
 
     // Members
 
+    /// Writes down a Chief's or a lead's "do with your own hands".
+    pub fn member_set_own_hands(&self, id: i64, on: bool) -> Result<(), LedgerError> {
+        self.conn()?.execute("UPDATE members SET own_hands = ?2 WHERE id = ?1", params![id, i64::from(on)])?;
+        Ok(())
+    }
+
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
@@ -712,6 +724,7 @@ impl Ledger {
             args: member.args.to_vec(),
             pass: member.pass.to_owned(),
             stopped: false,
+            own_hands: false,
         })
     }
 

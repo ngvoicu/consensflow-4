@@ -7,7 +7,11 @@ import type { NotStarted } from "./NotStarted";
 import type { ProjectView } from "./ProjectView";
 import type { TaskView } from "./TaskView";
 
-export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, } | { "reply": "projectResumed", project: ProjectView, started: Array<string>, not_started: Array<NotStarted>, } | { "reply": "projectClosed", project: ProjectView, ended: Array<string>, all_ended: boolean, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "member", member: MemberView, } | { "reply": "memberStopped", member: MemberView, 
+export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
+/**
+ * Each lead whose terminal could not be started with the project, and why.
+ */
+not_started: Array<NotStarted>, } | { "reply": "memberHands", member: MemberView, } | { "reply": "projectResumed", project: ProjectView, started: Array<string>, not_started: Array<NotStarted>, } | { "reply": "projectClosed", project: ProjectView, ended: Array<string>, all_ended: boolean, } | { "reply": "harnesses", harnesses: Array<HarnessView>, } | { "reply": "member", member: MemberView, } | { "reply": "memberStopped", member: MemberView, 
 /**
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.

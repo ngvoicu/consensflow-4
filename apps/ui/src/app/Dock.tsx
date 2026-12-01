@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
+import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
 import { DockStrip } from "./dockStrip";
@@ -15,9 +16,10 @@ function giveKeyboard(card: HTMLElement): void {
 }
 
 /**
- * The terminals: the Chief's card first, then each worker's terminal the person asked to
- * see, in the order they asked. A terminal shown opens at the right end of the row, comes
- * into view and takes the keyboard; nothing already there changes size or place.
+ * The terminals: the Chief's card first, then each lead's (the person briefs them there), then
+ * each worker's terminal the person asked to see, in the order they asked. A terminal shown
+ * opens at the right end of the row, comes into view and takes the keyboard; nothing already
+ * there changes size or place.
  */
 export function Dock({
   bridge,
@@ -44,14 +46,15 @@ export function Dock({
 }) {
   const project = board.project.slug;
   const chief = board.members.find((member) => member.role === "chief");
-  const members = shown.map((name) => board.members.find((member) => member.name === name && member.role !== "chief")).filter((member): member is MemberView => member !== undefined);
-  const cards = chief ? [chief, ...members] : members;
+  const leads = board.members.filter((member) => member.role === "lead");
+  const members = shown.map((name) => board.members.find((member) => member.name === name && member.role === "worker")).filter((member): member is MemberView => member !== undefined);
+  const cards = [...(chief ? [chief] : []), ...leads, ...members];
   const stage = useRef<HTMLElement>(null);
   const map = useRef<HTMLElement>(null);
   const strip = useRef<DockStrip | null>(null);
   // The terminal lit is the one typed into: the one last shown, until the keyboard goes into
   // another's.
-  const [lit, setLit] = useState<string | null>(chief?.name ?? null);
+  const [lit, setLit] = useState<string | null>(chief?.name ?? leads[0]?.name ?? null);
 
   useEffect(() => {
     if (!stage.current) {
@@ -124,7 +127,7 @@ export function Dock({
             onChanged={onChanged}
           />
         ))}
-        {cards.length === 0 ? <p className="stage-empty">This project has no Chief of Staff yet. Add one in Project settings.</p> : null}
+        {cards.length === 0 ? <p className="stage-empty">This project has nobody to brief yet: no Chief and no lead. Add one in Project settings.</p> : null}
       </section>
     </aside>
   );
@@ -155,6 +158,18 @@ export function TerminalCard({
   onChanged: () => void;
 }) {
   const isChief = member.role === "chief";
+  const coordinates = member.role !== "worker";
+  const [handsProblem, setHandsProblem] = useState<string | null>(null);
+  // Its own hands, turned by the person: it is told, once.
+  const turnHands = async () => {
+    setHandsProblem(null);
+    const answer = await ask(bridge, project, { call: "memberHands", name: member.name, own_hands: !member.ownHands });
+    if (answer.ok) {
+      onChanged();
+    } else {
+      setHandsProblem(answer.why);
+    }
+  };
   // A worker's terminal is looked at, not typed into, until the person opens it for typing:
   // to answer a question it shows, or to press a key where a line would not start. The
   // board's own messages do not come through here: the host writes them into the terminal.
@@ -186,6 +201,18 @@ export function TerminalCard({
             <span className="terminal-chip" data-tone="unread" title="Messages it has not read">
               {member.unread} unread
             </span>
+          ) : null}
+          {coordinates ? (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={member.ownHands}
+              className="quiet-button hands-switch"
+              title="On: it does the work itself. Off: it gives the work to workers, as tasks. It is told when you change it."
+              onClick={() => void turnHands()}
+            >
+              {member.ownHands ? "Own hands: on" : "Own hands: off"}
+            </button>
           ) : null}
           {talkedTo ? null : (
             <button
@@ -224,7 +251,7 @@ export function TerminalCard({
               </button>
             )
           ) : null}
-          {isChief ? null : <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide ${title}'s terminal`} onClick={onHide} />}
+          {coordinates ? null : <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide ${title}'s terminal`} onClick={onHide} />}
         </span>
         <div className="terminal-about">
           <span className="terminal-status" data-state={now.lamp}>
@@ -234,6 +261,7 @@ export function TerminalCard({
           {runsNow(member) ? <span className="terminal-meta">{memberLine(member)}</span> : null}
           {member.held && member.running ? <span className="terminal-note">Held: {member.held}</span> : null}
           {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
+          {handsProblem ? <span className="terminal-note" data-tone="bad">{handsProblem}</span> : null}
           {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>
       </header>

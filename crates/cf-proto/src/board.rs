@@ -107,6 +107,10 @@ pub struct MemberSpec {
     pub model: Option<String>,
     /// The person's own arguments for the harness, each as one argument.
     pub args: Vec<String>,
+    /// For a Chief or a lead: it does the work itself, and gives tasks to workers only when
+    /// the person asks. Off unless the person turns it on.
+    #[serde(default)]
+    pub own_hands: bool,
 }
 
 /// A harness this host can run a member on.
@@ -126,6 +130,9 @@ pub struct HarnessView {
 pub struct MemberView {
     pub name: String,
     pub role: MemberRole,
+    /// A Chief's or a lead's "do with your own hands": on, it does the work itself.
+    #[serde(default)]
+    pub own_hands: bool,
     pub harness: String,
     pub model: Option<String>,
     /// The person's own launch arguments for this member, passed to the harness as they are.
@@ -291,6 +298,12 @@ pub enum BoardCall {
     MemberStart {
         name: String,
     },
+    /// Turns a Chief's or a lead's "do with your own hands" on or off. It is told so, once,
+    /// when it changes. The person's alone.
+    MemberHands {
+        name: String,
+        own_hands: bool,
+    },
     Show,
     Say {
         to: String,
@@ -385,6 +398,13 @@ pub enum BoardReply {
     ProjectStarted {
         project: ProjectView,
         chief_failed: Option<String>,
+        /// Each lead whose terminal could not be started with the project, and why.
+        #[serde(default)]
+        not_started: Vec<NotStarted>,
+    },
+    /// A Chief's or a lead's "do with your own hands" as it is now.
+    MemberHands {
+        member: MemberView,
     },
     /// A project was resumed: the members whose terminals are up for it, and those that
     /// could not be started, each with why.

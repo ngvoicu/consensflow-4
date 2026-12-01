@@ -20,15 +20,17 @@ describe("a harness's arguments in a dialog", () => {
 });
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false };
 
   it("is shown with what it runs on, and no model as an empty field", () => {
-    expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever" });
+    expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever", ownHands: false });
   });
 
   it("is sent with an empty model as none", () => {
-    expect(specOf({ name: " w2 ", harness: "pi", model: "  ", args: "--x\n" }, "worker")).toEqual({ name: "w2", role: "worker", harness: "pi", model: null, args: ["--x"] });
-    expect(specOf({ name: "chief", harness: "claude", model: " opus ", args: "" }, "chief")).toEqual({ name: "chief", role: "chief", harness: "claude", model: "opus", args: [] });
+    expect(specOf({ name: " w2 ", harness: "pi", model: "  ", args: "--x\n", ownHands: true }, "worker")).toEqual({ name: "w2", role: "worker", harness: "pi", model: null, args: ["--x"], ownHands: false });
+    expect(specOf({ name: "chief", harness: "claude", model: " opus ", args: "", ownHands: false }, "chief")).toEqual({ name: "chief", role: "chief", harness: "claude", model: "opus", args: [], ownHands: false });
+    // Own hands is a Chief's or a lead's: a worker's is never sent as on.
+    expect(specOf({ name: "lead1", harness: "pi", model: "", args: "", ownHands: true }, "lead").ownHands).toBe(true);
   });
 });
 

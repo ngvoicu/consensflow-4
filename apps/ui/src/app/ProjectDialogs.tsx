@@ -7,7 +7,7 @@ import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Dialog } from "./parts";
-import { argsFromLines, DESCRIPTION_MOST, draftOf, NAME_MOST, nameFromFolder, type MemberDraft, specOf } from "./projectForms";
+import { argsFromLines, DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, specOf } from "./projectForms";
 import { harnessName } from "./words";
 
 /** The harnesses this host runs, asked for as a dialog opens. */
@@ -196,9 +196,33 @@ export function MemberFields({ draft, harnesses, onChange, about }: { draft: Mem
   );
 }
 
-const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", args: "" });
+const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", args: "", ownHands: false });
 
-/** A new project: its folder, its name, its Chief and its workers, started together. */
+/** A Chief's or a lead's "do with your own hands", as a form asks for it. */
+export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onChange: (draft: MemberDraft) => void; about: string }) {
+  return (
+    <label className="own-hands">
+      <input type="checkbox" aria-label={`Do with its own hands: ${about}`} checked={draft.ownHands} onChange={(event) => onChange({ ...draft, ownHands: event.target.checked })} />
+      Do with its own hands
+      <span className="dialog-help">On: it does the work itself. Off: it gives the work to workers, as tasks. You can change it at any time on its terminal; it is told.</span>
+    </label>
+  );
+}
+
+/** The next free name of the form `<prefix><n>`. */
+const nextName = (prefix: string, taken: string[]) => {
+  let n = 1;
+  while (taken.includes(`${prefix}${n}`)) {
+    n += 1;
+  }
+  return `${prefix}${n}`;
+};
+
+/**
+ * A new project: its folder, its name, who the person briefs (a Chief, one to three leads,
+ * or both) and its workers, started together. The Chief's and the leads' terminals are
+ * started with it, for the person to brief them there.
+ */
 export function NewProjectDialog({
   bridge,
   chooseFolder,
@@ -214,10 +238,14 @@ export function NewProjectDialog({
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
+  const [hasChief, setHasChief] = useState(true);
   const [chief, setChief] = useState<MemberDraft>(emptyDraft("chief"));
+  const [leads, setLeads] = useState<MemberDraft[]>([]);
   const [workers, setWorkers] = useState<MemberDraft[]>([]);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
+  // Somebody to brief: a Chief, or a lead.
+  const nobody = !hasChief && leads.length === 0;
 
   const start = async () => {
     setBusy(true);
@@ -226,7 +254,7 @@ export function NewProjectDialog({
       call: "projectStart",
       dir: dir.trim(),
       name: name.trim() === "" ? null : name.trim(),
-      members: [specOf(chief, "chief"), ...workers.map((worker) => specOf(worker, "worker"))],
+      members: [...(hasChief ? [specOf(chief, "chief")] : []), ...leads.map((lead) => specOf(lead, "lead")), ...workers.map((worker) => specOf(worker, "worker"))],
     });
     setBusy(false);
     if (!answer.ok) {
@@ -234,8 +262,9 @@ export function NewProjectDialog({
       return;
     }
     if (answer.reply.reply === "projectStarted") {
-      const { project, chief_failed } = answer.reply;
-      onStarted(project, chief_failed === null ? `${project.name} is started.` : `${project.name} is added, and its Chief could not be started: ${chief_failed}`);
+      const { project, chief_failed, not_started } = answer.reply;
+      const failed = [...(chief_failed === null ? [] : [`its Chief: ${chief_failed}`]), ...not_started.map((one) => `${one.member}: ${one.why}`)];
+      onStarted(project, failed.length === 0 ? `${project.name} is started.` : `${project.name} is added, and could not be started: ${failed.join("; ")}`);
     }
     onClose();
   };
@@ -278,12 +307,51 @@ export function NewProjectDialog({
         </label>
         <fieldset className="chief-pick">
           <legend>The Chief</legend>
-          <p className="dialog-help">The Chief is the one you talk to. It works in the project's own folder, writes the tasks and gives them to the workers. Its terminal is started with the project.</p>
-          <MemberFields draft={chief} harnesses={harnesses} onChange={setChief} about="the Chief" />
+          <label className="own-hands">
+            <input type="checkbox" aria-label="This project has a Chief" checked={hasChief} onChange={(event) => setHasChief(event.target.checked)} />
+            This project has a Chief
+          </label>
+          <p className="dialog-help">The Chief runs the whole project: you talk to it, it gives work to workers and to leads, and it checks what the leads finish. Its terminal is started with the project.</p>
+          {hasChief ? (
+            <>
+              <MemberFields draft={chief} harnesses={harnesses} onChange={setChief} about="the Chief" />
+              <OwnHands draft={chief} onChange={setChief} about="the Chief" />
+            </>
+          ) : null}
+        </fieldset>
+        <fieldset className="project-section">
+          <legend>Leads</legend>
+          <p className="dialog-help">
+            A lead owns its features, from your brief to its finish. You brief it in its terminal, started with the project. With no Chief, what each lead finishes comes to you. Up to {LEADS_MOST} leads, sharing the workers.
+          </p>
+          {leads.map((lead, at) => (
+            <fieldset key={at} className="staff-add">
+              <legend>Lead {at + 1}</legend>
+              <label>
+                Name
+                <input aria-label={`Name of lead ${at + 1}`} value={lead.name} onChange={(event) => setLeads((was) => was.map((one, i) => (i === at ? { ...one, name: event.target.value } : one)))} required autoComplete="off" spellCheck={false} />
+              </label>
+              <MemberFields draft={lead} harnesses={harnesses} onChange={(now) => setLeads((was) => was.map((one, i) => (i === at ? now : one)))} about={`lead ${at + 1}`} />
+              <OwnHands draft={lead} onChange={(now) => setLeads((was) => was.map((one, i) => (i === at ? now : one)))} about={`lead ${at + 1}`} />
+              <button type="button" className="quiet-button" onClick={() => setLeads((was) => was.filter((_, i) => i !== at))}>
+                Take out
+              </button>
+            </fieldset>
+          ))}
+          <div>
+            <button
+              type="button"
+              className="quiet-button"
+              disabled={leads.length >= LEADS_MOST}
+              onClick={() => setLeads((was) => [...was, emptyDraft(nextName("lead", was.map((one) => one.name)))])}
+            >
+              Add a lead
+            </button>
+          </div>
         </fieldset>
         <fieldset className="project-section">
           <legend>Workers</legend>
-          <p className="dialog-help">A worker does one task at a time, in that task's own copy of the project. More can be added later, in Project settings.</p>
+          <p className="dialog-help">A worker does one task at a time, in the project's own folder, given by the Chief or by a lead. More can be added later, in Project settings.</p>
           {workers.map((worker, at) => (
             <fieldset key={at} className="staff-add">
               <legend>Worker {at + 1}</legend>
@@ -298,7 +366,7 @@ export function NewProjectDialog({
             </fieldset>
           ))}
           <div>
-            <button type="button" className="quiet-button" onClick={() => setWorkers((was) => [...was, emptyDraft(`w${was.length + 1}`)])}>
+            <button type="button" className="quiet-button" onClick={() => setWorkers((was) => [...was, emptyDraft(nextName("w", was.map((one) => one.name)))])}>
               Add a worker
             </button>
           </div>
@@ -313,11 +381,16 @@ export function NewProjectDialog({
             {refusal}
           </p>
         ) : null}
+        {nobody ? (
+          <p className="dialog-note" role="status">
+            Add a Chief or a lead: someone for you to brief.
+          </p>
+        ) : null}
         <div className="dialog-actions">
           <button type="button" className="quiet-button" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="primary-button" disabled={busy}>
+          <button type="submit" className="primary-button" disabled={busy || nobody}>
             Start project
           </button>
         </div>
@@ -330,8 +403,10 @@ export function NewProjectDialog({
 export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { bridge: Bridge; board: BoardView; onChanged: () => void; onClose: () => void }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const project = board.project;
-  const members = [...board.members.filter((member) => member.role === "chief"), ...board.members.filter((member) => member.role !== "chief")];
+  const order = (member: MemberView) => (member.role === "chief" ? 0 : member.role === "lead" ? 1 : 2);
+  const members = [...board.members].sort((a, b) => order(a) - order(b));
   const hasChief = members.some((member) => member.role === "chief");
+  const leadCount = members.filter((member) => member.role === "lead").length;
   // The member whose form is open, or "new" for the one being added.
   const [open, setOpen] = useState<{ member: string | null; draft: MemberDraft; role: MemberRole } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -350,11 +425,22 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
       open.member === null
         ? await ask(bridge, project.slug, { call: "memberAdd", name: spec.name, role: spec.role, harness: spec.harness, model: spec.model, args: spec.args })
         : await ask(bridge, project.slug, { call: "memberChange", name: open.member, harness: spec.harness, model: spec.model, args: spec.args });
-    setBusy(false);
     if (!answer.ok) {
+      setBusy(false);
       setRefusal(answer.why);
       return;
     }
+    // A Chief's or a lead's own hands, where it is not what it was: told to it, once.
+    const was = board.members.find((member) => member.name === (open.member ?? spec.name))?.ownHands ?? false;
+    if (open.role !== "worker" && spec.ownHands !== was) {
+      const hands = await ask(bridge, project.slug, { call: "memberHands", name: spec.name, own_hands: spec.ownHands });
+      if (!hands.ok) {
+        setBusy(false);
+        setRefusal(hands.why);
+        return;
+      }
+    }
+    setBusy(false);
     if (answer.reply.reply === "memberChanged") {
       const now = answer.reply.member;
       setSaid(`${now.name} runs on ${harnessName(now.harness)} from its next start.${now.running ? " The terminal it has now goes on as it was started: Stop it and Start it to change it now." : ""}`);
@@ -403,7 +489,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 void save();
               }}
             >
-              <span className="staff-add-title">{open.member === null ? (open.role === "chief" ? "Add the Chief" : "Add a worker") : `Change ${open.member}`}</span>
+              <span className="staff-add-title">{open.member === null ? (open.role === "chief" ? "Add the Chief" : open.role === "lead" ? "Add a lead" : "Add a worker") : `Change ${open.member}`}</span>
               {open.member === null ? (
                 <label>
                   Name
@@ -411,6 +497,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 </label>
               ) : null}
               <MemberFields draft={open.draft} harnesses={harnesses} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />
+              {open.role === "worker" ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
               <button type="submit" className="primary-button" disabled={busy}>
                 {open.member === null ? "Add" : "Save"}
               </button>
@@ -420,9 +507,14 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
             </form>
           ) : (
             <div className="staff-tools">
-              <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft(`w${members.filter((member) => member.role !== "chief").length + 1}`), role: "worker" })}>
+              <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft(nextName("w", members.map((member) => member.name))), role: "worker" })}>
                 Add a worker
               </button>
+              {leadCount < LEADS_MOST ? (
+                <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft(nextName("lead", members.map((member) => member.name))), role: "lead" })}>
+                  Add a lead
+                </button>
+              ) : null}
               {hasChief ? null : (
                 <button type="button" className="quiet-button" onClick={() => setOpen({ member: null, draft: emptyDraft("chief"), role: "chief" })}>
                   Add the Chief
@@ -462,7 +554,10 @@ function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void
     <tr>
       <td>
         <span className="member-name">{member.role === "chief" ? "Chief of Staff" : `@${member.name}`}</span>
-        <span className="member-meta">{member.role === "chief" ? ` ${member.name}` : ` ${member.role}`}</span>
+        <span className="member-meta">
+          {member.role === "chief" ? ` ${member.name}` : ` ${member.role}`}
+          {member.ownHands ? " · own hands" : ""}
+        </span>
       </td>
       <td className="member-meta">
         {harnessName(member.harness)}

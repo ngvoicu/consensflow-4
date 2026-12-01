@@ -642,24 +642,35 @@ impl BoardRuntime {
                     self.board
                         .project_start(&caller, &dir, name.as_deref(), &members, &passes)?;
                 self.touched_in_the_list(&project);
-                // Its Chief's terminal is started now: nothing has been written to it yet,
-                // and a terminal is otherwise started only for something to read.
+                // Its Chief's and its leads' terminals are started now, for the person to
+                // brief them there: nothing has been written to them yet, and a terminal is
+                // otherwise started only for something to read.
                 let mut chief_failed = None;
-                if let Some(chief) = added.iter().find(|member| member.role == MemberRole::Chief) {
-                    self.start_pane(chief);
-                    chief_failed = self
+                let mut not_started = Vec::new();
+                for coordinator in added.iter().filter(|member| member.role.coordinates()) {
+                    self.start_pane(coordinator);
+                    let failed = self
                         .slots()
-                        .get(&chief.id)
+                        .get(&coordinator.id)
                         .filter(|slot| slot.live.is_none())
                         .map(|slot| {
                             slot.start_error
                                 .clone()
                                 .unwrap_or_else(|| "its terminal did not come up".to_owned())
                         });
+                    match (coordinator.role, failed) {
+                        (MemberRole::Chief, failed) => chief_failed = failed,
+                        (_, Some(why)) => not_started.push(cf_proto::board::NotStarted {
+                            member: coordinator.name.clone(),
+                            why,
+                        }),
+                        (_, None) => {}
+                    }
                 }
                 Ok(BoardReply::ProjectStarted {
                     project: self.project_shown(&project, &caller),
                     chief_failed,
+                    not_started,
                 })
             }
             BoardCall::ProjectList => Ok(BoardReply::Projects {
@@ -916,6 +927,14 @@ impl BoardRuntime {
                     failed,
                 })
             }
+            BoardCall::MemberHands { name, own_hands } => {
+                let member = board.member_hands(caller, project, &name, own_hands)?;
+                self.touched(project);
+                self.wake.notify_one();
+                Ok(BoardReply::MemberHands {
+                    member: self.member_view(&member, true)?,
+                })
+            }
             BoardCall::Show => Ok(BoardReply::Board {
                 board: self.view(project, caller)?,
             }),
@@ -1027,7 +1046,7 @@ impl BoardRuntime {
                             live.telling.read();
                             (!live.briefed).then(|| {
                                 live.briefed = true;
-                                text::role_brief(member.role).to_owned()
+                                text::role_brief(member.role, member.own_hands)
                             })
                         }),
                     Caller::Person => None,
@@ -1703,10 +1722,14 @@ impl BoardRuntime {
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
         let path = cf_base::paths::with_first(cf4_dir, self.cfg.env.os("PATH"));
         let role = member.role.word();
+        // Whether it does the work with its own hands, as it was at this start: told to the
+        // board's tools too, which hand the role's text to a harness that reads it there.
+        let own_hands = if member.own_hands { "1" } else { "0" };
         let agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
             ("CF4_MEMBER".to_owned(), member.pass.clone()),
             ("CF4_ROLE".to_owned(), role.to_owned()),
+            ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
         ];
         let mcp = McpServer {
@@ -1717,8 +1740,10 @@ impl BoardRuntime {
                 ("CF4_SOCKET".to_owned(), socket),
                 ("CF4_MEMBER".to_owned(), member.pass.clone()),
                 ("CF4_ROLE".to_owned(), role.to_owned()),
+                ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
             ],
         };
+        let brief = text::role_brief(member.role, member.own_hands);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
@@ -1755,7 +1780,7 @@ impl BoardRuntime {
             cf4: &self.cfg.cf4,
             agent_env: &agent_env,
             mcp: Some(&mcp),
-            role_brief: text::role_brief(member.role),
+            role_brief: &brief,
         });
         let program = find_program(&self.cfg.env, &spec.program)
             .ok_or_else(|| format!("{} is not installed", spec.program))?;
@@ -2268,6 +2293,7 @@ impl BoardRuntime {
         Ok(MemberView {
             name: member.name.clone(),
             role: member.role,
+            own_hands: member.own_hands,
             harness: member.harness.clone(),
             model: member.model.clone(),
             args: member.args.clone(),

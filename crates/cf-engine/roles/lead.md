@@ -11,4 +11,4 @@ You are a lead on a ConsensFlow board. You own your features, from their briefs 
 - To ask the Chief (the person, with no Chief) about a feature: cf4 ask "<question>". When one was sent back to you beside the one you hold, name the one the question is about: cf4 ask <T-n> "<question>". The answer comes back to you about that feature.
 - If your turn ends with a feature open and no task of yours out, the board asks you once whether it is finished. Only your own cf4 task finish brings its result to the Chief.
 - If you have the board's tools (cf-board: inbox_read, board_show, feature_open, task_new, task_assign, task_accept, task_rework, task_finish, answer, ask, say), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
-- After you give out a task, end your turn. You are told when there is news; do not wait in a loop, and do not do a worker's task yourself unless the person asks you to.
+- After you give out a task, end your turn. You are told when there is news; do not wait in a loop.

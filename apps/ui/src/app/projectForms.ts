@@ -44,15 +44,27 @@ export interface MemberDraft {
   model: string;
   /** Arguments, one on each line. */
   args: string;
+  /** A Chief's or a lead's "do with your own hands". */
+  ownHands: boolean;
 }
 
 export function draftOf(member: MemberView): MemberDraft {
-  return { name: member.name, harness: member.harness, model: member.model ?? "", args: linesFromArgs(member.args) };
+  return { name: member.name, harness: member.harness, model: member.model ?? "", args: linesFromArgs(member.args), ownHands: member.ownHands };
 }
 
 export function specOf(draft: MemberDraft, role: MemberSpec["role"]): MemberSpec {
-  return { name: draft.name.trim(), role, harness: draft.harness, model: draft.model.trim() === "" ? null : draft.model.trim(), args: argsFromLines(draft.args) };
+  return {
+    name: draft.name.trim(),
+    role,
+    harness: draft.harness,
+    model: draft.model.trim() === "" ? null : draft.model.trim(),
+    args: argsFromLines(draft.args),
+    ownHands: role !== "worker" && draft.ownHands,
+  };
 }
+
+/** The most leads a project has; the board refuses more. */
+export const LEADS_MOST = 3;
 
 /** Whether the menu key was pressed: the context-menu key, or Shift+F10 where there is none. */
 export function isMenuKey(event: { key: string; shiftKey: boolean }): boolean {

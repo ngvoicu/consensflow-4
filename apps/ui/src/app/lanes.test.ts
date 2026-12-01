@@ -16,7 +16,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, note: null,
+  stopped: false, startedOn: null, note: null, ownHands: false,
 });
 
 const task = (n: number, state: TaskState, assignee: string | null): TaskView => ({

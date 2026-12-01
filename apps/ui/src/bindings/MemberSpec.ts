@@ -8,4 +8,9 @@ export type MemberSpec = { name: string, role: MemberRole, harness: string, mode
 /**
  * The person's own arguments for the harness, each as one argument.
  */
-args: Array<string>, };
+args: Array<string>, 
+/**
+ * For a Chief or a lead: it does the work itself, and gives tasks to workers only when
+ * the person asks. Off unless the person turns it on.
+ */
+ownHands: boolean, };

@@ -161,7 +161,7 @@ function Kanban({ bridge, board, actions }: { bridge: Bridge; board: BoardView; 
               <div className="group-line">
                 <button type="button" className="fold-group" aria-expanded={!folded} onClick={fold}>
                   <Icon paths={ICONS.fold} />
-                  <span className="group-name">Workers</span>
+                  <span className="group-name">{lanes.workers.some((lane) => lane.member.role === "lead") ? "Leads and workers" : "Workers"}</span>
                   <span className="group-count">
                     {lanes.workers.length} {lanes.workers.length === 1 ? "team member" : "team members"}
                   </span>

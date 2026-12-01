@@ -272,6 +272,7 @@ mod tests {
 
     fn member(name: &str, role: MemberRole) -> MemberView {
         MemberView {
+            own_hands: false,
             name: name.to_owned(),
             role,
             harness: "scripted".to_owned(),

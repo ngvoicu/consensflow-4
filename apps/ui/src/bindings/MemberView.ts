@@ -2,7 +2,11 @@
 import type { MemberRole } from "./MemberRole";
 import type { Osc7501Record } from "./Osc7501Record";
 
-export type MemberView = { name: string, role: MemberRole, harness: string, model: string | null, 
+export type MemberView = { name: string, role: MemberRole, 
+/**
+ * A Chief's or a lead's "do with your own hands": on, it does the work itself.
+ */
+ownHands: boolean, harness: string, model: string | null, 
 /**
  * The person's own launch arguments for this member, passed to the harness as they are.
  */

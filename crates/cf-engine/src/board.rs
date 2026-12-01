@@ -44,6 +44,9 @@ impl BoardError {
     }
 }
 
+/// The most leads a project has.
+const MOST_LEADS: usize = 3;
+
 /// Who is making a call: the person at the command line or the window, or a member's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
@@ -347,6 +350,12 @@ impl Board {
         if passes.len() != members.len() {
             return refused("a project is started with one pass for each of its team members");
         }
+        // Somebody leads it: a Chief, or one to three leads, or both.
+        if !members.iter().any(|member| member.role.coordinates()) {
+            return refused(
+                "a project needs a Chief or a lead to brief: add one, or more leads (up to three)",
+            );
+        }
         self.ledger.atomic(|| {
             if let Some(there) = self
                 .ledger
@@ -362,7 +371,7 @@ impl Board {
             let project = self.project_add(caller, dir, name)?;
             let mut added = Vec::with_capacity(members.len());
             for (member, pass) in members.iter().zip(passes) {
-                added.push(self.member_add(
+                let mut new = self.member_add(
                     caller,
                     &project,
                     &member.name,
@@ -371,7 +380,12 @@ impl Board {
                     member.model.as_deref(),
                     &member.args,
                     pass,
-                )?);
+                )?;
+                if member.own_hands && member.role.coordinates() {
+                    self.ledger.member_set_own_hands(new.id, true)?;
+                    new.own_hands = true;
+                }
+                added.push(new);
             }
             Ok((project, added))
         })
@@ -480,6 +494,15 @@ impl Board {
         if role == MemberRole::Chief && self.ledger.chief(project.id)?.is_some() {
             return refused("this project already has a Chief");
         }
+        let leads = self
+            .ledger
+            .members(project.id)?
+            .iter()
+            .filter(|member| member.role == MemberRole::Lead)
+            .count();
+        if role == MemberRole::Lead && leads >= MOST_LEADS {
+            return refused(format!("a project has at most three leads; this one has {leads}"));
+        }
         let member = NewMember {
             project_id: project.id,
             name,
@@ -490,6 +513,48 @@ impl Board {
             pass,
         };
         Ok(self.ledger.member_add(&member, self.now())?)
+    }
+
+    /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the
+    /// member is told so, once, in a note it reads with its next read; the same again writes
+    /// nothing. The person's alone.
+    pub fn member_hands(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        on: bool,
+    ) -> Result<Member, BoardError> {
+        Self::person_only(caller, "turn a team member's own hands on or off")?;
+        self.ledger.atomic(|| {
+            let mut member = self
+                .ledger
+                .member_by_name(project.id, name)?
+                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+            if !member.role.coordinates() {
+                return refused(format!(
+                    "{name} is a worker: it does the tasks it is given. Own hands is a Chief's or a lead's"
+                ));
+            }
+            if member.own_hands == on {
+                return Ok(member);
+            }
+            self.ledger.member_set_own_hands(member.id, on)?;
+            member.own_hands = on;
+            self.ledger.message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to: Party::Member(member.id),
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Note,
+                    body: &text::own_hands_note(on),
+                    reply_to: None,
+                },
+                self.now(),
+            )?;
+            Ok(member)
+        })
     }
 
     // Messages
@@ -1982,6 +2047,75 @@ mod tests {
     }
 
     #[test]
+    fn own_hands_is_a_coordinators_set_by_the_person_alone_and_told_once_for_each_change() {
+        let l = leads(true);
+        let you = Caller::Person;
+        let lead = member_of(&l.lead).id;
+        assert!(!member_of(&l.lead).own_hands, "off unless the person turns it on");
+        let on = l.board.member_hands(&you, &l.project, "lead1", true).unwrap();
+        assert!(on.own_hands);
+        let told = l.unread_for(&l.lead);
+        assert_eq!(told.len(), 1);
+        assert_eq!((told[0].from, told[0].kind), (Party::Board, MessageKind::Note));
+        assert!(told[0].body.contains("own hands\" on: from now on, do the work yourself"), "{}", told[0].body);
+        // The same again writes nothing.
+        l.board.member_hands(&you, &l.project, "lead1", true).unwrap();
+        assert_eq!(l.unread_for(&l.lead).len(), 1);
+        let off = l.board.member_hands(&you, &l.project, "lead1", false).unwrap();
+        assert!(!off.own_hands);
+        assert_eq!(l.unread_for(&l.lead).len(), 2);
+        assert!(l.board.ledger().member(lead).unwrap().is_some_and(|m| !m.own_hands));
+        // The Chief has one too; a worker does the tasks it is given; nobody but the person sets it.
+        assert!(l.board.member_hands(&you, &l.project, "chief", true).unwrap().own_hands);
+        assert!(matches!(l.board.member_hands(&you, &l.project, "w1", true), Err(BoardError::Refused(_))));
+        assert!(matches!(l.board.member_hands(l.chief(), &l.project, "lead1", true), Err(BoardError::NotAllowed(_))));
+        // What it is told at launch says which, and only that.
+        let (with, without) = (text::role_brief(MemberRole::Lead, true), text::role_brief(MemberRole::Lead, false));
+        assert!(with.contains("own hands is on") && !with.contains("own hands is off"), "{with}");
+        assert!(without.contains("own hands is off") && !without.contains("own hands is on"), "{without}");
+        assert!(!text::role_brief(MemberRole::Worker, false).contains("own hands"));
+    }
+
+    #[test]
+    fn a_project_starts_with_a_chief_or_one_to_three_leads() {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let member = |name: &str, role: MemberRole| MemberSpec {
+            name: name.to_owned(),
+            role,
+            harness: "pi".to_owned(),
+            model: None,
+            args: Vec::new(),
+            own_hands: false,
+        };
+        let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
+        let Err(BoardError::Refused(why)) = board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1)) else {
+            panic!("a project with nobody to lead it")
+        };
+        assert!(why.contains("a Chief or a lead"), "{why}");
+        let four: Vec<MemberSpec> = (1..=4).map(|n| member(&format!("lead{n}"), MemberRole::Lead)).collect();
+        assert!(matches!(board.project_start(&you, "/work/a", None, &four, &passes(4)), Err(BoardError::Refused(_))));
+        assert!(board.ledger().projects().unwrap().is_empty());
+
+        // One lead and no Chief, with its own hands on.
+        let mut lead = member("lead1", MemberRole::Lead);
+        lead.own_hands = true;
+        let (project, members) = board
+            .project_start(&you, "/work/a", None, &[lead, member("w1", MemberRole::Worker)], &passes(2))
+            .unwrap();
+        assert!(members[0].own_hands && !members[1].own_hands);
+        assert!(board.ledger().chief(project.id).unwrap().is_none());
+        // Three leads at most, added later too.
+        for name in ["lead2", "lead3"] {
+            board.member_add(&you, &project, name, MemberRole::Lead, "pi", None, &[], &format!("p-{name}")).unwrap();
+        }
+        let Err(BoardError::Refused(why)) = board.member_add(&you, &project, "lead4", MemberRole::Lead, "pi", None, &[], "p-4") else {
+            panic!("a fourth lead")
+        };
+        assert!(why.contains("three leads"), "{why}");
+    }
+
+    #[test]
     fn a_leads_explicit_finish_frees_it_and_brings_the_chief_one_result_and_nothing_else() {
         let l = leads(true);
         let a = l.feature_built_by("A", &l.w1);
@@ -2351,6 +2485,7 @@ mod tests {
             harness: "pi".to_owned(),
             model: None,
             args: Vec::new(),
+            own_hands: false,
         };
         let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
 

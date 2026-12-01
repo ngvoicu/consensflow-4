@@ -116,9 +116,10 @@ pub fn board(view: &BoardView) -> String {
                 format!("{next}, from its next start; its terminal runs {started_on}")
             }
         };
+        let hands = if member.own_hands { " (own hands)" } else { "" };
         let _ = write!(
             out,
-            "  {}  {}  {}  {}{}",
+            "  {}  {}{hands}  {}  {}{}",
             member.name,
             role,
             runs_on,
@@ -234,14 +235,26 @@ pub fn reply(reply: &BoardReply) -> String {
         },
         BoardReply::ProjectStarted {
             project,
-            chief_failed: None,
-        } => format!("Project {} ({}) is started at {}\n", project.name, project.slug, project.dir),
-        BoardReply::ProjectStarted {
-            project,
-            chief_failed: Some(why),
-        } => format!(
-            "Project {} ({}) is added at {}, and its Chief could not be started: {why}\n",
-            project.name, project.slug, project.dir
+            chief_failed,
+            not_started,
+        } => {
+            let mut out = match chief_failed {
+                None => format!("Project {} ({}) is started at {}\n", project.name, project.slug, project.dir),
+                Some(why) => format!(
+                    "Project {} ({}) is added at {}, and its Chief could not be started: {why}\n",
+                    project.name, project.slug, project.dir
+                ),
+            };
+            for member in not_started {
+                let _ = writeln!(out, "{} could not be started: {}", member.member, member.why);
+            }
+            out
+        }
+        BoardReply::MemberHands { member } => format!(
+            "{}'s own hands is {}: {}. It is told so when it changes.\n",
+            member.name,
+            if member.own_hands { "on" } else { "off" },
+            if member.own_hands { "it does the work itself" } else { "it has workers do the work" }
         ),
         BoardReply::ProjectResumed {
             project,
@@ -494,6 +507,7 @@ mod tests {
     #[test]
     fn what_became_of_a_stop_a_start_and_a_copy_is_said_as_it_was() {
         let member = |running: bool| MemberView {
+            own_hands: false,
             stopped: false,
             note: None,
             started_on: None,
@@ -529,6 +543,7 @@ mod tests {
     #[test]
     fn the_board_shows_each_members_status_what_it_holds_and_why_it_is_held() {
         let member = |name: &str, role, held: Option<&str>| MemberView {
+            own_hands: false,
             stopped: false,
             note: None,
             started_on: None,

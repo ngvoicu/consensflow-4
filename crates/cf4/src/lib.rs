@@ -266,10 +266,15 @@ pub fn run(
                 Some("lead") => cf_proto::MemberRole::Lead,
                 _ => cf_proto::MemberRole::Worker,
             };
+            // The role's text, with "do with your own hands" as it was when the terminal
+            // was started.
+            let brief = env
+                .text("CF4_BRIEF")
+                .map(|_| cf_engine::text::role_brief(role, env.text("CF4_OWN_HANDS") == Some("1")));
             let served = mcp::Served {
                 role,
                 session_key: env.text("CF4_SESSION_META"),
-                brief: env.text("CF4_BRIEF").map(|_| cf_engine::text::role_brief(role)),
+                brief: brief.as_deref(),
             };
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;

@@ -982,6 +982,11 @@ details.drawer-section > summary:focus-visible { outline: 2px solid var(--accent
 .terminal-tools > :is(.quiet-button, .danger-button) { padding: 2px 9px; font: 12px var(--ui); }
 /* The switch that lets a worker's terminal take the person's keys: lit while it does. */
 .terminal-tools > .typing-switch[aria-checked="true"] { background: var(--amber); border-color: var(--amber); color: var(--ink); font-weight: 650; }
+/* A Chief's or a lead's "do with your own hands": on, it does the work itself. */
+.terminal-tools > .hands-switch[aria-checked="true"] { background: var(--violet); border-color: var(--violet); color: var(--ink); font-weight: 650; }
+/* The same, asked for in a form, with what it means under it. */
+.own-hands { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: center; }
+.own-hands > .dialog-help { grid-column: 2; margin: 0; }
 .terminal-about { flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 2px 10px; min-width: 0; padding-left: 18px; }
 .terminal-about:empty { display: none; }
 .terminal-status { font-weight: 600; color: var(--muted); }

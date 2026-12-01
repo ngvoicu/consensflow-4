@@ -1445,6 +1445,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     let steps = scene.root.join("fresh.steps");
     std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
     let member = |name: &str, role: cf_proto::MemberRole, harness: &str| cf_proto::board::MemberSpec {
+        own_hands: false,
         name: name.to_owned(),
         role,
         harness: harness.to_owned(),
@@ -1479,7 +1480,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     // All of it: the project, its members, and its Chief's terminal up with nothing sent to it.
     let started = start(vec![member("chief", Chief, "scripted"), member("w1", Worker, "scripted")], &folder);
     let HostResponse::Board { reply } = started else { panic!("{started:?}") };
-    let BoardReply::ProjectStarted { project, chief_failed } = *reply else { panic!("{reply:?}") };
+    let BoardReply::ProjectStarted { project, chief_failed, .. } = *reply else { panic!("{reply:?}") };
     assert_eq!((project.slug.as_str(), project.name.as_str()), ("fresh-start", "Fresh start"));
     assert_eq!(chief_failed, None);
     let board = || {
@@ -1503,7 +1504,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     assert!(!board().members.iter().any(|member| member.name == "w1" && member.running));
 
     // The same folder is not started a second time.
-    let again = start(vec![member("w2", Worker, "scripted")], &folder);
+    let again = start(vec![member("lead9", cf_proto::MemberRole::Lead, "scripted")], &folder);
     let HostResponse::Error { message, .. } = again else { panic!("{again:?}") };
     assert!(message.contains("is a project already: Fresh start"), "{message}");
     assert_eq!(board().members.len(), 2);
@@ -3702,6 +3703,7 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                 dir: dir.to_owned(),
                 name: None,
                 members: vec![cf_proto::board::MemberSpec {
+                    own_hands: false,
                     name: "chief".to_owned(),
                     role: cf_proto::MemberRole::Chief,
                     harness: "scripted".to_owned(),
@@ -3765,6 +3767,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
             dir: folder.to_string_lossy().into_owned(),
             name: None,
             members: vec![cf_proto::board::MemberSpec {
+                own_hands: false,
                 name: "chief".to_owned(),
                 role: cf_proto::MemberRole::Chief,
                 harness: "scripted".to_owned(),
@@ -6890,6 +6893,9 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     assert!(scene.out("accept.txt").contains("cf4 task check T-1"), "{}", scene.out("accept.txt"));
     scene.cf4(&["say", "lead1", "Open the next one."]);
     scene.wait_task("T-2", TaskState::Working);
+    // Its task read by w1 before anything is sent back, so that what is seen after is what
+    // the send-back left.
+    scene.wait_task("T-3", TaskState::Working);
     scene.cf4(&["say", "chief", "Send T-1 back."]);
     scene.wait_task("T-1", TaskState::Reopened);
     let said = scene.out("rework.txt");
@@ -6897,6 +6903,90 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     // The next stays in the lead's hand, and its task out with w1.
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
     assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
+}
+
+/// The person's own flow, as the window's new-project form makes it: a plain folder, one lead
+/// and no Chief, with its own hands on. The lead's terminal is started with the project; it is
+/// told at its start that it does the work itself; briefed, it does the work itself (no worker
+/// task), and its one result comes to the person. Turned off, it is told so, once.
+#[test]
+fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_result() {
+    // Briefed with its first read, so that what it was told is in what it read.
+    let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
+    let folder = scene.root.join("fresh");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("README.md"), "fresh\n").unwrap();
+    let (first, told) = (scene.o("first-read.txt"), scene.o("told.txt"));
+    let lead_steps = scene.root.join("lead1.steps");
+    std::fs::write(
+        &lead_steps,
+        format!(
+            "cf4 inbox > {first} && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote it and read it myself' > /dev/null\ncf4 inbox > {told}\n"
+        ),
+    )
+    .unwrap();
+    let worker_steps = scene.root.join("w1.steps");
+    std::fs::write(&worker_steps, "cf4 inbox > /dev/null\n").unwrap();
+    let spec = |name: &str, role, steps: &Path, own_hands| cf_proto::board::MemberSpec {
+        name: name.to_owned(),
+        role,
+        harness: "scripted".to_owned(),
+        model: None,
+        args: vec![steps.to_string_lossy().into_owned()],
+        own_hands,
+    };
+    let started = asked(
+        &scene,
+        cf_proto::BoardCall::ProjectStart {
+            dir: folder.to_string_lossy().into_owned(),
+            name: Some("Solo".to_owned()),
+            members: vec![spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, true), spec("w1", cf_proto::MemberRole::Worker, &worker_steps, false)],
+        },
+    );
+    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let BoardReply::ProjectStarted { chief_failed, not_started, .. } = *reply else { panic!("{reply:?}") };
+    assert_eq!((chief_failed, not_started), (None, Vec::new()));
+    let cf4 = |args: &[&str]| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", "solo"])
+            .args(args)
+            .cwd(&scene.root)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        assert!(done.success(), "{args:?}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    // The lead's terminal is up with the project, before anything is written to it.
+    wait(10, "the lead's terminal", || {
+        cf4(&["board"]).lines().any(|line| line.starts_with("  lead1  lead (own hands)  scripted  idle"))
+    });
+    cf4(&["say", "lead1", "Get hello.txt holding hi added."]);
+    wait(20, "the lead's finish", || cf4(&["board"]).contains("T-1  finished by lead1"));
+    let read = scene.out("first-read.txt");
+    assert!(read.contains("Do with your own hands is on") && !read.contains("own hands is off"), "{read}");
+    // It did the work itself: no task was given to a worker.
+    assert!(!cf4(&["board"]).contains("T-2"), "{}", cf4(&["board"]));
+    // Its one result came to the person.
+    let yours = cf4(&["messages"]);
+    assert_eq!(yours.matches("result from lead1 · T-1").count(), 1, "{yours}");
+    // Turned off: told once.
+    assert!(cf4(&["team", "hands", "lead1", "off"]).contains("lead1's own hands is off"));
+    cf4(&["team", "hands", "lead1", "off"]);
+    wait(20, "the lead to be told", || scene.out("told.txt").contains("turned \"do with your own hands\" off"));
+    assert_eq!(scene.out("told.txt").matches("own hands").count(), 1, "{}", scene.out("told.txt"));
+    assert!(cf4(&["board"]).contains("lead1  lead  scripted"));
+}
+
+/// A lead's own hands is the project's, kept across a host that was killed.
+#[test]
+fn own_hands_is_kept_across_a_host_that_was_killed() {
+    let mut scene = Scene::apart();
+    scene.member("lead1", "lead", &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["team", "hands", "lead1", "on"]);
+    scene.kill_host();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    assert!(scene.cf4(&["board"]).contains("lead1  lead (own hands)"), "{}", scene.cf4(&["board"]));
 }
 
 /// Through the host: a lead holding B, with A sent back to it, asks about A by naming it. The

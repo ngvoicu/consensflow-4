@@ -58,6 +58,8 @@ You only, from a terminal of your own
                                       what it runs on from its next start, said whole
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
   cf4 team start <name>               let it be started again, and start it now if it has work
+  cf4 team hands <name> on|off        a Chief's or a lead's \"do with your own hands\": on, it does
+                                      the work itself; off, it has workers do it. It is told
 
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
@@ -545,6 +547,18 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
             })
         }
+        ["team", "hands"] => {
+            no_more(&all, 4, &written)?;
+            let own_hands = match one(&all, 3, "on or off")? {
+                "on" => true,
+                "off" => false,
+                other => return Err(format!("own hands is on or off, not {other}")),
+            };
+            Command::Call(BoardCall::MemberHands {
+                name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
+                own_hands,
+            })
+        }
         ["task", "new"] => {
             let brief = line.option("--brief").unwrap_or_default();
             let assignee = line.option("--to");
@@ -963,6 +977,9 @@ mod tests {
             BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "read hello.txt: 2 bytes".to_owned() }
         );
         assert!(parsed(&["task", "check", "T-1"]).is_err());
+        assert_eq!(call(&["team", "hands", "lead1", "on"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: true });
+        assert_eq!(call(&["team", "hands", "lead1", "off"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: false });
+        assert!(parsed(&["team", "hands", "lead1", "maybe"]).is_err());
     }
 
     #[test]

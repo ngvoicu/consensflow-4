@@ -11,11 +11,54 @@ pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 /// started: one file for each role, in `roles/`, as ConsensFlow 3 keeps them, and the rule
 /// for the one folder everybody works in after it. Each adapter adds it to the harness's
 /// own instructions the way that harness allows.
-pub fn role_brief(role: MemberRole) -> &'static str {
-    match role {
-        MemberRole::Chief => concat!(include_str!("../roles/chief.md"), include_str!("../roles/one-folder.md")),
-        MemberRole::Lead => concat!(include_str!("../roles/lead.md"), include_str!("../roles/one-folder.md")),
-        MemberRole::Worker => concat!(include_str!("../roles/worker.md"), include_str!("../roles/one-folder.md")),
+///
+/// A Chief's and a lead's say whether it does the work with its own hands (`own_hands`) or
+/// has it done by workers; a worker's says nothing of it.
+pub fn role_brief(role: MemberRole, own_hands: bool) -> String {
+    let (text, folder) = (
+        match role {
+            MemberRole::Chief => include_str!("../roles/chief.md"),
+            MemberRole::Lead => include_str!("../roles/lead.md"),
+            MemberRole::Worker => include_str!("../roles/worker.md"),
+        },
+        include_str!("../roles/one-folder.md"),
+    );
+    if role.coordinates() {
+        format!("{text}- {}\n{folder}", own_hands_brief(role, own_hands))
+    } else {
+        format!("{text}{folder}")
+    }
+}
+
+/// What a Chief or a lead is told of "do with your own hands" at its start.
+fn own_hands_brief(role: MemberRole, on: bool) -> String {
+    let finish = if role == MemberRole::Lead {
+        " You still put each feature on the board and finish it there: cf4 feature open, then cf4 task finish."
+    } else {
+        ""
+    };
+    if on {
+        format!(
+            "Do with your own hands is on: do the work yourself, in this folder. Give a task to \
+             a worker only when the person asks you to.{finish}"
+        )
+    } else {
+        "Do with your own hands is off: have the work done by workers, as tasks. Do not do a \
+         worker's task yourself unless the person asks you to."
+            .to_owned()
+    }
+}
+
+/// Written to a Chief or a lead when the person turns its "do with your own hands" on or off.
+pub fn own_hands_note(on: bool) -> String {
+    if on {
+        "The person turned \"do with your own hands\" on: from now on, do the work yourself, \
+         in this folder. Give a task to a worker only when the person asks you to."
+            .to_owned()
+    } else {
+        "The person turned \"do with your own hands\" off: from now on, have the work done by \
+         workers, as tasks. Do not do a worker's task yourself unless the person asks you to."
+            .to_owned()
     }
 }
 

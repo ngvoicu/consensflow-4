@@ -13,7 +13,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, note: null,
+  stopped: false, startedOn: null, note: null, ownHands: false,
   ...over,
 });
 

@@ -16,7 +16,9 @@ use crate::osc7501::Osc7501Record;
 // person can be listed without being read.
 // 6: a lead's feature is finished by its lead, checked by the Chief, or reopened; a task
 // carries its check; every message of a project can be listed.
-pub const PROTOCOL_VERSION: u32 = 6;
+// 7: a Chief's or a lead's "do with your own hands"; a project's leads are started with it,
+// and those that could not be are said.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

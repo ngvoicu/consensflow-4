@@ -16,7 +16,7 @@ import { type BoardActions, BoardPage } from "./Board";
 import { Messages, StackDialog } from "./Dialogs";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog, MemberFields } from "./ProjectDialogs";
 import { ProjectMenu } from "./ProjectMenu";
-import { TerminalCard } from "./Dock";
+import { Dock, TerminalCard } from "./Dock";
 import { TaskDrawer } from "./TaskDrawer";
 
 const bridge: Bridge = { request: async () => ({ kind: "ok" }), onEvent: () => () => undefined };
@@ -32,7 +32,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, note: null,
+  stopped: false, startedOn: null, note: null, ownHands: false,
   ...over,
 });
 const chief = (over: Partial<MemberView> = {}) => member("chief", { role: "chief", harness: "claude", model: "opus", ...over });
@@ -233,19 +233,38 @@ describe("what waits for the person, over the board", () => {
 describe("a terminal's card", () => {
   const card = (one: MemberView, inHand = true) => drawn(<TerminalCard bridge={bridge} project="p" member={one} inHand={inHand} since={1} lit={false} onKeys={nothing} onHide={nothing} onChanged={nothing} />);
 
-  it("is the Chief's to type in: no switch, and no way to hide it", () => {
+  it("is the Chief's to type in, with its own hands switch and no way to hide it", () => {
     const page = card(chief());
     expect(text(page.querySelector(".terminal-name"))).toBe("Chief of Staff");
-    expect(page.querySelector("[role='switch']")).toBeNull();
+    // No typing switch: its only switch is its own hands.
+    expect(page.querySelector(".typing-switch")).toBeNull();
+    const hands = page.querySelector(".hands-switch");
+    expect([text(hands), hands?.getAttribute("aria-checked")]).toEqual(["Own hands: off", "false"]);
     expect(page.querySelector(".terminal-head .icon-button")).toBeNull();
     expect(text(page.querySelector(".terminal-meta"))).toBe("Claude Code · opus");
   });
 
   it("is a lead's to type in from the start, as the Chief's is: the person briefs a lead there", () => {
-    const page = card(member("lead1", { role: "lead" }));
+    const page = card(member("lead1", { role: "lead", ownHands: true }));
     expect(text(page.querySelector(".terminal-name"))).toBe("@lead1");
-    expect(page.querySelector("[role='switch']")).toBeNull();
+    expect(page.querySelector(".typing-switch")).toBeNull();
+    const hands = page.querySelector(".hands-switch");
+    expect([text(hands), hands?.getAttribute("aria-checked")]).toEqual(["Own hands: on", "true"]);
+    // Always in the dock: not hidden from its card.
+    expect(page.querySelector(".terminal-head .icon-button")).toBeNull();
     expect(page.querySelector(".terminal-card")?.getAttribute("data-role")).toBe("lead");
+  });
+
+  it("shows a project's leads in the dock from the start, with no Chief: the person briefs them there", () => {
+    const page = drawn(
+      <Dock bridge={bridge} board={board([member("lead1", { role: "lead" }), member("lead2", { role: "lead" }), member("w1")])} since={1} shown={[]} reveal={null} folded={false} onFold={nothing} onHide={nothing} onChanged={nothing} />,
+    );
+    expect([...page.querySelectorAll(".terminal-card")].map((one) => one.getAttribute("data-member"))).toEqual(["lead1", "lead2"]);
+    expect(page.querySelector(".stage-empty")).toBeNull();
+  });
+
+  it("has no own hands switch for a worker: it does the tasks it is given", () => {
+    expect(card(member("w1")).querySelector(".hands-switch")).toBeNull();
   });
 
   it("is read only for a worker until the person switches typing on, and can be hidden", () => {
@@ -293,6 +312,16 @@ describe("a task's drawer", () => {
     expect(page.querySelector("[data-accept]")).toBeNull();
     const finished = drawer(task(3, "finished", "lead1"), [chief(), member("lead1", { role: "lead" })]);
     expect(text(finished.querySelector(".drawer-meta"))).toContain("Finished by Lead");
+  });
+
+  it("offers, for a lead's finished feature, to record what you verified and to send it back to the lead", () => {
+    const finished = drawer(task(1, "finished", "lead1", { result: "hello.txt holds hi" }), [member("lead1", { role: "lead" }), member("w1")]);
+    expect(texts(finished, ".drawer-section-head")).toEqual(["Brief", "Result", "Record what you verified", "Send it back to @lead1"]);
+    expect(texts(finished, "[data-section='check'] button")).toEqual(["Record the check"]);
+    // A worker's accepted task offers neither.
+    const accepted = drawer(task(2, "finished", "w1"), [member("lead1", { role: "lead" }), member("w1")]);
+    expect(accepted.querySelector("[data-section='check']")).toBeNull();
+    expect(accepted.querySelector("[data-section='rework']")).toBeNull();
   });
 
   it("says how the task stands and who holds it", () => {
@@ -408,10 +437,12 @@ describe("a project's menu and its dialogs", () => {
       "@w2 workerPinoneChange",
     ]);
     expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change w1", "Change w2"]);
-    // A worker can be added; the Chief only where there is none.
-    expect(texts(page, ".staff-tools button")).toEqual(["Add a worker"]);
+    // A worker can be added, a lead up to three, the Chief only where there is none.
+    expect(texts(page, ".staff-tools button")).toEqual(["Add a worker", "Add a lead"]);
     const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([member("w1")])} onChanged={nothing} onClose={nothing} />);
-    expect(texts(none, ".staff-tools button")).toEqual(["Add a worker", "Add the Chief"]);
+    expect(texts(none, ".staff-tools button")).toEqual(["Add a worker", "Add a lead", "Add the Chief"]);
+    const three = drawn(<ProjectSettingsDialog bridge={bridge} board={board(["lead1", "lead2", "lead3"].map((name) => member(name, { role: "lead" })))} onChanged={nothing} onClose={nothing} />);
+    expect(texts(three, ".staff-tools button")).toEqual(["Add a worker", "Add the Chief"]);
   });
 
   it("asks for a new project's folder, its name, its Chief and its workers, and starts them together", () => {
@@ -421,7 +452,13 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     // In a plain browser there is no dialog of the system's to choose with: the path is typed.
     expect(page.querySelector(".folder-pick button")).toBeNull();
-    expect(texts(page, "legend")).toEqual(["The Chief", "Workers"]);
+    expect(texts(page, "legend")).toEqual(["The Chief", "Leads", "Workers"]);
+    // A Chief by default, which can be left out for leads alone; each with its own hands.
+    expect(page.querySelector("input[aria-label='This project has a Chief']")?.hasAttribute("checked")).toBe(true);
+    expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
+    expect(texts(page, ".project-section > div > button")).toEqual(["Add a lead", "Add a worker"]);
+    // No word of a copy: everyone works in the project's own folder.
+    expect(text(page.querySelector("form"))).not.toContain("copy of the project");
     expect(texts(page, ".dialog-actions button")).toEqual(["Cancel", "Start project"]);
     const inApp = drawn(<NewProjectDialog bridge={bridge} chooseFolder={async () => null} onStarted={nothing} onClose={nothing} />);
     expect(text(inApp.querySelector(".folder-pick button"))).toBe("Choose…");
@@ -432,7 +469,7 @@ describe("a project's menu and its dialogs", () => {
       { id: "claude", installed: true },
       { id: "devin", installed: false },
     ];
-    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", args: "" }} harnesses={harnesses} onChange={nothing} about="w1" />);
+    const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", args: "", ownHands: false }} harnesses={harnesses} onChange={nothing} about="w1" />);
     expect(texts(page, "option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);
     expect(page.querySelector("textarea")?.getAttribute("aria-label")).toBe("Arguments for w1");
   });

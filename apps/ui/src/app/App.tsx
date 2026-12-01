@@ -179,8 +179,9 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
     if (!board) {
       return;
     }
-    const isChief = board.members.find((one) => one.name === member)?.role === "chief";
-    if (!isChief && !shown.includes(member)) {
+    // The Chief's and the leads' terminals are always in the dock: they are only brought into view.
+    const isWorker = board.members.find((one) => one.name === member)?.role === "worker";
+    if (isWorker && !shown.includes(member)) {
       setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
     }
     unfold("dock");
