@@ -25,7 +25,9 @@ const FLAGS: &[Flag] = &[
         flag: "resume <session>",
         why: "Muse Code's own command for coming back to a session, when the team member comes \
               back to its own: by the id Muse Code gave it, which the board heard from the \
-              agent's first call",
+              agent's first call. It takes no prompt: a startup prompt among the person's own \
+              arguments, given when the conversation began, is left out then, and every option \
+              of theirs stays",
     },
     Flag {
         flag: "CF4_SESSION_FROM=MUSE_SESSION_ID",
@@ -34,6 +36,62 @@ const FLAGS: &[Flag] = &[
               board keeps the session",
     },
 ];
+
+/// Muse Code's root options that are followed by their value, as `muse --help` lists them
+/// (1.4.25).
+const TAKES_A_VALUE: &[&str] = &[
+    "--agents",
+    "--provider",
+    "--preset",
+    "--model",
+    "--contributor-mode",
+    "-c",
+    "--config",
+    "--reasoning-effort",
+    "--base-url",
+    "--image",
+    "--workspace",
+    "--worktree-base",
+    "--worktree-existing",
+    "--approval-mode",
+    "--permission-profile",
+    "--approval-judge",
+    "--echo-delay-ms",
+    "--sandbox-network",
+];
+
+/// Its options whose value may be left out (`-w, --worktree [<MODE>]`): the word after one is
+/// its value when that word is no option.
+const MAY_TAKE_A_VALUE: &[&str] = &["-w", "--worktree"];
+
+/// The person's own arguments without their startup prompt: every option, with its value,
+/// and no word that is no option's. After a bare `--` all is the prompt. An option this list
+/// does not know is taken to have no value.
+fn options_only(own: &[String]) -> Vec<String> {
+    let mut kept = Vec::with_capacity(own.len());
+    let mut words = own.iter().peekable();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        if !word.starts_with('-') {
+            continue;
+        }
+        kept.push(word.clone());
+        let written_with_it = word.contains('=') || (word.starts_with("-c") && word.len() > 2);
+        if written_with_it {
+            continue;
+        }
+        let takes = TAKES_A_VALUE.contains(&word.as_str());
+        let may = MAY_TAKE_A_VALUE.contains(&word.as_str());
+        if takes || (may && words.peek().is_some_and(|next| !next.starts_with('-'))) {
+            if let Some(value) = words.next() {
+                kept.push(value.clone());
+            }
+        }
+    }
+    kept
+}
 
 /// The variable Muse Code names the agent's session in, for the MCP servers it starts.
 const SESSION_IN_ENV: &str = "MUSE_SESSION_ID";
@@ -94,15 +152,18 @@ impl Harness for Muse {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
-        if let Some(crate::Conversation::TakeUp { name }) = member.conversation {
-            // Root options may stand on either side of `resume`.
-            args.push("resume".to_owned());
-            args.push(name.to_owned());
-        }
         if kept && !env.contains(&from) {
             env.push(from);
         }
-        args.extend(member.args.iter().cloned());
+        match member.conversation {
+            // Root options may stand on either side of `resume`; a prompt may not.
+            Some(crate::Conversation::TakeUp { name }) => {
+                args.push("resume".to_owned());
+                args.push(name.to_owned());
+                args.extend(options_only(member.args));
+            }
+            _ => args.extend(member.args.iter().cloned()),
+        }
 
         LaunchSpec {
             conversation: if kept { crate::Named::FromTheAgent } else { crate::Named::NotKept },
@@ -184,6 +245,58 @@ mod tests {
         );
         // Muse Code does not hand a server's instructions to its model.
         assert!(!spec.briefed);
+    }
+
+    fn taken_up(own: &[&str]) -> Vec<String> {
+        let own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Muse.launch(&MemberLaunch {
+            conversation: Some(crate::Conversation::TakeUp { name: "4f1c2d3e-0000-4000-8000-000000000001" }),
+            model: Some("small"),
+            args: &own,
+            cwd: Path::new("/projects/demo"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &agent_env,
+            mcp: None,
+            role_brief: "You are a worker.",
+        })
+        .args
+    }
+
+    /// `muse resume <session>` takes the session and the root options, and no prompt: with a
+    /// startup prompt beside it, Muse Code refuses the whole line ("unknown argument
+    /// `resume`") and ends, and the team member would be started on a new conversation. The
+    /// prompt was given when the conversation began; taken up, it is left out, and every
+    /// option of the person's stays, with its value.
+    #[test]
+    fn a_conversation_taken_up_keeps_the_persons_options_and_leaves_out_their_startup_prompt() {
+        let session = ["--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"];
+        let with = |rest: &[&str]| -> Vec<String> { session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect() };
+        assert_eq!(
+            taken_up(&["--approval-mode", "never", "--trust-workspace", "Start by reading README.md"]),
+            with(&["--approval-mode", "never", "--trust-workspace"])
+        );
+        // Options written with their value after an equals sign, or stuck to `-c`; a value
+        // that is not an option's own is the prompt.
+        assert_eq!(
+            taken_up(&["-c", "a.b=1", "-cx=2", "--provider=auto", "--yolo", "go on", "--echo-delay-ms", "5"]),
+            with(&["-c", "a.b=1", "-cx=2", "--provider=auto", "--yolo", "--echo-delay-ms", "5"])
+        );
+        // `--worktree` takes the word after it when that is no option, as Muse Code reads it.
+        assert_eq!(taken_up(&["-w", "auto", "--yolo"]), with(&["-w", "auto", "--yolo"]));
+        assert_eq!(taken_up(&["--worktree", "--yolo", "hi"]), with(&["--worktree", "--yolo"]));
+        // After a bare `--`, everything is the prompt.
+        assert_eq!(taken_up(&["--yolo", "--", "--not-an-option"]), with(&["--yolo"]));
+        // Nothing of the person's is left out where there is no prompt.
+        assert_eq!(taken_up(&["--approval-mode", "never"]), with(&["--approval-mode", "never"]));
+    }
+
+    /// A first launch keeps the person's startup prompt: it begins the conversation.
+    #[test]
+    fn a_first_launch_keeps_the_persons_startup_prompt() {
+        let spec = launch(None, &["--yolo".to_owned(), "Start by reading README.md".to_owned()]);
+        assert_eq!(spec.args, ["--yolo", "Start by reading README.md"]);
     }
 
     #[test]

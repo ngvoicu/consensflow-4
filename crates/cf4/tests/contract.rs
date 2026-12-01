@@ -2927,6 +2927,21 @@ fn live_resume_muse() {
 }
 
 #[test]
+#[ignore = "real Muse Code turns on the owner's login; run by name"]
+fn live_resume_muse_with_a_startup_prompt() {
+    // A startup prompt among the person's own arguments: `muse resume` takes none, and with
+    // one beside it Muse Code refused the whole line and the team member came back on a new
+    // conversation. Taken up, the prompt is left out; the same conversation comes back.
+    let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
+    live_a_worker_comes_back_in(
+        None,
+        "muse",
+        model.as_deref(),
+        &["--approval-mode", "never", "You are starting. Say nothing yet, and end your turn."],
+    );
+}
+
+#[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_resume_agy() {
     // agy names its own conversation and hands its id to the agent's commands: the board
