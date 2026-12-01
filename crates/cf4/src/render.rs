@@ -178,6 +178,8 @@ pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
 
 pub fn reply(reply: &BoardReply) -> String {
     match reply {
+        BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
+        BoardReply::ForYou { messages } => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
         BoardReply::Projects { projects } if projects.is_empty() => {
             "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
         }
@@ -529,6 +531,7 @@ mod tests {
                 state: TaskState::Queued,
                 assignee: Some("w1".to_owned()),
                 result: None,
+                changed_at_ms: 0,
             }],
             unread_for_you: 2,
             change: 0,

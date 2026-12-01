@@ -53,6 +53,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::ProjectList
             | BoardCall::Harnesses
             | BoardCall::TaskShow { .. }
+            | BoardCall::ForYou
     )
 }
 
@@ -1538,6 +1539,14 @@ impl BoardRuntime {
             BoardCall::TaskFinish { task_id, result } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
                 task(board.task_finish(caller, id, &result)?)
+            }
+            BoardCall::ForYou => {
+                let messages = board
+                    .for_you(caller, project)?
+                    .iter()
+                    .map(|message| board.message_view(message))
+                    .collect::<Result<_, _>>()?;
+                Ok(BoardReply::ForYou { messages })
             }
             BoardCall::Inbox => {
                 // A member is brought one message a turn. One that has read in this turn and

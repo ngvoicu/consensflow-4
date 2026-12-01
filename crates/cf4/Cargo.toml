@@ -9,6 +9,11 @@ license.workspace = true
 name = "cf4"
 path = "src/main.rs"
 
+# The demos' verdict, for `scripts/demo-unattended.sh` and the tests of it.
+[[bin]]
+name = "cf4-demo-verdict"
+path = "src/bin/demo_verdict.rs"
+
 [dependencies]
 base64.workspace = true
 cf-base.workspace = true

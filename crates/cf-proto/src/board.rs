@@ -139,6 +139,10 @@ pub struct TaskView {
     pub state: TaskState,
     pub assignee: Option<String>,
     pub result: Option<String>,
+    /// When its state, its worker or its result last changed: for a finished task, when it
+    /// was accepted.
+    #[ts(type = "number")]
+    pub changed_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -275,6 +279,9 @@ pub enum BoardCall {
         result: String,
     },
     Inbox,
+    /// Every message written to the person in the project, read or not, oldest first. Marks
+    /// nothing read. The person's alone.
+    ForYou,
     Ask {
         question: String,
     },
@@ -354,6 +361,10 @@ pub enum BoardReply {
     },
     Message {
         message: MessageView,
+    },
+    /// What [`BoardCall::ForYou`] lists.
+    ForYou {
+        messages: Vec<MessageView>,
     },
     Inbox {
         messages: Vec<MessageView>,

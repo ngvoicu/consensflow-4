@@ -8,9 +8,10 @@
 #   LIMIT=<seconds> scripts/demo-unattended.sh codex   how long it may take (600 by default)
 #
 # It fails, with the reason, when T-1 is not finished in time, when it was accepted with
-# hello.txt missing or not holding the single word hi, or when the Chief has not written to
-# you once it is finished (scripts/demo-verdict.sh). Without a window it then exits 1; with
-# one, it says so here at once and exits 1 when the window is closed.
+# hello.txt missing or not holding exactly the word hi (its bytes are compared: one line end
+# after it or none), or when the Chief has not written to you since it accepted T-1 (an
+# earlier line of the Chief's does not count): cf4-demo-verdict. Without a window it then
+# exits 1; with one, it says so here at once and exits 1 when the window is closed.
 #
 # You give the feature to the Chief. The Chief writes a task and gives it to the worker; the
 # worker makes the change in the project's folder; the Chief checks it itself there, accepts
@@ -51,6 +52,7 @@ DEMO="$(mktemp -d /tmp/cf4-demo.XXXXXX)"
 export CONSENSFLOW4_HOME="$DEMO/home"
 export CF4_SOCKET="$DEMO/host.sock"
 CF4="$ROOT/target/debug/cf4"
+VERDICT_BIN="$ROOT/target/debug/cf4-demo-verdict"
 BRANCH="cf4-demo-$$"
 
 WINDOW="${WINDOW:-1}"
@@ -109,7 +111,7 @@ if [ "$WINDOW" != 1 ]; then
     # No window: the verdict is waited for, and the board is printed as it stands.
     echo "No window. Waiting up to $LIMIT s for the task to be accepted and the Chief to tell you..."
     verdict=0
-    CF4="$CF4" "$ROOT/scripts/demo-verdict.sh" "$PROJECT" "$LIMIT" || verdict=1
+    "$VERDICT_BIN" "$PROJECT" "$LIMIT" || verdict=1
     echo
     "$CF4" board
     echo
@@ -122,7 +124,7 @@ if [ "$WINDOW" != 1 ]; then
 fi
 
 # With the window: the verdict is said here as soon as it is known; the window stays open.
-CF4="$CF4" "$ROOT/scripts/demo-verdict.sh" "$PROJECT" "$LIMIT" > "$DEMO/verdict.txt" 2>&1 &
+"$VERDICT_BIN" "$PROJECT" "$LIMIT" > "$DEMO/verdict.txt" 2>&1 &
 VERDICT=$!
 (while kill -0 "$VERDICT" 2>/dev/null; do sleep 1; done; head -1 "$DEMO/verdict.txt") &
 

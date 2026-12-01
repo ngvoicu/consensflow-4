@@ -43,6 +43,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   state,
   assignee,
   result: null,
+  changedAtMs: 0,
   ...over,
 });
 const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou, change: 1 });

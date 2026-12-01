@@ -11,6 +11,7 @@ use cf_host::HostClient;
 use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
 
 pub mod args;
+pub mod demo;
 pub mod mcp;
 pub mod render;
 

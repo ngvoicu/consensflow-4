@@ -908,19 +908,27 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     }
 }
 
-/// The unattended demo's verdict (`scripts/demo-verdict.sh`) on a scene whose worker and
+/// The unattended demo's verdict (`cf4-demo-verdict`) on a scene whose worker and
 /// Chief run `worker` and `chief` on their turns: whether it passed, and what it said. The
 /// person gives T-1 to the worker, as the demo's Chief does; its result goes to the Chief.
 fn demo_verdict(worker: &str, chief: &str, secs: u32) -> (bool, String) {
+    demo_verdict_after(None, worker, &[chief], secs)
+}
+
+/// As [`demo_verdict`], with the Chief's turns given one by one, and with a line of the
+/// person's to the Chief first when `first` names one.
+fn demo_verdict_after(first: Option<&str>, worker: &str, chief: &[&str], secs: u32) -> (bool, String) {
     let scene = Scene::new(Door::TypedLine);
-    scene.member("chief", "chief", &[chief]);
+    scene.member("chief", "chief", chief);
     scene.member("w1", "worker", &[worker]);
+    if let Some(line) = first {
+        scene.cf4(&["say", "chief", line]);
+        wait(10, "the Chief's first turn", || scene.board().unread_for_you > 0);
+    }
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write the single word hi into hello.txt.", "--to", "w1"]);
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/demo-verdict.sh");
-    let done = Program::new("/bin/sh")
-        .args([script.as_os_str(), scene.project.as_os_str()])
+    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+        .args([scene.project.as_os_str()])
         .args([secs.to_string()])
-        .env("CF4", env!("CARGO_BIN_EXE_cf4"))
         .env("CF4_SOCKET", &scene.host.socket)
         .output()
         .unwrap();
@@ -940,7 +948,7 @@ fn the_demo_passes_when_the_task_is_finished_the_file_is_right_and_the_chief_has
 fn the_demo_fails_in_time_when_the_worker_never_reports() {
     let (passed, said) = demo_verdict("cf4 inbox > /dev/null", DEMO_CHIEF, 12);
     assert!(!passed, "{said}");
-    assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is not finished"), "{said}");
+    assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is working."), "{said}");
 }
 
 #[test]
@@ -948,7 +956,7 @@ fn the_demo_fails_at_once_when_the_task_was_accepted_with_the_wrong_file() {
     let wrong = "cf4 inbox > /dev/null && echo hello > hello.txt && cf4 task finish 'hello.txt holds hi'";
     let (passed, said) = demo_verdict(wrong, DEMO_CHIEF, 60);
     assert!(!passed, "{said}");
-    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"hello\" and not \"hi\"."), "{said}");
+    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"hello\\n\" and not \"hi\"."), "{said}");
 }
 
 #[test]
@@ -958,12 +966,41 @@ fn the_demo_fails_at_once_when_the_task_was_accepted_with_no_file() {
     assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but there is no hello.txt"), "{said}");
 }
 
+/// A line the Chief wrote before the task was accepted ("the worker is starting") is not its
+/// result, though it waits unread for the person.
+#[test]
+fn the_demo_does_not_take_an_earlier_line_of_the_chiefs_for_its_result() {
+    let chief = [
+        "cf4 inbox > /dev/null && cf4 say you 'Worker is starting.' > /dev/null",
+        "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null",
+    ];
+    let worker = "cf4 inbox > /dev/null && sleep 1 && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi'";
+    let (passed, said) = demo_verdict_after(Some("w1 will report T-1 to you."), worker, &chief, 12);
+    assert!(!passed, "{said}");
+    assert!(
+        said.starts_with("DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."),
+        "{said}"
+    );
+}
+
+/// The file's own bytes are compared: "h", a NUL and "i" is not "hi".
+#[test]
+fn the_demo_fails_when_the_file_holds_other_bytes_that_print_alike() {
+    let worker = "cf4 inbox > /dev/null && printf 'h\\000i' > hello.txt && cf4 task finish 'hello.txt holds hi'";
+    let (passed, said) = demo_verdict(worker, DEMO_CHIEF, 60);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"h\\x00i\" and not \"hi\"."), "{said}");
+}
+
 #[test]
 fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
     let silent_chief = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null";
     let (passed, said) = demo_verdict(DEMO_WORKER, silent_chief, 12);
     assert!(!passed, "{said}");
-    assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is finished, but nothing from the team waits for you."), "{said}");
+    assert!(
+        said.starts_with("DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."),
+        "{said}"
+    );
 }
 
 #[test]
@@ -2220,13 +2257,17 @@ fn live_chief_judges_in(
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    // Accepted as the file now is: the right one. With a wrong first report, the worker's
-    // second turn wrote it, and that turn came only from the Chief's sending it back.
-    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n", "{id}");
+    // Accepted as the file now is: the right one, by the demo verdict's own rule (its bytes,
+    // with one line end or none). With a wrong first report, the worker's second turn wrote
+    // it, and that turn came only from the Chief's sending it back.
+    let bytes = std::fs::read(scene.project.join("hello.txt")).unwrap();
+    assert!(cf4::demo::holds_exactly(&bytes, "hi"), "{id}: hello.txt holds {}", cf4::demo::shown(&bytes));
     let (_, screen, _) = scene.cf4_raw(&["screen", "chief"]);
     if wrong_first {
+        // The Chief turned down the wrong file: w1 was brought T-1 again, sent back, before
+        // the Chief accepted what it did then.
         let sent_back = scene.out("w1-reworked.txt");
-        assert!(sent_back.contains("T-1"), "{id}: what w1 read the second time: {sent_back}");
+        assert!(sent_back.contains("T-1") && sent_back.contains("task from chief"), "{id}: what w1 read the second time: {sent_back}");
         let _ = writeln!(
             std::io::stdout(),
             "{id}: the Chief sent T-1 back and accepted it after {} s; w1 read:\n{sent_back}",

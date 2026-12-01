@@ -35,6 +35,8 @@ You only, from a terminal of your own
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
   cf4 harnesses                       the harnesses this host runs, and which are installed
+  cf4 messages                        everything written to you in this project, read or not;
+                                      nothing is marked read
   cf4 team add <name> --harness <harness> [--role chief|worker] [--model <model>]
                [-- <your own arguments for the harness>]
   cf4 team change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
@@ -388,6 +390,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["inbox", ..] => {
             no_more(&all, 1, "inbox")?;
             Command::Call(BoardCall::Inbox)
+        }
+        ["messages", ..] => {
+            no_more(&all, 1, "messages")?;
+            Command::Call(BoardCall::ForYou)
         }
         ["ask", ..] => Command::Call(BoardCall::Ask {
             question: text_of(&all[1..], "the question")?,
@@ -789,6 +795,7 @@ mod tests {
     #[test]
     fn an_agents_commands_read_as_their_calls() {
         assert_eq!(call(&["inbox"]), BoardCall::Inbox);
+        assert_eq!(call(&["messages"]), BoardCall::ForYou);
         assert_eq!(
             call(&["task", "finish", "hello.txt", "says", "hi"]),
             BoardCall::TaskFinish {

@@ -239,6 +239,9 @@ pub struct Task {
     pub said: Option<String>,
     /// The member that gave the task (a coordinator); `None` when the person did.
     pub given_by: Option<i64>,
+    /// When its state, its worker or its result last changed: for a finished task, when it
+    /// was accepted.
+    pub changed_at_ms: u64,
 }
 
 /// Who a message is from or for.
@@ -397,7 +400,7 @@ fn list_text(items: &[String]) -> String {
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str =
-    "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by";
+    "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached";
 
@@ -443,6 +446,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let (assignee, result) = (row.get(5)?, row.get(6)?);
     let said = row.get(9)?;
     let given_by: i64 = row.get(10)?;
+    let changed: i64 = row.get(11)?;
     Ok(state_from(&state).map(|state| Task {
         id,
         project_id,
@@ -455,6 +459,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         told: told != 0,
         said,
         given_by: (given_by != THE_PERSON).then_some(given_by),
+        changed_at_ms: u64::try_from(changed).unwrap_or(0),
     }))
 }
 
@@ -780,6 +785,7 @@ impl Ledger {
             told: false,
             said: None,
             given_by: None,
+            changed_at_ms: now_ms,
         })
     }
 
@@ -1120,6 +1126,18 @@ impl Ledger {
     }
 
     /// What the person has not read in one project, oldest first.
+    /// Every message written to the person in a project, read or not, oldest first.
+    pub fn messages_for_person(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages
+                 WHERE project_id = ?1 AND to_member IS NULL ORDER BY id"
+            ),
+            [project_id],
+            message_row,
+        )
+    }
+
     pub fn unread_for_person(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(
             &format!(

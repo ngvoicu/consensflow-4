@@ -1486,7 +1486,19 @@ impl Board {
             state: task.state,
             assignee,
             result: task.result.clone(),
+            changed_at_ms: task.changed_at_ms,
         })
+    }
+
+    /// Every message written to the person in a project, read or not, oldest first.
+    /// Nothing is marked read. The person's alone: an agent reads its own inbox.
+    pub fn for_you(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        if caller != &Caller::Person {
+            return Err(BoardError::NotAllowed(
+                "what was written to the person is the person's to read".to_owned(),
+            ));
+        }
+        Ok(self.ledger.messages_for_person(project.id)?)
     }
 
     pub fn message_view(&self, message: &Message) -> Result<MessageView, BoardError> {

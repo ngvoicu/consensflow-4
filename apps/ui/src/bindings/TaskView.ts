@@ -5,4 +5,9 @@ export type TaskView = {
 /**
  * `T-<n>`.
  */
-id: string, title: string, brief: string, state: TaskState, assignee: string | null, result: string | null, };
+id: string, title: string, brief: string, state: TaskState, assignee: string | null, result: string | null, 
+/**
+ * When its state, its worker or its result last changed: for a finished task, when it
+ * was accepted.
+ */
+changedAtMs: number, };
