@@ -31,14 +31,66 @@ pub fn result_body(task: &str, result: &str) -> String {
     format!("{task} is done: {result}")
 }
 
-/// A lead's feature, finished: its one result, for the Chief (or the person) to check.
+/// A lead's feature, finished by its lead: its one result, for the Chief (or the person) to
+/// check as it sees fit. The lead has gone on to its next.
 pub fn feature_result_body(task: &str, lead: &str, result: &str) -> String {
     format!(
-        "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result. \
-         Check it on your own before you decide: read the actual files, and run what shows it \
-         works. When you have accepted it or sent it back, tell the person what you checked \
-         yourself: cf4 say you \"<what you checked, and how>\"."
+        "{task} is finished by its lead, {lead}: {result}\n\nThis is the feature's one result; \
+         {lead} is free for its next feature. What you check of it, and when, is yours to decide. \
+         When you have verified it yourself, record what you verified: cf4 task check {task} \
+         \"<what you verified yourself, and how>\". The board shows it checked, and tells the \
+         person. If you find a defect, send it back: cf4 task rework {task} \"<the defect, and how \
+         to see it>\". It goes to {lead}, beside whatever it is doing now."
     )
+}
+
+/// A lead's feature checked by the Chief: what it verified, in its own words, for the person.
+pub fn checked_body(task: &str, lead: &str, what: &str) -> String {
+    format!("{task}, finished by {lead}, is checked. What I verified myself: {what}")
+}
+
+/// A lead's finished feature, sent back with a defect. Whatever feature it holds now stays
+/// in its hand (`in_hand`).
+pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&str>) -> String {
+    let mut text = format!(
+        "{task}, which you finished, is sent back by {by}: {defect}\n\nFix it, yourself or with a \
+         worker, and check it yourself. Then finish it again, naming it: cf4 task finish {task} \
+         \"<what you changed, and what you checked>\"."
+    );
+    if let Some(in_hand) = in_hand {
+        text.push_str(&format!(
+            " {in_hand} stays in your hand as it is: go on with it as well, and finish it as its \
+             own, naming it."
+        ));
+    }
+    text
+}
+
+/// A lead whose turn ended with features open (`features`) and nothing under them, asked once
+/// whether they are finished. `to`: who the result goes to.
+pub fn finished_yet_body(features: &[String], to: &str) -> String {
+    let (named, them, finish) = match features {
+        [one] => (one.clone(), "it", format!("cf4 task finish {one} \"<one line: what was asked, what changed, what you checked and how>\"")),
+        _ => (
+            and_list(features),
+            "each",
+            "cf4 task finish <T-n> \"<one line: what was asked, what changed, what you checked and how>\"".to_owned(),
+        ),
+    };
+    format!(
+        "Your turn ended with {named} open, and no task you gave is out. Is {them} finished? If so, \
+         finish {them}: {finish}. Only that brings the result to {to}. If there is more to do, go on \
+         with it."
+    )
+}
+
+/// `a`, `a and b`, `a, b and c`.
+pub fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 pub fn rework_body(task: &str, note: &str) -> String {
@@ -445,12 +497,18 @@ pub const FROM_THE_PERSON: &str = "The person you work for wrote this to you. Do
 of you now. To tell the person something, run: cf4 say you \"<text>\".";
 
 /// What an agent can do about a message it has just read, when there is something to do.
-pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str) -> Option<String> {
+/// `from_lead`: the message is from a lead, whose result is its feature's.
+pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead: bool) -> Option<String> {
     match (kind, task) {
         (MessageKind::Task, Some(task)) => Some(format!(
             "This is yours to do now: reading it is not the work. Work in this folder, the \
-             project's own. When the work is done, run: cf4 task finish \"<the \
-             result in one line>\". If you are blocked, run: cf4 ask \"<your question>\". ({task})"
+             project's own. When the work is done, run: cf4 task finish {task} \"<the \
+             result in one line>\". If you are blocked, run: cf4 ask \"<your question>\"."
+        )),
+        (MessageKind::Result, Some(task)) if from_lead => Some(format!(
+            "When you have verified it yourself, record what you verified with: cf4 task check \
+             {task} \"<what you verified, and how>\". To send a defect back: cf4 task rework {task} \
+             \"<the defect, and how to see it>\"."
         )),
         (MessageKind::Result, Some(task)) => Some(format!(
             "Accept it with: cf4 task accept {task}, or send it back with: cf4 task rework \

@@ -14,7 +14,9 @@ use crate::osc7501::Osc7501Record;
 // members").
 // 5: a team member may be a lead; a task says when it last changed; what was written to the
 // person can be listed without being read.
-pub const PROTOCOL_VERSION: u32 = 5;
+// 6: a lead's feature is finished by its lead, checked by the Chief, or reopened; a task
+// carries its check; every message of a project can be listed.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

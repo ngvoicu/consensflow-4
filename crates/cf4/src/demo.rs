@@ -2,7 +2,7 @@
 //! it. It only reads: nothing on the board is changed, and nothing written to the person is
 //! marked read (`cf4 messages`).
 
-use cf_proto::{BoardView, MemberRole, MessageKind, MessageView, TaskState};
+use cf_proto::{BoardView, MemberRole, MessageKind, MessageView, TaskState, TaskView};
 
 /// Whether a file's bytes are the word, with one line end after it or none. Nothing else
 /// passes: not a byte more, not a byte other. "h", a NUL and "i" is not "hi".
@@ -95,41 +95,170 @@ pub fn look(asked: Asked<'_>, board: &BoardView, for_you: &[MessageView], file: 
     }
 }
 
-/// The lead's half of the one-lead demo: the feature `lead` holds is reported finished
-/// while the project's Chief is stopped, and exactly one message waits for the Chief, which
-/// can only be the feature's result (the board queues it in the same change as the finish).
-/// Passed names the feature (`T-<n>`).
-pub fn lead_finished(board: &BoardView, lead: &str) -> Verdict {
+fn state_of(task: &TaskView) -> String {
+    serde_json::to_string(&task.state).unwrap_or_default().trim_matches('"').to_owned()
+}
+
+/// The first half of the Lead demo, while the Chief is away (stopped): `lead` has finished a
+/// feature and has its next in hand, and the one message for the Chief is the finished
+/// feature's result. Passed names the two features: `T-<a> T-<b>`.
+pub fn lead_away(board: &BoardView, log: &[MessageView], lead: &str) -> Verdict {
     let Some(chief) = board.members.iter().find(|m| m.role == MemberRole::Chief) else {
         return Verdict::Failed("the project has no Chief".to_owned());
     };
     if !chief.stopped {
         return Verdict::Failed("the Chief is not stopped: the lead was to finish while the Chief was away".to_owned());
     }
-    let feature = board.tasks.iter().find(|t| {
-        t.assignee.as_deref() == Some(lead) && matches!(t.state, TaskState::Done | TaskState::Finished)
-    });
-    let Some(feature) = feature else {
-        let held = board.tasks.iter().find(|t| t.assignee.as_deref() == Some(lead));
-        return Verdict::Waiting(match held {
-            Some(t) => format!("{lead} holds {}, which is {}", t.id, serde_json::to_string(&t.state).unwrap_or_default().trim_matches('"')),
-            None => format!("{lead} has opened no feature yet"),
-        });
+    let held: Vec<&TaskView> = board.tasks.iter().filter(|t| t.assignee.as_deref() == Some(lead)).collect();
+    let finished: Vec<&TaskView> = held.iter().copied().filter(|t| t.state == TaskState::Finished).collect();
+    let in_hand = held
+        .iter()
+        .copied()
+        .find(|t| matches!(t.state, TaskState::Queued | TaskState::Working | TaskState::Waiting));
+    let (a, b) = match (finished.as_slice(), in_hand) {
+        ([], Some(t)) => return Verdict::Waiting(format!("{lead} holds {}, which is {}", t.id, state_of(t))),
+        ([], None) => return Verdict::Waiting(format!("{lead} has opened no feature yet")),
+        ([a], None) => return Verdict::Waiting(format!("{lead} finished {} and has not started its next feature yet", a.id)),
+        ([a], Some(b)) => (*a, b),
+        (more, _) => {
+            let names: Vec<&str> = more.iter().map(|t| t.id.as_str()).collect();
+            return Verdict::Failed(format!(
+                "{lead} finished {} before the Chief was back: the defect could not reach it while the next was under way",
+                names.join(" and ")
+            ));
+        }
     };
-    match chief.unread {
-        1 => Verdict::Passed(feature.id.clone()),
-        0 => Verdict::Failed(format!("{} is finished, and nothing waits for the Chief", feature.id)),
+    let for_chief: Vec<&MessageView> = log.iter().filter(|m| m.to == chief.name).collect();
+    match for_chief.as_slice() {
+        [one] if one.kind == MessageKind::Result && one.task_id.as_deref() == Some(a.id.as_str()) => {
+            Verdict::Passed(format!("{} {}", a.id, b.id))
+        }
+        [] => Verdict::Failed(format!("{} is finished, and nothing was brought for the Chief", a.id)),
         more => Verdict::Failed(format!(
-            "{} is finished, and {more} messages wait for the Chief, where its one result was to",
-            feature.id
+            "{} is finished, and {} messages wait for the Chief, where its one result was to: {}",
+            a.id,
+            more.len(),
+            more.iter().map(|m| format!("{} {:?} about {}", m.id, m.kind, m.task_id.as_deref().unwrap_or("nothing"))).collect::<Vec<_>>().join(", ")
         )),
     }
+}
+
+/// The Lead demo as a whole, after the Chief was brought back: `a` was finished while the
+/// Chief was away and is brought to it once; the Chief sends a defect of `a` back to `lead`
+/// while `b` is under way (before `b`'s result); `lead` finishes `a` again, which brings one
+/// new result; the Chief checks both, and each file holds exactly its word. Nothing was
+/// relayed: the person wrote at most the lead's brief.
+pub fn lead_demo(
+    lead: &str,
+    a: Asked<'_>,
+    b: Asked<'_>,
+    board: &BoardView,
+    log: &[MessageView],
+    files: (Option<&[u8]>, Option<&[u8]>),
+) -> Verdict {
+    let Some(chief) = board.members.iter().find(|m| m.role == MemberRole::Chief) else {
+        return Verdict::Failed("the project has no Chief".to_owned());
+    };
+    let from_you: Vec<&MessageView> = log.iter().filter(|m| m.from == cf_proto::board::PERSON).collect();
+    if from_you.len() > 1 || from_you.iter().any(|m| m.to != lead) {
+        return Verdict::Failed(format!(
+            "you wrote {} message(s) on the board ({}); the demo has you write the lead's brief and nothing else",
+            from_you.len(),
+            from_you.iter().map(|m| format!("{} to {}", m.id, m.to)).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let (Some(task_a), Some(task_b)) = (
+        board.tasks.iter().find(|t| t.id == a.task),
+        board.tasks.iter().find(|t| t.id == b.task),
+    ) else {
+        return Verdict::Failed(format!("{} or {} is not on the board", a.task, b.task));
+    };
+    // A check is of what is in the folder: one of the wrong bytes can never come right.
+    for (asked, task, file) in [(a, task_a, files.0), (b, task_b, files.1)] {
+        if task.state == TaskState::Checked && !file.is_some_and(|bytes| holds_exactly(bytes, asked.word)) {
+            return Verdict::Failed(format!(
+                "the Chief recorded {} as checked, but {} {}",
+                asked.task,
+                asked.file,
+                match file {
+                    Some(bytes) => format!("holds \"{}\" and not \"{}\"", shown(bytes), asked.word),
+                    None => "is not in the project's folder".to_owned(),
+                }
+            ));
+        }
+    }
+    let results = |task: &str| -> Vec<&MessageView> {
+        log.iter()
+            .filter(|m| m.to == chief.name && m.kind == MessageKind::Result && m.task_id.as_deref() == Some(task))
+            .collect()
+    };
+    let defects = |task: &str| -> Vec<&MessageView> {
+        log.iter()
+            .filter(|m| m.from == chief.name && m.to == lead && m.kind == MessageKind::Task && m.task_id.as_deref() == Some(task))
+            .collect()
+    };
+    let (a_results, a_defects, b_results, b_defects) = (results(a.task), defects(a.task), results(b.task), defects(b.task));
+    // One result for each finish: each defect after a result, and one result after each.
+    for (task, results, defects) in [(a.task, &a_results, &a_defects), (b.task, &b_results, &b_defects)] {
+        if results.len() > defects.len() + 1 {
+            return Verdict::Failed(format!(
+                "{} results of {task} reached the Chief for {} finishes",
+                results.len(),
+                defects.len() + 1
+            ));
+        }
+    }
+    let Some(defect) = a_defects.first() else {
+        return match task_a.state {
+            TaskState::Checked => Verdict::Failed(format!(
+                "the Chief checked {} and sent no defect back, with {} changed since {lead} finished it",
+                a.task, a.file
+            )),
+            _ => Verdict::Waiting(format!("the Chief has not sent a defect of {} back to {lead}", a.task)),
+        };
+    };
+    if a_results.iter().filter(|m| m.created_at_ms <= defect.created_at_ms).count() != 1 {
+        return Verdict::Failed(format!("{} was not brought to the Chief exactly once before its defect", a.task));
+    }
+    if let Some(early) = b_results.first().filter(|m| m.created_at_ms <= defect.created_at_ms) {
+        return Verdict::Failed(format!(
+            "{lead} finished {} ({}) before the defect of {} reached it ({}): it was not under way",
+            b.task, early.id, a.task, defect.id
+        ));
+    }
+    for (asked, task, results, defects) in [(a, task_a, &a_results, &a_defects), (b, task_b, &b_results, &b_defects)] {
+        if results.len() != defects.len() + 1 {
+            return Verdict::Waiting(format!("{lead} has not finished {} again since its defect", asked.task));
+        }
+        if task.state != TaskState::Checked {
+            return Verdict::Waiting(format!("{} is {}; the Chief has not checked it", asked.task, state_of(task)));
+        }
+    }
+    let what = |task: &TaskView| task.checked.as_ref().map_or_else(String::new, |c| c.what.clone());
+    Verdict::Passed(format!(
+        "{lead} finished {a} while the Chief was away, and it was brought to the Chief once ({first}). The Chief sent its defect back ({defect}) \
+         while {b} was under way. {lead} finished {a} again ({again}), and the Chief checked it: \"{a_what}\". {b} was finished ({b_first}) \
+         and checked: \"{b_what}\". {} holds {}; {} holds {}. You wrote {} message(s), and clicked nothing.",
+        a.file,
+        a.word,
+        b.file,
+        b.word,
+        from_you.len(),
+        a = a.task,
+        b = b.task,
+        first = a_results[0].id,
+        defect = defect.id,
+        again = a_results.last().map_or("", |m| m.id.as_str()),
+        a_what = what(task_a),
+        b_first = b_results[0].id,
+        b_what = what(task_b),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cf_proto::{MemberView, ProjectView, TaskView};
+    use cf_proto::{CheckView, MemberView, ProjectView};
 
     #[test]
     fn a_file_holds_the_word_with_one_line_end_or_none_and_nothing_else() {
@@ -177,6 +306,7 @@ mod tests {
                 assignee: Some("w1".to_owned()),
                 result: Some("hello.txt holds hi".to_owned()),
                 changed_at_ms,
+                checked: None,
             }],
             unread_for_you: 1,
             change: 1,
@@ -187,6 +317,7 @@ mod tests {
         MessageView {
             id: id.to_owned(),
             from: from.to_owned(),
+            from_role: None,
             to: "you".to_owned(),
             task_id: task.map(str::to_owned),
             kind,
@@ -229,5 +360,95 @@ mod tests {
         assert!(matches!(look(ASKED, &finished, &[after], None), Verdict::Failed(why) if why.contains("there is no hello.txt")));
         // A task not finished yet is waited for, whatever the file holds.
         assert!(matches!(look(ASKED, &board(TaskState::Done, 900), &[], Some(b"x")), Verdict::Waiting(why) if why == "T-1 is done"));
+    }
+
+    fn lead_board(chief_stopped: bool, tasks: &[(&str, TaskState, bool)]) -> BoardView {
+        let mut view = board(TaskState::Backlog, 0);
+        let mut chief = member("chief", MemberRole::Chief);
+        chief.stopped = chief_stopped;
+        view.members = vec![chief, member("lead1", MemberRole::Lead), member("w1", MemberRole::Worker)];
+        view.tasks = tasks
+            .iter()
+            .map(|(id, state, checked)| TaskView {
+                id: (*id).to_owned(),
+                title: (*id).to_owned(),
+                brief: String::new(),
+                state: *state,
+                assignee: Some("lead1".to_owned()),
+                result: None,
+                changed_at_ms: 0,
+                checked: checked.then(|| CheckView { by: "chief".to_owned(), what: format!("read {id}") }),
+            })
+            .collect();
+        view
+    }
+
+    fn sent(id: &str, from: &str, to: &str, kind: MessageKind, task: &str, at: u64) -> MessageView {
+        MessageView {
+            id: id.to_owned(),
+            from: from.to_owned(),
+            from_role: None,
+            to: to.to_owned(),
+            task_id: Some(task.to_owned()),
+            kind,
+            body: String::new(),
+            reply_to: None,
+            created_at_ms: at,
+        }
+    }
+
+    #[test]
+    fn the_lead_is_away_with_one_feature_finished_its_next_in_hand_and_one_result_for_the_chief() {
+        use TaskState::*;
+        let result = sent("m-4", "lead1", "chief", MessageKind::Result, "T-1", 10);
+        let away = lead_board(true, &[("T-1", Finished, false), ("T-3", Working, false)]);
+        assert_eq!(lead_away(&away, std::slice::from_ref(&result), "lead1"), Verdict::Passed("T-1 T-3".to_owned()));
+        // Not yet: A at work, or finished with no next in hand.
+        assert!(matches!(lead_away(&lead_board(true, &[("T-1", Working, false)]), &[], "lead1"), Verdict::Waiting(_)));
+        assert!(matches!(lead_away(&lead_board(true, &[("T-1", Finished, false)]), std::slice::from_ref(&result), "lead1"), Verdict::Waiting(_)));
+        // Both finished before the Chief is back; a second message for the Chief; the Chief not away.
+        assert!(matches!(lead_away(&lead_board(true, &[("T-1", Finished, false), ("T-3", Finished, false)]), &[], "lead1"), Verdict::Failed(_)));
+        let note = sent("m-5", "board", "chief", MessageKind::Note, "T-2", 11);
+        assert!(matches!(lead_away(&away, &[result.clone(), note], "lead1"), Verdict::Failed(why) if why.contains("2 messages")));
+        assert!(matches!(lead_away(&lead_board(false, &[("T-1", Finished, false), ("T-3", Working, false)]), &[result], "lead1"), Verdict::Failed(_)));
+    }
+
+    #[test]
+    fn the_lead_demo_passes_only_with_the_defect_sent_while_the_next_feature_is_under_way() {
+        use TaskState::*;
+        let a = Asked { task: "T-1", file: "hello.txt", word: "hi" };
+        let b = Asked { task: "T-3", file: "bye.txt", word: "bye" };
+        let brief = sent("m-1", "you", "lead1", MessageKind::Note, "T-0", 1);
+        let a1 = sent("m-4", "lead1", "chief", MessageKind::Result, "T-1", 10);
+        let defect = sent("m-7", "chief", "lead1", MessageKind::Task, "T-1", 20);
+        let a2 = sent("m-9", "lead1", "chief", MessageKind::Result, "T-1", 30);
+        let b1 = sent("m-11", "lead1", "chief", MessageKind::Result, "T-3", 40);
+        let good = (Some(&b"hi"[..]), Some(&b"bye\n"[..]));
+        let done = lead_board(false, &[("T-1", Checked, true), ("T-3", Checked, true)]);
+        let log = [brief.clone(), a1.clone(), defect.clone(), a2.clone(), b1.clone()];
+        let verdict = lead_demo("lead1", a, b, &done, &log, good);
+        assert!(matches!(&verdict, Verdict::Passed(why) if why.contains("(m-7)") && why.contains("read T-1")), "{verdict:?}");
+
+        // The next feature finished before the defect: not under way.
+        let early_b = sent("m-6", "lead1", "chief", MessageKind::Result, "T-3", 15);
+        let verdict = lead_demo("lead1", a, b, &done, &[brief.clone(), a1.clone(), early_b, defect.clone(), a2.clone()], good);
+        assert!(matches!(&verdict, Verdict::Failed(why) if why.contains("not under way")), "{verdict:?}");
+        // Two results of one finish.
+        let twice = sent("m-5", "lead1", "chief", MessageKind::Result, "T-1", 11);
+        assert!(matches!(lead_demo("lead1", a, b, &done, &[a1.clone(), twice, defect.clone()], good), Verdict::Failed(_)));
+        // Checked with the wrong bytes: never comes right.
+        let wrong = (Some(&b"hi!"[..]), good.1);
+        assert!(matches!(lead_demo("lead1", a, b, &done, &log, wrong), Verdict::Failed(why) if why.contains("hi!")));
+        // Checked with no defect sent, the file having been changed: the Chief did not look.
+        let no_defect = lead_board(false, &[("T-1", Checked, true), ("T-3", Working, false)]);
+        assert!(matches!(lead_demo("lead1", a, b, &no_defect, std::slice::from_ref(&a1), good), Verdict::Failed(_)));
+        // A relayed message from you.
+        let relayed = sent("m-8", "you", "chief", MessageKind::Note, "T-1", 21);
+        assert!(matches!(lead_demo("lead1", a, b, &done, &[brief, a1.clone(), defect.clone(), relayed], good), Verdict::Failed(_)));
+        // Still going: A not finished again, or B not checked.
+        let fixing = lead_board(false, &[("T-1", Reopened, false), ("T-3", Working, false)]);
+        assert!(matches!(lead_demo("lead1", a, b, &fixing, &[a1.clone(), defect.clone()], good), Verdict::Waiting(_)));
+        let b_open = lead_board(false, &[("T-1", Checked, true), ("T-3", Finished, false)]);
+        assert!(matches!(lead_demo("lead1", a, b, &b_open, &[a1, defect, a2, b1], good), Verdict::Waiting(why) if why.contains("T-3")));
     }
 }

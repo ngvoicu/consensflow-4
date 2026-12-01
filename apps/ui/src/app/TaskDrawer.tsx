@@ -4,7 +4,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Problem } from "./parts";
-import { acceptedAs, COLUMNS, harnessName } from "./words";
+import { acceptedAs, harnessName, stateWords } from "./words";
 
 /**
  * One task: what was asked, what came back, and what the person may do.
@@ -54,7 +54,7 @@ export function TaskDrawer({
       }
     });
 
-  const stands = COLUMNS.find((column) => column.state === task.state)?.title ?? task.state;
+  const stands = stateWords(task, holder);
   // It takes the keyboard as it opens: Esc closes it, and Tab goes to its buttons.
   const drawer = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -125,6 +125,13 @@ export function TaskDrawer({
           <section className="drawer-section" data-section="result">
             <h3 className="drawer-section-head">Result</h3>
             <p className="drawer-text">{task.result}</p>
+          </section>
+        ) : null}
+
+        {task.checked ? (
+          <section className="drawer-section" data-section="checked">
+            <h3 className="drawer-section-head">{stateWords(task, holder)}: what was verified</h3>
+            <p className="drawer-text">{task.checked.what}</p>
           </section>
         ) : null}
 

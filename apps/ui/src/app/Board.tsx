@@ -8,7 +8,7 @@ import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
-import { COLUMNS, runsNow, memberLine, memberNow, unsaid } from "./words";
+import { COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, unsaid } from "./words";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
@@ -86,7 +86,7 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
           {waits.inTerminal.map((member) => (
             <li key={member.name} className="strip" data-kind="terminal">
               <div className="strip-line">
-                <span className="strip-number">{member.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === member.name && task.state !== "finished")?.id ?? "Team member")}</span>
+                <span className="strip-number">{member.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === member.name && inHand(task))?.id ?? "Team member")}</span>
                 <span className="strip-title">
                   {member.role === "chief" ? "The Chief of Staff" : `@${member.name}`} waits for you in its terminal{member.status?.msg ? `: ${member.status.msg}` : "."}
                 </span>
@@ -245,7 +245,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
           ) : null}
         </div>
       </th>
-      <CellsOf cells={lane.cells} who={`@${member.name}`} actions={actions} />
+      <CellsOf cells={lane.cells} who={`@${member.name}`} holder={member} actions={actions} />
     </tr>
   );
 }
@@ -277,7 +277,7 @@ export function MemberNote({ member }: { member: MemberView }) {
   );
 }
 
-function CellsOf({ cells, who, actions }: { cells: Cells; who: string; actions: BoardActions }) {
+function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; holder?: MemberView | undefined; actions: BoardActions }) {
   return (
     <>
       {COLUMNS.map((column) => {
@@ -294,7 +294,7 @@ function CellsOf({ cells, who, actions }: { cells: Cells; who: string; actions: 
               <ul className="cards">
                 {cell.tasks.map((task) => (
                   <li key={task.id}>
-                    <TaskCard task={task} onOpen={() => actions.onOpenTask(task)} />
+                    <TaskCard task={task} holder={holder} onOpen={() => actions.onOpenTask(task)} />
                   </li>
                 ))}
               </ul>
@@ -306,14 +306,20 @@ function CellsOf({ cells, who, actions }: { cells: Cells; who: string; actions: 
   );
 }
 
-/** A task on the board: its number in the colour of its state, and its result when it has one. */
-export function TaskCard({ task, onOpen }: { task: TaskView; onOpen: () => void }) {
+/**
+ * A task on the board: its number in the colour of its state, and its result when it has one.
+ * A lead's feature says whose its state is: finished by its lead, checked by the Chief, or
+ * sent back (`holder`: the member whose row it is in).
+ */
+export function TaskCard({ task, holder, onOpen }: { task: TaskView; holder?: MemberView | null | undefined; onOpen: () => void }) {
   const route = task.assignee ? null : "nobody yet";
+  const whose = task.state === "checked" || task.state === "reopened" || (task.state === "finished" && holder?.role === "lead");
   return (
     <button type="button" className="card" data-state={task.state} onClick={onOpen}>
       <span className="card-number">{task.id}</span>
       <span className="card-title">{task.title}</span>
       {route ? <span className="card-route">{route}</span> : null}
+      {whose ? <span className="card-mark">{stateWords(task, holder)}</span> : null}
       {task.state === "done" ? <span className="card-result">{task.result ?? "Done"}</span> : null}
     </button>
   );

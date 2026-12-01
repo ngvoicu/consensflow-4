@@ -649,7 +649,10 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
   overflow: hidden;
 }
 .card-route { grid-area: route; padding-bottom: 6px; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
-.card:has(.card-result) .card-route { padding-bottom: 0; }
+.card:has(.card-result, .card-mark) .card-route { padding-bottom: 0; }
+/* Whose a lead's feature's state is: finished by its lead, checked by the Chief, sent back. */
+.card-mark { grid-area: result; padding-bottom: 6px; font: 600 11px var(--mono); color: var(--ok); }
+.card[data-state="reopened"] .card-mark { color: var(--amber); }
 .card-result {
   grid-area: result;
   padding-bottom: 6px;
@@ -670,6 +673,8 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 .card[data-state="waiting"] { --state: var(--amber); --state-ink: var(--ink); }
 .card[data-state="done"] { --state: var(--ok); --state-ink: var(--ink); }
 .card[data-state="finished"] { --state: var(--ok-dim); }
+.card[data-state="checked"] { --state: var(--ok); --state-ink: var(--ink); }
+.card[data-state="reopened"] { --state: var(--amber); --state-ink: var(--ink); }
 /* A column too narrow for the number beside the title: the number heads the card, and the
    title has the card's whole width. */
 @container (max-width: 150px) {
@@ -807,6 +812,8 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 .drawer[data-state="waiting"] { --state: var(--amber); --state-ink: var(--ink); }
 .drawer[data-state="done"] { --state: var(--ok); --state-ink: var(--ink); }
 .drawer[data-state="finished"] { --state: var(--ok-dim); }
+.drawer[data-state="checked"] { --state: var(--ok); --state-ink: var(--ink); }
+.drawer[data-state="reopened"] { --state: var(--amber); --state-ink: var(--ink); }
 .drawer-meta { margin: 8px 0 0; font: 11px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 /* Its buttons under the line that says how it stands. */
 .drawer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }

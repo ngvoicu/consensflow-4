@@ -80,10 +80,13 @@ fn tools(role: MemberRole) -> Value {
         }),
         json!({
             "name": "task_finish",
-            "description": "Finish the feature you hold, in one line: what was asked, what changed, what you checked and how, any gap you know of. Its one result goes to the Chief. It does what the command `cf4 task finish` does.",
+            "description": "Finish a feature of yours, in one line: what was asked, what changed, what you checked and how, any gap you know of. Its one result goes to the Chief, and you are free for your next. It does what the command `cf4 task finish` does.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "result": text("The result, in one line") },
+                "properties": {
+                    "task_id": text("The feature (T-<n>): needed when one was sent back to you; without it, the one you hold"),
+                    "result": text("The result, in one line")
+                },
                 "required": ["result"]
             }
         }),
@@ -128,7 +131,7 @@ fn tools(role: MemberRole) -> Value {
         ),
         json!({
             "name": "task_rework",
-            "description": "Send a done task back to its worker with what to change.",
+            "description": "Send a done task back to its worker with what to change; or, for the Chief, a lead's finished feature back to its lead with the defect, beside what it holds now.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "task_id": text("The task (T-<n>)"), "note": text("What to change") },
@@ -150,6 +153,20 @@ fn tools(role: MemberRole) -> Value {
     if role == MemberRole::Lead {
         list.insert(2, open);
         list.extend(held);
+    }
+    if role == MemberRole::Chief {
+        list.insert(
+            6,
+            json!({
+                "name": "task_check",
+                "description": "Record what you verified yourself of a lead's finished feature: it is shown checked, and the person is told. It does what the command `cf4 task check` does.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "task_id": text("The feature (T-<n>)"), "what": text("What you verified yourself, and how") },
+                    "required": ["task_id", "what"]
+                }
+            }),
+        );
     }
     Value::Array(list)
 }
@@ -183,8 +200,12 @@ fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall
         "board_show" => BoardCall::Show,
         "task_show" => BoardCall::TaskShow { task_id: None },
         "task_finish" => BoardCall::TaskFinish {
-            task_id: None,
+            task_id: may("task_id")?,
             result: need("result")?,
+        },
+        "task_check" => BoardCall::TaskCheck {
+            task_id: need("task_id")?,
+            what: need("what")?,
         },
         "ask" => BoardCall::Ask {
             question: need("question")?,
@@ -464,7 +485,7 @@ mod tests {
             names(&chief[0]),
             [
                 "inbox_read", "board_show", "task_new", "task_assign", "task_accept", "task_rework",
-                "answer", "ask", "say"
+                "task_check", "answer", "ask", "say"
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.

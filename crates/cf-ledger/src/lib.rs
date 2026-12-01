@@ -13,7 +13,7 @@ use thiserror::Error;
 /// The store's layout as this code reads and writes it. One layout, made whole when the
 /// store is new: no store of ConsensFlow 4 was kept before this one, so there is nothing to
 /// bring up, and a store of an earlier layout of this alpha is refused (it is a scratch one).
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
@@ -45,7 +45,8 @@ CREATE TABLE members (
 -- getting on (once for each such time). said: what its worker said as a turn ended with
 -- nothing reported, kept until they are told, in the worker's own words. given_by: the
 -- member that gave it (a coordinator), or 0 for the person: whoever gave it hears what
--- comes of it and decides on it.
+-- comes of it and decides on it. checked: what the Chief (or the person) recorded it
+-- verified itself of a lead's finished feature; checked_by: who, 0 for the person.
 CREATE TABLE tasks (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -59,7 +60,9 @@ CREATE TABLE tasks (
     updated_at_ms INTEGER NOT NULL,
     told          INTEGER NOT NULL DEFAULT 0,
     said          TEXT,
-    given_by      INTEGER NOT NULL DEFAULT 0
+    given_by      INTEGER NOT NULL DEFAULT 0,
+    checked       TEXT,
+    checked_by    INTEGER NOT NULL DEFAULT 0
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -105,10 +108,12 @@ CREATE TABLE member_processes (
     PRIMARY KEY (member_id, boot, unique_id, version)
 );
 CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
--- A worker holds one task at a time. The board's rules say so before they write; the store
--- says so too, for the call that got past the rules.
+-- A team member holds one task in hand at a time: a worker its task, a lead its feature. A
+-- lead's features that are finished, checked or sent back to it are not in its hand. The
+-- board's rules say so before they write; the store says so too, for the call that got past
+-- the rules.
 CREATE UNIQUE INDEX one_open_task_a_member ON tasks (assignee)
-    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished');
+    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'finished', 'checked', 'reopened');
 ";
 
 /// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
@@ -242,6 +247,16 @@ pub struct Task {
     /// When its state, its worker or its result last changed: for a finished task, when it
     /// was accepted.
     pub changed_at_ms: u64,
+    /// What was recorded as verified of a lead's finished feature, while it is checked.
+    pub check: Option<Check>,
+}
+
+/// A check of a lead's feature: what was verified, by whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub what: String,
+    /// The Chief, or the person.
+    pub by: Party,
 }
 
 /// Who a message is from or for.
@@ -341,6 +356,8 @@ fn state_text(state: TaskState) -> &'static str {
         TaskState::Waiting => "waiting",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
+        TaskState::Checked => "checked",
+        TaskState::Reopened => "reopened",
     }
 }
 
@@ -352,6 +369,8 @@ fn state_from(text: &str) -> Result<TaskState, LedgerError> {
         "waiting" => Ok(TaskState::Waiting),
         "done" => Ok(TaskState::Done),
         "finished" => Ok(TaskState::Finished),
+        "checked" => Ok(TaskState::Checked),
+        "reopened" => Ok(TaskState::Reopened),
         other => Err(LedgerError::Unknown(format!("task state {other:?}"))),
     }
 }
@@ -398,7 +417,8 @@ fn list_text(items: &[String]) -> String {
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped";
 const TASK_COLS: &str =
-    "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms";
+    "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
+     checked, checked_by";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached";
 
@@ -445,6 +465,8 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let said = row.get(9)?;
     let given_by: i64 = row.get(10)?;
     let changed: i64 = row.get(11)?;
+    let checked: Option<String> = row.get(12)?;
+    let checked_by: i64 = row.get(13)?;
     Ok(state_from(&state).map(|state| Task {
         id,
         project_id,
@@ -458,6 +480,10 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         said,
         given_by: (given_by != THE_PERSON).then_some(given_by),
         changed_at_ms: u64::try_from(changed).unwrap_or(0),
+        check: checked.map(|what| Check {
+            what,
+            by: if checked_by == THE_PERSON { Party::Person } else { Party::Member(checked_by) },
+        }),
     }))
 }
 
@@ -784,6 +810,7 @@ impl Ledger {
             said: None,
             given_by: None,
             changed_at_ms: now_ms,
+            check: None,
         })
     }
 
@@ -812,17 +839,58 @@ impl Ledger {
         )
     }
 
-    /// The task a member holds and has not had accepted, if it holds one.
+    /// The task a member holds in hand, if it holds one: a worker's that is not accepted, a
+    /// lead's feature that is not finished. A lead's features sent back to it are not in its
+    /// hand ([`Ledger::reopened_of`]).
     pub fn open_task_of(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'finished')
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'finished', 'checked', 'reopened')
                  ORDER BY id LIMIT 1"
             ),
             [member_id],
             task_row,
         )
+    }
+
+    /// A lead's features that were sent back to it after they were finished, oldest first.
+    pub fn reopened_of(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE assignee = ?1 AND state = 'reopened' ORDER BY id"
+            ),
+            [member_id],
+            task_row,
+        )
+    }
+
+    /// The tasks a member gave that are open: given out, and not accepted.
+    pub fn open_tasks_given_by(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE given_by = ?1 AND assignee IS NOT NULL AND assignee != ?1
+                   AND state NOT IN ('backlog', 'finished', 'checked') ORDER BY id"
+            ),
+            [member_id],
+            task_row,
+        )
+    }
+
+    /// Writes down what was verified of a lead's feature, and by whom; `None` takes it away.
+    pub fn task_set_check(&self, id: i64, check: Option<(&str, Party)>, now_ms: u64) -> Result<(), LedgerError> {
+        let (what, by) = match check {
+            Some((what, Party::Member(member))) => (Some(what), member),
+            Some((what, _)) => (Some(what), THE_PERSON),
+            None => (None, THE_PERSON),
+        };
+        self.conn()?.execute(
+            "UPDATE tasks SET checked = ?2, checked_by = ?3, updated_at_ms = ?4 WHERE id = ?1",
+            params![id, what, by, ms(now_ms)],
+        )?;
+        Ok(())
     }
 
     pub fn task_set_state(
@@ -1131,6 +1199,15 @@ impl Ledger {
                 "SELECT {MESSAGE_COLS} FROM messages
                  WHERE project_id = ?1 AND to_member IS NULL ORDER BY id"
             ),
+            [project_id],
+            message_row,
+        )
+    }
+
+    /// Every message of a project, to anyone, oldest first.
+    pub fn messages_of(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 ORDER BY id"),
             [project_id],
             message_row,
         )

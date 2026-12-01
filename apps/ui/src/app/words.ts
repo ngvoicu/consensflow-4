@@ -3,6 +3,7 @@
 import type { BoardReply } from "../bindings/BoardReply";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
+import type { TaskView } from "../bindings/TaskView";
 
 /** The board's columns, in the order a task moves through them. */
 export const COLUMNS: Array<{ state: TaskState; title: string }> = [
@@ -13,6 +14,36 @@ export const COLUMNS: Array<{ state: TaskState; title: string }> = [
   { state: "done", title: "Done" },
   { state: "finished", title: "Finished" },
 ];
+
+/**
+ * The column a task is shown in. A lead's feature checked by the Chief is with the finished;
+ * one sent back to its lead is with the work under way.
+ */
+export function columnOf(state: TaskState): TaskState {
+  return state === "checked" ? "finished" : state === "reopened" ? "working" : state;
+}
+
+/** Whether a task is in its holder's hand: given to it, and not finished, checked or sent back. */
+export function inHand(task: TaskView): boolean {
+  return task.state !== "finished" && task.state !== "checked" && task.state !== "reopened";
+}
+
+/**
+ * A task's state in the board's own words. A lead's feature is finished by its lead, and
+ * checked by the Chief (or by the person, with no Chief) once it recorded what it verified.
+ */
+export function stateWords(task: TaskView, holder?: MemberView | null): string {
+  switch (task.state) {
+    case "checked":
+      return task.checked?.by === "you" ? "Checked by you" : "Checked by Chief";
+    case "reopened":
+      return "Reopened";
+    case "finished":
+      return holder?.role === "lead" ? "Finished by Lead" : "Finished";
+    default:
+      return COLUMNS.find((column) => column.state === task.state)?.title ?? task.state;
+  }
+}
 
 /** How a member's lamp is lit. `closed` is a member with no terminal. */
 export type Lamp = "working" | "waiting" | "idle" | "unknown" | "out" | "closed";

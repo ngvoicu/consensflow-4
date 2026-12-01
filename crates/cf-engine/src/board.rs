@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use cf_base::time::Clock;
 use cf_ledger::{
-    Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Task,
+    Check, Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Task,
 };
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::MemberSpec;
 use cf_proto::{
-    MessageKind, MessageView, ProjectView, MemberRole, TaskState, TaskView,
+    CheckView, MessageKind, MessageView, ProjectView, MemberRole, TaskState, TaskView,
 };
 use thiserror::Error;
 
@@ -1029,7 +1029,7 @@ impl Board {
         }
         let task = match task_id {
             Some(id) => self.ledger.task(id)?,
-            None => self.ledger.open_task_of(member.id)?,
+            None => self.the_one_to_finish(member)?,
         };
         let Some(task) = task.filter(|task| task.assignee == Some(member.id)) else {
             return Err(BoardError::NotFound(if member.role == MemberRole::Chief {
@@ -1040,21 +1040,33 @@ impl Board {
                 "this team member holds no such task".to_owned()
             }));
         };
+        let a_lead = member.role == MemberRole::Lead;
         match task.state {
             TaskState::Queued | TaskState::Working | TaskState::Waiting => {}
+            TaskState::Reopened if a_lead => {}
             TaskState::Done => {
                 return refused(format!(
                     "{} is already reported as done",
                     task_label(task.id)
                 ))
             }
-            TaskState::Backlog | TaskState::Finished => {
+            TaskState::Finished | TaskState::Checked if a_lead => {
+                return refused(format!(
+                    "{} is finished already: its result went on when you finished it. It comes back \
+                     to you only if it is sent back",
+                    task_label(task.id)
+                ))
+            }
+            TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Reopened => {
                 return refused(format!("{} is not being worked on", task_label(task.id)))
             }
         }
         let now = self.now();
         self.ledger.task_set_result(task.id, result.trim(), now)?;
-        self.ledger.task_set_state(task.id, TaskState::Done, now)?;
+        // A lead's explicit finish is the feature's: it is finished, and the lead is free for
+        // its next at once. A worker's is a report, for whoever gave it to accept.
+        let reported = if a_lead { TaskState::Finished } else { TaskState::Done };
+        self.ledger.task_set_state(task.id, reported, now)?;
         self.step("a task reported, its result not yet queued");
         self.ledger.task_set_told(task.id, false)?;
         self.ledger.task_set_said(task.id, None)?;
@@ -1079,6 +1091,98 @@ impl Board {
         self.reread(task.id)
     }
 
+    /// The task a member's finish that names none is of: the one in its hand. A lead with a
+    /// feature sent back to it names which it finishes: which is not guessed.
+    fn the_one_to_finish(&self, member: &Member) -> Result<Option<Task>, BoardError> {
+        let in_hand = self.ledger.open_task_of(member.id)?;
+        if member.role != MemberRole::Lead {
+            return Ok(in_hand);
+        }
+        let mut open: Vec<Task> = in_hand.into_iter().collect();
+        open.extend(self.ledger.reopened_of(member.id)?);
+        if open.len() < 2 {
+            return Ok(open.pop());
+        }
+        open.sort_by_key(|task| task.id);
+        let names: Vec<String> = open.iter().map(|task| task_label(task.id)).collect();
+        refused(format!(
+            "{} holds {} open; name the one you finish: cf4 task finish {} \"<its result>\"",
+            member.name,
+            text::and_list(&names),
+            names.join(" | ")
+        ))
+    }
+
+    /// Whether a task is a lead's feature: the task a lead holds.
+    fn a_leads(&self, task: &Task) -> Result<Option<Member>, BoardError> {
+        Ok(match task.assignee {
+            Some(holder) => self.ledger.member(holder)?.filter(|member| member.role == MemberRole::Lead),
+            None => None,
+        })
+    }
+
+    /// The Chief (the person, with no Chief) records what it verified itself of a lead's
+    /// finished feature: the feature is checked, and the person is told in the Chief's
+    /// words. A check by whoever made the change is not independent: the lead's own feature
+    /// is not its to check.
+    pub fn task_check(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        what: &str,
+    ) -> Result<Task, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger
+            .atomic(|| self.task_check_as_one(caller, project, task_id, what))
+    }
+
+    fn task_check_as_one(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        task_id: i64,
+        what: &str,
+    ) -> Result<Task, BoardError> {
+        self.lead(caller, project, "check a feature")?;
+        let task = self.task_in(project, task_id)?;
+        let label = task_label(task.id);
+        let Some(lead) = self.a_leads(&task)? else {
+            return refused(format!(
+                "{label} is not a lead's feature; a task's result is accepted: cf4 task accept {label}"
+            ));
+        };
+        self.owns(caller, &task, "check")?;
+        if !matches!(task.state, TaskState::Finished | TaskState::Checked) {
+            return refused(format!(
+                "{label} is not finished by its lead, {}, yet; it is checked once it is finished",
+                lead.name
+            ));
+        }
+        let what = what.trim();
+        if what.is_empty() {
+            return refused("say what you verified yourself, and how");
+        }
+        let now = self.now();
+        self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
+        self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
+        if let Caller::Member(member) = caller {
+            self.ledger.message_add(
+                &NewMessage {
+                    project_id: project.id,
+                    to: Party::Person,
+                    from: Party::Member(member.id),
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &text::checked_body(&label, &lead.name, what),
+                    reply_to: None,
+                },
+                now,
+            )?;
+        }
+        self.reread(task.id)
+    }
+
     /// Whether a task's result may be accepted. Nothing is changed: [`Board::accepted`]
     /// does that. The work is where its worker did it, in the project's folder: accepting
     /// changes nothing there.
@@ -1086,6 +1190,20 @@ impl Board {
         self.lead(caller, project, "accept a task")?;
         let task = self.task_in(project, task_id)?;
         self.owns(caller, &task, "accept")?;
+        // A lead's feature is finished by the lead, and checked by its owner.
+        if let Some(lead) = self.a_leads(&task)? {
+            let label = task_label(task.id);
+            return refused(if matches!(task.state, TaskState::Finished | TaskState::Checked) {
+                format!(
+                    "{label} was finished by its lead, {}; a feature is checked, not accepted. To record \
+                     what you verified yourself: cf4 task check {label} \"<what you verified, and how>\". \
+                     To send a defect back: cf4 task rework {label} \"<the defect, and how to see it>\"",
+                    lead.name
+                )
+            } else {
+                format!("{label} is {}'s feature, not finished yet; it is checked once it is finished", lead.name)
+            });
+        }
         if task.state == TaskState::Finished {
             return refused(format!(
                 "{} is finished: it was accepted before",
@@ -1138,39 +1256,44 @@ impl Board {
         self.lead(caller, project, "send a task back")?;
         let task = self.task_in(project, task_id)?;
         self.owns(caller, &task, "send back")?;
-        // A lead's feature is sent back also after it was accepted: a defect found later
-        // reopens it, and the lead finishes it again.
-        let a_leads = match task.assignee {
-            Some(holder) => self.ledger.member(holder)?.is_some_and(|member| member.role == MemberRole::Lead),
-            None => false,
+        let label = task_label(task.id);
+        // A lead's feature is sent back once it is finished, checked or not: a defect found
+        // later reopens it, and the lead finishes it again, beside whatever it holds now.
+        let lead = self.a_leads(&task)?;
+        let may = match &lead {
+            Some(_) => matches!(task.state, TaskState::Finished | TaskState::Checked),
+            None => task.state == TaskState::Done,
         };
-        let may = task.state == TaskState::Done || (a_leads && task.state == TaskState::Finished);
         if !may {
-            return refused(format!(
-                "{} is not reported as done; only a done task is sent back",
-                task_label(task.id)
-            ));
+            return refused(match &lead {
+                Some(lead) => format!(
+                    "{label} is not finished by its lead, {name}, yet; to tell it something, write to \
+                     it: cf4 say {name} \"<text>\"",
+                    name = lead.name
+                ),
+                None => format!("{label} is not reported as done; only a done task is sent back"),
+            });
         }
         let Some(member_id) = task.assignee else {
-            return refused(format!("{} is held by nobody", task_label(task.id)));
+            return refused(format!("{label} is held by nobody"));
         };
         if note.trim().is_empty() {
             return refused("say what to change");
         }
-        // A finished feature comes back to its lead only while the lead holds no other.
-        if task.state == TaskState::Finished {
-            if let Some(other) = self.ledger.open_task_of(member_id)? {
-                let lead = self.party_name(Party::Member(member_id))?;
-                return refused(format!(
-                    "{lead} holds {} now; a lead holds one feature at a time. Send the defect when \
-                     it has finished {}, or write to it: cf4 say {lead} \"<the defect>\"",
-                    task_label(other.id),
-                    task_label(other.id)
-                ));
-            }
-        }
         let now = self.now();
-        self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+        let body = match &lead {
+            Some(lead) => {
+                // Out of its hand: the feature the lead holds now stays as it is.
+                self.ledger.task_set_state(task.id, TaskState::Reopened, now)?;
+                self.ledger.task_set_check(task.id, None, now)?;
+                let in_hand = self.ledger.open_task_of(lead.id)?.map(|task| task_label(task.id));
+                text::feature_rework_body(&label, &self.party_name(caller.party())?, note.trim(), in_hand.as_deref())
+            }
+            None => {
+                self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+                text::rework_body(&label, note.trim())
+            }
+        };
         self.new_round(task.id)?;
         self.ledger.message_add(
             &NewMessage {
@@ -1179,7 +1302,7 @@ impl Board {
                 from: caller.party(),
                 task_id: Some(task.id),
                 kind: MessageKind::Task,
-                body: &text::rework_body(&task_label(task.id), note.trim()),
+                body: &body,
                 reply_to: None,
             },
             now,
@@ -1423,6 +1546,9 @@ impl Board {
         let Some(member) = self.ledger.member(member_id)? else {
             return Ok(false);
         };
+        if member.role == MemberRole::Lead {
+            return Ok(!self.to_ask_whether_finished(&member)?.is_empty());
+        }
         if member.role != MemberRole::Worker {
             return Ok(false);
         }
@@ -1487,10 +1613,63 @@ impl Board {
             .filter(|task| task.state == TaskState::Working))
     }
 
+    /// A lead's open features it is to be asked of as its turn ends: with nothing to read,
+    /// no task it gave still out, and no question of its own waiting, each open feature it
+    /// was not asked of yet (in this round of it).
+    fn to_ask_whether_finished(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
+        if !self.ledger.unread_for_member(lead.id)?.is_empty()
+            || !self.ledger.open_tasks_given_by(lead.id)?.is_empty()
+        {
+            return Ok(Vec::new());
+        }
+        let in_hand = self.ledger.open_task_of(lead.id)?;
+        if in_hand.as_ref().is_some_and(|task| task.state != TaskState::Working) {
+            return Ok(Vec::new());
+        }
+        let mut open: Vec<Task> = in_hand.into_iter().collect();
+        open.extend(self.ledger.reopened_of(lead.id)?);
+        open.retain(|task| !task.nudged);
+        open.sort_by_key(|task| task.id);
+        Ok(open)
+    }
+
+    /// A lead's turn ended with a feature open and nothing under it: it is asked, once,
+    /// whether the feature is finished. Only its own explicit finish brings the result on.
+    fn lead_turn_ended(&self, lead: &Member) -> Result<bool, BoardError> {
+        let open = self.to_ask_whether_finished(lead)?;
+        let Some(first) = open.first() else {
+            return Ok(false);
+        };
+        for task in &open {
+            self.ledger.task_set_nudged(task.id, true)?;
+        }
+        let to = match self.owner_of(first)? {
+            Party::Member(_) => "the Chief",
+            Party::Person | Party::Board => "the person",
+        };
+        let names: Vec<String> = open.iter().map(|task| task_label(task.id)).collect();
+        self.ledger.message_add(
+            &NewMessage {
+                project_id: lead.project_id,
+                to: Party::Member(lead.id),
+                from: Party::Board,
+                task_id: Some(first.id),
+                kind: MessageKind::Nudge,
+                body: &text::finished_yet_body(&names, to),
+                reply_to: None,
+            },
+            self.now(),
+        )?;
+        Ok(true)
+    }
+
     fn turn_ended_as_one(&self, member_id: i64, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
         let Some(member) = self.ledger.member(member_id)? else {
             return Ok(false);
         };
+        if member.role == MemberRole::Lead {
+            return self.lead_turn_ended(&member);
+        }
         if member.role != MemberRole::Worker {
             return Ok(false);
         }
@@ -1583,7 +1762,21 @@ impl Board {
             assignee,
             result: task.result.clone(),
             changed_at_ms: task.changed_at_ms,
+            checked: match &task.check {
+                Some(Check { what, by }) => Some(CheckView {
+                    by: self.party_name(*by)?,
+                    what: what.clone(),
+                }),
+                None => None,
+            },
         })
+    }
+
+    /// Every message of a project, to anyone, read or not, oldest first. Nothing is marked
+    /// read. The person's alone.
+    pub fn log(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        Self::person_only(caller, "read every message of the project")?;
+        Ok(self.ledger.messages_of(project.id)?)
     }
 
     /// Every message written to the person in a project, read or not, oldest first.
@@ -1601,6 +1794,10 @@ impl Board {
         Ok(MessageView {
             id: message_label(message.id),
             from: self.party_name(message.from)?,
+            from_role: match message.from {
+                Party::Member(id) => self.ledger.member(id)?.map(|member| member.role),
+                Party::Person | Party::Board => None,
+            },
             to: self.party_name(message.to)?,
             task_id: message.task_id.map(task_label),
             kind: message.kind,
@@ -1664,6 +1861,246 @@ mod tests {
         demo.board
             .assigned(&demo.chief, &task, &member)
             .unwrap()
+    }
+
+    /// A project with a lead and two workers, and a Chief when `with_chief`.
+    struct Leads {
+        board: Board,
+        project: Project,
+        chief: Option<Caller>,
+        lead: Caller,
+        w1: Caller,
+        w2: Caller,
+    }
+
+    fn leads(with_chief: bool) -> Leads {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let you = Caller::Person;
+        let project = board.project_add(&you, "/work/demo", None).unwrap();
+        let mut staff = vec![("lead1", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker)];
+        if with_chief {
+            staff.insert(0, ("chief", MemberRole::Chief));
+        }
+        for (name, role) in staff {
+            board
+                .member_add(&you, &project, name, role, "pi", None, &[], &format!("pass-{name}"))
+                .unwrap();
+        }
+        let caller = |name: &str| board.caller(Some(&format!("pass-{name}"))).unwrap();
+        Leads {
+            chief: with_chief.then(|| caller("chief")),
+            lead: caller("lead1"),
+            w1: caller("w1"),
+            w2: caller("w2"),
+            board,
+            project,
+        }
+    }
+
+    impl Leads {
+        fn chief(&self) -> &Caller {
+            self.chief.as_ref().unwrap()
+        }
+
+        /// The lead opens a feature, gives its one task to `worker`, which does it and reports;
+        /// the lead reads the report and accepts it. The feature is still the lead's, at work.
+        fn feature_built_by(&self, title: &str, worker: &Caller) -> Task {
+            let feature = self.board.feature_open(&self.lead, &self.project, title, "As briefed.").unwrap();
+            let task = self
+                .board
+                .task_new_given(&self.lead, &self.project, &format!("{title}: the file"), "Write it.", &member_of(worker).name)
+                .unwrap();
+            assert_eq!(self.board.inbox(worker, &self.project).unwrap().len(), 1);
+            self.board.task_finish(worker, None, "written").unwrap();
+            let read = self.board.inbox(&self.lead, &self.project).unwrap();
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].task_id, Some(task.id), "a worker's result goes to the lead that gave it");
+            let task = self.board.may_accept(&self.lead, &self.project, task.id).unwrap();
+            self.board.accepted(task.id).unwrap();
+            self.board.reread(feature.id).unwrap()
+        }
+
+        fn unread_for(&self, caller: &Caller) -> Vec<Message> {
+            self.board.ledger().unread_for_member(member_of(caller).id).unwrap()
+        }
+
+        fn results_about(&self, to: &Caller, task: &Task) -> usize {
+            self.board
+                .ledger()
+                .messages_of(self.project.id)
+                .unwrap()
+                .iter()
+                .filter(|m| m.to == Party::Member(member_of(to).id) && m.kind == MessageKind::Result && m.task_id == Some(task.id))
+                .count()
+        }
+    }
+
+    #[test]
+    fn a_leads_explicit_finish_frees_it_and_brings_the_chief_one_result_and_nothing_else() {
+        let l = leads(true);
+        let a = l.feature_built_by("A", &l.w1);
+        // Nothing of the worker's reached the Chief: routine work stays with the lead.
+        assert!(l.unread_for(l.chief()).is_empty());
+
+        let finished = l.board.task_finish(&l.lead, None, "hello.txt holds hi; I read it").unwrap();
+        assert_eq!(finished.state, TaskState::Finished);
+        let waiting = l.unread_for(l.chief());
+        assert_eq!(waiting.len(), 1);
+        assert_eq!((waiting[0].kind, waiting[0].task_id), (MessageKind::Result, Some(a.id)));
+        assert_eq!(waiting[0].from, Party::Member(member_of(&l.lead).id));
+
+        // The lead is free at once: it holds nothing, and opens its next feature.
+        assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
+        let b = l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+        assert_eq!(b.state, TaskState::Working);
+
+        // Finished once: a second finish is refused and queues nothing.
+        assert!(matches!(l.board.task_finish(&l.lead, Some(a.id), "again"), Err(BoardError::Refused(_))));
+        assert_eq!(l.results_about(l.chief(), &a), 1);
+        // And the lead decides nothing of its own feature.
+        assert!(l.board.may_accept(&l.lead, &l.project, a.id).is_err());
+        assert!(l.board.task_check(&l.lead, &l.project, a.id, "I checked it").is_err());
+    }
+
+    #[test]
+    fn a_feature_is_checked_only_by_its_owners_record_of_what_it_verified() {
+        let l = leads(true);
+        let a = l.feature_built_by("A", &l.w1);
+        // Not finished yet: nothing to check.
+        assert!(matches!(l.board.task_check(l.chief(), &l.project, a.id, "looked"), Err(BoardError::Refused(_))));
+        l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+
+        // An accept is not a check: the Chief is told how to record one.
+        let Err(BoardError::Refused(why)) = l.board.may_accept(l.chief(), &l.project, a.id) else {
+            panic!("a lead's finished feature is checked, not accepted")
+        };
+        assert!(why.contains("cf4 task check T-1"), "{why}");
+        assert!(matches!(l.board.task_check(l.chief(), &l.project, a.id, "  "), Err(BoardError::Refused(_))));
+        assert!(matches!(l.board.task_check(&l.w1, &l.project, a.id, "fine"), Err(BoardError::NotAllowed(_))));
+        // A worker's task is accepted, not checked.
+        let Err(BoardError::Refused(why)) = l.board.task_check(&l.lead, &l.project, 2, "fine") else {
+            panic!("a worker's task is not checked")
+        };
+        assert!(why.contains("accept"), "{why}");
+
+        let checked = l.board.task_check(l.chief(), &l.project, a.id, " read hello.txt: 2 bytes, 68 69 ").unwrap();
+        assert_eq!(checked.state, TaskState::Checked);
+        assert_eq!(
+            checked.check,
+            Some(Check { what: "read hello.txt: 2 bytes, 68 69".to_owned(), by: Party::Member(member_of(l.chief()).id) })
+        );
+        // And the person is told, in the Chief's words.
+        let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!((told[0].from, told[0].task_id), (Party::Member(member_of(l.chief()).id), Some(a.id)));
+        assert!(told[0].body.contains("read hello.txt: 2 bytes, 68 69"), "{}", told[0].body);
+    }
+
+    #[test]
+    fn a_defect_in_a_finished_feature_goes_back_to_its_lead_and_the_feature_in_hand_stays_as_it_was() {
+        let l = leads(true);
+        let a = l.feature_built_by("A", &l.w1);
+        l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+        l.board.task_check(l.chief(), &l.project, a.id, "read it").unwrap();
+        // The lead is at B, with a task of B's out with w2.
+        let b = l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
+        let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
+        let b_before = (l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap());
+
+        let reopened = l
+            .board
+            .rework(l.chief(), &l.project, a.id, "hello.txt holds hi! now, not hi")
+            .unwrap();
+        assert_eq!(reopened.state, TaskState::Reopened);
+        assert_eq!(reopened.check, None, "a feature sent back is not checked");
+        let defect = l.unread_for(&l.lead);
+        assert_eq!(defect.len(), 1);
+        assert_eq!(defect[0].task_id, Some(a.id));
+        assert!(defect[0].body.contains("hello.txt holds hi! now, not hi"), "{}", defect[0].body);
+        assert!(defect[0].body.contains("cf4 task finish T-1"), "{}", defect[0].body);
+        assert_eq!(l.board.inbox(&l.lead, &l.project).unwrap().len(), 1);
+
+        // B, and the task out under it, are as they were; B is the one in the lead's hand.
+        let b_after = (l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap());
+        assert_eq!(b_after, b_before);
+        assert_eq!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().map(|t| t.id), Some(b.id));
+        assert_eq!(l.board.ledger().open_task_of(member_of(&l.w2).id).unwrap().map(|t| t.id), Some(b_task.id));
+
+        // A finish that names no feature is refused while one is sent back: it names both.
+        let Err(BoardError::Refused(why)) = l.board.task_finish(&l.lead, None, "fixed") else {
+            panic!("which feature is finished is not guessed")
+        };
+        assert!(why.contains("T-1") && why.contains("T-3"), "{why}");
+        // Named, A is finished again; the Chief is brought one new result, and B is untouched.
+        let again = l.board.task_finish(&l.lead, Some(a.id), "hello.txt holds hi again").unwrap();
+        assert_eq!(again.state, TaskState::Finished);
+        assert_eq!(l.results_about(l.chief(), &a), 2);
+        assert_eq!(l.board.reread(b.id).unwrap(), b_before.0);
+        assert_eq!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().map(|t| t.id), Some(b.id));
+        // A feature that is not finished is not sent back.
+        assert!(matches!(l.board.rework(l.chief(), &l.project, b.id, "no"), Err(BoardError::Refused(_))));
+    }
+
+    #[test]
+    fn a_lead_that_ends_its_turn_with_its_feature_open_and_nothing_out_is_asked_once() {
+        let l = leads(true);
+        let lead = member_of(&l.lead).id;
+        let a = l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
+        let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
+        // A task of its own is out: the lead waits for it, and is asked nothing.
+        assert!(!l.board.turn_end_counts(lead).unwrap());
+        assert!(!l.board.turn_ended(lead).unwrap());
+        l.board.inbox(&l.w1, &l.project).unwrap();
+        l.board.task_finish(&l.w1, None, "written").unwrap();
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        // Reported, not yet accepted: still out.
+        assert!(!l.board.turn_ended(lead).unwrap());
+        l.board.accepted(l.board.may_accept(&l.lead, &l.project, task.id).unwrap().id).unwrap();
+
+        // Nothing out, nothing to read, the feature open: asked once whether it is finished.
+        assert!(l.board.turn_end_counts(lead).unwrap());
+        assert!(l.board.turn_ended(lead).unwrap());
+        let asked = l.unread_for(&l.lead);
+        assert_eq!(asked.len(), 1);
+        assert_eq!((asked[0].kind, asked[0].task_id), (MessageKind::Nudge, Some(a.id)));
+        assert!(asked[0].body.contains("cf4 task finish T-1"), "{}", asked[0].body);
+        // Asking finishes nothing.
+        assert_eq!(l.board.reread(a.id).unwrap().state, TaskState::Working);
+        l.board.inbox(&l.lead, &l.project).unwrap();
+        // Once: quiet again, nothing is written to anyone.
+        assert!(!l.board.turn_end_counts(lead).unwrap());
+        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(l.unread_for(&l.lead).is_empty());
+        assert!(l.unread_for(l.chief()).is_empty());
+        assert!(l.board.ledger().unread_for_person(l.project.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_lead_waiting_for_an_answer_is_not_asked_whether_it_is_finished() {
+        let l = leads(true);
+        let lead = member_of(&l.lead).id;
+        l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
+        l.board.ask(&l.lead, "Which file?").unwrap();
+        assert!(!l.board.turn_end_counts(lead).unwrap());
+        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(l.unread_for(&l.lead).is_empty());
+    }
+
+    #[test]
+    fn with_no_chief_a_leads_result_goes_to_the_person_who_checks_it() {
+        let l = leads(false);
+        let a = l.feature_built_by("A", &l.w1);
+        l.board.task_finish(&l.lead, None, "hello.txt holds hi").unwrap();
+        let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(a.id)));
+        assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
+
+        let checked = l.board.task_check(&Caller::Person, &l.project, a.id, "read it myself").unwrap();
+        assert_eq!(checked.state, TaskState::Checked);
+        assert_eq!(checked.check.map(|c| c.by), Some(Party::Person));
+        // Nobody writes to the person what the person did.
+        assert_eq!(l.board.ledger().unread_for_person(l.project.id).unwrap().len(), 1);
     }
 
     #[test]

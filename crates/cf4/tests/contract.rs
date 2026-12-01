@@ -6726,107 +6726,98 @@ const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 feature open 'S
 const LEAD_CHECKS_AND_FINISHES: &str = "cf4 inbox > /dev/null && grep -qx hi hello.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'hello.txt holds hi: w1 wrote it, and I read it myself' > /dev/null";
 const WORKER_WRITES_HI: &str = "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'wrote hi into hello.txt'";
 
-/// The one-lead flow on the stand-in. The person briefs a lead while the Chief is stopped;
-/// the lead opens its feature, gives a task to a worker, reads the worker's file, accepts it
-/// and finishes the feature. Meanwhile the stopped Chief is brought nothing but the feature's
-/// one result. Started again, it reads that result, accepts it and writes to the person, and
-/// the demo's verdict passes.
+/// The Lead demo on the stand-in. The person briefs a lead while the Chief is stopped. The
+/// lead builds A (T-1) with w1, finishes it, and starts B (T-3) at once, giving its task (T-4)
+/// to w2. Away the whole time, the Chief is brought nothing but A's one result. Brought back,
+/// it finds that hello.txt was changed (a planted defect) and sends A back while B is under way;
+/// the lead fixes A beside B and finishes it again; the Chief checks A, and then B. The demo's
+/// verdict passes, and nothing was relayed.
 #[test]
-fn a_lead_finishes_its_feature_while_the_chief_is_stopped_and_the_chief_is_brought_one_result() {
+fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_defect_of_a_back_while_b_is_under_way() {
     let scene = Scene::new(Door::TypedLine);
-    let read = scene.o("chief-read.txt");
-    scene.member(
-        "chief",
-        "chief",
-        &[&format!(
-            "cf4 inbox > {read} && cf4 task accept T-1 > /dev/null && cf4 say you 'T-1 is in: I read hello.txt myself and it holds hi.' > /dev/null"
-        )],
-    );
-    scene.cf4(&["team", "stop", "chief"]);
-    scene.member("lead1", "lead", &[LEAD_OPENS_AND_GIVES, LEAD_CHECKS_AND_FINISHES]);
-    scene.member("w1", "worker", &[WORKER_WRITES_HI]);
-    scene.cf4(&["say", "lead1", "Please get hello.txt added to this project, holding the single word hi."]);
-    scene.wait_task("T-1", TaskState::Done);
-    assert_eq!(scene.task_state("T-2"), Some(TaskState::Finished), "the lead accepted its worker's task");
-    // A lead's terminal is its own across its features: it was not ended with the task it
-    // accepted, nor with its own.
-    assert!(member_shown(&scene, "lead1").running);
-    // Stopped the whole time, the Chief holds the feature's one result and nothing else: no
-    // note of the lead's turns that ended with the feature open, none of the worker's task.
-    std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
-    let chief = member_shown(&scene, "chief");
-    assert!(!chief.running && chief.unread == 1, "{chief:?}");
-    // The demo's own look at that half says the same.
-    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
-        .args(["--lead-finished", "lead1"])
-        .args([scene.project.as_os_str()])
-        .args(["10"])
-        .env("CF4_SOCKET", &scene.host.socket)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&done.stdout);
-    assert!(done.success() && said.starts_with("LEAD DONE: lead1 finished T-1") && said.ends_with("FEATURE T-1\n"), "{said}");
-
-    // Back, it is brought that result, once, and acts on it.
-    scene.cf4(&["team", "start", "chief"]);
-    scene.wait_task("T-1", TaskState::Finished);
-    let brought = scene.out("chief-read.txt");
-    assert_eq!(brought.matches("result from lead1 · T-1").count(), 1, "{brought}");
-    assert!(brought.contains("T-1 is finished by its lead, lead1: hello.txt holds hi: w1 wrote it, and I read it myself"), "{brought}");
-    // It is told to check on its own, and then to tell the person what it checked.
-    assert!(brought.contains("Check it on your own") && brought.contains("tell the person what you checked yourself"), "{brought}");
-    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
-        .args([scene.project.as_os_str()])
-        .args(["30"])
-        .env("CF4_SOCKET", &scene.host.socket)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&done.stdout);
-    assert!(done.success() && said.starts_with("DEMO PASSED"), "{said}");
-}
-
-/// The Chief sends a defect straight back to the lead after it accepted the feature: the
-/// feature is the lead's again, the lead fixes it and finishes it again, and the Chief is
-/// brought the one new result.
-#[test]
-fn the_chief_sends_a_defect_back_to_the_lead_after_accepting_and_gets_one_new_result() {
-    let scene = Scene::new(Door::TypedLine);
-    let (lead_read, chief_read) = (scene.o("lead-read.txt"), scene.o("chief-read.txt"));
+    let (chief_read, lead_read, go_b) = (scene.o("chief-read.txt"), scene.o("lead-read.txt"), scene.o("go-b"));
     scene.member(
         "chief",
         "chief",
         &[
-            "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null && cf4 task rework T-1 'hello.txt must also say bye, on a second line' > /dev/null",
-            &format!("cf4 inbox > {chief_read} && cf4 task accept T-1 > /dev/null"),
+            &format!("cf4 inbox > {chief_read} && (grep -qx hi hello.txt || cf4 task rework T-1 \"hello.txt holds $(cat hello.txt), not hi\" > /dev/null)"),
+            &format!("cf4 inbox >> {chief_read} && grep -qx hi hello.txt && cf4 task check T-1 'read hello.txt: it holds hi' > /dev/null"),
+            &format!("cf4 inbox >> {chief_read} && grep -qx bye bye.txt && cf4 task check T-3 'read bye.txt: it holds bye' > /dev/null"),
         ],
     );
+    scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
         "lead",
         &[
             LEAD_OPENS_AND_GIVES,
-            LEAD_CHECKS_AND_FINISHES,
-            &format!("cf4 inbox > {lead_read} && printf 'hi\\nbye\\n' > hello.txt && cf4 task finish 'hello.txt holds hi and bye' > /dev/null"),
+            &format!(
+                "{LEAD_CHECKS_AND_FINISHES} && cf4 feature open 'Say bye' --brief 'bye.txt holding bye' > /dev/null && \
+                 cf4 task new 'Write bye' --brief 'Write the single word bye into bye.txt.' --to w2 > /dev/null"
+            ),
+            &format!("cf4 inbox > {lead_read} && echo hi > hello.txt && cf4 task finish T-1 'hello.txt holds hi again; I read it' > /dev/null"),
+            "cf4 inbox > /dev/null && grep -qx bye bye.txt && cf4 task accept T-4 > /dev/null && cf4 task finish 'bye.txt holds bye; I read it' > /dev/null",
         ],
     );
     scene.member("w1", "worker", &[WORKER_WRITES_HI]);
-    scene.cf4(&["say", "lead1", "Please get hello.txt added to this project, holding the single word hi."]);
-    wait(30, "the Chief to accept the fixed feature", || scene.out("chief-read.txt").contains("hi and bye"));
-    scene.wait_task("T-1", TaskState::Finished);
-    let sent_back = scene.out("lead-read.txt");
-    assert!(sent_back.contains("task from chief · T-1") && sent_back.contains("must also say bye"), "{sent_back}");
-    assert_eq!(std::fs::read(scene.project.join("hello.txt")).unwrap(), b"hi\nbye\n");
-    let store = store_of(&scene);
-    let project = store.projects().unwrap()[0].id;
-    let chief = store.member_by_name(project, "chief").unwrap().unwrap();
-    let results = store
-        .messages_for_person(project)
-        .unwrap()
-        .len();
-    assert_eq!(results, 0, "nothing was written to the person here");
-    assert!(waiting_for(&scene, "chief").is_empty());
-    let _ = chief;
+    scene.member(
+        "w2",
+        "worker",
+        &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
+    );
+    scene.cf4(&["say", "lead1", "A, then B: hello.txt holding hi, then bye.txt holding bye."]);
+
+    // Away: A finished, B in hand, A's one result waiting for the Chief, said by the demo's
+    // own first look.
+    let away = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+        .args(["--lead-away", "lead1"])
+        .args([scene.project.as_os_str()])
+        .args(["30"])
+        .env("CF4_SOCKET", &scene.host.socket)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&away.stdout);
+    assert!(away.success() && said.ends_with("FEATURES T-1 T-3\n"), "{said}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Finished), "the lead accepted its worker's task");
+    assert!(scene.cf4(&["board"]).contains("T-1  finished by lead1  lead1  Say hi"), "{}", scene.cf4(&["board"]));
+    assert!(member_shown(&scene, "lead1").running, "a lead's terminal is its own across its features");
+    assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
+
+    // The planted defect, and the Chief back.
+    std::fs::write(scene.project.join("hello.txt"), "hi!\n").unwrap();
+    scene.cf4(&["team", "start", "chief"]);
+    scene.wait_task("T-1", TaskState::Reopened);
+    // B, and its worker's task, go on as they were.
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
+    assert_eq!(scene.task_state("T-4"), Some(TaskState::Working));
+    // Fixed beside B and finished again; only then may B's worker finish.
+    scene.wait_task("T-1", TaskState::Checked);
+    let defect = scene.out("lead-read.txt");
+    assert!(defect.contains("task from chief · T-1") && defect.contains("hello.txt holds hi!, not hi"), "{defect}");
+    assert!(defect.contains("T-3 stays in your hand as it is"), "{defect}");
+    std::fs::write(&go_b, "").unwrap();
+    scene.wait_task("T-3", TaskState::Checked);
+
+    let brought = scene.out("chief-read.txt");
+    assert_eq!(brought.matches("result from lead1 · T-1").count(), 2, "one for each finish: {brought}");
+    assert_eq!(brought.matches("result from lead1 · T-3").count(), 1, "{brought}");
+    assert!(brought.contains("cf4 task check T-1"), "{brought}");
+    let checked = scene.cf4(&["task", "show", "T-1"]);
+    assert!(checked.contains("Checked by chief: read hello.txt: it holds hi"), "{checked}");
+    // What the Chief verified is written to the person by the board, in the Chief's words.
+    let for_you = scene.cf4(&["messages"]);
+    assert!(for_you.contains("T-1, finished by lead1, is checked. What I verified myself: read hello.txt: it holds hi"), "{for_you}");
+
+    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+        .args(["--lead-demo", "lead1"])
+        .args([scene.project.as_os_str()])
+        .args(["30", "T-1", "hello.txt", "hi", "T-3", "bye.txt", "bye"])
+        .env("CF4_SOCKET", &scene.host.socket)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&done.stdout);
+    assert!(done.success() && said.starts_with("DEMO PASSED") && said.contains("while T-3 was under way"), "{said}");
 }
 
 /// The lead's finish and its result for the Chief are one change: a host that ends between
@@ -6845,7 +6836,7 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
                 "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && \
                  cf4 task finish 'hello.txt holds hi' > {first} 2>&1"
             ),
-            &format!("cf4 inbox > /dev/null; cf4 task finish 'hello.txt holds hi' > {again} 2>&1; cf4 task finish 'again' >> {again} 2>&1"),
+            &format!("cf4 inbox > /dev/null; cf4 task finish 'hello.txt holds hi' > {again} 2>&1; cf4 task finish T-1 'again' >> {again} 2>&1"),
         ],
     );
     scene.cf4(&["say", "lead1", "Open your feature and finish it."]);
@@ -6857,26 +6848,26 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     assert!(waiting_for(&scene, "chief").is_empty(), "nor its result");
     scene.cf4(&["project", "resume"]);
     scene.cf4(&["say", "lead1", "Finish it again."]);
-    wait(30, "the lead's finish made again", || scene.out("finish-2.txt").contains("already reported as done"));
+    wait(30, "the lead's finish made again", || scene.out("finish-2.txt").contains("finished already"));
     let said = scene.out("finish-2.txt");
-    assert!(said.starts_with("T-1  done  lead1  Say hi"), "{said}");
-    assert_eq!(scene.task_state("T-1"), Some(TaskState::Done));
+    assert!(said.starts_with("T-1  finished  lead1  Say hi"), "{said}");
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
     // One result for the Chief; the finish made a second time was refused, and queued none.
     assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
 }
 
-/// A feature given to a lead as a task: the lead finishes it, the Chief accepts it. Sent back
-/// after the lead has opened another, it is refused in words: a lead holds one feature at a
-/// time.
+/// A feature given to a lead by the person, as a task: the lead finishes it, and its result
+/// goes to the Chief, which checks it rather than accepting it. Sent back after the lead has
+/// opened its next, it is reopened beside that one, which stays in the lead's hand.
 #[test]
-fn a_feature_given_to_a_lead_comes_back_to_it_only_while_it_holds_no_other() {
+fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_back_beside_the_next() {
     let scene = Scene::new(Door::TypedLine);
-    let (rework, chief_read) = (scene.o("rework.txt"), scene.o("chief-read.txt"));
+    let (rework, accept, chief_read) = (scene.o("rework.txt"), scene.o("accept.txt"), scene.o("chief-read.txt"));
     scene.member(
         "chief",
         "chief",
         &[
-            &format!("cf4 inbox > {chief_read} && cf4 task accept T-1 > /dev/null"),
+            &format!("cf4 inbox > {chief_read}; cf4 task accept T-1 > {accept} 2>&1; cf4 task check T-1 'read hello.txt: hi' > /dev/null"),
             &format!("cf4 inbox > /dev/null; cf4 task rework T-1 'hello.txt must also say bye' > {rework} 2>&1"),
         ],
     );
@@ -6885,21 +6876,75 @@ fn a_feature_given_to_a_lead_comes_back_to_it_only_while_it_holds_no_other() {
         "lead",
         &[
             "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi; I wrote and read it myself' > /dev/null",
-            "cf4 inbox > /dev/null && cf4 feature open 'Next' --brief 'another feature' > /dev/null",
+            "cf4 inbox > /dev/null && cf4 feature open 'Next' --brief 'another feature' > /dev/null && cf4 task new 'Part' --to w1 > /dev/null",
+            "cf4 inbox > /dev/null",
         ],
     );
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     // Given by the person, as a task: the lead holds it, and its result goes to the Chief.
     let given = scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     assert!(given.starts_with("T-1  queued  lead1  Say hi"), "{given}");
-    scene.wait_task("T-1", TaskState::Finished);
+    scene.wait_task("T-1", TaskState::Checked);
     assert!(scene.out("chief-read.txt").contains("T-1 is finished by its lead, lead1"), "{}", scene.out("chief-read.txt"));
+    // An accept is not a check: refused, with how to record one.
+    assert!(scene.out("accept.txt").contains("cf4 task check T-1"), "{}", scene.out("accept.txt"));
     scene.cf4(&["say", "lead1", "Open the next one."]);
     scene.wait_task("T-2", TaskState::Working);
     scene.cf4(&["say", "chief", "Send T-1 back."]);
-    wait(20, "the Chief's send-back", || !scene.out("rework.txt").is_empty());
+    scene.wait_task("T-1", TaskState::Reopened);
     let said = scene.out("rework.txt");
-    assert!(said.contains("lead1 holds T-2 now; a lead holds one feature at a time"), "{said}");
-    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    assert!(said.starts_with("T-1  reopened  lead1  Say hi"), "{said}");
+    // The next stays in the lead's hand, and its task out with w1.
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+    assert_eq!(scene.task_state("T-3"), Some(TaskState::Working));
+}
+
+/// A lead whose turn ends with its feature open, nothing of its own out and no question
+/// waiting is asked once, by the board, whether the feature is finished; asking finishes
+/// nothing, and nothing goes to the Chief. With each way a harness hands over what the agent
+/// said as a turn ends.
+fn a_lead_quiet_with_its_feature_open_is_asked_once(scene: Scene) {
+    let asked = scene.o("asked.txt");
+    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["team", "stop", "chief"]);
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            // Its own hands: the feature open, the file written, and no finish.
+            "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'hello.txt holding hi' > /dev/null && echo hi > hello.txt",
+            &format!("cf4 inbox > {asked}"),
+            "cf4 inbox > /dev/null",
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Get hello.txt holding hi added."]);
+    wait(20, "the board's question", || scene.out("asked.txt").contains("Is it finished?"));
+    let said = scene.out("asked.txt");
+    assert!(said.contains("nudge from board · T-1") && said.contains("cf4 task finish T-1"), "{said}");
+    // Once: quiet again, the lead is asked nothing more, and nothing reaches the Chief.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "asking finishes nothing");
+    assert!(waiting_for(&scene, "lead1").is_empty());
+    assert!(waiting_for(&scene, "chief").is_empty());
+    let store = store_of(&scene);
+    let project = store.projects().unwrap()[0].id;
+    let nudges = store.messages_of(project).unwrap().iter().filter(|m| m.kind == cf_proto::MessageKind::Nudge).count();
+    assert_eq!(nudges, 1);
+}
+
+#[test]
+fn a_lead_quiet_with_its_feature_open_is_asked_once_when_its_harness_says_nothing() {
+    a_lead_quiet_with_its_feature_open_is_asked_once(Scene::new(Door::TypedLine));
+}
+
+#[test]
+fn a_lead_quiet_with_its_feature_open_is_asked_once_when_its_harness_leaves_what_was_said_in_a_file() {
+    a_lead_quiet_with_its_feature_open_is_asked_once(Scene::saying());
+}
+
+#[test]
+fn a_lead_quiet_with_its_feature_open_is_asked_once_when_its_harness_says_it_with_its_report() {
+    a_lead_quiet_with_its_feature_open_is_asked_once(Scene::saying_with_its_report());
 }
 
 /// Who decides what: a coordinator decides on what it owns and on nothing else.

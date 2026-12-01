@@ -5,7 +5,7 @@ import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
 import { CELL_HOLDS, cellOf, groupMarks, holdsTask, lanesOf, waitingForYou } from "./lanes";
 
-const member = (name: string, role: "chief" | "worker"): MemberView => ({
+const member = (name: string, role: MemberView["role"]): MemberView => ({
   name,
   role,
   harness: "codex",
@@ -27,6 +27,7 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
   assignee,
   result: null,
   changedAtMs: 0,
+  checked: null,
 });
 
 const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({
@@ -80,7 +81,18 @@ describe("the board's rows", () => {
       waiting: ["T-3"],
       done: ["T-4"],
       finished: ["T-5"],
+      checked: [],
+      reopened: [],
     });
+  });
+
+  it("shows a lead's checked feature with the finished, and one sent back with the work under way", () => {
+    const tasks = [task(1, "checked", "lead1"), task(2, "reopened", "lead1"), task(3, "working", "lead1")];
+    const [lane] = lanesOf(board([member("lead1", "lead")], tasks)).workers;
+    expect(lane?.cells.finished.map((one) => one.id)).toEqual(["T-1"]);
+    expect(lane?.cells.working.map((one) => one.id)).toEqual(["T-2", "T-3"]);
+    expect(lane?.cells.checked).toEqual([]);
+    expect(lane?.cells.reopened).toEqual([]);
   });
 });
 

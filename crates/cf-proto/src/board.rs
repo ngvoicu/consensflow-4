@@ -53,8 +53,15 @@ pub enum TaskState {
     Waiting,
     /// Its member reported the result; not accepted yet.
     Done,
-    /// Accepted and merged.
+    /// A worker's task: its result accepted. A lead's feature: finished by its lead, which
+    /// is free for its next; its one result went to the Chief (to the person with none).
     Finished,
+    /// A lead's feature, finished, and checked by the Chief (by the person with no Chief):
+    /// it recorded what it verified itself.
+    Checked,
+    /// A lead's feature, sent back with a defect after it was finished. Its lead fixes it
+    /// beside whatever feature it holds now, and finishes it again.
+    Reopened,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -164,6 +171,20 @@ pub struct TaskView {
     /// was accepted.
     #[ts(type = "number")]
     pub changed_at_ms: u64,
+    /// What the Chief (the person, with no Chief) recorded it verified itself of a lead's
+    /// finished feature, and who: there while the feature is checked.
+    pub checked: Option<CheckView>,
+}
+
+/// A check of a lead's feature, as it was recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CheckView {
+    /// Who checked it: the Chief's name, or `you`.
+    pub by: String,
+    /// What it verified itself, and how, in its own words.
+    pub what: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -173,6 +194,8 @@ pub struct MessageView {
     /// `m-<n>`.
     pub id: String,
     pub from: String,
+    /// The role of the team member it is from; none for the person or the board.
+    pub from_role: Option<MemberRole>,
     pub to: String,
     pub task_id: Option<String>,
     pub kind: MessageKind,
@@ -297,9 +320,17 @@ pub enum BoardCall {
     TaskAccept {
         task_id: String,
     },
+    /// Sends a task back with what to change: a worker's reported task, or a lead's finished
+    /// feature, which goes back to its lead beside whatever feature it holds now.
     TaskRework {
         task_id: String,
         note: String,
+    },
+    /// The Chief (the person, with no Chief) records what it verified itself of a lead's
+    /// finished feature: the feature is checked. It is written to the person.
+    TaskCheck {
+        task_id: String,
+        what: String,
     },
     TaskFinish {
         task_id: Option<String>,
@@ -309,6 +340,9 @@ pub enum BoardCall {
     /// Every message written to the person in the project, read or not, oldest first. Marks
     /// nothing read. The person's alone.
     ForYou,
+    /// Every message in the project, to anyone and from anyone, read or not, oldest first.
+    /// Marks nothing read. The person's alone.
+    Log,
     Ask {
         question: String,
     },
@@ -391,6 +425,10 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::ForYou`] lists.
     ForYou {
+        messages: Vec<MessageView>,
+    },
+    /// What [`BoardCall::Log`] lists.
+    Log {
         messages: Vec<MessageView>,
     },
     Inbox {

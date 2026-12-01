@@ -57,6 +57,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::Harnesses
             | BoardCall::TaskShow { .. }
             | BoardCall::ForYou
+            | BoardCall::Log
     )
 }
 
@@ -956,6 +957,9 @@ impl BoardRuntime {
             BoardCall::TaskRework { task_id, note } => {
                 task(board.rework(caller, project, Self::task_id(&task_id)?, &note)?)
             }
+            BoardCall::TaskCheck { task_id, what } => {
+                task(board.task_check(caller, project, Self::task_id(&task_id)?, &what)?)
+            }
             BoardCall::TaskFinish { task_id, result } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
                 task(board.task_finish(caller, id, &result)?)
@@ -967,6 +971,14 @@ impl BoardRuntime {
                     .map(|message| board.message_view(message))
                     .collect::<Result<_, _>>()?;
                 Ok(BoardReply::ForYou { messages })
+            }
+            BoardCall::Log => {
+                let messages = board
+                    .log(caller, project)?
+                    .iter()
+                    .map(|message| board.message_view(message))
+                    .collect::<Result<_, _>>()?;
+                Ok(BoardReply::Log { messages })
             }
             BoardCall::Inbox => {
                 // A member is brought one message a turn. One that has read in this turn and

@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use cf_engine::text::guidance;
 use cf_proto::board::PERSON;
 use cf_proto::{
-    BoardReply, BoardView, MessageKind, MessageView, ProgramState, MemberView, TaskState,
-    TaskView,
+    BoardReply, BoardView, MemberRole, MessageKind, MessageView, ProgramState, MemberView,
+    TaskState, TaskView,
 };
 
 fn state_word(state: TaskState) -> &'static str {
@@ -17,6 +17,8 @@ fn state_word(state: TaskState) -> &'static str {
         TaskState::Waiting => "waiting",
         TaskState::Done => "done",
         TaskState::Finished => "finished",
+        TaskState::Checked => "checked",
+        TaskState::Reopened => "reopened",
     }
 }
 
@@ -55,11 +57,24 @@ fn member_status(member: &MemberView) -> String {
     word
 }
 
-fn task_line(task: &TaskView) -> String {
+/// A task's state as the board says it: a lead's feature is finished by its lead, and
+/// checked by whoever checked it.
+fn task_state(task: &TaskView, members: &[MemberView]) -> String {
+    let by_a_lead = members
+        .iter()
+        .any(|member| Some(member.name.as_str()) == task.assignee.as_deref() && member.role == MemberRole::Lead);
+    match (task.state, &task.checked) {
+        (TaskState::Checked, Some(check)) => format!("checked by {}", check.by),
+        (TaskState::Finished, _) if by_a_lead => format!("finished by {}", task.assignee.as_deref().unwrap_or("its lead")),
+        (state, _) => state_word(state).to_owned(),
+    }
+}
+
+fn task_line(task: &TaskView, members: &[MemberView]) -> String {
     format!(
         "{}  {}  {}  {}",
         task.id,
-        state_word(task.state),
+        task_state(task, members),
         task.assignee.as_deref().unwrap_or("nobody"),
         task.title
     )
@@ -82,7 +97,10 @@ pub fn board(view: &BoardView) -> String {
             .iter()
             .find(|task| {
                 task.assignee.as_deref() == Some(member.name.as_str())
-                    && !matches!(task.state, TaskState::Backlog | TaskState::Finished)
+                    && !matches!(
+                        task.state,
+                        TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Reopened
+                    )
             })
             .map(|task| format!("  holds {}", task.id))
             .unwrap_or_default();
@@ -123,7 +141,7 @@ pub fn board(view: &BoardView) -> String {
         out.push_str("  none yet\n");
     }
     for task in &view.tasks {
-        let _ = writeln!(out, "  {}", task_line(task));
+        let _ = writeln!(out, "  {}", task_line(task, &view.members));
     }
     if view.unread_for_you > 0 {
         let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
@@ -149,7 +167,8 @@ fn message(message: &MessageView) -> String {
     let _ = write!(out, "\n{}\n", message.body);
     // What to do next is said to an agent; the person knows their own commands.
     if to_agent {
-        if let Some(next) = guidance(message.kind, message.task_id.as_deref(), &message.id) {
+        let from_lead = message.from_role == Some(MemberRole::Lead);
+        if let Some(next) = guidance(message.kind, message.task_id.as_deref(), &message.id, from_lead) {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
             let _ = write!(out, "\n{}\n", cf_engine::text::FROM_THE_PERSON);
@@ -177,6 +196,16 @@ pub fn reply(reply: &BoardReply) -> String {
     match reply {
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
+        BoardReply::Log { messages } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
+        // Every message, with who it went to: the log is the person's, of everyone's.
+        BoardReply::Log { messages } => messages.iter().fold(String::new(), |mut out, m| {
+            let _ = write!(out, "{} · {} from {} to {}", m.id, kind_word(m.kind), m.from, m.to);
+            if let Some(task) = &m.task_id {
+                let _ = write!(out, " · {task}");
+            }
+            let _ = write!(out, "\n{}\n---\n", m.body);
+            out
+        }),
         BoardReply::Projects { projects } if projects.is_empty() => {
             "No projects yet. Add the folder you are in with: cf4 project add\n".to_owned()
         }
@@ -289,13 +318,17 @@ pub fn reply(reply: &BoardReply) -> String {
         ),
         BoardReply::Board { board: view } => board(view),
         BoardReply::Task { task } => {
-            let mut out = task_line(task);
+            // Shown alone, without the team: its state in the board's own word.
+            let mut out = task_line(task, &[]);
             out.push('\n');
             if !task.brief.is_empty() {
                 let _ = writeln!(out, "{}", task.brief);
             }
             if let Some(result) = &task.result {
                 let _ = writeln!(out, "Result: {result}");
+            }
+            if let Some(check) = &task.checked {
+                let _ = writeln!(out, "Checked by {}: {}", check.by, check.what);
             }
             out
         }
@@ -352,12 +385,12 @@ mod tests {
     use cf_proto::ProjectView;
 
     use super::*;
-    use cf_proto::MemberRole;
 
     fn note(kind: MessageKind, to: &str, task: Option<&str>) -> MessageView {
         MessageView {
             id: "m-4".to_owned(),
             from: "chief".to_owned(),
+            from_role: Some(MemberRole::Chief),
             to: to.to_owned(),
             task_id: task.map(str::to_owned),
             kind,
@@ -530,6 +563,7 @@ mod tests {
                 assignee: Some("w1".to_owned()),
                 result: None,
                 changed_at_ms: 0,
+                checked: None,
             }],
             unread_for_you: 2,
             change: 0,

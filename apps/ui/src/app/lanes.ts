@@ -5,6 +5,7 @@ import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
+import { columnOf, inHand } from "./words";
 
 /** A row's tasks, by the column they are in. */
 export type Cells = Record<TaskState, TaskView[]>;
@@ -32,7 +33,7 @@ export interface Lanes {
   workers: Lane[];
 }
 
-const empty = (): Cells => ({ backlog: [], queued: [], working: [], waiting: [], done: [], finished: [] });
+const empty = (): Cells => ({ backlog: [], queued: [], working: [], waiting: [], done: [], finished: [], checked: [], reopened: [] });
 
 export function lanesOf(board: BoardView): Lanes {
   const workers: Lane[] = board.members
@@ -44,9 +45,9 @@ export function lanesOf(board: BoardView): Lanes {
   for (const task of board.tasks) {
     const lane = task.assignee === null ? undefined : byName.get(task.assignee);
     if (lane) {
-      lane.cells[task.state].push(task);
+      lane.cells[columnOf(task.state)].push(task);
     } else {
-      others[task.state].push(task);
+      others[columnOf(task.state)].push(task);
       any = true;
     }
   }
@@ -70,7 +71,7 @@ export function cellOf(tasks: TaskView[]): Cell {
 
 /** Whether a member has a task in hand: one that is on the board and not finished. */
 export function holdsTask(board: BoardView, member: MemberView): boolean {
-  return board.tasks.some((task) => task.assignee === member.name && task.state !== "finished");
+  return board.tasks.some((task) => task.assignee === member.name && inHand(task));
 }
 
 export type Mark = "working" | "waiting" | "attention" | "done";

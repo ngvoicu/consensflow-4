@@ -18,7 +18,9 @@ For an agent on the team
 For a lead
   cf4 feature open \"<title>\" [--brief \"<text>\"]
                                       put the feature you were briefed on onto the board: you
-                                      hold it; cf4 task finish sends its one result to the Chief
+                                      hold it
+  cf4 task finish [T-n] \"<result>\"    finish it: its one result goes to the Chief, and you
+                                      are free for your next. Name it when one was sent back
 
 For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
@@ -27,7 +29,12 @@ For the Chief, a lead, and for you
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
                                       in the project's folder already
-  cf4 task rework <T-n> \"<note>\"      send a done task back
+  cf4 task rework <T-n> \"<note>\"      send a done task back, or a lead's finished feature
+                                      to its lead, beside what it holds now
+
+For the Chief, and for you
+  cf4 task check <T-n> \"<what>\"       record what you verified yourself of a lead's finished
+                                      feature: it is shown checked, and the person is told
 
 You only, from a terminal of your own
   cf4 screen <name>                   what a team member's terminal shows now
@@ -42,6 +49,7 @@ You only, from a terminal of your own
   cf4 harnesses                       the harnesses this host runs, and which are installed
   cf4 messages                        everything written to you in this project, read or not;
                                       nothing is marked read
+  cf4 messages --all                  every message in this project, to anyone
   cf4 team add <name> --harness <harness> [--role chief|lead|worker] [--model <model>]
                [-- <your own arguments for the harness>]
   cf4 team change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
@@ -102,6 +110,10 @@ fn shape_of(verb: &[&str]) -> Shape {
             switches: &["--watch"],
             ..Shape::default()
         },
+        ["messages", ..] => Shape {
+            switches: &["--all"],
+            ..Shape::default()
+        },
         ["project", "add"] => Shape {
             values: &["--name"],
             ..Shape::default()
@@ -126,7 +138,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["ask", ..] => text(1),
         ["say" | "answer", ..] | ["project", "rename" | "describe"] | ["task", "finish"] => text(2),
-        ["task", "rework"] => text(3),
+        ["task", "rework" | "check"] => text(3),
         _ => Shape::default(),
     }
 }
@@ -403,7 +415,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["messages", ..] => {
             no_more(&all, 1, "messages")?;
-            Command::Call(BoardCall::ForYou)
+            if line.switch("--all") {
+                Command::Call(BoardCall::Log)
+            } else {
+                Command::Call(BoardCall::ForYou)
+            }
         }
         ["ask", ..] => Command::Call(BoardCall::Ask {
             question: text_of(&all[1..], "the question")?,
@@ -549,6 +565,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["task", "rework"] => Command::Call(BoardCall::TaskRework {
             task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
             note: text_of(all.get(3..).unwrap_or(&[]), "what to change")?,
+        }),
+        ["task", "check"] => Command::Call(BoardCall::TaskCheck {
+            task_id: one(&all, 2, "which feature (T-<n>)")?.to_owned(),
+            what: text_of(all.get(3..).unwrap_or(&[]), "what you verified yourself, and how")?,
         }),
         ["task", "finish"] => {
             // A task may be named first; without one it is the task the member holds. Named
@@ -811,6 +831,8 @@ mod tests {
     fn an_agents_commands_read_as_their_calls() {
         assert_eq!(call(&["inbox"]), BoardCall::Inbox);
         assert_eq!(call(&["messages"]), BoardCall::ForYou);
+        assert_eq!(call(&["messages", "--all"]), BoardCall::Log);
+        assert!(parsed(&["messages", "--some"]).is_err());
         assert_eq!(
             call(&["feature", "open", "Say", "hi", "--brief", "Write hi."]),
             BoardCall::FeatureOpen { title: "Say hi".to_owned(), brief: "Write hi.".to_owned() }
@@ -909,6 +931,11 @@ mod tests {
             }
         );
         assert!(parsed(&["task", "assign", "T-1"]).is_err());
+        assert_eq!(
+            call(&["task", "check", "T-1", "read", "hello.txt:", "2", "bytes"]),
+            BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "read hello.txt: 2 bytes".to_owned() }
+        );
+        assert!(parsed(&["task", "check", "T-1"]).is_err());
     }
 
     #[test]

@@ -44,6 +44,7 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   assignee,
   result: null,
   changedAtMs: 0,
+  checked: null,
   ...over,
 });
 const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou, change: 1 });
@@ -105,6 +106,39 @@ describe("the board", () => {
     const cell = page.querySelector("tr[data-member='w1'] td[data-state='finished']");
     expect(cell?.querySelectorAll(".card")).toHaveLength(0);
     expect(text(cell?.querySelector(".stack-count"))).toBe("5");
+  });
+
+  it("says whose a lead's feature's state is: finished by the lead, checked by the Chief, or sent back", () => {
+    const lead = member("lead1", { role: "lead" });
+    const page = drawn(
+      <BoardPage
+        bridge={bridge}
+        board={board(
+          [chief(), lead, member("w1")],
+          [
+            task(1, "checked", "lead1", { checked: { by: "chief", what: "read hello.txt: hi" } }),
+            task(3, "finished", "lead1"),
+            task(5, "reopened", "lead1"),
+            task(2, "finished", "w1"),
+          ],
+        )}
+        actions={actions()}
+      />,
+    );
+    const markOf = (id: string) => {
+      const card = [...page.querySelectorAll(".card")].find((one) => one.querySelector(".card-number")?.textContent === id);
+      return card?.querySelector(".card-mark")?.textContent ?? null;
+    };
+    expect(markOf("T-1")).toBe("Checked by Chief");
+    expect(markOf("T-3")).toBe("Finished by Lead");
+    expect(markOf("T-5")).toBe("Reopened");
+    // A worker's accepted task is finished, and says nothing more.
+    expect(markOf("T-2")).toBeNull();
+    // Checked is shown with the finished, and a feature sent back with the work under way.
+    const columnOf = (id: string) =>
+      [...page.querySelectorAll("td[data-state]")].find((cell) => [...cell.querySelectorAll(".card-number")].some((n) => n.textContent === id))?.getAttribute("data-state");
+    expect(columnOf("T-1")).toBe("finished");
+    expect(columnOf("T-5")).toBe("working");
   });
 
   it("says of a lead that it is a lead", () => {
@@ -252,6 +286,15 @@ describe("a terminal's card", () => {
 describe("a task's drawer", () => {
   const drawer = (one: TaskView, members: MemberView[] = [chief(), member("w1"), member("w2")]) => drawn(<TaskDrawer bridge={bridge} board={board(members, [one])} task={one} onClose={nothing} onChanged={nothing} />);
 
+  it("shows a lead's checked feature with what the Chief verified, and offers no accept", () => {
+    const page = drawer(task(1, "checked", "lead1", { result: "hello.txt holds hi", checked: { by: "chief", what: "read hello.txt: 2 bytes, hi" } }), [chief(), member("lead1", { role: "lead" })]);
+    expect(text(page.querySelector(".drawer-meta"))).toContain("Checked by Chief");
+    expect(text(page.querySelector("[data-section='checked'] .drawer-text"))).toBe("read hello.txt: 2 bytes, hi");
+    expect(page.querySelector("[data-accept]")).toBeNull();
+    const finished = drawer(task(3, "finished", "lead1"), [chief(), member("lead1", { role: "lead" })]);
+    expect(text(finished.querySelector(".drawer-meta"))).toContain("Finished by Lead");
+  });
+
   it("says how the task stands and who holds it", () => {
     const page = drawer(task(3, "working", "w1"));
     expect(text(page.querySelector(".drawer-title"))).toBe("T-3task 3");
@@ -300,7 +343,7 @@ describe("what the board says of a member", () => {
 });
 
 describe("what was written to the person", () => {
-  const message = (id: string, kind: MessageView["kind"], body: string): MessageView => ({ id, from: "chief", to: "you", taskId: "T-1", kind, body, replyTo: null, createdAtMs: 0 });
+  const message = (id: string, kind: MessageView["kind"], body: string): MessageView => ({ id, from: "chief", fromRole: "chief", to: "you", taskId: "T-1", kind, body, replyTo: null, createdAtMs: 0 });
 
   it("has an answer's place under a question that is not answered, and under nothing else", () => {
     const page = drawn(
