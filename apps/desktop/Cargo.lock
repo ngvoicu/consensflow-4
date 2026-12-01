@@ -366,6 +366,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -383,6 +384,7 @@ dependencies = [
 name = "cf-panes"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "cf-process",
  "cf-proto",
@@ -397,6 +399,7 @@ name = "cf-process"
 version = "4.0.0-alpha.1"
 dependencies = [
  "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
