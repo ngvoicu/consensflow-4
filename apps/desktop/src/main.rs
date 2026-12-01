@@ -18,7 +18,7 @@ use tauri::ipc::Channel;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
 
-#[cfg(all(feature = "test-door", unix))]
+#[cfg(feature = "test-door")]
 mod test_door;
 
 /// What the shell tells the pages without being asked.
@@ -199,8 +199,8 @@ fn main() -> ExitCode {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(shell);
-    // Only in a build for tests, and only when a socket is named for it.
-    #[cfg(all(feature = "test-door", unix))]
+    // Only in a build for tests, and only when a socket (a named pipe on Windows) is named for it.
+    #[cfg(feature = "test-door")]
     let builder = {
         let door = std::sync::Arc::new(test_door::Door::default());
         let at = env.path("CF4_TEST_DOOR");
@@ -220,7 +220,7 @@ fn main() -> ExitCode {
                 Ok(())
             })
     };
-    #[cfg(not(all(feature = "test-door", unix)))]
+    #[cfg(not(feature = "test-door"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         shell_facts,
         host_connect,

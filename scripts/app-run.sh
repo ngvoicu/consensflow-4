@@ -95,7 +95,8 @@ if [ -n "${WINDOWS_HOST:-}" ]; then
 fi
 # ---------------------------------------------------------------------------------------------
 
-log() { echo "$*" >> "$OUT/steps.log"; }
+# printf, not echo: sh's echo takes the \c of a Windows path as "say no more".
+log() { printf '%s\n' "$*" >> "$OUT/steps.log"; }
 # A question about the board, in Python: b is the board; T(id), M(name) and F() (the Lead's
 # feature) find one thing on it; ready(name) is a member whose harness says it waits for input:
 # idle when it starts, done when a turn has ended.
@@ -123,8 +124,8 @@ finish() {
   echo "kept: $OUT"
   exit "$code"
 }
-pass() { echo "PASS  $*" | tee -a "$OUT/verdict.txt"; }
-fail() { echo "FAIL  $*" | tee -a "$OUT/verdict.txt"; finish 1; }
+pass() { printf 'PASS  %s\n' "$*" | tee -a "$OUT/verdict.txt"; }
+fail() { printf 'FAIL  %s\n' "$*" | tee -a "$OUT/verdict.txt"; finish 1; }
 FINISHED=
 # A step that stops the run without its own verdict (a command failing under set -e) still says so.
 on_exit() {
@@ -223,7 +224,7 @@ make_project
 # The harness's own arguments for both members, one on each line, as the form takes them.
 case "$HARNESS" in
   codex) ARGS=$(printf '%s\n%s' "-c" "projects={\"$PROJECT\"={trust_level=\"trusted\"}}") ;;
-  *) ARGS= ;;
+  *) ARGS=${HARNESS_ARGS:-} ;;
 esac
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
 
