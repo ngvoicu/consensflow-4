@@ -2,9 +2,8 @@
 //!
 //! Claude Code reports its status when the terminal answers its question, which the host
 //! does. It has no door of its own that can be used from outside, so the board's one line is
-//! typed. It has no flag that trusts a folder for one launch and needs none: a copy is a
-//! git worktree of the project, and Claude Code trusts a worktree of a project the person
-//! has trusted.
+//! typed. It has no flag that trusts a folder for one launch: a team member works in the
+//! project's own folder, which the person trusts in Claude Code once, as for their own use.
 
 use crate::{Conversation, Named, 
     sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch,

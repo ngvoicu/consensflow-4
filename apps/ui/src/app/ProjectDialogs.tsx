@@ -249,7 +249,7 @@ export function NewProjectDialog({
         }}
       >
         <h2 id="new-project-title">New project</h2>
-        <p className="dialog-help">A project is a folder with a git repository in it. Each task gets a copy of it of its own, made by git, so the folder needs at least one commit.</p>
+        <p className="dialog-help">A project is a folder. Every team member works in it, beside you. ConsensFlow makes no copy of it and runs no git in it.</p>
         <label>
           Project folder
           <span className="folder-pick">

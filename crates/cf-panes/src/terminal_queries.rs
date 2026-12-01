@@ -265,10 +265,6 @@ fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome) {
     }
 }
 
-pub fn parse_osc7501_body(body: &str) -> Option<Osc7501State> {
-    parse_osc7501(body, false)
-}
-
 /// A status report's body. With `cut`, the body is the beginning of one that was longer
 /// than is kept: its last part is not whole. A line of text there is taken as far as it
 /// goes and said to be cut; anything else that is cut is left out.

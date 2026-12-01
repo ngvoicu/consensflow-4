@@ -436,9 +436,9 @@ pub struct BoardRuntime {
     recording: Mutex<()>,
     /// The terminals that lived when this host began to stop: see [`BoardRuntime::closed`].
     lived_at_closing: Mutex<Vec<(i64, u64)>>,
-    /// Held by the one call that is changing the board. A change checks, then acts, with git
-    /// in between: two at once would both pass the check. Starting a member's terminal is such
-    /// a change too: it is never under way while a task is being accepted.
+    /// Held by the one call that is changing the board. A change checks, then acts, with the
+    /// system in between: two at once would both pass the check. Starting a member's terminal
+    /// is such a change too: it is never under way while a task is being accepted.
     turn: Mutex<()>,
     /// The projects whose members the board does not start: every project that was on the
     /// board when this host opened it, until the person resumes it; and one the person
@@ -668,10 +668,9 @@ impl BoardRuntime {
         )))
     }
 
-    /// A folder that can be a project: a folder, and a git repository with a commit, of
-    /// which it is the top folder. It is written from the top, or from the person's home
-    /// (`~`): a folder named any other way would be looked for in the place this host
-    /// happens to run in.
+    /// A folder that can be a project: any folder there is. It is written from the top, or
+    /// from the person's home (`~`): a folder named any other way would be looked for in the
+    /// place this host happens to run in.
     fn project_folder(&self, dir: &str) -> Result<String, BoardError> {
         let home = self.cfg.env.path("HOME");
         let dir = cf_base::paths::from_home(dir, home.as_deref())
@@ -2221,7 +2220,7 @@ impl BoardRuntime {
             Err(why) => {
                 // Counted like a harness that ended at start: not tried over and over.
                 slot.failed_starts += 1;
-                // On one line, whatever git or the system wrote: a member is shown on one.
+                // On one line, whatever the system wrote: a member is shown on one.
                 slot.start_error = Some(why.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }

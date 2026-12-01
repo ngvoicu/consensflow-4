@@ -768,7 +768,7 @@ async fn handle_client(
                     }
                     continue;
                 };
-                // Git and the store are slow next to a keystroke: off the client's own loop.
+                // The store and the system are slow next to a keystroke: off the client's own loop.
                 let tx_clone = out_tx.clone();
                 tokio::spawn(async move {
                     let done = tokio::task::spawn_blocking(move || {

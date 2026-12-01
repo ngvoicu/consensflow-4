@@ -33,19 +33,6 @@ const BOARD: BoardView = {
   ],
 };
 
-const PATCH = `diff --git a/web/src/format.ts b/web/src/format.ts
-index 3f1c2aa..9b7d410 100644
---- a/web/src/format.ts
-+++ b/web/src/format.ts
-@@ -4,7 +4,7 @@ export function quantity(q: number, unit: string) {
-   if (!Number.isFinite(q)) {
-     return "";
-   }
--  return \`\${Math.round(q)} \${unit}\`;
-+  return \`\${Number(q.toFixed(1))} \${unit}\`;
- }
-`;
-
 /** Whether the made-up project is paused: Close in the preview pauses it, Resume opens it. */
 let paused = false;
 
