@@ -113,7 +113,6 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
   return marks;
 }
 
-/** What waits for the person: members that wait in their terminals, and what was written to them. */
 /**
  * What waits for the person, each kind apart: a harness's own question in a member's terminal
  * (its permission prompts, answered there), what was written to them on the board, and what one

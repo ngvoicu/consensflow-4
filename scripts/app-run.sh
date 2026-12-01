@@ -1,0 +1,287 @@
+#!/bin/sh
+# One complete run inside the built window, against real agents, with human approval required:
+# a plain-folder project with one Lead and one worker made with the New project form; a question
+# answered in the inbox; each handoff between team members approved in Review; a wrong file sent
+# back from the feature's card; the correction checked; the app quit and the host stopped with an
+# approval still waiting, and opened again; then closed, quit, stopped and opened once more with
+# the history the same byte for byte, and the Lead asked what it remembers.
+#
+# The window is a build with the test door (apps/desktop/src/test_door.rs), which no build the
+# person runs has; each press is refused where a person could not make it
+# (scripts/mac-app/page-helpers.js). Neither the pointer, the keyboard nor the screen is used.
+#
+#   scripts/app-run.sh [harness]          harness: pi (the default), claude, codex, ...
+#
+#   MODEL=<model>   the model for both (pi: openai/gpt-5.6-luna; others: the harness's own)
+#   LIMIT=<s>       how long each wait may take (default 600)
+#   BUILD=0         use what is already built
+#
+# What it saw is kept in the run's folder (its path is printed first): verdict.txt, steps.log,
+# messages and boards at each reopen, the Lead's last screen. It ends 0 only when every step passed.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+HARNESS=${1:-pi}
+if [ "$HARNESS" = pi ]; then MODEL=${MODEL:-openai/gpt-5.6-luna}; else MODEL=${MODEL:-}; fi
+LIMIT=${LIMIT:-600}
+RUN=$(mktemp -d /tmp/cf4-app-run.XXXXXX)
+OUT=$RUN/out
+mkdir -p "$RUN/project" "$OUT"
+echo demo > "$RUN/project/README.md"
+echo "run: $RUN"
+
+if [ "${BUILD:-1}" != 0 ]; then
+  (cd "$ROOT" && cargo build -q)
+  (cd "$ROOT/apps/ui" && pnpm build > /dev/null 2>&1)
+  (cd "$ROOT/apps/desktop" && CARGO_TARGET_DIR=target/test-door cargo build -q --features pages-inside,test-door)
+fi
+WINDOW=$ROOT/apps/desktop/target/test-door/debug/cf-desktop
+CF4=$ROOT/target/debug/cf4
+
+APP=
+door() { python3 "$ROOT/scripts/mac-app/door.py" "$RUN/door.sock" "$1"; }
+cf() { CF4_SOCKET="$RUN/home/host.sock" "$CF4" --project "$RUN/project" "$@"; }
+log() { echo "$*" >> "$OUT/steps.log"; }
+# A question about the board, in Python: b is the board; T(id), M(name) and F() (the Lead's
+# feature) find one thing on it; ready(name) is a member whose harness says it waits for input:
+# idle when it starts, done when a turn has ended.
+q() {
+  cf --json board | python3 -c "import json,sys
+b=json.load(sys.stdin)['board']
+T=lambda i: next((t for t in b['tasks'] if t['id']==i), None)
+M=lambda n: next((m for m in b['members'] if m['name']==n), None)
+F=lambda: next((t for t in b['tasks'] if t['assignee']=='lead1'), None)
+ready=lambda n: (M(n)['status'] or {}).get('state') in ('idle', 'done')
+$1"
+}
+holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
+
+stop_all() {
+  if [ -n "$APP" ]; then kill "$APP" 2> /dev/null || true; wait "$APP" 2> /dev/null || true; APP=; fi
+  CONSENSFLOW4_HOME="$RUN/home" "$CF4" host stop > /dev/null 2>&1 || true
+}
+finish() {
+  code=$1
+  FINISHED=1
+  stop_all
+  if [ "$code" = 0 ]; then echo "VERDICT: passed" | tee -a "$OUT/verdict.txt"; else echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"; fi
+  echo "kept: $OUT"
+  exit "$code"
+}
+pass() { echo "PASS  $*" | tee -a "$OUT/verdict.txt"; }
+fail() { echo "FAIL  $*" | tee -a "$OUT/verdict.txt"; finish 1; }
+FINISHED=
+# A step that stops the run without its own verdict (a command failing under set -e) still says so.
+on_exit() {
+  code=$?
+  if [ -z "$FINISHED" ]; then
+    stop_all
+    echo "FAIL  the run stopped at a step that did not finish (exit $code); see $OUT/steps.log and $RUN/app.log" | tee -a "$OUT/verdict.txt"
+    echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"
+  fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM
+
+# Waits up to $1 seconds for the board to hold $3; fails with $2 when it does not.
+wait_for() {
+  n=0
+  while [ "$n" -lt "$1" ]; do
+    if holds "$3"; then return 0; fi
+    sleep 2
+    n=$((n + 2))
+  done
+  fail "$2: not within $1 s"
+}
+
+open_window() {
+  rm -f "$RUN/door.sock"
+  CONSENSFLOW4_HOME="$RUN/home" CF4_HOST_BIN="$ROOT/target/debug/cf-host" CF4_TEST_DOOR="$RUN/door.sock" \
+    "$WINDOW" >> "$RUN/app.log" 2>&1 &
+  APP=$!
+  n=0
+  until [ -S "$RUN/door.sock" ]; do
+    n=$((n + 1))
+    [ "$n" -le 60 ] || fail "the window opened no door within 60 s"
+    sleep 1
+  done
+  sleep 3
+  door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
+}
+quit_window() {
+  kill "$APP" 2> /dev/null || true
+  wait "$APP" 2> /dev/null || true
+  APP=
+}
+stop_host() {
+  CONSENSFLOW4_HOME="$RUN/home" "$CF4" host stop > /dev/null 2>&1 || true
+  ! cf project list > /dev/null 2>&1 || fail "the host still answers after it was stopped"
+}
+# Approves, in Review, the first message waiting for approval, and logs which.
+approve_one() {
+  door "window.__t.btn('Review'); return 1" > /dev/null || fail "no Review in For you"
+  sleep 1.5
+  said=$(door "const t = window.__t.text('dialog .strip-title'); window.__t.btn('Approve', 'dialog'); return t") || fail "Approve was not pressed: $said"
+  log "approved in the window: $said"
+  sleep 1.5
+  door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null || true
+}
+# Approves each handoff as it waits, until the Lead's feature is finished; a question to the
+# person on the way, or a finish with the wrong file, fails at once.
+until_finished() {
+  n=0
+  while [ "$n" -lt "$LIMIT" ]; do
+    state=$(q "f=F(); print((f['state'] if f else 'none') + ' ' + str(b['approvalsForYou']) + ' ' + str(b['unreadForYou']))")
+    set -- $state
+    if [ "$1" = finished ]; then
+      python3 -c "import sys; sys.exit(0 if open(sys.argv[1]).read() in ('hi', 'hi\n') else 1)" "$RUN/project/hello.txt" \
+        || fail "$2: the feature was finished with hello.txt holding $(od -c "$RUN/project/hello.txt" | head -1)"
+      return 0
+    fi
+    if [ "$3" -gt 0 ]; then fail "an unexpected question came to you: $(cf inbox 2>&1 | head -3)"; fi
+    if [ "$2" -gt 0 ]; then approve_one; fi
+    sleep 2
+    n=$((n + 2))
+  done
+  fail "the feature was not finished within $LIMIT s"
+}
+
+# 1. The team, from the New project form.
+open_window
+door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New project"
+door "const t = window.__t; t.set('input[name=directory]', '$RUN/project'); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
+  || fail "the form could not be filled"
+sleep 0.5
+door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); if ('$MODEL') { t.set('input[aria-label=\"Model for lead 1\"]', '$MODEL'); t.set('input[aria-label=\"Model for worker 1\"]', '$MODEL'); } t.btn('Start project', 'dialog'); return 1" > /dev/null \
+  || fail "Start project was not pressed"
+wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
+pass "1 team: one Lead ($HARNESS) and one worker from the New project form, no Chief"
+
+# 2. Human approval, from Project settings.
+door "window.__t.btn('Project settings'); return 1" > /dev/null
+door "window.__t.check('input[aria-label=\"Human approval required\"]', true); return 1" > /dev/null || fail "no Human approval required box"
+sleep 1
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
+wait_for 10 "human approval to be required" "b['project']['approvals']"
+pass "2 approvals: Human approval required, from Project settings"
+
+# 3. The brief, typed into the Lead's terminal; the Lead asks first.
+wait_for 120 "lead1 to be idle before it is typed to" "ready('lead1')"
+door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to w1, read the file yourself when w1 reports, and finish the feature. Any later change to the file also goes to w1.')" > /dev/null || fail "lead1's terminal could not be typed in"
+sleep 1
+door "return window.__t.type('lead1', '\r')" > /dev/null
+wait_for "$LIMIT" "lead1's question" "b['unreadForYou']>0"
+cf messages --all | grep -q "^m-1 · question from lead1 to you" || fail "the first message is not lead1's question to you"
+pass "3 brief typed; lead1 asked you first: $(cf messages --all | sed -n 2p)"
+
+# 4. The answer, in the inbox.
+door "window.__t.btn('Read it'); return 1" > /dev/null
+sleep 1.5
+door "window.__t.set('input[aria-label^=\"Your answer to\"]', 'hi'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "the answer could not be given"
+sleep 1
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
+cf messages --all | grep -q "^m-2 · answer from you to lead1" || fail "no answer from you to lead1"
+pass "4 question answered in the inbox"
+
+# 5. The handoff waits for approval; approved in Review, the worker starts.
+wait_for "$LIMIT" "a handoff to wait for approval" "b['approvalsForYou']>0"
+cf approvals | head -1 | grep -q "task from lead1 to w1" || fail "what waits is not lead1's task to w1: $(cf approvals | head -1)"
+holds "not M('w1')['running']" || fail "w1 started before the handoff was approved"
+pass "5 assign: lead1's task to w1 waits for approval; w1 not started"
+approve_one
+wait_for 60 "w1 to start once approved" "M('w1')['running']"
+pass "6 handoff approved in Review; w1 started"
+
+# 6. Every further handoff approved until the feature is finished, with the right file.
+until_finished
+FEATURE=$(q "print(F()['id'])")
+[ "$(cf messages --all | grep -c "^m-[0-9]* · result from lead1 to you · $FEATURE")" = 1 ] || fail "not one result from lead1 to you"
+door "window.__t.btn('Read it'); return 1" > /dev/null
+sleep 1.5
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
+pass "7 $FEATURE finished by lead1 with hello.txt holding hi; its one result read in the inbox"
+
+# 7. A wrong file, sent back from the feature's card.
+printf 'hi!\n' > "$RUN/project/hello.txt"
+door "window.__t.card('$FEATURE'); return 1" > /dev/null || fail "$FEATURE's card could not be opened"
+sleep 1
+door "window.__t.set('textarea[aria-label=\"The defect, and how to see it\"]', 'hello.txt holds hi! (with an exclamation mark): it must hold exactly hi.'); window.__t.btn('Send it back', '.drawer'); return 1" > /dev/null \
+  || fail "the defect could not be sent back"
+sleep 1
+door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
+wait_for 10 "$FEATURE to be reopened" "F()['state']=='reopened'"
+pass "8 wrong file sent back from $FEATURE's card; $FEATURE reopened"
+
+# 8. The app quit and the host stopped while the fix's handoff waits; opened again, it waits still.
+wait_for "$LIMIT" "the fix's handoff to wait for approval" "b['approvalsForYou']>0"
+cf messages --all > "$OUT/messages-pending.txt"
+cf approvals > "$OUT/approvals-pending.txt"
+quit_window
+stop_host
+open_window
+cf messages --all > "$OUT/messages-pending-after.txt"
+cf approvals > "$OUT/approvals-pending-after.txt"
+cmp -s "$OUT/messages-pending.txt" "$OUT/messages-pending-after.txt" || fail "the messages changed across the host's restart"
+cmp -s "$OUT/approvals-pending.txt" "$OUT/approvals-pending-after.txt" || fail "what waits for approval changed across the host's restart"
+holds "F()['state']=='reopened'" || fail "$FEATURE is not reopened after the restart"
+[ "$(door "return window.__t.text('.foryou .strip[data-kind=approval]').length")" = 1 ] || fail "the reopened window does not show the waiting approval"
+pass "9 pending work intact: app quit and host stopped with an approval waiting; opened again, it still waits"
+if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
+  door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
+  log "pressed Resume after the restart"
+fi
+
+# 9. The correction, approved, finished and checked.
+until_finished
+door "window.__t.btn('Read it'); return 1" > /dev/null
+sleep 1.5
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
+door "window.__t.card('$FEATURE'); return 1" > /dev/null
+sleep 1
+door "window.__t.set('textarea[aria-label=\"What you verified yourself, and how\"]', 'I read hello.txt after the fix: it holds exactly hi.'); window.__t.btn('Record the check', '.drawer'); return 1" > /dev/null \
+  || fail "the check could not be recorded"
+sleep 1.5
+door "return window.__t.text('.drawer-meta')[0]" | grep -q "Checked by you" || fail "the drawer does not say Checked by you"
+door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
+holds "F()['state']=='checked'" || fail "$FEATURE is not checked"
+pass "10 correction finished by lead1 and checked by you from its card"
+
+# 10. Closed, quit, host stopped, opened again and resumed: the history is the same.
+cf board > "$OUT/board-before.txt"
+cf messages --all > "$OUT/messages-before.txt"
+door "window.__t.btn('Close', '.command-bar'); return 1" > /dev/null || fail "Close was not pressed"
+wait_for 30 "the project to pause" "b['project']['paused']"
+quit_window
+stop_host
+open_window
+door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
+wait_for 120 "lead1 to come back ready" "M('lead1')['running'] and ready('lead1')"
+cf board > "$OUT/board-after.txt"
+cf messages --all > "$OUT/messages-after.txt"
+cmp -s "$OUT/messages-before.txt" "$OUT/messages-after.txt" || fail "the messages changed across the reopen"
+holds "F()['state']=='checked'" || fail "$FEATURE is not checked after the reopen"
+pass "11 reopened with history intact: $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked"
+
+# 11. What the Lead remembers.
+door "return window.__t.type('lead1', 'Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.')" > /dev/null
+sleep 1
+door "return window.__t.type('lead1', '\r')" > /dev/null
+wait_for 60 "lead1 to start answering" "(M('lead1')['status'] or {}).get('state')=='working'"
+wait_for 180 "lead1 to answer" "ready('lead1')"
+cf screen lead1 > "$OUT/lead1-screen.txt" 2>&1 || true
+# Only what follows the question counts: the defect is on the screen already, from earlier turns.
+python3 - "$OUT/lead1-screen.txt" > "$OUT/lead1-answer.txt" << 'EOF'
+import re, sys
+screen = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+at = screen.rfind("Without using any tool")
+after = screen[at:] if at >= 0 else ""
+# The question itself, which may wrap over lines, is not the answer.
+after = after.split("Answer in one short line.", 1)[-1]
+print(re.sub(r"\s+", " ", after).strip())
+EOF
+grep -q 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/lead1-answer.txt" \
+  || fail "lead1's answer does not name the word and the defect: $(cut -c1-200 "$OUT/lead1-answer.txt")"
+pass "12 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
+
+cf messages --all > "$OUT/messages.txt"
+finish 0

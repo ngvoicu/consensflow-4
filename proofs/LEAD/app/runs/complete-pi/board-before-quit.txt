@@ -1,0 +1,9 @@
+project (/private/tmp/cf4-door.eqg5lZ/project)
+Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume
+Team
+  lead1  lead  pi  not running  held: the project is paused; resume it with: cf4 project resume
+  w1  worker  pi  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  finished  w1  Correct hello.txt

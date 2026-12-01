@@ -18,6 +18,9 @@ use tauri::ipc::Channel;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
 
+#[cfg(all(feature = "test-door", unix))]
+mod test_door;
+
 /// What the shell tells the pages without being asked.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -193,16 +196,38 @@ fn main() -> ExitCode {
         host_program,
         client: Mutex::new(None),
     };
-    let ran = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(shell)
-        .invoke_handler(tauri::generate_handler![
-            shell_facts,
-            host_connect,
-            host_request,
-            choose_folder
-        ])
-        .run(tauri::generate_context!());
+        .manage(shell);
+    // Only in a build for tests, and only when a socket is named for it.
+    #[cfg(all(feature = "test-door", unix))]
+    let builder = {
+        let door = std::sync::Arc::new(test_door::Door::default());
+        let at = env.path("CF4_TEST_DOOR");
+        builder
+            .manage(std::sync::Arc::clone(&door))
+            .invoke_handler(tauri::generate_handler![
+                shell_facts,
+                host_connect,
+                host_request,
+                choose_folder,
+                test_door::test_door_said
+            ])
+            .setup(move |app| {
+                if let Some(at) = at {
+                    test_door::open(app.handle().clone(), door, at);
+                }
+                Ok(())
+            })
+    };
+    #[cfg(not(all(feature = "test-door", unix)))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        shell_facts,
+        host_connect,
+        host_request,
+        choose_folder
+    ]);
+    let ran = builder.run(tauri::generate_context!());
     match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {

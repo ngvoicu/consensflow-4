@@ -1,0 +1,10 @@
+message kind approval (0 not held, 2 approved by the person)
+m-1 question 0
+m-2 answer 0
+m-3 task 2
+m-4 result 2
+m-5 result 0
+m-6 task 0
+m-7 task 2
+m-8 result 2
+m-9 result 0

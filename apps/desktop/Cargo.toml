@@ -27,6 +27,10 @@ cf-proto = { path = "../../crates/cf-proto" }
 # The UI's pages are put inside the program (apps/ui/dist). Without it the program looks for
 # the UI's dev server instead, which is what `tauri dev` wants.
 pages-inside = ["tauri/custom-protocol"]
+# A door for tests into the window's own page (src/test_door.rs), opened only when
+# CF4_TEST_DOOR names a socket. No build the person runs has it: scripts/app.sh builds
+# without it, and a test builds it into a target folder of its own.
+test-door = ["tokio/net", "tokio/io-util"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
