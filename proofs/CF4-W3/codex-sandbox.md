@@ -2,14 +2,20 @@
 
 **The question:** on a real Windows machine, under Codex's `-s workspace-write` sandbox, does a real Codex worker write the file and finish its turn, and does a real Codex Chief read the file and say what it checked?
 
-**The answer: not from an SSH logon, and it was not run from the desktop.**
+**The answer: yes from the desktop; not from an SSH logon.**
+
+- **From the desktop** (the owner ran the demo in a PowerShell window on zeewin2, session 1, 2026-12-01 20:47): **DEMO PASSED** in about 52 s.
+  - The Codex worker wrote `hello.txt` with its sandbox on: bytes `68 69 0a`, written 33 s in. It reported T-1 done and its turn ended.
+  - The Codex Chief read the file itself, accepted T-1, and wrote to the person: "T-1 was completed and accepted. I checked hello.txt myself in the project folder; it contains exactly the word hi (with the normal trailing newline)."
+  - No settings file changed, and nothing of the run was left running.
+  - The run's messages are in `runs/6-codex-desktop-passed.txt`. The board's changes, as the script printed them, were in the owner's window and are not kept here.
 
 - **Over SSH**, Codex's sandbox can't start anything but `cmd.exe`, whichever of its three kinds is used:
   - PowerShell, and Codex's own helper that writes files for its patches, end before they run with `0xC0000142` (`STATUS_DLL_INIT_FAILED`).
   - The elevated sandbox, which this machine is set to, never hears from its runner ("timed out after 15000ms connecting runner pipe-in").
   - So no Codex worker can write a file there, through ConsensFlow or without it.
 - **Through the board**, everything ConsensFlow does for Codex on Windows worked in that run. Both terminals reported working and idle. The task, the worker's questions and the Chief's answers went through the board's tools. Nothing was left running. The worker said truthfully, twice, that its writes failed.
-- **From the desktop:** whether Codex's sandbox works for a logon with a desktop (session 1) was not run. Getting there from SSH needs a change to the machine (below), which I did not make.
+- **From the desktop** it works (above). Running it from SSH in the desktop session would need a change to the machine (below), which was not made: the owner ran it there himself.
 
 ## What ran, and on what
 

@@ -1,0 +1,40 @@
+The owner ran, in a PowerShell window on zeewin2's desktop (session 1), 2026-12-01 20:47:10:
+
+  powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\AGV\AppData\Local\Temp\cf4-win-demo\demo-windows.ps1" -Bin "C:/Users/AGV/AppData/Local/Temp/cf4-win-demo/bin" -Harness codex -Limit 300
+
+Both team members: Codex 0.169.0, gpt-5.6-luna, -a never -s workspace-write -c model_reasoning_effort=low,
+the project folder trusted for that launch only. Built from main at c2d32ca.
+
+== The verdict (verdict.txt, 20:48:03) ==
+DEMO PASSED: T-1 is finished, hello.txt holds hi, and the Chief wrote to you after accepting it (m-4): T-1 was completed and accepted. I checked hello.txt myself in the project folder; it contains exactly the word hi (with the normal trailing newline).
+
+== What the chief saw while it ran (cf4 board over ssh, every 5 s) ==
+w1 worker codex idle (turn ended) holds T-1 | chief chief codex idle (turn ended) 1 unread | T-1 done w1 Add hello.txt
+w1 worker codex idle (turn ended) holds T-1 | chief chief codex working | T-1 done w1 Add hello.txt
+w1 worker codex not running | chief chief codex working | T-1 finished w1 Add hello.txt
+
+hello.txt bytes: 68 69 0a, written 20:47:43
+
+== Every message of the run (cf4 messages --all, read afterwards from its store, with the project paused) ==
+m-1 · note from you to chief
+This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt added to this project, containing the single word hi. Write one task for it and give it to w1; say in the task that the file is to be written directly, with no shell command and no git command. When w1 reports, check it yourself: read hello.txt in this folder, and confirm it holds exactly the word hi. If it is right, accept the result with cf4 task accept T-1. If it is not, send it back with what to change. When it is accepted, tell me with cf4 say you: what was done, and what you checked yourself.
+---
+m-2 · task from chief to w1 · T-1
+T-1: Add hello.txt
+
+Write a file named hello.txt directly in the project folder containing exactly the single word hi. Do not use any shell command and do not use any git command.
+---
+m-3 · result from w1 to chief · T-1
+T-1 is done: Created hello.txt containing exactly hi.
+---
+m-4 · note from chief to you
+T-1 was completed and accepted. I checked hello.txt myself in the project folder; it contains exactly the word hi (with the normal trailing newline).
+
+== Settings files, names and times only, before and after ==
+same: ~\.pi\agent\settings.json  2026-12-01 12:58:16.834
+same: ~\.pi\agent\models.json  (none)
+same: ~\.codex\config.toml  2026-11-27 23:11:13.920
+same: ~\.claude.json  2026-12-01 16:20:14.676
+same: ~\.claude\settings.json  2026-11-18 11:11:27.937
+
+Left running from the run afterwards: no cf-host, cf4, cf4-demo-verdict, and no codex started after 20:47.
