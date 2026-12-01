@@ -432,6 +432,7 @@ mod tests {
                 dir: "/demo".to_owned(),
                 description: None,
                 paused: false,
+                approvals: false,
             },
             members: vec![member("boss", MemberRole::Chief), member("w1", MemberRole::Worker)],
             tasks: vec![TaskView {
@@ -445,6 +446,7 @@ mod tests {
                 checked: None,
             }],
             unread_for_you: 1,
+            approvals_for_you: 0,
             change: 1,
         }
     }
@@ -460,6 +462,7 @@ mod tests {
             body: "T-1 is in; I read hello.txt myself.".to_owned(),
             reply_to: None,
             created_at_ms: at,
+            approval: None,
         }
     }
 
@@ -530,6 +533,7 @@ mod tests {
             body: String::new(),
             reply_to: None,
             created_at_ms: at,
+            approval: None,
         }
     }
 

@@ -7054,6 +7054,47 @@ fn a_task_for_a_busy_worker_waits_in_line_and_reaches_it_when_its_task_is_accept
     assert!(scene.out("second.txt").contains("T-2: B"), "{}", scene.out("second.txt"));
 }
 
+/// Through the host, with human approval required: the Chief's task for w1 waits for the
+/// person (w1 is not started for it, and reads nothing); approved, w1 reads it and does it; its
+/// result waits in turn, and approved, the Chief reads it and accepts. What the person writes
+/// never waits. The board counts the person's approvals apart from what is written to them.
+#[test]
+fn with_human_approval_required_a_task_and_its_result_wait_for_the_person() {
+    let scene = Scene::new(Door::TypedLine);
+    let (w1_read, chief_read) = (scene.o("w1-read.txt"), scene.o("chief-read.txt"));
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1 > /dev/null",
+            &format!("cf4 inbox > {chief_read} && cf4 task accept T-1 > /dev/null"),
+        ],
+    );
+    scene.member("w1", "worker", &[&format!("cf4 inbox > {w1_read} && echo hi > hello.txt && cf4 task finish 'wrote hi' > /dev/null")]);
+    assert!(scene.cf4(&["project", "approvals", "on"]).contains("Human approval is required"));
+    scene.cf4(&["say", "chief", "Get hello.txt holding hi added."]);
+    wait(20, "the brief to wait for you", || scene.board().approvals_for_you == 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!member_shown(&scene, "w1").running, "nothing was brought to w1, so it is not started");
+    assert!(scene.out("w1-read.txt").is_empty());
+    let listed = scene.cf4(&["approvals"]);
+    assert!(listed.contains("task from chief to w1 · T-1") && listed.contains("cf4 decline m-2"), "{listed}");
+    assert!(scene.cf4(&["board"]).contains("Waiting for your approval: 1"), "{}", scene.cf4(&["board"]));
+
+    scene.cf4(&["approve", "m-2"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("w1-read.txt").contains("T-1: Say hi"), "{}", scene.out("w1-read.txt"));
+    // Its result waits: the Chief has not read it.
+    wait(20, "the result to wait for you", || scene.board().approvals_for_you == 1);
+    let result = scene.cf4(&["approvals"]);
+    assert!(result.contains("result from w1 to chief · T-1") && !result.contains("cf4 decline"), "{result}");
+    let id = result.split(" · ").next().unwrap().to_owned();
+    scene.cf4(&["approve", &id]);
+    scene.wait_task("T-1", TaskState::Finished);
+    assert!(scene.out("chief-read.txt").contains("T-1 is done: wrote hi"), "{}", scene.out("chief-read.txt"));
+    assert_eq!(scene.board().approvals_for_you, 0);
+}
+
 /// A lead's own hands is the project's, kept across a host that was killed.
 #[test]
 fn own_hands_is_kept_across_a_host_that_was_killed() {

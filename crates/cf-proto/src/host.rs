@@ -19,7 +19,8 @@ use crate::osc7501::Osc7501Record;
 // 7: a Chief's or a lead's "do with your own hands"; a project's leads are started with it,
 // and those that could not be are said.
 // 8: a task given to a worker that is busy waits in line for it.
-pub const PROTOCOL_VERSION: u32 = 8;
+// 9: human approval required: what one team member writes to another waits for the person.
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

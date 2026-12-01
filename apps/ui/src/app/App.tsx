@@ -3,7 +3,7 @@ import type { TaskView } from "../bindings/TaskView";
 import type { Link } from "../host/link";
 import { BoardPage } from "./Board";
 import { ask } from "../host/board";
-import { InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
+import { ApprovalsDialog, InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
 import { Dock } from "./Dock";
 import { useBoard, useLinkState, useProjects } from "./hooks";
 import { waitingForYou } from "./lanes";
@@ -49,6 +49,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const [resizing, setResizing] = useState(false);
   // The person's inbox is read once, where its answer is never dropped, and shown as read.
   const [inboxShown, setInboxShown] = useState<InboxShown>(null);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
   const refreshNow = useRef(refresh);
   refreshNow.current = refresh;
   const inboxRead = useRef<InboxRead | null>(null);
@@ -329,6 +330,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
                 onOpenTask: (one) => setOpenTask(one.id),
                 onOpenStack: (title, tasks) => setDialog({ kind: "stack", title, tasks: tasks.map((one) => one.id) }),
                 onInbox: openInbox,
+                onApprovals: () => setApprovalsOpen(true),
                 onChanged: refresh,
               }}
             />
@@ -378,6 +380,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
       ) : null}
 
       {inboxShown ? <InboxDialog bridge={link} shown={inboxShown} onClose={() => inboxRead.current?.shut()} onChanged={refresh} /> : null}
+      {approvalsOpen && board ? <ApprovalsDialog bridge={link} project={board.project.slug} onClose={() => setApprovalsOpen(false)} onChanged={refresh} /> : null}
       {board && dialog?.kind === "new" ? <NewTaskDialog bridge={link} board={board} onClose={() => setDialog(null)} onChanged={refresh} /> : null}
       {board && dialog?.kind === "stack" ? (
         <StackDialog

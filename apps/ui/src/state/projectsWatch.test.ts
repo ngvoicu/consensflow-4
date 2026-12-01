@@ -34,7 +34,7 @@ class FakeHost implements Bridge {
   }
 }
 
-const project = (slug: string): ProjectView => ({ slug, name: slug, dir: `/${slug}`, description: null, paused: false });
+const project = (slug: string): ProjectView => ({ slug, name: slug, dir: `/${slug}`, description: null, paused: false, approvals: false });
 const settle = () => new Promise((done) => setTimeout(done, 0));
 
 function watching() {

@@ -58,6 +58,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::TaskShow { .. }
             | BoardCall::ForYou
             | BoardCall::Log
+            | BoardCall::Approvals
     )
 }
 
@@ -998,6 +999,42 @@ impl BoardRuntime {
                     .map(|message| board.message_view(message))
                     .collect::<Result<_, _>>()?;
                 Ok(BoardReply::Log { messages })
+            }
+            BoardCall::ProjectApprovals { on } => {
+                let now = board.project_approvals(caller, project, on)?;
+                // Turned off, what waited is brought now.
+                self.touched_in_the_list(&now);
+                self.wake.notify_one();
+                Ok(BoardReply::Project {
+                    project: self.project_shown(&now, caller),
+                })
+            }
+            BoardCall::Approvals => {
+                let messages = board
+                    .approvals(caller, project)?
+                    .iter()
+                    .map(|message| board.message_view(message))
+                    .collect::<Result<_, _>>()?;
+                Ok(BoardReply::Approvals { messages })
+            }
+            BoardCall::Approve { message_id } => {
+                let id = parse_label('m', &message_id).ok_or_else(|| {
+                    BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)"))
+                })?;
+                let approved = board.approve(caller, project, id)?;
+                // Approved, it is brought: the member's terminal is told, or started for it.
+                self.touched(project);
+                self.wake.notify_one();
+                message(approved)
+            }
+            BoardCall::Decline { message_id } => {
+                let id = parse_label('m', &message_id).ok_or_else(|| {
+                    BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)"))
+                })?;
+                let declined = board.decline(caller, project, id)?;
+                self.touched(project);
+                self.wake.notify_one();
+                message(declined)
             }
             BoardCall::Inbox => {
                 // A member is brought one message a turn. One that has read in this turn and
@@ -2342,6 +2379,7 @@ impl BoardRuntime {
             tasks,
             unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len())
                 .unwrap_or(u32::MAX),
+            approvals_for_you: u32::try_from(ledger.waiting_for_approval(project.id)?.len()).unwrap_or(u32::MAX),
             change,
         })
     }

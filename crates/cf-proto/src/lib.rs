@@ -4,7 +4,7 @@ pub mod lease;
 pub mod osc7501;
 
 pub use board::{
-    BoardCall, BoardReply, BoardView, CheckView, MessageKind, MessageView, ProjectView, MemberRole,
+    Approval, BoardCall, BoardReply, BoardView, CheckView, MessageKind, MessageView, ProjectView, MemberRole,
     MemberView, TaskState, TaskView,
 };
 pub use host::{HostEvent, HostRequest, HostResponse, PaneSummary, PROTOCOL_VERSION};

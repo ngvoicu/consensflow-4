@@ -19,6 +19,8 @@ export interface BoardActions {
   onOpenTask: (task: TaskView) => void;
   onOpenStack: (title: string, tasks: TaskView[]) => void;
   onInbox: () => void;
+  /** What waits for the person's approval (human approval required). */
+  onApprovals: () => void;
   onChanged: () => void;
 }
 
@@ -73,7 +75,7 @@ export function Paused({ bridge, board, onChanged }: { bridge: Bridge; board: Bo
 }
 
 /** What waits for the person: what was written to them, and each member that waits in its terminal. */
-export function ForYou({ board, actions }: { board: BoardView; actions: Pick<BoardActions, "onShowTerminal" | "onInbox"> }) {
+export function ForYou({ board, actions }: { board: BoardView; actions: Pick<BoardActions, "onShowTerminal" | "onInbox" | "onApprovals"> }) {
   const waits = waitingForYou(board);
   return (
     <section className="foryou" aria-label="For you">
@@ -99,6 +101,22 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
               </div>
             </li>
           ))}
+          {waits.approvals > 0 ? (
+            <li className="strip" data-kind="approval">
+              <div className="strip-line">
+                <span className="strip-number">{waits.approvals}</span>
+                <span className="strip-title">
+                  {waits.approvals === 1 ? "One message waits" : `${waits.approvals} messages wait`} for your approval: what one team member wrote to another.
+                </span>
+                <span className="strip-route">human approval</span>
+              </div>
+              <div className="strip-actions">
+                <button type="button" className="quiet-button" onClick={actions.onApprovals}>
+                  Review
+                </button>
+              </div>
+            </li>
+          ) : null}
           {waits.unread > 0 ? (
             <li className="strip" data-kind="question">
               <div className="strip-line">

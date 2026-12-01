@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MessageView } from "../bindings/MessageView";
 import type { TaskView } from "../bindings/TaskView";
@@ -8,6 +8,89 @@ import type { InboxShown } from "../state/inboxRead";
 import { TaskCard } from "./Board";
 import { Dialog } from "./parts";
 import { harnessName } from "./words";
+
+/**
+ * What waits for the person's approval (human approval required): each message one team member
+ * wrote to another, with who wrote it to whom. Approved, it is brought; a task or an answer may
+ * be declined, and its writer is told. Apart from a harness's own permission prompts, which are
+ * answered in the member's terminal.
+ */
+export function ApprovalsDialog({ bridge, project, onClose, onChanged }: { bridge: Bridge; project: string; onClose: () => void; onChanged: () => void }) {
+  const [waiting, setWaiting] = useState<MessageView[] | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = async () => {
+    const answer = await ask(bridge, project, { call: "approvals" });
+    if (answer.ok && answer.reply.reply === "approvals") {
+      setWaiting(answer.reply.messages);
+    } else if (!answer.ok) {
+      setProblem(answer.why);
+    }
+  };
+  useEffect(() => {
+    void load();
+    // Once, as it opens; each decision loads it again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const decide = async (message: MessageView, call: "approve" | "decline") => {
+    setBusy(true);
+    setProblem(null);
+    const answer = await ask(bridge, project, { call, message_id: message.id });
+    setBusy(false);
+    if (answer.ok) {
+      onChanged();
+      await load();
+    } else {
+      setProblem(answer.why);
+    }
+  };
+  return (
+    <Dialog labelledBy="approvals-title" onClose={onClose}>
+      <div className="dialog-form">
+        <h2 id="approvals-title">Waiting for your approval</h2>
+        <p className="dialog-help">What one team member wrote to another, held until you approve it. A task or an answer can be declined: it is never brought, and its writer is told. A harness asking permission in its own terminal is answered there.</p>
+        {waiting === null ? <p className="dialog-note">Reading…</p> : null}
+        {waiting?.length === 0 ? <p className="dialog-note">Nothing waits for your approval.</p> : null}
+        {waiting && waiting.length > 0 ? (
+          <ul className="strips">
+            {waiting.map((message) => (
+              <li key={message.id} className="strip" data-kind={message.kind}>
+                <div className="strip-line">
+                  <span className="strip-number">{message.id}</span>
+                  <span className="strip-title">
+                    {message.kind} from @{message.from} to @{message.to}
+                    {message.taskId ? ` · ${message.taskId}` : ""}
+                  </span>
+                </div>
+                <p className="strip-body">{message.body}</p>
+                <div className="strip-actions">
+                  <button type="button" className="primary-button" disabled={busy} onClick={() => void decide(message, "approve")}>
+                    Approve
+                  </button>
+                  {message.kind === "task" || message.kind === "answer" ? (
+                    <button type="button" className="quiet-button" disabled={busy} onClick={() => void decide(message, "decline")}>
+                      Decline
+                    </button>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {problem ? (
+          <p className="dialog-refusal" role="alert">
+            {problem}
+          </p>
+        ) : null}
+        <div className="dialog-actions">
+          <button type="button" className="quiet-button" onClick={onClose}>
+            Close
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
 
 /**
  * What was written to the person on the board, as it was read (`InboxRead`): reading it

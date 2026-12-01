@@ -67,6 +67,17 @@ pub enum TaskState {
     Reopened,
 }
 
+/// A message's place under "human approval required": it waits for the person, was approved,
+/// or was declined (and not delivered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum Approval {
+    Waiting,
+    Approved,
+    Declined,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -97,6 +108,9 @@ pub struct ProjectView {
     /// last at work, or the person closed it. One Resume brings them back.
     #[serde(default)]
     pub paused: bool,
+    /// Human approval required: what one team member writes to another waits for the person.
+    #[serde(default)]
+    pub approvals: bool,
 }
 
 /// A member to be added: who it is and what it runs on.
@@ -213,6 +227,10 @@ pub struct MessageView {
     pub reply_to: Option<String>,
     #[ts(type = "number")]
     pub created_at_ms: u64,
+    /// Under human approval required: whether it waits for the person, was approved or was
+    /// declined; none where no approval was needed.
+    #[serde(default)]
+    pub approval: Option<Approval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -224,6 +242,11 @@ pub struct BoardView {
     pub tasks: Vec<TaskView>,
     /// Messages for the person that the person has not read.
     pub unread_for_you: u32,
+    /// What one team member wrote to another and waits for the person's approval (human
+    /// approval required): the board's own approvals, apart from a harness's question in its
+    /// terminal, which a member's status says.
+    #[serde(default)]
+    pub approvals_for_you: u32,
     /// The number of the last change this board is as of. Changes are announced with their
     /// numbers, which count up for as long as the host runs: a board as of an older number
     /// than one announced since is out of date.
@@ -306,6 +329,22 @@ pub enum BoardCall {
     MemberHands {
         name: String,
         own_hands: bool,
+    },
+    /// Human approval required, on or off: with it on, every task, result, question and
+    /// answer one team member writes to another waits for the person. Turned off, what waits
+    /// is approved. The person's alone.
+    ProjectApprovals {
+        on: bool,
+    },
+    /// What waits for the person's approval. The person's alone.
+    Approvals,
+    /// The person approves what waits: it is brought to its member.
+    Approve {
+        message_id: String,
+    },
+    /// The person declines a task or an answer that waits: never brought; its writer is told.
+    Decline {
+        message_id: String,
     },
     Show,
     Say {
@@ -456,6 +495,10 @@ pub enum BoardReply {
     },
     /// What [`BoardCall::Log`] lists.
     Log {
+        messages: Vec<MessageView>,
+    },
+    /// What [`BoardCall::Approvals`] lists.
+    Approvals {
         messages: Vec<MessageView>,
     },
     Inbox {

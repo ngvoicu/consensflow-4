@@ -23,7 +23,7 @@ class FakeHost implements Bridge {
   }
 }
 
-const note = (id: string, body: string): MessageView => ({ id, from: "board", fromRole: null, to: "you", taskId: "T-1", kind: "note", body, replyTo: null, createdAtMs: 1 });
+const note = (id: string, body: string): MessageView => ({ id, from: "board", fromRole: null, to: "you", taskId: "T-1", kind: "note", body, replyTo: null, createdAtMs: 1, approval: null });
 const settle = () => new Promise((done) => setTimeout(done, 0));
 
 function reading() {

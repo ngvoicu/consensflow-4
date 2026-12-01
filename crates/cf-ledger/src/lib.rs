@@ -5,13 +5,13 @@
 use std::cell::Cell;
 use std::path::Path;
 
-use cf_proto::{MessageKind, MemberRole, TaskState};
+use cf_proto::{Approval, MessageKind, MemberRole, TaskState};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -21,18 +21,20 @@ const SCHEMA_VERSION: i64 = 22;
 const KEPT_FROM: i64 = 21;
 
 /// What brings a store from one layout to the next: the first from [`KEPT_FROM`].
-const UPGRADES: &[&str] = &[include_str!("../upgrades/22.sql")];
+const UPGRADES: &[&str] = &[include_str!("../upgrades/22.sql"), include_str!("../upgrades/23.sql")];
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
--- its name and description are the person's own, to show it by.
+-- its name and description are the person's own, to show it by. approvals: human approval
+-- required, the person's setting: what one team member writes to another waits for them.
 CREATE TABLE projects (
     id            INTEGER PRIMARY KEY,
     slug          TEXT NOT NULL UNIQUE,
     name          TEXT NOT NULL,
     dir           TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
-    description   TEXT
+    description   TEXT,
+    approvals     INTEGER NOT NULL DEFAULT 0
 );
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
@@ -81,6 +83,8 @@ CREATE TABLE tasks (
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
 -- somebody was told it did not get to its member, and is told when it is read after all.
+-- approval: 0 none was needed, 1 it waits for the person's approval and is not delivered, 2
+-- approved, 3 declined and never delivered.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -93,7 +97,8 @@ CREATE TABLE messages (
     reply_to       INTEGER REFERENCES messages(id),
     created_at_ms  INTEGER NOT NULL,
     read_at_ms     INTEGER,
-    said_unreached INTEGER NOT NULL DEFAULT 0
+    said_unreached INTEGER NOT NULL DEFAULT 0,
+    approval       INTEGER NOT NULL DEFAULT 0
 );
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
@@ -209,6 +214,8 @@ pub struct Project {
     pub dir: String,
     /// What the person wrote of it, for themselves. No member is told it.
     pub description: Option<String>,
+    /// Human approval required: what one team member writes to another waits for the person.
+    pub approvals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,6 +307,10 @@ pub struct Message {
     pub read_at_ms: Option<u64>,
     /// Whether somebody was told that it did not get to its member.
     pub said_unreached: bool,
+    /// Under human approval required: whether it waits for the person, was approved or was
+    /// declined; `None` where no approval was needed. One that waits, or was declined, is not
+    /// brought to its member.
+    pub approval: Option<Approval>,
 }
 
 #[derive(Debug, Clone)]
@@ -434,13 +445,13 @@ fn list_text(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
 }
 
-const PROJECT_COLS: &str = "id, slug, name, dir, description";
+const PROJECT_COLS: &str = "id, slug, name, dir, description, approvals";
 const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
-                            reply_to, created_at_ms, read_at_ms, said_unreached";
+                            reply_to, created_at_ms, read_at_ms, said_unreached, approval";
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
@@ -452,6 +463,7 @@ fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         name: row.get(2)?,
         dir: row.get(3)?,
         description: row.get(4)?,
+        approvals: row.get::<_, i64>(5)? != 0,
     })
 }
 
@@ -519,6 +531,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let created: i64 = row.get(9)?;
     let read: Option<i64> = row.get(10)?;
     let said_unreached: i64 = row.get(11)?;
+    let approval: i64 = row.get(12)?;
     let (id, project_id, task_id, body, reply_to) =
         (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_member, from_board != 0) {
@@ -538,7 +551,26 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
         created_at_ms: from_ms(created),
         read_at_ms: read.map(from_ms),
         said_unreached: said_unreached != 0,
+        approval: approval_from(approval),
     }))
+}
+
+fn approval_from(value: i64) -> Option<Approval> {
+    match value {
+        1 => Some(Approval::Waiting),
+        2 => Some(Approval::Approved),
+        3 => Some(Approval::Declined),
+        _ => None,
+    }
+}
+
+fn approval_value(approval: Option<Approval>) -> i64 {
+    match approval {
+        None => 0,
+        Some(Approval::Waiting) => 1,
+        Some(Approval::Approved) => 2,
+        Some(Approval::Declined) => 3,
+    }
 }
 
 impl Ledger {
@@ -688,6 +720,7 @@ impl Ledger {
             name: name.to_owned(),
             dir: dir.to_owned(),
             description: None,
+            approvals: false,
         })
     }
 
@@ -1233,7 +1266,17 @@ impl Ledger {
             created_at_ms: now_ms,
             read_at_ms: None,
             said_unreached: false,
+            approval: None,
         })
+    }
+
+    /// Writes a message that waits for the person's approval: not brought to its member
+    /// until they approve it.
+    pub fn message_add_waiting(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, LedgerError> {
+        let mut message = self.message_add(new, now_ms)?;
+        self.message_set_approval(message.id, Some(Approval::Waiting))?;
+        message.approval = Some(Approval::Waiting);
+        Ok(message)
     }
 
     pub fn message(&self, id: i64) -> Result<Option<Message>, LedgerError> {
@@ -1249,7 +1292,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_member = ?1 AND read_at_ms IS NULL ORDER BY id"
+                 WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3) ORDER BY id"
             ),
             [member_id],
             message_row,
@@ -1262,7 +1305,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_member = ?1 AND task_id = ?2 AND kind = 'task'
+                 WHERE to_member = ?1 AND task_id = ?2 AND kind = 'task' AND approval NOT IN (1, 3)
                  ORDER BY id"
             ),
             params![member_id, task_id],
@@ -1321,7 +1364,7 @@ impl Ledger {
     pub fn members_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT DISTINCT to_member FROM messages
-             WHERE to_member IS NOT NULL AND read_at_ms IS NULL
+             WHERE to_member IS NOT NULL AND read_at_ms IS NULL AND approval NOT IN (1, 3)
              ORDER BY to_member",
             [],
             |row| row.get(0).map(Ok),
@@ -1332,11 +1375,32 @@ impl Ledger {
     pub fn newest_unread(&self, member_id: i64) -> Result<Option<i64>, LedgerError> {
         Ok(self
             .one(
-                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL",
+                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3)",
                 [member_id],
                 |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
             )?
             .flatten())
+    }
+
+    /// Human approval required, on or off, for a project.
+    pub fn project_set_approvals(&self, id: i64, on: bool) -> Result<(), LedgerError> {
+        self.conn()?.execute("UPDATE projects SET approvals = ?2 WHERE id = ?1", params![id, i64::from(on)])?;
+        Ok(())
+    }
+
+    /// Sets a message's approval.
+    pub fn message_set_approval(&self, id: i64, approval: Option<Approval>) -> Result<(), LedgerError> {
+        self.conn()?.execute("UPDATE messages SET approval = ?2 WHERE id = ?1", params![id, approval_value(approval)])?;
+        Ok(())
+    }
+
+    /// What waits for the person's approval in a project, oldest first.
+    pub fn waiting_for_approval(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND approval = 1 ORDER BY id"),
+            [project_id],
+            message_row,
+        )
     }
 
     pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {

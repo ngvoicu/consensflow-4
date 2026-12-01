@@ -10,7 +10,7 @@ use cf_ledger::{
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::MemberSpec;
 use cf_proto::{
-    CheckView, MessageKind, MessageView, ProjectView, MemberRole, TaskState, TaskView,
+    Approval, CheckView, MessageKind, MessageView, ProjectView, MemberRole, TaskState, TaskView,
 };
 use thiserror::Error;
 
@@ -515,6 +515,112 @@ impl Board {
         Ok(self.ledger.member_add(&member, self.now())?)
     }
 
+    /// Writes a message. Under human approval required, what one team member writes to another
+    /// waits for the person and is brought only once they approve it; what the person writes
+    /// or is written, and the board's own notes, never wait.
+    fn send(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, BoardError> {
+        let between_members = matches!((new.from, new.to), (Party::Member(from), Party::Member(to)) if from != to);
+        let waits = between_members && self.ledger.project(new.project_id)?.is_some_and(|project| project.approvals);
+        Ok(if waits {
+            self.ledger.message_add_waiting(new, now_ms)?
+        } else {
+            self.ledger.message_add(new, now_ms)?
+        })
+    }
+
+    /// Human approval required, on or off: the person's alone. Turned off, what waits is
+    /// approved, and brought.
+    pub fn project_approvals(&self, caller: &Caller, project: &Project, on: bool) -> Result<Project, BoardError> {
+        Self::person_only(caller, "turn human approval on or off")?;
+        self.ledger.atomic(|| {
+            self.ledger.project_set_approvals(project.id, on)?;
+            if !on {
+                for message in self.ledger.waiting_for_approval(project.id)? {
+                    self.ledger.message_set_approval(message.id, Some(Approval::Approved))?;
+                }
+            }
+            Ok(self.ledger.project(project.id)?.unwrap_or_else(|| project.clone()))
+        })
+    }
+
+    /// What waits for the person's approval in a project, oldest first. The person's alone.
+    pub fn approvals(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        Self::person_only(caller, "see what waits for approval")?;
+        Ok(self.ledger.waiting_for_approval(project.id)?)
+    }
+
+    fn waiting_one(&self, project: &Project, message_id: i64) -> Result<Message, BoardError> {
+        let message = self
+            .ledger
+            .message(message_id)?
+            .filter(|message| message.project_id == project.id)
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", message_label(message_id))))?;
+        if message.approval != Some(Approval::Waiting) {
+            return refused(format!("{} does not wait for your approval", message_label(message_id)));
+        }
+        Ok(message)
+    }
+
+    /// The person approves what waits: it is brought to its member.
+    pub fn approve(&self, caller: &Caller, project: &Project, message_id: i64) -> Result<Message, BoardError> {
+        Self::person_only(caller, "approve what one team member writes to another")?;
+        self.ledger.atomic(|| {
+            let message = self.waiting_one(project, message_id)?;
+            self.ledger.message_set_approval(message.id, Some(Approval::Approved))?;
+            Ok(self.ledger.message(message.id)?.unwrap_or(message))
+        })
+    }
+
+    /// The person declines a task or an answer that waits: it is never brought, and its writer
+    /// is told. A task declined as it was given goes back to the backlog, given to nobody; a
+    /// send-back declined leaves the task as it was reported. A result or a question is not
+    /// declined: a result's task is sent back, and a question is answered.
+    pub fn decline(&self, caller: &Caller, project: &Project, message_id: i64) -> Result<Message, BoardError> {
+        Self::person_only(caller, "decline what one team member writes to another")?;
+        self.ledger.atomic(|| {
+            let message = self.waiting_one(project, message_id)?;
+            match message.kind {
+                MessageKind::Task | MessageKind::Answer => {}
+                MessageKind::Result => return refused("a result is approved; to have it changed, send its task back"),
+                _ => return refused("a question is approved, and answered"),
+            }
+            let now = self.now();
+            self.ledger.message_set_approval(message.id, Some(Approval::Declined))?;
+            if let (MessageKind::Task, Some(task)) = (message.kind, message.task_id.map(|id| self.reread(id)).transpose()?) {
+                match (&task.result, self.a_leads(&task)?) {
+                    // Declined as it was given: back to the backlog; its worker, free again,
+                    // is given what waits in line for it.
+                    (None, _) => {
+                        self.ledger.task_set_state(task.id, TaskState::Backlog, now)?;
+                        self.ledger.task_set_assignee(task.id, None, now)?;
+                        if let Some(worker) = task.assignee {
+                            self.give_next_in_line(worker)?;
+                        }
+                    }
+                    // A send-back declined: the task stands as it was reported or finished.
+                    (Some(_), Some(_)) => self.ledger.task_set_state(task.id, TaskState::Finished, now)?,
+                    (Some(_), None) => self.ledger.task_set_state(task.id, TaskState::Done, now)?,
+                }
+            }
+            if let Party::Member(writer) = message.from {
+                let to = self.party_name(message.to)?;
+                self.send(
+                    &NewMessage {
+                        project_id: project.id,
+                        to: Party::Member(writer),
+                        from: Party::Board,
+                        task_id: message.task_id,
+                        kind: MessageKind::Note,
+                        body: &text::declined_body(&message_label(message.id), &to, message.task_id.map(task_label).as_deref()),
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
+            Ok(self.ledger.message(message.id)?.unwrap_or(message))
+        })
+    }
+
     /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the
     /// member is told so, once, in a note it reads with its next read; the same again writes
     /// nothing. The person's alone.
@@ -541,7 +647,7 @@ impl Board {
             }
             self.ledger.member_set_own_hands(member.id, on)?;
             member.own_hands = on;
-            self.ledger.message_add(
+            self.send(
                 &NewMessage {
                     project_id: project.id,
                     to: Party::Member(member.id),
@@ -627,7 +733,7 @@ impl Board {
                 }
             }
         }
-        Ok(self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: project.id,
                 to,
@@ -638,7 +744,7 @@ impl Board {
                 reply_to: None,
             },
             self.now(),
-        )?)
+        )
     }
 
     /// What the caller has not read, now read. Reading a task is what starts it.
@@ -780,7 +886,7 @@ impl Board {
             self.ledger.task_set_told(task.id, false)?;
             self.ledger.task_set_said(task.id, None)?;
         }
-        Ok(self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: member.project_id,
                 to,
@@ -791,7 +897,7 @@ impl Board {
                 reply_to: None,
             },
             now,
-        )?)
+        )
     }
 
     /// The answer to a question, from whoever it was put to (or from the person).
@@ -866,7 +972,7 @@ impl Board {
         if let Some(task_id) = question.task_id {
             self.new_round(task_id)?;
         }
-        Ok(self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: project.id,
                 to: question.from,
@@ -877,7 +983,7 @@ impl Board {
                 reply_to: Some(question.id),
             },
             now,
-        )?)
+        )
     }
 
     // Tasks
@@ -1137,7 +1243,7 @@ impl Board {
     fn given_now(&self, task: &Task, member: &Member, from: Party) -> Result<Task, BoardError> {
         let now = self.now();
         self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: task.project_id,
                 to: Party::Member(member.id),
@@ -1252,7 +1358,7 @@ impl Board {
         self.ledger.task_set_said(task.id, None)?;
         // A result goes to whoever owns the work.
         let to = self.owner_of(&task)?;
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: task.project_id,
                 to,
@@ -1354,7 +1460,7 @@ impl Board {
         self.ledger.task_set_check(task.id, Some((what, caller.party())), now)?;
         self.ledger.task_set_state(task.id, TaskState::Checked, now)?;
         if let Caller::Member(member) = caller {
-            self.ledger.message_add(
+            self.send(
                 &NewMessage {
                     project_id: project.id,
                     to: Party::Person,
@@ -1487,7 +1593,7 @@ impl Board {
             }
         };
         self.new_round(task.id)?;
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: project.id,
                 to: Party::Member(member_id),
@@ -1598,7 +1704,7 @@ impl Board {
             }
             let to = self.answers_to(&member, None)?;
             self.mark_what_did_not_arrive(member.id)?;
-            self.ledger.message_add(
+            self.send(
                 &NewMessage {
                     project_id: member.project_id,
                     to,
@@ -1631,7 +1737,7 @@ impl Board {
 
     fn read_after_all(&self, member: &Member, task: Option<&Task>) -> Result<(), BoardError> {
         let to = self.answers_to(member, task)?;
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: member.project_id,
                 to,
@@ -1665,7 +1771,7 @@ impl Board {
         if matches!(trouble, Trouble::NotReached { .. }) {
             self.mark_what_did_not_arrive(member.id)?;
         }
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: member.project_id,
                 to,
@@ -1777,7 +1883,7 @@ impl Board {
             {
                 return Ok(false);
             }
-            self.ledger.message_add(
+            self.send(
                 &NewMessage {
                     project_id: member.project_id,
                     to: Party::Member(member.id),
@@ -1850,7 +1956,7 @@ impl Board {
             Party::Person | Party::Board => "the person",
         };
         let names: Vec<String> = open.iter().map(|task| task_label(task.id)).collect();
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: lead.project_id,
                 to: Party::Member(lead.id),
@@ -1907,7 +2013,7 @@ impl Board {
             return self.tell_of_task(&member, &task, &trouble);
         }
         self.ledger.task_set_nudged(task.id, true)?;
-        self.ledger.message_add(
+        self.send(
             &NewMessage {
                 project_id: member.project_id,
                 to: Party::Member(member.id),
@@ -1948,6 +2054,7 @@ impl Board {
             },
             // Whether it is paused is the host's to say: it is so for one run of the host.
             paused: false,
+            approvals: project.approvals,
         }
     }
 
@@ -2006,6 +2113,7 @@ impl Board {
             body: message.body.clone(),
             reply_to: message.reply_to.map(message_label),
             created_at_ms: message.created_at_ms,
+            approval: message.approval,
         })
     }
 }
@@ -2356,6 +2464,66 @@ mod tests {
         assert!(why.contains("already in line for w1"), "{why}");
         assert_eq!(board.ledger().tasks(project.id).unwrap(), line_before);
         assert_eq!(board.ledger().next_in_line(member_of(&_w1).id).unwrap().map(|t| t.id), Some(ahead.id));
+    }
+
+    #[test]
+    fn with_human_approval_required_what_one_member_writes_to_another_waits_for_the_person() {
+        let demo = demo();
+        let you = Caller::Person;
+        let unread = |caller: &Caller| demo.board.ledger().unread_for_member(member_of(caller).id).unwrap();
+        assert!(matches!(demo.board.project_approvals(&demo.chief, &demo.project, true), Err(BoardError::NotAllowed(_))));
+        assert!(demo.board.project_approvals(&you, &demo.project, true).unwrap().approvals);
+        // The Chief's task for w1 waits: not in w1's inbox, and listed for the person.
+        let task = given(&demo);
+        assert!(unread(&demo.worker).is_empty());
+        let waiting = demo.board.approvals(&you, &demo.project).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!((waiting[0].kind, waiting[0].task_id, waiting[0].approval), (MessageKind::Task, Some(task.id), Some(Approval::Waiting)));
+        // What the person writes never waits.
+        demo.board.say(&you, &demo.project, "w1", "Hello.").unwrap();
+        assert_eq!(unread(&demo.worker).len(), 1);
+        // Approved by the person (by nobody else), it is brought to w1.
+        assert!(matches!(demo.board.approve(&demo.chief, &demo.project, waiting[0].id), Err(BoardError::NotAllowed(_))));
+        demo.board.approve(&you, &demo.project, waiting[0].id).unwrap();
+        assert_eq!(unread(&demo.worker).len(), 2);
+        assert!(demo.board.approvals(&you, &demo.project).unwrap().is_empty());
+        // w1's result for the Chief waits as well; approved, the Chief has it.
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.inbox(&demo.worker, &demo.project).unwrap();
+        demo.board.task_finish(&demo.worker, None, "hello.txt holds hi").unwrap();
+        assert!(unread(&demo.chief).is_empty());
+        let result = demo.board.approvals(&you, &demo.project).unwrap();
+        assert_eq!(result[0].kind, MessageKind::Result);
+        // A result is approved, or its task sent back: it is not declined.
+        assert!(matches!(demo.board.decline(&you, &demo.project, result[0].id), Err(BoardError::Refused(_))));
+        demo.board.approve(&you, &demo.project, result[0].id).unwrap();
+        assert_eq!(unread(&demo.chief).len(), 1);
+        // Approved once: a second approval is refused.
+        assert!(demo.board.approve(&you, &demo.project, result[0].id).is_err());
+    }
+
+    #[test]
+    fn a_task_the_person_declines_goes_back_to_the_backlog_and_its_giver_is_told() {
+        let demo = demo();
+        let you = Caller::Person;
+        demo.board.project_approvals(&you, &demo.project, true).unwrap();
+        let task = given(&demo);
+        let brief = demo.board.approvals(&you, &demo.project).unwrap()[0].clone();
+        demo.board.decline(&you, &demo.project, brief.id).unwrap();
+        let back = demo.board.reread(task.id).unwrap();
+        assert_eq!((back.state, back.assignee), (TaskState::Backlog, None));
+        // Never brought to w1; its giver, the Chief, is told.
+        assert!(demo.board.ledger().unread_for_member(member_of(&demo.worker).id).unwrap().is_empty());
+        let told = demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap();
+        assert_eq!((told.len(), told[0].from, told[0].task_id), (1, Party::Board, Some(task.id)));
+        assert!(told[0].body.contains("declined"), "{}", told[0].body);
+        // Turned off, what waits is brought: given again, its brief goes straight to w1.
+        let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, task.id, "w1").unwrap();
+        demo.board.assigned(&demo.chief, &task, &member).unwrap();
+        assert!(demo.board.ledger().unread_for_member(member.id).unwrap().is_empty());
+        demo.board.project_approvals(&you, &demo.project, false).unwrap();
+        assert_eq!(demo.board.ledger().unread_for_member(member.id).unwrap().len(), 1);
+        assert!(demo.board.approvals(&you, &demo.project).unwrap().is_empty());
     }
 
     #[test]
