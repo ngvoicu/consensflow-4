@@ -174,10 +174,13 @@ answer_prompts() {
     sleep 1
     opened=$(door "const card = document.querySelector('article[data-member=\"$name\"]'); const sw = card && [...card.querySelectorAll('button[role=switch]')].find((b) => b.textContent.trim() === 'Read only'); if (sw) { window.__t.btnWhere('Read only', 'article[data-member=\"$name\"]', '@$name'); return 'opened'; } return 'open'")
     # How each harness's own permission question is answered "yes, this once", by the kind of
-    # wait it reports: Claude Code's "1. Yes"; Devin's "Allow", its scope already "Once", confirmed.
+    # wait it reports: Claude Code's "1. Yes"; Devin's "Allow", its scope already "Once", confirmed;
+    # agy's "1. Yes, run command".
     case "$HARNESS:$kind:$msg" in
       claude:*:approve*) key=1; what="1 (Yes, this once)" ;;
       devin:permission:*) key=$(printf '\r'); what="Enter (Allow, Once: its own choice as shown)" ;;
+      # agy's "1. Yes, run command" (its 3 would persist to its settings).
+      agy:permission:*) key=1; what="1 (Yes, run command: this once)" ;;
       # Claude Code's own news of a setting it changed: closed, nothing chosen.
       "claude:"*":dialog open") key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
       *) fail "$name waits in its terminal for something this run does not answer ($kind): $msg" ;;
