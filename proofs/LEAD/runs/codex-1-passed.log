@@ -1,0 +1,114 @@
+Building the host, the pages and the window...
+No window. lead1 is briefed; waiting up to 900 s for it to finish A and start B while the Chief is away...
+LEAD AWAY: lead1 finished T-1 while the Chief was stopped, and has T-3 in hand; one message waits for the Chief: T-1's result.
+Planted: hello.txt now holds "hi!", a defect in T-1 for the Chief to find on its own.
+Starting the Chief; waiting up to 900 s for it to send the defect back, T-1 to be fixed beside T-3, and both to be checked...
+DEMO PASSED: lead1 finished T-1 while the Chief was away, and it was brought to the Chief once (m-4). The Chief sent its defect back (m-9) while T-3 was under way. lead1 finished T-1 again (m-12), and the Chief checked it: "Independently ran `od -An -t x1c hello.txt`; it reports exactly 68 69 0a (`hi\n`), matching the required single word and trailing newline.". T-3 was finished (m-16) and checked: "Independently ran `od -An -t x1c bye.txt`; it reports exactly 62 79 65 0a (`bye\n`), matching the requested content.". hello.txt holds hi; bye.txt holds bye. You wrote 1 message(s), and clicked nothing.
+
+project (/private/tmp/cf4-lead.2PQqLJ/project)
+Team
+  chief  chief  codex  working
+  lead1  lead  codex  idle (turn ended)
+  w1  worker  codex  not running
+  w2  worker  codex  not running
+Tasks
+  T-1  checked by chief  lead1  Feature A: hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  checked by chief  lead1  Feature B: bye.txt
+  T-4  finished  w1  Write bye.txt
+  T-5  finished  w2  Correct hello.txt
+  T-6  finished  w2  Independently read bye.txt
+For you: 4 unread; read with: cf4 inbox
+
+What was written to you:
+m-5 · note from board
+The Chief (chief) has not read what was last written to it: you stopped it. What its workers report waits there until it reads. The board starts no team member that was stopped. Start it with: cf4 team start chief.
+
+---
+m-7 · note from board · T-1
+The Chief (chief) has now read what had not got to it: T-1 is with it. What was said of it before is over.
+
+---
+m-14 · note from chief · T-1
+T-1, finished by lead1, is checked. What I verified myself: Independently ran `od -An -t x1c hello.txt`; it reports exactly 68 69 0a (`hi\n`), matching the required single word and trailing newline.
+
+---
+m-17 · note from chief · T-3
+T-3, finished by lead1, is checked. What I verified myself: Independently ran `od -An -t x1c bye.txt`; it reports exactly 62 79 65 0a (`bye\n`), matching the requested content.
+The scratch folder is /tmp/cf4-lead.2PQqLJ (every message of the run: /tmp/cf4-lead.2PQqLJ/messages.txt)
+exit 0
+
+== Every message of the run (cf4 messages --all) ==
+m-1 · note from you to lead1
+Please build two features in this project, one after the other. Feature A: a file named hello.txt holding the single word hi. Feature B: a file named bye.txt holding the single word bye. For each: put it on the board, give the writing of its file to a worker, and when the worker reports, read the file yourself and check that it holds exactly its word before you accept the worker's task; then finish the feature and go straight on to the next. For B, before you finish it, also give the other worker a task to read bye.txt on its own and report its exact bytes, and accept that too. The Chief is away and will check your results when it is back.
+---
+m-2 · task from lead1 to w1 · T-2
+T-2: Write hello.txt
+
+In the project folder, create hello.txt containing exactly the single word hi, with no extra words. Report when done.
+---
+m-3 · result from w1 to lead1 · T-2
+T-2 is done: Created hello.txt containing exactly hi.
+---
+m-4 · result from lead1 to chief · T-1
+T-1 is finished by its lead, lead1: Feature A asked for hello.txt containing hi; worker w1 created it, and I verified its exact bytes are h i newline before accepting T-2.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-1 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-1 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-5 · note from board to you
+The Chief (chief) has not read what was last written to it: you stopped it. What its workers report waits there until it reads. The board starts no team member that was stopped. Start it with: cf4 team start chief.
+---
+m-6 · task from lead1 to w1 · T-4
+T-4: Write bye.txt
+
+In the project folder, create bye.txt containing exactly the single word bye, with no extra words. Report when done.
+---
+m-7 · note from board to you · T-1
+The Chief (chief) has now read what had not got to it: T-1 is with it. What was said of it before is over.
+---
+m-8 · result from w1 to lead1 · T-4
+T-4 is done: Created bye.txt containing exactly bye.
+---
+m-9 · task from chief to lead1 · T-1
+T-1, which you finished, is sent back by chief: The delivered hello.txt is incorrect: independent check with `od -An -t x1c hello.txt` shows bytes 68 69 21 0a (`hi!\n`), but Feature A requires exact bytes 68 69 0a (`hi\n`). Fix the file and report the corrected result.
+
+Fix it, yourself or with a worker, and check it yourself. Then finish it again, naming it: cf4 task finish T-1 "<what you changed, and what you checked>". To ask about it: cf4 ask T-1 "<your question>". T-3 stays in your hand as it is: go on with it as well, and finish it as its own, naming it.
+---
+m-10 · task from lead1 to w2 · T-5
+T-5: Correct hello.txt
+
+Fix the existing hello.txt in the project folder so its exact bytes are 68 69 0a: the text hi followed by one newline, with no exclamation mark or other content. Report when done.
+---
+m-11 · result from w2 to lead1 · T-5
+T-5 is done: T-5 complete: hello.txt now contains exact bytes 68 69 0a (hi followed by one newline).
+---
+m-12 · result from lead1 to chief · T-1
+T-1 is finished by its lead, lead1: Corrected hello.txt after Chief rejection; independently verified exact bytes 68 69 0a (hi newline) and accepted T-5.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-1 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-1 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-13 · task from lead1 to w2 · T-6
+T-6: Independently read bye.txt
+
+Read bye.txt yourself in the project folder and report its exact bytes in hexadecimal and text form. Do not modify the file.
+---
+m-14 · note from chief to you · T-1
+T-1, finished by lead1, is checked. What I verified myself: Independently ran `od -An -t x1c hello.txt`; it reports exactly 68 69 0a (`hi\n`), matching the required single word and trailing newline.
+---
+m-15 · result from w2 to lead1 · T-6
+T-6 is done: T-6 complete: bye.txt bytes are 62 79 65 0a (hex 6279650a), text is "bye\n"; file unchanged.
+---
+m-16 · result from lead1 to chief · T-3
+T-3 is finished by its lead, lead1: Feature B asked for bye.txt containing bye; w1 created it, I verified exact bytes 62 79 65 0a, accepted T-4, and accepted w2's independent unchanged-file byte report in T-6.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-3 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-3 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-17 · note from chief to you · T-3
+T-3, finished by lead1, is checked. What I verified myself: Independently ran `od -An -t x1c bye.txt`; it reports exactly 62 79 65 0a (`bye\n`), matching the requested content.
+---
+
+== Settings files, names and times only: before / after ==
+11c11
+< 2026-12-01 21:45:40  ~/.claude.json
+---
+> 2026-12-01 21:49:34  ~/.claude.json

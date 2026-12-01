@@ -41,6 +41,7 @@ On this Mac, at `6248b8f` and later. Every team member was Pi 1.7.0 with `openai
 | `runs/pi-2-passed-script-edited-mid-run.log` | **DEMO PASSED** | `cf4 say lead1` (`WINDOW=0`) | about 70 s | A: "Verified independently with wc -c and xxd: hello.txt is exactly 2 bytes, hex 68 69…"; B: the same for bye.txt. Afterwards the script exited 1, because I edited it while it ran (`sh` reads a script as it goes). The verdict line above that is the run's own |
 | `runs/pi-4-app-passed.log` | **DEMO PASSED** | one board message (`cf4 say lead1`), with `scripts/demo-lead.sh pi` and the built app open | about 2.5 min | A: "Verified hello.txt directly with `wc -c` (2 bytes) and `xxd -p` (6869)…"; B: the same for bye.txt (627965). The defect (m-9) went back long before B's result (m-16). Afterwards I ended the app with a signal and the script stopped before printing the verdict (exit 143); it now prints it however the app ends |
 | `runs/pi-5-passed.log` | **DEMO PASSED**, exit 0 | `cf4 say lead1` (`WINDOW=0`), the final script | about 2 min | A: "Verified hello.txt directly: read shows `hi`; `wc -c` reports 2 bytes…". The defect (m-8) reached lead1 before B's first worker had reported |
+| `runs/codex-1-passed.log` | **DEMO PASSED**, exit 0, on **Codex** (`gpt-5.6-luna`, low) | `cf4 say lead1` (`WINDOW=0`), the final script | about 6 min | A: "Independently ran `od -An -t x1c hello.txt`; it reports exactly 68 69 0a…"; B: the same for bye.txt. The defect (m-9) went back before B's result (m-16) |
 | `runs/pi-3-window-pages-passed.log` | **DEMO PASSED** | typed into lead1's terminal in the window's pages (`WINDOW=pages`, in a test browser) | about 50 s from Enter | A: "Read hello.txt directly; it contains exactly `hi` with no exclamation mark or extra content."; B: "Read bye.txt directly; it contains exactly `bye`…". You wrote 0 board messages |
 
 **In all five runs, in this order** (from `cf4 messages --all`, kept in each log):
@@ -95,7 +96,7 @@ On the stand-in harness (`crates/cf4/tests/contract.rs`, `crates/cf-engine/src/b
 - **The board's ask was not seen live.** Each real Lead finished its features itself. The ask is tested on the stand-in only.
 - **Who fixed A:** in all five runs lead1 fixed the one-byte defect itself, which its role allows ("yourself or with a worker"). w2 was never used: w1 was free each time.
 - **The defect was planted** by the script. That the Chief went to the file's bytes on its own was its own choice: the board's result text leaves what to check to it.
-- **Only Pi ran this demo live.** Codex ran the earlier one-feature demo (`one-lead-demo.md`).
+- **Pi and Codex ran this demo live** (Codex once, `runs/codex-1-passed.log`). The other four harnesses have not.
 - **The window** puts a lead's row among the workers, under "Workers". Coordinators still have no place of their own (LEAD-17).
 - **A check is kept on the feature while it holds.** A send-back takes the check away. Earlier checks remain only as the notes written to the person.
 - **One lead.** Several leads, a feature record of its own, and a review record are phase 3 of the `leads` spec.
