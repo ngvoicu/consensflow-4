@@ -10,7 +10,8 @@
 # It builds cf-host.exe, cf4.exe and the demo's verdict (cf4-demo-verdict.exe, the same rules
 # as on the Mac) here for 64-bit Windows (with mingw-w64), copies them and
 # scripts/demo-windows.ps1 into a folder of its own on that machine
-# (%LOCALAPPDATA%\Temp\cf4-win-demo), and runs the demo there. Both team members run the
+# (%LOCALAPPDATA%\Temp\cf4-win-demo) with Microsoft's newer ConPTY beside them
+# (scripts/windows-conpty.sh), and runs the demo there. Both team members run the
 # harness named, on the login it already has on that machine. The exit code is the demo's
 # verdict.
 #
@@ -41,6 +42,9 @@ echo "Copying them to $WINDOWS_HOST:$DIR ..."
 scp -q "$ROOT/target/$TARGET/release/cf-host.exe" "$ROOT/target/$TARGET/release/cf4.exe" \
     "$ROOT/target/$TARGET/release/cf4-demo-verdict.exe" "$WINDOWS_HOST:$DIR/bin/"
 scp -q "$ROOT/scripts/demo-windows.ps1" "$WINDOWS_HOST:$DIR/demo-windows.ps1"
+# Microsoft's newer ConPTY beside the host, whose terminals then use it (scripts/windows-conpty.sh).
+. "$ROOT/scripts/windows-conpty.sh"
+put_conpty "$WINDOWS_HOST" "$DIR/bin"
 
 echo "Running the demo there..."
 ssh -o BatchMode=yes "$WINDOWS_HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File \"$DIR/demo-windows.ps1\" -Bin \"$DIR/bin\" -Harness $HARNESS ${MODEL:+-Model \"$MODEL\"} -Limit $LIMIT ${ANY_SESSION:+-AnySession}"
