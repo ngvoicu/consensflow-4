@@ -1,0 +1,35 @@
+Building cf-host.exe and cf4.exe for Windows...
+Copying them to zeewin2:C:/Users/AGV/AppData/Local/Temp/cf4-win-demo ...
+Running the demo there...
+The Chief has the feature. Waiting up to 8 s for T-1 to be accepted and the Chief to tell you...
+
+After 8 s:
+DEMO FAILED: after 8 s, T-1 is not finished.
+
+project (C:\Users\AGV\AppData\Local\Temp\cf4-win-demo\run-20261201-135240\project)
+Team
+  w1  worker  pi  reports nothing; see: cf4 screen w1  holds T-1  1 unread  held: its harness has not reported idle yet
+  chief  chief  pi  working
+Tasks
+  T-1  queued  w1  Create hello.txt
+
+What the Chief wrote to you:
+Nothing new.
+
+What is in the project's folder now:
+
+Name      Length
+----      ------
+README.md      6
+
+
+
+Processes the run started: 9; still running after the host stopped: 0
+Settings files, names and times only:
+  same:    ~\.pi\agent\settings.json  2026-12-01 12:58:16.834
+  same:    ~\.pi\agent\models.json  (none)
+  same:    ~\.codex\config.toml  2026-11-27 23:11:13.920
+  same:    ~\.claude.json  2026-12-01 10:20:14.339
+  same:    ~\.claude\settings.json  2026-11-18 11:11:27.937
+The scratch folder is C:\Users\AGV\AppData\Local\Temp\cf4-win-demo\run-20261201-135240
+exit=1
