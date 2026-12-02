@@ -60,6 +60,119 @@ const FLAGS: &[Flag] = &[
 /// The `cf4` commands a member's agent runs, as Claude Code's allow rules name them.
 const MEMBER_COMMANDS: &[&str] = &["inbox", "task *", "ask *", "answer *", "say *", "board"];
 
+/// How Claude Code's models are read, as the person could run it: one `claude -p` over
+/// stream-json, asked its SDK's `initialize`, which lists the models and the efforts each takes.
+/// No turn is asked for, so no model is called and nothing is spent.
+const MODELS_HOW: &str = "claude -p --input-format stream-json: the SDK's initialize control request";
+
+/// What a failure of the read names the program as.
+const MODELS_WHAT: &str = "claude -p";
+
+/// What `claude -p` is started with for the read: stream-json both ways, and nothing it need not
+/// load or keep (no MCP server, no browser, no session saved).
+const MODELS_ARGS: [&str; 9] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--strict-mcp-config",
+    "--no-chrome",
+    "--no-session-persistence",
+];
+
+/// What the `initialize` answer's `response` lists, read at `at`, as ConsensFlow 3 reads it.
+/// Each model's id is its `resolvedModel` (`claude-opus-5-5`), what a launch passes: an alias
+/// (`opus`) moves with Claude's releases. The `default` row is a pointer, not a model: it is left
+/// out, and the model it resolves to is the one marked default. A row Claude Code will not run is
+/// listed, marked so. Fails where it lists no model.
+fn models_listed(response: &serde_json::Value, at: i64) -> Result<cf_proto::ModelListing, String> {
+    use serde_json::Value;
+    let rows = response
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or("Claude Code's initialize answer has no models")?;
+    let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
+    let pointed = rows
+        .iter()
+        .find(|row| text(row, "value").as_deref() == Some("default"))
+        .and_then(|row| text(row, "resolvedModel"));
+    let mut models: Vec<cf_proto::ModelChoice> = Vec::new();
+    for row in rows {
+        let Some(value) = text(row, "value").filter(|value| value != "default") else {
+            continue;
+        };
+        let id = text(row, "resolvedModel").unwrap_or(value);
+        if models.iter().any(|model| model.id == id) {
+            continue;
+        }
+        let efforts = if row.get("supportsEffort") == Some(&Value::Bool(false)) {
+            Vec::new()
+        } else {
+            row.get("supportedEffortLevels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|word| word.as_str().map(str::to_owned))
+                .collect()
+        };
+        models.push(cf_proto::ModelChoice {
+            label: text(row, "displayName").unwrap_or_else(|| id.clone()),
+            efforts,
+            marked_default: pointed.as_deref() == Some(id.as_str()),
+            disabled: row.get("disabled") == Some(&serde_json::Value::Bool(true)),
+            ..cf_proto::ModelChoice::new(id.clone(), "")
+        });
+    }
+    if models.is_empty() {
+        return Err("Claude Code lists no model".to_owned());
+    }
+    Ok(cf_proto::ModelListing::read(models, at, MODELS_HOW))
+}
+
+/// The read's conversation: `initialize` written as it starts, then the lines passed over until
+/// its answer. Lines that are no JSON, and events before the answer, are passed over.
+#[derive(Default)]
+struct ModelsAsked {
+    /// The answer's own `response`, once it came.
+    answer: Option<serde_json::Value>,
+}
+
+impl crate::models::Exchange for ModelsAsked {
+    fn start(&mut self) -> Vec<String> {
+        let request = serde_json::json!({
+            "type": "control_request",
+            "request_id": "models",
+            "request": { "subtype": "initialize" },
+        });
+        vec![request.to_string()]
+    }
+
+    fn line(&mut self, line: &str, _at_ms: u64) -> Result<crate::models::Step, String> {
+        let Ok(answer) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Ok(crate::models::Step::Read);
+        };
+        if answer["type"] != "control_response" || answer["response"]["request_id"] != "models" {
+            return Ok(crate::models::Step::Read);
+        }
+        let response = &answer["response"];
+        if response["subtype"] == "error" {
+            let said = response["error"].as_str().unwrap_or("no reason given");
+            return Err(format!("{MODELS_WHAT} refused initialize: {said}"));
+        }
+        self.answer = Some(response["response"].clone());
+        Ok(crate::models::Step::Done)
+    }
+
+    fn listing(self: Box<Self>, ended: &crate::models::Ended) -> Result<cf_proto::ModelListing, String> {
+        match &self.answer {
+            Some(response) => models_listed(response, ended.at),
+            None => Err(crate::models::unanswered(MODELS_WHAT, ended)),
+        }
+    }
+}
+
 pub struct Claude;
 
 impl Harness for Claude {
@@ -89,6 +202,29 @@ impl Harness for Claude {
             "--no-session-persistence",
         ];
         crate::any_option(own_args, NAMING)
+    }
+
+    /// Read in a config folder of ConsensFlow's own (`model-lists/claude` in its folder), never
+    /// the person's `~/.claude`, as ConsensFlow 3 reads it: an `initialize` may write its config,
+    /// and the list is the same signed in, signed out and offline. So the person's own
+    /// `availableModels` and an organisation's picker policy are not applied.
+    fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
+        let config = place.home.join("model-lists").join("claude");
+        Some(crate::models::ModelRead {
+            program: "claude".to_owned(),
+            args: MODELS_ARGS.map(str::to_owned).to_vec(),
+            env: vec![
+                ("CLAUDE_CONFIG_DIR".to_owned(), config.to_string_lossy().into_owned()),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(), "1".to_owned()),
+            ],
+            cwd: Some(config.clone()),
+            make: Some(config),
+            also_read: None,
+            first: None,
+            bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
+            how: MODELS_HOW,
+            exchange: Box::<ModelsAsked>::default(),
+        })
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -334,5 +470,158 @@ mod tests {
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
         // What must reach the agent's commands rides in Claude Code's own environment.
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
+    }
+
+    mod models {
+        use std::path::Path;
+
+        use serde_json::{json, Value};
+
+        use super::super::*;
+        use crate::models::testing::{sent, talk};
+        use crate::models::{Ended, ReadPlace};
+
+        /// When a test's list is read.
+        const AT: i64 = 1_793_000_000_000;
+
+        /// What Claude Code 2.1.312 answered `initialize` with on 2026-10-28, signed out, its
+        /// `account` block dropped (ConsensFlow 3's recording).
+        const RECORDED: &str = include_str!("../tests/fixtures/models/claude-initialize.json");
+
+        fn recorded() -> Value {
+            serde_json::from_str(RECORDED).unwrap()
+        }
+
+        #[test]
+        fn each_model_is_its_resolved_id_with_its_efforts_and_the_default_pointer_marks_one() {
+            let models = models_listed(&recorded(), AT).unwrap();
+            let ids: Vec<&str> = models.models.iter().map(|model| &*model.id).collect();
+            assert_eq!(
+                ids,
+                ["claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5-5", "claude-haiku-5-5"],
+                "no `default` row, no alias"
+            );
+            let opus = &models.models[0];
+            assert_eq!(opus.label, "Opus");
+            assert_eq!(opus.efforts, ["low", "medium", "high", "xhigh", "max"]);
+            assert!(opus.marked_default, "`default` resolves to it");
+            assert!(models.models[1..].iter().all(|model| !model.marked_default));
+            assert!(!models.is_stale());
+            assert_eq!(models.how, MODELS_HOW);
+            assert_eq!(models.read_at, Some(AT));
+            assert_eq!(models.default_model().map(|model| &*model.id), Some("claude-opus-5-5"));
+        }
+
+        #[test]
+        fn a_row_with_no_effort_or_disabled_says_so_and_a_disabled_one_is_never_the_default() {
+            let models = models_listed(
+                &json!({ "models": [
+                    { "value": "default", "resolvedModel": "claude-fable-5-1" },
+                    { "value": "fable", "resolvedModel": "claude-fable-5-1", "displayName": "Fable",
+                      "disabled": true, "supportedEffortLevels": ["low"] },
+                    { "value": "haiku", "resolvedModel": "claude-haiku-5-5", "supportsEffort": false,
+                      "supportedEffortLevels": ["low"] },
+                ] }),
+                AT,
+            )
+            .unwrap();
+            assert!(models.models[0].disabled && models.models[0].marked_default);
+            assert!(models.models[1].efforts.is_empty());
+            assert_eq!(models.default_model().map(|model| &*model.id), Some("claude-haiku-5-5"));
+        }
+
+        #[test]
+        fn an_answer_with_no_model_is_no_list() {
+            assert!(models_listed(&json!({}), AT).is_err());
+            assert_eq!(
+                models_listed(&json!({ "models": [{ "value": "default" }] }), AT).unwrap_err(),
+                "Claude Code lists no model"
+            );
+        }
+
+        fn place(home: &Path) -> ReadPlace<'_> {
+            ReadPlace { home, codex_home: None, refresh: false }
+        }
+
+        #[test]
+        fn the_list_is_read_in_a_config_folder_of_consensflows_own_never_the_persons() {
+            let read = Claude.model_read(&place(Path::new("/cf"))).unwrap();
+            let config = Path::new("/cf").join("model-lists").join("claude");
+            assert_eq!(read.program, "claude");
+            assert_eq!(
+                read.args,
+                [
+                    "-p",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--strict-mcp-config",
+                    "--no-chrome",
+                    "--no-session-persistence"
+                ]
+            );
+            assert_eq!(
+                read.env,
+                [
+                    ("CLAUDE_CONFIG_DIR".to_owned(), config.to_string_lossy().into_owned()),
+                    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(), "1".to_owned()),
+                ]
+            );
+            assert_eq!(read.cwd.as_deref(), Some(config.as_path()));
+            assert_eq!(read.make.as_deref(), Some(config.as_path()), "made before it starts");
+            assert!(read.also_read.is_none() && read.first.is_none());
+            assert_eq!(read.bound_ms, cf_proto::models::LISTING_TIMEOUT_MS);
+            assert_eq!(read.how, MODELS_HOW);
+        }
+
+        /// The answer `claude -p` writes to the request, with `response` in it.
+        fn answer(response: Value) -> String {
+            json!({ "type": "control_response", "response": response }).to_string()
+        }
+
+        #[test]
+        fn a_read_asks_initialize_and_takes_its_answer_past_the_events_before_it() {
+            let mut read = Claude.model_read(&place(Path::new("/cf"))).unwrap();
+            let lines = [
+                "not json".to_owned(),
+                json!({ "type": "system", "subtype": "hook" }).to_string(),
+                // An answer to another request is none of this one's.
+                answer(json!({ "subtype": "success", "request_id": "other", "response": {} })),
+                answer(json!({ "subtype": "success", "request_id": "models", "response": recorded() })),
+            ];
+            let talked = talk(&mut *read.exchange, &lines).unwrap();
+            assert!(talked.done, "done at the answer");
+            let asked = sent(&talked);
+            assert_eq!(asked.len(), 1, "no user turn: nothing else is written");
+            assert_eq!(
+                asked[0],
+                json!({ "type": "control_request", "request_id": "models", "request": { "subtype": "initialize" } })
+            );
+            let listing = read.exchange.listing(&Ended { at: AT, ..Ended::default() }).unwrap();
+            assert_eq!(listing.models.len(), 4);
+            assert_eq!(listing.read_at, Some(AT));
+        }
+
+        #[test]
+        fn a_refused_initialize_is_a_failure_with_claudes_words() {
+            let mut read = Claude.model_read(&place(Path::new("/cf"))).unwrap();
+            let refused = answer(json!({ "subtype": "error", "request_id": "models", "error": "no" }));
+            assert_eq!(talk(&mut *read.exchange, &[refused]).unwrap_err(), "claude -p refused initialize: no");
+        }
+
+        #[test]
+        fn a_claude_that_ends_or_says_nothing_is_no_list() {
+            let mut read = Claude.model_read(&place(Path::new("/cf"))).unwrap();
+            talk(&mut *read.exchange, &[json!({ "type": "system" }).to_string()]).unwrap();
+            let ended = Ended { at: AT, code: Some(1), by_itself: true, ..Ended::default() };
+            assert_eq!(read.exchange.listing(&ended).unwrap_err(), "claude -p ended before it answered");
+            let read = Claude.model_read(&place(Path::new("/cf"))).unwrap();
+            assert_eq!(
+                read.exchange.listing(&Ended::default()).unwrap_err(),
+                "claude -p did not answer within 30 s"
+            );
+        }
     }
 }

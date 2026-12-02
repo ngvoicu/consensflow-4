@@ -103,6 +103,165 @@ fn options_only(own: &[String]) -> Vec<String> {
     kept
 }
 
+/// How Muse Code's models are read, as the person could run it: its host, `muse serve`, over
+/// its own wire (MSP: JSON-RPC 2.0, one object a line), asked `model/list` after its
+/// `initialize`. No turn is asked for, and no allowance is spent.
+const MODELS_HOW: &str = "muse serve --provider meta --no-session-log: model/list";
+
+/// What a failure of the read names the program as.
+const MODELS_WHAT: &str = "muse serve";
+
+/// Why a list Muse Code answered from what it ships is stale (ConsensFlow 3's words): it is not
+/// the account's, and gives no default.
+const MODELS_BUNDLED: &str =
+    "Muse listed the models it ships, not the account's: it has no login here, or has not fetched its catalog yet";
+
+/// What `muse serve` is started with: its host with no log of its own session, which keeps it
+/// from writing a session's folder for a conversation that has none (ConsensFlow 3's
+/// `serve_args`). Muse Code's own login and config are read as the person's `muse` reads them.
+const SERVE_ARGS: [&str; 4] = ["serve", "--provider", "meta", "--no-session-log"];
+
+/// Whether the model `id` names is a contributor model: `-contributor` ends it, or its
+/// description says what Meta does with what it sees.
+fn contributor(id: &str, description: Option<&str>) -> bool {
+    cf_proto::models::is_contributor(id)
+        || description.is_some_and(|said| said.contains("may be used for product improvement"))
+}
+
+/// What a `model/list` result read at `at` says, as ConsensFlow 3 reads it. A model Muse Code
+/// hides from its pickers (its image model) is left out. `source` says where the list came from:
+/// `providerCatalog` is the account's own, fetched with its login; any other is what Muse Code
+/// ships, which is stale. A contributor model is marked: Muse Code marks one its default on a
+/// fresh config, and the listing's default is then its twin. Fails where it names no model.
+fn models_listed(result: &serde_json::Value, at: i64) -> Result<cf_proto::ModelListing, String> {
+    use serde_json::Value;
+    let rows = result
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or("Muse's model list has no models")?;
+    let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
+    let words = |list: Option<&Value>| -> Vec<String> {
+        list.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|word| word.as_str().map(str::to_owned))
+            .collect()
+    };
+    let models: Vec<cf_proto::ModelChoice> = rows
+        .iter()
+        .filter(|row| row.get("visibility").and_then(Value::as_str) != Some("hidden"))
+        .filter_map(|row| {
+            let id = text(row, "modelId").filter(|id| !id.is_empty())?;
+            let mut efforts = words(row.get("variants"));
+            if efforts.is_empty() {
+                efforts = row
+                    .get("reasoningEffortVariants")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|variant| variant.get("tier").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect();
+            }
+            let description = text(row, "description");
+            let mut choice = cf_proto::ModelChoice::new(id.clone(), text(row, "displayLabel").unwrap_or(id.clone()));
+            choice.contributor = contributor(&id, description.as_deref());
+            choice.efforts = efforts;
+            choice.default_effort = text(row, "defaultReasoningEffort");
+            choice.marked_default = row.get("isDefault") == Some(&Value::Bool(true));
+            Some(choice)
+        })
+        .collect();
+    if models.is_empty() {
+        return Err("Muse's model list names no model".to_owned());
+    }
+    let listing = cf_proto::ModelListing::read(models, at, MODELS_HOW);
+    Ok(if result.get("source").and_then(Value::as_str) == Some("providerCatalog") {
+        listing
+    } else {
+        listing.stale(MODELS_BUNDLED)
+    })
+}
+
+/// What the read waits for an answer to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Awaited {
+    Initialize,
+    List,
+    Done,
+}
+
+impl Awaited {
+    /// The request's id and method.
+    fn request(self) -> (u64, &'static str) {
+        match self {
+            Self::Initialize => (1, "initialize"),
+            Self::List | Self::Done => (2, "model/list"),
+        }
+    }
+}
+
+/// The read's conversation, as ConsensFlow 3 holds it with `muse serve`: `initialize`; at its
+/// answer the `initialized` notification (the host rejects everything before both) and
+/// `model/list`; done at the list. A request is answered by the reply of its own id: the
+/// notifications and the replies of other ids that come between are passed over.
+struct ModelsAsked {
+    awaited: Awaited,
+    result: Option<serde_json::Value>,
+}
+
+impl crate::models::Exchange for ModelsAsked {
+    fn start(&mut self) -> Vec<String> {
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": Awaited::Initialize.request().0,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "consensflow", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": false },
+            },
+        });
+        vec![initialize.to_string()]
+    }
+
+    fn line(&mut self, line: &str, _at_ms: u64) -> Result<crate::models::Step, String> {
+        use crate::models::Step;
+        let Ok(reply) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Ok(Step::Read);
+        };
+        let (id, method) = self.awaited.request();
+        if self.awaited == Awaited::Done
+            || reply.get("id").and_then(serde_json::Value::as_u64) != Some(id)
+            || reply.get("method").is_some()
+        {
+            return Ok(Step::Read);
+        }
+        if let Some(error) = reply.get("error") {
+            let said = error.get("message").and_then(serde_json::Value::as_str).unwrap_or("no reason given");
+            return Err(format!("{MODELS_WHAT} refused {method}: {said}"));
+        }
+        let result = reply.get("result").cloned().unwrap_or(serde_json::Value::Null);
+        if self.awaited == Awaited::Initialize {
+            self.awaited = Awaited::List;
+            let initialized = serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" });
+            let (id, method) = self.awaited.request();
+            let list = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": {} });
+            return Ok(Step::Write(vec![initialized.to_string(), list.to_string()]));
+        }
+        self.awaited = Awaited::Done;
+        self.result = Some(result);
+        Ok(Step::Done)
+    }
+
+    fn listing(self: Box<Self>, ended: &crate::models::Ended) -> Result<cf_proto::ModelListing, String> {
+        match (&self.result, ended.by_itself) {
+            (Some(result), _) => models_listed(result, ended.at),
+            (None, true) => Err(format!("{MODELS_WHAT} ended before it answered {}", self.awaited.request().1)),
+            (None, false) => Err(crate::models::unanswered(MODELS_WHAT, ended)),
+        }
+    }
+}
+
 /// The variable Muse Code names the agent's session in, for the MCP servers it starts.
 const SESSION_IN_ENV: &str = "MUSE_SESSION_ID";
 
@@ -127,6 +286,26 @@ impl Harness for Muse {
             .iter()
             .take_while(|arg| arg.as_str() != "--")
             .any(|arg| arg == "resume" || arg == "--no-session-log")
+    }
+
+    /// `muse serve`'s `model/list`, with no update check: `muse` is its launcher, which runs
+    /// one an hour unless told not to.
+    fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
+        Some(crate::models::ModelRead {
+            program: "muse".to_owned(),
+            args: SERVE_ARGS.map(str::to_owned).to_vec(),
+            env: vec![("MUSE_NO_AUTO_UPDATE".to_owned(), "1".to_owned())],
+            cwd: None,
+            make: None,
+            also_read: None,
+            first: None,
+            bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
+            how: MODELS_HOW,
+            exchange: Box::new(ModelsAsked {
+                awaited: Awaited::Initialize,
+                result: None,
+            }),
+        })
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -407,5 +586,181 @@ mod tests {
         assert!(!spec.briefed);
         assert!(spec.files.is_empty());
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
+    }
+
+    mod models {
+        use std::path::Path;
+
+        use cf_proto::models::{warning, CONTRIBUTOR_WARNING};
+        use serde_json::{json, Value};
+
+        use super::super::*;
+        use crate::models::testing::{sent, talk};
+        use crate::models::{Ended, ReadPlace};
+
+        /// What `muse serve` answered: the account's `model/list` (`providerCatalog`, recorded on
+        /// 2026-10-27 over the real login), the bundled one a host answers with no login, and its
+        /// `initialize` (ConsensFlow 3's recordings).
+        fn recorded(name: &str) -> Value {
+            let text = match name {
+                "account" => include_str!("../tests/fixtures/muse/msp-model-list.json"),
+                "bundled" => include_str!("../tests/fixtures/muse/msp-model-list-bundled.json"),
+                "initialize" => include_str!("../tests/fixtures/muse/msp-initialize.json"),
+                other => panic!("no fixture {other}"),
+            };
+            serde_json::from_str(text).unwrap()
+        }
+
+        #[test]
+        fn the_accounts_models_come_with_the_efforts_each_takes_and_the_contributor_ones_are_marked() {
+            let models = models_listed(&recorded("account")["result"], 0).unwrap();
+            assert!(!models.is_stale());
+            let ids: Vec<&str> = models.models.iter().map(|model| model.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                [
+                    "muse-wonder-1.0",
+                    "muse-spark-1.3",
+                    "muse-spark-1.3-contributor",
+                    "muse-spark-1.2",
+                    "muse-spark-1.2-contributor"
+                ]
+            );
+            // The efforts are the model's own: `variants`, in Muse's order, not the tiers it describes.
+            let wonder = models.model("muse-wonder-1.0").unwrap();
+            assert_eq!(wonder.efforts, ["minimal", "low", "medium", "high", "xhigh", "max"]);
+            assert_eq!(wonder.default_effort.as_deref(), Some("high"));
+            let old = models.model("muse-spark-1.2").unwrap();
+            assert_eq!(old.efforts, ["minimal", "low", "medium", "high", "xhigh"]);
+            let contributors: Vec<&str> =
+                models.models.iter().filter(|model| model.contributor).map(|model| model.id.as_str()).collect();
+            assert_eq!(contributors, ["muse-spark-1.3-contributor", "muse-spark-1.2-contributor"]);
+            assert_eq!(warning(models.model("muse-spark-1.3-contributor").unwrap()), Some(CONTRIBUTOR_WARNING));
+            assert_eq!(warning(wonder), None);
+        }
+
+        #[test]
+        fn a_contributor_model_is_never_the_default_though_muse_marks_one() {
+            // On the account Muse marks `muse-spark-1.3-contributor` its default, and runs it at `max`.
+            let models = models_listed(&recorded("account")["result"], 0).unwrap();
+            let marked = models.models.iter().find(|model| model.marked_default).unwrap();
+            assert_eq!(marked.id, "muse-spark-1.3-contributor");
+            // Its twin that Meta does not train on is the default instead.
+            assert_eq!(models.default_model().unwrap().id, "muse-spark-1.3");
+            // With no twin, the first that is not a contributor model; with only contributor
+            // models, none.
+            let mut alone = models.clone();
+            alone.models.retain(|model| model.id != "muse-spark-1.3");
+            assert_eq!(alone.default_model().unwrap().id, "muse-wonder-1.0");
+            alone.models.retain(|model| model.contributor);
+            assert_eq!(alone.default_model(), None);
+            // One Muse marks that is no contributor model stays the default.
+            let mut plain = models_listed(&recorded("account")["result"], 0).unwrap();
+            for model in &mut plain.models {
+                model.marked_default = model.id == "muse-wonder-1.0";
+            }
+            assert_eq!(plain.default_model().unwrap().id, "muse-wonder-1.0");
+        }
+
+        #[test]
+        fn a_list_a_host_with_no_login_gives_is_muses_bundled_one_and_is_stale() {
+            let models = models_listed(&recorded("bundled")["result"], 0).unwrap();
+            assert_eq!(models.freshness, cf_proto::models::Freshness::Stale { why: MODELS_BUNDLED.to_owned() });
+            assert_eq!(models.models.len(), 1);
+            assert_eq!(models.models[0].id, "muse-spark-1.2");
+            // A model of a list that is not the account's is no default for it: the account may
+            // not offer it.
+            assert_eq!(models.default_model(), None);
+        }
+
+        #[test]
+        fn a_hidden_model_a_contributor_by_description_and_a_list_with_no_model_are_read_as_they_say() {
+            let result = json!({ "source": "providerCatalog", "models": [
+                { "modelId": "muse-image-1.0", "displayLabel": "Muse Image", "visibility": "hidden" },
+                { "modelId": "muse-x-1", "variants": [],
+                  "reasoningEffortVariants": [{ "tier": "low" }, { "tier": "high" }],
+                  "description": "Your content may be used for product improvement." },
+                { "modelId": "" },
+            ] });
+            let models = models_listed(&result, 0).unwrap();
+            assert_eq!(models.models.len(), 1);
+            let model = &models.models[0];
+            assert_eq!((model.id.as_str(), model.label.as_str()), ("muse-x-1", "muse-x-1"));
+            assert_eq!(model.efforts, ["low", "high"]);
+            assert!(model.contributor, "said so by its description, not its id");
+            assert_eq!(models_listed(&json!({ "models": [] }), 0).unwrap_err(), "Muse's model list names no model");
+            assert_eq!(models_listed(&json!({}), 0).unwrap_err(), "Muse's model list has no models");
+        }
+
+        fn read() -> crate::models::ModelRead {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            Muse.model_read(&place).unwrap()
+        }
+
+        #[test]
+        fn the_list_is_asked_of_a_host_after_its_initialize() {
+            let mut read = read();
+            assert_eq!(read.program, "muse");
+            assert_eq!(read.args, ["serve", "--provider", "meta", "--no-session-log"]);
+            assert_eq!(read.env, [("MUSE_NO_AUTO_UPDATE".to_owned(), "1".to_owned())]);
+            assert!(read.cwd.is_none() && read.make.is_none() && read.also_read.is_none() && read.first.is_none());
+            let mut list = recorded("account");
+            list["id"] = json!(2);
+            // A notification and a reply to no request come between: passed over.
+            let talked = talk(
+                &mut *read.exchange,
+                &[
+                    recorded("initialize").to_string(),
+                    json!({ "jsonrpc": "2.0", "method": "model/changed", "params": {} }).to_string(),
+                    json!({ "jsonrpc": "2.0", "id": 99, "result": {} }).to_string(),
+                    // A request of the host's own with the list's id is no answer.
+                    json!({ "jsonrpc": "2.0", "id": 2, "method": "client/ask", "params": {} }).to_string(),
+                    list.to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(talked.done);
+            let methods: Vec<(String, Option<u64>)> = sent(&talked)
+                .iter()
+                .map(|line| (line["method"].as_str().unwrap().to_owned(), line["id"].as_u64()))
+                .collect();
+            assert_eq!(
+                methods,
+                [
+                    ("initialize".to_owned(), Some(1)),
+                    ("initialized".to_owned(), None),
+                    ("model/list".to_owned(), Some(2))
+                ]
+            );
+            assert!(sent(&talked).iter().all(|line| line["jsonrpc"] == "2.0"));
+            let models = read.exchange.listing(&Ended { at: 5, ..Ended::default() }).unwrap();
+            assert_eq!(models.models.len(), 5);
+            assert_eq!(models.read_at, Some(5));
+        }
+
+        #[test]
+        fn a_host_that_refuses_ends_or_says_nothing_is_a_reason_and_no_list() {
+            // It refuses `model/list`.
+            let mut refusing = read();
+            let refused = talk(
+                &mut *refusing.exchange,
+                &[
+                    recorded("initialize").to_string(),
+                    json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": -32000, "message": "not logged in" } })
+                        .to_string(),
+                ],
+            );
+            assert_eq!(refused.unwrap_err(), "muse serve refused model/list: not logged in");
+            // It ends before it answers, after its `initialize` or before it.
+            let ended = Ended { code: Some(0), by_itself: true, ..Ended::default() };
+            let mut half = read();
+            talk(&mut *half.exchange, &[recorded("initialize").to_string()]).unwrap();
+            assert_eq!(half.exchange.listing(&ended).unwrap_err(), "muse serve ended before it answered model/list");
+            assert_eq!(read().exchange.listing(&ended).unwrap_err(), "muse serve ended before it answered initialize");
+            // It says nothing until the bound.
+            let mut silent = read();
+            talk(&mut *silent.exchange, &[recorded("initialize").to_string()]).unwrap();
+            assert_eq!(silent.exchange.listing(&Ended::default()).unwrap_err(), "muse serve did not answer within 30 s");
+        }
     }
 }

@@ -97,6 +97,230 @@ fn toml_table(pairs: &[(String, String)]) -> String {
     format!("{{{}}}", inner.join(","))
 }
 
+/// How Codex's models are read, as the person could run it: `codex app-server` over its
+/// standard streams, `initialize`, then each page of `model/list`. No turn is asked for.
+///
+/// It runs on the person's own Codex folder, the account the team members use. Signed in, the
+/// app-server fetches the account's list and keeps it in `models_cache.json`, which it answers
+/// from while the copy is fresh; signed out, or with no network and no copy, it answers from the
+/// list it ships, with nothing in the answer to say so. So a list is stale where Codex's folder
+/// holds no copy, or one fetched more than [`MODELS_FRESH_MS`] before the read: an app-server
+/// that could have fetched it again would have (ConsensFlow 3's rule).
+const MODELS_HOW: &str = "codex app-server: model/list";
+
+/// What a failure of the read names the program as.
+const MODELS_WHAT: &str = "codex app-server";
+
+/// How old Codex's copy of the account's list may be and the list still be the account's: an
+/// hour, well past the few minutes it keeps a copy before it fetches again.
+const MODELS_FRESH_MS: i64 = 3_600_000;
+
+/// The most pages of `model/list` read: one held every model on Codex 0.165.
+const MODELS_PAGES: usize = 10;
+
+/// The id of the `initialize` request; each page's is the one after the last.
+const INITIALIZE_ID: u64 = 1;
+
+/// What the pages of `model/list` list, the hidden models left out. Stale where `fetched` (when
+/// Codex's copy was fetched, if it kept one) is more than [`MODELS_FRESH_MS`] before `at`. Fails
+/// where it lists no model.
+fn models_listed(
+    pages: &[serde_json::Value],
+    fetched: Option<i64>,
+    at: i64,
+) -> Result<cf_proto::ModelListing, String> {
+    use serde_json::Value;
+    let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
+    let models: Vec<cf_proto::ModelChoice> = pages
+        .iter()
+        .flat_map(|page| page.get("data").and_then(Value::as_array).into_iter().flatten())
+        .filter(|row| row.get("hidden") != Some(&Value::Bool(true)))
+        .filter_map(|row| {
+            let id = text(row, "model").or_else(|| text(row, "id")).filter(|id| !id.is_empty())?;
+            let efforts = row
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|effort| text(effort, "reasoningEffort"))
+                .collect();
+            Some(cf_proto::ModelChoice {
+                label: text(row, "displayName").unwrap_or_else(|| id.clone()),
+                efforts,
+                default_effort: text(row, "defaultReasoningEffort"),
+                marked_default: row.get("isDefault") == Some(&Value::Bool(true)),
+                ..cf_proto::ModelChoice::new(id.clone(), "")
+            })
+        })
+        .collect();
+    if models.is_empty() {
+        return Err("Codex lists no model".to_owned());
+    }
+    let listing = cf_proto::ModelListing::read(models, at, MODELS_HOW);
+    Ok(match fetched {
+        None => listing.stale("the list Codex ships: it holds no copy of the account's"),
+        Some(fetched) if at - fetched > MODELS_FRESH_MS => {
+            listing.stale("Codex's copy of the account's list, which it could not fetch again")
+        }
+        Some(_) => listing,
+    })
+}
+
+/// When Codex's copy in `cache` (`models_cache.json`) was fetched: none where it says no time.
+fn fetched_at(cache: &str) -> Option<i64> {
+    let cache: serde_json::Value = serde_json::from_str(cache).ok()?;
+    epoch_ms(cache.get("fetched_at")?.as_str()?)
+}
+
+/// Milliseconds since the epoch of an RFC 3339 time, as Codex writes `fetched_at`
+/// (`2026-10-28T19:52:23.955109Z`, or with an offset such as `+02:00`). A fraction finer than a
+/// millisecond is cut, as ConsensFlow 3's reading cuts it; a leap second counts as the second
+/// before it. None where it is no such time.
+fn epoch_ms(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    let number = |from: usize, len: usize| -> Option<i64> {
+        let part = text.get(from..from + len)?;
+        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let at = |index: usize, wanted: &[u8]| bytes.get(index).is_some_and(|byte| wanted.contains(byte));
+    if !(at(4, b"-") && at(7, b"-") && at(10, b"Tt ") && at(13, b":") && at(16, b":")) {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
+    let (hour, minute, second) = (number(11, 2)?, number(14, 2)?, number(17, 2)?);
+    let mut next = 19;
+    let mut millis = 0;
+    if at(next, b".") {
+        let digits = bytes[next + 1..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        for place in 0..3 {
+            let digit = if place < digits { i64::from(bytes[next + 1 + place] - b'0') } else { 0 };
+            millis = millis * 10 + digit;
+        }
+        next += 1 + digits;
+    }
+    let offset_minutes = match bytes.get(next) {
+        Some(b'Z' | b'z') if next + 1 == bytes.len() => 0,
+        Some(sign @ (b'+' | b'-')) if next + 6 == bytes.len() && at(next + 3, b":") => {
+            let (hours, minutes) = (number(next + 1, 2)?, number(next + 4, 2)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let offset = hours * 60 + minutes;
+            if *sign == b'-' {
+                -offset
+            } else {
+                offset
+            }
+        }
+        _ => return None,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    // Days since 1970-01-01 of a date of the Gregorian calendar, its year begun in March.
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = shifted.div_euclid(400);
+    let of_era = shifted - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_minutes * 60;
+    Some(seconds * 1_000 + millis)
+}
+
+/// The read's conversation, as ConsensFlow 3 holds it: `initialize`; at its answer the
+/// `initialized` notification and the first page; each page kept, and the next asked while
+/// Codex says there is one, [`MODELS_PAGES`] at the most. Lines that are no JSON, and the answers
+/// of other ids, are passed over.
+#[derive(Default)]
+struct ModelsAsked {
+    /// The id of the request whose answer is awaited: `initialize`'s, then each page's.
+    awaited: u64,
+    pages: Vec<serde_json::Value>,
+    done: bool,
+}
+
+impl ModelsAsked {
+    /// The request for the page after `cursor` (none for the first page), with the next id.
+    fn ask_page(&mut self, cursor: serde_json::Value) -> String {
+        self.awaited += 1;
+        serde_json::json!({
+            "id": self.awaited,
+            "method": "model/list",
+            "params": { "cursor": cursor, "includeHidden": false },
+        })
+        .to_string()
+    }
+}
+
+/// The `result` of an answer to `method`, or the app-server's refusal.
+fn result_of(answer: &serde_json::Value, method: &str) -> Result<serde_json::Value, String> {
+    if let Some(error) = answer.get("error") {
+        let said = error["message"].as_str().unwrap_or("no reason given");
+        return Err(format!("{MODELS_WHAT} refused {method}: {said}"));
+    }
+    Ok(answer.get("result").cloned().unwrap_or(serde_json::Value::Null))
+}
+
+impl crate::models::Exchange for ModelsAsked {
+    fn start(&mut self) -> Vec<String> {
+        self.awaited = INITIALIZE_ID;
+        let initialize = serde_json::json!({
+            "id": INITIALIZE_ID,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "consensflow", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true },
+            },
+        });
+        vec![initialize.to_string()]
+    }
+
+    fn line(&mut self, line: &str, _at_ms: u64) -> Result<crate::models::Step, String> {
+        use crate::models::Step;
+        let Ok(answer) = serde_json::from_str::<serde_json::Value>(line) else {
+            return Ok(Step::Read);
+        };
+        if self.done || answer["id"] != self.awaited {
+            return Ok(Step::Read);
+        }
+        if self.awaited == INITIALIZE_ID {
+            result_of(&answer, "initialize")?;
+            // A notification: no id, no answer.
+            let initialized = serde_json::json!({ "method": "initialized" }).to_string();
+            return Ok(Step::Write(vec![initialized, self.ask_page(serde_json::Value::Null)]));
+        }
+        let page = result_of(&answer, "model/list")?;
+        let cursor = page.get("nextCursor").cloned().unwrap_or(serde_json::Value::Null);
+        self.pages.push(page);
+        if cursor.is_string() && self.pages.len() < MODELS_PAGES {
+            return Ok(Step::Write(vec![self.ask_page(cursor)]));
+        }
+        self.done = true;
+        Ok(Step::Done)
+    }
+
+    fn listing(self: Box<Self>, ended: &crate::models::Ended) -> Result<cf_proto::ModelListing, String> {
+        if !self.done {
+            return Err(crate::models::unanswered(MODELS_WHAT, ended));
+        }
+        models_listed(&self.pages, ended.also.as_deref().and_then(fetched_at), ended.at)
+    }
+}
+
 pub struct Codex;
 
 impl Harness for Codex {
@@ -115,6 +339,25 @@ impl Harness for Codex {
             .iter()
             .take_while(|arg| arg.as_str() != "--")
             .any(|arg| arg == "resume" || arg == "fork")
+    }
+
+    /// `codex app-server`'s `model/list`, then Codex's own record of when it last fetched the
+    /// account's list (`models_cache.json` in its folder), which says whether the list is the
+    /// account's as of now. Where Codex's folder is not known, nothing says so: the list is
+    /// stale, as one with no copy is.
+    fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
+        Some(crate::models::ModelRead {
+            program: "codex".to_owned(),
+            args: vec!["app-server".to_owned()],
+            env: Vec::new(),
+            cwd: None,
+            make: None,
+            also_read: place.codex_home.map(|home| home.join("models_cache.json")),
+            first: None,
+            bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
+            how: MODELS_HOW,
+            exchange: Box::<ModelsAsked>::default(),
+        })
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -399,5 +642,238 @@ mod tests {
         assert_eq!(toml_string("plain"), "\"plain\"");
         assert_eq!(toml_string("a \"b\" \\ c\nd"), "\"a \\\"b\\\" \\\\ c\\nd\"");
         assert_eq!(toml_string("bell\u{7}"), "\"bell\\u0007\"");
+    }
+
+    mod models {
+        use std::path::Path;
+
+        use serde_json::{json, Value};
+
+        use super::super::*;
+        use crate::models::testing::{sent, talk};
+        use crate::models::{Ended, ReadPlace};
+
+        /// What Codex 0.165.0's app-server answered `model/list` with on 2026-10-28, hidden
+        /// models included (ConsensFlow 3's recordings): signed in, the account's list; signed
+        /// out, the one it ships.
+        const SIGNED_IN: &str = include_str!("../tests/fixtures/models/codex-model-list.json");
+        const BUNDLED: &str = include_str!("../tests/fixtures/models/codex-model-list-bundled.json");
+
+        fn page(text: &str) -> Value {
+            serde_json::from_str(text).unwrap()
+        }
+
+        const AT: i64 = 1_793_000_000_000;
+
+        #[test]
+        fn the_accounts_list_has_its_models_efforts_and_default_and_no_hidden_one() {
+            let models = models_listed(&[page(SIGNED_IN)], Some(AT - 60_000), AT).unwrap();
+            let ids: Vec<&str> = models.models.iter().map(|model| &*model.id).collect();
+            assert_eq!(
+                ids,
+                [
+                    "gpt-6.1-sol",
+                    "gpt-6-astra",
+                    "gpt-6.1-terra",
+                    "gpt-6-sol",
+                    "gpt-6-luna",
+                    "gpt-5.6-sol",
+                    "gpt-5.6-terra",
+                    "gpt-5.6-luna"
+                ],
+                "gpt-reserve and codex-auto-review are hidden"
+            );
+            let sol = &models.models[0];
+            assert_eq!(sol.label, "GPT-6.1-Sol");
+            assert_eq!(sol.efforts, ["low", "medium", "high", "xhigh", "max", "ultra"]);
+            assert!(sol.default_effort.is_some());
+            assert!(sol.marked_default);
+            assert!(!models.is_stale());
+            assert_eq!(models.default_model().map(|model| &*model.id), Some("gpt-6.1-sol"));
+        }
+
+        #[test]
+        fn a_list_from_no_copy_of_the_accounts_or_an_old_copy_is_stale_and_gives_no_default() {
+            let bundled = models_listed(&[page(BUNDLED)], None, AT).unwrap();
+            assert_eq!(
+                bundled.freshness,
+                cf_proto::models::Freshness::Stale {
+                    why: "the list Codex ships: it holds no copy of the account's".to_owned()
+                }
+            );
+            assert!(bundled.model("gpt-5.5").is_some(), "what Codex ships");
+            assert_eq!(bundled.default_model(), None);
+
+            let old = models_listed(&[page(SIGNED_IN)], Some(AT - MODELS_FRESH_MS - 1), AT).unwrap();
+            assert_eq!(
+                old.freshness,
+                cf_proto::models::Freshness::Stale {
+                    why: "Codex's copy of the account's list, which it could not fetch again".to_owned()
+                }
+            );
+            // An hour to the millisecond is still fresh.
+            let fresh = models_listed(&[page(SIGNED_IN)], Some(AT - MODELS_FRESH_MS), AT).unwrap();
+            assert!(!fresh.is_stale());
+        }
+
+        #[test]
+        fn the_copys_time_is_its_fetched_at() {
+            // 2026-10-28T19:52:23.955Z, by Python's own reading of the time.
+            let at = 1_793_217_143_955;
+            assert_eq!(fetched_at(r#"{"fetched_at":"2026-10-28T19:52:23.955109Z","models":[]}"#), Some(at));
+            assert_eq!(fetched_at(r#"{"fetched_at":"2026-10-28T19:52:23.955Z"}"#), Some(at));
+            assert_eq!(fetched_at("{}"), None);
+            assert_eq!(fetched_at("not json"), None);
+            assert_eq!(fetched_at(r#"{"fetched_at":17}"#), None);
+        }
+
+        #[test]
+        fn an_rfc_3339_time_is_read_to_the_millisecond_whatever_its_fraction_and_offset() {
+            // Each against Python's `datetime.fromisoformat`.
+            for (text, ms) in [
+                ("1970-01-01T00:00:00Z", 0),
+                ("2026-10-28T19:52:23Z", 1_793_217_143_000),
+                ("2026-10-28T19:52:23.9Z", 1_793_217_143_900),
+                ("2026-10-28T19:52:23.95z", 1_793_217_143_950),
+                ("2026-10-28T19:52:23.955109123Z", 1_793_217_143_955),
+                ("2026-10-28T21:52:23.9+02:00", 1_793_217_143_900),
+                ("2000-02-29T23:59:59.999-05:30", 951_888_599_999),
+                ("2024-12-31 23:59:59+00:00", 1_735_689_599_000),
+                // A leap second counts as the second before it.
+                ("2016-12-31T23:59:60Z", 1_483_228_799_000),
+            ] {
+                assert_eq!(epoch_ms(text), Some(ms), "{text}");
+            }
+            for wrong in [
+                "",
+                "2026-10-28",
+                "2026-10-28T19:52:23",
+                "2026-10-28T19:52:23.Z",
+                "2026-13-01T00:00:00Z",
+                "2026-02-29T00:00:00Z",
+                "2026-10-28T24:00:00Z",
+                "2026-10-28T19:52:23+0200",
+                "2026-10-28T19:52:23Zjunk",
+                "2026/10/28T19:52:23Z",
+                "２026-10-28T19:52:23Z",
+            ] {
+                assert_eq!(epoch_ms(wrong), None, "{wrong}");
+            }
+        }
+
+        #[test]
+        fn every_page_is_read_and_a_list_of_none_is_no_list() {
+            let first = json!({ "data": [{ "model": "a", "displayName": "A" }], "nextCursor": "x" });
+            let second = json!({ "data": [{ "model": "b", "hidden": true }, { "id": "c" }] });
+            let models = models_listed(&[first, second], Some(AT), AT).unwrap();
+            let ids: Vec<&str> = models.models.iter().map(|model| &*model.id).collect();
+            assert_eq!(ids, ["a", "c"]);
+            assert_eq!(models_listed(&[json!({ "data": [] })], Some(AT), AT).unwrap_err(), "Codex lists no model");
+        }
+
+        fn line(value: &Value) -> String {
+            value.to_string()
+        }
+
+        #[test]
+        fn a_read_initializes_then_asks_each_page_until_no_cursor() {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: Some(Path::new("/me/.codex")), refresh: false };
+            let mut read = Codex.model_read(&place).unwrap();
+            assert_eq!((read.program.as_str(), read.args.as_slice()), ("codex", &["app-server".to_owned()][..]));
+            assert_eq!(read.also_read.as_deref(), Some(Path::new("/me/.codex").join("models_cache.json").as_path()));
+            assert!(read.env.is_empty() && read.cwd.is_none() && read.make.is_none() && read.first.is_none());
+            let talked = talk(
+                &mut *read.exchange,
+                &[
+                    line(&json!({ "id": 1, "result": {} })),
+                    line(&json!({ "method": "thread/started" })),
+                    "not json".to_owned(),
+                    line(&json!({ "id": 2, "result": { "data": [{ "model": "a" }], "nextCursor": "n" } })),
+                    line(&json!({ "id": 3, "result": { "data": [{ "model": "b" }], "nextCursor": null } })),
+                ],
+            )
+            .unwrap();
+            assert!(talked.done);
+            let written = sent(&talked);
+            let methods: Vec<&str> = written.iter().map(|line| line["method"].as_str().unwrap()).collect();
+            assert_eq!(methods, ["initialize", "initialized", "model/list", "model/list"]);
+            assert_eq!(written[0]["params"]["clientInfo"]["name"], "consensflow");
+            assert_eq!(written[0]["params"]["capabilities"]["experimentalApi"], true);
+            assert!(written[1].get("id").is_none(), "a notification");
+            assert_eq!((written[2]["id"].as_u64(), written[3]["id"].as_u64()), (Some(2), Some(3)));
+            assert_eq!(written[2]["params"]["cursor"], Value::Null);
+            assert_eq!(written[3]["params"]["cursor"], "n");
+            assert_eq!(written[2]["params"]["includeHidden"], false);
+            // Codex's copy was fetched a minute before the read: the account's list.
+            let ended = Ended { at: 1_793_217_203_955, also: Some(r#"{"fetched_at":"2026-10-28T19:52:23.955Z"}"#.to_owned()), ..Ended::default() };
+            let listing = read.exchange.listing(&ended).unwrap();
+            let ids: Vec<&str> = listing.models.iter().map(|model| &*model.id).collect();
+            assert_eq!(ids, ["a", "b"]);
+            assert!(!listing.is_stale());
+        }
+
+        /// The recorded pages, each answered as Codex answers `model/list`: the account's with a
+        /// copy fetched a minute before the read, and the one it ships with no copy at all.
+        #[test]
+        fn the_recorded_pages_read_through_the_exchange_are_the_accounts_list_or_a_stale_one() {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: Some(Path::new("/me/.codex")), refresh: false };
+            let read_of = |recorded: &str, also: Option<String>| {
+                let mut read = Codex.model_read(&place).unwrap();
+                let mut answer = json!({ "id": 2 });
+                answer["result"] = page(recorded);
+                let talked = talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), line(&answer)]).unwrap();
+                assert!(talked.done, "one page: no next cursor");
+                read.exchange.listing(&Ended { at: 1_793_217_203_955, also, ..Ended::default() }).unwrap()
+            };
+            let fetched = Some(r#"{"fetched_at":"2026-10-28T19:52:23.955109Z","models":[]}"#.to_owned());
+            let account = read_of(SIGNED_IN, fetched);
+            assert_eq!(account, models_listed(&[page(SIGNED_IN)], Some(1_793_217_143_955), 1_793_217_203_955).unwrap());
+            assert_eq!(account.models.len(), 8, "the hidden ones left out");
+            assert_eq!(account.default_model().map(|model| &*model.id), Some("gpt-6.1-sol"));
+            let shipped = read_of(BUNDLED, None);
+            assert!(shipped.is_stale());
+            assert_eq!(shipped.default_model(), None);
+        }
+
+        #[test]
+        fn at_most_ten_pages_are_read_and_with_no_record_of_a_fetch_the_list_is_stale() {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let mut read = Codex.model_read(&place).unwrap();
+            assert!(read.also_read.is_none(), "Codex's folder is not known");
+            let mut lines = vec![line(&json!({ "id": 1, "result": {} }))];
+            lines.extend((2..20).map(|id| line(&json!({ "id": id, "result": { "data": [{ "model": format!("m{id}") }], "nextCursor": "more" } }))));
+            let talked = talk(&mut *read.exchange, &lines).unwrap();
+            assert!(talked.done);
+            assert_eq!(sent(&talked).iter().filter(|line| line["method"] == "model/list").count(), 10);
+            let listing = read.exchange.listing(&Ended { at: AT, ..Ended::default() }).unwrap();
+            assert_eq!(listing.models.len(), 10);
+            assert!(listing.is_stale());
+        }
+
+        #[test]
+        fn a_refusal_is_a_failure_with_codexs_words() {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let mut read = Codex.model_read(&place).unwrap();
+            let refused = talk(
+                &mut *read.exchange,
+                &[line(&json!({ "id": 1, "result": {} })), line(&json!({ "id": 2, "error": { "message": "not now" } }))],
+            );
+            assert_eq!(refused.unwrap_err(), "codex app-server refused model/list: not now");
+            let mut read = Codex.model_read(&place).unwrap();
+            let refused = talk(&mut *read.exchange, &[line(&json!({ "id": 1, "error": {} }))]);
+            assert_eq!(refused.unwrap_err(), "codex app-server refused initialize: no reason given");
+        }
+
+        #[test]
+        fn a_codex_that_ends_or_says_nothing_before_its_last_page_is_no_list() {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let mut read = Codex.model_read(&place).unwrap();
+            let first_page = line(&json!({ "id": 2, "result": { "data": [{ "model": "a" }], "nextCursor": "n" } }));
+            talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), first_page]).unwrap();
+            let ended = Ended { at: AT, code: Some(0), by_itself: true, ..Ended::default() };
+            assert_eq!(read.exchange.listing(&ended).unwrap_err(), "codex app-server ended before it answered");
+            let read = Codex.model_read(&place).unwrap();
+            assert_eq!(read.exchange.listing(&Ended::default()).unwrap_err(), "codex app-server did not answer within 30 s");
+        }
     }
 }
