@@ -66,9 +66,10 @@ You only, from a terminal of your own
   cf4 messages --all                  every message in this project, to anyone
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
                [--effort <effort>] [-- <your own arguments for the harness>]
-                                      role: chief, lead, worker (the default), reviewer,
-                                      advisor, tester; a worker, reviewer, advisor or tester
-                                      has a tier (standard unless named)
+                                      role: chief, lead, worker (the default), frontend,
+                                      architect, researcher, advisor, reviewer, tester,
+                                      integrator; each but the Chief and a lead has a tier
+                                      (standard unless named)
   cf4 team tier <name> <tier>         a member's work tier, from now
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
@@ -198,7 +199,7 @@ fn role_of(word: Option<String>) -> Result<MemberRole, String> {
     match word {
         None => Ok(MemberRole::Worker),
         Some(word) => MemberRole::from_word(&word).ok_or_else(|| {
-            format!("a team member's role is chief, lead, worker, reviewer, advisor or tester, not {word}")
+            format!("a team member's role is chief, lead, {}, not {word}", MemberRole::taking_words())
         }),
     }
 }

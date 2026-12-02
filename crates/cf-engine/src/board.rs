@@ -753,7 +753,7 @@ impl Board {
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
         if !member.role.takes_tasks() {
-            return refused(format!("a {} has no work tier: a tier is a worker's, a reviewer's, an advisor's or a tester's", member.role.word()));
+            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({})", member.role.word(), MemberRole::taking_words()));
         }
         self.ledger.atomic(|| {
             // The last of its tier, moved away while a task waits in that tier's line, would
@@ -844,7 +844,7 @@ impl Board {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
         if role.coordinates() && tier.is_some() {
-            return refused(format!("a {} has no work tier: a tier is a worker's, a reviewer's, an advisor's or a tester's", role.word()));
+            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({})", role.word(), MemberRole::taking_words()));
         }
         let tier = role.takes_tasks().then(|| tier.unwrap_or_default());
         if !member_name_is_plain(name) {
@@ -1454,7 +1454,8 @@ impl Board {
         self.lead(caller, project, "give out a task")?;
         if !role.takes_tasks() {
             return refused(format!(
-                "a task is given by role and tier to a worker, a reviewer, an advisor or a tester; a {} is given its work by name",
+                "a task is given by role and tier to a member that takes tasks ({}); a {} is given its work by name",
+                MemberRole::taking_words(),
                 role.word()
             ));
         }
@@ -2767,10 +2768,31 @@ mod tests {
         assert!(matches!(l.board.member_hands(&you, &l.project, "w1", true), Err(BoardError::Refused(_))));
         assert!(matches!(l.board.member_hands(l.chief(), &l.project, "lead1", true), Err(BoardError::NotAllowed(_))));
         // What it is told at launch says which, and only that.
-        let (with, without) = (text::role_brief(MemberRole::Lead, true), text::role_brief(MemberRole::Lead, false));
+        let (with, without) = (text::role_brief(MemberRole::Lead, true, &[]), text::role_brief(MemberRole::Lead, false, &[]));
         assert!(with.contains("own hands is on") && !with.contains("own hands is off"), "{with}");
         assert!(without.contains("own hands is off") && !without.contains("own hands is on"), "{without}");
-        assert!(!text::role_brief(MemberRole::Worker, false).contains("own hands"));
+        assert!(!text::role_brief(MemberRole::Worker, false, &[]).contains("own hands"));
+    }
+
+    #[test]
+    fn a_coordinator_is_told_only_of_the_roles_its_team_holds_and_when_to_ask_for_each() {
+        let held = [MemberRole::Chief, MemberRole::Worker, MemberRole::Researcher, MemberRole::Integrator];
+        for role in [MemberRole::Chief, MemberRole::Lead] {
+            let brief = text::role_brief(role, false, &held);
+            assert!(brief.contains("--role <worker|researcher|integrator>."), "{brief}");
+            assert!(brief.contains("The roles your team holds, and when to ask for each:"), "{brief}");
+            assert!(brief.contains("  - researcher: a question of fact you need answered before you plan or decide"), "{brief}");
+            assert!(brief.contains("  - integrator: accepted work brought together in the project's folder"), "{brief}");
+            assert!(!brief.contains("- architect:") && !brief.contains("- reviewer:") && !brief.contains("{role"), "{brief}");
+        }
+        let alone = text::role_brief(MemberRole::Chief, true, &[MemberRole::Chief]);
+        assert!(alone.contains("--role <worker>.") && alone.contains("Your team has no member that takes tasks yet"), "{alone}");
+        // Each role that takes tasks has its own text, and none of them names git.
+        for role in MemberRole::TAKING {
+            let brief = text::role_brief(role, false, &[]);
+            assert!(brief.starts_with(&format!("You are a{} {} on a ConsensFlow board.", if role.name().starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" }, role.name())), "{brief}");
+            assert!(!brief.to_lowercase().contains("git") && !brief.contains("branch"), "{role:?}: {brief}");
+        }
     }
 
     #[test]

@@ -7,13 +7,22 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Tier } from "../bindings/Tier";
 
 /** The roles that take tasks from the Chief or a lead, as they are listed. */
-export type TakingRole = "worker" | "reviewer" | "advisor" | "tester";
-export const TAKING_ROLES: Array<{ role: TakingRole; does: string }> = [
-  { role: "worker", does: "changes the project's files" },
-  { role: "reviewer", does: "reviews work and reports what it found" },
-  { role: "advisor", does: "answers a question" },
-  { role: "tester", does: "runs and tests" },
+export type TakingRole = "worker" | "frontend" | "architect" | "researcher" | "advisor" | "reviewer" | "tester" | "integrator";
+export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string }> = [
+  { role: "worker", name: "worker", does: "changes the project's files" },
+  { role: "frontend", name: "frontend designer", does: "decides and builds how screens look, feel and move" },
+  { role: "architect", name: "architect", does: "designs the software before it is built" },
+  { role: "researcher", name: "researcher", does: "finds what is asked, and says where" },
+  { role: "advisor", name: "advisor", does: "answers a question" },
+  { role: "reviewer", name: "reviewer", does: "reviews work and reports what it found" },
+  { role: "tester", name: "tester", does: "runs and tests" },
+  { role: "integrator", name: "integrator", does: "brings accepted work together, and runs the checks" },
 ];
+
+/** A role as it is said: "frontend designer" for frontend, else its word. */
+export function roleName(role: MemberRole): string {
+  return TAKING_ROLES.find((one) => one.role === role)?.name ?? role;
+}
 
 /** The four work tiers, the most critical first. */
 export const TIERS: Tier[] = ["critical", "complex", "standard", "light"];
@@ -95,7 +104,7 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
 
 /** "standard reviewer": a member's role, with its tier when it takes tasks. */
 export function roleWords(member: { role: MemberRole; tier: Tier | null }): string {
-  return member.tier ? `${member.tier} ${member.role}` : member.role;
+  return member.tier ? `${member.tier} ${roleName(member.role)}` : roleName(member.role);
 }
 
 /**

@@ -7648,6 +7648,24 @@ fn a_task_for_a_busy_worker_waits_in_line_and_reaches_it_when_its_task_is_accept
 /// so; with each of them busy it waits in their line, nobody's, and the first of them free takes
 /// it and reads it. The board shows each member's tier and whose line a task waits in.
 #[test]
+fn work_is_given_by_each_of_consensflow_3s_roles_and_tiers() {
+    let scene = Scene::new(Door::TypedLine);
+    for (name, role) in [("fd1", "frontend"), ("ar1", "architect"), ("re1", "researcher"), ("in1", "integrator")] {
+        scene.member_tiered(name, role, "standard", &[&format!("cf4 inbox > {} && cf4 task finish 'done' > /dev/null", scene.o(&format!("{name}.txt")))]);
+    }
+    let board = scene.cf4(&["board"]);
+    for line in ["  fd1  standard frontend  scripted", "  ar1  standard architect  scripted", "  re1  standard researcher  scripted", "  in1  standard integrator  scripted"] {
+        assert!(board.contains(line), "{line:?} in {board}");
+    }
+    for (title, role, name) in [("Look", "frontend", "fd1"), ("Frame", "architect", "ar1"), ("Find", "researcher", "re1"), ("Bring together", "integrator", "in1")] {
+        scene.cf4(&["task", "new", title, "--brief", &format!("{title}."), "--tier", "standard", "--role", role]);
+        wait(20, &format!("{name} to read its task"), || scene.out(&format!("{name}.txt")).contains(title));
+    }
+    let refused = scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "painter"]);
+    assert!(refused.contains("worker, frontend, architect, researcher, advisor, reviewer, tester or integrator"), "{refused}");
+}
+
+#[test]
 fn work_given_by_role_and_tier_goes_to_a_free_member_of_them_or_waits_in_their_line() {
     let scene = Scene::new(Door::TypedLine);
     let second = scene.o("r1-second.txt");

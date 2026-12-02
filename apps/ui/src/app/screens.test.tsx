@@ -462,7 +462,7 @@ describe("a project's menu and its dialogs", () => {
     expect(folder?.hasAttribute("required")).toBe(true);
     // In a plain browser there is no dialog of the system's to choose with: the path is typed.
     expect(page.querySelector(".folder-pick button")).toBeNull();
-    expect(texts(page, "legend")).toEqual(["The Chief", "Leads", "Workers, reviewers, advisors and testers"]);
+    expect(texts(page, "legend")).toEqual(["The Chief", "Leads", "The team that takes tasks"]);
     // A Chief by default, which can be left out for leads alone; each with its own hands.
     expect(page.querySelector("input[aria-label='This project has a Chief']")?.hasAttribute("checked")).toBe(true);
     expect(page.querySelector("input[aria-label='Do with its own hands: the Chief']")?.hasAttribute("checked")).toBe(false);
@@ -478,9 +478,13 @@ describe("a project's menu and its dialogs", () => {
     const page = drawn(<RoleAndTier draft={{ name: "w1", harness: "pi", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" }} onChange={nothing} about="worker 1" />);
     expect(texts(page, "select[aria-label='Role of worker 1'] option")).toEqual([
       "worker: changes the project's files",
-      "reviewer: reviews work and reports what it found",
+      "frontend designer: decides and builds how screens look, feel and move",
+      "architect: designs the software before it is built",
+      "researcher: finds what is asked, and says where",
       "advisor: answers a question",
+      "reviewer: reviews work and reports what it found",
       "tester: runs and tests",
+      "integrator: brings accepted work together, and runs the checks",
     ]);
     const tier = page.querySelector<HTMLSelectElement>("select[aria-label='Tier of worker 1']");
     expect(tier?.hasAttribute("required")).toBe(true);

@@ -438,9 +438,9 @@ export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draf
         <label>
           Role
           <select aria-label={`Role of ${about}`} value={draft.role} onChange={(event) => onChange({ ...draft, role: event.target.value as TakingRole })}>
-            {TAKING_ROLES.map(({ role, does }) => (
+            {TAKING_ROLES.map(({ role, name, does }) => (
               <option key={role} value={role}>
-                {role}: {does}
+                {name}: {does}
               </option>
             ))}
           </select>
@@ -629,7 +629,7 @@ export function NewProjectDialog({
           </div>
         </fieldset>
         <fieldset className="project-section">
-          <legend>Workers, reviewers, advisors and testers</legend>
+          <legend>The team that takes tasks</legend>
           <p className="dialog-help">
             Each takes one task at a time, in the project's own folder. Its role is what it does; its tier (critical, complex, standard, light) is which tasks it takes: the Chief or a lead names the role and tier a task needs, and the board gives it to a free member of them. More can be added later, in Project settings.
           </p>

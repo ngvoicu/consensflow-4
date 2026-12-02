@@ -328,7 +328,15 @@ pub fn run(
             // was started.
             let brief = env
                 .text("CF4_BRIEF")
-                .map(|_| cf_engine::text::role_brief(role, env.text("CF4_OWN_HANDS") == Some("1")));
+                .map(|_| {
+                    let held: Vec<cf_proto::MemberRole> = env
+                        .text("CF4_ROLES")
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter_map(cf_proto::MemberRole::from_word)
+                        .collect();
+                    cf_engine::text::role_brief(role, env.text("CF4_OWN_HANDS") == Some("1"), &held)
+                });
             let served = mcp::Served {
                 role,
                 session_key: env.text("CF4_SESSION_META"),

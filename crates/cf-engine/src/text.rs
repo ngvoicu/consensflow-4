@@ -14,22 +14,64 @@ pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 ///
 /// A Chief's and a lead's say whether it does the work with its own hands (`own_hands`) or
 /// has it done by workers; a worker's says nothing of it.
-pub fn role_brief(role: MemberRole, own_hands: bool) -> String {
+///
+/// A Chief's and a lead's say which roles it may ask for, and when to ask for each: only the
+/// roles its team holds (`held`), as ConsensFlow 3 tells its chief only of roles a member holds.
+pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> String {
     let (text, folder) = (
         match role {
             MemberRole::Chief => include_str!("../roles/chief.md"),
             MemberRole::Lead => include_str!("../roles/lead.md"),
             MemberRole::Worker => include_str!("../roles/worker.md"),
-            MemberRole::Reviewer => include_str!("../roles/reviewer.md"),
+            MemberRole::Frontend => include_str!("../roles/frontend.md"),
+            MemberRole::Architect => include_str!("../roles/architect.md"),
+            MemberRole::Researcher => include_str!("../roles/researcher.md"),
             MemberRole::Advisor => include_str!("../roles/advisor.md"),
+            MemberRole::Reviewer => include_str!("../roles/reviewer.md"),
             MemberRole::Tester => include_str!("../roles/tester.md"),
+            MemberRole::Integrator => include_str!("../roles/integrator.md"),
         },
         include_str!("../roles/one-folder.md"),
     );
     if role.coordinates() {
+        let text = text.replace("{roles}", &roles_asked(held)).replace("{role_uses}", &role_uses(held));
         format!("{text}- {}\n{folder}", own_hands_brief(role, own_hands))
     } else {
         format!("{text}{folder}")
+    }
+}
+
+/// The roles a coordinator's team holds, in the team's order, as `--role` takes them.
+fn roles_asked(held: &[MemberRole]) -> String {
+    let words: Vec<&str> = MemberRole::TAKING.iter().filter(|role| held.contains(role)).map(|role| role.word()).collect();
+    if words.is_empty() { "worker".to_owned() } else { words.join("|") }
+}
+
+/// When to ask for each role the team holds (ConsensFlow 3's `chief.md` `work` lines, in
+/// ConsensFlow 4's words), a line each under the coordinator's line on giving work out.
+fn role_uses(held: &[MemberRole]) -> String {
+    let uses: Vec<String> = MemberRole::TAKING
+        .iter()
+        .filter(|role| held.contains(role))
+        .map(|role| format!("\n  - {}: {}", role.word(), role_use(*role)))
+        .collect();
+    if uses.is_empty() {
+        return "\n  - Your team has no member that takes tasks yet: the person adds them in Project settings.".to_owned();
+    }
+    format!("\n  The roles your team holds, and when to ask for each:{}", uses.concat())
+}
+
+fn role_use(role: MemberRole) -> &'static str {
+    match role {
+        MemberRole::Worker => "work that can be done on its own (a fix, a feature, a document, a script), and whatever changes or runs the project that no other role here takes; it comes back with its evidence.",
+        MemberRole::Frontend => "how a screen looks, feels and moves is the frontend designer's call. Its brief gives the purpose (who uses the screen, what they must be able to do, what exists already), never the look. Never give it and another member the same files at once. It can also go over a screen another member built.",
+        MemberRole::Architect => "work big enough to need a design first (a new module, a new API, a change of structure) goes to the architect: design documents, contracts and the code's frame, which stay, and the builders' briefs point to them. Not every task needs one. It also reviews a change against its design.",
+        MemberRole::Researcher => "a question of fact you need answered before you plan or decide (how the code does something today, what a library or another product does, every place something is used), when it takes more than a few lookups. Its findings come back with where each was found.",
+        MemberRole::Advisor => "a decision with more than one defensible answer that costs much if it is wrong (a choice between approaches, a plan before its tasks go out, a fault two tries have not fixed): it sets out the options, what each costs and buys, and the one it recommends; you decide.",
+        MemberRole::Reviewer => "finished work your own check cannot cover, reviewed by a member that did not write it, before you accept it: say where the work is. Nothing is reviewed unless you ask. A second review checks the fixes: give it the earlier findings by number.",
+        MemberRole::Tester => "a change that can be run, where the evidence of the member who did it does not decide it (a change a person sees or uses, a platform it was not run on, a fault nobody has reproduced): each check comes back with its command and what it printed.",
+        MemberRole::Integrator => "accepted work brought together in the project's folder and the project's checks run, changing no behaviour; a choice about what the product does comes back to you as a question with both sides. It publishes or deploys only where its brief says so.",
+        MemberRole::Chief | MemberRole::Lead => "",
     }
 }
 

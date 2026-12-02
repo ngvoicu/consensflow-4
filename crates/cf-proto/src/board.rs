@@ -21,20 +21,40 @@ pub enum MemberRole {
     /// Takes tasks and does them in the project's folder.
     #[default]
     Worker,
-    /// Takes tasks to review work: reads it, tries it, and reports what it found, with the
-    /// evidence. Changes nothing in the project's folder.
-    Reviewer,
+    /// A frontend designer: decides and builds how the product's screens look, feel and move.
+    Frontend,
+    /// Designs the software before it is built: design documents, contracts and the code's
+    /// frame. Nothing it writes runs.
+    Architect,
+    /// Finds what is asked in the code, the project's documents and the web, and says where.
+    /// Changes nothing in the project's folder.
+    Researcher,
     /// Takes questions: looks into them and answers with what it found and what it advises.
     /// Changes nothing in the project's folder.
     Advisor,
+    /// Takes tasks to review work: reads it, tries it, and reports what it found, with the
+    /// evidence. Changes nothing in the project's folder.
+    Reviewer,
     /// Takes tasks to test: runs the work and reports what passed and what failed. Changes
     /// nothing in the project's folder but the tests it is asked to write.
     Tester,
+    /// Brings accepted work together in the project's folder and runs its checks; changes no
+    /// behaviour. No git: ConsensFlow does none, and tells no agent to.
+    Integrator,
 }
 
 impl MemberRole {
-    /// The roles that take tasks from a coordinator, as they are listed.
-    pub const TAKING: [MemberRole; 4] = [Self::Worker, Self::Reviewer, Self::Advisor, Self::Tester];
+    /// The roles that take tasks from a coordinator, in the team's order (ConsensFlow 3's).
+    pub const TAKING: [MemberRole; 8] = [
+        Self::Worker,
+        Self::Frontend,
+        Self::Architect,
+        Self::Researcher,
+        Self::Advisor,
+        Self::Reviewer,
+        Self::Tester,
+        Self::Integrator,
+    ];
 
     /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
     /// what comes of them.
@@ -48,15 +68,38 @@ impl MemberRole {
         !self.coordinates()
     }
 
-    /// The role as it is written: `chief`, `lead`, `worker`, `reviewer`, `advisor`, `tester`.
+    /// The role as it is written: `chief`, `lead`, `worker`, `frontend`, `architect`,
+    /// `researcher`, `advisor`, `reviewer`, `tester`, `integrator` (ConsensFlow 3's ids).
     pub fn word(self) -> &'static str {
         match self {
             Self::Chief => "chief",
             Self::Lead => "lead",
             Self::Worker => "worker",
-            Self::Reviewer => "reviewer",
+            Self::Frontend => "frontend",
+            Self::Architect => "architect",
+            Self::Researcher => "researcher",
             Self::Advisor => "advisor",
+            Self::Reviewer => "reviewer",
             Self::Tester => "tester",
+            Self::Integrator => "integrator",
+        }
+    }
+
+    /// The role as it is said: "frontend designer" for `frontend`, else its word.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Frontend => "frontend designer",
+            other => other.word(),
+        }
+    }
+
+    /// The words of the roles that take tasks, as a list a refusal says: "worker, frontend,
+    /// …, tester or integrator".
+    pub fn taking_words() -> String {
+        let words: Vec<&str> = Self::TAKING.iter().map(|role| role.word()).collect();
+        match words.split_last() {
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
         }
     }
 

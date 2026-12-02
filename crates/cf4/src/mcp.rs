@@ -123,7 +123,7 @@ fn tools(role: MemberRole) -> Value {
                     "title": text("A short title"),
                     "brief": text("What to do, complete enough to be done alone"),
                     "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
-                    "role": { "type": "string", "enum": ["worker", "reviewer", "advisor", "tester"], "description": "Who does it: a worker changes the project's files; a reviewer reviews and reports; an advisor answers a question; a tester runs and tests. A worker when none is named" },
+                    "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator"], "description": "Who does it: a worker changes the project's files; a frontend designer decides and builds how screens look; an architect designs before it is built; a researcher finds what is asked and says where; an advisor answers a question; a reviewer reviews and reports; a tester runs and tests; an integrator brings accepted work together. A worker when none is named" },
                     "to": text("A member's name, to give it to that member instead")
                 },
                 "required": ["title", "brief"]
@@ -243,7 +243,7 @@ fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall
                 .map(|word| {
                     MemberRole::from_word(&word)
                         .filter(|role| role.takes_tasks())
-                        .ok_or(format!("a task's role is worker, reviewer, advisor or tester, not {word}"))
+                        .ok_or(format!("a task's role is {}, not {word}", MemberRole::taking_words()))
                 })
                 .transpose()?,
         },

@@ -521,6 +521,14 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
+    /// The roles a project's team members hold, each once.
+    fn roles_held(&self, project_id: i64) -> Vec<MemberRole> {
+        let mut held: Vec<MemberRole> = self.board.ledger().members(project_id).unwrap_or_default().iter().map(|member| member.role).collect();
+        held.sort_by_key(|role| role.word());
+        held.dedup();
+        held
+    }
+
     /// What `member`'s harness runs on ([`RunsOn`]). A harness this host does not know is
     /// taken as the member has it.
     fn runs_on(&self, member: &Member) -> RunsOn {
@@ -1367,7 +1375,7 @@ impl BoardRuntime {
                             live.telling.read();
                             (!live.briefed).then(|| {
                                 live.briefed = true;
-                                text::role_brief(member.role, member.own_hands)
+                                text::role_brief(member.role, member.own_hands, &self.roles_held(member.project_id))
                             })
                         }),
                     Caller::Person => None,
@@ -2248,6 +2256,7 @@ impl BoardRuntime {
             ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
         ];
+        let held = self.roles_held(member.project_id);
         let mcp = McpServer {
             name: "cf-board".to_owned(),
             command: self.cfg.cf4.to_string_lossy().into_owned(),
@@ -2257,9 +2266,11 @@ impl BoardRuntime {
                 ("CF4_MEMBER".to_owned(), member.pass.clone()),
                 ("CF4_ROLE".to_owned(), role.to_owned()),
                 ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
+                // The roles its team holds, for a coordinator's text the board's tools give.
+                ("CF4_ROLES".to_owned(), held.iter().map(|role| role.word()).collect::<Vec<_>>().join(",")),
             ],
         };
-        let brief = text::role_brief(member.role, member.own_hands);
+        let brief = text::role_brief(member.role, member.own_hands, &held);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
