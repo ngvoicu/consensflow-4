@@ -27,6 +27,7 @@
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
+#   OWN_MODEL_ONLY=1 with OWN_MODEL: only the team and that check, nothing between
 #   PROJECT_DIR=<d> the project's folder: one you made for this, empty, and trusted once in the
 #                   harness (Claude Code: ~/cf4-claude-check); emptied again at the end
 #
@@ -362,6 +363,7 @@ pass "1 team: one Lead ($HARNESS) and one standard worker from the New project f
 # terminal" (nobody typed a /model here).
 RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
 
+if [ -z "${OWN_MODEL_ONLY:-}" ]; then
 # 2. The brief, typed into the Lead's terminal; the Lead asks first.
 wait_for 120 "lead1 to be idle before it is typed to" "ready('lead1')"
 door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to a standard worker by its tier (not by name), read the file yourself when it reports, and finish the feature. Any later change to the file also goes to a standard worker by tier.')" > /dev/null || fail "lead1's terminal could not be typed in"
@@ -486,6 +488,8 @@ if [ "$PROMPTS" -gt 0 ]; then
 else
   pass "11 no team member waited on its harness's question: each was started without asking"
 fi
+fi
+
 # The person's own /model in the Lead's terminal, kept across a reopen.
 if [ -n "${OWN_MODEL:-}" ]; then
   wait_for 120 "lead1 to be at rest before /model" "ready('lead1')"
@@ -518,6 +522,8 @@ if [ -n "${OWN_MODEL:-}" ]; then
   case "$NOTE_OWN" in *"picked in its terminal"*) ;; *) fail "lead1's line does not say its model was picked in its terminal: $NOTE_OWN" ;; esac
   pass "own /model: /model $OWN_MODEL typed in lead1's terminal, one turn on it; stopped and started, lead1 runs on $AFTER_OWN: $NOTE_OWN"
 fi
+
+if [ -n "${OWN_MODEL_ONLY:-}" ]; then finish 0; fi
 
 # 12. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
 # from the Lead's card, to its own model at another effort: a new conversation, handed over.
