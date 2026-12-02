@@ -1,0 +1,3 @@
+picked from claude's list: "claude-haiku-5-5 at low (4 listed)"
+own /model: typed the line and Enter; lead1 is idle
+own /model: before the reopen claude-haiku-5-5 low; after it claude-sonnet-5-5 low; note: on claude (claude-sonnet-5-5 · low), the model picked in its terminal (its harness's own /model), kept at this reopen

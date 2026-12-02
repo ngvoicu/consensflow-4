@@ -1,0 +1,4 @@
+PASS  1 team: one Lead (claude) and one standard worker from the New project form, no Chief; model picked from claude's list: "claude-haiku-5-5 at low (4 listed)"; no arguments
+PASS  own /model: /model claude-sonnet-5-5 typed in lead1's terminal, one turn on it; stopped and started, lead1 runs on claude-sonnet-5-5 low: on claude (claude-sonnet-5-5 · low), the model picked in its terminal (its harness's own /model), kept at this reopen
+NOTE  harness settings files: ~/.claude/settings.json  2026-12-02 19:47:36;~/.claude.json  2026-12-02 19:47:46;
+VERDICT: passed

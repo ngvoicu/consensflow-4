@@ -220,3 +220,16 @@ The owner: "we should not have human approval option at all, we need to clean th
   - opened by this build, all 7 messages read the same byte for byte; a copy of the store as it was is kept beside it ([e1ead30](runs/layout-26-e1ead30/), [e930be0](runs/layout-26-e930be0/)).
   - Of `e1ead30`'s two hand-overs both still wait, as they did there: that build had no rule that one replaces the other.
 - **The window on Pi, 12 of 12** ([record](runs/app-pi-no-approval/)). The app run's pending work across a restart is now the Lead's question to you: the app quit and the host stopped while it waited; opened again, it still waited in For you, and was answered.
+
+## Your own /model, live in Claude Code (2026-12-02)
+
+`OWN_MODEL=claude-sonnet-5-5 OWN_MODEL_ONLY=1 PROJECT_DIR=~/cf4-claude-check scripts/app-run.sh claude` ([record](runs/app-claude-own-model/)): passed.
+- **What it did.** Lead1 started on `claude-haiku-5-5` at `low`, picked in New project. `/model claude-sonnet-5-5` was typed into its terminal, and it took one turn there: it answered "OK", with Sonnet in Claude Code's footer.
+- **The reopen.** Stopped and started, lead1 runs on `claude-sonnet-5-5 low`. Its line says "on claude (claude-sonnet-5-5 · low), the model picked in its terminal (its harness's own /model), kept at this reopen".
+- **Your settings.** Claude Code answered `/model` with "Set model to Sonnet 5.5 and saved as your default for new sessions". So `~/.claude/settings.json` changed (19:43 to 19:47, each run). Your own Claude Code now starts new sessions on Sonnet 5.5 until you pick another with `/model`. I did not edit it back: ConsensFlow writes nothing into your harness settings.
+- **The runs before.** Three earlier runs failed on the test's own faults, not the product's:
+  - the line typed after `/model` did not take;
+  - then the quick turn began and ended between two looks;
+  - then the screen was not kept.
+
+  The step now waits for a turn seen to begin, or for its line on the screen with the turn done.

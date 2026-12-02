@@ -498,15 +498,20 @@ if [ -n "${OWN_MODEL:-}" ]; then
   door "return window.__t.type('lead1', '\r')" > /dev/null
   sleep 5
   answer_prompts
-  door "return window.__t.type('lead1', 'Reply with only the word OK.')" > /dev/null
+  cf screen lead1 > "$OUT/lead1-screen-after-model.txt" 2>&1 || true
+  said=$(door "return window.__t.type('lead1', 'Reply with only the word OK.')" 2>&1) || log "own /model: the line was not typed: $said"
   sleep 1
-  door "return window.__t.type('lead1', '\r')" > /dev/null
+  said=$(door "return window.__t.type('lead1', '\r')" 2>&1) || log "own /model: Enter was not typed: $said"
+  log "own /model: typed the line and Enter; lead1 is $(q "print((M('lead1')['status'] or {}).get('state'))")"
   # A new turn, seen to begin: the record names the model only from that turn on.
   n=0
-  until holds "(M('lead1')['status'] or {}).get('state')=='working'"; do
+  # A quick turn may begin and end between two looks: the line on its screen with the turn done
+  # says it too.
+  until holds "(M('lead1')['status'] or {}).get('state')=='working'" \
+    || { holds "(M('lead1')['status'] or {}).get('state')=='done'" && cf screen lead1 2> /dev/null | grep -q 'Reply with only the word OK'; }; do
     n=$((n + 1))
     if [ "$n" = 15 ]; then door "return window.__t.type('lead1', '\r')" > /dev/null; log "own /model: Enter pressed again, no turn had begun"; fi
-    [ "$n" -lt 60 ] || fail "no turn began on lead1's own model (lead1-screen-own-model.txt)"
+    if [ "$n" -ge 60 ]; then cf screen lead1 > "$OUT/lead1-screen-own-model.txt" 2>&1 || true; fail "no turn began on lead1's own model (lead1-screen-own-model.txt)"; fi
     sleep 1
   done
   wait_for 180 "lead1's turn on its own model to end" "ready('lead1')"

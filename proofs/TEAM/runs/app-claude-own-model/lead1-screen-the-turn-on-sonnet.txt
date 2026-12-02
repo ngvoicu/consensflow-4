@@ -1,0 +1,47 @@
+
+ ▐▛███▛█   Claude Code v2.1.334
+▝▜██████▀  Sonnet 5.5 with low effort · Claude Ultra
+ ▝▝   ▝▝   ~/cf4-claude-check · /rc
+
+
+❯ /model claude-sonnet-5-5                                       
+  ⎿  Set model to Sonnet 5.5 and saved as your default for new
+     sessions
+
+❯ Reply with only the word OK.                                   
+
+⏺ OK
+
+✻ Cooked for 0s · done 7:46 PM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                   55725 tokens
+─────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────
+  cf4-claude-check Sonnet
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
