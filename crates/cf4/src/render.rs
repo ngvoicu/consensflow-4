@@ -137,12 +137,9 @@ pub fn board(view: &BoardView) -> String {
         // A member changed while its terminal runs: what is reported is that terminal's, and
         // it runs what it was started on.
         let runs_on = match &member.started_on {
-            None => member.harness.clone(),
+            None => runs_on(member),
             Some(started_on) => {
-                let next = match &member.model {
-                    Some(model) => format!("{} ({model})", member.harness),
-                    None => member.harness.clone(),
-                };
+                let next = runs_on(member);
                 format!("{next}, from its next start; its terminal runs {started_on}")
             }
         };
@@ -271,6 +268,16 @@ fn models(harness: &str, listing: &cf_proto::ModelListing) -> String {
         out.push('\n');
     }
     out
+}
+
+/// What a member runs on: its harness, and its model as its list names it and its effort, where
+/// they were picked (`pi (openai/gpt-5.6-luna · low)`).
+fn runs_on(member: &cf_proto::MemberView) -> String {
+    match (member.model_name.as_deref().or(member.model.as_deref()), member.effort.as_deref()) {
+        (Some(model), Some(effort)) => format!("{} ({model} · {effort})", member.harness),
+        (Some(model), None) => format!("{} ({model})", member.harness),
+        (None, _) => member.harness.clone(),
+    }
 }
 
 pub fn reply(reply: &BoardReply) -> String {
@@ -706,5 +713,32 @@ mod tests {
         );
         assert!(text.contains("  T-1  queued  w1  Say hi\n"), "{text}");
         assert!(text.contains("For you: 2 unread"), "{text}");
+    }
+
+    #[test]
+    fn a_member_is_shown_on_its_model_as_its_list_names_it_and_its_effort() {
+        let member = |model: Option<&str>, model_name: Option<&str>, effort: Option<&str>| MemberView {
+            own_hands: false,
+            tier: None,
+            stopped: false,
+            note: None,
+            started_on: None,
+            name: "lead1".to_owned(),
+            role: MemberRole::Lead,
+            harness: "devin".to_owned(),
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+            model_name: model_name.map(str::to_owned),
+            args: Vec::new(),
+            pane_id: None,
+            running: false,
+            status: None,
+            unread: 0,
+            held: None,
+        };
+        // Devin's launch id holds the effort: the model is shown as Devin lists it.
+        assert_eq!(runs_on(&member(Some("swe-2-1-low"), Some("swe-2-1"), Some("low"))), "devin (swe-2-1 · low)");
+        assert_eq!(runs_on(&member(Some("swe-2-1"), None, None)), "devin (swe-2-1)");
+        assert_eq!(runs_on(&member(None, None, None)), "devin");
     }
 }
