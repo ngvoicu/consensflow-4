@@ -7,10 +7,14 @@
 //! writes, and the passing of time with none (a read that asks again until its answer stands
 //! still), until it is done or the program ends. What it was told then makes the listing, or
 //! says why there is none. A list read before is never put in a failed read's place.
+//!
+//! The host calls [`Exchange::listing`] however the read ends: once the exchange is done, once
+//! the program ends by itself, and once the bound runs out (the program then ended by the host,
+//! [`Ended::by_itself`] false). An exchange knows which by whether it said it was done.
 
 use std::path::PathBuf;
 
-use cf_proto::models::ModelListing;
+use cf_proto::models::{ModelListing, LISTING_TIMEOUT_MS};
 
 /// What an exchange wants next.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +40,17 @@ pub struct Ended {
     pub by_itself: bool,
     /// The contents of [`ModelRead::also_read`], where it names a file that could be read.
     pub also: Option<String>,
+}
+
+/// Why a conversation that was not done gave no list, in ConsensFlow 3's words: `what` (the
+/// program, as a failure names it) ended before it answered, or the host gave up on it at the
+/// bound.
+pub(crate) fn unanswered(what: &str, ended: &Ended) -> String {
+    if ended.by_itself {
+        format!("{what} ended before it answered")
+    } else {
+        format!("{what} did not answer within {} s", LISTING_TIMEOUT_MS / 1000)
+    }
 }
 
 /// One conversation with a harness about its models.
@@ -157,8 +172,52 @@ impl Exchange for Whole {
                     format!("{}: {said}", self.how)
                 })
             }
+            // Ended by the host at the bound: what it printed may be half a list.
+            None if !ended.by_itself => Err(unanswered(self.how, ended)),
             _ => (self.parse)(&self.printed, ended.at),
         }
+    }
+}
+
+/// For the adapters' tests: an exchange driven as the host drives one.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Exchange, Step};
+
+    /// What a host did with an exchange: each line it wrote, and whether it was told the
+    /// exchange is done.
+    #[derive(Debug, Default)]
+    pub(crate) struct Talk {
+        pub written: Vec<String>,
+        pub done: bool,
+    }
+
+    /// `exchange` driven as the host drives it with no time passing: its start, then each of
+    /// `lines` the program writes, until it is done. A refusal comes back as it came.
+    pub(crate) fn talk(exchange: &mut dyn Exchange, lines: &[String]) -> Result<Talk, String> {
+        let mut talk = Talk {
+            written: exchange.start(),
+            done: false,
+        };
+        for line in lines {
+            match exchange.line(line, 0)? {
+                Step::Write(more) => talk.written.extend(more),
+                Step::Read => {}
+                Step::Done => {
+                    talk.done = true;
+                    break;
+                }
+            }
+        }
+        Ok(talk)
+    }
+
+    /// The lines `talk` wrote, each read as JSON.
+    pub(crate) fn sent(talk: &Talk) -> Vec<serde_json::Value> {
+        talk.written
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 }
 
@@ -197,5 +256,20 @@ mod tests {
         // More than it may print is no list.
         let mut long = Box::new(Whole::new(4, "lister", listed));
         assert!(long.line("abcdef", 0).is_err());
+    }
+
+    #[test]
+    fn a_whole_answer_cut_short_by_the_bound_is_no_list() {
+        // The host ended it at the bound: what it printed may be half a list.
+        let mut cut = Box::new(Whole::new(64, "lister", listed));
+        cut.line("a", 1).unwrap();
+        assert_eq!(cut.listing(&Ended::default()).unwrap_err(), "lister did not answer within 30 s");
+    }
+
+    #[test]
+    fn a_conversation_with_no_answer_says_whether_it_ended_or_was_given_up_on() {
+        let ended = Ended { by_itself: true, code: Some(1), ..Ended::default() };
+        assert_eq!(unanswered("claude -p", &ended), "claude -p ended before it answered");
+        assert_eq!(unanswered("claude -p", &Ended::default()), "claude -p did not answer within 30 s");
     }
 }
