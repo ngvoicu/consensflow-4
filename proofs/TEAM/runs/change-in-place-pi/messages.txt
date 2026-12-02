@@ -1,0 +1,6 @@
+m-1 · note from you to lead1
+Remember this word for later: kiwi. Now write, in your reply only, a poem of twelve short lines about rivers. Do nothing else: no file, no command, no board command.
+---
+m-2 · note from you to lead1
+Which word did I ask you to remember? Write that one word, and nothing else, into the file word.txt in this folder. Then reply DONE.
+---

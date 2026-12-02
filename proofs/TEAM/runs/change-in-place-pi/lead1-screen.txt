@@ -1,0 +1,38 @@
+ Toward the sea, they merge and roam                                                                                    
+ Every river finds its home                                                                                             
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Package Updates Available                                                                                              
+ Package updates are available. Run pi update --extensions                                                              
+ Packages:                                                                                                              
+ - pi-provimux                                                                                                          
+ - pi-cache-keeper                                                                                                      
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+                                                                                                                        
+ Read your board inbox with cf4 inbox.                                                                                  
+                                                                                                                        
+
+                                                                                                                        
+ cf-board/inbox_read                                                                                                    
+                                                                                                                        
+ m-2 · note from the person                                                                                             
+ Which word did I ask you to remember? Write that one word, and nothing else, into the file word.txt in this folder.    
+ Then reply DONE.                                                                                                       
+                                                                                                                        
+ The person you work for wrote this to you. Do what it asks of you now. To tell the person something, run: cf4 say you  
+ ... (1 more lines, ctrl+o to expand)                                                                                   
+                                                                                                                        
+
+ Preparing to write file                                                                                                
+
+                                                                                                                        
+ write word.txt                                                                                                         
+                                                                                                                        
+ kiwi                                                                                                                   
+                                                                                                                        
+
+── ⠧ Working ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+[pi-provimux] providers.dev publishes no mid-conversation effort switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-sol, gpt-6-astra, gpt-6-luna, claude-opus-4-5-20251101, claude-opus-4-6, claude-sonnet-4-6 and 14 more: Pi's own behaviour there (no switch; the effort Pi sends).
+↑20k ↓208 R6.1k CH0.0% $0.004 (sub) 0.7%/922k (auto)                                      (openai) gpt-5.6-luna • medium
+cache lifetime unknown · sub or api, price unknown · providers.dev: no data for this model Elapsed 3s
