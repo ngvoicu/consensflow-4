@@ -102,6 +102,31 @@ mod tests {
         );
     }
 
+    /// Each model the shipped team names is one its harness lists, as the harness spells it:
+    /// against the lists read live on the owner's Mac (`cf4 models <harness>`, saved with the
+    /// proofs). A model no list holds is skipped by Suggest a team, and its slot stays empty.
+    #[test]
+    fn each_model_the_shipped_team_names_is_one_its_harness_lists() {
+        let listed = |harness: &str| -> Vec<String> {
+            let read = match harness {
+                "claude" => include_str!("../../../proofs/TEAM/runs/model-reads/claude.txt"),
+                "codex" => include_str!("../../../proofs/TEAM/runs/model-reads/codex.txt"),
+                other => panic!("no saved read of {other}'s models"),
+            };
+            read.lines().filter_map(|line| line.split_whitespace().next()).map(str::to_owned).collect()
+        };
+        let team = suggested_team(HARNESSES).expect("the shipped team is checked");
+        for member in team.members.iter().filter(|member| !member.designer) {
+            let model = member.model.as_deref().expect("a member of the shipped team names its model");
+            assert!(
+                listed(&member.harness).iter().any(|id| id == model),
+                "{}'s list has no {model}: {:?}",
+                member.harness,
+                listed(&member.harness)
+            );
+        }
+    }
+
     #[test]
     fn a_team_with_a_coordinator_a_slot_named_twice_or_a_harness_not_known_is_refused() {
         let member = |harness: &str, tier: Option<Tier>, roles: &[MemberRole]| SuggestedMember {

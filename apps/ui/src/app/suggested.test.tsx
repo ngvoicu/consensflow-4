@@ -32,15 +32,15 @@ const TEAM: SuggestedTeam = {
     { harness: "claude", model: "claude-sonnet-5-5", effort: "medium", tier: "complex", roles: ["worker"], designer: false },
     { harness: "claude", model: "claude-opus-5-5", effort: "xhigh", tier: "standard", roles: ["frontend"], designer: false },
     { harness: "claude", model: "claude-fable-5-2", effort: "high", tier: "critical", roles: ["architect", "advisor", "reviewer"], designer: false },
-    { harness: "codex", model: "gpt-6-2-astra", effort: "xhigh", tier: "complex", roles: ["reviewer"], designer: false },
-    { harness: "codex", model: "gpt-6-2-astra", effort: "xhigh", tier: "standard", roles: ["researcher", "reviewer", "tester"], designer: false },
+    { harness: "codex", model: "gpt-6.2-astra", effort: "xhigh", tier: "complex", roles: ["reviewer"], designer: false },
+    { harness: "codex", model: "gpt-6.2-astra", effort: "xhigh", tier: "standard", roles: ["researcher", "reviewer", "tester"], designer: false },
     { harness: "codex", model: null, effort: null, tier: null, roles: ["designer"], designer: true },
   ],
 };
 const model = (id: string, efforts: string[]): ModelChoice => ({ id, label: id, efforts, markedDefault: false });
 // Claude lists no fable 5.2, and its sonnet takes no medium effort.
 const CLAUDE = [model("claude-opus-5-5", ["low", "medium", "high", "xhigh", "max"]), model("claude-sonnet-5-5", ["low", "high"]), model("claude-fable-5-1", ["low", "high"])];
-const CODEX = [model("gpt-6-2-astra", ["low", "medium", "high", "xhigh"])];
+const CODEX = [model("gpt-6.2-astra", ["low", "medium", "high", "xhigh"])];
 const listing = (models: ModelChoice[]) => ({ models, readAt: 1, freshness: { state: "fresh" as const }, how: "" });
 const READS: Record<string, ModelRead> = {
   claude: { state: "read", listing: listing(CLAUDE), read: "r.claude" },
@@ -53,7 +53,7 @@ describe("filling the suggested team into empty slots", () => {
     expect(fills).toEqual([
       { name: "w2", roles: ["worker"], tier: "critical", harness: "claude", model: "claude-opus-5-5", effort: "medium", read: "r.claude" },
       { name: "fe1", roles: ["frontend"], tier: "standard", harness: "claude", model: "claude-opus-5-5", effort: "xhigh", read: "r.claude" },
-      { name: "rs1", roles: ["researcher", "reviewer"], tier: "standard", harness: "codex", model: "gpt-6-2-astra", effort: "xhigh", read: "r.codex" },
+      { name: "rs1", roles: ["researcher", "reviewer"], tier: "standard", harness: "codex", model: "gpt-6.2-astra", effort: "xhigh", read: "r.codex" },
       { name: "d1", roles: ["designer"], tier: null, harness: "codex", model: null, effort: null, read: null },
     ]);
     expect(said).toEqual([
@@ -143,14 +143,14 @@ describe("Suggest a team", () => {
       ["chief", "chief", null, [], "claude", "claude-opus-5-5", null],
       ["w1", "worker", "critical", [], "claude", "claude-opus-5-5", "medium"],
       ["fe1", "frontend", "standard", [], "claude", "claude-opus-5-5", "xhigh"],
-      ["r1", "reviewer", "complex", [], "codex", "gpt-6-2-astra", "xhigh"],
-      ["rs1", "researcher", "standard", ["researcher", "reviewer", "tester"], "codex", "gpt-6-2-astra", "xhigh"],
+      ["r1", "reviewer", "complex", [], "codex", "gpt-6.2-astra", "xhigh"],
+      ["rs1", "researcher", "standard", ["researcher", "reviewer", "tester"], "codex", "gpt-6.2-astra", "xhigh"],
       ["d1", "designer", null, [], "codex", null, null],
     ]);
   });
 
   it("in Project settings, leaves the held slots as they are, and adds the rest when the person saves it", async () => {
-    const member = (name: string, over: Partial<MemberView>): MemberView => ({ name, role: "worker", harness: "codex", model: "gpt-6-2-astra", effort: "high", modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: "standard", roles: [over.role ?? "worker"], backupOf: null, terminals: [], ...over });
+    const member = (name: string, over: Partial<MemberView>): MemberView => ({ name, role: "worker", harness: "codex", model: "gpt-6.2-astra", effort: "high", modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: "standard", roles: [over.role ?? "worker"], backupOf: null, terminals: [], ...over });
     const board: BoardView = {
       project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false },
       members: [member("w1", {}), member("r1", { role: "reviewer", tier: "complex" }), member("t1", { role: "tester" })],
@@ -169,7 +169,7 @@ describe("Suggest a team", () => {
     expect(calls.filter((call) => call.call === "memberAdd" || call.call === "memberRole")).toEqual([
       { call: "memberAdd", name: "w2", role: "worker", tier: "critical", harness: "claude", model: "claude-opus-5-5", effort: "medium", read: "r.claude", args: [] },
       { call: "memberAdd", name: "fe1", role: "frontend", tier: "standard", harness: "claude", model: "claude-opus-5-5", effort: "xhigh", read: "r.claude", args: [] },
-      { call: "memberAdd", name: "rs1", role: "researcher", tier: "standard", harness: "codex", model: "gpt-6-2-astra", effort: "xhigh", read: "r.codex", args: [] },
+      { call: "memberAdd", name: "rs1", role: "researcher", tier: "standard", harness: "codex", model: "gpt-6.2-astra", effort: "xhigh", read: "r.codex", args: [] },
       { call: "memberRole", name: "rs1", role: "reviewer", add: true },
       { call: "memberAdd", name: "d1", role: "designer", tier: null, harness: "codex", model: null, effort: null, read: null, args: [] },
     ]);
