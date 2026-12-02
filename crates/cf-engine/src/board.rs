@@ -967,6 +967,8 @@ impl Board {
             args,
             pass,
             tier,
+            roles: &[],
+            backup_of: None,
         };
         self.ledger.atomic(|| {
             let member = self.ledger.member_add(&member, self.now())?;

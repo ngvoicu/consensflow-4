@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 28;
+const SCHEMA_VERSION: i64 = 29;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -29,6 +29,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/26.sql"),
     include_str!("../upgrades/27.sql"),
     include_str!("../upgrades/28.sql"),
+    include_str!("../upgrades/29.sql"),
 ];
 
 const SCHEMA: &str = "
@@ -48,7 +49,11 @@ CREATE TABLE projects (
 -- takes tasks (critical, complex, standard, light); none for a Chief or a lead. model: what its
 -- launch passes (Devin's id with the effort in it, Pi's provider/id); effort: the effort picked
 -- from the model's list; model_name: the model as its harness's list names it. None of the
--- three: the harness's own.
+-- three: the harness's own. roles: every role it holds, a JSON list, its first its role; a member
+-- that takes tasks holds each at its one tier, a slot each (a role and tier holds one member).
+-- backup_of: the member it is the backup of; a backup holds no slot (roles empty), and its role
+-- and tier are its member's. left_at_ms: when the person removed it from the team; its row stays
+-- for what it did on the board, and the same name added again brings it back.
 CREATE TABLE members (
     id            INTEGER PRIMARY KEY,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -64,6 +69,9 @@ CREATE TABLE members (
     tier          TEXT,
     effort        TEXT,
     model_name    TEXT,
+    roles         TEXT NOT NULL DEFAULT '[]',
+    backup_of     INTEGER REFERENCES members(id),
+    left_at_ms    INTEGER,
     UNIQUE (project_id, name)
 );
 -- A task. told: whoever decides on it was told, in this round, that its worker is not
@@ -298,6 +306,34 @@ pub struct Member {
     /// open tasks has a terminal of its own. Never stored: the board sets it from the pass the
     /// call came with.
     pub scope: Option<i64>,
+    /// Every role it holds, its first `role`. A member that takes tasks holds each at its one
+    /// tier, a slot each. A backup holds none.
+    pub roles: Vec<MemberRole>,
+    /// The member it is the backup of: it takes a task of that member's only when the task is
+    /// moved to it. Its role and tier are that member's.
+    pub backup_of: Option<i64>,
+    /// The person removed it from the team. Its row stays, for what it did on the board.
+    pub left: bool,
+}
+
+impl Member {
+    /// The slots it holds: each of its roles at its tier (the image designer's at none). A
+    /// backup, and a member that left, hold none.
+    pub fn slots(&self) -> Vec<(MemberRole, Option<Tier>)> {
+        if self.backup_of.is_some() || self.left {
+            return Vec::new();
+        }
+        self.roles
+            .iter()
+            .filter(|role| role.takes_tasks())
+            .map(|role| (*role, role.has_tier().then(|| self.tier.unwrap_or_default())))
+            .collect()
+    }
+
+    /// Whether it holds the slot of `role` at `tier` (the image designer's at any).
+    pub fn holds(&self, role: MemberRole, tier: Option<Tier>) -> bool {
+        self.slots().into_iter().any(|(held, at)| held == role && (!role.has_tier() || at == tier))
+    }
 }
 
 /// A member as it is first written down.
@@ -313,6 +349,23 @@ pub struct NewMember<'a> {
     pub args: &'a [String],
     pub pass: &'a str,
     pub tier: Option<Tier>,
+    /// Every role it holds, its first `role`; none named: `role` alone. A backup holds none.
+    pub roles: &'a [MemberRole],
+    /// The member it is the backup of.
+    pub backup_of: Option<i64>,
+}
+
+impl NewMember<'_> {
+    /// The roles it is written down with: none for a backup; else those named, or its role.
+    fn roles_held(&self) -> Vec<MemberRole> {
+        if self.backup_of.is_some() {
+            Vec::new()
+        } else if self.roles.is_empty() {
+            vec![self.role]
+        } else {
+            self.roles.to_vec()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -483,6 +536,16 @@ fn role_from(text: &str) -> Result<MemberRole, LedgerError> {
     MemberRole::from_word(text).ok_or_else(|| LedgerError::Unknown(format!("team member role {text:?}")))
 }
 
+/// A member's roles as they are stored: a JSON list of their words.
+fn roles_text(roles: &[MemberRole]) -> String {
+    let words: Vec<String> = roles.iter().map(|role| role.word().to_owned()).collect();
+    list_text(&words)
+}
+
+fn roles_from(text: &str) -> Result<Vec<MemberRole>, LedgerError> {
+    list(text)?.iter().map(|word| role_from(word)).collect()
+}
+
 fn tier_from(text: Option<String>) -> Result<Option<Tier>, LedgerError> {
     text.map(|text| Tier::from_word(&text).ok_or_else(|| LedgerError::Unknown(format!("work tier {text:?}"))))
         .transpose()
@@ -559,8 +622,8 @@ fn list_text(items: &[String]) -> String {
 }
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description";
-const MEMBER_COLS: &str =
-    "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier, effort, model_name";
+const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier, effort, \
+                           model_name, roles, backup_of, left_at_ms";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked";
@@ -589,6 +652,9 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
     let own_hands: i64 = row.get(9)?;
     let tier: Option<String> = row.get(10)?;
     let (effort, model_name) = (row.get(11)?, row.get(12)?);
+    let roles: String = row.get(13)?;
+    let backup_of: Option<i64> = row.get(14)?;
+    let left_at: Option<i64> = row.get(15)?;
     Ok((|| {
         Ok(Member {
             id,
@@ -605,6 +671,9 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
             effort,
             model_name,
             scope: None,
+            roles: roles_from(&roles)?,
+            backup_of,
+            left: left_at.is_some(),
         })
     })())
 }
@@ -925,41 +994,108 @@ impl Ledger {
         Ok(())
     }
 
+    /// Writes a member down. One of the same name that the person removed comes back as itself,
+    /// on what it is given now: what it did on the board stays its.
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn()?;
+        let roles = member.roles_held();
+        let role = roles.first().copied().unwrap_or(member.role);
+        let left: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM members WHERE project_id = ?1 AND name = ?2 AND left_at_ms IS NOT NULL",
+                params![member.project_id, member.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = match left {
+            Some(id) => {
+                conn.execute(
+                    "UPDATE members SET role = ?2, harness = ?3, model = ?4, args = ?5, pass = ?6, tier = ?7, effort = ?8,
+                         model_name = ?9, roles = ?10, backup_of = ?11, stopped = 0, own_hands = 0, left_at_ms = NULL
+                     WHERE id = ?1",
+                    params![
+                        id,
+                        role_text(role),
+                        member.harness,
+                        member.model,
+                        list_text(member.args),
+                        member.pass,
+                        member.tier.map(Tier::word),
+                        member.effort,
+                        member.model_name,
+                        roles_text(&roles),
+                        member.backup_of
+                    ],
+                )?;
+                id
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name, roles, backup_of)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        member.project_id,
+                        member.name,
+                        role_text(role),
+                        member.harness,
+                        member.model,
+                        list_text(member.args),
+                        member.pass,
+                        ms(now_ms),
+                        member.tier.map(Tier::word),
+                        member.effort,
+                        member.model_name,
+                        roles_text(&roles),
+                        member.backup_of
+                    ],
+                )?;
+                conn.last_insert_rowid()
+            }
+        };
+        drop(conn);
+        self.member(id)?
+            .ok_or_else(|| LedgerError::Unknown(format!("team member {id}, just written")))
+    }
+
+    /// Every role a member holds, its first its role. Its backup's role follows its first.
+    pub fn member_set_roles(&self, id: i64, roles: &[MemberRole]) -> Result<(), LedgerError> {
+        let Some(first) = roles.first() else {
+            return Err(LedgerError::Unknown("a team member with no role".to_owned()));
+        };
+        let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                member.project_id,
-                member.name,
-                role_text(member.role),
-                member.harness,
-                member.model,
-                list_text(member.args),
-                member.pass,
-                ms(now_ms),
-                member.tier.map(Tier::word),
-                member.effort,
-                member.model_name
-            ],
+            "UPDATE members SET role = ?2, roles = ?3 WHERE id = ?1",
+            params![id, role_text(*first), roles_text(roles)],
         )?;
-        Ok(Member {
-            id: conn.last_insert_rowid(),
-            project_id: member.project_id,
-            name: member.name.to_owned(),
-            role: member.role,
-            harness: member.harness.to_owned(),
-            model: member.model.map(str::to_owned),
-            args: member.args.to_vec(),
-            pass: member.pass.to_owned(),
-            stopped: false,
-            own_hands: false,
-            tier: member.tier,
-            effort: member.effort.map(str::to_owned),
-            model_name: member.model_name.map(str::to_owned),
-            scope: None,
-        })
+        conn.execute(
+            "UPDATE members SET role = ?2 WHERE backup_of = ?1 AND left_at_ms IS NULL",
+            params![id, role_text(*first)],
+        )?;
+        Ok(())
+    }
+
+    /// The person removes a member from the team, and its backup with it. Its row stays, for
+    /// what it did on the board; its conversations are forgotten.
+    pub fn member_leave(&self, id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE members SET left_at_ms = ?2 WHERE (id = ?1 OR backup_of = ?1) AND left_at_ms IS NULL",
+            params![id, ms(now_ms)],
+        )?;
+        conn.execute(
+            "DELETE FROM conversations WHERE member_id = ?1 OR member_id IN (SELECT id FROM members WHERE backup_of = ?1)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// A member's backup, while it is on the team.
+    pub fn backup_of(&self, member_id: i64) -> Result<Option<Member>, LedgerError> {
+        self.one(
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE backup_of = ?1 AND left_at_ms IS NULL ORDER BY id LIMIT 1"),
+            [member_id],
+            member_row,
+        )
     }
 
     /// What a member runs on from its next start: its harness, its model, its effort, the
@@ -998,25 +1134,28 @@ impl Ledger {
         )
     }
 
+    /// The member a pass names, while it is on the team: a removed member's pass names nobody.
     pub fn member_by_pass(&self, pass: &str) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {MEMBER_COLS} FROM members WHERE pass = ?1"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE pass = ?1 AND left_at_ms IS NULL"),
             [pass],
             member_row,
         )
     }
 
+    /// The member of a name, while it is on the team.
     pub fn member_by_name(&self, project_id: i64, name: &str) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND name = ?2"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND name = ?2 AND left_at_ms IS NULL"),
             params![project_id, name],
             member_row,
         )
     }
 
+    /// The project's team: every member on it, backups too, the earliest added first.
     pub fn members(&self, project_id: i64) -> Result<Vec<Member>, LedgerError> {
         self.many(
-            &format!("SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 ORDER BY id"),
+            &format!("SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND left_at_ms IS NULL ORDER BY id"),
             [project_id],
             member_row,
         )
@@ -1025,7 +1164,7 @@ impl Ledger {
     pub fn chief(&self, project_id: i64) -> Result<Option<Member>, LedgerError> {
         self.one(
             &format!(
-                "SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND role = 'chief' LIMIT 1"
+                "SELECT {MEMBER_COLS} FROM members WHERE project_id = ?1 AND role = 'chief' AND left_at_ms IS NULL LIMIT 1"
             ),
             [project_id],
             member_row,
@@ -1811,6 +1950,8 @@ mod tests {
             args: &[],
             pass,
             tier: None,
+            roles: &[],
+            backup_of: None,
         }
     }
 
@@ -2001,6 +2142,8 @@ mod tests {
                 args: &[],
                 pass: "pass-w1",
                 tier: None,
+                roles: &[],
+                backup_of: None,
             }, 1)
             .unwrap();
         let first = ledger.task_add(project.id, "One", "", 2).unwrap();
@@ -2064,6 +2207,8 @@ mod tests {
                     args: &["-a".to_owned(), "never".to_owned()],
                     pass: "s-1",
                     tier: None,
+                    roles: &[],
+                    backup_of: None,
                 },
                 1,
             )
@@ -2230,6 +2375,57 @@ mod tests {
         let open: Vec<i64> = store.open_tasks_of(1).unwrap().iter().map(|task| task.id).collect();
         assert_eq!(open, [1, 2]);
         assert!(tmp.path().join("board.sqlite3.layout-27").exists(), "a copy of it as it was");
+    }
+
+    /// The owner's installed build is of layout 28, where several members may share a role and
+    /// tier: brought up, every member keeps who it is and gets its role as its list of roles,
+    /// none is a backup or has left, two that share a slot are both there, and its tasks and
+    /// messages are as they were.
+    #[test]
+    fn a_store_of_layout_28_brought_up_keeps_its_team_and_two_members_of_one_slot_as_they_were() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        a_store_of_layout(&path, 28);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(
+            "UPDATE members SET tier = 'standard' WHERE id = 1;
+             INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name)
+               VALUES (2, 1, 'w2', 'worker', 'codex', 'gpt-x', '[]', 'p-2', 2, 'standard', 'high', 'gpt-x'),
+                      (3, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-3', 3, NULL, NULL, NULL),
+                      (4, 1, 'r1', 'reviewer', 'pi', NULL, '[\"--x\"]', 'p-4', 4, 'complex', NULL, NULL);
+             INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, given_by, route_role, route_tier, first_given_to)
+               VALUES (4, 1, 'By tier', 'As said.', 'queued', 2, 4, 4, 3, 'worker', 'standard', 2),
+                      (5, 1, 'Waits', '', 'lined', NULL, 5, 5, 3, 'reviewer', 'light', 0);
+             INSERT INTO messages (project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES (1, 2, 3, 4, 'task', 'T-4: By tier', 4);",
+        )
+        .unwrap();
+        drop(old);
+        let store = Ledger::open(&path).unwrap();
+        let members = store.members(1).unwrap();
+        let shown: Vec<(&str, MemberRole, Vec<MemberRole>, Option<Tier>, Option<i64>)> =
+            members.iter().map(|m| (m.name.as_str(), m.role, m.roles.clone(), m.tier, m.backup_of)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("w1", MemberRole::Worker, vec![MemberRole::Worker], Some(Tier::Standard), None),
+                ("w2", MemberRole::Worker, vec![MemberRole::Worker], Some(Tier::Standard), None),
+                ("lead1", MemberRole::Lead, vec![MemberRole::Lead], None, None),
+                ("r1", MemberRole::Reviewer, vec![MemberRole::Reviewer], Some(Tier::Complex), None),
+            ]
+        );
+        assert!(members.iter().all(|m| !m.left), "nobody has left");
+        let w2 = &members[1];
+        assert_eq!((w2.harness.as_str(), w2.model.as_deref(), w2.effort.as_deref(), w2.pass.as_str()), ("codex", Some("gpt-x"), Some("high"), "p-2"));
+        assert_eq!(members[3].args, ["--x"]);
+        // Its tasks as they were: the one given by tier to w2, the one waiting for a light reviewer.
+        let by_tier = store.task(4).unwrap().unwrap();
+        assert_eq!((by_tier.state, by_tier.assignee, by_tier.given_by, by_tier.first_given_to), (TaskState::Queued, Some(2), Some(3), Some(2)));
+        assert_eq!(by_tier.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
+        let waits = store.task(5).unwrap().unwrap();
+        assert_eq!((waits.state, waits.assignee, waits.route.map(|r| (r.role, r.tier))), (TaskState::Lined, None, Some((MemberRole::Reviewer, Tier::Light))));
+        assert_eq!(store.unread_for_member(2).unwrap().iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(4)]);
+        assert_eq!(store.tasks(1).unwrap().len(), 5);
+        assert!(tmp.path().join("board.sqlite3.layout-28").exists(), "a copy of it as it was");
     }
 
     #[test]
