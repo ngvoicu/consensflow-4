@@ -546,6 +546,19 @@ impl Board {
                     model_name: model_name.as_deref(),
                     args: &member.args,
                 };
+                // A backup, of a member named before it: it holds no slot.
+                if let Some(of) = &member.backup_of {
+                    let Some(of) = added.iter().find(|one: &&Member| one.name == *of) else {
+                        return refused(format!("{} is a backup of {of}, named before it: a backup comes after its member", member.name));
+                    };
+                    if member.role != of.role {
+                        return refused(format!("{} is a backup of {}: its role is its member's ({})", member.name, of.name, of.role.word()));
+                    }
+                    let of = of.clone();
+                    let backup = self.member_backup(caller, &project, &of.name, Some(&member.name), &runs, pass)?;
+                    added.push(backup);
+                    continue;
+                }
                 // Each slot it holds is checked against those added before it: a team that names
                 // one slot twice is refused whole.
                 let roles = if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() };
@@ -1079,6 +1092,119 @@ impl Board {
             self.ledger
                 .member(member.id)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+        })
+    }
+
+    /// A backup for a member that takes tasks: a member of its own, on any harness and model,
+    /// that holds no slot and takes the member's tasks only when the board moves one to it
+    /// (its member cannot run it). Its role and tier are its member's. One a member; none for
+    /// a backup, the Chief, a lead or the image designer. Named `<member>-backup` when no name
+    /// is given. The person's alone.
+    pub fn member_backup(&self, caller: &Caller, project: &Project, of: &str, name: Option<&str>, runs: &Runs<'_>, pass: &str) -> Result<Member, BoardError> {
+        Self::person_only(caller, "give a team member a backup")?;
+        let member = self
+            .ledger
+            .member_by_name(project.id, of)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {of}")))?;
+        if member.backup_of.is_some() {
+            return refused(format!("{of} is a backup: a backup has no backup of its own"));
+        }
+        if !member.role.has_tier() {
+            return refused(format!(
+                "a {} has no backup: a backup is a member's that takes tasks at a tier ({})",
+                member.role.name(),
+                MemberRole::taking_words()
+            ));
+        }
+        if let Some(there) = self.ledger.backup_of(member.id)? {
+            return refused(format!(
+                "{of} has a backup, @{}: change it (cf4 team change {}) or remove it (cf4 team remove {}) first",
+                there.name, there.name, there.name
+            ));
+        }
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => {
+                // "<member>-backup", within a name's 32 characters.
+                let stem: String = of.chars().take(32 - "-backup".len()).collect();
+                format!("{}-backup", stem.trim_end_matches('-'))
+            }
+        };
+        self.backup_added(project, &member, &name, runs, pass)
+    }
+
+    /// Adds `name` as `member`'s backup, its name checked as any member's.
+    fn backup_added(&self, project: &Project, member: &Member, name: &str, runs: &Runs<'_>, pass: &str) -> Result<Member, BoardError> {
+        if !member_name_is_plain(name) {
+            return refused(format!(
+                "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or {BOARD:?}: {name:?}"
+            ));
+        }
+        if self.ledger.member_by_name(project.id, name)?.is_some() {
+            return refused(format!("a team member named {name} is already on this board"));
+        }
+        let Runs { harness, model, effort, model_name, args } = *runs;
+        let new = NewMember {
+            project_id: project.id,
+            name,
+            role: member.role,
+            harness,
+            model,
+            effort,
+            model_name,
+            args,
+            pass,
+            tier: member.tier,
+            roles: &[],
+            backup_of: Some(member.id),
+        };
+        Ok(self.ledger.member_add(&new, self.now())?)
+    }
+
+    /// Takes a member that takes tasks off the team, its backup with it, or a backup alone.
+    /// Its row is kept, for what it did on the board, and its pass is no one's: the same name
+    /// added again comes back as it. Not while it or its backup holds a task not yet accepted.
+    /// A task waiting for a slot it held waits on, for whoever takes the slot. Not the Chief
+    /// or a lead. The person's alone.
+    pub fn member_remove(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
+        Self::person_only(caller, "take a team member off the team")?;
+        let member = self
+            .ledger
+            .member_by_name(project.id, name)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+        if member.role.coordinates() {
+            return refused(format!(
+                "a {} is not taken off the team: its work is the project's. Stop it (cf4 team stop {name}) to keep it from being started",
+                member.role.name()
+            ));
+        }
+        let backup = match member.backup_of {
+            Some(_) => None,
+            None => self.ledger.backup_of(member.id)?,
+        };
+        let holding = |who: &Member| -> Result<Vec<i64>, BoardError> {
+            Ok(self
+                .ledger
+                .tasks(project.id)?
+                .into_iter()
+                .filter(|task| task.assignee == Some(who.id))
+                .filter(|task| matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Done))
+                .map(|task| task.id)
+                .collect())
+        };
+        for who in std::iter::once(&member).chain(backup.as_ref()) {
+            if let Some(&task) = holding(who)?.first() {
+                return refused(format!(
+                    "{} holds {} still: a team member is taken off once what it holds is accepted",
+                    who.name,
+                    task_label(task)
+                ));
+            }
+        }
+        self.ledger.atomic(|| {
+            self.ledger.member_leave(member.id, self.now())?;
+            self.place_waiting(project.id)?;
+            Ok(member)
         })
     }
 
@@ -1818,6 +1944,13 @@ impl Board {
             .ledger
             .member_by_name(project.id, member)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {member}")))?;
+        if let Some(of) = member.backup_of {
+            let of = self.party_name(Party::Member(of))?;
+            return refused(format!(
+                "{} is a backup: it takes {of}'s tasks only when the board moves one to it, as {of} cannot run it. Give it to {of}",
+                member.name
+            ));
+        }
         match member.role {
             // A feature is given to a lead by the person or the Chief; a lead gives its
             // tasks to workers.
@@ -1850,10 +1983,18 @@ impl Board {
         Ok((task, member))
     }
 
-    /// Records that a task was given to a member, and writes the task into the member's inbox.
+    /// Records that a task was given to a member by name, and writes the task into the
+    /// member's inbox. Given by name, it is that member's: whatever slot it waited for, it has
+    /// none now, and it is never moved to a backup.
     pub fn assigned(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger.atomic(|| self.assigned_as_one(caller, task, member))
+        self.ledger.atomic(|| {
+            if task.route.is_some() {
+                self.ledger.task_set_route(task.id, None)?;
+            }
+            let task = self.reread(task.id)?;
+            self.assigned_as_one(caller, &task, member)
+        })
     }
 
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
@@ -3428,6 +3569,111 @@ mod tests {
         // Neither is moved into the other's slot, nor a third added to it.
         let you = Caller::Person;
         assert_eq!(board.member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3").unwrap_err().code(), "slot-taken");
+    }
+
+    fn runs_on(harness: &str) -> Runs<'_> {
+        Runs { harness, model: None, effort: None, model_name: None, args: &[] }
+    }
+
+    #[test]
+    fn a_backup_is_a_member_of_its_own_one_a_member_and_none_for_a_coordinator_the_image_designer_or_a_backup() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let you = Caller::Person;
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        // On any harness; named after its member when no name is given.
+        let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        assert_eq!((backup.name.as_str(), backup.backup_of, backup.harness.as_str()), ("w1-backup", Some(w1.id), "codex"));
+        assert_eq!((backup.role, backup.tier, backup.roles.clone()), (MemberRole::Worker, Some(Tier::Standard), vec![]));
+        // It holds no slot: the slot stays w1's, and a task by role and tier goes to w1.
+        let task = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
+        let taken = board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap_err();
+        assert!(taken.to_string().contains("slot is @w1's"), "{taken}");
+        // Its tier is its member's, moved with it; it has no role of its own to give.
+        assert!(board.member_tier(&you, &project, "w1-backup", Tier::Light).unwrap_err().to_string().contains("its tier is its member's"));
+        board.member_tier(&you, &project, "w1", Tier::Complex).unwrap();
+        assert_eq!(board.ledger().member_by_name(project.id, "w1-backup").unwrap().unwrap().tier, Some(Tier::Complex));
+        assert!(board.member_roles(&you, &project, "w1-backup", MemberRole::Tester, true).is_err());
+        // One a member; none of a backup, of a coordinator, or of the image designer.
+        let second = board.member_backup(&you, &project, "w1", Some("other"), &runs_on("pi"), "p-b2").unwrap_err();
+        assert!(second.to_string().contains("w1 has a backup, @w1-backup"), "{second}");
+        assert!(board.member_backup(&you, &project, "w1-backup", None, &runs_on("pi"), "p-b3").unwrap_err().to_string().contains("a backup has no backup"));
+        assert!(board.member_backup(&you, &project, "lead1", None, &runs_on("pi"), "p-b4").unwrap_err().to_string().contains("has no backup"));
+        board.member_add_runs(&you, &project, "d1", MemberRole::Designer, None, &Runs { harness: "codex", ..runs_on("codex") }, "p-d1").unwrap();
+        assert!(board.member_backup(&you, &project, "d1", None, &runs_on("codex"), "p-b5").unwrap_err().to_string().contains("has no backup"));
+        // The person's alone.
+        assert!(board.member_backup(&lead, &project, "w1", None, &runs_on("pi"), "p-b6").is_err());
+    }
+
+    #[test]
+    fn a_member_is_taken_off_the_team_with_its_backup_and_not_while_it_holds_work() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let you = Caller::Person;
+        board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let task = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        let held = board.member_remove(&you, &project, "w1").unwrap_err();
+        assert!(held.to_string().contains(&format!("w1 holds {}", task_label(task.id))), "{held}");
+        // Its task accepted, it goes, its backup with it; the slot is free.
+        let w1 = board.caller(Some("p-w1")).unwrap();
+        board.task_finish(&w1, Some(task.id), "done").unwrap();
+        board.accepted(board.may_accept(&lead, &project, task.id).unwrap().id).unwrap();
+        board.member_remove(&you, &project, "w1").unwrap();
+        assert!(board.ledger().member_by_name(project.id, "w1").unwrap().is_none());
+        assert!(board.ledger().member_by_name(project.id, "w1-backup").unwrap().is_none());
+        assert!(board.caller(Some("p-w1")).is_err(), "its pass is no one's");
+        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap();
+        // A backup is taken off alone; the Chief or a lead is not taken off here.
+        board.member_backup(&you, &project, "w2", None, &runs_on("codex"), "p-b2").unwrap();
+        board.member_remove(&you, &project, "w2-backup").unwrap();
+        assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_some());
+        assert!(board.member_remove(&you, &project, "lead1").unwrap_err().to_string().contains("a lead is not taken off the team"));
+        assert!(board.member_remove(&lead, &project, "w2").is_err(), "the person's alone");
+    }
+
+    #[test]
+    fn a_task_given_by_name_has_no_slot_and_is_never_given_by_name_to_a_backup() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+        let you = Caller::Person;
+        board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        // A task waiting for its slot, given to a member by name, is that member's: it has no
+        // slot any more.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
+        let waits = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!(waits.state, TaskState::Lined);
+        let (task, member) = board.may_assign(&lead, &project, waits.id, "w2").unwrap();
+        let given = board.assigned(&lead, &task, &member).unwrap();
+        assert_eq!((holder(&board, &given).as_deref(), given.route), (Some("w2"), None));
+        // A backup takes its member's tasks only when the board moves one to it.
+        let refused = board.task_new_given(&lead, &project, "Two", "", "w1-backup").unwrap_err();
+        assert!(refused.to_string().contains("w1-backup is a backup"), "{refused}");
+    }
+
+    #[test]
+    fn a_new_projects_team_names_a_backup_after_its_member() {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let spec = |name: &str, role: MemberRole, tier: Option<Tier>, backup_of: Option<&str>| MemberSpec {
+            name: name.to_owned(),
+            role,
+            harness: "pi".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: false,
+            tier,
+            roles: Vec::new(),
+            backup_of: backup_of.map(str::to_owned),
+        };
+        let passes = ["p1", "p2", "p3"].map(str::to_owned);
+        // Named before its member: refused whole.
+        let early = [spec("chief", MemberRole::Chief, None, None), spec("b1", MemberRole::Worker, None, Some("w1")), spec("w1", MemberRole::Worker, Some(Tier::Light), None)];
+        let refused = board.project_start(&Caller::Person, "/work/b", None, &early, &passes).unwrap_err();
+        assert!(refused.to_string().contains("b1 is a backup of w1, named before it"), "{refused}");
+        assert!(board.ledger().projects().unwrap().is_empty());
+        let team = [spec("chief", MemberRole::Chief, None, None), spec("w1", MemberRole::Worker, Some(Tier::Light), None), spec("b1", MemberRole::Worker, None, Some("w1"))];
+        let (_, added) = board.project_start(&Caller::Person, "/work/b", None, &team, &passes).unwrap();
+        assert_eq!((added[2].backup_of, added[2].tier), (Some(added[1].id), Some(Tier::Light)));
     }
 
     #[test]

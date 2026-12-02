@@ -68,7 +68,19 @@ You only, from a terminal of your own
                                       integrator, designer (the image designer: on Codex, with
                                       no model, effort or tier; one a project); each other but
                                       the Chief and a lead has a tier (standard unless named)
-  cf4 team tier <name> <tier>         a member's work tier, from now
+  cf4 team tier <name> <tier>         a member's work tier, from now; a role and tier holds
+                                      one team member (its slot)
+  cf4 team role <name> add|remove <role>
+                                      another role for a member that takes tasks, at its one
+                                      tier, or one of its roles taken away
+  cf4 team backup <name> --harness <harness> [--model <model>] [--effort <effort>]
+               [--name <backup's name>] [-- <your own arguments>]
+                                      a backup for a member that takes tasks, on any harness:
+                                      it takes the member's tasks only when the member cannot
+                                      run them (named <name>-backup unless --name says);
+                                      changed with team change, taken off with team remove
+  cf4 team remove <name>              take a member that takes tasks off the team, its backup
+                                      with it, or a backup alone, once what it holds is accepted
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
                                       what it runs on from its next start, said whole; a Chief's
@@ -166,6 +178,10 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["team", "change"] => Shape {
             values: &["--harness", "--model", "--effort"],
+            ..Shape::default()
+        },
+        ["team", "backup"] => Shape {
+            values: &["--harness", "--model", "--effort", "--name"],
             ..Shape::default()
         },
         ["history", ..] => Shape {
@@ -683,6 +699,42 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 tier,
             })
         }
+        ["team", "role"] => {
+            no_more(&all, 5, &written)?;
+            let add = match one(&all, 3, "add or remove")? {
+                "add" => true,
+                "remove" => false,
+                other => return Err(format!("a role is added or removed, not {other}: cf4 team role <name> add|remove <role>")),
+            };
+            Command::Call(BoardCall::MemberRole {
+                name: one(&all, 2, "the team member's name")?.to_owned(),
+                role: role_of(Some(one(&all, 4, "the role")?.to_owned()))?,
+                add,
+            })
+        }
+        ["team", "backup"] => {
+            let harness = line
+                .option("--harness")
+                .ok_or("say which harness the backup runs: --harness <harness>")?;
+            let model = line.option("--model");
+            let effort = line.option("--effort");
+            no_more(&words, 3, &written)?;
+            Command::Call(BoardCall::MemberBackup {
+                of: one(&words, 2, "whose backup it is: the team member's name")?.to_owned(),
+                name: line.option("--name"),
+                harness,
+                model,
+                effort,
+                read: None,
+                args: after,
+            })
+        }
+        ["team", "remove"] => {
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::MemberRemove {
+                name: one(&all, 2, "the team member's name")?.to_owned(),
+            })
+        }
         ["team", "hands"] => {
             no_more(&all, 4, &written)?;
             let own_hands = match one(&all, 3, "on or off")? {
@@ -1161,6 +1213,28 @@ mod tests {
         assert!(parsed(&["task", "check", "T-1"]).is_err());
         assert_eq!(call(&["team", "hands", "lead1", "on"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: true });
         assert_eq!(call(&["team", "tier", "w1", "complex"]), BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex });
+        assert_eq!(
+            call(&["team", "role", "w1", "add", "reviewer"]),
+            BoardCall::MemberRole { name: "w1".to_owned(), role: MemberRole::Reviewer, add: true }
+        );
+        assert!(matches!(call(&["team", "role", "w1", "remove", "tester"]), BoardCall::MemberRole { add: false, .. }));
+        assert!(parsed(&["team", "role", "w1", "give", "tester"]).is_err());
+        assert!(parsed(&["team", "role", "w1", "add", "boss"]).is_err());
+        assert_eq!(
+            call(&["team", "backup", "w1", "--harness", "codex", "--model", "gpt-6", "--", "-x"]),
+            BoardCall::MemberBackup {
+                of: "w1".to_owned(),
+                name: None,
+                harness: "codex".to_owned(),
+                model: Some("gpt-6".to_owned()),
+                effort: None,
+                read: None,
+                args: vec!["-x".to_owned()],
+            }
+        );
+        assert!(matches!(call(&["team", "backup", "w1", "--harness", "pi", "--name", "spare"]), BoardCall::MemberBackup { name: Some(n), .. } if n == "spare"));
+        assert!(parsed(&["team", "backup", "w1"]).is_err());
+        assert_eq!(call(&["team", "remove", "w1"]), BoardCall::MemberRemove { name: "w1".to_owned() });
         assert!(parsed(&["team", "tier", "w1", "hard"]).is_err());
         assert_eq!(
             call(&["task", "new", "Look", "--tier", "light", "--role", "reviewer"]),

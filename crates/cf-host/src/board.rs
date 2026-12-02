@@ -635,6 +635,18 @@ impl BoardRuntime {
         held
     }
 
+    /// The role a terminal of `member`'s works in: a task's terminal, the role the task was
+    /// given by, where the member holds it (a member may hold several at its tier) or is a
+    /// backup, which works a task moved to it as its member would; else its role.
+    fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
+        key.and_then(|key| key.task)
+            .and_then(|task| self.board.ledger().task(task).ok().flatten())
+            .and_then(|task| task.route)
+            .map(|route| route.role)
+            .filter(|role| member.roles.contains(role) || member.backup_of.is_some())
+            .unwrap_or(member.role)
+    }
+
     /// What `member`'s harness runs on ([`RunsOn`]). A harness this host does not know is
     /// taken as the member has it.
     fn runs_on(&self, member: &Member) -> RunsOn {
@@ -1145,6 +1157,46 @@ impl BoardRuntime {
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
                 member: self.member_view(&board.member_tier(caller, project, &name, tier)?, true)?,
             }),
+            BoardCall::MemberRole { name, role, add } => Ok(BoardReply::Member {
+                member: self.member_view(&board.member_roles(caller, project, &name, role, add)?, true)?,
+            }),
+            BoardCall::MemberBackup { of, name, harness, model, effort, read, args } => {
+                self.known_harness(&harness)?;
+                let (model, effort, model_name) =
+                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
+                let pass = format!("s-{}", Uuid::new_v4());
+                let runs = cf_engine::Runs {
+                    harness: &harness,
+                    model: model.as_deref(),
+                    effort: effort.as_deref(),
+                    model_name: model_name.as_deref(),
+                    args: &args,
+                };
+                let backup = board.member_backup(caller, project, &of, name.as_deref(), &runs, &pass)?;
+                Ok(BoardReply::Member {
+                    member: self.member_view(&backup, true)?,
+                })
+            }
+            BoardCall::MemberRemove { name } => {
+                let backup = board
+                    .ledger()
+                    .member_by_name(project.id, &name)?
+                    .filter(|member| member.backup_of.is_none())
+                    .map(|member| board.ledger().backup_of(member.id))
+                    .transpose()?
+                    .flatten();
+                let member = board.member_remove(caller, project, &name)?;
+                // What its terminals left on the screen goes with it.
+                for gone in std::iter::once(&member).chain(backup.as_ref()) {
+                    self.end_panes_of(gone.id);
+                    self.slots().retain(|key, _| key.member != gone.id);
+                }
+                self.touched(project);
+                Ok(BoardReply::MemberRemoved {
+                    name: member.name,
+                    backup: backup.map(|backup| backup.name),
+                })
+            }
             BoardCall::MemberAdd {
                 name,
                 role,
@@ -1429,7 +1481,7 @@ impl BoardRuntime {
                             live.telling.read();
                             (!live.briefed).then(|| {
                                 live.briefed = true;
-                                text::role_brief(member.role, member.own_hands, &self.roles_held(member.project_id))
+                                text::role_brief(self.role_in(member, Some(key)), member.own_hands, &self.roles_held(member.project_id))
                             })
                         }),
                     _ => None,
@@ -2490,7 +2542,8 @@ impl BoardRuntime {
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
         let path = cf_base::paths::with_first(cf4_dir, self.cfg.env.os("PATH"));
-        let role = member.role.word();
+        let role_in = self.role_in(member, Some(key));
+        let role = role_in.word();
         // Whether it does the work with its own hands, as it was at this start: told to the
         // board's tools too, which hand the role's text to a harness that reads it there.
         let own_hands = if member.own_hands { "1" } else { "0" };
@@ -2521,7 +2574,7 @@ impl BoardRuntime {
                 ("CF4_ROLES".to_owned(), held.iter().map(|role| role.word()).collect::<Vec<_>>().join(",")),
             ],
         };
-        let brief = text::role_brief(member.role, member.own_hands, &held);
+        let brief = text::role_brief(role_in, member.own_hands, &held);
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the

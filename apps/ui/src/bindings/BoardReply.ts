@@ -17,7 +17,7 @@ not_started: Array<NotStarted>, } | { "reply": "memberHands", member: MemberView
  * Whether everything its terminal started is seen to be gone. When not, something
  * could not be ended, or the board could not tell.
  */
-all_ended: boolean, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "log", messages: Array<MessageView>, } | { "reply": "inbox", messages: Array<MessageView>, 
+all_ended: boolean, } | { "reply": "memberRemoved", name: string, backup: string | null, } | { "reply": "memberStarted", member: MemberView, failed: string | null, } | { "reply": "board", board: BoardView, } | { "reply": "task", task: TaskView, } | { "reply": "message", message: MessageView, } | { "reply": "forYou", messages: Array<MessageView>, } | { "reply": "log", messages: Array<MessageView>, } | { "reply": "inbox", messages: Array<MessageView>, 
 /**
  * The member's place on the board, given with the first read of a pane whose harness
  * could not be handed it at launch.

@@ -577,10 +577,43 @@ pub enum BoardCall {
         #[serde(default)]
         find: Option<String>,
     },
-    /// A member's work tier, changed at once: what it is given from now. The person's alone.
+    /// A member's work tier, changed at once: what it is given from now. Refused where another
+    /// member holds one of its roles at that tier (`slot-taken`). The person's alone.
     MemberTier {
         name: String,
         tier: Tier,
+    },
+    /// Gives a member that takes tasks another role at its one tier (`add`), a slot of its
+    /// own, or takes one of its roles away. Refused where another member holds that slot
+    /// (`slot-taken`). The person's alone.
+    MemberRole {
+        name: String,
+        role: MemberRole,
+        add: bool,
+    },
+    /// A backup for a member that takes tasks: a member of its own, on any harness and model,
+    /// that holds no slot and takes the member's tasks only when the board moves one to it,
+    /// because the member cannot run it. Named `<member>-backup` unless `name` says. Changed
+    /// with `MemberChange`, taken off with `MemberRemove`. The person's alone.
+    MemberBackup {
+        of: String,
+        #[serde(default)]
+        name: Option<String>,
+        harness: String,
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        /// The read of the harness's models the model was picked from.
+        #[serde(default)]
+        read: Option<String>,
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// Takes a member that takes tasks off the team, its backup with it, or a backup alone;
+    /// not while it holds a task not yet accepted. The Chief and a lead are not taken off. The
+    /// person's alone.
+    MemberRemove {
+        name: String,
     },
     /// Ends a member's terminal and keeps it from being started for a message, until
     /// `MemberStart`. The person's alone.
@@ -748,6 +781,11 @@ pub enum BoardReply {
         /// Whether everything its terminal started is seen to be gone. When not, something
         /// could not be ended, or the board could not tell.
         all_ended: bool,
+    },
+    /// A team member taken off the team, and its backup that went with it.
+    MemberRemoved {
+        name: String,
+        backup: Option<String>,
     },
     /// The member is no longer stopped. Its terminal is up when `member.running`; when it could
     /// not be started, `failed` says why, and that is a failure to whoever asked.

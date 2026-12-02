@@ -101,8 +101,10 @@ fn route_line(task: &TaskView) -> Option<String> {
     let route = task.routed.as_ref()?;
     let went = match (&task.assignee, task.state) {
         (None, _) => format!(
-            "It waits in line for the {}: each of them is stopped. The first started takes it.",
-            route_words(route)
+            "It waits for the {} {} slot: no team member there is free to take it (none holds the \
+             slot, or its member is stopped). It goes to the slot's member as soon as there is one.",
+            route.tier.word(),
+            route.role.word()
         ),
         (Some(name), TaskState::Lined) => format!("It waits in line for {name}."),
         (Some(name), _) => format!("Given by role and tier to {name}, a {} {}.", route.tier.word(), route.role.word()),
@@ -130,9 +132,16 @@ pub fn board(view: &BoardView) -> String {
     }
     for member in &view.members {
         // "standard worker": a member that takes tasks with its tier.
+        // A member of several roles at its tier: "standard worker and reviewer". A backup is
+        // said as whose.
+        let roles = if member.roles.len() > 1 { member.roles.iter().map(|role| role.word()).collect::<Vec<_>>().join(" and ") } else { member.role.word().to_owned() };
         let role = match member.tier {
-            Some(tier) => format!("{} {}", tier.word(), member.role.word()),
-            None => member.role.word().to_owned(),
+            Some(tier) => format!("{} {roles}", tier.word()),
+            None => roles,
+        };
+        let role = match &member.backup_of {
+            Some(of) => format!("backup of {of} ({role})"),
+            None => role,
         };
         // Each task it holds: a member that takes tasks holds as many as it is given.
         let held: Vec<&str> = view
@@ -408,7 +417,17 @@ pub fn reply(reply: &BoardReply) -> String {
             out
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
-        BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
+        BoardReply::Member { member } => match &member.backup_of {
+            Some(of) => format!(
+                "{} ({}) is {of}'s backup: it takes {of}'s tasks only when {of} cannot run them.\n",
+                member.name, member.harness
+            ),
+            None => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
+        },
+        BoardReply::MemberRemoved { name, backup } => match backup {
+            Some(backup) => format!("{name} is taken off the team, and its backup {backup} with it.\n"),
+            None => format!("{name} is taken off the team.\n"),
+        },
         BoardReply::History { text } => text.clone(),
         BoardReply::MemberSwitched { member } => match &member.switching_to {
             Some(to) => format!(
@@ -791,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn a_task_waiting_for_a_tier_says_each_of_them_is_stopped() {
+    fn a_task_waiting_for_a_slot_says_nobody_there_is_free_to_take_it() {
         let route = RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None };
         let task = TaskView {
             routed: Some(route),
@@ -805,7 +824,7 @@ mod tests {
             checked: None,
         };
         let said = reply(&BoardReply::Task { task });
-        assert!(said.contains("It waits in line for the complex reviewers: each of them is stopped. The first started takes it."), "{said}");
+        assert!(said.contains("It waits for the complex reviewer slot: no team member there is free to take it"), "{said}");
     }
 
     #[test]

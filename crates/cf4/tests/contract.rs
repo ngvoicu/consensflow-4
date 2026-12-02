@@ -8020,12 +8020,12 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
     scene.accept("T-1");
     scene.accept("T-2");
 
-    // With each complex reviewer stopped by the person, the next waits in their line, nobody's,
-    // and the first of them started takes it and reads it.
+    // With the complex reviewer slot's member stopped by the person, the next waits for the slot,
+    // nobody's, and r1 started takes it and reads it.
     scene.cf4(&["team", "stop", "r1"]);
     let lined = scene.cf4(&["task", "new", "Review C", "--brief", "Review C.", "--tier", "complex", "--role", "reviewer"]);
     assert!(lined.starts_with("T-3  in line  the complex reviewers  Review C"), "{lined}");
-    assert!(lined.contains("It waits in line for the complex reviewers: each of them is stopped. The first started takes it."), "{lined}");
+    assert!(lined.contains("It waits for the complex reviewer slot: no team member there is free to take it"), "{lined}");
     scene.cf4(&["team", "start", "r1"]);
     scene.wait_task("T-3", TaskState::Done);
     assert!(scene.out("r1-3.txt").contains("T-3: Review C"), "{}", scene.out("r1-3.txt"));
@@ -8034,6 +8034,71 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
     assert!(scene.cf4(&["team", "tier", "w1", "complex"]).contains("w1"));
     assert!(scene.cf4(&["board"]).contains("  w1  complex worker  scripted"), "{}", scene.cf4(&["board"]));
     assert!(scene.cf4_raw(&["team", "tier", "w1", "hard"]).2.contains("a work tier is critical, complex, standard or light"));
+}
+
+#[test]
+fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_member_added_there() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member_tiered("w1", "worker", "standard", &["cf4 inbox > /dev/null && cf4 task finish 'reviewed' > /dev/null"]);
+    // Another in w1's slot is refused, naming whose, with its code on the wire.
+    let refused = scene.cf4_fails(&["team", "add", "w2", "--harness", "scripted"]);
+    assert!(refused.contains("the standard worker slot is @w1's: a role and tier holds one member"), "{refused}");
+    let add = cf_proto::BoardCall::MemberAdd {
+        name: "w2".to_owned(),
+        role: cf_proto::MemberRole::Worker,
+        tier: None,
+        harness: "scripted".to_owned(),
+        model: None,
+        effort: None,
+        read: None,
+        args: Vec::new(),
+    };
+    let HostResponse::Error { code, .. } = asked_of(&scene, Some("demo".to_owned()), add) else { panic!("w2 was added") };
+    assert_eq!(code, "slot-taken");
+    // w1 holds the reviewer's role at its tier too, and takes a standard reviewer's task.
+    scene.cf4(&["team", "role", "w1", "add", "reviewer"]);
+    assert!(scene.cf4(&["board"]).contains("  w1  standard worker and reviewer  scripted"), "{}", scene.cf4(&["board"]));
+    let review = scene.cf4(&["task", "new", "Review", "--brief", "Review it.", "--tier", "standard", "--role", "reviewer"]);
+    assert!(review.contains("Given by role and tier to w1, a standard reviewer."), "{review}");
+    // No tester at all: a tester's task is not refused, it waits for the slot.
+    let test = scene.cf4(&["task", "new", "Test it", "--brief", "Test it.", "--tier", "light", "--role", "tester"]);
+    assert!(test.starts_with("T-2  in line  the light testers  Test it"), "{test}");
+    assert!(test.contains("It waits for the light tester slot: no team member there is free to take it"), "{test}");
+    // A tester added to that slot takes it at once.
+    scene.member_tiered("t1", "tester", "light", &["cf4 inbox > /dev/null && cf4 task finish 'tested' > /dev/null"]);
+    scene.wait_task("T-2", TaskState::Done);
+    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-2").and_then(|t| t.assignee.clone()).as_deref(), Some("t1"));
+    assert!(scene.cf4_fails(&["team", "role", "t1", "remove", "tester"]).contains("tester is t1's only role: remove the team member (cf4 team remove t1)"));
+    // A backup: a member of its own, one a member, never given a task by name.
+    let backup = scene.cf4(&["team", "backup", "w1", "--harness", "scripted"]);
+    assert!(backup.contains("w1-backup (scripted) is w1's backup: it takes w1's tasks only when w1 cannot run them."), "{backup}");
+    assert!(scene.cf4(&["board"]).contains("  w1-backup  backup of w1 (standard worker)  scripted"), "{}", scene.cf4(&["board"]));
+    assert!(scene.cf4_fails(&["team", "backup", "w1", "--harness", "scripted"]).contains("w1 has a backup, @w1-backup"));
+    assert!(scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--to", "w1-backup"]).contains("w1-backup is a backup"));
+    // Taken off the team once what it holds is accepted, its backup with it; its slot is free.
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.cf4_fails(&["team", "remove", "w1"]).contains("w1 holds T-1 still"));
+    scene.accept("T-1");
+    assert_eq!(scene.cf4(&["team", "remove", "w1"]), "w1 is taken off the team, and its backup w1-backup with it.\n");
+    let names: Vec<String> = scene.board().members.iter().map(|m| m.name.clone()).collect();
+    assert!(!names.iter().any(|name| name.starts_with("w1")), "{names:?}");
+    scene.member_tiered("w2", "worker", "standard", &[]);
+}
+
+/// A member of two roles works each task in the role it was given by: its terminal for a
+/// reviewer's task is a reviewer's, and its terminal for a worker's task a worker's.
+#[test]
+fn a_member_of_two_roles_works_each_task_in_the_role_it_was_given_by() {
+    let scene = Scene::new(Door::TypedLine);
+    let then = format!("echo \"$CF4_ROLE\" > {out}/role-$t.txt && cf4 inbox > /dev/null && cf4 task finish done > /dev/null", out = scene.out.display());
+    let steps = steps_of_each_task(&scene, &then);
+    scene.member_tiered("w1", "worker", "standard", &steps.iter().map(String::as_str).collect::<Vec<_>>());
+    scene.cf4(&["team", "role", "w1", "add", "reviewer"]);
+    scene.cf4(&["task", "new", "Review", "--brief", "Review it.", "--tier", "standard", "--role", "reviewer"]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+    assert_eq!((scene.out("role-1.txt").trim(), scene.out("role-2.txt").trim()), ("reviewer", "worker"));
 }
 
 /// `cf4 relay`, as ssh runs it on the host's computer: what comes on its input reaches the host
