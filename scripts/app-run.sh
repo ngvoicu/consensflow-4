@@ -18,7 +18,9 @@
 #                                         the same, in the Windows window on that machine
 #                                         (scripts/app-run-windows.sh)
 #
-#   MODEL=<model>   the model for both (pi: openai/gpt-5.6-luna; claude: haiku; codex: its own)
+#   MODEL=<words>   the model for both: the first in its harness's list whose name holds these
+#                   words (pi: openai/gpt-5.6-luna; claude: haiku); else the list's default
+#   EFFORT=<effort> the effort for both, one the model lists; else the model's own default
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
 #
@@ -301,10 +303,7 @@ until_finished() {
 
 if [ "${BUILD:-1}" != 0 ]; then build_all; fi
 make_project
-# The harness's own arguments for both members, one on each line, as the form takes them: none,
-# but HARNESS_ARGS (the Windows layer's effort for Pi). Trust and "don't ask" are each adapter's.
-ARGS=${HARNESS_ARGS:-}
-ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
+EFFORT=${EFFORT:-}
 
 # 1. The team, from the New project form.
 window_up
@@ -312,11 +311,25 @@ door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New proje
 door "const t = window.__t; t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
-door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); if ('$MODEL') { t.set('input[aria-label=\"Model for lead 1\"]', '$MODEL'); t.set('input[aria-label=\"Model for worker 1\"]', '$MODEL'); } if ($ARGS_JS) { t.set('textarea[aria-label=\"Arguments for lead 1\"]', $ARGS_JS); t.set('textarea[aria-label=\"Arguments for worker 1\"]', $ARGS_JS); } t.btn('Start project', 'dialog'); return 1" > /dev/null \
-  || fail "Start project was not pressed"
+door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); return 1" > /dev/null \
+  || fail "the harnesses could not be chosen"
+# Each member's model, from the list the harness gave the form as it opened: no arguments.
+n=0
+until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for lead 1\"]'); return s && s.value !== '' && document.querySelector('select[aria-label=\"Model for worker 1\"]').value !== ''")" = true ]; do
+  n=$((n + 1))
+  if [ "$n" -gt 90 ]; then
+    fail "no model to pick for $HARNESS within 90 s: $(door "return window.__t.text('dialog .model-read')")"
+  fi
+  sleep 1
+done
+PICKED=$(door "const t = window.__t; const listed = [...document.querySelector('select[aria-label=\"Model for lead 1\"]').options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want + ': ' + listed.join(', ')); for (const who of ['lead 1', 'worker 1']) { if (model) t.set('select[aria-label=\"Model for ' + who + '\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for ' + who + '\"]', '$EFFORT'); } return document.querySelector('select[aria-label=\"Model for lead 1\"]').value + ' at ' + (document.querySelector('select[aria-label=\"Effort for lead 1\"]').value || 'its own effort') + ' (' + listed.length + ' listed)'") \
+  || fail "the model could not be picked: $PICKED"
+log "picked from $HARNESS's list: $PICKED"
+door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
 wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
 holds "M('w1')['role']=='worker' and M('w1')['tier']=='standard'" || fail "w1 is not a standard worker"
-pass "1 team: one Lead ($HARNESS) and one standard worker from the New project form, no Chief"
+holds "M('lead1')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
+pass "1 team: one Lead ($HARNESS) and one standard worker from the New project form, no Chief; model picked from $HARNESS's list: $PICKED; no arguments"
 
 # 2. Human approval, from Project settings.
 door "window.__t.btn('Project settings'); return 1" > /dev/null

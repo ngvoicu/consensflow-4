@@ -42,8 +42,8 @@ PIPE=cf4-door-$(basename "$RUN" | tr -dc 'a-zA-Z0-9')
 printf 'on %s: %s\n' "$WIN" "$WRUN"
 
 case "$HARNESS" in
-  # As scripts/e2e-windows.ps1 runs Pi.
-  pi) HARNESS_ARGS=$(printf '%s\n%s' --thinking low) ;;
+  # As scripts/e2e-windows.ps1 runs Pi: at low effort, picked in the form.
+  pi) EFFORT=${EFFORT:-low} ;;
 esac
 
 build_all() {
