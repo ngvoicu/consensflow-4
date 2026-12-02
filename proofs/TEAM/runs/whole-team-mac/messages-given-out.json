@@ -1,0 +1,125 @@
+{
+  "reply": "log",
+  "messages": [
+    {
+      "id": "m-1",
+      "from": "chief",
+      "fromRole": "chief",
+      "to": "you",
+      "taskId": null,
+      "kind": "question",
+      "body": "What name should the Python package have? (It will be the folder <name>/ holding slug.py, roman.py and __init__.py.)",
+      "replyTo": null,
+      "createdAtMs": 1796244327007,
+      "withheld": null
+    },
+    {
+      "id": "m-2",
+      "from": "you",
+      "fromRole": null,
+      "to": "chief",
+      "taskId": null,
+      "kind": "answer",
+      "body": "textkit",
+      "replyTo": "m-1",
+      "createdAtMs": 1796244330520,
+      "withheld": null
+    },
+    {
+      "id": "m-3",
+      "from": "chief",
+      "fromRole": "chief",
+      "to": "lead1",
+      "taskId": "T-1",
+      "kind": "task",
+      "body": "T-1: textkit slugify feature\n\nBuild Feature 1 of a small Python package named \"textkit\" in this project's folder, standard library only.\n\nWhat to build:\n- textkit/slug.py with slugify(text): lowercase the text; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. (E.g. \"Hello, World!\" -> \"hello-world\"; \"  --A__b--  \" -> \"a-b\"; \"\" -> \"\".)\n- textkit/__init__.py: YOU are the one lead who writes it. Make it an empty file. (lead2 builds textkit/roman.py in parallel and will not write __init__.py; do not touch textkit/roman.py or tests/test_roman.py.)\n- tests/test_slug.py: unittest tests for slugify that pass with `python3 -m unittest discover -s tests -t .` run in this folder. Do not add tests/__init__.py unless discovery needs it; if it does, coordinate so only one file exists (lead2 may also need it).\n\nHow to run it:\n1. Before you give out any task, ask the Chief one question about your feature with cf4 ask, and wait for the answer.\n2. Give the code (slug.py, __init__.py, tests/test_slug.py) to a standard worker, by role and tier (--role worker --tier standard). Tell that worker in its brief to ask you one question with cf4 ask before it writes anything.\n3. Give the run of the tests to a standard tester, by role and tier (--role tester --tier standard): it runs `python3 -m unittest discover -s tests -t .` in this folder and reports the command and its output.\n4. Use only this folder and the board: no other tool, connector or site.\nFinish with the tester's output showing the slug tests pass.",
+      "replyTo": null,
+      "createdAtMs": 1796244340980,
+      "withheld": null
+    },
+    {
+      "id": "m-4",
+      "from": "chief",
+      "fromRole": "chief",
+      "to": "lead2",
+      "taskId": "T-2",
+      "kind": "task",
+      "body": "T-2: textkit to_roman feature\n\nBuild Feature 2 of a small Python package named \"textkit\" in this project's folder, standard library only.\n\nWhat to build:\n- textkit/roman.py with to_roman(n): return the Roman numeral (standard subtractive form, uppercase, e.g. 4 -> \"IV\", 1994 -> \"MCMXCIV\", 3999 -> \"MMMCMXCIX\") of n for 1 to 3999; raise ValueError for any other number (0, negatives, 4000 and above).\n- tests/test_roman.py: unittest tests for to_roman that pass with `python3 -m unittest discover -s tests -t .` run in this folder.\n- Do NOT write textkit/__init__.py: lead1 writes it (empty), alongside textkit/slug.py and tests/test_slug.py. Do not touch those files. If tests/__init__.py turns out to be needed for discovery, check whether it already exists before creating it.\n\nHow to run it:\n1. Before you give out any task, ask the Chief one question about your feature with cf4 ask, and wait for the answer.\n2. Give the code (roman.py, tests/test_roman.py) to a standard worker, by role and tier (--role worker --tier standard). Tell that worker in its brief to ask you one question with cf4 ask before it writes anything.\n3. Give the run of the tests to a standard tester, by role and tier (--role tester --tier standard): it runs `python3 -m unittest discover -s tests -t .` in this folder and reports the command and its output.\n4. Use only this folder and the board: no other tool, connector or site.\nFinish with the tester's output showing the roman tests pass.",
+      "replyTo": null,
+      "createdAtMs": 1796244344298,
+      "withheld": null
+    },
+    {
+      "id": "m-5",
+      "from": "lead1",
+      "fromRole": "lead",
+      "to": "chief",
+      "taskId": "T-1",
+      "kind": "question",
+      "body": "For T-1, should slugify apply Python str.lower() before ASCII filtering, so the Kelvin sign becomes k?",
+      "replyTo": null,
+      "createdAtMs": 1796244347464,
+      "withheld": null
+    },
+    {
+      "id": "m-6",
+      "from": "chief",
+      "fromRole": "chief",
+      "to": "lead1",
+      "taskId": "T-1",
+      "kind": "answer",
+      "body": "Yes. Apply Python's str.lower() to the whole text first, then turn each run of characters outside a-z/0-9 into one hyphen and strip the hyphens at the ends. So the Kelvin sign (U+212A) becomes \"k\" and is kept. Do no other Unicode normalization: for example, \"é\" stays outside a-z and becomes a hyphen separator.",
+      "replyTo": "m-5",
+      "createdAtMs": 1796244351409,
+      "withheld": null
+    },
+    {
+      "id": "m-7",
+      "from": "lead2",
+      "fromRole": "lead",
+      "to": "chief",
+      "taskId": "T-2",
+      "kind": "question",
+      "body": "For to_roman validation, should bool values be accepted as integers (True -> I) or rejected as non-number inputs?",
+      "replyTo": null,
+      "createdAtMs": 1796244353287,
+      "withheld": null
+    },
+    {
+      "id": "m-8",
+      "from": "chief",
+      "fromRole": "chief",
+      "to": "lead2",
+      "taskId": "T-2",
+      "kind": "answer",
+      "body": "Reject them. A bool is not a number for to_roman: to_roman(True) and to_roman(False) raise ValueError. Accept only real ints (isinstance(n, int) and not isinstance(n, bool)) from 1 to 3999. Any other number, including floats such as 3.0 or 2.5, raises ValueError. Add a test for bools.",
+      "replyTo": "m-7",
+      "createdAtMs": 1796244357409,
+      "withheld": null
+    },
+    {
+      "id": "m-9",
+      "from": "lead1",
+      "fromRole": "lead",
+      "to": "w1",
+      "taskId": "T-3",
+      "kind": "task",
+      "body": "T-3: Implement textkit slugify and unit tests\n\nBefore writing anything, ask me one question with cf4 ask and wait for my answer. In this folder, implement textkit/slug.py, create the empty textkit/__init__.py on behalf of lead1 (our feature owns it), and add tests/test_slug.py using unittest. Standard library only. Apply str.lower() to the whole input, replace each run outside [a-z0-9] with a hyphen, and strip edge hyphens. No Unicode normalization: the Kelvin sign becomes k and é is a separator. Cover the supplied behavior, including empty input and mixed separator runs. Leave textkit/roman.py and tests/test_roman.py untouched. Leave tests/__init__.py to the leads to coordinate if discovery requires it. Report the changed files when you finish.",
+      "replyTo": null,
+      "createdAtMs": 1796244367390,
+      "withheld": null
+    },
+    {
+      "id": "m-10",
+      "from": "lead2",
+      "fromRole": "lead",
+      "to": "w1",
+      "taskId": "T-4",
+      "kind": "task",
+      "body": "T-4: Implement Roman numeral conversion\n\nImplement Feature 2 in this project. Create textkit/roman.py with to_roman(n), standard uppercase subtractive Roman numerals for integers 1 through 3999, raising ValueError for all other inputs including bools, floats, negatives, zero, and values >=4000. Create tests/test_roman.py with unittest coverage including bool rejection and representative conversions. Use only the standard library. Do not create or modify textkit/__init__.py, textkit/slug.py, tests/test_slug.py, or any unrelated files. Before writing anything, ask me one question using cf4 ask, then proceed after I answer.",
+      "replyTo": null,
+      "createdAtMs": 1796244367441,
+      "withheld": null
+    }
+  ]
+}

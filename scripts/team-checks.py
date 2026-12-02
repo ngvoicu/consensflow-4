@@ -75,7 +75,9 @@ def check(messages, board, leads):
         task = tasks.get(m["taskId"])
         if task is None or not task.get("routed"):
             raise Failed(f"{m['taskId']}, given by {m['from']} to {m['to']}, was not given by role and tier")
-    said.append(f"each of the {len(lead_tasks)} tasks the leads gave out was given by role and tier")
+    ids = {m["taskId"] for m in lead_tasks}
+    again = len(lead_tasks) - len(ids)
+    said.append(f"each of the {len(ids)} tasks the leads gave out was given by role and tier ({again} sent back once more)")
 
     for lead in leads:
         features = [t for t in board["tasks"] if t["assignee"] == lead]

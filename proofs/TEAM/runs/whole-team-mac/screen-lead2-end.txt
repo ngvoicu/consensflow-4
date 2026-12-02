@@ -1,0 +1,38 @@
+                                                                                                                        
+ m-25 · result from w2 · T-6                                                                                            
+ T-6 is done: PASS: python3 -m unittest discover -s tests -t . ran 14 tests, OK (exit 0). Full output: '..............' 
+ / 'Ran 14 tests in 0.001s' / 'OK'. No files modified.                                                                  
+                                                                                                                        
+ Accept it with: cf4 task accept T-6, or send it back with: cf4 task rework T-6 "<what to change>".                     
+                                                                                                                        
+
+ Accepting tester before finishing T-2                                                                                  
+
+                                                                                                                        
+ cf-board/task_accept task_id="T-6"                                                                                     
+                                                                                                                        
+ T-6 is accepted: it is finished. Nothing in the project's folder was changed by accepting it.                          
+                                                                                                                        
+
+ Completing feature T-2 with tester output verification                                                                 
+
+                                                                                                                        
+ cf-board/task_finish task_id="T-2" result="Built textkit/roman.py with standard uppercase subtractive to_roman for     
+ int...                                                                                                                 
+                                                                                                                        
+ T-2  finished  lead2  textkit to_roman feature                                                                         
+ Build Feature 2 of a small Python package named "textkit" in this project's folder, standard library only.             
+                                                                                                                        
+ What to build:                                                                                                         
+ - textkit/roman.py with to_roman(n): return the Roman numeral (standard subtractive form, uppercase, e.g. 4 -> "IV",   
+ ... (19 more lines, ctrl+o to expand)                                                                                  
+                                                                                                                        
+
+ Feature T-2 is complete and reported to the Chief.                                                                     
+
+ TPS 20.6 tok/s. out 239, in 1,438, cache r/w 46,848/0, total 48,525, 11.6s                                             
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[pi-provimux] providers.dev publishes no mid-conversation effort switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-opus-4-5-20251101, claude-opus-4-6, claude-sonnet-4-6, claude-fable-5, claude-fable-5-1 and 8 more: Pi's own behaviour there (no switch; the effort Pi sends).
+↑15k ↓2.0k R199k CH94.2% $0.009 (sub) 1.4%/922k (auto)                                      (openai) gpt-5.6-luna • high
+cache lifetime unknown · sent default cache · sub or api, price unknown · providers.dev: no data for this model Elaps...

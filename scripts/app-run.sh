@@ -179,9 +179,25 @@ finish() {
   stop_all
   remove_project
   settings_said
+  mask_kept
   if [ "$code" = 0 ]; then echo "VERDICT: passed" | tee -a "$OUT/verdict.txt"; else echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"; fi
   echo "kept: $OUT"
   exit "$code"
+}
+# What a screen showed of the person's account (a harness's sign-in or banner shows its email):
+# masked in everything the run kept, which may be saved as a proof.
+mask_kept() {
+  python3 -I -c 'import os, re, sys
+for top, _, names in os.walk(sys.argv[1]):
+    for name in names:
+        path = os.path.join(top, name)
+        try:
+            text = open(path, encoding="utf-8").read()
+        except (UnicodeDecodeError, OSError):
+            continue
+        masked = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", "[an email]", text)
+        if masked != text:
+            open(path, "w", encoding="utf-8").write(masked)' "$OUT" 2> /dev/null || true
 }
 # Whether the harnesses' settings files kept their times, said in the verdict.
 settings_said() {
@@ -200,6 +216,7 @@ on_exit() {
     stop_all
     remove_project
     settings_said
+    mask_kept
     echo "FAIL  the run stopped at a step that did not finish (exit $code); see $OUT/steps.log and $RUN/app.log" | tee -a "$OUT/verdict.txt"
     echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"
   fi

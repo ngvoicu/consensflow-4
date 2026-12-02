@@ -1,0 +1,147 @@
+{
+ "members": [
+  {
+   "args": [],
+   "effort": null,
+   "harness": "claude",
+   "model": "claude-sonnet-5-5",
+   "name": "chief",
+   "ownHands": false,
+   "role": "chief",
+   "roles": [
+    "chief"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": "low",
+   "harness": "codex",
+   "model": "gpt-6.2-sol",
+   "name": "lead1",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead2",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": "high",
+   "harness": "muse",
+   "model": "muse-wonder-1.0",
+   "name": "w1",
+   "ownHands": false,
+   "role": "worker",
+   "roles": [
+    "worker"
+   ],
+   "tier": "standard"
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "claude",
+   "model": "claude-haiku-5-5",
+   "name": "w2",
+   "ownHands": false,
+   "role": "tester",
+   "roles": [
+    "tester"
+   ],
+   "tier": "standard"
+  }
+ ],
+ "tasks": [
+  {
+   "assignee": "lead1",
+   "checked": {
+    "by": "chief",
+    "what": "I read textkit/slug.py: it lowercases with str.lower(), replaces each run of [^a-z0-9]+ with one hyphen and strips the hyphens at the ends, using only re from the standard library. textkit/__init__.py is empty (0 bytes). tests/test_slug.py has 10 tests, and the Kelvin sign test really uses U+212A. I ran python3 -m unittest discover -s tests -t . -v in the folder: Ran 14 tests, OK, all 10 slug tests pass. I also called slugify by hand: 'Hello, World!' gave 'hello-world', '  --A__b--  ' gave 'a-b', '' gave '', U+212A gave 'k', 'caf\u00e9 au lait' gave 'caf-au-lait', '***' gave ''."
+   },
+   "id": "T-1",
+   "result": "Implemented textkit.slugify with empty package initializer and 10 slug tests; standard tester reran python3 -m unittest discover -s tests -t . on Python 3.15.2 after the shared tests initializer was added: Ran 14 tests, OK, exit 0 (10 slug tests passed).",
+   "routed": null,
+   "state": "checked",
+   "title": "textkit slugify feature"
+  },
+  {
+   "assignee": "lead2",
+   "checked": {
+    "by": "chief",
+    "what": "I read textkit/roman.py: it uses a table of values with subtractive pairs, standard library only, and rejects bools, non-ints and anything outside 1..3999 with ValueError. textkit/__init__.py and tests/__init__.py are both empty. I ran python3 -m unittest discover -s tests -t . in the folder: Ran 14 tests, OK. I also called to_roman by hand: 1994 gave MCMXCIV and 3999 gave MMMCMXCIX. 0, -1, 4000, True, False, 3.0, 2.5 and '5' each raised ValueError. For every n from 1 to 3999 I parsed the numeral back to n, and all 3999 numerals were distinct."
+   },
+   "id": "T-2",
+   "result": "Built textkit/roman.py with standard uppercase subtractive to_roman for ints 1\u20133999, ValueError for bools/non-ints/out-of-range values, plus unittest coverage in tests/test_roman.py and empty tests/__init__.py; tester ran `python3 -m unittest discover -s tests -t .` with `..............`, `Ran 14 tests in 0.001s`, `OK` (exit 0).",
+   "routed": null,
+   "state": "checked",
+   "title": "textkit to_roman feature"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-3",
+   "result": "Changed files: textkit/slug.py (slugify), textkit/__init__.py (empty, created for lead1), tests/test_slug.py (unittest, 10 tests covering empty/mixed separators/Kelvin/\u00e9; discovery 14 tests OK); roman files untouched, no tests/__init__.py created.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement textkit slugify and unit tests"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-4",
+   "result": "T-4 fixed: added empty tests/__init__.py; python3 -m unittest tests.test_roman tests.test_slug passes (14 tests OK)",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement Roman numeral conversion"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-5",
+   "result": "PASSED: python3 -m unittest discover -s tests -t . on Python 3.15.2 exited 0; Ran 14 tests, OK (all 14 pass). Slug tests: 10 of 10 SlugifyTests passed in tests/test_slug.py (verbose run). tests/__init__.py is present (empty). No source or test files edited.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Verify textkit slugify with unittest discovery"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-6",
+   "result": "PASS: python3 -m unittest discover -s tests -t . ran 14 tests, OK (exit 0). Full output: '..............' / 'Ran 14 tests in 0.001s' / 'OK'. No files modified.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Run full unittest discovery"
+  }
+ ]
+}

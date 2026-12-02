@@ -1,0 +1,47 @@
+     worker --tier standard). Tell that worker in its brief to ask you one question with cf4 ask
+     before it writes anything.
+     3. Give the run of the tests to a standard tester, by role and tier (--role tester --tier
+     standard): it runs `python3 -m unittest discover -s tests -t .` in this folder and reports the
+     command and its output. 
+     4. Use only this folder and the board: no other tool, connector or site.
+     Finish with the tester's output showing the roman tests pass.
+     Result: Built textkit/roman.py with standard uppercase subtractive to_roman for ints 1–3999,
+     ValueError for bools/non-ints/out-of-range values, plus unittest coverage in tests/test_roman.py
+     and empty tests/__init__.py; tester ran `python3 -m unittest discover -s tests -t .` with
+     `..............`, `Ran 14 tests in 0.001s`, `OK` (exit 0). 
+     Checked by chief: I read textkit/roman.py: it uses a table of values with subtractive pairs,
+     standard library only, and rejects bools, non-ints and anything outside 1..3999 with ValueError.
+     textkit/__init__.py and tests/__init__.py are both empty. I ran python3 -m unittest discover -s
+     tests -t . in the folder: Ran 14 tests, OK. I also called to_roman by hand: 1994 gave MCMXCIV
+     and 3999 gave MMMCMXCIX. 0, -1, 4000, True, False, 3.0, 2.5 and '5' each raised ValueError. For
+     every n from 1 to 3999 I parsed the numeral back to n, and all 3999 numerals were distinct.
+     
+
+⏺ cf-board - say (MCP)(to: "you", body: "Both features of textkit are finished, and I ran their tests
+  myself. Running python3 -m unittest discover -s tests -t . in this folder gives \"Ran 14 tests,
+  OK\": 10 slug tests and 4 roman tests. Feature 1 (lead1): textkit/slug.py has slugify, and
+  textkit/__init__.py is empty. Feature 2 (lead2): textkit/roman.py has to_roman for 1 to 3999; any
+  other number, bools and floats included, raises ValueError. I also checked each by hand: slugify on
+  sample inputs, and to_roman for every n from 1 to 3999, parsing each numeral back to n. Both use
+  only the standard library.")
+  ⎿  m-29 is sent to you.
+
+
+⏺ Both features of textkit are finished, and I ran their tests myself: python3 -m unittest discover 
+  -s tests -t . in this folder passes all 14 tests (10 for slugify, 4 for to_roman).
+
+  - Feature 1 (lead1, T-1): textkit/slug.py has slugify, and textkit/__init__.py is empty.
+  - Feature 2 (lead2, T-2): textkit/roman.py has to_roman, which works for 1 to 3999. I checked every
+    number in that range by turning each result back into a number, and it matched. 0, negative
+    numbers, 4000, True, False, 3.0 and '5' each raise ValueError.
+  
+  Both use only the standard library. Lead2 also added an empty tests/__init__.py. I marked both
+  features checked on the board and told you so there with cf4 say you (m-29).
+
+✻ Sautéed for 11s · done 10:48 PM
+                                                                                       71339 tokens
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+  cf4-claude-check Sonnet
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
