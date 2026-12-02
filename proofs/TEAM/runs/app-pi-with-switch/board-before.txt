@@ -1,0 +1,8 @@
+project (/private/tmp/cf4-app-run.KvNizd/project)
+Team
+  lead1  lead  pi (openai/gpt-5.6-luna)  idle (turn ended)
+  w1  standard worker  pi (openai/gpt-5.6-luna)  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  finished  w1  Fix hello.txt word

@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt word
+
+Update hello.txt so it contains exactly the single word "hi" with no exclamation mark or any other extra characters. Do not modify unrelated files. Report when done.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

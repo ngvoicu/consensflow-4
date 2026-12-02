@@ -53,7 +53,18 @@ The owner: "for chief and leads we should be able to change the model in the sam
 
 It is brought before anything else, and never waits for your approval.
 
-**Proof so far: contract tests through a real host.** They use the stand-in and a second stand-in harness:
+**In the built window on this Mac** (`scripts/app-run.sh pi`, built from `9dc4cde`; [record](runs/app-pi-with-switch/)): 14 of 14.
+- **Steps 1 to 13** passed as before.
+- **Step 14:**
+  - a Switch opened from Project settings, where lead1's harness cannot be changed;
+  - closed there the way Esc closes it, and only the Switch closed;
+  - then sent from lead1's card, to its model at another effort;
+  - the new conversation took the hand-over.
+- **`cf4 history`** told the earlier conversation, including the brief you typed into lead1's terminal, which the board never had, read from Pi's own record.
+
+That run first failed at step 14 on the script's own mistake: it compared a quoted answer from the door. A jsdom test also found the Esc fault first: React handed the Switch's close on to Project settings, which closed too. Fixed in `1b7b5c3`.
+
+**Also proven by contract tests through a real host.** They use the stand-in and a second stand-in harness:
 - a Lead there and back, with approval on;
 - `--now` with a cut turn;
 - a switch waiting across a host started again;
