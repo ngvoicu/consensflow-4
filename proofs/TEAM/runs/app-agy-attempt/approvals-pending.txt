@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt content to hi
+
+Update /private/tmp/cf4-app-run.J0cEfk/project/hello.txt so it holds exactly hi (remove the exclamation mark from hi!).
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

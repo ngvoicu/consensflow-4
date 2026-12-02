@@ -1,0 +1,16 @@
+PASS  1 team: one Lead (pi) and one standard worker from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at low (47 listed)"; no arguments
+PASS  2 approvals: Human approval required, from Project settings
+PASS  3 brief typed; lead1 asked you first: Which single word should hello.txt contain?
+PASS  4 question answered in the inbox
+PASS  5 assign: lead1's task to w1 waits for approval; w1 not started; given by role and tier: yes
+PASS  6 handoff approved in Review; w1 started
+PASS  7 T-1 finished by lead1 with hello.txt holding hi; its one result read in the inbox
+PASS  8 wrong file sent back from T-1's card; T-1 reopened
+PASS  9 pending work intact: app quit and host stopped with an approval waiting (host process 35796 ended); opened again, it still waits, shown in For you: ["One message waits for your approval: what one team member wrote to another."]
+PASS  10 correction finished by lead1 and checked by you from its card
+PASS  11 reopened with history intact (host process 59424 ended): 9 messages the same byte for byte; T-1 still checked
+PASS  12 lead1 remembers the word and the defect after the reopen: You chose “hi”; you sent back the exclamation mark defect (“hi!” instead of exactly “hi”). ─────────────────────────────
+PASS  13 no team member waited on its harness's question: each was started without asking
+PASS  14 Switch: closed alone inside Project settings; sent from lead1's card, openai/gpt-5.6-luna low to openai/gpt-5.6-luna off; the new conversation took the hand-over; cf4 history tells the earlier one
+NOTE  harness settings files: each kept its time
+VERDICT: passed

@@ -1,0 +1,8 @@
+project (C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.7BoC19\project)
+Team
+  lead1  lead  pi (openai/gpt-5.6-luna · low)  idle
+  w1  standard worker  pi (openai/gpt-5.6-luna · low)  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  finished  w1  Correct hello.txt

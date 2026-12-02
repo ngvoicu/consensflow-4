@@ -118,3 +118,66 @@ Also jsdom tests of the dialog and of Project settings.
 **Not yet.**
 - A live Switch involving Claude Code, Muse Code, Devin or agy.
 - Your own `/model`, kept at a reopen (TEAM-13).
+
+## Switch recovery, approvals, and your own /model (the owner's next step, 2026-12-02)
+
+The owner: "fix the two Switch recovery cases … Make handovers and history respect board approvals … finish preserving a terminal /model choice across reopen, run Switch once in the native Windows app, and move on to the remaining roles." Each fix has a regression test that failed before it.
+
+**After a restart, the incoming Lead is told which turn was cut, and which brief still needs it** (`ee0c2c4`).
+- Each member's turn is kept in the store as its terminal reports it: when it began, and the message it read in it. It is not cleared when the host itself ends.
+- A host started again does any Switch that was waiting. The hand-over says:
+  - which turn was cut: "(the turn that began 2026-12-02 11:15 UTC) when ConsensFlow's host ended";
+  - which brief still needs attention: "m-1 from the person, "Think about it."";
+  - that this brief is brought again after the hand-over.
+- This holds after a crash and after `cf4 host stop`, and with `--now` too.
+
+**Switched twice while paused: only the last hand-over is brought.**
+- The earlier one is marked as replaced, never brought, and kept on the board.
+- History shows it as "(a later Switch replaced this hand-over before it was read: never brought)".
+
+**Approvals are kept to.**
+- A question waiting for your approval appears in the hand-over without its words: "@w1 asked something on T-2 that waits for the person's approval".
+- A task the coordinator gave that still waits for your approval, or that you declined, is shown as such.
+- History hides the words of anything written to the coordinator that waits for your approval or was declined.
+- The hand-over itself comes from the board, not from a team member, so it is not held for approval.
+
+**Your own /model, kept at a reopen** (`f495cdb`, `fb174dc`).
+- ConsensFlow 3's last-used readers for Claude Code, Codex, Pi and Muse Code were ported by a subagent, from ConsensFlow 3's fixtures.
+- Each conversation keeps what its last terminal was started on, and when. At a reopen, a model the harness's record shows since then, other than that one, is yours. It becomes the member's model and effort, is passed to the launch, and the member's line says so.
+- **Not kept:**
+  - a model the harness moved to by itself;
+  - an entry from before the last launch;
+  - anything, where the board's own model was changed since (the later act stands).
+- **Proof:** contract tests on the stand-in's own record.
+- **Not run live:** a harness's `/model` may save itself into your settings files.
+
+**Windows, the native app, with Switch** ([record](../CF4-W6/runs/app-pi-windows-switch-passed/)): 14 of 14.
+- Step 14: a Switch was opened from Project settings and closed there alone, then sent from lead1's card (`openai/gpt-5.6-luna` from `low` to `off`).
+- The new conversation took the hand-over.
+- `cf4 history` read Pi's own record on Windows, including the brief typed into the terminal.
+- Each of the three windows started its own host from the `cf-host.exe` beside it.
+- The settings files there kept their times.
+- The desktop agent was started by the one-run task, which was then deleted. Nothing is left running there.
+
+**agy, one attempt** ([record](runs/app-agy-attempt/)):
+- **No sign-in was needed.** Its list read signed in, and steps 1 to 9 passed, including the restart with an approval waiting.
+- **It stopped in the correction phase** with "no Review in For you". The runner pressed Review the moment the board's count changed, before the window showed it. The runner now waits up to 10 s, and keeps what the window showed when the button is not there.
+- **Not run again:** one attempt was allowed. agy stays pending.
+
+## The remaining roles (phase 4)
+
+**Four roles with tiers** (`20c8521`): frontend designer, architect, researcher, integrator.
+- ConsensFlow 3's ids, in the team's order, each with all four tiers.
+- Each has its own text in ConsensFlow 4's voice. The integrator brings accepted work together in the project's folder and runs its checks; no text names git.
+- A Chief's and a Lead's text names only the roles its team holds, with when to ask for each (ConsensFlow 3's lines).
+
+**The image designer** (`58d881e`).
+- Codex only, with no model, effort or tier; one per project.
+- Its task goes to it with `--role designer` alone.
+- The board adds a line for each image file its result names, for example "· images/logo.png: a PNG image, 512 × 256, 24 bytes".
+- The window leaves nothing to pick for it but its name.
+
+**Critical** (`9ca1899`).
+- A task goes there only when asked there.
+- A tier nobody holds goes to the nearest one held below Critical.
+- Until phase 6, a role held only at Critical is refused a task asked at another tier, with what to do.
