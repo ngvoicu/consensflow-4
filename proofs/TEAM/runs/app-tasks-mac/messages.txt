@@ -17,12 +17,12 @@ Which animal?
 m-5 · answer from you to w1 · T-1
 green
 ---
-m-6 · answer from you to w1 · T-2
-fox
----
-m-7 · result from w1 to you · T-1
+m-6 · result from w1 to you · T-1
 T-1 is done: green 537
 ---
+m-7 · answer from you to w1 · T-2
+fox
+---
 m-8 · result from w1 to you · T-2
-T-2 is done: fox 517
+T-2 is done: fox 527
 ---

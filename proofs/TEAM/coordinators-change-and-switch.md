@@ -242,15 +242,21 @@ Built by a subagent in a worktree to the design in the spec (`363bc0d`, `29af77b
 
 **The store:** layout 27 is frozen as main made it, and layout 28 drops the one-open-task rule. The owner found the bug in the first version, which amended 27 instead (a board already at 27 skipped the change). The regression test is `a_store_of_layout_27_brought_up_takes_a_workers_second_open_task_beside_the_first`, seen to fail first. Live: a board made by today's layout-27 build gave its worker a second task under 28, each in its own terminal ([record](runs/layout-27-second-task/)).
 
-**The scenario** (`SCENARIO=tasks ROLE=researcher scripts/app-run.sh pi`, `scripts/app-run-tasks.sh`).
-- **Two tasks at once.** A Lead and one standard **researcher** (a new role) were made in New project. Two tasks were given to the researcher at once from New task, one by role and tier and one by name. Each started in a terminal of its own, opened from its card.
+**The scenario** (`SCENARIO=tasks ROLE=researcher scripts/app-run.sh pi`, `scripts/app-run-tasks.sh`), as the owner asked for the rerun: "leave task B waiting while you accept A, then answer B and verify it finishes in its own terminal".
+- **Two tasks at once.** A Lead and one standard **researcher** (a new role) were made in New project. Two tasks were given to the researcher at once from New task: A by role and tier, B by name. Each started in a terminal of its own, opened from its card.
 - **A number in each conversation.** Each task's brief has the researcher pick a number in its own terminal only, then ask you a question.
-- **The restart.** The app quit and the host stopped with both tasks waiting on their questions. Opened again and resumed, both terminals came back with both tasks still waiting, and the messages read the same byte for byte.
-- **Each task's own conversation.** Each question was answered in the inbox. Each task finished with its answer and its own number, which was on its own screen before the restart, so each came back on its own conversation. Each was accepted from its card on its own: accepting T-1 ended only T-1's terminal.
+- **The restart.** The app quit and the host stopped with both tasks waiting on their questions. Opened again and resumed, both terminals came back, both tasks still waiting, and the messages read the same byte for byte.
+- **A first, while B waits.** Only A's question was answered. A finished with its answer and its own number, which was on its own screen before the restart, so it came back on its own conversation. A was accepted from its card while B still waited for its answer: only A's terminal ended, and B's went on, the same pane.
+- **Then B.** B's question was answered after that. B finished with its answer and its own number in the same terminal (pane id unchanged, and its own screen shows the finish), and was accepted.
 
 | | Results | Record |
 |---|---|---|
-| Mac | T-1 "green 537", T-2 "fox 517"; settings files kept their times | [run](runs/app-tasks-mac/) |
-| Windows | T-1 "green 527", T-2 "fox 547"; each window started its own host from the `cf-host.exe` beside it; settings files kept their times; the one-run task was deleted after | [run](../CF4-W6/runs/app-tasks-windows/) |
+| Mac | A "green 537", B "fox 527"; settings files kept their times | [run](runs/app-tasks-mac/) |
+| Windows | A "green 537", B "fox 417"; each window started its own host from the `cf-host.exe` beside it; settings files kept their times; the one-run task was deleted after | [run](../CF4-W6/runs/app-tasks-windows/) |
 
-**First attempts:** the first Mac run stopped at T5 on the script's own fault: with two messages For you says "Read them". The first Windows run ended silently during its build, alongside the Mac run, and passed alone.
+**A product gap found and fixed** (`7374c5c`). The first rerun on each platform passed A's accept with B waiting (T6), then could not answer B. Opening the inbox had marked both questions read, and the window then showed B's nowhere. Now a question to you stays unread until you answer it: For you still counts it, and the inbox shows it again, with its answer box. A test came first; it failed on the old inbox.
+
+**Earlier attempts** (records kept beside these):
+- The first Mac run stopped at T5 on the script's own fault: with two messages, For you says "Read them".
+- A Windows run ended silently during its build, run beside a Mac run, and passed alone.
+- The attempts before the fix: [app-tasks-mac-1](runs/app-tasks-mac-1/), [app-tasks-b-waits-*](runs/), [app-tasks-mac-attempt-4](runs/app-tasks-mac-attempt-4/) (its check counted A's result beside B's question).

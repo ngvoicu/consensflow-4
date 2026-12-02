@@ -1,6 +1,9 @@
+ Pi can explain its own features and look up its docs. Ask it    
+ how to use or extend Pi.                                        
+
 
 [Context]                                                        
-  /tmp/cf4-app-run.iahItb/home/launches/project/w1.T-2/role.md   
+  /tmp/cf4-app-run.I1mVgW/home/launches/project/w1.T-2/role.md   
 
 [Skills]                                                         
   impeccable, kluris-btb-sme, kluris-consensflow-sme,            
@@ -26,19 +29,15 @@ kluris-trade-copilot-sme, kluris-zeespirevpn-sme
  ... (8 more lines, ctrl+o to expand)                            
                                                                  
 
- Selecting number 517 for response                               
+ Selecting task number 527                                       
 
- 517                                                             
+ 527                                                             
 
                                                                  
  cf-board/ask question="Which animal?"                           
                                                                  
  m-4 is sent to you.                                             
                                                                  
-
- TPS 14.6 tok/s. out 128, in 5,426, cache r/w 9,728/0, total     
- 15,282, 8.8s                                                    
 ── ⠧ Working ────────────────────────────────────────────────────
-─────────────────────────────────────────────────────────────────
-switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-fable-5, claude-fable-5-1, claude-fable-5-2, claude-haiku-5-5, claude-opus-4-5-20251101 and 8 more: Pi's own beha↑5.4k ↓128 R9.7k CH96.2% $0.001 (sub) 0.6%/922k (auto)  gpt-5.6-l
-cache lifetime unknown · sent default · sub or api, price unkn...
+── ⠼ Working ────────────────────────────────────────────────────
+switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-fable-5, claude-fable-5-1, claude-fable-5-2, claude-haiku-5-5, claude-opus-4-5-20251101 and 8 more: Pi's own beha↑5.2k ↓104 R4.7k CH93.2% $0.001 (sub) 0.6%/922k (auto)  gpt-5.6-l

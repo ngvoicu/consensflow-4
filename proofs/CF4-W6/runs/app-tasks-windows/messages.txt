@@ -11,21 +11,18 @@ Pick a whole number from 100 to 999 now, and write it in your reply in this term
 m-3 · question from w1 to you · T-1
 Which colour?
 ---
-m-4 · nudge from board to w1 · T-2
-Your turn ended and T-2 is not finished. Reading it was not the work: do it now, in this folder. When the work is done, run: cf4 task finish "<the result in one line>". If you are blocked, run: cf4 ask "<your question>".
----
-m-5 · question from w1 to you · T-2
+m-4 · question from w1 to you · T-2
 Which animal?
 ---
-m-6 · answer from you to w1 · T-1
+m-5 · answer from you to w1 · T-1
 green
+---
+m-6 · result from w1 to you · T-1
+T-1 is done: green 537
 ---
 m-7 · answer from you to w1 · T-2
 fox
 ---
-m-8 · result from w1 to you · T-1
-T-1 is done: green 527
----
-m-9 · result from w1 to you · T-2
-T-2 is done: fox 547
+m-8 · result from w1 to you · T-2
+T-2 is done: fox 417
 ---
