@@ -163,7 +163,7 @@ describe("what waits for the person", () => {
     const asks: MemberView = { ...member("chief", "chief"), running: true, paneId: "p", status: { state: "blocked", kind: "permission", msg: "approve" } };
     const view = { ...board([asks, member("w1", "worker")], []), unreadForYou: 2 };
     const waits = waitingForYou(view);
-    expect(waits.inTerminal.map((one) => one.name)).toEqual(["chief"]);
+    expect(waits.inTerminal.map((one) => one.member.name)).toEqual(["chief"]);
     expect(waits.count).toBe(3);
   });
 

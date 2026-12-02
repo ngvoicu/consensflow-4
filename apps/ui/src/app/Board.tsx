@@ -8,14 +8,15 @@ import { useStopStart } from "./hooks";
 import { type Cells, type ChiefLane, cellOf, groupMarks, holdsTask, type Lane, lanesOf, waitingForYou } from "./lanes";
 import { keep, kept } from "./layout";
 import { Icon, ICONS, IconButton, Lamp, Problem } from "./parts";
-import { COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, unsaid } from "./words";
+import { asTerminal, COLUMNS, inHand, runsNow, memberLine, memberNow, stateWords, taskTerminals, terminalTitle, unsaid } from "./words";
 import { roleWords } from "./projectForms";
 
 /** What the board lets the person do from it. */
 export interface BoardActions {
   /** The terminals shown in the dock now, by their members' names. */
   shown: string[];
-  onShowTerminal: (member: string) => void;
+  /** Brings a member's terminal into view: its task's, when a task is named. */
+  onShowTerminal: (member: string, task?: string | null) => void;
   onHideTerminal: (member: string) => void;
   onOpenTask: (task: TaskView) => void;
   onOpenStack: (title: string, tasks: TaskView[]) => void;
@@ -84,17 +85,17 @@ export function ForYou({ board, actions }: { board: BoardView; actions: Pick<Boa
       </div>
       {waits.count > 0 ? (
         <ul className="strips">
-          {waits.inTerminal.map((member) => (
-            <li key={member.name} className="strip" data-kind="terminal">
+          {waits.inTerminal.map(({ member, task }) => (
+            <li key={`${member.name} ${task ?? ""}`} className="strip" data-kind="terminal">
               <div className="strip-line">
-                <span className="strip-number">{member.role === "chief" ? "Chief" : (board.tasks.find((task) => task.assignee === member.name && inHand(task))?.id ?? "Team member")}</span>
+                <span className="strip-number">{member.role === "chief" ? "Chief" : (task ?? board.tasks.find((one) => one.assignee === member.name && inHand(one))?.id ?? "Team member")}</span>
                 <span className="strip-title">
-                  {member.role === "chief" ? "The Chief of Staff" : `@${member.name}`} waits for you in its terminal{member.status?.msg ? `: ${member.status.msg}` : "."}
+                  {member.role === "chief" ? "The Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`} waits for you in its terminal{member.status?.msg ? `: ${member.status.msg}` : "."}
                 </span>
                 <span className="strip-route">answer it there</span>
               </div>
               <div className="strip-actions">
-                <button type="button" className="quiet-button" onClick={() => actions.onShowTerminal(member.name)}>
+                <button type="button" className="quiet-button" onClick={() => actions.onShowTerminal(member.name, task)}>
                   Show terminal
                 </button>
               </div>
@@ -232,6 +233,7 @@ function WorkerRow({ bridge, board, lane, actions }: { bridge: Bridge; board: Bo
         </span>
         <MemberHeld member={member} />
         <MemberNote member={member} />
+        <MemberTerminals member={member} onShow={(task) => actions.onShowTerminal(member.name, task)} />
         {unsaid(problem, member) ? <span className="row-refused">{unsaid(problem, member)}</span> : null}
         <div className="row-tools">
           {isShown ? (
@@ -260,6 +262,37 @@ export function MemberHeld({ member }: { member: MemberView }) {
     return null;
   }
   return <span className="row-held">{member.running ? `Held: ${member.held}` : member.held}</span>;
+}
+
+/**
+ * The terminals of a member that takes tasks, one for each task it holds, each with what it is
+ * doing and what holds it: shown in the dock by a press. Nothing for one with a terminal or none
+ * alone, which its row says already.
+ */
+export function MemberTerminals({ member, onShow }: { member: MemberView; onShow: (task: string) => void }) {
+  const terminals = taskTerminals(member);
+  if (terminals.length < 2) {
+    return null;
+  }
+  return (
+    <ul className="row-terminals" aria-label={`@${member.name}'s terminals`}>
+      {terminals.map((terminal) => {
+        const task = terminal.task ?? "";
+        const shown = asTerminal(member, terminal);
+        const now = memberNow(shown);
+        return (
+          <li key={task}>
+            <button type="button" className="row-terminal" title={`Show ${task}'s terminal`} onClick={() => onShow(task)}>
+              <Lamp state={now.lamp} />
+              <span className="row-terminal-task">{task}</span>
+              <span className="row-terminal-now">{now.text}</span>
+            </button>
+            {terminal.held ? <span className="row-held">{terminal.running ? `Held: ${terminal.held}` : terminal.held}</span> : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 /**
@@ -296,6 +329,11 @@ function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; h
                 {cell.tasks.map((task) => (
                   <li key={task.id}>
                     <TaskCard task={task} holder={holder} onOpen={() => actions.onOpenTask(task)} />
+                    {holder && hasTerminal(holder, task) ? (
+                      <span className="card-terminal">
+                        <IconButton paths={ICONS.show} tip="Show terminal" label={`Show ${task.id}'s terminal`} onClick={() => actions.onShowTerminal(holder.name, task.id)} />
+                      </span>
+                    ) : null}
                   </li>
                 ))}
               </ul>
@@ -305,6 +343,11 @@ function CellsOf({ cells, who, holder, actions }: { cells: Cells; who: string; h
       })}
     </>
   );
+}
+
+/** Whether a task has a terminal of its own: one of its holder's, a member that takes tasks. */
+export function hasTerminal(holder: MemberView, task: TaskView): boolean {
+  return taskTerminals(holder).some((terminal) => terminal.task === task.id);
 }
 
 /**

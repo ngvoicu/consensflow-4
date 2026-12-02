@@ -4,7 +4,7 @@ import type { TaskView } from "../bindings/TaskView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Problem } from "./parts";
-import { acceptedAs, harnessName, stateWords } from "./words";
+import { acceptedAs, harnessName, stateWords, taskTerminals } from "./words";
 
 /**
  * One task: what was asked, what came back, and what the person may do.
@@ -14,12 +14,15 @@ export function TaskDrawer({
   bridge,
   board,
   task,
+  onShowTerminal,
   onClose,
   onChanged,
 }: {
   bridge: Bridge;
   board: BoardView;
   task: TaskView;
+  /** Brings this task's terminal into view in the dock. */
+  onShowTerminal?: (member: string, task: string) => void;
   onClose: () => void;
   onChanged: () => void;
 }) {
@@ -89,6 +92,16 @@ export function TaskDrawer({
         <p className="drawer-meta">
           {stands} · {holder ? `held by @${holder.name} (${harnessName(holder.harness)})` : task.assignee ? `held by @${task.assignee}` : "held by nobody yet"}
         </p>
+        {holder && onShowTerminal && taskTerminals(holder).some((terminal) => terminal.task === task.id) ? (
+          <div className="drawer-actions">
+            <button type="button" className="quiet-button" onClick={() => onShowTerminal(holder.name, task.id)}>
+              Show terminal
+            </button>
+            <span className="drawer-hint">
+              {task.id}'s own terminal, where @{holder.name} works on it.
+            </span>
+          </div>
+        ) : null}
 
         {task.state === "backlog" && !task.assignee ? (
           <div className="drawer-actions">
