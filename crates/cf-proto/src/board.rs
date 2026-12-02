@@ -41,11 +41,14 @@ pub enum MemberRole {
     /// Brings accepted work together in the project's folder and runs its checks; changes no
     /// behaviour. No git: ConsensFlow does none, and tells no agent to.
     Integrator,
+    /// The image designer: draws exactly the image a drawing order asks, with Codex's image
+    /// tool. On Codex only, with no model, effort or tier; one a project.
+    Designer,
 }
 
 impl MemberRole {
     /// The roles that take tasks from a coordinator, in the team's order (ConsensFlow 3's).
-    pub const TAKING: [MemberRole; 8] = [
+    pub const TAKING: [MemberRole; 9] = [
         Self::Worker,
         Self::Frontend,
         Self::Architect,
@@ -54,6 +57,7 @@ impl MemberRole {
         Self::Reviewer,
         Self::Tester,
         Self::Integrator,
+        Self::Designer,
     ];
 
     /// Whether it coordinates: the Chief and a lead give tasks out, own them and decide on
@@ -82,13 +86,20 @@ impl MemberRole {
             Self::Reviewer => "reviewer",
             Self::Tester => "tester",
             Self::Integrator => "integrator",
+            Self::Designer => "designer",
         }
+    }
+
+    /// Whether it has a work tier: every role that takes tasks but the image designer.
+    pub fn has_tier(self) -> bool {
+        self.takes_tasks() && self != Self::Designer
     }
 
     /// The role as it is said: "frontend designer" for `frontend`, else its word.
     pub fn name(self) -> &'static str {
         match self {
             Self::Frontend => "frontend designer",
+            Self::Designer => "image designer",
             other => other.word(),
         }
     }

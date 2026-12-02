@@ -8,7 +8,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Dialog } from "./parts";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, pickWaits, readWords, revalidated, useModels } from "./models";
-import { DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, roleWords, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
+import { DESCRIPTION_MOST, DESIGNER_HARNESS, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, roleWords, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
 import type { Tier } from "../bindings/Tier";
 import { harnessName } from "./words";
 
@@ -185,6 +185,7 @@ export function MemberFields({
   about,
   fresh = true,
   harnessLocked = false,
+  designer = false,
 }: {
   draft: MemberDraft;
   harnesses: HarnessView[] | null;
@@ -195,7 +196,15 @@ export function MemberFields({
   fresh?: boolean;
   /** A Chief or a lead being changed: another harness is a Switch, not a change. */
   harnessLocked?: boolean;
+  /** The image designer: on Codex, with no model or effort to pick. */
+  designer?: boolean;
 }) {
+  // The image designer runs on Codex with Codex's own image model: nothing to pick.
+  useEffect(() => {
+    if (designer && (draft.harness !== DESIGNER_HARNESS || draft.model !== "" || draft.effort !== "")) {
+      onChange({ ...draft, harness: DESIGNER_HARNESS, model: "", effort: "", read: null, args: [] });
+    }
+  }, [designer]); // eslint-disable-line react-hooks/exhaustive-deps
   // What a member already on the board runs on, as the form was opened on it: kept as it is
   // until another is picked, its harness's own model too.
   const [own] = useState<Own>(fresh ? null : { harness: draft.harness, model: draft.model, effort: draft.effort, read: null });
@@ -233,6 +242,9 @@ export function MemberFields({
   const unlisted = draft.model !== "" && !chosen;
   const itsOwn = own !== null && own.harness === draft.harness && own.model === draft.model;
   const said = draft.harness === "" ? null : readWords(draft.harness, read);
+  if (designer) {
+    return <p className="dialog-note">Runs on {harnessName(DESIGNER_HARNESS)}, which draws with its own image model: no model, effort or tier to pick.</p>;
+  }
   return (
     <>
       <label>
@@ -446,17 +458,19 @@ export function RoleAndTier({ draft, onChange, about, tierOnly = false }: { draf
           </select>
         </label>
       )}
-      <label>
-        Tier
-        <select aria-label={`Tier of ${about}`} value={draft.tier} onChange={(event) => onChange({ ...draft, tier: event.target.value as Tier | "" })} required>
-          {draft.tier === "" ? <option value="">choose one</option> : null}
-          {TIERS.map((tier) => (
-            <option key={tier} value={tier}>
-              {tier}
-            </option>
-          ))}
-        </select>
-      </label>
+      {draft.role === "designer" ? null : (
+        <label>
+          Tier
+          <select aria-label={`Tier of ${about}`} value={draft.tier} onChange={(event) => onChange({ ...draft, tier: event.target.value as Tier | "" })} required>
+            {draft.tier === "" ? <option value="">choose one</option> : null}
+            {TIERS.map((tier) => (
+              <option key={tier} value={tier}>
+                {tier}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
     </>
   );
 }
@@ -515,7 +529,7 @@ export function NewProjectDialog({
     [
       ...(hasChief ? [{ about: "the Chief", draft: chief }] : []),
       ...leads.map((draft, at) => ({ about: `lead ${at + 1}`, draft })),
-      ...workers.map((draft, at) => ({ about: `worker ${at + 1}`, draft })),
+      ...workers.flatMap((draft, at) => (draft.role === "designer" ? [] : [{ about: `worker ${at + 1}`, draft }])),
     ]
       .map(({ about, draft }) => {
         const why = pickWaits(draft, models.reads[draft.harness], null);
@@ -641,7 +655,14 @@ export function NewProjectDialog({
                 <input aria-label={`Name of worker ${at + 1}`} value={worker.name} onChange={(event) => setWorkers((was) => was.map((one, i) => (i === at ? { ...one, name: event.target.value } : one)))} required autoComplete="off" spellCheck={false} />
               </label>
               <RoleAndTier draft={worker} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
-              <MemberFields draft={worker} harnesses={harnesses} models={models} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
+              <MemberFields
+                draft={worker}
+                harnesses={harnesses}
+                models={models}
+                onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))}
+                about={`worker ${at + 1}`}
+                designer={worker.role === "designer"}
+              />
               <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((_, i) => i !== at))}>
                 Take out
               </button>
@@ -707,7 +728,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     const member = board.members.find((one) => one.name === name);
     return member ? { harness: member.harness, model: member.modelName ?? member.model ?? "", effort: member.effort ?? "", read: null } : null;
   };
-  const waits = open ? pickWaits(open.draft, models.reads[open.draft.harness], ownOf(open.member)) : null;
+  const waits = open && !(takesTasks(open.role) && open.draft.role === "designer") ? pickWaits(open.draft, models.reads[open.draft.harness], ownOf(open.member)) : null;
   // The Chief or a lead whose Switch is being asked for.
   const [switching, setSwitching] = useState<string | null>(null);
   const switchingMember = board.members.find((member) => member.name === switching);
@@ -818,6 +839,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 about={open.member ?? "the new team member"}
                 fresh={open.member === null}
                 harnessLocked={open.member !== null && !takesTasks(open.role)}
+                designer={takesTasks(open.role) && open.draft.role === "designer"}
                 key={open.member ?? "new"}
               />
               {open.member !== null && !takesTasks(open.role) ? (

@@ -68,8 +68,9 @@ You only, from a terminal of your own
                [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, worker (the default), frontend,
                                       architect, researcher, advisor, reviewer, tester,
-                                      integrator; each but the Chief and a lead has a tier
-                                      (standard unless named)
+                                      integrator, designer (the image designer: on Codex, with
+                                      no model, effort or tier; one a project); each other but
+                                      the Chief and a lead has a tier (standard unless named)
   cf4 team tier <name> <tier>         a member's work tier, from now
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]

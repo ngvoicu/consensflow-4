@@ -274,3 +274,20 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
   });
 });
 
+
+describe("the image designer in the New project form", () => {
+  it("runs on Codex with nothing to pick, has no tier, and does not wait for a model list", async () => {
+    const pi = host([[luna]], { held: true });
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "directory"), "/work/p");
+    set(field(at, "Harness for the Chief"), "pi");
+    await pi.answer();
+    await act(async () => button(at, "Add a worker").click());
+    set(field(at, "Role of worker 1"), "designer");
+    expect(at.querySelector("select[aria-label='Tier of worker 1']")).toBeNull();
+    expect(at.querySelector("select[aria-label='Model for worker 1']")).toBeNull();
+    expect(at.textContent).toContain("Runs on Codex, which draws with its own image model: no model, effort or tier to pick.");
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief" }, { name: "w1", role: "designer", harness: "codex", model: null, effort: null, tier: null }] }]);
+  });
+});

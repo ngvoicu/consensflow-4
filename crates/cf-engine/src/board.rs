@@ -135,6 +135,18 @@ fn member_name_is_plain(name: &str) -> bool {
         && name != BOARD
 }
 
+/// What an image designer runs on: Codex, whose image tool draws, on its own default model;
+/// it is given no model or effort (ConsensFlow 3's).
+pub fn image_designer_runs(harness: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), BoardError> {
+    if harness != "codex" {
+        return refused(format!("an image designer runs on Codex, whose image tool draws: not on {harness}"));
+    }
+    if model.is_some() || effort.is_some() {
+        return refused("an image designer is given no model or effort: Codex draws with its own image model");
+    }
+    Ok(())
+}
+
 /// A task's state as a hand-over says it.
 fn state_word(state: TaskState) -> &'static str {
     match state {
@@ -752,8 +764,8 @@ impl Board {
             .ledger
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-        if !member.role.takes_tasks() {
-            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({})", member.role.word(), MemberRole::taking_words()));
+        if !member.role.has_tier() {
+            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's", member.role.name(), MemberRole::taking_words()));
         }
         self.ledger.atomic(|| {
             // The last of its tier, moved away while a task waits in that tier's line, would
@@ -843,10 +855,16 @@ impl Board {
     ) -> Result<Member, BoardError> {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
-        if role.coordinates() && tier.is_some() {
-            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({})", role.word(), MemberRole::taking_words()));
+        if !role.has_tier() && tier.is_some() {
+            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's", role.name(), MemberRole::taking_words()));
         }
-        let tier = role.takes_tasks().then(|| tier.unwrap_or_default());
+        if role == MemberRole::Designer {
+            image_designer_runs(harness, model, effort)?;
+            if let Some(there) = self.ledger.members(project.id)?.into_iter().find(|member| member.role == MemberRole::Designer) {
+                return refused(format!("a project has one image designer: @{}", there.name));
+            }
+        }
+        let tier = role.has_tier().then(|| tier.unwrap_or_default());
         if !member_name_is_plain(name) {
             return refused(format!(
                 "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or \
@@ -1452,6 +1470,9 @@ impl Board {
         asked: Tier,
     ) -> Result<Task, BoardError> {
         self.lead(caller, project, "give out a task")?;
+        if role == MemberRole::Designer {
+            return refused("an image designer's task has no tier: give it with --role designer alone");
+        }
         if !role.takes_tasks() {
             return refused(format!(
                 "a task is given by role and tier to a member that takes tasks ({}); a {} is given its work by name",

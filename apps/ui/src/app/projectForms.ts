@@ -7,7 +7,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Tier } from "../bindings/Tier";
 
 /** The roles that take tasks from the Chief or a lead, as they are listed. */
-export type TakingRole = "worker" | "frontend" | "architect" | "researcher" | "advisor" | "reviewer" | "tester" | "integrator";
+export type TakingRole = "worker" | "frontend" | "architect" | "researcher" | "advisor" | "reviewer" | "tester" | "integrator" | "designer";
 export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string }> = [
   { role: "worker", name: "worker", does: "changes the project's files" },
   { role: "frontend", name: "frontend designer", does: "decides and builds how screens look, feel and move" },
@@ -17,7 +17,11 @@ export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string 
   { role: "reviewer", name: "reviewer", does: "reviews work and reports what it found" },
   { role: "tester", name: "tester", does: "runs and tests" },
   { role: "integrator", name: "integrator", does: "brings accepted work together, and runs the checks" },
+  { role: "designer", name: "image designer", does: "draws images with Codex's image tool (no tier; one a project)" },
 ];
+
+/** The image designer: on Codex, which draws with its own image model; no model, effort or tier. */
+export const DESIGNER_HARNESS = "codex";
 
 /** A role as it is said: "frontend designer" for frontend, else its word. */
 export function roleName(role: MemberRole): string {
@@ -89,16 +93,17 @@ export function draftOf(member: MemberView): MemberDraft {
 /** A member as it is asked for: the Chief, a lead, or one that takes tasks (of its draft's role and tier). */
 export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): MemberSpec {
   const role: MemberRole = kind === "taking" ? draft.role : kind;
+  const designer = role === "designer";
   return {
     name: draft.name.trim(),
     role,
-    harness: draft.harness,
-    model: draft.model === "" ? null : draft.model,
-    effort: draft.model === "" || draft.effort === "" ? null : draft.effort,
-    read: draft.read,
+    harness: designer ? DESIGNER_HARNESS : draft.harness,
+    model: designer || draft.model === "" ? null : draft.model,
+    effort: designer || draft.model === "" || draft.effort === "" ? null : draft.effort,
+    read: designer ? null : draft.read,
     args: draft.args,
     ownHands: !takesTasks(role) && draft.ownHands,
-    tier: kind === "taking" && draft.tier !== "" ? draft.tier : null,
+    tier: kind === "taking" && !designer && draft.tier !== "" ? draft.tier : null,
   };
 }
 

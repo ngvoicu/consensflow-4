@@ -421,41 +421,46 @@ impl Harness for Scripted {
     }
 }
 
-/// The stand-in as a second harness, "other": what a Switch moves a Chief or a lead to.
-struct Other(Scripted);
+/// The stand-in as another harness, by another name: "other", what a Switch moves a Chief or a
+/// lead to; "codex", where the image designer runs.
+struct Other(&'static str, Scripted);
 
 impl Harness for Other {
     fn id(&self) -> &'static str {
-        "other"
+        self.0
     }
 
     fn program(&self) -> &'static str {
-        self.0.program()
+        self.1.program()
     }
 
     fn model_read(&self, place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
-        self.0.model_read(place)
+        self.1.model_read(place)
     }
 
     fn flags(&self) -> &'static [Flag] {
-        self.0.flags()
+        self.1.flags()
     }
 
     fn pick_flags(&self) -> cf_harness::pick::PickFlags {
-        self.0.pick_flags()
+        self.1.pick_flags()
     }
 
     fn record_at(&self, place: &cf_harness::record::RecordPlace<'_>, name: &str) -> Result<cf_harness::record::RecordAt, String> {
-        self.0.record_at(place, name)
+        self.1.record_at(place, name)
     }
 
     fn record_entries(&self, text: &str) -> Vec<cf_harness::record::Entry> {
-        self.0.record_entries(text)
+        self.1.record_entries(text)
+    }
+
+    fn record_last_used(&self, text: &str) -> Option<cf_harness::record::LastUsed> {
+        self.1.record_last_used(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
-        let mut spec = self.0.launch(member);
-        spec.env.push(("STANDIN_HARNESS".to_owned(), "other".to_owned()));
+        let mut spec = self.1.launch(member);
+        spec.env.push(("STANDIN_HARNESS".to_owned(), self.0.to_owned()));
         spec
     }
 }
@@ -523,7 +528,7 @@ fn the_host_as_a_process_of_its_own() {
     // The stand-in comes with its second, another harness to switch a Chief or a lead to.
     let harnesses: Vec<Arc<dyn Harness>> = match words.strip_prefix("real ") {
         Some(_) => vec![harness],
-        None => vec![harness, Arc::new(Other(Scripted::from_words(&words)))],
+        None => vec![harness, Arc::new(Other("other", Scripted::from_words(&words))), Arc::new(Other("codex", Scripted::from_words(&words)))],
     };
     let mut config = board_config(&root, harnesses, members_env);
     // A test can have a host that only lists what a killed host's terminals left.
@@ -544,8 +549,9 @@ fn the_host_as_a_process_of_its_own() {
 
 impl Host {
     fn start(root: &Path, harness: Scripted) -> Self {
-        let other = Other(Scripted::from_words(&harness.words()));
-        Self::start_all(root, vec![Arc::new(harness), Arc::new(other)], scene_env(root))
+        let other = Other("other", Scripted::from_words(&harness.words()));
+        let codex = Other("codex", Scripted::from_words(&harness.words()));
+        Self::start_all(root, vec![Arc::new(harness), Arc::new(other), Arc::new(codex)], scene_env(root))
     }
 
     /// A host that is a process of its own, as the app's is. It is this test program
@@ -1681,13 +1687,14 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
 #[test]
 fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
     let scene = Scene::new(Door::TypedLine);
-    assert_eq!(scene.cf4(&["harnesses"]), "other  installed\nscripted  installed\n");
+    assert_eq!(scene.cf4(&["harnesses"]), "codex  installed\nother  installed\nscripted  installed\n");
     let listed = asked(&scene, cf_proto::BoardCall::Harnesses);
     let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
     assert_eq!(
         *reply,
         BoardReply::Harnesses {
             harnesses: vec![
+                cf_proto::board::HarnessView { id: "codex".to_owned(), installed: true },
                 cf_proto::board::HarnessView { id: "other".to_owned(), installed: true },
                 cf_proto::board::HarnessView { id: "scripted".to_owned(), installed: true },
             ]
@@ -7734,7 +7741,36 @@ fn work_is_given_by_each_of_consensflow_3s_roles_and_tiers() {
         wait(20, &format!("{name} to read its task"), || scene.out(&format!("{name}.txt")).contains(title));
     }
     let refused = scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "painter"]);
-    assert!(refused.contains("worker, frontend, architect, researcher, advisor, reviewer, tester or integrator"), "{refused}");
+    assert!(refused.contains("worker, frontend, architect, researcher, advisor, reviewer, tester, integrator or designer"), "{refused}");
+}
+
+#[test]
+fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_result_says_each_image() {
+    let scene = Scene::new(Door::TypedLine);
+    let file = scene.root.join("d1.steps");
+    // It saves a 512 by 256 PNG where the order says, and names it.
+    std::fs::write(
+        &file,
+        "cf4 inbox > /dev/null && mkdir -p images && printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\0\\0\\2\\0\\0\\0\\1\\0' > images/logo.png && cf4 task finish 'images/logo.png' > /dev/null\n",
+    )
+    .unwrap();
+    let file = file.to_string_lossy().into_owned();
+    for (line, why) in [
+        (vec!["team", "add", "d1", "--role", "designer", "--harness", "scripted", "--", &file], "runs on Codex"),
+        (vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--model", "m-1", "--", &file], "no model or effort"),
+        (vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--tier", "light", "--", &file], "has no work tier"),
+    ] {
+        let said = scene.cf4_fails(&line);
+        assert!(said.contains(why), "{why:?} in {said}");
+    }
+    assert!(scene.cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer"]).contains("this project has no image designer"));
+    scene.cf4(&["team", "add", "d1", "--role", "designer", "--harness", "codex", "--", &file]);
+    assert!(scene.cf4_fails(&["team", "add", "d2", "--role", "designer", "--harness", "codex"]).contains("a project has one image designer: @d1"));
+    assert!(scene.cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"]).contains("has no tier"));
+    scene.cf4(&["task", "new", "Logo", "--brief", "A 512 by 256 logo, saved to images/logo.png.", "--role", "designer"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let shown = scene.cf4(&["task", "show", "T-1"]);
+    assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");
 }
 
 #[test]

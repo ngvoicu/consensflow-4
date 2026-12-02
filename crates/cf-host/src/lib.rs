@@ -1,6 +1,7 @@
 pub mod board;
 pub mod client;
 pub mod history;
+pub mod images;
 pub mod lease;
 pub mod models;
 pub mod registry;

@@ -123,7 +123,7 @@ fn tools(role: MemberRole) -> Value {
                     "title": text("A short title"),
                     "brief": text("What to do, complete enough to be done alone"),
                     "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
-                    "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator"], "description": "Who does it: a worker changes the project's files; a frontend designer decides and builds how screens look; an architect designs before it is built; a researcher finds what is asked and says where; an advisor answers a question; a reviewer reviews and reports; a tester runs and tests; an integrator brings accepted work together. A worker when none is named" },
+                    "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"], "description": "Who does it: a worker changes the project's files; a frontend designer decides and builds how screens look; an architect designs before it is built; a researcher finds what is asked and says where; an advisor answers a question; a reviewer reviews and reports; a tester runs and tests; an integrator brings accepted work together; the image designer draws an image to a drawing order (no tier). A worker when none is named" },
                     "to": text("A member's name, to give it to that member instead")
                 },
                 "required": ["title", "brief"]

@@ -977,6 +977,9 @@ impl BoardRuntime {
             } => {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
+                if was.as_ref().is_some_and(|was| was.role == MemberRole::Designer) {
+                    cf_engine::board::image_designer_runs(&harness, model.as_deref(), effort.as_deref())?;
+                }
                 // A Chief or a lead goes to another harness by a Switch alone, which hands its
                 // work over to the new conversation; a change would leave it with none.
                 if let Some(was) = was.as_ref().filter(|was| was.role.coordinates() && was.harness != harness) {
@@ -1290,6 +1293,18 @@ impl BoardRuntime {
                     board.step("a task given, not yet answered");
                     task(given)
                 }
+                // The image designer's task has no tier: it goes to the project's one.
+                (None, None) if role == Some(MemberRole::Designer) => {
+                    let designer = board
+                        .ledger()
+                        .members(project.id)?
+                        .into_iter()
+                        .find(|member| member.role == MemberRole::Designer)
+                        .ok_or_else(|| refused("this project has no image designer: the person adds one, on Codex"))?;
+                    let given = board.task_new_given(caller, project, &title, &brief, &designer.name)?;
+                    board.step("a task given, not yet answered");
+                    task(given)
+                }
                 (None, None) => {
                     if role.is_some() {
                         return Err(refused("name the tier too (--tier critical, complex, standard or light)"));
@@ -1326,6 +1341,15 @@ impl BoardRuntime {
             }
             BoardCall::TaskFinish { task_id, result } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
+                // An image designer's result: a line for each image file it names, as it is in
+                // the project's folder (ConsensFlow 3's).
+                let result = match caller {
+                    Caller::Member(member) if member.role == MemberRole::Designer => {
+                        let lines = crate::images::described(Path::new(&project.dir), &result);
+                        if lines.is_empty() { result } else { format!("{result}\n{}", lines.join("\n")) }
+                    }
+                    _ => result,
+                };
                 task(board.task_finish(caller, id, &result)?)
             }
             BoardCall::ForYou => {
