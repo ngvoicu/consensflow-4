@@ -4,6 +4,7 @@ import type { BoardReply } from "../bindings/BoardReply";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
+import type { TerminalView } from "../bindings/TerminalView";
 
 /** The board's columns, in the order a task moves through them. */
 export const COLUMNS: Array<{ state: TaskState; title: string }> = [
@@ -17,8 +18,8 @@ export const COLUMNS: Array<{ state: TaskState; title: string }> = [
 
 /**
  * The column a task is shown in. A lead's feature checked by the Chief is with the finished;
- * one sent back to its lead is with the work under way; one waiting in line for a busy worker
- * is with the queued.
+ * one sent back to its lead is with the work under way; one waiting in a line is with the
+ * queued.
  */
 export function columnOf(state: TaskState): TaskState {
   return state === "checked" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
@@ -40,7 +41,7 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
     case "reopened":
       return "Reopened";
     case "lined":
-      // One given by role and tier while each of them was busy waits in their line, nobody's yet.
+      // One given by role and tier while each of them was stopped waits in their line, nobody's yet.
       return holder ? `In line for @${holder.name}` : task.routed ? `In line for the ${task.routed.tier} ${task.routed.role}s` : "In line";
     case "finished":
       return holder?.role === "lead" ? "Finished by Lead" : "Finished";
@@ -150,6 +151,25 @@ export function runsNow(member: MemberView): string | null {
   // The board says it as `harness`, `harness (model)` or `harness (model · effort)`.
   const [, harness = member.startedOn, model] = /^(\S+)(?: \((.*)\))?$/.exec(member.startedOn) ?? [];
   return `Its terminal runs ${[harnessName(harness), model].filter(Boolean).join(" · ")}`;
+}
+
+/**
+ * The terminals of a member that takes tasks, one for each task it holds, oldest task first:
+ * each has a card of its own in the dock. None for the Chief or a lead, whose one terminal is
+ * the member's own.
+ */
+export function taskTerminals(member: MemberView): TerminalView[] {
+  return member.terminals.filter((terminal) => terminal.task !== null);
+}
+
+/** A member as one of its task's terminals shows it: that terminal's pane, report and hold. */
+export function asTerminal(member: MemberView, terminal: TerminalView): MemberView {
+  return { ...member, paneId: terminal.paneId, running: terminal.running, status: terminal.status, held: terminal.held };
+}
+
+/** How a task's terminal is named: `@w1 · T-2`. */
+export function terminalTitle(member: MemberView, task: string): string {
+  return `@${member.name} · ${task}`;
 }
 
 /**

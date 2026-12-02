@@ -426,6 +426,7 @@ mod tests {
             restarts_at_rest: false,
             switching_to: None,
             note: None,
+            terminals: Vec::new(),
         }
     }
 

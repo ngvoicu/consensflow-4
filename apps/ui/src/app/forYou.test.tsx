@@ -27,6 +27,7 @@ const worker = (blocked: boolean): MemberView => ({
   note: null,
   ownHands: false,
   tier: "standard",
+  terminals: [],
 });
 
 const board = (blocked: boolean): BoardView => ({

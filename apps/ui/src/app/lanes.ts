@@ -5,7 +5,7 @@ import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
 import type { TaskState } from "../bindings/TaskState";
 import type { TaskView } from "../bindings/TaskView";
-import { columnOf, inHand } from "./words";
+import { asTerminal, columnOf, inHand, taskTerminals } from "./words";
 
 /** A row's tasks, by the column they are in. */
 export type Cells = Record<TaskState, TaskView[]>;
@@ -113,11 +113,27 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
   return marks;
 }
 
+/** A terminal that waits for the person: its member as that terminal shows it, and its task. */
+export interface InTerminal {
+  member: MemberView;
+  /** The task whose terminal it is, for a member that takes tasks; none for its one terminal. */
+  task: string | null;
+}
+
 /**
  * What waits for the person, each kind apart: a harness's own question in a member's terminal
- * (its permission prompts, answered there), and what was written to them on the board.
+ * (its permission prompts, answered there), and what was written to them on the board. A
+ * member that takes tasks may wait in each of its tasks' terminals.
  */
-export function waitingForYou(board: BoardView): { inTerminal: MemberView[]; unread: number; count: number } {
-  const inTerminal = board.members.filter((member) => member.running && member.status?.state === "blocked");
+export function waitingForYou(board: BoardView): { inTerminal: InTerminal[]; unread: number; count: number } {
+  const inTerminal = board.members
+    .flatMap((member): InTerminal[] => {
+      const terminals = taskTerminals(member);
+      if (terminals.length === 0) {
+        return [{ member, task: null }];
+      }
+      return terminals.map((terminal) => ({ member: asTerminal(member, terminal), task: terminal.task }));
+    })
+    .filter(({ member }) => member.running && member.status?.state === "blocked");
   return { inTerminal, unread: board.unreadForYou, count: inTerminal.length + board.unreadForYou };
 }

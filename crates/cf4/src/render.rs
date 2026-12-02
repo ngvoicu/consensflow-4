@@ -36,9 +36,17 @@ fn kind_word(kind: MessageKind) -> &'static str {
 }
 
 fn member_status(member: &MemberView) -> String {
-    let Some(status) = &member.status else {
-        return if member.running {
-            format!("reports nothing; see: cf4 screen {}", member.name)
+    terminal_status(member, member.running, member.status.as_ref(), None)
+}
+
+/// What a terminal of a member's reports: its oldest task's, or `task`'s.
+fn terminal_status(member: &MemberView, running: bool, status: Option<&cf_proto::Osc7501Record>, task: Option<&str>) -> String {
+    let Some(status) = status else {
+        return if running {
+            match task {
+                Some(task) => format!("reports nothing; see: cf4 screen {} {task}", member.name),
+                None => format!("reports nothing; see: cf4 screen {}", member.name),
+            }
         } else if member.stopped {
             "stopped".to_owned()
         } else {
@@ -92,7 +100,10 @@ fn task_line(task: &TaskView, members: &[MemberView]) -> String {
 fn route_line(task: &TaskView) -> Option<String> {
     let route = task.routed.as_ref()?;
     let went = match (&task.assignee, task.state) {
-        (None, _) => format!("It waits in line for the {}: each of them is busy. The first free takes it.", route_words(route)),
+        (None, _) => format!(
+            "It waits in line for the {}: each of them is stopped. The first started takes it.",
+            route_words(route)
+        ),
         (Some(name), TaskState::Lined) => format!("It waits in line for {name}."),
         (Some(name), _) => format!("Given by role and tier to {name}, a {} {}.", route.tier.word(), route.role.word()),
     };
@@ -123,18 +134,20 @@ pub fn board(view: &BoardView) -> String {
             Some(tier) => format!("{} {}", tier.word(), member.role.word()),
             None => member.role.word().to_owned(),
         };
-        let holds = view
+        // Each task it holds: a member that takes tasks holds as many as it is given.
+        let held: Vec<&str> = view
             .tasks
             .iter()
-            .find(|task| {
+            .filter(|task| {
                 task.assignee.as_deref() == Some(member.name.as_str())
                     && !matches!(
                         task.state,
                         TaskState::Backlog | TaskState::Lined | TaskState::Finished | TaskState::Checked | TaskState::Reopened
                     )
             })
-            .map(|task| format!("  holds {}", task.id))
-            .unwrap_or_default();
+            .map(|task| task.id.as_str())
+            .collect();
+        let holds = if held.is_empty() { String::new() } else { format!("  holds {}", held.join(", ")) };
         // A member changed while its terminal runs: what is reported is that terminal's, and
         // it runs what it was started on.
         let runs_on = match &member.started_on {
@@ -173,6 +186,19 @@ pub fn board(view: &BoardView) -> String {
             let _ = write!(out, "  note: {note}");
         }
         out.push('\n');
+        // A member that takes tasks has a terminal for each task it holds: each under its line.
+        for terminal in member.terminals.iter().filter(|terminal| terminal.task.is_some()) {
+            let task = terminal.task.as_deref().unwrap_or_default();
+            let _ = write!(
+                out,
+                "    {task}'s terminal: {}",
+                terminal_status(member, terminal.running, terminal.status.as_ref(), Some(task))
+            );
+            if let Some(why) = &terminal.held {
+                let _ = write!(out, "  held: {why}");
+            }
+            out.push('\n');
+        }
     }
     out.push_str("Tasks\n");
     if view.tasks.is_empty() {
@@ -627,6 +653,7 @@ mod tests {
             tier: None,
             stopped: false,
             note: None,
+            terminals: Vec::new(),
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
@@ -668,6 +695,7 @@ mod tests {
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
             stopped: false,
             note: None,
+            terminals: Vec::new(),
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,
@@ -717,6 +745,63 @@ mod tests {
         );
         assert!(text.contains("  T-1  queued  w1  Say hi\n"), "{text}");
         assert!(text.contains("For you: 2 unread"), "{text}");
+
+        // A worker that holds two tasks: both on its line, and each task's terminal under it.
+        let task = |id: &str, state: TaskState| TaskView {
+            routed: None,
+            id: id.to_owned(),
+            title: format!("Do {id}"),
+            brief: String::new(),
+            state,
+            assignee: Some("w1".to_owned()),
+            result: None,
+            changed_at_ms: 0,
+            checked: None,
+        };
+        let terminal = |id: &str, running: bool, held: Option<&str>| cf_proto::TerminalView {
+            task: Some(id.to_owned()),
+            pane_id: format!("pane-{id}"),
+            running,
+            status: None,
+            held: held.map(str::to_owned),
+        };
+        let mut w1 = member("w1", MemberRole::Worker, None);
+        w1.running = true;
+        w1.terminals = vec![terminal("T-1", true, None), terminal("T-2", false, Some("its harness ended as it started"))];
+        let text = board(&BoardView {
+            project: ProjectView {
+                slug: "demo".to_owned(),
+                name: "Demo".to_owned(),
+                dir: "/work/demo".to_owned(),
+                description: None,
+                paused: false,
+            },
+            members: vec![w1],
+            tasks: vec![task("T-1", TaskState::Working), task("T-2", TaskState::Done)],
+            unread_for_you: 0,
+            change: 0,
+        });
+        assert!(text.contains("  w1  standard worker  pi  reports nothing; see: cf4 screen w1  holds T-1, T-2\n"), "{text}");
+        assert!(text.contains("\n    T-1's terminal: reports nothing; see: cf4 screen w1 T-1\n"), "{text}");
+        assert!(text.contains("\n    T-2's terminal: not running  held: its harness ended as it started\n"), "{text}");
+    }
+
+    #[test]
+    fn a_task_waiting_for_a_tier_says_each_of_them_is_stopped() {
+        let route = RouteView { role: MemberRole::Reviewer, tier: cf_proto::Tier::Complex, asked: None };
+        let task = TaskView {
+            routed: Some(route),
+            id: "T-2".to_owned(),
+            title: "Review".to_owned(),
+            brief: String::new(),
+            state: TaskState::Lined,
+            assignee: None,
+            result: None,
+            changed_at_ms: 0,
+            checked: None,
+        };
+        let said = reply(&BoardReply::Task { task });
+        assert!(said.contains("It waits in line for the complex reviewers: each of them is stopped. The first started takes it."), "{said}");
     }
 
     #[test]
@@ -726,6 +811,7 @@ mod tests {
             tier: None,
             stopped: false,
             note: None,
+            terminals: Vec::new(),
             started_on: None,
             restarts_at_rest: false,
             switching_to: None,

@@ -7784,33 +7784,157 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
     assert_eq!(scene.cf4(&["messages"]).matches("result from lead1 · T-1").count(), 1);
 }
 
-/// Through the host: a task given to a worker that holds another waits in line, out of its
-/// hand and out of its inbox; when the one it holds is accepted, the next in line goes to it,
-/// and its terminal reads it.
-#[test]
-fn a_task_for_a_busy_worker_waits_in_line_and_reaches_it_when_its_task_is_accepted() {
-    let scene = Scene::new(Door::TypedLine);
-    let second = scene.o("second.txt");
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null && cf4 task finish 'did A' > /dev/null", &format!("cf4 inbox > {second} && cf4 task finish 'did B' > /dev/null")],
+/// One step for each turn of a worker's stand-in that holds tasks in terminals of their own:
+/// the task's number is the end of the terminal's pass. Each turn writes down which
+/// conversation that terminal was started on, then does what `then` says with `$t`, the task's
+/// number. The same line many times: two terminals that turn at once share the steps file.
+fn steps_of_each_task(scene: &Scene, then: &str) -> Vec<String> {
+    let line = format!(
+        "t=${{CF4_MEMBER##*/}}; echo \"$t $STANDIN_CONVERSATION\" >> {convs}; {then}",
+        convs = scene.o("convs")
     );
-    scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--to", "w1"]);
-    let lined = scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--to", "w1"]);
-    assert!(lined.starts_with("T-2  in line  w1  B"), "{lined}");
-    scene.wait_task("T-1", TaskState::Done);
-    assert_eq!(scene.task_state("T-2"), Some(TaskState::Lined));
-    assert!(waiting_for(&scene, "w1").is_empty(), "nothing of B reached w1 while it held A");
-    scene.accept("T-1");
-    scene.wait_task("T-2", TaskState::Done);
-    assert!(scene.out("second.txt").contains("T-2: B"), "{}", scene.out("second.txt"));
+    vec![line; 8]
 }
 
-/// Through the host and cf4: work given by role and tier goes to a free member of them, and the
-/// answer says to whom; a tier nobody of the role holds goes to the nearest one held, and says
-/// so; with each of them busy it waits in their line, nobody's, and the first of them free takes
-/// it and reads it. The board shows each member's tier and whose line a task waits in.
+/// Each task's conversations, in the order its terminals were started on them, as the
+/// stand-in's turns wrote them down: `(task, "new <name>" | "taken up <name>")`.
+fn conversations_of_each_task(scene: &Scene) -> Vec<(String, String)> {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for line in scene.out("convs").lines() {
+        let (task, conversation) = line.split_once(' ').unwrap();
+        let one = (task.to_owned(), conversation.to_owned());
+        if !seen.contains(&one) {
+            seen.push(one);
+        }
+    }
+    seen
+}
+
+/// Through the host: a worker is given two tasks at once, one by tier and one by name. Each is
+/// given at once and runs in a terminal of its own, on a conversation of its own, and reads
+/// its own task and nothing of the other's. Each is finished and accepted apart: accepting the
+/// first ends its terminal alone, and the second goes on in its own until it is accepted too.
+#[test]
+fn two_tasks_given_to_one_worker_at_once_run_in_terminals_of_their_own_and_are_accepted_apart() {
+    let scene = Scene::new(Door::TypedLine);
+    // The second task's terminal holds its turn until it is let go.
+    std::fs::write(scene.out.join("hold-2"), "").unwrap();
+    let then = format!(
+        "cf4 inbox > {out}/read-$t.txt; if [ -f {out}/hold-$t ]; then while [ ! -f {out}/go-$t ]; do sleep 0.1; done; fi; \
+         cf4 task finish \"did T-$t\" > /dev/null",
+        out = scene.out.display()
+    );
+    let steps = steps_of_each_task(&scene, &then);
+    scene.member_tiered("w1", "worker", "standard", &steps.iter().map(String::as_str).collect::<Vec<_>>());
+    let by_tier = scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--tier", "standard"]);
+    assert!(by_tier.starts_with("T-1  queued  w1  A"), "{by_tier}");
+    // It holds T-1: T-2 is given all the same, at once, and does not wait in a line.
+    let by_name = scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--to", "w1"]);
+    assert!(by_name.starts_with("T-2  queued  w1  B"), "{by_name}");
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Working);
+    // Each terminal read its own task, and nothing of the other's.
+    let (read_1, read_2) = (scene.out("read-1.txt"), scene.out("read-2.txt"));
+    assert!(read_1.contains("T-1: A") && !read_1.contains("T-2"), "{read_1}");
+    assert!(read_2.contains("T-2: B") && !read_2.contains("T-1"), "{read_2}");
+    // Each was started on a new conversation of its own, written down for its task.
+    let started = std::fs::read_to_string(scene.root.join("w1.steps.conversations")).unwrap();
+    assert_eq!(started.lines().filter(|line| line.starts_with("new ")).count(), 2, "{started}");
+    let conversations = conversations_of_each_task(&scene);
+    assert_eq!(conversations.len(), 2, "{conversations:?}");
+    assert_ne!(conversations[0].1, conversations[1].1, "{conversations:?}");
+    let store = store_of(&scene);
+    let w1 = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
+    for (task, conversation) in &conversations {
+        let kept = store.conversation_of(w1.id, Some(task.parse().unwrap())).unwrap().map(|(_, name)| format!("new {name}"));
+        assert_eq!(kept.as_deref(), Some(conversation.as_str()), "T-{task}");
+    }
+    // Two terminals on the board, oldest task first, each under w1's line.
+    let shown = member_shown(&scene, "w1");
+    let tasks: Vec<Option<&str>> = shown.terminals.iter().map(|terminal| terminal.task.as_deref()).collect();
+    assert_eq!(tasks, [Some("T-1"), Some("T-2")], "{shown:?}");
+    assert!(shown.terminals.iter().all(|terminal| terminal.running), "{shown:?}");
+    let second = shown.terminals[1].pane_id.clone();
+    assert_eq!(shown.pane_id.as_deref(), Some(shown.terminals[0].pane_id.as_str()));
+    let board = scene.cf4(&["board"]);
+    assert!(board.contains("holds T-1, T-2") && board.contains("\n    T-1's terminal: ") && board.contains("\n    T-2's terminal: working"), "{board}");
+
+    // T-1 accepted while T-2's terminal is in the middle of its turn: only T-1's ends.
+    scene.accept("T-1");
+    let shown = member_shown(&scene, "w1");
+    let tasks: Vec<Option<&str>> = shown.terminals.iter().map(|terminal| terminal.task.as_deref()).collect();
+    assert_eq!(tasks, [Some("T-2")], "{shown:?}");
+    assert_eq!(shown.terminals[0].pane_id, second, "T-2's terminal is the one it had");
+    assert!(shown.terminals[0].running && shown.running, "{shown:?}");
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
+
+    // Let go, T-2 is finished in its own terminal and accepted apart.
+    std::fs::write(scene.out.join("go-2"), "").unwrap();
+    scene.wait_task("T-2", TaskState::Done);
+    scene.accept("T-2");
+    let shown = member_shown(&scene, "w1");
+    assert!(shown.terminals.is_empty() && !shown.running, "{shown:?}");
+    // Each terminal was started once, and nothing else was started for w1.
+    let starts = std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap();
+    assert_eq!(starts.lines().count(), 2, "{starts}");
+    assert_eq!(scene.out("read-1.txt"), read_1, "T-1's terminal read nothing more");
+}
+
+/// A host killed while a worker holds two tasks, each in the middle of a turn in its own
+/// terminal: started again and resumed, it brings each terminal back on that task's own
+/// conversation, and each is finished and accepted.
+#[test]
+fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conversation() {
+    let mut scene = Scene::apart();
+    // A terminal's first turn reads its task and works on; one started again finishes it.
+    let then = format!(
+        "if [ -f {out}/went-$t ]; then cf4 inbox > {out}/again-$t.txt; cf4 task finish \"did T-$t\" > /dev/null; \
+         else touch {out}/went-$t; cf4 inbox > {out}/read-$t.txt; sleep 60; fi",
+        out = scene.out.display()
+    );
+    let steps = steps_of_each_task(&scene, &then);
+    scene.member_tiered("w1", "worker", "standard", &steps.iter().map(String::as_str).collect::<Vec<_>>());
+    scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--tier", "standard"]);
+    scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--to", "w1"]);
+    wait(20, "both terminals to read their tasks", || scene.out.join("went-1").exists() && scene.out.join("went-2").exists());
+    scene.wait_task("T-1", TaskState::Working);
+    scene.wait_task("T-2", TaskState::Working);
+    let store = store_of(&scene);
+    let w1 = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
+    wait(20, "each task's conversation to be written down", || {
+        [1, 2].iter().all(|task| store.conversation_of(w1.id, Some(*task)).unwrap().is_some())
+    });
+    drop(store);
+
+    scene.kill_host();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    let resumed = scene.cf4(&["project", "resume"]);
+    assert!(resumed.contains("Started: w1"), "{resumed}");
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+    // Each terminal took its own task's conversation up, by its name, and was told its own
+    // task as it stands.
+    let conversations = conversations_of_each_task(&scene);
+    for task in ["1", "2"] {
+        let of_it: Vec<&str> = conversations.iter().filter(|(t, _)| t == task).map(|(_, c)| c.as_str()).collect();
+        assert_eq!(of_it.len(), 2, "T-{task}: {conversations:?}");
+        assert_eq!(of_it[1].strip_prefix("taken up "), of_it[0].strip_prefix("new "), "T-{task}: {conversations:?}");
+        let again = scene.out(&format!("again-{task}.txt"));
+        let other = if task == "1" { "T-2" } else { "T-1" };
+        assert!(again.contains(&format!("You hold T-{task}")) && !again.contains(other), "T-{task}: {again}");
+    }
+    let started = std::fs::read_to_string(scene.root.join("w1.steps.conversations")).unwrap();
+    assert_eq!(started.lines().filter(|line| line.starts_with("taken up ")).count(), 2, "{started}");
+    scene.accept("T-1");
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
+    scene.accept("T-2");
+    assert!(member_shown(&scene, "w1").terminals.is_empty());
+}
+/// Through the host and cf4: work given by role and tier goes to the member of them that holds
+/// the fewest tasks, and the answer says to whom; a tier nobody of the role holds goes to the
+/// nearest one held, and says so; with each of them stopped it waits in their line, nobody's,
+/// and the first of them started takes it and reads it. The board shows each member's tier and
+/// whose line a task waits in.
 #[test]
 fn work_is_given_by_each_of_consensflow_3s_roles_and_tiers() {
     let scene = Scene::new(Door::TypedLine);
@@ -7859,39 +7983,47 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
 }
 
 #[test]
-fn work_given_by_role_and_tier_goes_to_a_free_member_of_them_or_waits_in_their_line() {
+fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_while_each_is_stopped() {
     let scene = Scene::new(Door::TypedLine);
-    let second = scene.o("r1-second.txt");
-    scene.member_tiered(
-        "r1",
-        "reviewer",
-        "complex",
-        &["cf4 inbox > /dev/null && cf4 task finish 'found nothing wrong' > /dev/null", &format!("cf4 inbox > {second} && cf4 task finish 'glanced' > /dev/null")],
-    );
+    // Each of r1's terminals reads its own task into a file of the task's, and reports.
+    let then = format!("cf4 inbox > {out}/r1-$t.txt && cf4 task finish \"reviewed T-$t\" > /dev/null", out = scene.out.display());
+    let steps = steps_of_each_task(&scene, &then);
+    scene.member_tiered("r1", "reviewer", "complex", &steps.iter().map(String::as_str).collect::<Vec<_>>());
     scene.member_tiered("w1", "worker", "light", &["cf4 inbox > /dev/null && cf4 task finish 'did it' > /dev/null"]);
     let board = scene.cf4(&["board"]);
     assert!(board.contains("  r1  complex reviewer  scripted") && board.contains("  w1  light worker  scripted"), "{board}");
 
     let review = scene.cf4(&["task", "new", "Review A", "--brief", "Review A.", "--tier", "complex", "--role", "reviewer"]);
     assert!(review.contains("Given by role and tier to r1, a complex reviewer."), "{review}");
-    // Critical is held by no reviewer: it goes to complex, the nearest, whose only member is busy.
-    let lined = scene.cf4(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
-    assert!(lined.starts_with("T-2  in line  the complex reviewers  Review B"), "{lined}");
-    assert!(lined.contains("It waits in line for the complex reviewers: each of them is busy.") && lined.contains("No reviewer is critical: it went to the nearest tier held, complex."), "{lined}");
-    // The light worker is free, and is not given a reviewer's task.
+    // Critical is held by no reviewer: it goes to complex, the nearest, whose only member holds
+    // a task already and is given this one beside it.
+    let beside = scene.cf4(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
+    assert!(beside.starts_with("T-2  queued  r1  Review B"), "{beside}");
+    assert!(beside.contains("Given by role and tier to r1, a complex reviewer.") && beside.contains("No reviewer is critical: it went to the nearest tier held, complex."), "{beside}");
+    // The light worker is not given a reviewer's task.
     assert!(waiting_for(&scene, "w1").is_empty());
     // Made again: nothing new.
     let (ok, _, again) = scene.cf4_raw(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
-    assert!(!ok && again.contains("T-2 is this task, from you, with this title and brief, for the complex reviewers (it waits in line for the complex reviewers). Nothing new was made"), "{again}");
+    assert!(!ok && again.contains("T-2 is this task, from you, with this title and brief, for the complex reviewers (r1 has it). Nothing new was made"), "{again}");
     // A member and a tier together, or a role with no tier, are refused.
     assert!(scene.cf4_raw(&["task", "new", "X", "--to", "w1", "--tier", "light"]).2.contains("not both"));
     assert!(scene.cf4_raw(&["task", "new", "X", "--role", "reviewer"]).2.contains("name the tier too"));
-
     scene.wait_task("T-1", TaskState::Done);
-    scene.accept("T-1");
     scene.wait_task("T-2", TaskState::Done);
-    assert!(scene.out("r1-second.txt").contains("T-2: Review B"), "{}", scene.out("r1-second.txt"));
-    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-2").and_then(|t| t.assignee.clone()).as_deref(), Some("r1"));
+    assert!(scene.out("r1-2.txt").contains("T-2: Review B"), "{}", scene.out("r1-2.txt"));
+    scene.accept("T-1");
+    scene.accept("T-2");
+
+    // With each complex reviewer stopped by the person, the next waits in their line, nobody's,
+    // and the first of them started takes it and reads it.
+    scene.cf4(&["team", "stop", "r1"]);
+    let lined = scene.cf4(&["task", "new", "Review C", "--brief", "Review C.", "--tier", "complex", "--role", "reviewer"]);
+    assert!(lined.starts_with("T-3  in line  the complex reviewers  Review C"), "{lined}");
+    assert!(lined.contains("It waits in line for the complex reviewers: each of them is stopped. The first started takes it."), "{lined}");
+    scene.cf4(&["team", "start", "r1"]);
+    scene.wait_task("T-3", TaskState::Done);
+    assert!(scene.out("r1-3.txt").contains("T-3: Review C"), "{}", scene.out("r1-3.txt"));
+    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-3").and_then(|t| t.assignee.clone()).as_deref(), Some("r1"));
     // The person changes a member's tier, at once; a lead's is refused.
     assert!(scene.cf4(&["team", "tier", "w1", "complex"]).contains("w1"));
     assert!(scene.cf4(&["board"]).contains("  w1  complex worker  scripted"), "{}", scene.cf4(&["board"]));
@@ -8597,10 +8729,11 @@ fn at_once(scene: &Scene, calls: Vec<Vec<String>>) -> Vec<(bool, String)> {
 }
 
 #[test]
-fn calls_made_at_the_same_moment_give_a_worker_one_task_and_line_up_the_rest() {
+fn calls_made_at_the_same_moment_give_a_worker_each_task_once_in_a_terminal_of_its_own() {
     // An agent's harness makes tool calls side by side; so can two people's hands.
     let scene = Scene::new(Door::TypedLine);
-    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    // The same step for each turn: four terminals share the steps file.
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"; 8]);
     let calls = (1..=4)
         .map(|n| {
             ["task", "new", &format!("Job {n}"), "--brief", "Do it.", "--to", "w1"]
@@ -8610,14 +8743,31 @@ fn calls_made_at_the_same_moment_give_a_worker_one_task_and_line_up_the_rest() {
         .collect();
     let ended = at_once(&scene, calls);
     assert!(ended.iter().all(|(ok, _)| *ok), "{ended:?}");
-    // Four tasks: one in the worker's hand and its brief in its inbox, once; three in line,
+    // Four tasks, each in the worker's hand and its brief written to it once: none in a line,
     // none twice and none lost.
     let board = scene.board();
     assert_eq!(board.tasks.len(), 4, "{:?}", board.tasks);
     assert!(board.tasks.iter().all(|task| task.assignee.as_deref() == Some("w1")));
-    let in_hand = board.tasks.iter().filter(|task| task.state != TaskState::Lined).count();
-    assert_eq!(in_hand, 1, "{:?}", board.tasks);
-    assert_eq!(member_shown(&scene, "w1").unread, 1);
+    assert!(board.tasks.iter().all(|task| task.state != TaskState::Lined), "{:?}", board.tasks);
+    let store = store_of(&scene);
+    let briefs: Vec<Option<i64>> = store
+        .messages_of(store.projects().unwrap()[0].id)
+        .unwrap()
+        .iter()
+        .filter(|message| message.kind == cf_proto::MessageKind::Task)
+        .map(|message| message.task_id)
+        .collect();
+    let mut each = briefs.clone();
+    each.sort_unstable();
+    each.dedup();
+    assert_eq!((briefs.len(), each.len()), (4, 4), "{briefs:?}");
+    // Each in a terminal of its own, started once.
+    wait(20, "four terminals of w1's, each running", || {
+        let shown = member_shown(&scene, "w1");
+        shown.terminals.len() == 4 && shown.terminals.iter().all(|terminal| terminal.running)
+    });
+    let starts = std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap();
+    assert_eq!(starts.lines().count(), 4, "{starts}");
 }
 
 #[test]

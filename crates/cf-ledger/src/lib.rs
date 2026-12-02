@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 27;
+const SCHEMA_VERSION: i64 = 28;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -28,6 +28,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/25.sql"),
     include_str!("../upgrades/26.sql"),
     include_str!("../upgrades/27.sql"),
+    include_str!("../upgrades/28.sql"),
 ];
 
 const SCHEMA: &str = "
@@ -188,12 +189,6 @@ CREATE TABLE member_processes (
     PRIMARY KEY (member_id, boot, unique_id, version)
 );
 CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
--- A team member holds one task in hand at a time: a worker its task, a lead its feature. A
--- lead's features that are finished, checked or sent back to it are not in its hand. The
--- board's rules say so before they write; the store says so too, for the call that got past
--- the rules. A task in line for a busy worker is not in its hand either.
-CREATE UNIQUE INDEX one_open_task_a_member ON tasks (assignee)
-    WHERE assignee IS NOT NULL AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened');
 ";
 
 /// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
@@ -299,6 +294,10 @@ pub struct Member {
     /// Its model as its harness's list names it, where that is not what its launch passes
     /// (Devin's, whose launch id holds the effort).
     pub model_name: Option<String>,
+    /// The task whose terminal a call comes from, for a member that takes tasks: each of its
+    /// open tasks has a terminal of its own. Never stored: the board sets it from the pass the
+    /// call came with.
+    pub scope: Option<i64>,
 }
 
 /// A member as it is first written down.
@@ -605,6 +604,7 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
             tier: tier_from(tier)?,
             effort,
             model_name,
+            scope: None,
         })
     })())
 }
@@ -958,6 +958,7 @@ impl Ledger {
             tier: member.tier,
             effort: member.effort.map(str::to_owned),
             model_name: member.model_name.map(str::to_owned),
+            scope: None,
         })
     }
 
@@ -1090,15 +1091,29 @@ impl Ledger {
         )
     }
 
-    /// The task a member holds in hand, if it holds one: a worker's that is not accepted, a
-    /// lead's feature that is not finished. A lead's features sent back to it are not in its
-    /// hand ([`Ledger::reopened_of`]).
+    /// The oldest task a member holds in hand, if it holds one: a worker's that is not
+    /// accepted, a lead's feature that is not finished. A lead's features sent back to it are
+    /// not in its hand ([`Ledger::reopened_of`]).
     pub fn open_task_of(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
                  WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened')
                  ORDER BY id LIMIT 1"
+            ),
+            [member_id],
+            task_row,
+        )
+    }
+
+    /// Every task a member holds in hand, oldest first: a member that takes tasks holds as
+    /// many as it is given, each in a terminal of its own; a lead one feature at a time.
+    pub fn open_tasks_of(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened')
+                 ORDER BY id"
             ),
             [member_id],
             task_row,
@@ -1117,9 +1132,9 @@ impl Ledger {
         Ok(())
     }
 
-    /// The first task in line for a member that takes tasks: in its own line, or in the line of
-    /// its role and tier (one given by them while each of them was busy), whichever went in
-    /// first.
+    /// The first task in line for a member that takes tasks: in the line of its role and tier
+    /// (one given by them while each of them was stopped), or in a line of its own (kept from a
+    /// store of the time a member held one task at a time), whichever went in first.
     pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
             &format!(
@@ -1827,6 +1842,26 @@ mod tests {
     }
 
     #[test]
+    fn a_member_holds_as_many_open_tasks_as_it_is_given_oldest_first() {
+        let ledger = Ledger::in_memory().unwrap();
+        let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+        let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+        let mut given = Vec::new();
+        for (title, state) in [("One", TaskState::Working), ("Two", TaskState::Queued), ("Three", TaskState::Done), ("Four", TaskState::Finished)] {
+            let task = ledger.task_add(project.id, title, "", 2).unwrap();
+            ledger.task_set_assignee(task.id, Some(worker.id), 3).unwrap();
+            ledger.task_set_state(task.id, state, 3).unwrap();
+            given.push(task.id);
+        }
+        // Three open at once, each in a terminal of its own; the accepted one is not in hand.
+        let open: Vec<i64> = ledger.open_tasks_of(worker.id).unwrap().iter().map(|task| task.id).collect();
+        assert_eq!(open, given[..3]);
+        assert_eq!(ledger.open_task_of(worker.id).unwrap().map(|task| task.id), Some(given[0]));
+        // A member read from the store is no task's terminal: that is the call's to say.
+        assert_eq!(ledger.member(worker.id).unwrap().unwrap().scope, None);
+    }
+
+    #[test]
     fn a_message_is_unread_until_its_member_reads_it() {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
@@ -1951,7 +1986,7 @@ mod tests {
     }
 
     #[test]
-    fn the_store_itself_refuses_a_worker_a_second_open_task() {
+    fn the_store_itself_takes_a_second_open_task_of_a_worker_beside_the_first() {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let worker = ledger
@@ -1973,12 +2008,15 @@ mod tests {
         ledger.task_set_assignee(first.id, Some(worker.id), 3).unwrap();
         ledger.task_set_state(first.id, TaskState::Queued, 3).unwrap();
 
+        // A store of layout 27 said one at a time; this one holds both, each in hand.
         ledger.task_set_assignee(second.id, Some(worker.id), 4).unwrap();
-        assert!(ledger.task_set_state(second.id, TaskState::Queued, 4).is_err());
+        ledger.task_set_state(second.id, TaskState::Queued, 4).unwrap();
+        let open: Vec<i64> = ledger.open_tasks_of(worker.id).unwrap().iter().map(|task| task.id).collect();
+        assert_eq!(open, [first.id, second.id]);
 
-        // Once the first is finished, the worker is free for the next.
+        // The first accepted, the second is still in hand.
         ledger.task_set_state(first.id, TaskState::Finished, 5).unwrap();
-        ledger.task_set_state(second.id, TaskState::Queued, 6).unwrap();
+        assert_eq!(ledger.open_task_of(worker.id).unwrap().map(|task| task.id), Some(second.id));
     }
 
     #[test]
@@ -2172,6 +2210,26 @@ mod tests {
         assert_eq!(again.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
         drop(again);
         drop(Ledger::open(&path).unwrap());
+    }
+
+    /// A board made by the build before this one is of layout 27, whose store says a member holds
+    /// one task at a time: brought up, it takes a worker's second open task beside the first.
+    #[test]
+    fn a_store_of_layout_27_brought_up_takes_a_workers_second_open_task_beside_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        a_store_of_layout(&path, 27);
+        // As layout 27 had it: w1 holds T-1, and the store itself refuses it another.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("UPDATE tasks SET state = 'backlog', assignee = NULL WHERE id IN (2, 3);").unwrap();
+        assert!(old.execute_batch("UPDATE tasks SET state = 'queued', assignee = 1 WHERE id = 2;").is_err());
+        drop(old);
+        let store = Ledger::open(&path).unwrap();
+        store.task_set_assignee(2, Some(1), 5).unwrap();
+        store.task_set_state(2, TaskState::Queued, 5).unwrap();
+        let open: Vec<i64> = store.open_tasks_of(1).unwrap().iter().map(|task| task.id).collect();
+        assert_eq!(open, [1, 2]);
+        assert!(tmp.path().join("board.sqlite3.layout-27").exists(), "a copy of it as it was");
     }
 
     #[test]

@@ -30,7 +30,9 @@ For the Chief, a lead, and for you
                                       give it to a member by name, or by tier (critical,
                                       complex, standard, light) and role (worker, reviewer,
                                       advisor, tester; a worker with none): the board gives
-                                      it to a free member of them, or it waits in their line
+                                      it to the one of them that holds the fewest tasks, or
+                                      with each of them stopped it waits in their line. Each
+                                      task a member holds has a terminal of its own
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -43,7 +45,8 @@ For the Chief, and for you
                                       feature: it is shown checked, and the person is told
 
 You only, from a terminal of your own
-  cf4 screen <name>                   what a team member's terminal shows now
+  cf4 screen <name> [<T-n>]           what a team member's terminal shows now: a member that
+                                      takes tasks has one for each task it holds
   cf4 host stop                       end the host and every terminal it runs
   cf4 project add [<folder>] [--name <name>]
   cf4 project list                    each project's short name, its name, its folder
@@ -101,7 +104,9 @@ pub enum Command {
     /// leaves what the agent said in this file. Never an error, whatever it is handed.
     TurnSaid { to: Option<PathBuf> },
     Board { watch: bool },
-    Screen { member: String },
+    /// What a member's terminal shows now: its oldest task's, or the one of the task named
+    /// (`T-<n>`).
+    Screen { member: String, task: Option<String> },
     HostStop,
     /// Run on the host's computer by ssh: this program's input and output joined to the host.
     Relay,
@@ -482,9 +487,17 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             }
         }
         ["screen", ..] => {
-            no_more(&all, 2, "screen")?;
+            no_more(&all, 3, "screen")?;
+            let task = all.get(2).map(|task| {
+                if looks_like_a_task(task) {
+                    Ok(task.to_uppercase())
+                } else {
+                    Err(format!("cf4 screen <name> [<T-n>]: {task:?} does not name a task"))
+                }
+            });
             Command::Screen {
                 member: one(&all, 1, "which team member")?.to_owned(),
+                task: task.transpose()?,
             }
         }
         ["inbox", ..] => {
@@ -1173,9 +1186,14 @@ mod tests {
         assert_eq!(parsed(&[]).unwrap().command, Command::Help);
         assert_eq!(
             parsed(&["screen", "w1"]).unwrap().command,
-            Command::Screen { member: "w1".to_owned() }
+            Command::Screen { member: "w1".to_owned(), task: None }
+        );
+        assert_eq!(
+            parsed(&["screen", "w1", "t-7"]).unwrap().command,
+            Command::Screen { member: "w1".to_owned(), task: Some("T-7".to_owned()) }
         );
         assert!(parsed(&["screen"]).is_err());
+        assert!(parsed(&["screen", "w1", "seven"]).is_err());
         assert!(parsed(&["dance"]).is_err());
         assert!(parsed(&["board", "--project"]).is_err());
     }

@@ -579,6 +579,13 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 .row-tools { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; align-items: center; }
 .row-tools > button { max-width: 100%; }
 .row-tools .quiet-button { padding: 3px 9px; }
+/* A member that takes tasks has a terminal for each task it holds: one line each, a press shows it. */
+.row-terminals { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 3px; }
+.row-terminal { display: flex; align-items: center; gap: 6px; max-width: 100%; padding: 1px 0; border: 0; background: none; color: var(--muted); font: 11px/1.4 var(--mono); text-align: left; cursor: pointer; }
+.row-terminal:hover .row-terminal-task { color: var(--text); }
+.row-terminal .lamp { width: 8px; height: 8px; }
+.row-terminal-task { font-weight: 600; color: var(--text); }
+.row-terminal-now { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .lamp {
   width: 10px;
@@ -609,6 +616,12 @@ tr[data-role="chief"] .row-name { font: 700 11px/1.35 var(--mono); letter-spacin
 /* A card: the number block in the colour of its state, the result on it when done. The
    list is what a card measures itself against: a cell of the table cannot be. */
 .cards { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; container-type: inline-size; }
+/* Beside a card whose task has a terminal of its own, over its corner: shows that terminal. */
+.cards > li { position: relative; }
+.card-terminal { position: absolute; top: 3px; right: 3px; }
+.cards > li:has(.card-terminal) .card { padding-right: 32px; }
+.card-terminal .icon-button { width: 24px; height: 22px; border-radius: 5px; background: var(--strip); }
+.card-terminal .icon-button[data-tip]:is(:hover, :focus-visible)::after { left: auto; right: 0; }
 .card {
   --state: var(--slate);
   --state-ink: var(--text);

@@ -1,10 +1,11 @@
 //! The board as the host runs it: the rules (`cf-engine`) joined to real panes and each
 //! harness's adapter.
 //!
-//! A member's pane is started when the member has something to read and no pane is running, in
-//! the project's own folder: the Chief's always, a worker's while it holds a task. A pane is
-//! told it has something to read only when `cf_engine::may_point` allows it; the receipt is
-//! the agent's own `cf4 inbox` call.
+//! A terminal is started when there is something to read in it and no pane is running there, in
+//! the project's own folder: the Chief's and a lead's own one always; for a member that takes
+//! tasks, one for each task it holds, on that task's own conversation, started when the task is
+//! given and ended when it is accepted. A pane is told it has something to read only when
+//! `cf_engine::may_point` allows it; the receipt is the agent's own `cf4 inbox` call.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::{parse_label, HarnessView};
 use cf_proto::{
-    BoardCall, BoardReply, BoardView, ProgramState, MemberRole, MemberView,
+    BoardCall, BoardReply, BoardView, ProgramState, MemberRole, MemberView, TerminalView,
 };
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
@@ -237,8 +238,35 @@ fn way_of(door: &DeliveryDoor) -> Way {
     }
 }
 
+/// One terminal as the board shows it ([`TerminalView`]): its pane, running or ended with its
+/// last screen kept; what its harness reports; and why it is not getting on, when it is not.
 #[derive(Default)]
-struct MemberSlot {
+struct Shown {
+    pane_id: Option<String>,
+    running: bool,
+    status: Option<cf_proto::Osc7501Record>,
+    held: Option<String>,
+}
+
+/// One terminal of the board's: the Chief's or a lead's own (`task: None`), or one task's of a
+/// member that takes tasks, which holds as many as it is given, each in a terminal of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PaneKey {
+    member: i64,
+    task: Option<i64>,
+}
+
+impl PaneKey {
+    /// The Chief's or a lead's one terminal.
+    fn own(member: i64) -> Self {
+        Self { member, task: None }
+    }
+}
+
+/// What the board knows of one terminal ([`PaneKey`]): the pane that runs in it, and what was
+/// said of its starts and of what did not reach it.
+#[derive(Default)]
+struct TerminalSlot {
     live: Option<LivePane>,
     /// A Chief or a lead was changed within its harness while this terminal runs: it is
     /// started again on its own conversation, on what the member runs on now, as soon as it
@@ -276,7 +304,8 @@ pub struct BoardRuntime {
     socket_path: PathBuf,
     panes: Arc<PaneRegistry>,
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
-    members: Mutex<HashMap<i64, MemberSlot>>,
+    /// Each terminal, by whose it is.
+    terminals: Mutex<HashMap<PaneKey, TerminalSlot>>,
     programs: Mutex<MemberPrograms>,
     /// See [`Identities`]. Read once, as the host opens.
     identities: Option<Identities>,
@@ -398,7 +427,7 @@ impl BoardRuntime {
             socket_path: socket_path.to_path_buf(),
             panes,
             harnesses,
-            members: Mutex::new(HashMap::new()),
+            terminals: Mutex::new(HashMap::new()),
             programs: Mutex::new(MemberPrograms::default()),
             identities,
             written_down: Mutex::new(Instant::now()),
@@ -420,7 +449,7 @@ impl BoardRuntime {
         for (member_id, _) in runtime.board.ledger().switches()? {
             if let Err(why) = runtime.switch_member(member_id) {
                 // Said on the member's line; the host opens whatever comes of one switch.
-                runtime.slots().entry(member_id).or_default().start_error =
+                runtime.slots().entry(PaneKey::own(member_id)).or_default().start_error =
                     Some(format!("its Switch could not be done: {why}"));
             }
         }
@@ -581,7 +610,7 @@ impl BoardRuntime {
             .ok()?;
         let changed = ledger.member(member.id).ok().flatten()?;
         let mut slots = self.slots();
-        slots.entry(member.id).or_default().note = Some(format!(
+        slots.entry(PaneKey::own(member.id)).or_default().note = Some(format!(
             "on {}, the model picked in its terminal (its harness's own /model), kept at this reopen",
             RunsOn { model: Some(used.model.clone()), model_name: Some(used.model), effort, args: Vec::new() }.words(&member.harness)
         ));
@@ -741,9 +770,9 @@ impl BoardRuntime {
         u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<i64, MemberSlot>> {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<PaneKey, TerminalSlot>> {
         // A panic while the map was held leaves the map as it was; it is still the truth.
-        self.members
+        self.terminals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -779,7 +808,7 @@ impl BoardRuntime {
             let named = project.map(str::to_owned);
             let in_project = self.board.project_for(&caller, named.as_deref())?;
             let task = self.board.may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
-            self.wait_for_the_member_to_rest(task.assignee, task_id)?;
+            self.wait_for_the_terminal_to_rest(self.key_of_task(&task), task_id)?;
         }
         // One change at a time. A call that only looks waits for nobody.
         let _turn = (!looks).then(|| {
@@ -788,13 +817,14 @@ impl BoardRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
         if let (Caller::Member(member), false) = (&caller, looks) {
-            // A member's call that changes something comes from that member's terminal. One
-            // that waited for the board's turn while its terminal was ended (its task was
-            // accepted, the person stopped it) is not carried out for a terminal that is
-            // gone: a read done then marked as read what nobody read.
+            // A member's call that changes something comes from that member's terminal (for a
+            // member that takes tasks, the terminal of the task it calls from). One that waited
+            // for the board's turn while its terminal was ended (its task was accepted, the
+            // person stopped it) is not carried out for a terminal that is gone: a read done
+            // then marked as read what nobody read.
             let has_terminal = self
                 .slots()
-                .get(&member.id)
+                .get(&self.key_of_caller(member))
                 .is_some_and(|slot| slot.live.is_some());
             if !has_terminal {
                 return Err(BoardError::Refused(format!(
@@ -807,9 +837,10 @@ impl BoardRuntime {
             // The agent's own call says what its harness calls its session. Where that is
             // the name its conversation is taken up by (Codex), it is written down as it is
             // heard: kept in the store, for a host that comes after this one.
+            let key = self.key_of_caller(member);
             let to_keep = self
                 .slots()
-                .get_mut(&member.id)
+                .get_mut(&key)
                 .and_then(|slot| slot.live.as_mut())
                 .and_then(|live| {
                     live.telling.session(session);
@@ -871,10 +902,10 @@ impl BoardRuntime {
                 let mut chief_failed = None;
                 let mut not_started = Vec::new();
                 for coordinator in added.iter().filter(|member| member.role.coordinates()) {
-                    self.start_pane(coordinator);
+                    self.start_pane(coordinator, PaneKey::own(coordinator.id));
                     let failed = self
                         .slots()
-                        .get(&coordinator.id)
+                        .get(&PaneKey::own(coordinator.id))
                         .filter(|slot| slot.live.is_none())
                         .map(|slot| {
                             slot.start_error
@@ -1084,7 +1115,7 @@ impl BoardRuntime {
                 // The later of the two acts stands: a change that waited for rest is not made.
                 let has_terminal = {
                     let mut slots = self.slots();
-                    let slot = slots.entry(member.id).or_default();
+                    let slot = slots.entry(PaneKey::own(member.id)).or_default();
                     slot.change_at_rest = false;
                     slot.live.is_some()
                 };
@@ -1133,14 +1164,11 @@ impl BoardRuntime {
             BoardCall::MemberStop { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 board.ledger().member_set_stopped(member.id, true)?;
-                // Its terminal is ended, with everything it started. That is the person's
-                // doing, and does not count as a harness that ended by itself. Whether all
-                // of it is seen to be gone is part of the answer.
-                let all_ended = self.end_pane(member.id);
-                if let Some(slot) = self.slots().get_mut(&member.id) {
-                    slot.failed_starts = 0;
-                    slot.start_error = None;
-                }
+                // Its terminals are ended (each task's, for a member that takes tasks), with
+                // everything they started. That is the person's doing, and does not count as a
+                // harness that ended by itself. Whether all of it is seen to be gone is part of
+                // the answer.
+                let (_, all_ended) = self.end_panes_of(member.id);
                 self.touched(project);
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 Ok(BoardReply::MemberStopped {
@@ -1152,8 +1180,8 @@ impl BoardRuntime {
                 Board::may_resume_or_close(caller, "resume a project")?;
                 self.set_paused(project.id, false);
                 // The person's Start for each member that has somewhere to work and that they
-                // did not stop: the Chief and the leads, and a worker that holds a task, each in
-                // the project's folder. The Chief first.
+                // did not stop: the Chief and the leads, and each task's terminal of a member
+                // that takes tasks, each in the project's folder. The Chief first.
                 let mut members = board.ledger().members(project.id)?;
                 members.sort_by_key(|member| member.role != MemberRole::Chief);
                 let (mut started, mut not_started) = (Vec::new(), Vec::new());
@@ -1161,34 +1189,19 @@ impl BoardRuntime {
                     if member.stopped || !self.has_place(&member) {
                         continue;
                     }
-                    if let Some(slot) = self.slots().get_mut(&member.id) {
-                        slot.told_unread = false;
+                    let mut failures = Vec::new();
+                    for key in self.keys_of(&member) {
+                        if let Some(why) = self.start_by_the_person(&member, key)? {
+                            failures.push(why);
+                        }
                     }
-                    let has_pane = self
-                        .slots()
-                        .get(&member.id)
-                        .is_some_and(|slot| slot.live.is_some());
-                    if !has_pane {
-                        // A worker in the middle of its task with nothing to read is written
-                        // one line, and reads its task with it.
-                        board.started_again(member.id)?;
-                        self.start_pane(&member);
-                    }
-                    let failed = self
-                        .slots()
-                        .get(&member.id)
-                        .filter(|slot| slot.live.is_none())
-                        .map(|slot| {
-                            slot.start_error
-                                .clone()
-                                .unwrap_or_else(|| "its terminal did not come up".to_owned())
-                        });
-                    match failed {
-                        None => started.push(member.name),
-                        Some(why) => not_started.push(cf_proto::board::NotStarted {
+                    if failures.is_empty() {
+                        started.push(member.name);
+                    } else {
+                        not_started.push(cf_proto::board::NotStarted {
                             member: member.name,
-                            why,
-                        }),
+                            why: failures.join("; "),
+                        });
                     }
                 }
                 self.touched_in_the_list(project);
@@ -1206,18 +1219,12 @@ impl BoardRuntime {
                 self.set_paused(project.id, true);
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 for member in board.ledger().members(project.id)? {
-                    let has_pane = self
-                        .slots()
-                        .get(&member.id)
-                        .is_some_and(|slot| slot.live.is_some());
-                    // Ended with everything it started, as a Stop ends it; the member is not
-                    // marked as stopped, and comes back with the project.
-                    all_ended &= self.end_pane(member.id);
-                    if let Some(slot) = self.slots().get_mut(&member.id) {
-                        slot.failed_starts = 0;
-                        slot.start_error = None;
-                    }
-                    if has_pane {
+                    // Ended with everything they started, as a Stop ends them; the member is
+                    // not marked as stopped, and comes back with the project. Named once,
+                    // however many terminals it had.
+                    let (had_pane, gone) = self.end_panes_of(member.id);
+                    all_ended &= gone;
+                    if had_pane {
                         ended.push(member.name);
                     }
                 }
@@ -1231,40 +1238,23 @@ impl BoardRuntime {
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
                 board.ledger().member_set_stopped(member.id, false)?;
-                // Free, it takes what waits in line for it: one given by its tier while each of
-                // the tier was stopped among them.
+                // It takes what waits in line for it: what was given by its tier while each of
+                // the tier was stopped.
                 board.member_started(member.id)?;
-                // The person's own try: what comes of it is said anew.
-                if let Some(slot) = self.slots().get_mut(&member.id) {
-                    slot.told_unread = false;
-                }
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
-                let has_pane = self
-                    .slots()
-                    .get(&member.id)
-                    .is_some_and(|slot| slot.live.is_some());
-                // Started now when it has work to be started for: the Chief always, a
-                // worker that holds a task. A worker with no task is started when it is
-                // given one.
-                let has_place = self.has_place(&member);
-                let mut failed = None;
-                if !has_pane && has_place {
-                    // A worker in the middle of its task with nothing to read would sit in
-                    // its new terminal and be told nothing: a terminal is told only of what
-                    // is unread. It is written one line, and reads its task with it.
-                    board.started_again(member.id)?;
-                    self.start_pane(&member);
-                    // What came of it is the answer: a start that failed is not "started".
-                    failed = self
-                        .slots()
-                        .get(&member.id)
-                        .filter(|slot| slot.live.is_none())
-                        .map(|slot| {
-                            slot.start_error
-                                .clone()
-                                .unwrap_or_else(|| "its terminal did not come up".to_owned())
-                        });
+                // Started now where it has work to be started for: the Chief's and a lead's own
+                // terminal always, each task's of a member that takes tasks. A worker with no
+                // task is started when it is given one. What came of it is the answer: a start
+                // that failed is not "started".
+                let mut failures = Vec::new();
+                if self.has_place(&member) {
+                    for key in self.keys_of(&member) {
+                        if let Some(why) = self.start_by_the_person(&member, key)? {
+                            failures.push(why);
+                        }
+                    }
                 }
+                let failed = (!failures.is_empty()).then(|| failures.join("; "));
                 self.touched(project);
                 self.wake.notify_one();
                 Ok(BoardReply::MemberStarted {
@@ -1386,14 +1376,14 @@ impl BoardRuntime {
                 // A member is brought one message a turn. One that has read in this turn and
                 // asks again is brought nothing more for now, and told how many wait: an
                 // agent that reads until nothing is left would have the lot in one turn.
-                let earlier = match caller {
-                    Caller::Member(member) => self
-                        .slots()
-                        .get(&member.id)
-                        .and_then(|slot| slot.live.as_ref())
-                        .and_then(|live| live.read_this_turn.clone()),
+                // Each terminal of a member's reads in its own turn: for a member that takes
+                // tasks, the terminal of the task it calls from.
+                let key = match caller {
+                    Caller::Member(member) => Some(self.key_of_caller(member)),
                     Caller::Person => None,
                 };
+                let earlier = key
+                    .and_then(|key| self.slots().get(&key).and_then(|slot| slot.live.as_ref()).and_then(|live| live.read_this_turn.clone()));
                 // Asked again in the same turn, it is given what it was brought again: the
                 // answer to its first read may never have arrived, and the message is
                 // marked read by now. Nothing new is brought with it.
@@ -1404,7 +1394,7 @@ impl BoardRuntime {
                     None => board.inbox(caller, project)?,
                 };
                 let more = match caller {
-                    Caller::Member(member) => u32::try_from(board.waiting_for(member.id)?).unwrap_or(u32::MAX),
+                    Caller::Member(member) => u32::try_from(board.waiting_for(member.id, member.scope)?).unwrap_or(u32::MAX),
                     Caller::Person => 0,
                 };
                 let mut messages = Vec::with_capacity(read.len());
@@ -1413,10 +1403,10 @@ impl BoardRuntime {
                 }
                 // An agent whose harness could not be handed its place at launch reads it
                 // with the first inbox of its pane.
-                let brief = match caller {
-                    Caller::Member(member) => self
+                let brief = match (caller, key) {
+                    (Caller::Member(member), Some(key)) => self
                         .slots()
-                        .get_mut(&member.id)
+                        .get_mut(&key)
                         .and_then(|slot| {
                             // It read: whatever was said of it not being reached is over.
                             // (Whoever was told hears of it from the board, when the
@@ -1432,18 +1422,18 @@ impl BoardRuntime {
                                 text::role_brief(member.role, member.own_hands, &self.roles_held(member.project_id))
                             })
                         }),
-                    Caller::Person => None,
+                    _ => None,
                 };
                 // A pane that was not there when its member's task was read is told the task
                 // as it stands, once, beside what it reads now: a harness started again
                 // remembers nothing of it.
                 // And what was ended of what its terminal before this one left, so that it
                 // runs again what it still needs.
-                let standing = match caller {
-                    Caller::Member(member) => {
+                let standing = match (caller, key) {
+                    (Caller::Member(member), Some(key)) => {
                         let first = self
                             .slots()
-                            .get_mut(&member.id)
+                            .get_mut(&key)
                             .and_then(|slot| slot.live.as_mut())
                             .and_then(|live| {
                                 (!std::mem::replace(&mut live.has_read, true))
@@ -1461,7 +1451,7 @@ impl BoardRuntime {
                             None => None,
                         }
                     }
-                    Caller::Person => None,
+                    _ => None,
                 };
                 // What an earlier read of this turn carried beside its message is given
                 // again with it; and this read is kept, for a read after it.
@@ -1470,7 +1460,7 @@ impl BoardRuntime {
                     .unwrap_or_default();
                 let brief = brief.or(earlier_brief);
                 let standing = standing.or(earlier_standing);
-                if let Caller::Member(member) = caller {
+                if let (Caller::Member(member), Some(key)) = (caller, key) {
                     let brought = Brought {
                         message: read.first().map(|m| m.id),
                         brief: brief.clone(),
@@ -1480,11 +1470,12 @@ impl BoardRuntime {
                         brought.message.is_some() || brought.brief.is_some() || brought.standing.is_some();
                     if let Some(live) = self
                         .slots()
-                        .get_mut(&member.id)
+                        .get_mut(&key)
                         .and_then(|slot| slot.live.as_mut())
                         .filter(|_| something)
                     {
-                        if let Some(read) = brought.message {
+                        // A Chief's or a lead's turn is kept in the store, for a Switch.
+                        if let (Some(read), None) = (brought.message, key.task) {
                             let _ = self.board.ledger().turn_read(member.id, read);
                         }
                         live.read_this_turn = Some(brought);
@@ -1522,19 +1513,19 @@ impl BoardRuntime {
         self.board.assigned(caller, &task, &member)
     }
 
-    /// Waits, for a while, until the member that holds a task has ended its turn. A member
-    /// reports its task from inside its turn, so whoever accepts at once arrives a moment
-    /// before that turn is over.
-    fn wait_for_the_member_to_rest(
+    /// Waits, for a while, until the terminal of a task has ended its turn. A member reports its
+    /// task from inside its turn, so whoever accepts at once arrives a moment before that turn
+    /// is over. Only that terminal is waited for: its member's other tasks' go on as they are.
+    fn wait_for_the_terminal_to_rest(
         &self,
-        member_id: Option<i64>,
+        key: Option<PaneKey>,
         task_id: &str,
     ) -> Result<(), BoardError> {
-        let Some(member_id) = member_id else {
+        let Some(key) = key else {
             return Ok(());
         };
         let give_up = Instant::now() + ACCEPT_WAIT;
-        while self.is_working(member_id) {
+        while self.is_working(key) {
             if Instant::now() >= give_up {
                 return Err(refused(format!(
                     "the team member that holds {task_id} is still working; accept it when its turn \
@@ -1546,42 +1537,127 @@ impl BoardRuntime {
         Ok(())
     }
 
-    fn is_working(&self, member_id: i64) -> bool {
+    fn is_working(&self, key: PaneKey) -> bool {
         self.slots()
-            .get(&member_id)
+            .get(&key)
             .and_then(|slot| slot.live.as_ref())
             .is_some_and(|live| live.telling.is_working())
     }
 
+    /// The terminal a member's call comes from: the Chief's or a lead's own; for a member that
+    /// takes tasks, the task's it names ([`cf_ledger::Member::scope`]), or with none its oldest
+    /// task's.
+    fn key_of_caller(&self, member: &Member) -> PaneKey {
+        if member.role.coordinates() {
+            return PaneKey::own(member.id);
+        }
+        let task = member.scope.or_else(|| {
+            self.board.ledger().open_task_of(member.id).ok().flatten().map(|task| task.id)
+        });
+        PaneKey { member: member.id, task }
+    }
+
+    /// The terminal a task is worked on in: its member's, that task's for a member that takes
+    /// tasks. None for a task nobody holds.
+    fn key_of_task(&self, task: &cf_ledger::Task) -> Option<PaneKey> {
+        let member = self.board.ledger().member(task.assignee?).ok().flatten()?;
+        Some(if member.role.coordinates() {
+            PaneKey::own(member.id)
+        } else {
+            PaneKey { member: member.id, task: Some(task.id) }
+        })
+    }
+
+    /// A member's terminals as the board has them now, oldest task first: the Chief's or a
+    /// lead's own; one for each open task of a member that takes tasks. A member that takes
+    /// tasks and holds none has one with no task, which is never started: what waits for it is
+    /// read with its next task.
+    fn keys_of(&self, member: &Member) -> Vec<PaneKey> {
+        if member.role.coordinates() {
+            return vec![PaneKey::own(member.id)];
+        }
+        let open = self.board.ledger().open_tasks_of(member.id).unwrap_or_default();
+        if open.is_empty() {
+            return vec![PaneKey::own(member.id)];
+        }
+        open.iter().map(|task| PaneKey { member: member.id, task: Some(task.id) }).collect()
+    }
+
+    /// The person's start of one terminal of a member's (Start, or a project resumed): what was
+    /// said of what did not reach it is said anew; a terminal not running is started, and a
+    /// worker in the middle of that terminal's task with nothing to read there is written one
+    /// line, so that it reads its task with it (a terminal is told only of what is unread).
+    /// Says why it did not come up, when it did not: of a task's terminal, with the task.
+    fn start_by_the_person(self: &Arc<Self>, member: &Member, key: PaneKey) -> Result<Option<String>, BoardError> {
+        if let Some(slot) = self.slots().get_mut(&key) {
+            slot.told_unread = false;
+        }
+        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
+        if !has_pane {
+            self.board.started_again(member.id, key.task)?;
+            self.start_pane(member, key);
+        }
+        let failed = self
+            .slots()
+            .get(&key)
+            .filter(|slot| slot.live.is_none())
+            .map(|slot| slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned()));
+        Ok(failed.map(|why| match key.task {
+            Some(task) => format!("{}'s terminal: {why}", cf_proto::board::task_label(task)),
+            None => why,
+        }))
+    }
+
+    /// Ends every terminal of a member's, as a Stop or a Close does, with everything they
+    /// started; what was said of their starts is over. Says whether any of them was running,
+    /// and whether all of what they started is seen to be gone.
+    fn end_panes_of(&self, member_id: i64) -> (bool, bool) {
+        let mut keys: Vec<PaneKey> = self.slots().keys().filter(|key| key.member == member_id).copied().collect();
+        let had_pane = keys
+            .iter()
+            .any(|key| self.slots().get(key).is_some_and(|slot| slot.live.is_some()));
+        // Its own last, pane or no pane: what its earlier terminals left is ended there too.
+        keys.retain(|key| *key != PaneKey::own(member_id));
+        keys.push(PaneKey::own(member_id));
+        let mut gone = true;
+        for key in keys {
+            gone &= self.end_pane(key);
+            if let Some(slot) = self.slots().get_mut(&key) {
+                slot.failed_starts = 0;
+                slot.start_error = None;
+            }
+        }
+        (had_pane, gone)
+    }
+
     /// Accepts a done task's result: the task is finished. The work is where its worker
     /// did it, in the project's folder: nothing there is changed, and nothing is merged.
-    /// The worker's terminal, which was started for this task, is ended with it.
+    /// The terminal that was started for this task is ended with it; its member's other
+    /// tasks' terminals go on.
     fn accept(&self, caller: &Caller, project: &Project, task_id: i64) -> Result<BoardReply, BoardError> {
         let task = self.board.may_accept(caller, project, task_id)?;
         let label = cf_proto::board::task_label(task.id);
-        // The member rested before this call took the board's turn. If it has begun another
+        let key = self.key_of_task(&task);
+        // The terminal rested before this call took the board's turn. If it has begun another
         // turn since, it is at work on the task again.
-        if task.assignee.is_some_and(|member_id| self.is_working(member_id)) {
+        if key.is_some_and(|key| self.is_working(key)) {
             return Err(refused(format!(
                 "the team member that holds {label} is working again; accept it when its turn has ended"
             )));
         }
         let finished = self.board.accepted(task.id)?;
-        // A worker's terminal was started for its task and ends with it. A lead's is its own
-        // across its features, as the Chief's is, and goes on.
-        let holder = match task.assignee {
-            Some(member_id) => self.board.ledger().member(member_id)?,
-            None => None,
-        };
-        if let Some(member_id) = holder.filter(|member| member.role.takes_tasks()).map(|member| member.id) {
-            // No new terminal is started for the member meanwhile: that is a change of the
+        // A task's terminal was started for it and ends with it. A lead's is its own across
+        // its features, as the Chief's is, and goes on.
+        if let Some(key) = key.filter(|key| key.task.is_some()) {
+            // No new terminal is started for the task meanwhile: that is a change of the
             // board, and this call holds the board's turn.
-            self.end_pane(member_id);
-            // The member holds the task no longer: a start that failed for it is not held
-            // against the member, which has nothing to be started for now.
-            if let Some(slot) = self.slots().get_mut(&member_id) {
-                slot.failed_starts = 0;
-                slot.start_error = None;
+            let gone = self.end_pane(key);
+            // The task is held no longer: its terminal is forgotten, and a start that failed
+            // for it is not held against its member.
+            self.slots().remove(&key);
+            // Its launch's own files go with it, once nothing of it runs.
+            if let (true, Ok(Some(member))) = (gone, self.board.ledger().member(key.member)) {
+                let _ = std::fs::remove_dir_all(self.launch_dir(project, &member, key));
             }
         }
         self.touched(project);
@@ -1606,28 +1682,39 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
-    /// Ends a member's pane and comes back only when everything it started has ended; so too
-    /// for whatever any earlier pane of the member left running. Says whether all of it is
-    /// seen to be gone.
-    fn end_pane(&self, member_id: i64) -> bool {
-        let live = self.slots().get_mut(&member_id).and_then(|slot| slot.live.take());
-        // A terminal ended in the middle of its turn: that turn is kept as cut, with the brief
-        // it read in it, until a start of the member uses it up (a Switch before then tells of
-        // it). By the person, unless the Switch ending it says otherwise.
-        match live.as_ref().filter(|live| live.telling.in_turn()) {
-            Some(live) => {
-                let _ = self.board.ledger().turn_cut(
-                    member_id,
-                    live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
-                    live.read_this_turn.as_ref().and_then(|brought| brought.message),
-                    text::CutBy::Person.code(),
-                );
-            }
-            None => {
-                let _ = self.board.ledger().turn_ended(member_id);
+    /// Ends a terminal's pane and comes back only when everything it started has ended; so
+    /// too for whatever an earlier pane of the member left running, but never what a pane of
+    /// the member that runs now in another terminal (another task's) started. Says whether
+    /// all of it is seen to be gone.
+    fn end_pane(&self, key: PaneKey) -> bool {
+        let member_id = key.member;
+        let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
+        // A Chief's or a lead's terminal ended in the middle of its turn: that turn is kept as
+        // cut, with the brief it read in it, until a start of the member uses it up (a Switch
+        // before then tells of it). By the person, unless the Switch ending it says otherwise.
+        if key.task.is_none() {
+            match live.as_ref().filter(|live| live.telling.in_turn()) {
+                Some(live) => {
+                    let _ = self.board.ledger().turn_cut(
+                        member_id,
+                        live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
+                        live.read_this_turn.as_ref().and_then(|brought| brought.message),
+                        text::CutBy::Person.code(),
+                    );
+                }
+                None => {
+                    let _ = self.board.ledger().turn_ended(member_id);
+                }
             }
         }
         let live = live.map(|live| live.pane_id);
+        // The member's panes that run on in its other terminals: what they started is theirs.
+        let others: HashSet<String> = self
+            .slots()
+            .iter()
+            .filter(|(other, _)| other.member == member_id && **other != key)
+            .filter_map(|(_, slot)| slot.live.as_ref().map(|live| live.pane_id.clone()))
+            .collect();
         // The terminal the host is about to end, when its own program still runs: one
         // that ended by itself already is not the host's doing, whatever is ended below.
         let ends_now: Option<u64> = live.as_ref().and_then(|pane_id| {
@@ -1655,12 +1742,17 @@ impl BoardRuntime {
         }
         // Every program a terminal of this member was started with and that is not yet seen
         // to be gone, pane or no pane: the last one's when it ended by itself, and any
-        // before it that left something the board could not end then.
+        // before it that left something the board could not end then. Not those of the
+        // member's panes that run on.
         let programs: Vec<(String, cf_process::tree::Root)> = self
             .programs()
             .known
             .iter()
-            .filter(|known| known.member_id == member_id && Some(&known.pane_id) != done_with.as_ref())
+            .filter(|known| {
+                known.member_id == member_id
+                    && Some(&known.pane_id) != done_with.as_ref()
+                    && !others.contains(&known.pane_id)
+            })
             .map(|known| (known.pane_id.clone(), known.program.clone()))
             .collect();
         for (pane_id, program) in programs {
@@ -1672,7 +1764,12 @@ impl BoardRuntime {
         }
         // A terminal whose program the system could not name: nothing can be looked for
         // under it, so nothing is known to be gone.
-        if self.programs().unknown.iter().any(|(member, _)| *member == member_id) {
+        if self
+            .programs()
+            .unknown
+            .iter()
+            .any(|(member, pane_id)| *member == member_id && !others.contains(pane_id))
+        {
             gone = false;
         }
         self.ended_by_the_host(member_id, ends_now);
@@ -1689,41 +1786,42 @@ impl BoardRuntime {
         gone
     }
 
-    /// The newest message a member has not read.
-    fn newest_unread(&self, member_id: i64) -> Option<i64> {
-        self.board.ledger().newest_unread(member_id).ok().flatten()
+    /// The newest message that waits in a terminal.
+    fn newest_unread(&self, key: PaneKey) -> Option<i64> {
+        self.board.newest_unread(key.member, key.task).ok().flatten()
     }
 
-    /// The message a member is brought next: the head of what waits for it. A member is told
-    /// of this one, reads this one, and is told of the next when its turn has ended.
-    fn next_unread(&self, member_id: i64) -> Option<i64> {
-        self.board.next_unread(member_id).ok().flatten()
+    /// The message a terminal is brought next: the head of what waits there. It is told of
+    /// this one, reads this one, and is told of the next when its turn has ended.
+    fn next_unread(&self, key: PaneKey) -> Option<i64> {
+        self.board.next_unread(key.member, key.task).ok().flatten()
     }
 
-    /// Looks whether whoever leads a member wrote to it since the last pass: the person, or the
-    /// Chief to a worker. That is a new try at a member that was told and did not read: it is
-    /// told again of what waits at its head, and if that comes to nothing too, it is said
-    /// again. What others write behind an unread message is not a new try: a Chief that
-    /// does not read is not typed to again for each result that arrives, at a turn each,
-    /// and the person is told of it once, however many wait.
-    fn more_may_have_arrived(&self, member_id: i64) {
-        let newest = self.newest_unread(member_id);
+    /// Looks whether whoever leads a member wrote to it, in this terminal of its, since the
+    /// last pass: the person, or the Chief to a worker. That is a new try at a terminal that
+    /// was told and did not read: it is told again of what waits at its head, and if that
+    /// comes to nothing too, it is said again. What others write behind an unread message is
+    /// not a new try: a Chief that does not read is not typed to again for each result that
+    /// arrives, at a turn each, and the person is told of it once, however many wait.
+    fn more_may_have_arrived(&self, key: PaneKey) {
+        let newest = self.newest_unread(key);
         {
             let mut slots = self.slots();
-            let slot = slots.entry(member_id).or_default();
+            let slot = slots.entry(key).or_default();
             if newest <= slot.newest_seen {
                 return;
             }
             slot.newest_seen = newest;
         }
         let ledger = self.board.ledger();
-        // Whoever leads the member: the person, or the owner of the work it holds. The board's
-        // rule says who that is.
+        // Whoever leads the member: the person, or the owner of the work it holds there. The
+        // board's rule says who that is.
         let from_who_leads_it = match (
             newest.and_then(|id| ledger.message(id).ok().flatten()),
-            ledger.member(member_id).ok().flatten(),
+            ledger.member(key.member).ok().flatten(),
         ) {
             (Some(message), Some(member)) => {
+                let member = cf_ledger::Member { scope: key.task, ..member };
                 self.board.leads_it(&member, message.from).unwrap_or(false)
             }
             _ => false,
@@ -1731,7 +1829,7 @@ impl BoardRuntime {
         if !from_who_leads_it {
             return;
         }
-        if let Some(slot) = self.slots().get_mut(&member_id) {
+        if let Some(slot) = self.slots().get_mut(&key) {
             if let Some(live) = slot.live.as_mut() {
                 live.telling.more_arrived();
             }
@@ -1741,21 +1839,24 @@ impl BoardRuntime {
         }
     }
 
-    /// One pass: every member that has something unread is started, told, or left as it is.
-    /// What to do is the telling's to say; this only does it.
+    /// One pass: every terminal that has something unread is started, told, or left as it
+    /// is. What to do is the telling's to say; this only does it.
     fn deliver(self: &Arc<Self>) {
         self.write_down_those_in_a_turn();
-        // A member whose terminal could not take its conversation up is started once more, on
-        // a new one: whether or not anything waits for it, and in a paused project too, for
-        // it is the same start the person asked for.
-        let again: Vec<i64> = self
+        // A terminal of a task its member no longer holds (accepted, or given to another by a
+        // path that did not end it) is ended, and forgotten.
+        self.end_what_is_held_no_more();
+        // A terminal that could not take its conversation up is started once more, on a new
+        // one: whether or not anything waits for it, and in a paused project too, for it is
+        // the same start the person asked for.
+        let again: Vec<PaneKey> = self
             .slots()
             .iter()
             .filter(|(_, slot)| slot.start_as_new && slot.live.is_none())
-            .map(|(member_id, _)| *member_id)
+            .map(|(key, _)| *key)
             .collect();
-        for member_id in again {
-            self.start_as_new(member_id);
+        for key in again {
+            self.start_as_new(key);
         }
         // A Switch that waits for its Chief's or lead's turn to end.
         for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
@@ -1765,8 +1866,8 @@ impl BoardRuntime {
         let changed: Vec<i64> = self
             .slots()
             .iter()
-            .filter(|(_, slot)| slot.change_at_rest)
-            .map(|(member_id, _)| *member_id)
+            .filter(|(key, slot)| key.task.is_none() && slot.change_at_rest)
+            .map(|(key, _)| key.member)
             .collect();
         for member_id in changed {
             self.change_at_rest(member_id);
@@ -1775,17 +1876,55 @@ impl BoardRuntime {
             return;
         };
         for member_id in members {
-            let has_pane = self
-                .slots()
-                .get(&member_id)
-                .is_some_and(|slot| slot.live.is_some());
-            self.more_may_have_arrived(member_id);
-            if has_pane {
-                self.step(member_id);
-            } else {
-                self.start_for(member_id);
+            let Ok(Some(member)) = self.board.ledger().member(member_id) else {
+                continue;
+            };
+            for key in self.keys_of(&member) {
+                if self.next_unread(key).is_none() {
+                    continue;
+                }
+                let has_pane = self
+                    .slots()
+                    .get(&key)
+                    .is_some_and(|slot| slot.live.is_some());
+                self.more_may_have_arrived(key);
+                if has_pane {
+                    self.step(key);
+                } else {
+                    self.start_for(key);
+                }
+                self.tell_of_what_did_not_arrive(key);
             }
-            self.tell_of_what_did_not_arrive(member_id);
+        }
+    }
+
+    /// Ends the terminals of tasks their members no longer hold, and forgets them: one whose
+    /// task was accepted is ended by the accept itself; this is for whatever else took a task
+    /// out of a member's hand. Not waited for: whoever holds the board's turn may be doing it.
+    fn end_what_is_held_no_more(&self) {
+        let of_tasks: Vec<PaneKey> = self.slots().keys().filter(|key| key.task.is_some()).copied().collect();
+        let held_no_more: Vec<PaneKey> = of_tasks
+            .into_iter()
+            .filter(|key| {
+                let held = self.board.ledger().open_tasks_of(key.member).map(|open| open.iter().any(|task| Some(task.id) == key.task));
+                matches!(held, Ok(false))
+            })
+            .collect();
+        if held_no_more.is_empty() {
+            return;
+        }
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        for key in held_no_more {
+            let still = self.board.ledger().open_tasks_of(key.member).map(|open| open.iter().any(|task| Some(task.id) == key.task));
+            if matches!(still, Ok(false)) {
+                self.end_pane(key);
+                self.slots().remove(&key);
+                self.announce(key.member);
+            }
         }
     }
 
@@ -1806,7 +1945,8 @@ impl BoardRuntime {
             return Ok(());
         };
         let was = self.runs_on(&member);
-        let live_cut = self.slots().get(&member_id).and_then(|slot| slot.live.as_ref()).map(|live| {
+        let key = PaneKey::own(member_id);
+        let live_cut = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
             let cut = live.telling.in_turn();
             (
                 cut,
@@ -1825,7 +1965,7 @@ impl BoardRuntime {
             },
         };
         if had_terminal {
-            self.end_pane(member_id);
+            self.end_pane(key);
         }
         let next = RunsOn {
             model: switch.model.clone(),
@@ -1855,7 +1995,7 @@ impl BoardRuntime {
                 read_in_cut_turn,
             },
         )?;
-        if let Some(slot) = self.slots().get_mut(&member_id) {
+        if let Some(slot) = self.slots().get_mut(&key) {
             // A new harness, and a new start: what was said of the last ones is over.
             slot.failed_starts = 0;
             slot.start_error = None;
@@ -1879,7 +2019,7 @@ impl BoardRuntime {
         let now = self.now_ms();
         let waits = self
             .slots()
-            .get(&member_id)
+            .get(&PaneKey::own(member_id))
             .and_then(|slot| slot.live.as_ref())
             .is_some_and(|live| live.command_running || !live.telling.at_rest(now));
         if !waits {
@@ -1906,7 +2046,7 @@ impl BoardRuntime {
             .flatten()
             .is_some_and(|(on, _)| on == member.harness);
         let mut slots = self.slots();
-        let Some(slot) = slots.get_mut(&member.id) else {
+        let Some(slot) = slots.get_mut(&PaneKey::own(member.id)) else {
             return;
         };
         slot.change_at_rest = member.role.coordinates()
@@ -1941,9 +2081,10 @@ impl BoardRuntime {
             .ok()
             .flatten()
             .is_some_and(|(on, _)| on == member.harness);
+        let key = PaneKey::own(member_id);
         {
             let mut slots = self.slots();
-            let Some(slot) = slots.get_mut(&member_id) else {
+            let Some(slot) = slots.get_mut(&key) else {
                 return;
             };
             let Some(live) = slot.live.as_ref() else {
@@ -1960,11 +2101,11 @@ impl BoardRuntime {
                 return;
             }
         }
-        self.end_pane(member_id);
-        self.start_pane(&member);
+        self.end_pane(key);
+        self.start_pane(&member, key);
     }
 
-    fn start_as_new(self: &Arc<Self>, member_id: i64) {
+    fn start_as_new(self: &Arc<Self>, key: PaneKey) {
         // Not waited for: whoever holds the turn may be changing this member, and the next
         // pass comes in a moment.
         let _turn = match self.turn.try_lock() {
@@ -1974,37 +2115,37 @@ impl BoardRuntime {
         };
         let wanted = self
             .slots()
-            .get_mut(&member_id)
+            .get_mut(&key)
             .is_some_and(|slot| slot.live.is_none() && std::mem::take(&mut slot.start_as_new));
         if !wanted {
             return;
         }
-        if let Ok(Some(member)) = self.board.ledger().member(member_id) {
-            if !member.stopped && self.has_place(&member) {
-                self.start_pane(&member);
+        if let Ok(Some(member)) = self.board.ledger().member(key.member) {
+            if !member.stopped && self.has_place_for(&member, key) {
+                self.start_pane(&member, key);
             }
         }
     }
 
-    /// When the board has stopped trying to get what is unread to a worker, whoever decides
-    /// on its task is told, once: it told the terminal as often as it does and nothing came
-    /// of it, or the terminal could not be started. Reasons that wait on the person, on work
-    /// under way or on a moment passing are not this.
-    fn tell_of_what_did_not_arrive(&self, member_id: i64) {
-        let newest = self.next_unread(member_id);
-        let Ok(Some(member)) = self.board.ledger().member(member_id) else {
+    /// When the board has stopped trying to get what is unread to a worker's terminal, whoever
+    /// decides on its task is told, once: it told the terminal as often as it does and nothing
+    /// came of it, or the terminal could not be started. Reasons that wait on the person, on
+    /// work under way or on a moment passing are not this.
+    fn tell_of_what_did_not_arrive(&self, key: PaneKey) {
+        let newest = self.next_unread(key);
+        let Ok(Some(member)) = self.board.ledger().member(key.member) else {
             return;
         };
         // A worker that holds no task reads what waits with its next task: that is how it
         // is, nobody is at fault, and nothing anybody could run would change it.
-        if !self.has_place(&member) {
+        if !self.has_place_for(&member, key) {
             return;
         }
         // In a paused project nothing was tried: nobody is told that a member was not reached
         // while its terminal is not there. The project's own line says it is paused.
         let has_pane = self
             .slots()
-            .get(&member_id)
+            .get(&key)
             .is_some_and(|slot| slot.live.is_some());
         if !has_pane && self.is_paused(member.project_id) {
             return;
@@ -2014,7 +2155,7 @@ impl BoardRuntime {
         let stopped = member.stopped;
         let gave_up: Option<(String, GaveUp)> = {
             let mut slots = self.slots();
-            let slot = slots.entry(member_id).or_default();
+            let slot = slots.entry(key).or_default();
             let gave_up = match &slot.live {
                 Some(live) => live
                     .telling
@@ -2053,25 +2194,25 @@ impl BoardRuntime {
         let Some((why, gave_up)) = gave_up else {
             return;
         };
-        let written = if self.board.work_under_way(member_id).unwrap_or(false) {
+        let written = if self.board.work_under_way(key.member, key.task).unwrap_or(false) {
             // Told of by its task, and marked there: a host started again finds the mark.
             self.board
-                .tell_of(member_id, &Trouble::NotReached { why: &why, gave_up })
+                .tell_of(key.member, key.task, &Trouble::NotReached { why: &why, gave_up })
         } else {
-            // The Chief, or a worker that holds no work under way.
-            self.board.tell_of_member(member_id, &why, gave_up)
+            // The Chief, or a worker that holds no work under way there.
+            self.board.tell_of_member(key.member, key.task, &why, gave_up)
         };
         if let Ok(true) = written {
-            self.announce(member_id);
+            self.announce(key.member);
             // Whoever was written to is told in turn.
             self.wake.notify_one();
         }
     }
 
-    /// Starts a terminal for a member that has something to read and none running. This is a
-    /// change of the board, made with the board's turn held from the look to the terminal
-    /// being the member's: a task is never accepted in between.
-    fn start_for(self: &Arc<Self>, member_id: i64) {
+    /// Starts a terminal that has something to read and no pane running. This is a change of
+    /// the board, made with the board's turn held from the look to the terminal being the
+    /// member's: a task is never accepted in between.
+    fn start_for(self: &Arc<Self>, key: PaneKey) {
         // Not waited for: whoever holds the turn may be accepting this member's task, and the
         // next pass comes in a moment.
         let _turn = match self.turn.try_lock() {
@@ -2082,18 +2223,18 @@ impl BoardRuntime {
         // Looked at again, now that nothing else changes.
         let has_pane = self
             .slots()
-            .get(&member_id)
+            .get(&key)
             .is_some_and(|slot| slot.live.is_some());
-        if has_pane || self.next_unread(member_id).is_none() {
+        if has_pane || self.next_unread(key).is_none() {
             return;
         }
-        if let Ok(Some(member)) = self.board.ledger().member(member_id) {
+        if let Ok(Some(member)) = self.board.ledger().member(key.member) {
             // A member the person stopped is theirs to start again. A worker that holds no
             // task has nowhere to be started: what waits for it is read with its next task.
             // In a paused project nothing is started for what is unread: the person
             // resumes it.
-            if !member.stopped && self.has_place(&member) && !self.is_paused(member.project_id) {
-                self.start_pane(&member);
+            if !member.stopped && self.has_place_for(&member, key) && !self.is_paused(member.project_id) {
+                self.start_pane(&member, key);
             }
         }
     }
@@ -2109,14 +2250,28 @@ impl BoardRuntime {
                 .is_ok_and(|task| task.is_some())
     }
 
+    /// Whether this terminal of a member's has work to be started for: the Chief's or a lead's
+    /// own always; a task's while its member holds the task.
+    fn has_place_for(&self, member: &Member, key: PaneKey) -> bool {
+        if member.role.coordinates() {
+            return key.task.is_none();
+        }
+        key.task.is_some_and(|task| {
+            self.board
+                .ledger()
+                .open_tasks_of(member.id)
+                .is_ok_and(|open| open.iter().any(|held| held.id == task))
+        })
+    }
+
     /// Asks the member's telling what to do now, and does it. Asking and writing happen in one
     /// go, with the member's state held: no report of the harness's comes in between. What the
     /// pane was told is kept by its telling and nowhere else.
-    fn step(self: &Arc<Self>, member_id: i64) {
-        let newest = self.next_unread(member_id);
+    fn step(self: &Arc<Self>, key: PaneKey) {
+        let newest = self.next_unread(key);
         let now = self.now_ms();
         let mut slots = self.slots();
-        let Some(live) = slots.get_mut(&member_id).and_then(|slot| slot.live.as_mut()) else {
+        let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
             return;
         };
         if live.command_running {
@@ -2193,7 +2348,7 @@ impl BoardRuntime {
                                 Err(_) => Some(false),
                             },
                         };
-                        me.command_ended(member_id, &pane_id, ended_well, upto);
+                        me.command_ended(key, &pane_id, ended_well, upto);
                     });
                 match started {
                     Ok(_) => {
@@ -2205,17 +2360,17 @@ impl BoardRuntime {
             }
         }
         drop(slots);
-        self.announce(member_id);
+        self.announce(key.member);
     }
 
     /// The harness's own command for handing a line in is over. `ended_well` is `None` when
     /// it was stopped at its limit: it may have handed the line in before that, so the line
     /// is not typed on top; a turn that does not follow is what says it was not.
-    fn command_ended(&self, member_id: i64, pane_id: &str, ended_well: Option<bool>, upto: i64) {
+    fn command_ended(&self, key: PaneKey, pane_id: &str, ended_well: Option<bool>, upto: i64) {
         {
             let mut slots = self.slots();
             let Some(live) = slots
-                .get_mut(&member_id)
+                .get_mut(&key)
                 .and_then(|slot| slot.live.as_mut())
                 .filter(|live| live.pane_id == pane_id)
             else {
@@ -2229,37 +2384,47 @@ impl BoardRuntime {
             }
         }
         self.wake.notify_one();
-        self.announce(member_id);
+        self.announce(key.member);
     }
 
     /// Where a member's pane runs: in the project's folder, every member. The board makes no
-    /// folder for anybody. A worker that holds no task has no pane.
-    fn place(&self, member: &Member, project: &Project) -> Result<PathBuf, String> {
-        if !member.role.coordinates() {
-            self.board
-                .ledger()
-                .open_task_of(member.id)
-                .map_err(|e| e.to_string())?
-                .ok_or("it holds no task")?;
+    /// folder for anybody. A worker's terminal is a task's, for as long as it holds the task.
+    fn place(&self, member: &Member, project: &Project, key: PaneKey) -> Result<PathBuf, String> {
+        if !self.has_place_for(member, key) {
+            return Err(match key.task {
+                Some(task) => format!("it does not hold {}", cf_proto::board::task_label(task)),
+                None => "it holds no task".to_owned(),
+            });
         }
         Ok(PathBuf::from(&project.dir))
     }
 
-    fn start_pane(self: &Arc<Self>, member: &Member) {
+    /// Where a terminal's launch writes its own files: the member's folder for the Chief's or
+    /// a lead's own; one beside it for each task's (`w1.T-7`), so that two terminals of a
+    /// member never write over each other's.
+    fn launch_dir(&self, project: &Project, member: &Member, key: PaneKey) -> PathBuf {
+        let name = match key.task {
+            Some(task) => format!("{}.{}", member.name, cf_proto::board::task_label(task)),
+            None => member.name.clone(),
+        };
+        self.cfg.launches_root.join(&project.slug).join(name)
+    }
+
+    fn start_pane(self: &Arc<Self>, member: &Member, key: PaneKey) {
         // A Chief or a lead taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = self.own_model_at_reopen(member);
         let member = own.as_ref().unwrap_or(member);
         if self
             .slots()
-            .get(&member.id)
+            .get(&key)
             .is_some_and(|slot| slot.failed_starts >= START_TRIES)
         {
             return;
         }
-        let started = self.try_start(member);
+        let started = self.try_start(member, key);
         let mut slots = self.slots();
-        let slot = slots.entry(member.id).or_default();
+        let slot = slots.entry(key).or_default();
         match started {
             Ok((live, pane)) => {
                 if let Some(old) = slot.ended_pane.take() {
@@ -2270,7 +2435,9 @@ impl BoardRuntime {
                 // Started on what the member runs on now: a change waiting for rest is in it.
                 slot.change_at_rest = false;
                 // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
-                let _ = self.board.ledger().turn_ended(member.id);
+                if key.task.is_none() {
+                    let _ = self.board.ledger().turn_ended(member.id);
+                }
                 let mut live = live;
                 let mut ended = std::mem::take(&mut slot.ended_before);
                 if !ended.is_empty() {
@@ -2280,7 +2447,7 @@ impl BoardRuntime {
                 }
                 slot.live = Some(live);
                 drop(slots);
-                self.rt.spawn(Arc::clone(self).watch(member.id, pane));
+                self.rt.spawn(Arc::clone(self).watch(key, pane));
             }
             Err(why) => {
                 // Counted like a harness that ended at start: not tried over and over.
@@ -2291,13 +2458,13 @@ impl BoardRuntime {
         }
     }
 
-    fn try_start(&self, member: &Member) -> Result<(LivePane, Arc<PaneHandle>), String> {
+    fn try_start(&self, member: &Member, key: PaneKey) -> Result<(LivePane, Arc<PaneHandle>), String> {
         let ledger = self.board.ledger();
         let project = ledger
             .project(member.project_id)
             .map_err(|e| e.to_string())?
             .ok_or("its project is gone")?;
-        let place = self.place(member, &project)?;
+        let place = self.place(member, &project, key)?;
         // A member works in its own folder or is not started: a harness started anywhere else
         // would do there whatever it may do without asking.
         if !place.is_dir() {
@@ -2308,11 +2475,7 @@ impl BoardRuntime {
             .get(member.harness.as_str())
             .ok_or_else(|| format!("this host has no harness named {}", member.harness))?;
 
-        let launch_dir = self
-            .cfg
-            .launches_root
-            .join(&project.slug)
-            .join(&member.name);
+        let launch_dir = self.launch_dir(&project, member, key);
 
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
@@ -2321,9 +2484,15 @@ impl BoardRuntime {
         // Whether it does the work with its own hands, as it was at this start: told to the
         // board's tools too, which hand the role's text to a harness that reads it there.
         let own_hands = if member.own_hands { "1" } else { "0" };
+        // A task's terminal is handed the task's number with its member's pass: its calls are
+        // that task's, to the board's tools too.
+        let pass = match key.task {
+            Some(task) => format!("{}/{task}", member.pass),
+            None => member.pass.clone(),
+        };
         let agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
-            ("CF4_MEMBER".to_owned(), member.pass.clone()),
+            ("CF4_MEMBER".to_owned(), pass.clone()),
             ("CF4_ROLE".to_owned(), role.to_owned()),
             ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
@@ -2335,7 +2504,7 @@ impl BoardRuntime {
             args: vec!["mcp".to_owned()],
             env: vec![
                 ("CF4_SOCKET".to_owned(), socket),
-                ("CF4_MEMBER".to_owned(), member.pass.clone()),
+                ("CF4_MEMBER".to_owned(), pass),
                 ("CF4_ROLE".to_owned(), role.to_owned()),
                 ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
                 // The roles its team holds, for a coordinator's text the board's tools give.
@@ -2346,16 +2515,11 @@ impl BoardRuntime {
         // As the harness itself will resolve it: a folder trusted for the launch is named so.
         let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
         // The conversation it comes back to: its own for a member that outlives its tasks (the
-        // Chief, a lead across its features), its task's for a worker. One that was kept under
-        // this harness is taken up; with none, a new one is named. None is added when the
-        // member's own arguments already say which conversation it is to be in.
-        let of_task = match member.role {
-            MemberRole::Chief | MemberRole::Lead => None,
-            _ => ledger
-                .open_task_of(member.id)
-                .map_err(|e| e.to_string())?
-                .map(|task| task.id),
-        };
+        // Chief, a lead across its features), its task's for a worker's terminal of that task.
+        // One that was kept under this harness is taken up; with none, a new one is named. None
+        // is added when the member's own arguments already say which conversation it is to be
+        // in.
+        let of_task = key.task;
         let kept = ledger
             .conversation_of(member.id, of_task)
             .map_err(|e| e.to_string())?
@@ -2489,47 +2653,48 @@ impl BoardRuntime {
         ))
     }
 
-    /// Follows one member's pane: what it reports, when its turn ends, and when it is gone.
-    async fn watch(self: Arc<Self>, member_id: i64, pane: Arc<PaneHandle>) {
+    /// Follows one terminal's pane: what it reports, when its turn ends, and when it is gone.
+    async fn watch(self: Arc<Self>, key: PaneKey, pane: Arc<PaneHandle>) {
         let pane_id = pane.pane_id().to_owned();
         let mut events = pane.subscribe();
         // What was reported before this began to listen.
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
-            self.reported(member_id, &pane_id, Some((root.state, root.msg)));
+            self.reported(key, &pane_id, Some((root.state, root.msg)));
         }
         let mut alive = now.alive;
         while alive {
             match events.recv().await {
                 // With no root report, the harness has taken its report back.
                 Ok(PaneEvent::StatusChanged { root, .. }) => {
-                    self.reported(member_id, &pane_id, root.map(|root| (root.state, root.msg)));
+                    self.reported(key, &pane_id, root.map(|root| (root.state, root.msg)));
                 }
                 Ok(PaneEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     alive = false;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let now = pane.snapshot();
-                    self.reported(member_id, &pane_id, now.root_status.map(|root| (root.state, root.msg)));
+                    self.reported(key, &pane_id, now.root_status.map(|root| (root.state, root.msg)));
                     alive = now.alive;
                 }
                 Ok(_) => {}
             }
         }
-        self.pane_ended(member_id, &pane_id);
+        self.pane_ended(key, &pane_id);
         // A program that ended by itself may have left something running: that is ended
         // too, so that nothing of a terminal that is gone works on in the project's folder.
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
     }
 
-    /// What a member's harness reports now: its state, and the line of text it sent with it.
+    /// What a terminal's harness reports now: its state, and the line of text it sent with it.
     fn reported(
         self: &Arc<Self>,
-        member_id: i64,
+        key: PaneKey,
         pane_id: &str,
         report: Option<(ProgramState, Option<String>)>,
     ) {
+        let member_id = key.member;
         let (state, line) = match report {
             Some((state, line)) => (Some(state), line),
             None => (None, None),
@@ -2541,7 +2706,7 @@ impl BoardRuntime {
         {
             let mut slots = self.slots();
             let Some(live) = slots
-                .get_mut(&member_id)
+                .get_mut(&key)
                 .and_then(|slot| slot.live.as_mut())
                 .filter(|live| live.pane_id == pane_id)
             else {
@@ -2567,8 +2732,10 @@ impl BoardRuntime {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
             }
-            // Kept in the store as well: a host started again knows a turn was cut as it ended.
+            // A Chief's or a lead's is kept in the store as well: a host started again knows a
+            // turn was cut as it ended, for a Switch.
             match (was_in_turn, live.telling.in_turn()) {
+                _ if key.task.is_some() => {}
                 (false, true) => {
                     let _ = self.board.ledger().turn_began(member_id, live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
                 }
@@ -2587,14 +2754,14 @@ impl BoardRuntime {
                 // comes late does not count for the pane that follows it.
                 match live.last_reply.clone() {
                     None => {
-                        let _ = self.board.turn_ended(member_id);
+                        let _ = self.board.turn_ended(member_id, key.task);
                     }
                     // What the agent said came with this very report: it is this turn's.
                     // A report carries one line: the first of what was said.
                     Some(LastReply::WithReport) => {
                         let _ = self
                             .board
-                            .turn_ended_saying_its_first_line(member_id, line.as_deref());
+                            .turn_ended_saying_its_first_line(member_id, key.task, line.as_deref());
                     }
                     // Its harness leaves what the agent said in a file. What is there is
                     // handed on, whatever still waits for the member: the board keeps the
@@ -2602,9 +2769,9 @@ impl BoardRuntime {
                     // when the board would write something of this turn's end.
                     Some(LastReply::File(path)) => match said_since(&path, live.turn_began_ms) {
                         Some(said) => {
-                            let _ = self.board.turn_ended_saying(member_id, Some(&said));
+                            let _ = self.board.turn_ended_saying(member_id, key.task, Some(&said));
                         }
-                        None if self.board.turn_end_counts(member_id).unwrap_or(false) => {
+                        None if self.board.turn_end_counts(member_id, key.task).unwrap_or(false) => {
                             awaited = Some((path, live.turn_began_ms));
                         }
                         None => {}
@@ -2614,7 +2781,7 @@ impl BoardRuntime {
         }
         if let Some((path, began)) = awaited {
             self.rt
-                .spawn(Arc::clone(self).turn_ended_once_said(member_id, pane_id.to_owned(), path, began));
+                .spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
         }
         // What runs under its terminal is written down at each report: its harness as it
         // is once started, and what a turn has running as it begins and ends.
@@ -2630,7 +2797,7 @@ impl BoardRuntime {
         // it after something that is over. It is told when the error still stands.
         if errored {
             self.rt
-                .spawn(Arc::clone(self).told_of_an_error_that_stands(member_id, pane_id.to_owned(), line));
+                .spawn(Arc::clone(self).told_of_an_error_that_stands(key, pane_id.to_owned(), line));
         }
         self.wake.notify_one();
         self.announce(member_id);
@@ -2639,11 +2806,11 @@ impl BoardRuntime {
     /// Tells of a harness's own error once it has stood for a moment: the same terminal
     /// still reports it. The board's rule says whether there is work under way, and whether
     /// the round was told of already.
-    async fn told_of_an_error_that_stands(self: Arc<Self>, member_id: i64, pane_id: String, said: Option<String>) {
+    async fn told_of_an_error_that_stands(self: Arc<Self>, key: PaneKey, pane_id: String, said: Option<String>) {
         tokio::time::sleep(ERROR_STANDS).await;
         let stands = self
             .slots()
-            .get(&member_id)
+            .get(&key)
             .and_then(|slot| slot.live.as_ref())
             .is_some_and(|live| {
                 live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error)
@@ -2652,13 +2819,14 @@ impl BoardRuntime {
             return;
         }
         let told = self.board.tell_of(
-            member_id,
+            key.member,
+            key.task,
             &Trouble::HarnessError {
                 said: said.as_deref(),
             },
         );
         if let Ok(true) = told {
-            self.announce(member_id);
+            self.announce(key.member);
             // Whoever was written to is told in turn.
             self.wake.notify_one();
         }
@@ -2670,7 +2838,7 @@ impl BoardRuntime {
     /// turn's own end is looked at.
     async fn turn_ended_once_said(
         self: Arc<Self>,
-        member_id: i64,
+        key: PaneKey,
         pane_id: String,
         path: PathBuf,
         began: Option<u64>,
@@ -2686,29 +2854,30 @@ impl BoardRuntime {
         {
             let slots = self.slots();
             let still_its_turn_end = slots
-                .get(&member_id)
+                .get(&key)
                 .and_then(|slot| slot.live.as_ref())
                 .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
             if !still_its_turn_end {
                 return;
             }
-            let _ = self.board.turn_ended_saying(member_id, said.as_deref());
+            let _ = self.board.turn_ended_saying(key.member, key.task, said.as_deref());
         }
         self.wake.notify_one();
-        self.announce(member_id);
+        self.announce(key.member);
     }
 
-    fn pane_ended(&self, member_id: i64, pane_id: &str) {
+    fn pane_ended(&self, key: PaneKey, pane_id: &str) {
+        let member_id = key.member;
         {
             let mut slots = self.slots();
-            let Some(slot) = slots.get_mut(&member_id) else {
+            let Some(slot) = slots.get_mut(&key) else {
                 return;
             };
             // A pane the board itself ended (its task was accepted) is no longer the member's.
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
-            if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            if key.task.is_none() && !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 let _ = self.board.ledger().turn_ended(member_id);
             }
             // A terminal that was started to take a conversation up and ended before it got
@@ -2757,8 +2926,8 @@ impl BoardRuntime {
         // nothing starts it again: whoever decides on the task is told, once.
         if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             if let Ok(Some(member)) = self.board.ledger().member(member_id) {
-                if let Ok(Some(_)) = self.board.under_way_with_nothing_to_read(&member) {
-                    let _ = self.board.tell_of(member_id, &Trouble::TerminalEnded);
+                if let Ok(Some(_)) = self.board.under_way_with_nothing_to_read(&member, key.task) {
+                    let _ = self.board.tell_of(member_id, key.task, &Trouble::TerminalEnded);
                 }
             }
         }
@@ -2776,26 +2945,108 @@ impl BoardRuntime {
 
     // Views
 
-    /// A member as the board shows it. Why it is not getting on is said to whoever reads:
-    /// to the person with what the person can do; to a member's agent, which can neither
-    /// start a member nor look at a terminal, with what it can.
+    /// A member as the board shows it, with each of its terminals. Why it is not getting on is
+    /// said to whoever reads: to the person with what the person can do; to a member's agent,
+    /// which can neither start a member nor look at a terminal, with what it can.
     fn member_view(&self, member: &Member, for_the_person: bool) -> Result<MemberView, BoardError> {
         let ledger = self.board.ledger();
         let unread = ledger.unread_for_member(member.id)?;
-        // What it is to be brought next: the telling is of that one.
-        let newest = self.board.next_unread(member.id)?;
         let runs = self.runs_on(member);
+        let keys = self.keys_of(member);
+        let first = keys.first().copied().unwrap_or(PaneKey::own(member.id));
+        let mut shown = Vec::with_capacity(keys.len());
+        for key in &keys {
+            shown.push((*key, self.terminal_shown(member, *key, for_the_person)?));
+        }
         let restarts_at_rest = self
             .slots()
-            .get(&member.id)
+            .get(&PaneKey::own(member.id))
             .is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
         let switching_to = self.board.ledger().switch_of(member.id)?.map(|switch| {
             RunsOn { model: switch.model, model_name: switch.model_name, effort: switch.effort, args: Vec::new() }
                 .words(&switch.harness)
         });
-        let (pane_id, start_error, started_on) = {
+        // Said only of a terminal that runs on something else than the member does now.
+        let started_on = self
+            .slots()
+            .get(&first)
+            .and_then(|slot| slot.live.as_ref())
+            .map(|live| &live.started_on)
+            .filter(|(harness, was)| *harness != member.harness || *was != runs)
+            .map(|(harness, was)| was.words(harness));
+        // Of the terminals that run now: how each came to be on the conversation it is on, and
+        // what was done about what the terminals before it left running; a task's with the task.
+        let note: Vec<String> = keys
+            .iter()
+            .filter_map(|key| {
+                let slots = self.slots();
+                let slot = slots.get(key)?;
+                slot.live.as_ref()?;
+                let said: Vec<String> = [slot.note.clone(), slot.live.as_ref().and_then(|live| live.left.clone())]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if said.is_empty() {
+                    return None;
+                }
+                let said = said.join("; ");
+                Some(match key.task {
+                    Some(task) if keys.len() > 1 => format!("{}: {said}", cf_proto::board::task_label(task)),
+                    _ => said,
+                })
+            })
+            .collect();
+        let (pane_id, running, status, held) = shown
+            .first()
+            .map(|(_, shown)| (shown.pane_id.clone(), shown.running, shown.status.clone(), shown.held.clone()))
+            .unwrap_or_default();
+        let terminals = shown
+            .into_iter()
+            .filter_map(|(key, shown)| {
+                Some(TerminalView {
+                    task: key.task.map(cf_proto::board::task_label),
+                    pane_id: shown.pane_id?,
+                    running: shown.running,
+                    status: shown.status,
+                    held: shown.held,
+                })
+            })
+            .collect();
+        Ok(MemberView {
+            name: member.name.clone(),
+            role: member.role,
+            own_hands: member.own_hands,
+            tier: member.tier,
+            harness: member.harness.clone(),
+            model: runs.model,
+            effort: runs.effort,
+            model_name: runs.model_name,
+            args: runs.args,
+            pane_id,
+            running,
+            status,
+            unread: u32::try_from(unread.len()).unwrap_or(u32::MAX),
+            held,
+            stopped: member.stopped,
+            started_on: started_on.filter(|_| running),
+            restarts_at_rest: restarts_at_rest && running,
+            switching_to,
+            note: (!note.is_empty()).then(|| note.join("; ")),
+            terminals,
+        })
+    }
+
+    /// One terminal of a member's as the board shows it: its pane (running, or ended with its
+    /// last screen kept), what its harness reports, and why it is not getting on, when it is
+    /// not.
+    fn terminal_shown(&self, member: &Member, key: PaneKey, for_the_person: bool) -> Result<Shown, BoardError> {
+        let unread = self.board.waiting_for(key.member, key.task)?;
+        // What it is to be brought next: the telling is of that one.
+        let newest = self.next_unread(key);
+        let has_place = self.has_place_for(member, key);
+        let (pane_id, start_error) = {
             let slots = self.slots();
-            let slot = slots.get(&member.id);
+            let slot = slots.get(&key);
             (
                 slot.and_then(|s| {
                     s.live
@@ -2804,18 +3055,18 @@ impl BoardRuntime {
                         .or_else(|| s.ended_pane.clone())
                 }),
                 slot.and_then(|s| s.start_error.clone()),
-                // Said only of a terminal that runs on something else than the member does now.
-                slot.and_then(|s| s.live.as_ref())
-                    .map(|live| &live.started_on)
-                    .filter(|(harness, was)| *harness != member.harness || *was != runs)
-                    .map(|(harness, was)| was.words(harness)),
             )
+        };
+        // The command that shows its last screen: a task's names the task.
+        let screen = match key.task {
+            Some(task) if !member.role.coordinates() => format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task)),
+            _ => format!("cf4 screen {}", member.name),
         };
         let start_error = start_error.map(|why| {
             if why != ENDED_AS_IT_STARTED {
                 why
             } else if for_the_person {
-                format!("{why}; its last screen: cf4 screen {}", member.name)
+                format!("{why}; its last screen: {screen}")
             } else {
                 format!("{why}; only the person can look at its terminal")
             }
@@ -2827,30 +3078,26 @@ impl BoardRuntime {
             .filter(|snapshot| snapshot.alive);
         let running = live.is_some();
         let status = live.and_then(|snapshot| snapshot.root_status);
-        // In a paused project no terminal is started by the board: said of each member that
-        // would have one (not of one the person stopped, nor of a worker with no task).
-        let waits_for_resume =
-            !running && !member.stopped && self.is_paused(member.project_id) && self.has_place(member);
+        // In a paused project no terminal is started by the board: said of each terminal that
+        // would run (not of a member the person stopped, nor of a worker with no task).
+        let waits_for_resume = !running && !member.stopped && self.is_paused(member.project_id) && has_place;
         let held = if waits_for_resume {
             Some(if for_the_person {
                 "the project is paused; resume it with: cf4 project resume".to_owned()
             } else {
                 "the project is paused; only the person can resume it".to_owned()
             })
-        } else if unread.is_empty() {
-            // Nothing waits to be read, so nothing would start a terminal for it. A member
-            // that needs one all the same says so: the last start failed, or its terminal
-            // is gone in the middle of its task. The person starts it.
-            // Only of a member that has somewhere to be started: the Chief, or a worker that
-            // holds a task.
-            let has_place = member.role.coordinates()
-                || ledger.open_task_of(member.id)?.is_some();
+        } else if unread == 0 {
+            // Nothing waits to be read there, so nothing would start a terminal for it. One
+            // that is needed all the same says so: the last start failed, or the terminal is
+            // gone in the middle of its task. The person starts it.
+            // Only of a terminal that has work to be started for: the Chief's, or a task's.
             if running || member.stopped || !has_place {
                 None
             } else if let Some(why) = start_error {
                 Some(why)
             } else {
-                self.board.under_way_with_nothing_to_read(member)?.map(|task| {
+                self.board.under_way_with_nothing_to_read(member, key.task)?.map(|task| {
                     let task = cf_proto::board::task_label(task.id);
                     if for_the_person {
                         format!(
@@ -2867,7 +3114,7 @@ impl BoardRuntime {
                     }
                 })
             }
-        } else if !self.has_place(member) {
+        } else if !has_place {
             // A worker with no task has no terminal, stopped or not, and nothing to run
             // would bring one up.
             Some("it holds no task; it reads what waits with its next task".to_owned())
@@ -2880,14 +3127,14 @@ impl BoardRuntime {
         } else {
             let from_pane = self
                 .slots()
-                .get(&member.id)
+                .get(&key)
                 .and_then(|slot| slot.live.as_ref())
                 .map(|live| live.telling.held(self.now_ms(), newest));
             // Where looking at its terminal is what helps, the board says how to the
             // person; a member's agent cannot look, and is told who can.
             let look = |why: &str| {
                 if for_the_person {
-                    format!("{why}; see: cf4 screen {}", member.name)
+                    format!("{why}; see: {screen}")
                 } else {
                     format!("{why}; only the person can look at its terminal")
                 }
@@ -2915,42 +3162,7 @@ impl BoardRuntime {
                 }),
             }
         };
-        Ok(MemberView {
-            name: member.name.clone(),
-            role: member.role,
-            own_hands: member.own_hands,
-            tier: member.tier,
-            harness: member.harness.clone(),
-            model: runs.model,
-            effort: runs.effort,
-            model_name: runs.model_name,
-            args: runs.args,
-            pane_id,
-            running,
-            status,
-            unread: u32::try_from(unread.len()).unwrap_or(u32::MAX),
-            held,
-            stopped: member.stopped,
-            started_on: started_on.filter(|_| running),
-            restarts_at_rest: restarts_at_rest && running,
-            switching_to,
-            // Of the terminal that runs now: how it came to be on the conversation it is
-            // on, and what was done about what the terminals before it left running.
-            note: self
-                .slots()
-                .get(&member.id)
-                .map(|slot| {
-                    let said: Vec<String> = [
-                        slot.note.clone(),
-                        slot.live.as_ref().and_then(|live| live.left.clone()),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                    said.join("; ")
-                })
-                .filter(|said| running && !said.is_empty()),
-        })
+        Ok(Shown { pane_id, running, status, held })
     }
 
     fn view(&self, project: &Project, caller: &Caller) -> Result<BoardView, BoardError> {

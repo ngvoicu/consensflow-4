@@ -29,7 +29,8 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   // The workers' terminals the person asked to see, for each project: a terminal shown
   // stays shown across a switch of project and back.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
-  const [reveal, setReveal] = useState<{ member: string; n: number } | null>(null);
+  // The terminal to bring into view: a member's, or one task's of a member that takes tasks.
+  const [reveal, setReveal] = useState<{ member: string; task: string | null; n: number } | null>(null);
   const [openTask, setOpenTask] = useState<string | null>(null);
   const [dialog, setDialog] = useState<
     | { kind: "new" }
@@ -182,7 +183,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   const shown = (project && shownIn[project]) || [];
   const waiting = board ? waitingForYou(board).unread : 0;
 
-  const showTerminal = (member: string) => {
+  const showTerminal = (member: string, task: string | null = null) => {
     if (!board) {
       return;
     }
@@ -193,7 +194,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
       setShownIn((was) => ({ ...was, [board.project.slug]: [...(was[board.project.slug] ?? []), member] }));
     }
     unfold("dock");
-    setReveal((was) => ({ member, n: (was?.n ?? 0) + 1 }));
+    setReveal((was) => ({ member, task, n: (was?.n ?? 0) + 1 }));
   };
   const hideTerminal = (member: string) => {
     if (board) {
@@ -352,7 +353,7 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
             <section className="stage" aria-label="Terminals" />
           </aside>
         )}
-        {board && task ? <TaskDrawer key={task.id} bridge={link} board={board} task={task} onClose={() => setOpenTask(null)} onChanged={refresh} /> : null}
+        {board && task ? <TaskDrawer key={task.id} bridge={link} board={board} task={task} onShowTerminal={showTerminal} onClose={() => setOpenTask(null)} onChanged={refresh} /> : null}
         {said ? (
           <p className="status" role="status" aria-live="polite">
             {said}

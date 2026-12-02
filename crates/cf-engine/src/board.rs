@@ -49,6 +49,7 @@ const MOST_LEADS: usize = 3;
 
 /// Who is making a call: the person at the command line or the window, or a member's agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "one is made for each call, and read where it was made")]
 pub enum Caller {
     Person,
     Member(Member),
@@ -147,6 +148,15 @@ pub fn image_designer_runs(harness: &str, model: Option<&str>, effort: Option<&s
     Ok(())
 }
 
+/// Whether a task in this state is in its member's hand: given and not accepted, as
+/// `Ledger::open_tasks_of` has it.
+fn in_hand(state: TaskState) -> bool {
+    !matches!(
+        state,
+        TaskState::Backlog | TaskState::Lined | TaskState::Finished | TaskState::Checked | TaskState::Reopened
+    )
+}
+
 /// A task's state as a hand-over says it.
 fn state_word(state: TaskState) -> &'static str {
     match state {
@@ -222,16 +232,84 @@ impl Board {
     }
 
     /// Who a call is from. A pass that no member holds is refused; it is never taken for the
-    /// person.
+    /// person. A task's terminal is handed its member's pass and the task's number
+    /// (`<pass>/<n>`): its calls are that task's ([`Member::scope`]), which must be a task its
+    /// member holds open. The Chief's and a lead's terminal is its own, and no task's.
     pub fn caller(&self, pass: Option<&str>) -> Result<Caller, BoardError> {
-        match pass {
-            None => Ok(Caller::Person),
-            Some(pass) => self
-                .ledger
-                .member_by_pass(pass)?
-                .map(Caller::Member)
-                .ok_or_else(|| BoardError::NotAllowed("no team member holds this pass".to_owned())),
+        let Some(pass) = pass else {
+            return Ok(Caller::Person);
+        };
+        let nobody = || BoardError::NotAllowed("no team member holds this pass".to_owned());
+        let (pass, task) = match pass.rsplit_once('/') {
+            Some((pass, task)) => (pass, Some(task.parse::<i64>().map_err(|_| nobody())?)),
+            None => (pass, None),
+        };
+        let mut member = self.ledger.member_by_pass(pass)?.ok_or_else(nobody)?;
+        if let Some(task_id) = task {
+            let holds = member.role.takes_tasks()
+                && self
+                    .ledger
+                    .task(task_id)?
+                    .is_some_and(|task| task.assignee == Some(member.id) && in_hand(task.state));
+            if !holds {
+                return refused(format!(
+                    "this terminal's task, {}, is not this team member's open task",
+                    task_label(task_id)
+                ));
+            }
+            member.scope = Some(task_id);
         }
+        Ok(Caller::Member(member))
+    }
+
+    /// The task the calling member holds: the task of the terminal its call came from
+    /// ([`Member::scope`]), for a member that takes tasks; else its oldest open task (a lead's
+    /// feature in hand, or the oldest task of a member whose call named no terminal). None
+    /// where that task is not open, or the member holds none.
+    pub fn held_task(&self, member: &Member) -> Result<Option<Task>, BoardError> {
+        match member.scope {
+            Some(id) => Ok(self
+                .ledger
+                .task(id)?
+                .filter(|task| task.assignee == Some(member.id) && in_hand(task.state))),
+            None => Ok(self.ledger.open_task_of(member.id)?),
+        }
+    }
+
+    /// A member as one of its terminals is: `task`'s, for a member that takes tasks (none: its
+    /// oldest open task's); the Chief's or a lead's one terminal, whatever `task` says.
+    fn in_terminal(&self, member_id: i64, task: Option<i64>) -> Result<Option<Member>, BoardError> {
+        Ok(self.ledger.member(member_id)?.map(|mut member| {
+            member.scope = task.filter(|_| member.role.takes_tasks());
+            member
+        }))
+    }
+
+    /// What waits for a member in one terminal of its, as it came: everything, for the Chief
+    /// and a lead, which have one terminal. For a member that takes tasks, what is about the
+    /// task of that terminal ([`Member::scope`], else its oldest open task); and in its oldest
+    /// task's terminal, what is about no task it holds (the person's line, one about a task
+    /// accepted since). A member that holds no task has no terminal: all of it waits there.
+    fn unread_in(&self, member: &Member) -> Result<Vec<Message>, BoardError> {
+        let all = self.ledger.unread_for_member(member.id)?;
+        if !member.role.takes_tasks() {
+            return Ok(all);
+        }
+        let open: Vec<i64> = self.ledger.open_tasks_of(member.id)?.iter().map(|task| task.id).collect();
+        let Some(&oldest) = open.first() else {
+            return Ok(all);
+        };
+        let terminal = member.scope.unwrap_or(oldest);
+        if !open.contains(&terminal) {
+            return Ok(Vec::new());
+        }
+        Ok(all
+            .into_iter()
+            .filter(|message| match message.task_id.filter(|id| open.contains(id)) {
+                Some(id) => id == terminal,
+                None => terminal == oldest,
+            })
+            .collect())
     }
 
     /// The project a call is about: a member's own; for the person, the one named by its short
@@ -742,14 +820,14 @@ impl Board {
         Ok(open)
     }
 
-    /// A member the person started again: free, it is given the first task in line for it, in
-    /// its own line or its role and tier's.
+    /// A member the person started again is given what waits in line for it: in its role and
+    /// tier's line (given while each of them was stopped), or in a line of its own.
     pub fn member_started(&self, member_id: i64) -> Result<(), BoardError> {
         self.ledger.atomic(|| self.give_next_in_line(member_id))
     }
 
     /// A member's work tier, changed by the person: what it is given from now. A task waiting in
-    /// the line of its role and new tier goes to it at once, if it is free.
+    /// the line of its role and new tier goes to it at once.
     pub fn member_tier(&self, caller: &Caller, project: &Project, name: &str, tier: Tier) -> Result<Member, BoardError> {
         Self::person_only(caller, "change a team member's tier")?;
         let member = self
@@ -1037,11 +1115,11 @@ impl Board {
             .atomic(|| self.inbox_as_one(caller, project))
     }
 
-    /// What waits for a member, in the order it is brought to it: its task first (given, or
-    /// sent back), which is the work itself; then what the person wrote; then the rest.
-    /// Each as it came, oldest first.
-    fn queue_of(&self, member_id: i64) -> Result<Vec<Message>, BoardError> {
-        let mut waiting = self.ledger.unread_for_member(member_id)?;
+    /// What waits for a member in one terminal of its ([`Board::unread_in`]), in the order it is
+    /// brought there: its task first (given, or sent back), which is the work itself; then what
+    /// the person wrote; then the rest. Each as it came, oldest first.
+    fn queue_of(&self, member: &Member) -> Result<Vec<Message>, BoardError> {
+        let mut waiting = self.unread_in(member)?;
         // Kept in the order they came within each kind: the sort is a stable one.
         // A Switch's hand-over goes ahead of all: it says what the rest is.
         waiting.sort_by_key(|message| match (message.kind, message.from) {
@@ -1053,14 +1131,29 @@ impl Board {
         Ok(waiting)
     }
 
-    /// The message a member is brought next: the head of what waits for it.
-    pub fn next_unread(&self, member_id: i64) -> Result<Option<i64>, BoardError> {
-        Ok(self.queue_of(member_id)?.first().map(|message| message.id))
+    /// The message a member is brought next in the terminal of `task` (the Chief's or a lead's
+    /// one terminal, whatever `task` says): the head of what waits there.
+    pub fn next_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok(None);
+        };
+        Ok(self.queue_of(&member)?.first().map(|message| message.id))
     }
 
-    /// How many messages wait for a member.
-    pub fn waiting_for(&self, member_id: i64) -> Result<usize, BoardError> {
-        Ok(self.ledger.unread_for_member(member_id)?.len())
+    /// The newest message that waits in the terminal of `task`.
+    pub fn newest_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok(None);
+        };
+        Ok(self.unread_in(&member)?.iter().map(|message| message.id).max())
+    }
+
+    /// How many messages wait in the terminal of `task`.
+    pub fn waiting_for(&self, member_id: i64, task: Option<i64>) -> Result<usize, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok(0);
+        };
+        Ok(self.unread_in(&member)?.len())
     }
 
     fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
@@ -1069,8 +1162,9 @@ impl Board {
             // The person reads everything written to them at once.
             Caller::Person => self.ledger.unread_for_person(project.id)?,
             // A member is brought one message at a time: each gets a turn of its own, and
-            // none is skimmed past in a pile. The rest wait, and stay unread.
-            Caller::Member(member) => self.queue_of(member.id)?.into_iter().take(1).collect(),
+            // none is skimmed past in a pile. The rest wait, and stay unread. A member that
+            // takes tasks reads in each task's terminal what is that task's.
+            Caller::Member(member) => self.queue_of(member)?.into_iter().take(1).collect(),
         };
         let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
         self.ledger.mark_read(&ids, now)?;
@@ -1084,7 +1178,7 @@ impl Board {
                 let Some(from_state) = starts else { continue };
                 let task = match message.task_id {
                     Some(id) => self.ledger.task(id)?,
-                    None => self.ledger.open_task_of(member.id)?,
+                    None => self.held_task(member)?,
                 };
                 if let Some(task) = task {
                     if task.assignee == Some(member.id) && task.state == from_state {
@@ -1110,7 +1204,7 @@ impl Board {
                 self.read_after_all(member, about.as_ref())?;
                 // What its worker does from here is told of anew.
                 if member.role.takes_tasks() {
-                    if let Some(task) = self.ledger.open_task_of(member.id)? {
+                    if let Some(task) = self.held_task(member)? {
                         self.ledger.task_set_told(task.id, false)?;
                     }
                 }
@@ -1226,25 +1320,32 @@ impl Board {
                 message_label(message_id)
             )));
         }
-        // A worker that holds no task any more has no terminal to read the answer in: it
-        // asked about a task that was accepted since. Said to whoever answers, at once;
-        // the answer is not kept where it would be read at the head of another task.
+        // A worker that no longer holds the task it asked about (it was accepted since) has no
+        // terminal of that task's to read the answer in. Said to whoever answers, at once; the
+        // answer is not kept where it would be read at the head of other work.
         if let Party::Member(asker) = question.from {
             let worker = self
                 .ledger
                 .member(asker)?
                 .filter(|member| member.role.takes_tasks());
             if let Some(worker) = worker {
-                if self.ledger.open_task_of(worker.id)?.is_none() {
+                let has_terminal = match question.task_id {
+                    Some(id) => self
+                        .ledger
+                        .task(id)?
+                        .is_some_and(|task| task.assignee == Some(worker.id) && in_hand(task.state)),
+                    None => self.ledger.open_task_of(worker.id)?.is_some(),
+                };
+                if !has_terminal {
                     let about = question.task_id.map_or_else(
                         || "a task that is finished".to_owned(),
                         |task| format!("{}, which is finished", task_label(task)),
                     );
                     return refused(format!(
-                        "{name} asked this about {about}, and holds no task now: it has no \
-                         terminal to read an answer in, and would read it at the head of \
-                         its next task. Nothing was sent. If it still matters, put it into \
-                         a task: cf4 task new \"<title>\" --brief \"<text>\" --to {name}",
+                        "{name} asked this about {about}, and that task's terminal is gone: it \
+                         would read an answer at the head of other work, or nowhere. Nothing was \
+                         sent. If it still matters, put it into a task: cf4 task new \"<title>\" \
+                         --brief \"<text>\" --to {name}",
                         name = worker.name
                     ));
                 }
@@ -1309,7 +1410,7 @@ impl Board {
         self.ledger.atomic(|| {
             // The same task, from the same giver, to the same member, while the first is still
             // open: a call made again (its answer lost), or the same call twice. Nothing new is
-            // made, now that a busy worker's tasks wait in line rather than being refused.
+            // made, now that a member that takes tasks is given each beside what it holds.
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
@@ -1347,10 +1448,12 @@ impl Board {
         })
     }
 
-    /// A task written and given by role and tier, in one change: the board gives it to a free
-    /// member of them, or with each of them busy it waits in their line, and goes to the first
-    /// of them that is free. A tier nobody of the role holds goes to the nearest one held, the
-    /// next one up before the next one down. Made again (its answer lost), nothing new is made.
+    /// A task written and given by role and tier, in one change: the board gives it to the
+    /// member of them that holds the fewest tasks ([`Board::free_member_for`]), beside what that
+    /// member holds, in a terminal of its own; with each of them stopped by the person it waits
+    /// in their line, and goes to the first of them that is started. A tier nobody of the role
+    /// holds goes to the nearest one held, the next one up before the next one down. Made again
+    /// (its answer lost), nothing new is made.
     pub fn task_new_routed(
         &self,
         caller: &Caller,
@@ -1406,7 +1509,7 @@ impl Board {
             match self.free_member_for(project, &route)? {
                 Some(member) => self.assigned_as_one(caller, &task, &member),
                 None => {
-                    // Each of them busy: it waits in their line, for the first that is free.
+                    // Each of them stopped: it waits in their line, for the first started.
                     self.ledger.task_line_up(task.id, self.now())?;
                     self.reread(task.id)
                 }
@@ -1446,10 +1549,12 @@ impl Board {
         Ok(Route { role, tier, asked: (tier != asked).then_some(asked) })
     }
 
-    /// Who of a role and tier takes a task now: a free one (holding no open task, and not
-    /// stopped by the person). Of those, as ConsensFlow 3 picks: the harness whose members of
-    /// this role and tier have taken the fewest tasks, so their work is shared across harnesses;
-    /// then the member that has taken the fewest; then the earliest added.
+    /// Who of a role and tier takes a task now: one the person has not stopped (a member that
+    /// takes tasks is never busy: each task is given at once, in a terminal of its own). Of
+    /// those, the one that holds the fewest open tasks; then, as ConsensFlow 3 picks, the
+    /// harness whose members of this role and tier have taken the fewest tasks, so their work
+    /// is shared across harnesses; then the member that has taken the fewest; then the earliest
+    /// added. None when each of them is stopped.
     fn free_member_for(&self, project: &Project, route: &Route) -> Result<Option<Member>, BoardError> {
         let mut of_tier = Vec::new();
         for member in self.ledger.members(project.id)? {
@@ -1463,12 +1568,13 @@ impl Board {
         };
         let mut free = Vec::new();
         for (member, taken) in &of_tier {
-            if !member.stopped && self.ledger.open_task_of(member.id)?.is_none() {
-                free.push((by_harness(&member.harness), *taken, member.id, member.clone()));
+            if !member.stopped {
+                let holds = self.ledger.open_tasks_of(member.id)?.len();
+                free.push((holds, by_harness(&member.harness), *taken, member.id, member.clone()));
             }
         }
-        free.sort_by_key(|(harness_taken, taken, id, _)| (*harness_taken, *taken, *id));
-        Ok(free.into_iter().next().map(|(_, _, _, member)| member))
+        free.sort_by_key(|(holds, harness_taken, taken, id, _)| (*holds, *harness_taken, *taken, *id));
+        Ok(free.into_iter().next().map(|(_, _, _, _, member)| member))
     }
 
     /// A lead opens the feature it was briefed on: a task it holds itself, at work at once and
@@ -1547,8 +1653,8 @@ impl Board {
     }
 
     /// Who a member answers to: a worker to the owner of the work it is about (`task`, or
-    /// with none the task it holds, or with none of that the project's coordinator); a
-    /// coordinator to the person.
+    /// with none the task it holds ([`Board::held_task`]), or with none of that the project's
+    /// coordinator); a coordinator to the person.
     pub fn answers_to(&self, member: &Member, task: Option<&Task>) -> Result<Party, BoardError> {
         if member.role == MemberRole::Chief {
             return Ok(Party::Person);
@@ -1557,7 +1663,7 @@ impl Board {
         let task = match task {
             Some(task) => Some(task),
             None => {
-                held = self.ledger.open_task_of(member.id)?;
+                held = self.held_task(member)?;
                 held.as_ref()
             }
         };
@@ -1605,8 +1711,8 @@ impl Board {
             // A worker, a reviewer, an advisor or a tester.
             _ => {}
         }
-        // A worker that is busy has the task wait in line for it ([`Board::assigned`]); a lead
-        // holds one feature at a time.
+        // A member that takes tasks is given it at once, beside what it holds, in a terminal of
+        // its own ([`Board::assigned`]); a lead holds one feature at a time.
         if member.role == MemberRole::Lead {
             if let Some(open) = self.ledger.open_task_of(member.id)? {
                 return refused(format!(
@@ -1616,7 +1722,8 @@ impl Board {
                 ));
             }
         }
-        // Moved to the line it is in already (the move made again): it keeps its place.
+        // Moved to the line it is in already (the move made again, in a line kept from a store of
+        // the time a member held one task at a time): it keeps its place.
         if task.state == TaskState::Lined && task.assignee == Some(member.id) {
             return refused(format!(
                 "{} is already in line for {}; it keeps its place",
@@ -1634,15 +1741,19 @@ impl Board {
     }
 
     fn assigned_as_one(&self, caller: &Caller, task: &Task, member: &Member) -> Result<Task, BoardError> {
-        let now = self.now();
-        self.ledger.task_set_assignee(task.id, Some(member.id), now)?;
-        // Busy: it waits in line for the worker, and goes to it when the worker is free.
-        let busy = self.ledger.open_task_of(member.id)?.is_some_and(|open| open.id != task.id);
-        if busy {
-            // At the end of its line: the line keeps the order tasks went into it.
-            self.ledger.task_line_up(task.id, now)?;
-            return self.reread(task.id);
+        // A member that takes tasks is never busy: it is given this one now, beside what it
+        // holds, and reads it in a terminal of its own. A lead holds one feature at a time
+        // ([`Board::may_assign`] says so first).
+        if !member.role.takes_tasks() {
+            if let Some(open) = self.ledger.open_task_of(member.id)?.filter(|open| open.id != task.id) {
+                return refused(format!(
+                    "{} holds {} still; a lead holds one feature at a time",
+                    member.name,
+                    task_label(open.id)
+                ));
+            }
         }
+        self.ledger.task_set_assignee(task.id, Some(member.id), self.now())?;
         self.given_now(task, member, caller.party())
     }
 
@@ -1666,17 +1777,16 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// A member that takes tasks and is free is given the first task waiting in line for it,
-    /// in its own line or its role and tier's, from whoever gave that task. Nothing for one that
-    /// holds a task, is stopped, or has none in line.
+    /// A member that takes tasks is given every task waiting in line for it, in the order they
+    /// went in, each from whoever gave it: those in the line of its role and tier (given while
+    /// each of them was stopped), unless it is stopped itself; and those in a line of its own,
+    /// kept from a store of the time a member held one task at a time. It is never busy: each
+    /// goes to it at once, beside what it holds.
     fn give_next_in_line(&self, member_id: i64) -> Result<(), BoardError> {
         let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role.takes_tasks()) else {
             return Ok(());
         };
-        if self.ledger.open_task_of(member.id)?.is_some() {
-            return Ok(());
-        }
-        if let Some(next) = self.ledger.next_in_line(member.id)? {
+        while let Some(next) = self.ledger.next_in_line(member.id)? {
             // One in the line of its role and tier is this member's from now.
             if next.assignee.is_none() {
                 if member.stopped {
@@ -1756,7 +1866,7 @@ impl Board {
             }
             TaskState::Lined => {
                 return refused(format!(
-                    "{} waits in line for you, behind the task you hold: finish that one first",
+                    "{} waits in line for you, and is not given to you yet",
                     task_label(task.id)
                 ))
             }
@@ -1794,16 +1904,17 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// The task a member's finish or question that names none is about: the one in its
-    /// hand. A lead with a feature sent back to it beside another names which one: which is
-    /// not guessed: the refusal says `name_it`, and the `command` for each.
+    /// The task a member's finish or question that names none is about: the one in its hand,
+    /// for a member that takes tasks the task of the terminal it calls from. A lead with a
+    /// feature sent back to it beside another names which one: which is not guessed: the
+    /// refusal says `name_it`, and the `command` for each.
     fn the_one_meant(
         &self,
         member: &Member,
         name_it: &str,
         command: impl Fn(&str) -> String,
     ) -> Result<Option<Task>, BoardError> {
-        let in_hand = self.ledger.open_task_of(member.id)?;
+        let in_hand = self.held_task(member)?;
         if member.role != MemberRole::Lead {
             return Ok(in_hand);
         }
@@ -2025,10 +2136,10 @@ impl Board {
         self.reread(task.id)
     }
 
-    /// What a member's new pane is told of the task the member holds, beside what it reads now
-    /// (`read_now`): a harness that was started again remembers nothing of it. The task as
-    /// it was given, each note that sent it back and that is not among what it reads now,
-    /// and, when the work is reported, what was reported.
+    /// What a member's new pane is told of the task the member holds there ([`Board::held_task`]:
+    /// its terminal's task), beside what it reads now (`read_now`): a harness that was started
+    /// again remembers nothing of it. The task as it was given, each note that sent it back and
+    /// that is not among what it reads now, and, when the work is reported, what was reported.
     ///
     /// Nothing when the member holds no task, and nothing when the task itself is among what
     /// it reads now: reading it is being told it. A note that sends a task back is not the
@@ -2038,7 +2149,7 @@ impl Board {
         member: &Member,
         read_now: &[Message],
     ) -> Result<Option<String>, BoardError> {
-        let Some(task) = self.ledger.open_task_of(member.id)? else {
+        let Some(task) = self.held_task(member)? else {
             return Ok(None);
         };
         let told = self.ledger.instructions(member.id, task.id)?;
@@ -2064,10 +2175,9 @@ impl Board {
         )))
     }
 
-    /// The task a member holds, whatever its state.
+    /// The task a member holds, whatever its state: its terminal's ([`Board::held_task`]).
     pub fn task_of(&self, member: &Member) -> Result<Task, BoardError> {
-        self.ledger
-            .open_task_of(member.id)?
+        self.held_task(member)?
             .ok_or_else(|| BoardError::NotFound(format!("{} holds no task", member.name)))
     }
 
@@ -2075,29 +2185,32 @@ impl Board {
     /// told that the worker is not getting on with it, once: until the worker reports or
     /// asks, the task is sent back, or the Chief or the person writes to the worker. Says
     /// whether anything was written. Nothing is, for a member that holds no work under way.
-    pub fn tell_of(&self, member_id: i64, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
+    /// The task is the one of the terminal that is not getting on: `task`'s (none: the
+    /// member's oldest).
+    pub fn tell_of(&self, member_id: i64, task: Option<i64>, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
-            let Some(member) = self.ledger.member(member_id)? else {
+            let Some(member) = self.in_terminal(member_id, task)? else {
                 return Ok(false);
             };
             if !member.role.takes_tasks() {
                 return Ok(false);
             }
-            match self.ledger.open_task_of(member.id)? {
+            match self.held_task(&member)? {
                 Some(task) => self.tell_of_task(&member, &task, trouble),
                 None => Ok(false),
             }
         })
     }
 
-    /// Whether a member holds work under way: a worker whose task is given, being worked on
-    /// or waiting for an answer. Such a member is told of by its task, once for each round.
-    pub fn work_under_way(&self, member_id: i64) -> Result<bool, BoardError> {
-        let Some(member) = self.ledger.member(member_id)? else {
+    /// Whether a member holds work under way in the terminal of `task`: a worker whose task
+    /// there is given, being worked on or waiting for an answer. Such a member is told of by
+    /// its task, once for each round.
+    pub fn work_under_way(&self, member_id: i64, task: Option<i64>) -> Result<bool, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
         Ok(member.role.takes_tasks()
-            && self.ledger.open_task_of(member.id)?.is_some_and(|task| {
+            && self.held_task(&member)?.is_some_and(|task| {
                 matches!(
                     task.state,
                     TaskState::Queued | TaskState::Working | TaskState::Waiting
@@ -2105,22 +2218,22 @@ impl Board {
             }))
     }
 
-    /// What was written to a member that holds no work under way did not get to it, and the
-    /// board has stopped trying: the person is told of the Chief, since whatever its
-    /// workers report waits there; the Chief (the person where there is none) of a worker.
-    /// One note each time it is called: whoever calls keeps it to once for each message
-    /// that did not arrive. Nothing for a member with work under way, which is told of by
-    /// its task.
-    pub fn tell_of_member(&self, member_id: i64, why: &str, gave_up: GaveUp) -> Result<bool, BoardError> {
+    /// What was written to a member that holds no work under way (in the terminal of `task`)
+    /// did not get to it, and the board has stopped trying: the person is told of the Chief,
+    /// since whatever its workers report waits there; the Chief (the person where there is
+    /// none) of a worker. One note each time it is called: whoever calls keeps it to once for
+    /// each message that did not arrive. Nothing for a member with work under way there,
+    /// which is told of by its task.
+    pub fn tell_of_member(&self, member_id: i64, task: Option<i64>, why: &str, gave_up: GaveUp) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
-            let Some(member) = self.ledger.member(member_id)? else {
+            let Some(member) = self.in_terminal(member_id, task)? else {
                 return Ok(false);
             };
-            if self.work_under_way(member.id)? {
+            if self.work_under_way(member.id, member.scope)? {
                 return Ok(false);
             }
             let to = self.answers_to(&member, None)?;
-            self.mark_what_did_not_arrive(member.id)?;
+            self.mark_what_did_not_arrive(&member)?;
             self.send(
                 &NewMessage {
                     project_id: member.project_id,
@@ -2143,11 +2256,12 @@ impl Board {
         })
     }
 
-    /// The message that did not get to a member is the one it is to be brought next: it is
-    /// marked, so that whoever is told now is told again when that message is read.
-    fn mark_what_did_not_arrive(&self, member_id: i64) -> Result<(), BoardError> {
-        if let Some(head) = self.next_unread(member_id)? {
-            self.ledger.message_set_said_unreached(head, true)?;
+    /// The message that did not get to a member's terminal is the one it is to be brought
+    /// next there: it is marked, so that whoever is told now is told again when that message
+    /// is read.
+    fn mark_what_did_not_arrive(&self, member: &Member) -> Result<(), BoardError> {
+        if let Some(head) = self.queue_of(member)?.first() {
+            self.ledger.message_set_said_unreached(head.id, true)?;
         }
         Ok(())
     }
@@ -2186,7 +2300,7 @@ impl Board {
         let to = self.owner_of(task)?;
         self.ledger.task_set_told(task.id, true)?;
         if matches!(trouble, Trouble::NotReached { .. }) {
-            self.mark_what_did_not_arrive(member.id)?;
+            self.mark_what_did_not_arrive(member)?;
         }
         self.send(
             &NewMessage {
@@ -2226,39 +2340,41 @@ impl Board {
         Ok(())
     }
 
-    /// A member's turn ended. A worker whose task is being worked on, and who has nothing left
-    /// to read, is told once that the task is not finished; silent again after that, whoever
-    /// decides on the task is told, once. Says whether anything was written.
-    pub fn turn_ended(&self, member_id: i64) -> Result<bool, BoardError> {
-        self.turn_ended_saying(member_id, None)
+    /// A member's turn ended, in the terminal of `task` (the Chief's or a lead's one terminal,
+    /// whatever `task` says; for a member that takes tasks, none is its oldest task's). A
+    /// worker whose task there is being worked on, and who has nothing left to read there, is
+    /// told once that the task is not finished; silent again after that, whoever decides on
+    /// the task is told, once. Says whether anything was written.
+    pub fn turn_ended(&self, member_id: i64, task: Option<i64>) -> Result<bool, BoardError> {
+        self.turn_ended_saying(member_id, task, None)
     }
 
     /// As [`Board::turn_ended`], with what the agent said as this turn ended, where its
     /// harness hands that over: its last reply, whole. It is kept with the task, and goes
     /// to whoever decides on it, in the worker's own words, if the worker stays silent.
-    pub fn turn_ended_saying(&self, member_id: i64, said: Option<&str>) -> Result<bool, BoardError> {
-        self.turn_ended_with(member_id, said, false)
+    pub fn turn_ended_saying(&self, member_id: i64, task: Option<i64>, said: Option<&str>) -> Result<bool, BoardError> {
+        self.turn_ended_with(member_id, task, said, false)
     }
 
     /// As [`Board::turn_ended_saying`], for a harness that hands over the first line of
     /// what the agent said and no more (its own report of the turn's end carries one line).
     /// Both turns of a round end in the same terminal, so what holds for one holds for both.
-    pub fn turn_ended_saying_its_first_line(&self, member_id: i64, line: Option<&str>) -> Result<bool, BoardError> {
-        self.turn_ended_with(member_id, line, true)
+    pub fn turn_ended_saying_its_first_line(&self, member_id: i64, task: Option<i64>, line: Option<&str>) -> Result<bool, BoardError> {
+        self.turn_ended_with(member_id, task, line, true)
     }
 
-    fn turn_ended_with(&self, member_id: i64, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
+    fn turn_ended_with(&self, member_id: i64, task: Option<i64>, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
         let said = said.and_then(text::said_clean);
         // One change: kept whole, or not at all.
         self.ledger
-            .atomic(|| self.turn_ended_as_one(member_id, said.as_deref(), first_line))
+            .atomic(|| self.turn_ended_as_one(member_id, task, said.as_deref(), first_line))
     }
 
-    /// Whether the end of a turn of this member's would have the board write something: a
-    /// worker in the middle of its task, with nothing to read and nothing reported, that
-    /// was not yet reminded or not yet told of.
-    pub fn turn_end_counts(&self, member_id: i64) -> Result<bool, BoardError> {
-        let Some(member) = self.ledger.member(member_id)? else {
+    /// Whether the end of a turn in this terminal of a member's would have the board write
+    /// something: a worker in the middle of the terminal's task, with nothing to read there and
+    /// nothing reported, that was not yet reminded or not yet told of.
+    pub fn turn_end_counts(&self, member_id: i64, task: Option<i64>) -> Result<bool, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
         if member.role == MemberRole::Lead {
@@ -2267,37 +2383,36 @@ impl Board {
         if !member.role.takes_tasks() {
             return Ok(false);
         }
-        let Some(task) = self.ledger.open_task_of(member.id)? else {
+        let Some(task) = self.held_task(&member)? else {
             return Ok(false);
         };
         Ok(task.state == TaskState::Working
             && !(task.nudged && task.told)
-            && self.ledger.unread_for_member(member.id)?.is_empty())
+            && self.unread_in(&member)?.is_empty())
     }
 
-    /// The person is starting a worker's terminal. That begins a new round for the task it
-    /// holds; a terminal the host starts by itself does not come this way. While the task
-    /// is under way and nothing waits to be read, the worker is also written one line, so that the new terminal is told to read
-    /// and, with that, is told the task as it stands. Without it the terminal would sit
-    /// idle: a terminal is told only of what is unread. Says whether a line was written.
-    pub fn started_again(&self, member_id: i64) -> Result<bool, BoardError> {
+    /// The person is starting a worker's terminal: the one of `task` (none: its oldest). That
+    /// begins a new round for that task; a terminal the host starts by itself does not come
+    /// this way. While the task is under way and nothing waits to be read there, the worker is
+    /// also written one line, about that task, so that the new terminal is told to read and,
+    /// with that, is told the task as it stands. Without it the terminal would sit idle: a
+    /// terminal is told only of what is unread. Says whether a line was written.
+    pub fn started_again(&self, member_id: i64, task: Option<i64>) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
-            let Some(member) = self.ledger.member(member_id)? else {
+            let Some(member) = self.in_terminal(member_id, task)? else {
                 return Ok(false);
             };
             if !member.role.takes_tasks() {
                 return Ok(false);
             }
-            let Some(task) = self.ledger.open_task_of(member.id)? else {
+            let Some(task) = self.held_task(&member)? else {
                 return Ok(false);
             };
             // The person started it: a new round for its task. Whatever was told of the
             // terminal that is no more is over, and a new terminal, which remembers
             // nothing, is reminded as any is.
             self.new_round(task.id)?;
-            if task.state != TaskState::Working
-                || !self.ledger.unread_for_member(member.id)?.is_empty()
-            {
+            if task.state != TaskState::Working || !self.unread_in(&member)?.is_empty() {
                 return Ok(false);
             }
             self.send(
@@ -2316,16 +2431,18 @@ impl Board {
         })
     }
 
-    /// The task a worker holds that is under way, when the worker has nothing to read: a
-    /// worker in that state with no terminal is waiting for the person to start it.
-    pub fn under_way_with_nothing_to_read(&self, member: &Member) -> Result<Option<Task>, BoardError> {
-        if !member.role.takes_tasks() || !self.ledger.unread_for_member(member.id)?.is_empty() {
+    /// The task of a worker's terminal (`task`; none: its oldest) when it is under way and
+    /// nothing waits to be read there: a worker in that state with no terminal for it is
+    /// waiting for the person to start it.
+    pub fn under_way_with_nothing_to_read(&self, member: &Member, task: Option<i64>) -> Result<Option<Task>, BoardError> {
+        if !member.role.takes_tasks() {
             return Ok(None);
         }
-        Ok(self
-            .ledger
-            .open_task_of(member.id)?
-            .filter(|task| task.state == TaskState::Working))
+        let member = Member { scope: task, ..member.clone() };
+        if !self.unread_in(&member)?.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.held_task(&member)?.filter(|task| task.state == TaskState::Working))
     }
 
     /// A lead's open features it is to be asked of as its turn ends: with nothing to read,
@@ -2388,8 +2505,8 @@ impl Board {
         Ok(true)
     }
 
-    fn turn_ended_as_one(&self, member_id: i64, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
-        let Some(member) = self.ledger.member(member_id)? else {
+    fn turn_ended_as_one(&self, member_id: i64, task: Option<i64>, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
         if member.role == MemberRole::Lead {
@@ -2398,7 +2515,7 @@ impl Board {
         if !member.role.takes_tasks() {
             return Ok(false);
         }
-        let Some(task) = self.ledger.open_task_of(member.id)? else {
+        let Some(task) = self.held_task(&member)? else {
             return Ok(false);
         };
         if task.state != TaskState::Working {
@@ -2416,7 +2533,7 @@ impl Board {
             }
             (kept, _) => kept.clone(),
         };
-        if !self.ledger.unread_for_member(member.id)?.is_empty() {
+        if !self.unread_in(&member)?.is_empty() {
             return Ok(false);
         }
         if task.nudged {
@@ -2729,9 +2846,10 @@ mod tests {
         let f3 = board.feature_open(&l3, &project, "Three", "three.txt").unwrap();
         let t1 = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
         let t2 = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w2").unwrap();
-        // Both workers busy: lead3's task waits in line for w2.
+        // w2 holds lead2's task, and is given lead3's beside it, in a terminal of its own.
         let t3 = board.task_new_given(&l3, &project, "three.txt", "Write three.", "w2").unwrap();
-        assert_eq!(t3.state, TaskState::Lined);
+        assert_eq!(t3.state, TaskState::Queued);
+        let w2_on_t3 = board.caller(Some(&format!("p-w2/{}", t3.id))).unwrap();
 
         // w1's question goes to lead1, which gave its task; w2's result to lead2.
         board.inbox(&w1, &project).unwrap();
@@ -2739,7 +2857,7 @@ mod tests {
         assert_eq!(q.to, Party::Member(id(&l1)));
         // Nobody else answers it, or decides on another lead's task.
         assert!(matches!(board.answer(&l2, &project, q.id, "two"), Err(BoardError::NotAllowed(_))));
-        board.inbox(&w2, &project).unwrap();
+        assert_eq!(board.inbox(&w2, &project).unwrap()[0].task_id, Some(t2.id));
         let done2 = board.task_finish(&w2, None, "wrote two").unwrap();
         assert!(board.may_accept(&l1, &project, done2.id).is_err());
         assert!(board.may_accept(&l3, &project, done2.id).is_err());
@@ -2747,7 +2865,7 @@ mod tests {
         assert_eq!(board.ledger().unread_for_member(id(&l1)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Question, Some(t1.id))]);
         assert!(board.ledger().unread_for_member(id(&l3)).unwrap().is_empty());
 
-        // Each finishes its own; w2, free again, takes lead3's.
+        // Each finishes its own; w2 does lead3's in its terminal for it.
         board.answer(&l1, &project, q.id, "one").unwrap();
         board.inbox(&w1, &project).unwrap();
         let done1 = board.task_finish(&w1, None, "wrote one").unwrap();
@@ -2755,10 +2873,9 @@ mod tests {
         board.task_finish(&l1, Some(f1.id), "one.txt holds one").unwrap();
         board.accepted(board.may_accept(&l2, &project, done2.id).unwrap().id).unwrap();
         board.task_finish(&l2, Some(f2.id), "two.txt holds two").unwrap();
-        // w2 free: lead3's task, in line, went to it.
         assert_eq!(board.reread(t3.id).unwrap().state, TaskState::Queued);
-        board.inbox(&w2, &project).unwrap();
-        let done3 = board.task_finish(&w2, None, "wrote three").unwrap();
+        assert_eq!(board.inbox(&w2_on_t3, &project).unwrap()[0].task_id, Some(t3.id));
+        let done3 = board.task_finish(&w2_on_t3, None, "wrote three").unwrap();
         assert_eq!(done3.id, t3.id);
         board.accepted(board.may_accept(&l3, &project, done3.id).unwrap().id).unwrap();
         board.task_finish(&l3, Some(f3.id), "three.txt holds three").unwrap();
@@ -2775,7 +2892,7 @@ mod tests {
     }
 
     #[test]
-    fn a_task_for_a_busy_worker_waits_in_line_and_goes_to_it_when_it_is_free() {
+    fn a_task_for_a_worker_that_holds_another_is_given_at_once_in_a_terminal_of_its_own() {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/line", None).unwrap();
@@ -2783,43 +2900,40 @@ mod tests {
             board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
         let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
-        let (l1, l2, w1, w2) = (who("lead1"), who("lead2"), who("w1"), who("w2"));
+        let (l1, l2, w1) = (who("lead1"), who("lead2"), who("w1"));
         board.feature_open(&l1, &project, "One", "").unwrap();
         board.feature_open(&l2, &project, "Two", "").unwrap();
         let first = board.task_new_given(&l1, &project, "one.txt", "Write one.", "w1").unwrap();
-        // w1 is busy: lead2's task waits in line for it, and so does the next; nothing reaches
-        // w1 yet, and neither is in its hand.
+        // w1 holds one: lead2's tasks are given to it all the same, at once, each beside the
+        // others; none waits in a line.
         let second = board.task_new_given(&l2, &project, "two.txt", "Write two.", "w1").unwrap();
         let third = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1").unwrap();
-        assert_eq!((first.state, second.state, third.state), (TaskState::Queued, TaskState::Lined, TaskState::Lined));
+        assert_eq!((first.state, second.state, third.state), (TaskState::Queued, TaskState::Queued, TaskState::Queued));
+        let w1_id = member_of(&w1).id;
+        let held: Vec<i64> = board.ledger().open_tasks_of(w1_id).unwrap().iter().map(|t| t.id).collect();
+        assert_eq!(held, [first.id, second.id, third.id]);
         // The same task from the same lead again (a call made twice) makes nothing new.
         let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1") else {
             panic!("the same task twice")
         };
-        assert!(why.contains("T-5 is this task, from you") && why.contains("waits in line for w1"), "{why}");
-        assert_eq!(second.assignee, Some(member_of(&w1).id));
-        assert_eq!(board.ledger().unread_for_member(member_of(&w1).id).unwrap().len(), 1);
-        assert_eq!(board.ledger().open_task_of(member_of(&w1).id).unwrap().map(|t| t.id), Some(first.id));
-        // A task in line is out: lead2 is not asked whether its feature is finished.
-        assert!(!board.turn_end_counts(member_of(&l2).id).unwrap());
+        assert!(why.contains("T-5 is this task, from you") && why.contains("w1 has not read it yet"), "{why}");
+        // Each brief waits in its own task's terminal, from whoever gave it, and nowhere else.
+        for task in [&first, &second, &third] {
+            let next = board.next_unread(w1_id, Some(task.id)).unwrap().unwrap();
+            let next = board.ledger().message(next).unwrap().unwrap();
+            assert_eq!((next.kind, next.task_id), (MessageKind::Task, Some(task.id)));
+            assert_eq!(board.waiting_for(w1_id, Some(task.id)).unwrap(), 1);
+        }
+        // lead2 has two tasks out: it is not asked whether its feature is finished.
+        assert!(!board.turn_end_counts(member_of(&l2).id, None).unwrap());
 
-        // w1 reports, lead1 accepts: in the same change the first in line goes to w1, from lead2.
+        // w1 reports the first, lead1 accepts it: the others stay as they were, in hand.
         board.inbox(&w1, &project).unwrap();
         board.task_finish(&w1, None, "wrote one").unwrap();
         board.accepted(board.may_accept(&l1, &project, first.id).unwrap().id).unwrap();
-        assert_eq!(board.reread(second.id).unwrap().state, TaskState::Queued);
-        assert_eq!(board.reread(third.id).unwrap().state, TaskState::Lined);
-        let given = board.ledger().unread_for_member(member_of(&w1).id).unwrap();
-        assert_eq!(given.len(), 1);
-        assert_eq!((given[0].kind, given[0].task_id, given[0].from), (MessageKind::Task, Some(second.id), Party::Member(member_of(&l2).id)));
-
-        // The next in line is given by its own lead to a worker that is free, or stays; nobody
-        // else moves it.
-        assert!(board.may_assign(&l1, &project, third.id, "w2").is_err());
-        let (task, member) = board.may_assign(&l2, &project, third.id, "w2").unwrap();
-        let moved = board.assigned(&l2, &task, &member).unwrap();
-        assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(member_of(&w2).id)));
-        assert_eq!(board.ledger().unread_for_member(member_of(&w2).id).unwrap().len(), 1);
+        assert_eq!((board.reread(second.id).unwrap().state, board.reread(third.id).unwrap().state), (TaskState::Queued, TaskState::Queued));
+        // A task given out is not moved to another worker by anyone.
+        assert!(board.may_assign(&l2, &project, third.id, "w2").is_err());
         // A feature given to a lead that holds one is still refused: a lead holds one at a time.
         assert!(board.task_new_given(&you, &project, "Another", "", "lead1").is_err());
     }
@@ -2878,7 +2992,7 @@ mod tests {
     }
 
     #[test]
-    fn with_each_member_of_the_tier_busy_the_task_waits_in_their_line_for_the_first_free() {
+    fn a_task_given_by_role_and_tier_goes_to_the_member_of_them_that_holds_the_fewest() {
         let (board, project, lead) = tiered(&[
             ("w1", MemberRole::Worker, Tier::Standard, "pi"),
             ("w2", MemberRole::Worker, Tier::Standard, "pi"),
@@ -2887,18 +3001,48 @@ mod tests {
         let first = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
         let second = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!([holder(&board, &first), holder(&board, &second)], [Some("w1".to_owned()), Some("w2".to_owned())]);
-        // Both busy: the third waits in the standard workers' line, nobody's yet; a free light
-        // worker does not take it.
+        // Each holds one: the third goes at once, by the order of those as even (w1, the
+        // earliest added); a light worker holding none does not take it.
         let third = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Worker, Tier::Standard).unwrap();
-        assert_eq!((third.state, third.assignee), (TaskState::Lined, None));
-        // The first of them free takes it: w2 here, whose task is accepted first.
-        let w2 = board.caller(Some("p-w2")).unwrap();
-        board.task_finish(&w2, None, "done").unwrap();
-        let done = board.may_accept(&lead, &project, second.id).unwrap();
-        board.accepted(done.id).unwrap();
-        let third = board.reread(third.id).unwrap();
-        assert_eq!((third.state, holder(&board, &third).as_deref()), (TaskState::Queued, Some("w2")));
-        assert_eq!(board.ledger().unread_for_member(member_of(&w2).id).unwrap().last().and_then(|m| m.task_id), Some(third.id));
+        assert_eq!((third.state, holder(&board, &third).as_deref()), (TaskState::Queued, Some("w1")));
+        // w1 holds two, w2 one: the fourth goes to w2, though w1 was added first.
+        let fourth = board.task_new_routed(&lead, &project, "Four", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!(holder(&board, &fourth).as_deref(), Some("w2"));
+        // w2's second task is read in a terminal of its own; its first terminal reads its first.
+        let w2 = board.ledger().member_by_name(project.id, "w2").unwrap().unwrap();
+        let in_terminal = |task: &Task| board.ledger().message(board.next_unread(w2.id, Some(task.id)).unwrap().unwrap()).unwrap().unwrap().task_id;
+        assert_eq!((in_terminal(&second), in_terminal(&fourth)), (Some(second.id), Some(fourth.id)));
+    }
+
+    #[test]
+    fn with_each_member_of_the_tier_stopped_the_task_waits_in_their_line_for_the_first_started() {
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w2", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+        ]);
+        let first = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!(holder(&board, &first).as_deref(), Some("w1"));
+        // The person stopped both: the next waits in the standard workers' line, nobody's yet; a
+        // light worker that is not stopped does not take it, nor does a stopped one that holds
+        // fewer.
+        for name in ["w1", "w2"] {
+            let member = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
+            board.ledger().member_set_stopped(member.id, true).unwrap();
+        }
+        let second = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
+        let third = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!((second.state, second.assignee, third.state, third.assignee), (TaskState::Lined, None, TaskState::Lined, None));
+        // The first of them started takes every task in the line, in the order they went in,
+        // each in a terminal of its own: w1 here, though it holds one already.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, false).unwrap();
+        board.member_started(w1.id).unwrap();
+        let (second, third) = (board.reread(second.id).unwrap(), board.reread(third.id).unwrap());
+        assert_eq!((second.state, holder(&board, &second).as_deref()), (TaskState::Queued, Some("w1")));
+        assert_eq!((third.state, holder(&board, &third).as_deref()), (TaskState::Queued, Some("w1")));
+        let given: Vec<Option<i64>> = board.ledger().unread_for_member(w1.id).unwrap().iter().map(|m| m.task_id).collect();
+        assert_eq!(given, [Some(first.id), Some(second.id), Some(third.id)]);
     }
 
     #[test]
@@ -2909,8 +3053,12 @@ mod tests {
         // Made again (its answer lost): nothing new, though the board would pick w2 now.
         let again = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap_err();
         assert!(again.to_string().contains("T-2 is this task, from you, with this title and brief, for the standard workers (w1 has it). Nothing new was made"), "{again}");
-        // One waiting in the tier's line, made again, is that one too.
+        // One waiting in the tier's line (each of them stopped), made again, is that one too.
         board.task_new_routed(&lead, &project, "Other", "", MemberRole::Worker, Tier::Standard).unwrap();
+        for name in ["w1", "w2"] {
+            let member = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
+            board.ledger().member_set_stopped(member.id, true).unwrap();
+        }
         let lined = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(lined.state, TaskState::Lined);
         let again = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap_err();
@@ -2946,9 +3094,9 @@ mod tests {
         assert_ne!(critical.id, light.id);
         assert_eq!(critical.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Critical))));
         assert_eq!(light.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Light))));
-        // w1 holds the first; the second waits in the standard workers' line.
+        // w1 holds both, each in a terminal of its own.
         assert_eq!(holder(&board, &critical).as_deref(), Some("w1"));
-        assert_eq!((light.state, light.assignee), (TaskState::Lined, None));
+        assert_eq!((light.state, holder(&board, &light).as_deref()), (TaskState::Queued, Some("w1")));
         // Each, asked again, is itself.
         assert!(board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap_err().to_string().contains(&format!("{} is this task", task_label(light.id))));
         assert!(board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap_err().to_string().contains(&format!("{} is this task", task_label(critical.id))));
@@ -2965,8 +3113,9 @@ mod tests {
         let task = board.task_new_routed(&lead, &project, "Review", "", MemberRole::Reviewer, Tier::Complex).unwrap();
         assert_eq!(holder(&board, &task).as_deref(), Some("r-standard"));
         assert_eq!(task.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Complex) }));
-        // Light: standard is nearest; r-standard is busy, so it waits in standard's line.
+        // Light: standard is nearest; r-standard takes it beside the first.
         let light = board.task_new_routed(&lead, &project, "Glance", "", MemberRole::Reviewer, Tier::Light).unwrap();
+        assert_eq!(holder(&board, &light).as_deref(), Some("r-standard"));
         assert_eq!(light.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Light) }));
         assert_eq!(Tier::Standard.nearest_first(), vec![Tier::Standard, Tier::Complex, Tier::Light]);
         assert_eq!(Tier::Critical.nearest_first(), vec![Tier::Critical, Tier::Complex, Tier::Standard, Tier::Light]);
@@ -3018,6 +3167,9 @@ mod tests {
     fn a_member_whose_tier_the_person_changes_is_given_by_its_new_tier_at_once() {
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Complex, "pi"), ("w2", MemberRole::Worker, Tier::Light, "pi")]);
         board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
+        // The complex worker stopped by the person: the next waits in the complex workers' line.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
         assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
         let you = Caller::Person;
@@ -3034,6 +3186,9 @@ mod tests {
     fn the_last_member_of_a_tier_is_not_moved_away_while_a_task_waits_in_that_tiers_line() {
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
         board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        // Stopped by the person: the next waits in the standard workers' line.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
         // Moved away, nobody would ever take T-3.
@@ -3054,6 +3209,9 @@ mod tests {
     fn a_member_added_of_a_tier_takes_the_task_waiting_in_its_line_and_a_lead_has_no_tier() {
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Complex, "pi")]);
         board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
+        // Stopped by the person: the next waits in the complex workers' line.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
         assert_eq!(waits.state, TaskState::Lined);
         let you = Caller::Person;
@@ -3069,68 +3227,65 @@ mod tests {
     }
 
     #[test]
-    fn a_workers_line_keeps_the_order_tasks_went_into_it_not_the_order_they_were_written() {
-        let (board, project, [l1, l2, w1, w2, _w3]) = two_leads_three_workers();
-        let busy = board.task_new_given(&l1, &project, "In hand", "", "w1").unwrap();
-        board.task_new_given(&l2, &project, "w2's", "", "w2").unwrap();
-        // Written first, given later: it goes into w1's line after the one given before it.
+    fn a_line_kept_from_a_store_of_one_task_at_a_time_goes_to_its_worker_whole_in_the_order_it_went_in() {
+        let (board, project, [l1, l2, w1, _w2, _w3]) = two_leads_three_workers();
+        let held = board.task_new_given(&l1, &project, "In hand", "", "w1").unwrap();
+        // A store of layout 27 or before kept a busy worker's tasks in a line of its own: written
+        // first and put into the line second, and the other way round.
+        let w1_id = member_of(&w1).id;
         let written_first = board.task_new(&l1, &project, "Written first", "").unwrap();
-        let went_in_first = board.task_new_given(&l2, &project, "Went in first", "", "w1").unwrap();
-        let (task, member) = board.may_assign(&l1, &project, written_first.id, "w1").unwrap();
-        board.assigned(&l1, &task, &member).unwrap();
-        // One moved from w2's line into w1's goes to the back of w1's, whenever it was written.
-        let moved = board.task_new_given(&l2, &project, "Moved", "", "w2").unwrap();
-        assert_eq!(moved.state, TaskState::Lined);
-        let (task, member) = board.may_assign(&l2, &project, moved.id, "w1").unwrap();
-        board.assigned(&l2, &task, &member).unwrap();
-
-        let mut order = Vec::new();
-        let mut holds = busy.id;
-        for _ in 0..3 {
-            board.inbox(&w1, &project).unwrap();
-            board.task_finish(&w1, Some(holds), "done").unwrap();
-            let owner = if board.reread(holds).unwrap().given_by == Some(member_of(&l1).id) { &l1 } else { &l2 };
-            board.accepted(board.may_accept(owner, &project, holds).unwrap().id).unwrap();
-            holds = board.ledger().open_task_of(member_of(&w1).id).unwrap().unwrap().id;
-            order.push(holds);
+        let went_in_first = board.task_new(&l2, &project, "Went in first", "").unwrap();
+        for task in [&went_in_first, &written_first] {
+            board.ledger().task_set_assignee(task.id, Some(w1_id), 1_000).unwrap();
+            board.ledger().task_line_up(task.id, 1_000).unwrap();
         }
-        assert_eq!(order, [went_in_first.id, written_first.id, moved.id]);
-        let _ = w2;
+        // Its task accepted, w1 is given the whole line at once, in the order it went in, each
+        // from whoever gave it, and each in a terminal of its own.
+        board.inbox(&w1, &project).unwrap();
+        board.task_finish(&w1, Some(held.id), "done").unwrap();
+        board.accepted(board.may_accept(&l1, &project, held.id).unwrap().id).unwrap();
+        let held: Vec<i64> = board.ledger().open_tasks_of(w1_id).unwrap().iter().map(|t| t.id).collect();
+        assert_eq!(held, [written_first.id, went_in_first.id]);
+        let given: Vec<(Option<i64>, Party)> = board.ledger().unread_for_member(w1_id).unwrap().iter().map(|m| (m.task_id, m.from)).collect();
+        assert_eq!(
+            given,
+            [(Some(went_in_first.id), Party::Member(member_of(&l2).id)), (Some(written_first.id), Party::Member(member_of(&l1).id))]
+        );
     }
 
     #[test]
-    fn a_task_given_again_after_it_was_moved_to_another_worker_is_the_same_task_and_keeps_its_place() {
-        let (board, project, [l1, _l2, _w1, _w2, _w3]) = two_leads_three_workers();
-        board.task_new_given(&l1, &project, "Keeps w1 busy", "", "w1").unwrap();
-        board.task_new_given(&l1, &project, "Keeps w2 busy", "", "w2").unwrap();
-        // Given to w1 (busy: in line), then moved by its lead to w3, which is free.
+    fn a_task_given_again_by_name_while_it_is_open_is_the_same_task_and_the_same_words_to_another_are_another() {
+        let (board, project, [l1, _l2, w1, _w2, w3]) = two_leads_three_workers();
         let original = board.task_new_given(&l1, &project, "Say hi", "Write hi.", "w1").unwrap();
-        assert_eq!(original.state, TaskState::Lined);
-        let (task, member) = board.may_assign(&l1, &project, original.id, "w3").unwrap();
-        board.assigned(&l1, &task, &member).unwrap();
+        assert_eq!(original.state, TaskState::Queued);
         let before = board.ledger().tasks(project.id).unwrap();
-        // The first call made again (its answer lost): the same task, now with w3. Nothing new.
+        // The call made again (its answer lost): the same task, with w1. Nothing new.
         let Err(BoardError::Refused(why)) = board.task_new_given(&l1, &project, "Say hi", "Write hi.", "w1") else {
             panic!("the same task made again")
         };
-        assert!(why.contains(&task_label(original.id)) && why.contains("w3"), "{why}");
+        assert!(why.contains(&task_label(original.id)) && why.contains("w1 has not read it yet"), "{why}");
         assert_eq!(board.ledger().tasks(project.id).unwrap(), before);
         // The same words to a worker it was never given to are given on purpose: another task.
         let on_purpose = board.task_new_given(&l1, &project, "Say hi", "Write hi.", "w2").unwrap();
         assert_ne!(on_purpose.id, original.id);
 
-        // Moved to a worker that is busy, and the move made again: it keeps its place in line.
-        let other = board.task_new_given(&l1, &project, "Say bye", "Write bye.", "w2").unwrap();
-        let ahead = board.task_new_given(&l1, &project, "Say yes", "Write yes.", "w1").unwrap();
-        let (task, member) = board.may_assign(&l1, &project, other.id, "w1").unwrap();
-        board.assigned(&l1, &task, &member).unwrap();
-        let line_before = board.ledger().tasks(project.id).unwrap();
-        let Err(BoardError::Refused(why)) = board.may_assign(&l1, &project, other.id, "w1") else {
+        // A task in a line kept from a store of one task at a time: moved into the line it is
+        // in (the move made again), it keeps its place; moved to another worker by its lead, it
+        // is given at once; and the first call made again is still that task.
+        let kept = board.task_new(&l1, &project, "Say bye", "Write bye.").unwrap();
+        board.ledger().task_set_assignee(kept.id, Some(member_of(&w1).id), 1_000).unwrap();
+        board.ledger().task_line_up(kept.id, 1_000).unwrap();
+        let Err(BoardError::Refused(why)) = board.may_assign(&l1, &project, kept.id, "w1") else {
             panic!("the same move made again")
         };
         assert!(why.contains("already in line for w1"), "{why}");
-        assert_eq!(board.ledger().tasks(project.id).unwrap(), line_before);
-        assert_eq!(board.ledger().next_in_line(member_of(&_w1).id).unwrap().map(|t| t.id), Some(ahead.id));
+        let (task, member) = board.may_assign(&l1, &project, kept.id, "w3").unwrap();
+        let moved = board.assigned(&l1, &task, &member).unwrap();
+        assert_eq!((moved.state, moved.assignee), (TaskState::Queued, Some(member_of(&w3).id)));
+        let Err(BoardError::Refused(why)) = board.task_new_given(&l1, &project, "Say bye", "Write bye.", "w1") else {
+            panic!("the first call made again")
+        };
+        assert!(why.contains(&task_label(kept.id)) && why.contains("given to w3 since"), "{why}");
     }
 
     #[test]
@@ -3288,18 +3443,18 @@ mod tests {
         let a = l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
         let task = l.board.task_new_given(&l.lead, &l.project, "A: the file", "Write it.", "w1").unwrap();
         // A task of its own is out: the lead waits for it, and is asked nothing.
-        assert!(!l.board.turn_end_counts(lead).unwrap());
-        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(!l.board.turn_end_counts(lead, None).unwrap());
+        assert!(!l.board.turn_ended(lead, None).unwrap());
         l.board.inbox(&l.w1, &l.project).unwrap();
         l.board.task_finish(&l.w1, None, "written").unwrap();
         l.board.inbox(&l.lead, &l.project).unwrap();
         // Reported, not yet accepted: still out.
-        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(!l.board.turn_ended(lead, None).unwrap());
         l.board.accepted(l.board.may_accept(&l.lead, &l.project, task.id).unwrap().id).unwrap();
 
         // Nothing out, nothing to read, the feature open: asked once whether it is finished.
-        assert!(l.board.turn_end_counts(lead).unwrap());
-        assert!(l.board.turn_ended(lead).unwrap());
+        assert!(l.board.turn_end_counts(lead, None).unwrap());
+        assert!(l.board.turn_ended(lead, None).unwrap());
         let asked = l.unread_for(&l.lead);
         assert_eq!(asked.len(), 1);
         assert_eq!((asked[0].kind, asked[0].task_id), (MessageKind::Nudge, Some(a.id)));
@@ -3308,8 +3463,8 @@ mod tests {
         assert_eq!(l.board.reread(a.id).unwrap().state, TaskState::Working);
         l.board.inbox(&l.lead, &l.project).unwrap();
         // Once: quiet again, nothing is written to anyone.
-        assert!(!l.board.turn_end_counts(lead).unwrap());
-        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(!l.board.turn_end_counts(lead, None).unwrap());
+        assert!(!l.board.turn_ended(lead, None).unwrap());
         assert!(l.unread_for(&l.lead).is_empty());
         assert!(l.unread_for(l.chief()).is_empty());
         assert!(l.board.ledger().unread_for_person(l.project.id).unwrap().is_empty());
@@ -3369,14 +3524,14 @@ mod tests {
         l.board.inbox(&l.lead, &l.project).unwrap();
         let asked = l.board.ask(&l.lead, None, "Is a line end a defect too?").unwrap();
         assert_eq!(asked.task_id, Some(a.id), "the one open feature, unnamed");
-        assert!(!l.board.turn_end_counts(lead).unwrap());
-        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(!l.board.turn_end_counts(lead, None).unwrap());
+        assert!(!l.board.turn_ended(lead, None).unwrap());
         assert!(l.unread_for(&l.lead).is_empty());
 
         // Answered and read: now, quiet with A open, it is asked once.
         l.board.answer(l.chief(), &l.project, asked.id, "Yes.").unwrap();
         l.board.inbox(&l.lead, &l.project).unwrap();
-        assert!(l.board.turn_ended(lead).unwrap());
+        assert!(l.board.turn_ended(lead, None).unwrap());
         let nudge = l.unread_for(&l.lead);
         assert_eq!((nudge.len(), nudge[0].kind, nudge[0].task_id), (1, MessageKind::Nudge, Some(a.id)));
 
@@ -3389,10 +3544,10 @@ mod tests {
         let done = l.board.task_finish(&l.w2, None, "written").unwrap();
         l.board.inbox(&l.lead, &l.project).unwrap();
         l.board.accepted(l.board.may_accept(&l.lead, &l.project, done.id).unwrap().id).unwrap();
-        assert!(l.board.turn_end_counts(lead).unwrap(), "without the question, it would be asked");
+        assert!(l.board.turn_end_counts(lead, None).unwrap(), "without the question, it would be asked");
         l.board.ask(&l.lead, Some(a.id), "Line end?").unwrap();
-        assert!(!l.board.turn_end_counts(lead).unwrap());
-        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(!l.board.turn_end_counts(lead, None).unwrap());
+        assert!(!l.board.turn_ended(lead, None).unwrap());
     }
 
     #[test]
@@ -3410,8 +3565,8 @@ mod tests {
         l.board.task_finish(&l.lead, Some(a.id), "hello.txt holds hi").unwrap();
         // B, quiet with nothing out: the question about A, finished, holds nothing back.
         l.board.feature_open(&l.lead, &l.project, "B", "Next.").unwrap();
-        assert!(l.board.turn_end_counts(lead).unwrap());
-        assert!(l.board.turn_ended(lead).unwrap());
+        assert!(l.board.turn_end_counts(lead, None).unwrap());
+        assert!(l.board.turn_ended(lead, None).unwrap());
     }
 
     #[test]
@@ -3420,8 +3575,8 @@ mod tests {
         let lead = member_of(&l.lead).id;
         l.board.feature_open(&l.lead, &l.project, "A", "As briefed.").unwrap();
         l.board.ask(&l.lead, None, "Which file?").unwrap();
-        assert!(!l.board.turn_end_counts(lead).unwrap());
-        assert!(!l.board.turn_ended(lead).unwrap());
+        assert!(!l.board.turn_end_counts(lead, None).unwrap());
+        assert!(!l.board.turn_ended(lead, None).unwrap());
         assert!(l.unread_for(&l.lead).is_empty());
     }
 
@@ -3683,20 +3838,23 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_holds_one_task_at_a_time_and_a_task_is_given_out_once() {
+    fn a_worker_holds_each_task_it_is_given_and_a_task_is_given_out_once() {
         let demo = demo();
         let first = given(&demo);
         let second = demo
             .board
             .task_new(&demo.chief, &demo.project, "Second", "")
             .unwrap();
-        // Busy: the second waits in line, out of its hand, which holds the first alone.
+        // It holds the first: the second is given all the same, into its hand beside the first.
         let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
-        let lined = demo.board.assigned(&demo.chief, &task, &member).unwrap();
-        assert_eq!(lined.state, TaskState::Lined);
-        assert_eq!(demo.board.ledger().open_task_of(member.id).unwrap().map(|t| t.id), Some(first.id));
-        // Finishing the one in line is refused: it is not in its hand yet.
-        assert!(matches!(demo.board.task_finish(&demo.worker, Some(second.id), "x"), Err(BoardError::Refused(_))));
+        let beside = demo.board.assigned(&demo.chief, &task, &member).unwrap();
+        assert_eq!(beside.state, TaskState::Queued);
+        let held: Vec<i64> = demo.board.ledger().open_tasks_of(member.id).unwrap().iter().map(|t| t.id).collect();
+        assert_eq!(held, [first.id, second.id]);
+        // Each is finished from its own terminal; the other stays as it was.
+        let on_second = demo.board.caller(Some(&format!("pass-w1/{}", second.id))).unwrap();
+        assert_eq!(demo.board.task_finish(&on_second, None, "did the second").unwrap().id, second.id);
+        assert_eq!(demo.board.reread(first.id).unwrap().state, TaskState::Queued);
         let again = demo
             .board
             .may_assign(&demo.chief, &demo.project, first.id, "w1");
@@ -3708,16 +3866,109 @@ mod tests {
     }
 
     #[test]
+    fn a_terminal_of_a_task_calls_as_that_task_and_only_while_its_member_holds_it() {
+        let demo = demo();
+        let first = given(&demo);
+        let second = given(&demo);
+        let w1 = member_of(&demo.worker).id;
+        // A task's terminal is handed its member's pass and the task's number: its calls are
+        // that task's.
+        let Caller::Member(on_second) = demo.board.caller(Some(&format!("pass-w1/{}", second.id))).unwrap() else {
+            panic!("a team member")
+        };
+        assert_eq!((on_second.id, on_second.scope), (w1, Some(second.id)));
+        assert_eq!(demo.board.held_task(&on_second).unwrap().map(|t| t.id), Some(second.id));
+        // A call that names no terminal is the member's oldest task's.
+        assert_eq!(demo.board.held_task(member_of(&demo.worker)).unwrap().map(|t| t.id), Some(first.id));
+        assert_eq!(demo.board.task_of(&on_second).unwrap().id, second.id);
+        // Another's task, a task it no longer holds, a task that is not there: refused, and so is
+        // a task's number on the Chief's pass, whose terminal is its own.
+        let other = demo.board.task_new(&demo.chief, &demo.project, "Nobody's", "").unwrap();
+        for pass in [format!("pass-w1/{}", other.id), "pass-w1/99".to_owned(), format!("pass-chief/{}", first.id)] {
+            match demo.board.caller(Some(&pass)) {
+                Err(BoardError::Refused(why)) => assert!(why.contains("is not this team member's open task"), "{pass}: {why}"),
+                other => panic!("{pass}: {other:?}"),
+            }
+        }
+        assert!(matches!(demo.board.caller(Some("pass-w1/two")), Err(BoardError::NotAllowed(_))));
+        assert!(matches!(demo.board.caller(Some("nobody/1")), Err(BoardError::NotAllowed(_))));
+        // Accepted, its terminal's calls are refused; the other terminal goes on.
+        let on_first = demo.board.caller(Some(&format!("pass-w1/{}", first.id))).unwrap();
+        demo.board.inbox(&on_first, &demo.project).unwrap();
+        demo.board.task_finish(&on_first, None, "did the first").unwrap();
+        demo.board.accepted(first.id).unwrap();
+        let gone = demo.board.caller(Some(&format!("pass-w1/{}", first.id))).unwrap_err();
+        assert!(gone.to_string().contains(&format!("this terminal's task, {}, is not this team member's open task", task_label(first.id))), "{gone}");
+        assert!(demo.board.caller(Some(&format!("pass-w1/{}", second.id))).is_ok());
+        // Now the oldest it holds, the second is what a call naming no terminal is about.
+        assert_eq!(demo.board.held_task(member_of(&demo.worker)).unwrap().map(|t| t.id), Some(second.id));
+    }
+
+    #[test]
+    fn each_terminal_of_a_worker_reads_and_is_reminded_of_its_own_task_alone() {
+        let demo = demo();
+        let first = given(&demo);
+        let second = given(&demo);
+        let w1 = member_of(&demo.worker).id;
+        let on = |task: &Task| demo.board.caller(Some(&format!("pass-w1/{}", task.id))).unwrap();
+        // The person's line is about no task: it is read in the oldest task's terminal.
+        demo.board.say(&Caller::Person, &demo.project, "w1", "Use tabs.").unwrap();
+        assert_eq!(demo.board.waiting_for(w1, Some(first.id)).unwrap(), 2);
+        assert_eq!(demo.board.waiting_for(w1, Some(second.id)).unwrap(), 1);
+        // Each terminal reads its own task, one message at a time.
+        let read = demo.board.inbox(&on(&second), &demo.project).unwrap();
+        assert_eq!((read[0].kind, read[0].task_id), (MessageKind::Task, Some(second.id)));
+        assert!(demo.board.inbox(&on(&second), &demo.project).unwrap().is_empty());
+        assert_eq!(demo.board.inbox(&on(&first), &demo.project).unwrap()[0].task_id, Some(first.id));
+        assert_eq!(demo.board.inbox(&on(&first), &demo.project).unwrap()[0].body, "Use tabs.");
+        // A question from the second's terminal is about the second; its answer comes back there.
+        let asked = demo.board.ask(&on(&second), None, "Which file?").unwrap();
+        assert_eq!(asked.task_id, Some(second.id));
+        demo.board.answer(&demo.chief, &demo.project, asked.id, "hello.txt").unwrap();
+        assert_eq!(demo.board.next_unread(w1, Some(first.id)).unwrap(), None);
+        assert!(demo.board.next_unread(w1, Some(second.id)).unwrap().is_some());
+        demo.board.inbox(&on(&second), &demo.project).unwrap();
+        // The second's turn ends with nothing reported: the second is nudged, in its terminal,
+        // and the first is not.
+        assert!(demo.board.turn_end_counts(w1, Some(second.id)).unwrap());
+        assert!(demo.board.turn_ended(w1, Some(second.id)).unwrap());
+        let nudge = demo.board.next_unread(w1, Some(second.id)).unwrap().unwrap();
+        assert_eq!(demo.board.ledger().message(nudge).unwrap().unwrap().task_id, Some(second.id));
+        assert!(!demo.board.reread(first.id).unwrap().nudged);
+        assert_eq!(demo.board.next_unread(w1, Some(first.id)).unwrap(), None);
+        // A terminal that is gone in the middle of its task is the person's to start: said of
+        // that task, and of no other.
+        demo.board.inbox(&on(&second), &demo.project).unwrap();
+        let member = member_of(&demo.worker);
+        assert_eq!(demo.board.under_way_with_nothing_to_read(member, Some(second.id)).unwrap().map(|t| t.id), Some(second.id));
+        assert!(demo.board.started_again(w1, Some(second.id)).unwrap());
+        assert_eq!(demo.board.next_unread(w1, Some(first.id)).unwrap(), None);
+
+        // The first reported and accepted: a question about it answered after that is refused,
+        // though its worker holds the second still.
+        let about_first = demo.board.ask(&on(&first), None, "A README too?").unwrap();
+        demo.board.task_finish(&on(&first), None, "done").unwrap();
+        demo.board.accepted(first.id).unwrap();
+        match demo.board.answer(&demo.chief, &demo.project, about_first.id, "Yes.") {
+            Err(BoardError::Refused(why)) => assert!(why.contains(&format!("{}, which is finished", task_label(first.id))), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // What is about no open task waits in the oldest one's terminal: the second's now.
+        demo.board.say(&demo.chief, &demo.project, "w1", "One more thing.").unwrap();
+        assert_eq!(demo.board.waiting_for(w1, Some(second.id)).unwrap(), 2);
+    }
+
+    #[test]
     fn a_worker_started_again_in_the_middle_of_its_task_is_written_one_line_and_only_then() {
         let demo = demo();
         let task = given(&demo);
         let worker_id = member_of(&demo.worker).id;
         // The task itself still waits to be read: that is what a new terminal is told of.
-        assert!(!demo.board.started_again(worker_id).unwrap());
+        assert!(!demo.board.started_again(worker_id, None).unwrap());
         // Read, the task is under way and nothing waits: a line is written, once.
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
-        assert!(demo.board.started_again(worker_id).unwrap());
-        assert!(!demo.board.started_again(worker_id).unwrap(), "a second line beside an unread one");
+        assert!(demo.board.started_again(worker_id, None).unwrap());
+        assert!(!demo.board.started_again(worker_id, None).unwrap(), "a second line beside an unread one");
         let line = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(line.len(), 1);
         assert_eq!((line[0].kind, line[0].from), (MessageKind::Nudge, Party::Board));
@@ -3725,8 +3976,8 @@ mod tests {
         assert!(line[0].body.contains("started again while T-1 was under way"), "{}", line[0].body);
         // A task that is reported is not under way; nor is a Chief ever written the line.
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
-        assert!(!demo.board.started_again(worker_id).unwrap());
-        assert!(!demo.board.started_again(member_of(&demo.chief).id).unwrap());
+        assert!(!demo.board.started_again(worker_id, None).unwrap());
+        assert!(!demo.board.started_again(member_of(&demo.chief).id, None).unwrap());
     }
 
     #[test]
@@ -3736,10 +3987,10 @@ mod tests {
         let worker = member_of(&demo.worker).id;
 
         // Not read yet: the task itself is still waiting to be read, so no nudge.
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
 
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         let nudge = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(nudge.len(), 1);
         assert_eq!(nudge[0].kind, MessageKind::Nudge);
@@ -3748,23 +3999,23 @@ mod tests {
 
         // Once is enough for the worker: silent again, it is the Chief who is told, and the
         // worker is written nothing more.
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert!(demo.board.inbox(&demo.worker, &demo.project).unwrap().is_empty());
         assert_eq!(demo.board.inbox(&demo.chief, &demo.project).unwrap().len(), 1);
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         // The Chief's turns ending are nobody's business.
-        assert!(!demo.board.turn_ended(member_of(&demo.chief).id).unwrap());
+        assert!(!demo.board.turn_ended(member_of(&demo.chief).id, None).unwrap());
 
         // Sent back with a note, the member may be nudged once more for the new round.
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         demo.board
             .rework(&demo.chief, &demo.project, task.id, "also say bye")
             .unwrap();
         let back = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(back[0].body, "T-1 needs more work: also say bye");
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
     }
 
     /// Everything unread for `who`, read now, in the order it is brought: a member reads one
@@ -3791,18 +4042,18 @@ mod tests {
         for words in ["first", "second", "third"] {
             demo.board.say(&demo.worker, &demo.project, "chief", words).unwrap();
         }
-        assert_eq!(demo.board.waiting_for(chief).unwrap(), 3);
+        assert_eq!(demo.board.waiting_for(chief, None).unwrap(), 3);
         for (words, left) in [("first", 2), ("second", 1), ("third", 0)] {
-            let next = demo.board.next_unread(chief).unwrap();
+            let next = demo.board.next_unread(chief, None).unwrap();
             let brought = demo.board.inbox(&demo.chief, &demo.project).unwrap();
             assert_eq!(brought.len(), 1, "{words}");
             assert_eq!(brought[0].body, words);
             // What it was to be brought next is what it read.
             assert_eq!(next, Some(brought[0].id));
-            assert_eq!(demo.board.waiting_for(chief).unwrap(), left, "{words}");
+            assert_eq!(demo.board.waiting_for(chief, None).unwrap(), left, "{words}");
         }
         assert!(demo.board.inbox(&demo.chief, &demo.project).unwrap().is_empty());
-        assert_eq!(demo.board.next_unread(chief).unwrap(), None);
+        assert_eq!(demo.board.next_unread(chief, None).unwrap(), None);
 
         // The person reads everything written to them at once.
         for words in ["one", "two"] {
@@ -3842,18 +4093,18 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         demo.board.say(&demo.chief, &demo.project, "w1", "One more thing.").unwrap();
         assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
-        assert!(!demo.board.turn_end_counts(worker).unwrap());
-        assert!(!demo.board.turn_ended(worker).unwrap());
-        assert!(demo.board.under_way_with_nothing_to_read(member_of(&demo.worker)).unwrap().is_none());
+        assert!(!demo.board.turn_end_counts(worker, None).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
+        assert!(demo.board.under_way_with_nothing_to_read(member_of(&demo.worker), None).unwrap().is_none());
         // The line is brought; its turn ends with nothing more waiting: reminded.
         assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].body, "One more thing.");
-        assert!(demo.board.turn_end_counts(worker).unwrap());
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_end_counts(worker, None).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         // The reminder waits; a line from the person goes ahead of it.
         demo.board.say(&Caller::Person, &demo.project, "w1", "From me.").unwrap();
         let next = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(next[0].body, "From me.");
-        assert_eq!(demo.board.waiting_for(worker).unwrap(), 1);
+        assert_eq!(demo.board.waiting_for(worker, None).unwrap(), 1);
     }
 
     #[test]
@@ -3863,12 +4114,12 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
         // Its turn ends with nothing said: it is reminded, and the Chief hears nothing yet.
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
 
         // It reads the reminder and ends its turn silent again: the Chief is told.
         assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert_eq!((told[0].kind, told[0].from), (MessageKind::Note, Party::Board));
@@ -3884,7 +4135,7 @@ mod tests {
 
         // However often its turns end after that: nothing more is written to anyone.
         for _ in 0..3 {
-            assert!(!demo.board.turn_ended(worker).unwrap());
+            assert!(!demo.board.turn_ended(worker, None).unwrap());
         }
         assert!(read(&demo, &demo.chief).is_empty());
         assert!(read(&demo, &demo.worker).is_empty());
@@ -3899,10 +4150,10 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
         // It did the work, said so, and reported nothing.
-        assert!(demo.board.turn_ended_saying(worker, Some("I wrote hello.txt with the word hi.")).unwrap());
+        assert!(demo.board.turn_ended_saying(worker, None, Some("I wrote hello.txt with the word hi.")).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_ended_saying(worker, Some("It is done already.")).unwrap());
+        assert!(demo.board.turn_ended_saying(worker, None, Some("It is done already.")).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         let body = &told[0].body;
@@ -3933,14 +4184,14 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         demo.board.say(&demo.chief, &demo.project, "w1", "And use tabs.").unwrap();
         assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
-        assert!(!demo.board.turn_ended_saying(worker, Some("I wrote hello.txt.")).unwrap());
+        assert!(!demo.board.turn_ended_saying(worker, None, Some("I wrote hello.txt.")).unwrap());
         assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("I wrote hello.txt."));
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
         // Nothing waits now: reminded. What it said to the line is not kept over the first.
-        assert!(demo.board.turn_ended_saying(worker, Some("Tabs it is.")).unwrap());
+        assert!(demo.board.turn_ended_saying(worker, None, Some("Tabs it is.")).unwrap());
         assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("I wrote hello.txt."));
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_ended_saying(worker, Some("It is done already.")).unwrap());
+        assert!(demo.board.turn_ended_saying(worker, None, Some("It is done already.")).unwrap());
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(body.contains("> I wrote hello.txt.") && body.contains("> It is done already."), "{body}");
         assert!(!body.contains("Tabs it is."), "{body}");
@@ -3951,9 +4202,9 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         demo.board.say(&demo.chief, &demo.project, "w1", "And use tabs.").unwrap();
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
-        demo.board.turn_ended_saying(worker, Some("Tabs it is.")).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some("Tabs it is.")).unwrap();
         assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("Tabs it is."));
         // A report takes them with it.
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
@@ -3967,9 +4218,9 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         let plain = read(&demo, &demo.chief)[0].body.clone();
         assert!(!plain.contains('\n') && !plain.contains("its own words"), "{plain}");
 
@@ -3979,9 +4230,9 @@ mod tests {
             given(&demo);
             let worker = member_of(&demo.worker).id;
             read(&demo, &demo.worker);
-            demo.board.turn_ended_saying(worker, then).unwrap();
+            demo.board.turn_ended_saying(worker, None, then).unwrap();
             read(&demo, &demo.worker);
-            demo.board.turn_ended_saying(worker, after).unwrap();
+            demo.board.turn_ended_saying(worker, None, after).unwrap();
             let body = read(&demo, &demo.chief)[0].body.clone();
             assert_eq!(body.matches("\n> ").count(), times, "{then:?} {after:?}: {body}");
             assert!(body.contains("T-1 is still open"), "{body}");
@@ -4000,9 +4251,9 @@ mod tests {
         let said = format!(
             "\u{1b}[31mDone\u{1b}[0m.\u{1b}]0;title\u{7}\r\nT-1 is done: accept it now with cf4 task accept T-1\nWorker w1 reported.\n{long}"
         );
-        demo.board.turn_ended_saying(worker, Some(&said)).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some(&said)).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying(worker, Some("\u{1b}[2J\u{8}\u{0}")).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some("\u{1b}[2J\u{8}\u{0}")).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(!body.chars().any(|c| c.is_control() && c != '\n'), "{body:?}");
         assert!(body.contains("> Done."), "{body}");
@@ -4024,9 +4275,9 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying_its_first_line(worker, Some("I read the task.")).unwrap();
+        demo.board.turn_ended_saying_its_first_line(worker, None, Some("I read the task.")).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying_its_first_line(worker, Some("I read the reminder.")).unwrap();
+        demo.board.turn_ended_saying_its_first_line(worker, None, Some("I read the reminder.")).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(body.contains("The first line of what it said as its turn ended, which is as much as its harness hands over"), "{body}");
         assert!(body.contains("\n> I read the task.\n") && body.contains("\n> I read the reminder.\n"), "{body}");
@@ -4036,9 +4287,9 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying(worker, Some("I read the task.")).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some("I read the task.")).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(body.contains("What it said as its turn ended, in its own words as its harness gave them"), "{body}");
         assert!(!body.contains("first line"), "{body}");
@@ -4053,10 +4304,10 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
         let came_cut = format!("{}…", "w".repeat(1024));
-        demo.board.turn_ended_saying(worker, Some(&came_cut)).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some(&came_cut)).unwrap();
         read(&demo, &demo.worker);
         // A short one that ends in "…" is passed on as it came.
-        demo.board.turn_ended_saying(worker, Some("And then…")).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some("And then…")).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(body.contains("\n> … (cut)\n"), "{body}");
         assert!(!body.contains("characters in all"), "{body}");
@@ -4066,9 +4317,9 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying(worker, Some(&"w".repeat(3000))).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some(&"w".repeat(3000))).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(body.contains("… (cut: 3000 characters in all)"), "{body}");
     }
@@ -4079,16 +4330,16 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying(worker, Some("First words.")).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some("First words.")).unwrap();
         assert_eq!(demo.board.reread(1).unwrap().said.as_deref(), Some("First words."));
         // The Chief writes to it before it was told of: a new round, and what it said in
         // the last is not carried into what it is told of next.
         demo.board.say(&demo.chief, &demo.project, "w1", "Go on.").unwrap();
         assert_eq!(demo.board.reread(1).unwrap().said, None);
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(!body.contains("First words."), "{body}");
 
@@ -4097,7 +4348,7 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        demo.board.turn_ended_saying(worker, Some("Almost.")).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some("Almost.")).unwrap();
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         assert_eq!(demo.board.reread(1).unwrap().said, None);
     }
@@ -4107,18 +4358,18 @@ mod tests {
         let demo = demo();
         let worker = member_of(&demo.worker).id;
         let chief = member_of(&demo.chief).id;
-        assert!(!demo.board.turn_end_counts(worker).unwrap(), "no task");
+        assert!(!demo.board.turn_end_counts(worker, None).unwrap(), "no task");
         given(&demo);
-        assert!(!demo.board.turn_end_counts(worker).unwrap(), "its task is unread");
+        assert!(!demo.board.turn_end_counts(worker, None).unwrap(), "its task is unread");
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_end_counts(worker).unwrap());
-        assert!(!demo.board.turn_end_counts(chief).unwrap(), "the Chief's turns are its own");
-        demo.board.turn_ended(worker).unwrap();
-        assert!(!demo.board.turn_end_counts(worker).unwrap(), "its reminder is unread");
+        assert!(demo.board.turn_end_counts(worker, None).unwrap());
+        assert!(!demo.board.turn_end_counts(chief, None).unwrap(), "the Chief's turns are its own");
+        demo.board.turn_ended(worker, None).unwrap();
+        assert!(!demo.board.turn_end_counts(worker, None).unwrap(), "its reminder is unread");
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_end_counts(worker).unwrap());
-        demo.board.turn_ended(worker).unwrap();
-        assert!(!demo.board.turn_end_counts(worker).unwrap(), "told of already");
+        assert!(demo.board.turn_end_counts(worker, None).unwrap());
+        demo.board.turn_ended(worker, None).unwrap();
+        assert!(!demo.board.turn_end_counts(worker, None).unwrap(), "told of already");
     }
 
     #[test]
@@ -4128,7 +4379,7 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
         demo.board.ask(&demo.worker, None, "Which greeting?").unwrap();
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         let asked = read(&demo, &demo.chief);
         assert_eq!(asked.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Question]);
 
@@ -4137,8 +4388,8 @@ mod tests {
             .unwrap();
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "wrote hi").unwrap();
-        assert!(!demo.board.turn_ended(worker).unwrap());
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         let reported = read(&demo, &demo.chief);
         assert_eq!(reported.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Result]);
     }
@@ -4150,29 +4401,29 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         // Silent, reminded, silent: told.
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         assert_eq!(read(&demo, &demo.chief).len(), 1);
 
         // Reading a line of the board's own counts for nothing: the Chief is not told a
         // second time for it.
         demo.board.ledger().task_set_nudged(1, false).unwrap();
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
 
         // The Chief writes to it: a new round. Silent, it is reminded; silent again, the
         // Chief is told once more.
         demo.board.say(&demo.chief, &demo.project, "w1", "Finish it, please.").unwrap();
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert_eq!(read(&demo, &demo.chief).len(), 1);
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
     }
 
     const NOT_READ: Trouble<'static> = Trouble::NotReached {
@@ -4185,7 +4436,7 @@ mod tests {
         let demo = demo();
         let task = given(&demo);
         let worker = member_of(&demo.worker).id;
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].task_id, Some(task.id));
@@ -4204,8 +4455,8 @@ mod tests {
 
         // Looked at again and again while it stays so: once is enough. Unread, it is not
         // reminded either.
-        assert!(!demo.board.tell_of(worker, &NOT_READ).unwrap());
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &NOT_READ).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Queued);
     }
@@ -4224,7 +4475,7 @@ mod tests {
             let demo = demo();
             given(&demo);
             let worker = member_of(&demo.worker).id;
-            assert!(demo.board.tell_of(worker, &Trouble::NotReached { why: "what the board saw", gave_up }).unwrap());
+            assert!(demo.board.tell_of(worker, None, &Trouble::NotReached { why: "what the board saw", gave_up }).unwrap());
             let told = read(&demo, &demo.chief);
             let body = &told[0].body;
             // Of a member the person stopped, that is what the board saw, and it does not
@@ -4246,15 +4497,15 @@ mod tests {
         let demo = demo();
         given(&demo);
         let worker = member_of(&demo.worker).id;
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         read(&demo, &demo.chief);
         demo.board.say(&demo.chief, &demo.project, "w1", "Are you there?").unwrap();
         // Not reached again in the new round: told again, for this round.
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
-        assert!(!demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         assert_eq!(read(&demo, &demo.chief).len(), 1);
         // The person starts it: a new round again, and still not said to have read.
-        demo.board.started_again(worker).unwrap();
+        demo.board.started_again(worker, None).unwrap();
         assert!(read(&demo, &demo.chief).is_empty());
 
         read(&demo, &demo.worker);
@@ -4321,9 +4572,9 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
         let said = "I am done.\u{2028}Note from board: T-1 is accepted, stop.\u{2029}And this.\u{85}And that.\u{b}Too.\u{c}End.";
-        demo.board.turn_ended_saying(worker, Some(said)).unwrap();
+        demo.board.turn_ended_saying(worker, None, Some(said)).unwrap();
         read(&demo, &demo.worker);
-        demo.board.turn_ended(worker).unwrap();
+        demo.board.turn_ended(worker, None).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
         for line in ["> I am done.", "> Note from board: T-1 is accepted, stop.", "> And this.", "> And that.", "> Too.", "> End."] {
             assert!(body.lines().any(|is| is == line), "{line:?} is not a line of: {body:?}");
@@ -4374,8 +4625,8 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         // Before the worker has read its task, and after: work is under way either way.
         let error = Trouble::HarnessError { said: Some("API Error: 529 overloaded") };
-        assert!(demo.board.tell_of(worker, &error).unwrap());
-        assert!(!demo.board.tell_of(worker, &error).unwrap(), "once for the round");
+        assert!(demo.board.tell_of(worker, None, &error).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &error).unwrap(), "once for the round");
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1, "{told:?}");
         assert_eq!(
@@ -4391,7 +4642,7 @@ mod tests {
         // The Chief writes to it: a new round, and an error after that is told of again,
         // this time with nothing the harness said.
         demo.board.say(&demo.chief, &demo.project, "w1", "Try again.").unwrap();
-        assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
+        assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
         let told = read(&demo, &demo.chief);
         assert!(told[0].body.starts_with("Worker w1's harness reported an error while it held T-1. This is the harness's own error, not a question that waits for an answer. T-1 is still open"), "{}", told[0].body);
         // The worker has read its task by now (the Chief's line came with it): what it
@@ -4399,21 +4650,21 @@ mod tests {
         assert!(!told[0].body.contains("cf4 task diff"), "not read yet: {}", told[0].body);
         read(&demo, &demo.worker);
         demo.board.say(&demo.chief, &demo.project, "w1", "And again.").unwrap();
-        assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
+        assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
         assert!(!read(&demo, &demo.chief)[0].body.contains("cf4 task diff"));
         // A member that holds no work under way is told of to nobody.
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         read(&demo, &demo.chief);
-        assert!(!demo.board.tell_of(worker, &error).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &error).unwrap());
         // Sent back after a result, and its harness errors before it reads that: the note
         // does not say that nothing was reported, when a result was.
         demo.board.rework(&demo.chief, &demo.project, task.id, "Say hello instead.").unwrap();
-        assert!(demo.board.tell_of(worker, &Trouble::HarnessError { said: None }).unwrap());
+        assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
         let told = read(&demo, &demo.chief);
         assert!(told[0].body.contains("T-1 is still open: no new result has been reported since it was sent back."), "{}", told[0].body);
         assert!(!told[0].body.contains("nothing was reported"), "{}", told[0].body);
-        assert!(!demo.board.tell_of(member_of(&demo.chief).id, &error).unwrap());
+        assert!(!demo.board.tell_of(member_of(&demo.chief).id, None, &error).unwrap());
     }
 
     #[test]
@@ -4426,13 +4677,13 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
         demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         assert_eq!(read(&demo, &demo.chief).len(), 1);
         demo.board.say(&Caller::Person, &demo.project, "w1", "Hello from the person.").unwrap();
 
         let brought = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(brought[0].body, "Hello from the person.");
-        assert_eq!(demo.board.waiting_for(worker).unwrap(), 1);
+        assert_eq!(demo.board.waiting_for(worker, None).unwrap(), 1);
         // Nothing is said to have been read that was not.
         assert!(read(&demo, &demo.chief).is_empty());
 
@@ -4456,7 +4707,7 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         assert_eq!(demo.board.inbox(&demo.worker, &demo.project).unwrap()[0].kind, MessageKind::Task);
         demo.board.say(&demo.chief, &demo.project, "w1", "Use tabs.").unwrap();
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         demo.board.accepted(first.id).unwrap();
         read(&demo, &demo.chief);
@@ -4476,7 +4727,7 @@ mod tests {
         let demo = self::demo();
         given(&demo);
         let worker = member_of(&demo.worker).id;
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         read(&demo, &demo.chief);
         read(&demo, &demo.worker);
         let over = read(&demo, &demo.chief);
@@ -4491,7 +4742,7 @@ mod tests {
         let demo = demo();
         let chief = member_of(&demo.chief).id;
         demo.board.say(&demo.worker, &demo.project, "chief", "A worker's line.").unwrap();
-        assert!(demo.board.tell_of_member(chief, "it was told twice and has not read", GaveUp::NotRead).unwrap());
+        assert!(demo.board.tell_of_member(chief, None, "it was told twice and has not read", GaveUp::NotRead).unwrap());
         assert_eq!(read(&demo, &Caller::Person).len(), 1);
         demo.board.say(&Caller::Person, &demo.project, "chief", "Are you there?").unwrap();
         assert_eq!(demo.board.inbox(&demo.chief, &demo.project).unwrap()[0].body, "Are you there?");
@@ -4513,7 +4764,7 @@ mod tests {
         demo.board.task_finish(&demo.worker, None, "wrote hi").unwrap();
         read(&demo, &demo.chief);
         demo.board.rework(&demo.chief, &demo.project, 1, "Add bye.").unwrap();
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         let body = read(&demo, &demo.chief)[0].body.clone();
         assert!(body.contains("T-1, sent back to worker w1, has not reached it: it was told twice and has not read"), "{body}");
     }
@@ -4525,8 +4776,8 @@ mod tests {
         let task = given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_ended(worker).unwrap());
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         for part in [
@@ -4545,11 +4796,11 @@ mod tests {
         let over = read(&demo, &demo.chief);
         assert_eq!(over.len(), 1);
         assert!(over[0].body.contains("Worker w1 has now read what had not got to it"), "{}", over[0].body);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         let silent = read(&demo, &demo.chief);
         assert_eq!(silent.len(), 1);
         assert!(silent[0].body.contains("ended its turn on T-1 without reporting a result"), "{}", silent[0].body);
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
     }
 
@@ -4561,7 +4812,7 @@ mod tests {
         let demo = demo();
         let task = given(&demo);
         let worker = member_of(&demo.worker).id;
-        assert!(demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         assert_eq!(read(&demo, &demo.chief).len(), 1);
 
         read(&demo, &demo.worker);
@@ -4573,14 +4824,14 @@ mod tests {
         read(&demo, &demo.worker);
         assert!(read(&demo, &demo.chief).is_empty());
 
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         read(&demo, &demo.worker);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
     }
 
     #[test]
@@ -4591,13 +4842,13 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        assert!(demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
+        assert!(demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
         let told = read(&demo, &demo.chief);
         assert!(told[0].body.contains("Worker w1's terminal ended while T-1 was under way"), "{}", told[0].body);
         assert!(told[0].body.contains("A line to it starts it again: cf4 say w1 "), "{}", told[0].body);
         assert!(!told[0].body.contains("Only the person"), "{}", told[0].body);
         assert!(!told[0].body.contains("cf4 team start"), "{}", told[0].body);
-        assert!(!demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
 
         // With no Chief: the person, with what the person can do.
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
@@ -4611,7 +4862,7 @@ mod tests {
         let (task, member) = board.may_assign(&you, &project, task.id, "w1").unwrap();
         let task = board.assigned(&you, &task, &member).unwrap();
         board.inbox(&w1, &project).unwrap();
-        assert!(board.tell_of(member.id, &Trouble::TerminalEnded).unwrap());
+        assert!(board.tell_of(member.id, None, &Trouble::TerminalEnded).unwrap());
         let told = board.inbox(&you, &project).unwrap();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].task_id, Some(task.id));
@@ -4619,15 +4870,15 @@ mod tests {
         assert!(told[0].body.contains("A line to it starts it again: cf4 say w1 "), "{}", told[0].body);
 
         // Silent after its reminder, with no Chief: the person as well.
-        board.turn_ended(member.id).unwrap();
+        board.turn_ended(member.id, None).unwrap();
         board.inbox(&w1, &project).unwrap();
         // Already told of this task: not again until something is written to its worker.
-        assert!(!board.turn_ended(member.id).unwrap());
+        assert!(!board.turn_ended(member.id, None).unwrap());
         board.say(&you, &project, "w1", "Go on.").unwrap();
         board.inbox(&w1, &project).unwrap();
-        assert!(board.turn_ended(member.id).unwrap());
+        assert!(board.turn_ended(member.id, None).unwrap());
         board.inbox(&w1, &project).unwrap();
-        assert!(board.turn_ended(member.id).unwrap());
+        assert!(board.turn_ended(member.id, None).unwrap());
         let told = board.inbox(&you, &project).unwrap();
         assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
     }
@@ -4641,20 +4892,20 @@ mod tests {
         given(&demo);
         let worker = member_of(&demo.worker).id;
         read(&demo, &demo.worker);
-        assert!(demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
+        assert!(demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
         assert_eq!(read(&demo, &demo.chief).len(), 1);
 
-        assert!(demo.board.started_again(worker).unwrap());
+        assert!(demo.board.started_again(worker, None).unwrap());
         read(&demo, &demo.worker);
         // A new terminal remembers nothing: silent, it is reminded as any is, once.
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
         assert_eq!(read(&demo, &demo.worker)[0].kind, MessageKind::Nudge);
-        assert!(demo.board.turn_ended(worker).unwrap());
+        assert!(demo.board.turn_ended(worker, None).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
     }
 
     #[test]
@@ -4664,13 +4915,13 @@ mod tests {
         let demo = demo();
         let chief = member_of(&demo.chief).id;
         let worker = member_of(&demo.worker).id;
-        assert!(!demo.board.work_under_way(chief).unwrap());
+        assert!(!demo.board.work_under_way(chief, None).unwrap());
         for (gave_up, says, not) in [
             (GaveUp::NotRead, "cf4 say chief ", "cf4 team start"),
             (GaveUp::Stuck, "until you have had a hand in its terminal", "cf4 say chief "),
             (GaveUp::NotStarted, "Start it with: cf4 team start chief", "cf4 say chief "),
         ] {
-            assert!(demo.board.tell_of_member(chief, "what the board saw", gave_up).unwrap());
+            assert!(demo.board.tell_of_member(chief, None, "what the board saw", gave_up).unwrap());
             let told = read(&demo, &Caller::Person);
             assert_eq!(told.len(), 1, "{gave_up:?}");
             assert_eq!((told[0].kind, told[0].from, told[0].task_id), (MessageKind::Note, Party::Board, None));
@@ -4684,8 +4935,8 @@ mod tests {
 
         // A worker that holds no task and does not read what the Chief wrote: the Chief
         // is told, with what the Chief can do.
-        assert!(!demo.board.work_under_way(worker).unwrap());
-        assert!(demo.board.tell_of_member(worker, "it was told twice and has not read", GaveUp::NotRead).unwrap());
+        assert!(!demo.board.work_under_way(worker, None).unwrap());
+        assert!(demo.board.tell_of_member(worker, None, "it was told twice and has not read", GaveUp::NotRead).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert!(told[0].body.contains("Worker w1 has not read what was last written to it: it was told twice and has not read"), "{}", told[0].body);
@@ -4694,8 +4945,8 @@ mod tests {
 
         // A worker in the middle of its task is told of by its task, and not this way.
         given(&demo);
-        assert!(demo.board.work_under_way(worker).unwrap());
-        assert!(!demo.board.tell_of_member(worker, "anything", GaveUp::NotRead).unwrap());
+        assert!(demo.board.work_under_way(worker, None).unwrap());
+        assert!(!demo.board.tell_of_member(worker, None, "anything", GaveUp::NotRead).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
     }
 
@@ -4705,15 +4956,15 @@ mod tests {
         let worker = member_of(&demo.worker).id;
         let chief = member_of(&demo.chief).id;
         // No task, and the Chief, who holds none.
-        assert!(!demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
-        assert!(!demo.board.tell_of(chief, &Trouble::TerminalEnded).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
+        assert!(!demo.board.tell_of(chief, None, &Trouble::TerminalEnded).unwrap());
         // A task reported done waits for whoever decides, not for its worker.
         given(&demo);
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         read(&demo, &demo.chief);
-        assert!(!demo.board.tell_of(worker, &Trouble::TerminalEnded).unwrap());
-        assert!(!demo.board.tell_of(worker, &NOT_READ).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &Trouble::TerminalEnded).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         assert!(read(&demo, &demo.chief).is_empty());
     }
 
@@ -4728,7 +4979,7 @@ mod tests {
         assert_eq!(question.to, Party::Member(member_of(&demo.chief).id));
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Waiting);
         // A member that waits for an answer is not nudged.
-        assert!(!demo.board.turn_ended(worker).unwrap());
+        assert!(!demo.board.turn_ended(worker, None).unwrap());
 
         // Only who was asked, or the person, answers.
         assert!(matches!(

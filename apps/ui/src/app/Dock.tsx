@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BoardView } from "../bindings/BoardView";
 import type { MemberView } from "../bindings/MemberView";
+import type { TerminalView } from "../bindings/TerminalView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { TerminalPane } from "../terminal/TerminalPane";
@@ -8,7 +9,7 @@ import { DockStrip } from "./dockStrip";
 import { useStopStart } from "./hooks";
 import { holdsTask } from "./lanes";
 import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
-import { notRunningWords, runsNow, memberLine, memberNow, unsaid } from "./words";
+import { asTerminal, notRunningWords, runsNow, memberLine, memberNow, taskTerminals, terminalTitle, unsaid } from "./words";
 import { takesTasks } from "./projectForms";
 import { SwitchDialog } from "./ProjectDialogs";
 
@@ -17,11 +18,40 @@ function giveKeyboard(card: HTMLElement): void {
   card.querySelector<HTMLElement>(".xterm-helper-textarea")?.focus({ preventScroll: true });
 }
 
+/** A card in the dock: a member's one terminal, or one task's terminal of a member that takes tasks. */
+export interface Card {
+  /** What names the card: the member's name, or `w1 · T-2` for a task's terminal. */
+  key: string;
+  member: MemberView;
+  terminal: TerminalView | null;
+}
+
+/**
+ * The cards of these members, in their order: the Chief's and a lead's one terminal; for a
+ * member that takes tasks, a card for each task's terminal, oldest task first, or one card for
+ * the member while none of its tasks has a terminal.
+ */
+export function cardsOf(members: MemberView[]): Card[] {
+  return members.flatMap((member): Card[] => {
+    const terminals = takesTasks(member.role) ? taskTerminals(member) : [];
+    if (terminals.length === 0) {
+      return [{ key: member.name, member, terminal: null }];
+    }
+    return terminals.map((terminal) => ({ key: `${member.name} · ${terminal.task}`, member, terminal }));
+  });
+}
+
+/** The card asked for: a task's terminal's by its task, or a member's first card. */
+export function cardAsked(cards: Card[], member: string, task: string | null): string {
+  const asked = cards.find((card) => card.member.name === member && card.terminal?.task === task && task !== null);
+  return (asked ?? cards.find((card) => card.member.name === member))?.key ?? member;
+}
+
 /**
  * The terminals: the Chief's card first, then each lead's (the person briefs them there), then
- * each worker's terminal the person asked to see, in the order they asked. A terminal shown
- * opens at the right end of the row, comes into view and takes the keyboard; nothing already
- * there changes size or place.
+ * the terminals of each worker the person asked to see, in the order they asked: one for each
+ * task it holds. A terminal shown opens at the right end of the row, comes into view and takes
+ * the keyboard; nothing already there changes size or place.
  */
 export function Dock({
   bridge,
@@ -39,8 +69,11 @@ export function Dock({
   since: number;
   /** The workers whose terminals are shown, in the order they were asked for. */
   shown: string[];
-  /** The member whose card is to be brought into view, and a number that counts each asking. */
-  reveal: { member: string; n: number } | null;
+  /**
+   * The card to be brought into view, and a number that counts each asking: the member's, or
+   * its task's terminal's when a task is named.
+   */
+  reveal: { member: string; task: string | null; n: number } | null;
   folded: boolean;
   onFold: () => void;
   onHide: (member: string) => void;
@@ -50,7 +83,7 @@ export function Dock({
   const chief = board.members.find((member) => member.role === "chief");
   const leads = board.members.filter((member) => member.role === "lead");
   const members = shown.map((name) => board.members.find((member) => member.name === name && takesTasks(member.role))).filter((member): member is MemberView => member !== undefined);
-  const cards = [...(chief ? [chief] : []), ...leads, ...members];
+  const cards = cardsOf([...(chief ? [chief] : []), ...leads, ...members]);
   const stage = useRef<HTMLElement>(null);
   const map = useRef<HTMLElement>(null);
   const strip = useRef<DockStrip | null>(null);
@@ -70,14 +103,22 @@ export function Dock({
     };
   }, []);
 
-  const names = cards.map((member) => member.name).join("\n");
-  const cardOf = (member: string) => stage.current?.querySelector<HTMLElement>(`:scope > .terminal-card[data-member="${CSS.escape(member)}"]`) ?? null;
+  const names = cards.map((card) => card.key).join("\n");
+  // A member's first card, or its task's terminal's.
+  const cardOf = (member: string, task: string | null = null) =>
+    stage.current?.querySelector<HTMLElement>(`:scope > .terminal-card[data-member="${CSS.escape(member)}"]${task === null ? "" : `[data-task="${CSS.escape(task)}"]`}`) ?? null;
   // The map follows the row: which cards are in it, in its order.
   useLayoutEffect(() => {
     strip.current?.update(
-      cards.flatMap((member) => {
-        const card = cardOf(member.name);
-        return card ? [{ card, name: member.role === "chief" ? "the Chief of Staff" : `@${member.name}`, label: member.role === "chief" ? "Chief" : member.name }] : [];
+      cards.flatMap(({ member, terminal }) => {
+        const card = cardOf(member.name, terminal?.task ?? null);
+        if (!card) {
+          return [];
+        }
+        if (terminal?.task) {
+          return [{ card, name: terminalTitle(member, terminal.task), label: `${member.name} · ${terminal.task}` }];
+        }
+        return [{ card, name: member.role === "chief" ? "the Chief of Staff" : `@${member.name}`, label: member.role === "chief" ? "Chief" : member.name }];
       }),
     );
     // The cards are named by `names`; the rest is read from the page.
@@ -92,12 +133,12 @@ export function Dock({
     if (!reveal) {
       return;
     }
-    const member = reveal.member;
-    setLit(member);
+    const { member, task } = reveal;
+    setLit(cardAsked(cards, member, task));
     // In the frame after: its terminal is in the page by then, and has the field the
     // keyboard goes into.
     const frame = requestAnimationFrame(() => {
-      const card = cardOf(member);
+      const card = (task !== null ? cardOf(member, task) : null) ?? cardOf(member);
       if (card) {
         strip.current?.go(card);
       }
@@ -115,16 +156,17 @@ export function Dock({
         <FoldButton pressed={!folded} what="terminals" to="right" onClick={onFold} />
       </div>
       <section className="stage" ref={stage} aria-label="Terminals">
-        {cards.map((member) => (
+        {cards.map(({ key, member, terminal }) => (
           <TerminalCard
-            key={member.name}
+            key={key}
             bridge={bridge}
             project={project}
             member={member}
-            inHand={!takesTasks(member.role) || holdsTask(board, member)}
+            terminal={terminal}
+            inHand={!takesTasks(member.role) || terminal !== null || holdsTask(board, member)}
             since={since}
-            lit={lit === member.name}
-            onKeys={() => setLit(member.name)}
+            lit={lit === key}
+            onKeys={() => setLit(key)}
             onHide={() => onHide(member.name)}
             onChanged={onChanged}
           />
@@ -135,11 +177,15 @@ export function Dock({
   );
 }
 
-/** One member's terminal in its card: who it is, what it reports, what holds it, and its buttons. */
+/**
+ * One terminal in its card: who it is (the member, and the task for a task's terminal), what it
+ * reports, what holds it, and its buttons.
+ */
 export function TerminalCard({
   bridge,
   project,
-  member,
+  member: whole,
+  terminal = null,
   inHand,
   since,
   lit,
@@ -150,6 +196,8 @@ export function TerminalCard({
   bridge: Bridge;
   project: string;
   member: MemberView;
+  /** The task's terminal it shows, for a member that takes tasks; none for its one terminal. */
+  terminal?: TerminalView | null;
   /** Whether it has somewhere to work: the Chief always, a worker with a task in hand. */
   inHand: boolean;
   since: number;
@@ -159,6 +207,9 @@ export function TerminalCard({
   onHide: () => void;
   onChanged: () => void;
 }) {
+  // A task's terminal is shown by what it reports, not by the member's first terminal.
+  const member = terminal ? asTerminal(whole, terminal) : whole;
+  const task = terminal?.task ?? null;
   const isChief = member.role === "chief";
   const coordinates = !takesTasks(member.role);
   const [handsProblem, setHandsProblem] = useState<string | null>(null);
@@ -187,12 +238,15 @@ export function TerminalCard({
   const { problem, busy, stopOrStart } = useStopStart(bridge, project, member.name, onChanged);
   const now = memberNow(member, inHand);
   const [what, why] = notRunningWords(member, inHand);
-  const title = isChief ? "Chief of Staff" : `@${member.name}`;
+  const title = isChief ? "Chief of Staff" : task !== null ? terminalTitle(member, task) : `@${member.name}`;
+  // Hidden or stopped, a member that takes tasks goes with all its tasks' terminals.
+  const all = task !== null && taskTerminals(whole).length > 1;
   return (
     <article
       className="terminal-card"
       data-role={member.role}
       data-member={member.name}
+      data-task={task ?? undefined}
       data-focused={lit ? "true" : undefined}
       data-typing={!talkedTo && typing ? "open" : undefined}
       aria-label={`${title}'s terminal`}
@@ -256,12 +310,21 @@ export function TerminalCard({
                 </button>
               </>
             ) : (
-              <button type="button" className="quiet-button" title="End its terminal; it is not started again until you start it" onClick={() => setStopping(true)}>
+              <button
+                type="button"
+                className="quiet-button"
+                title={all ? `End each of @${member.name}'s terminals; none is started again until you start it` : "End its terminal; it is not started again until you start it"}
+                onClick={() => setStopping(true)}
+              >
                 Stop
               </button>
             )
           ) : null}
-          {coordinates ? null : <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide ${title}'s terminal`} onClick={onHide} />}
+          {coordinates ? null : all ? (
+            <IconButton paths={ICONS.hide} tip="Hide its terminals" label={`Hide @${member.name}'s terminals`} onClick={onHide} />
+          ) : (
+            <IconButton paths={ICONS.hide} tip="Hide terminal" label={`Hide ${title}'s terminal`} onClick={onHide} />
+          )}
         </span>
         <div className="terminal-about">
           <span className="terminal-status" data-state={now.lamp}>

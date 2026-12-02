@@ -576,12 +576,16 @@ impl BoardRuntime {
             }
             *last = Instant::now();
         }
-        let in_a_turn: Vec<i64> = self
+        // A member once, however many of its terminals are in a turn: what is written down is
+        // the member's, by terminal.
+        let mut in_a_turn: Vec<i64> = self
             .slots()
             .iter()
             .filter(|(_, slot)| slot.live.as_ref().is_some_and(|live| live.telling.in_turn()))
-            .map(|(member_id, _)| *member_id)
+            .map(|(key, _)| key.member)
             .collect();
+        in_a_turn.sort_unstable();
+        in_a_turn.dedup();
         self.write_down_processes(&in_a_turn);
     }
 }
