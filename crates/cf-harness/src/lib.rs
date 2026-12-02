@@ -6,9 +6,9 @@
 //! harness settings are written. As ConsensFlow 3 does, so that no team member stops at a
 //! question nobody watches, each launch trusts the project's folder where the harness lets a
 //! launch say so (Codex, Pi, Devin, Muse Code, agy), and starts the harness in its own mode for
-//! acting without asking first (all but Pi, which asks nothing); the board's own approval of
-//! what team members write to each other is apart, and the person's to switch on. A person's
-//! own argument on either wins.
+//! acting without asking first (all but Pi, which asks nothing). Always: ConsensFlow 4 has no
+//! "ask before acting", and a member's own argument that would make it ask, or undo the
+//! folder's trust, is dropped before the launch ([`pick::PickFlags::fixed`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -172,17 +172,18 @@ pub enum LastReply {
     WithReport,
 }
 
-/// Whether any of a member's own arguments is one of `options`, written alone or with its
-/// value after an equals sign. What follows a bare `--` is no option.
+/// Whether `arg` is `option`, written alone or with its value after an equals sign.
+pub(crate) fn is_option(arg: &str, option: &str) -> bool {
+    arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('='))
+}
+
+/// Whether any of a member's own arguments is one of `options` ([`is_option`]). What follows a
+/// bare `--` is no option.
 pub(crate) fn any_option(own_args: &[String], options: &[&str]) -> bool {
     own_args
         .iter()
         .take_while(|arg| arg.as_str() != "--")
-        .any(|arg| {
-            options
-                .iter()
-                .any(|option| arg == option || arg.strip_prefix(option).is_some_and(|rest| rest.starts_with('=')))
-        })
+        .any(|arg| options.iter().any(|option| is_option(arg, option)))
 }
 
 /// A word for a shell, taken as it is whatever is in it: a folder with a space in its name,

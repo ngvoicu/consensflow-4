@@ -2521,9 +2521,8 @@ fn live_pi_a_worker_takes_a_task_through_pis_own_door_and_it_is_accepted() {
 #[test]
 #[ignore = "real Claude Code turns on the owner's login; run by name"]
 fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
-    // The project is a worktree of this repository, which its owner has trusted in Claude
-    // Code, on a branch of its own that is deleted at the end. Edits there do not ask;
-    // the board's own tools never do.
+    // The project is a worktree of this repository, on a branch of its own that is deleted at
+    // the end. Nothing there asks before it acts.
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = std::fs::canonicalize(repo).unwrap();
     let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
@@ -2531,7 +2530,7 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
         Some(&repo),
         Arc::new(cf_harness::Claude),
         Some(&model),
-        &["--permission-mode", "acceptEdits"],
+        &[],
     );
 }
 

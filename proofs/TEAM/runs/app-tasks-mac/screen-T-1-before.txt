@@ -7,7 +7,7 @@
  ... (4 more lines, ctrl+o to expand)                                                                                   
                                                                                                                         
 
- Selecting code number 537                                                                                              
+ Selecting number 537 for reply                                                                                         
 
  537                                                                                                                    
 
@@ -30,9 +30,9 @@
 
  537                                                                                                                    
 
- TPS 16.3 tok/s. out 200, in 10,794, cache r/w 9,728/0, total 20,722, 12.3s                                             
+ TPS 18.9 tok/s. out 173, in 5,854, cache r/w 14,848/0, total 20,875, 9.1s                                              
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 [pi-provimux] providers.dev publishes no mid-conversation effort switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-fable-5, claude-fable-5-1, claude-fable-5-2, claude-haiku-5-5, claude-opus-4-5-20251101 and 8 more: Pi's own behaviour there (no switch; the effort Pi sends).
-↑11k ↓200 R9.7k CH92.5% $0.003 (sub) 0.6%/922k (auto)                                        (openai) gpt-5.6-luna • low
+↑5.9k ↓173 R15k CH93.9% $0.002 (sub) 0.6%/922k (auto)                                        (openai) gpt-5.6-luna • low
 cache lifetime unknown · sent default cache · sub or api, price unknown · providers.dev: no data for this model Elaps...

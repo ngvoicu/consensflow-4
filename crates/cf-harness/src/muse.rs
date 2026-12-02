@@ -23,11 +23,9 @@ const FLAGS: &[Flag] = &[
         flag: "--yolo",
         why: "Muse Code's own \"disable approval and sandbox, trust this workspace\", for this run, \
               as ConsensFlow 3 starts every team member, so that none waits on a question nobody \
-              watches; nothing is saved (a throwaway home, 2026-12-02). When the team member's own \
-              arguments say how it asks (--yolo, --approval-mode, --disable-approval, \
-              --permission-profile), theirs stand, and --trust-workspace is added in its place \
-              unless theirs trust the folder already: the folder trusted for this run, and Muse \
-              Code's own record of trusted folders left as it was",
+              watches; nothing is saved (a throwaway home, 2026-12-02). Always: the team member's \
+              own word on how it asks or on the folder's trust (--yolo, --approval-mode, \
+              --disable-approval, --permission-profile, --trust-workspace) is dropped",
     },
     Flag {
         flag: "--model <model>",
@@ -306,6 +304,8 @@ impl Harness for Muse {
             effort: &["--reasoning-effort", "--effort"],
             setting: &["-c", "--config"],
             effort_setting: Some("reasoning_effort"),
+            fixed: &["--approval-mode", "--permission-profile"],
+            fixed_flags: &["--yolo", "--disable-approval", "--trust-workspace"],
             ..Default::default()
         }
     }
@@ -372,15 +372,9 @@ impl Harness for Muse {
             args.push("-c".to_owned());
             args.push(format!("mcpServers.{}={server}", mcp.name));
         }
-        let asks = crate::any_option(
-            member.args,
-            &["--yolo", "--approval-mode", "--disable-approval", "--permission-profile"],
-        );
-        if !asks {
-            args.push("--yolo".to_owned());
-        } else if !crate::any_option(member.args, &["--trust-workspace", "--yolo"]) {
-            args.push("--trust-workspace".to_owned());
-        }
+        // Without asking first (and so with the folder trusted), always: a member's own mode
+        // is dropped before the launch (`pick_flags`).
+        args.push("--yolo".to_owned());
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -511,39 +505,35 @@ mod tests {
     /// option of the person's stays, with its value.
     #[test]
     fn a_conversation_taken_up_keeps_the_persons_options_and_leaves_out_their_startup_prompt() {
-        // Not asking, which trusts the folder too (--yolo), unless the person's own options say
-        // how it asks; then the folder trusted for the launch, unless they trust it already.
+        // Not asking, which trusts the folder too (--yolo), always.
         let with = |rest: &[&str]| -> Vec<String> {
-            let asks = rest.iter().any(|arg| ["--yolo", "--approval-mode", "--disable-approval", "--permission-profile"].contains(arg));
-            let trusted = rest.iter().any(|arg| ["--trust-workspace", "--yolo"].contains(arg));
-            let ours: &[&str] = if !asks { &["--yolo"] } else if !trusted { &["--trust-workspace"] } else { &[] };
-            let session = [ours, &["--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"]].concat();
+            let session = ["--yolo", "--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"];
             session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect()
         };
         assert_eq!(
-            taken_up(&["--approval-mode", "never", "--trust-workspace", "Start by reading README.md"]),
-            with(&["--approval-mode", "never", "--trust-workspace"])
+            taken_up(&["--echo-delay-ms", "5", "Start by reading README.md"]),
+            with(&["--echo-delay-ms", "5"])
         );
         // Options written with their value after an equals sign, or stuck to `-c`; a value
         // that is not an option's own is the prompt.
         assert_eq!(
-            taken_up(&["-c", "a.b=1", "-cx=2", "--provider=auto", "--yolo", "go on", "--echo-delay-ms", "5"]),
-            with(&["-c", "a.b=1", "-cx=2", "--provider=auto", "--yolo", "--echo-delay-ms", "5"])
+            taken_up(&["-c", "a.b=1", "-cx=2", "--provider=auto", "go on", "--echo-delay-ms", "5"]),
+            with(&["-c", "a.b=1", "-cx=2", "--provider=auto", "--echo-delay-ms", "5"])
         );
         // `--worktree` takes the word after it when that is no option, as Muse Code reads it.
-        assert_eq!(taken_up(&["-w", "auto", "--yolo"]), with(&["-w", "auto", "--yolo"]));
-        assert_eq!(taken_up(&["--worktree", "--yolo", "hi"]), with(&["--worktree", "--yolo"]));
+        assert_eq!(taken_up(&["-w", "auto", "--provider=auto"]), with(&["-w", "auto", "--provider=auto"]));
+        assert_eq!(taken_up(&["--worktree", "--provider=auto", "hi"]), with(&["--worktree", "--provider=auto"]));
         // After a bare `--`, everything is the prompt.
-        assert_eq!(taken_up(&["--yolo", "--", "--not-an-option"]), with(&["--yolo"]));
+        assert_eq!(taken_up(&["--provider=auto", "--", "--not-an-option"]), with(&["--provider=auto"]));
         // Nothing of the person's is left out where there is no prompt.
-        assert_eq!(taken_up(&["--approval-mode", "never"]), with(&["--approval-mode", "never"]));
+        assert_eq!(taken_up(&["--echo-delay-ms", "5"]), with(&["--echo-delay-ms", "5"]));
     }
 
     /// A first launch keeps the person's startup prompt: it begins the conversation.
     #[test]
     fn a_first_launch_keeps_the_persons_startup_prompt() {
-        let spec = launch(None, &["--yolo".to_owned(), "Start by reading README.md".to_owned()]);
-        assert_eq!(spec.args, ["--yolo", "Start by reading README.md"]);
+        let spec = launch(None, &["--echo-delay-ms".to_owned(), "5".to_owned(), "Start by reading README.md".to_owned()]);
+        assert_eq!(spec.args, ["--yolo", "--echo-delay-ms", "5", "Start by reading README.md"]);
     }
 
     #[test]
@@ -556,19 +546,22 @@ mod tests {
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "muse");
         assert_eq!(plain.args, ["--yolo"]);
-        // The person's own word on how it asks stands; the folder is still trusted for the run.
-        let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
-        let with_its_own = launch(Some("muse-spark-1.3"), &own);
+        // A member's own word on how it asks, or on the folder's trust, is dropped before the
+        // launch: it never asks.
+        for own in [
+            vec!["--approval-mode", "never", "--verbose"],
+            vec!["--approval-mode=on-request", "--verbose"],
+            vec!["--permission-profile", "x", "--verbose"],
+            vec!["--yolo", "--disable-approval", "--trust-workspace", "--verbose"],
+        ] {
+            let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
+            assert_eq!(Muse.own_pick(&own).rest, ["--verbose"], "{own:?}");
+        }
+        let with_its_own = launch(Some("muse-spark-1.3"), &["--verbose".to_owned()]);
         assert_eq!(
             with_its_own.args,
-            ["--trust-workspace", "--model", "muse-spark-1.3", "--approval-mode", "never"]
+            ["--yolo", "--model", "muse-spark-1.3", "--verbose"]
         );
-        // The person's own options that trust it already, or say how it asks: nothing doubled.
-        for theirs in ["--yolo", "--disable-approval", "--permission-profile=strict"] {
-            let ours: &[&str] = if theirs == "--yolo" { &[] } else { &["--trust-workspace"] };
-            assert_eq!(launch(None, &[theirs.to_owned()]).args, [ours, &[theirs]].concat());
-        }
-        assert_eq!(launch(None, &["--trust-workspace".to_owned()]).args, ["--yolo", "--trust-workspace"]);
     }
 
     #[test]
@@ -607,10 +600,10 @@ mod tests {
         assert!(new.env.contains(&from), "{:?}", new.env);
         assert_eq!(server_env(&new)["CF4_SESSION_FROM"], "${CF4_SESSION_FROM}");
         assert!(!new.args.iter().any(|arg| arg == "made-by-the-host" || arg == "resume"), "{:?}", new.args);
-        let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
+        let own = vec!["--verbose".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "s-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
-        assert_eq!(again.args[2..], ["--trust-workspace", "resume", "s-1", "--approval-mode", "never"]);
+        assert_eq!(again.args[2..], ["--yolo", "resume", "s-1", "--verbose"]);
         // Asked for none, none is kept and nothing is added.
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);

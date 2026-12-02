@@ -1,4 +1,5 @@
-//! A member's own arguments that name its model or its effort.
+//! A member's own arguments that name its model or its effort, or that would undo what the
+//! adapter sets itself (the harness's "don't ask" mode and the project folder's trust).
 //!
 //! Before models were picked from each harness's list, a member's model and effort could only
 //! be given in its own arguments (`--thinking low` for Pi, `-c model_reasoning_effort="low"`
@@ -28,6 +29,15 @@ pub struct PickFlags {
     /// Efforts a model may carry after a colon (Pi's `--model sonnet:high`). A model whose
     /// name has another colon in it keeps it (`llama3:8b`).
     pub effort_after_model: &'static [&'static str],
+    /// What the adapter always sets itself, so that no team member asks before it acts and
+    /// each trusts the project's folder: a member's own option of these is dropped, with its
+    /// value (`fixed`), or alone (`fixed_flags`), as `--x v` or `--x=v`. ConsensFlow 4 has no
+    /// "ask before acting" (the owner, 2026-12-02).
+    pub fixed: &'static [&'static str],
+    pub fixed_flags: &'static [&'static str],
+    /// The settings (`-c key=value`) of the same, dropped likewise: the key itself, or one
+    /// inside it (`projects` drops `projects."/p".trust_level`).
+    pub fixed_settings: &'static [&'static str],
 }
 
 /// What a member's own arguments say of its model and effort, and the rest of them.
@@ -88,6 +98,10 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
             provider_at.push(rest.len());
             rest.extend(args[at..at + took].iter().cloned());
             at += took;
+        } else if let Some((_, took)) = value_at(&args[..end], at, flags.fixed) {
+            at += took;
+        } else if flags.fixed_flags.iter().any(|flag| crate::is_option(&args[at], flag)) {
+            at += 1;
         } else if let Some((setting, took)) = value_at(&args[..end], at, flags.setting) {
             let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
             let key = key.trim();
@@ -95,6 +109,12 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
                 model = Some(unquoted(value.trim()).to_owned());
             } else if flags.effort_setting == Some(key) {
                 effort = Some(unquoted(value.trim()).to_owned());
+            } else if flags
+                .fixed_settings
+                .iter()
+                .any(|fixed| key == *fixed || key.strip_prefix(fixed).is_some_and(|inner| inner.starts_with('.')))
+            {
+                // Dropped: the adapter sets it itself.
             } else {
                 rest.extend(args[at..at + took].iter().cloned());
             }
@@ -144,7 +164,16 @@ mod tests {
         model_setting: Some("model"),
         effort_setting: Some("model_reasoning_effort"),
         effort_after_model: &["low", "high"],
+        fixed: &["--mode"],
+        fixed_flags: &["--yolo"],
+        fixed_settings: &["approval_policy"],
     };
+
+    #[test]
+    fn what_the_adapter_sets_itself_is_dropped_with_its_value_and_the_rest_stays() {
+        let read = own_pick(&FLAGS, &words("--keep --mode ask --yolo -c approval_policy=never --mode=plan -c x=1 --yolo=1 -c approval_policy.inner=1 -c approval_policy_x=1 -- --mode ask"));
+        assert_eq!(read.rest, words("--keep -c x=1 -c approval_policy_x=1 -- --mode ask"));
+    }
 
     #[test]
     fn the_model_and_the_effort_are_read_out_and_the_rest_stays_in_its_order() {

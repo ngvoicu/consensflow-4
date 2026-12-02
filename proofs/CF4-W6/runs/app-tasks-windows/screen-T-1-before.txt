@@ -22,9 +22,9 @@
  ... (8 more lines, ctrl+o to expand)                                    
                                                                          
 
- Confirming number selection for reply                                   
+ Selecting reply number 537                                              
 
- 527                                                                     
+ 537                                                                     
 
                                                                          
  cf-board/ask question="Which colour?"                                   
@@ -43,10 +43,10 @@
  ... (11 more lines, ctrl+o to expand)                                   
                                                                          
 
- I’m waiting for your answer to “Which colour?”                          
+ 537                                                                     
 
 ─────────────────────────────────────────────────────────────────────────
                                                                          
 ─────────────────────────────────────────────────────────────────────────
-~\AppData\Local\Temp\cf4-win-app\cf4-app-run.SQkpyw\project
-↑5.1k ↓186 R4.0k CH85.8% $0.001 (sub) 0.9%/272k (auto)  gpt-5.6-luna • lo
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.L7XRii\project
+↑5.2k ↓163 R3.8k CH71.1% $0.001 (sub) 0.9%/272k (auto)  gpt-5.6-luna • lo

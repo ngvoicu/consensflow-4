@@ -1,0 +1,49 @@
+# Each harness: what you have in its own client, and what you have in ConsensFlow 4 (checklist, kept up to date)
+
+The owner, 2026-12-02: "Start with a per-harness checklist of what works in the native client versus in ConsensFlow." The aim is to keep the full native experience of each harness for every role, and to claim only what has been shown.
+
+**How a team member runs.** Every team member is the harness's own program, started on your own login, in a real terminal that the window shows and that you can type into. The board adds what it needs for that one launch only (its role text, its MCP server or door, the folder's trust, the "don't ask" mode) and writes nothing into your settings. Each adapter lists what it adds and why, in `FLAGS` in its own file (`crates/cf-harness/src/<harness>.rs`).
+
+**Out by the owner's decision:**
+- Asking before acting (2026-12-02: "never ask before acting, we don't want this feature"). Every team member starts in its harness's own "don't ask" mode, in a trusted folder. A member's own argument that would make it ask is dropped before the launch, and the window no longer shows it.
+- Board approvals (removed 2026-12-02).
+
+**Marks:**
+- ✅ shown with real agents (the run is linked)
+- ◐ in place by how the launch is built, not yet shown live with that harness
+- ✗ not yet, or not possible, with why
+- — does not apply
+
+Mac runs unless the column says otherwise.
+
+## 1. What you keep from the harness's own client
+
+| | Your login and billing | Your settings, plugins, skills, extensions | Your own MCP servers | Slash commands you type | Browser tools | The same conversation after a restart |
+|---|---|---|---|---|---|---|
+| **Claude Code** | ✅ ([run](TEAM/coordinators-change-and-switch.md#claude-code-without-asking-in-the-folder-you-trusted-once-team-03)) | ◐ the launch's settings are added beside yours | ◐ the board's server is added beside yours (`--mcp-config`, not strict) | ✅ `/model` typed in a Lead's terminal, kept at reopen ([run](TEAM/runs/app-claude-own-model/)) | ◐ not tried | ✅ (`--session-id`) ([run](LEAD/app/app-run-each-harness.md)) |
+| **Codex** | ✅ ([run](TEAM/runs/milestone-codex/)) | ◐ per-launch `-c` settings over your `config.toml` | ◐ the board's server beside yours | ◐ not tried | ◐ not tried | ✅ the Lead remembers after the reopen ([run](TEAM/runs/milestone-codex/)) |
+| **Pi** | ✅ ([run](TEAM/runs/app-tasks-mac/)) | ◐ the board's extension is added beside yours | ◐ the board's server comes through its extension | ◐ not tried | ◐ not tried | ✅ two tasks, each on its own conversation after a restart ([run](TEAM/runs/app-tasks-mac/)) |
+| **Devin** | ✅ ([run](TEAM/runs/milestone-devin/)) | ◐ | ◐ yours load as usual; the board reaches it by `cf4` commands | ◐ not tried | ◐ not tried | ✗ no Devin conversation is kept yet (TEAM-33) |
+| **Muse Code** | ✅ ([run](TEAM/runs/milestone-muse/)) | ◐ per-run `-c` settings, nothing saved | ◐ the board's server beside yours | ◐ not tried | ◐ not tried | ✅ the Lead remembers after the reopen ([run](TEAM/runs/milestone-muse/)) |
+| **agy** | ✅ its list read signed in ([attempt](TEAM/runs/app-agy-attempt/)) | ◐ the launch's settings add to yours | ◐ yours load as usual; the board reaches it by `cf4` commands | ◐ not tried | ◐ not tried | ✅ by the id agy gives its conversation: the Lead remembers after the reopen ([run](TEAM/runs/app-agy-attempt-3/)) |
+
+## 2. What the board needs from each
+
+| | A task gets in | The agent's own words handed over | Its model list read | `cf4 history` from its own record | Windows |
+|---|---|---|---|---|---|
+| **Claude Code** | typed line | ✅ a hook for the launch writes its last reply ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✅ ([run](TEAM/coordinators-change-and-switch.md#claude-code-without-asking-in-the-folder-you-trusted-once-team-03)) | ◐ the command line, up to its folder-trust question ([W5 run 2](CF4-W5/runs/2-claude-through-the-host.txt)) |
+| **Codex** | `codex queue` into its own thread (typed until the thread is known) | ✗ its hooks run only once you trust them, which is not the board's to give ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✅ ([run](TEAM/runs/switch-pi-codex-2/history.txt)) | ◐ the command line: a task and a file change ([W3 run 6](CF4-W3/runs/6-codex-desktop-passed.txt)) |
+| **Pi** | the board's extension hands it in; nothing typed | ✅ the extension writes its last reply ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✅ ([run](TEAM/coordinators-change-and-switch.md)) | ✅ the window and the command line ([run](CF4-W6/runs/app-tasks-windows/)) |
+| **Devin** | typed line | ✗ its config would be replaced, not added to ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✗ not read yet | ✗ not tried |
+| **Muse Code** | typed line | ✗ not known to add to your hooks ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ◐ read by the adapter, not shown live | ✗ it never asks the status question there |
+| **agy** | typed line | ✅ the first line, with its report that the turn ended ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✗ not read yet | ✗ a sign-in on the desktop |
+
+**Working or waiting:** all six report it themselves in their terminal, and the board reads only that, never the screen.
+
+**One rule for delivery, every harness:** a line is told only to a terminal that has reported idle since it started, has stayed idle for its harness's settle time, and holds none of your unsent typing. Otherwise it waits, and the board says why.
+
+## 3. What is not proven yet
+
+- **Plugins, skills, slash commands and browser tools** with every harness but Claude Code's `/model`. Each is loaded the way that harness loads it in your own terminal, but no run has used one.
+- **No delivery twice.** The two-task run showed each task back on its own conversation after a restart, with the board's messages the same byte for byte. No run has yet counted how many times each line reached the harness's own record.
+- **Claude Code is the first integration to prove end to end** (the owner's yes, 2026-12-02): two tasks in parallel, a restart mid-task, each back in its own conversation, each line in its record once, and one real tool, MCP server, plugin or skill used by a team member.

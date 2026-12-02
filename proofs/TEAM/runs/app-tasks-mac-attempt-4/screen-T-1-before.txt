@@ -1,0 +1,47 @@
+  /tmp/cf4-app-run.oPuS6C/home/launches/project/w1.T-1/role.md   
+
+[Skills]                                                         
+  impeccable, kluris-btb-sme, kluris-consensflow-sme,            
+kluris-consensflow4-sme, kluris-iym-sme, kluris-ngvoicu-sme,     
+kluris-pi-sme, kluris-poker-lab-sme, kluris-providers-dev-sme,   
+kluris-trade-copilot-sme, kluris-zeespirevpn-sme                 
+
+[Extensions]                                                     
+  cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access:dist 
+
+                                                                 
+ Read your board inbox with cf4 inbox.                           
+                                                                 
+
+                                                                 
+ cf-board/inbox_read                                             
+                                                                 
+ m-1 · task from the person · T-1                                
+ T-1: Which colour                                               
+                                                                 
+ Pick a whole number from 100 to 999 now, and write it in your   
+ reply in this terminal only: not to the board and not in a      
+ ... (8 more lines, ctrl+o to expand)                            
+                                                                 
+
+ Clarifying reply terminal usage                                 
+
+ 527                                                             
+
+                                                                 
+ cf-board/ask question="Which colour?"                           
+                                                                 
+ m-3 is sent to you.                                             
+                                                                 
+
+ Waiting for the answer.                                         
+
+ TPS 17.3 tok/s. out 130, in 10,514, cache r/w 4,736/0, total    
+ 15,380, 7.5s                                                    
+
+─────────────────────────────────────────────────────────────────
+                                                                 
+─────────────────────────────────────────────────────────────────
+/private/tmp/cf4-app-run.oPuS6C/project
+↑11k ↓130 R4.7k CH0.0% $0.002 (sub) 0.6%/922k (auto)  gpt-5.6-lun
+cache lifetime unknown · sent default · sub or api, price unkn...

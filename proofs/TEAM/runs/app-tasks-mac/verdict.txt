@@ -1,9 +1,9 @@
 PASS  1 team: one Lead (pi) and one standard researcher from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at low (116 listed)"; no arguments
-PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (d4e4fcb6-19bf-40df-8d61-ebdd0268f7b8 fdd2c64b-9b5f-4eb8-834b-7b97cd9e5e61), opened from each card
+PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (ad92a6c5-0ea5-4e21-8ec3-b0eb128f47ce 17664514-010d-4f9d-8ab4-1b47ab1ea124), opened from each card
 PASS  T3 both mid-work: T-1 asked (m-3), T-2 asked (m-4); each waits for you
-PASS  T4 restarted mid-work (host process 37204 ended): both terminals back (T-1:running T-2:running); both tasks still wait; the messages the same byte for byte
-PASS  T5 m-3 answered green, m-4 answered fox, in the inbox
-PASS  T6 T-1 finished with green and its own number, accepted from its card; T-2 was done then, and its terminal went on (T-2:running)
-PASS  T7 T-2 finished with fox and its own number, accepted from its card; no terminal of w1's left
+PASS  T4 restarted mid-work (host process 46454 ended): both terminals back (T-1:running T-2:running); both tasks still wait; the messages the same byte for byte
+PASS  T5 m-3 answered green in the inbox; m-4 left waiting
+PASS  T6 T-1 finished with green and its own number, accepted from its card while T-2 waited for its answer; only T-1's terminal ended, T-2's (c99d833b-9cce-4278-866a-830201381b77) went on
+PASS  T7 m-4 answered fox after T-1 was accepted; T-2 finished with fox and its own number in its own terminal (c99d833b-9cce-4278-866a-830201381b77), accepted from its card; no terminal of w1's left
 NOTE  harness settings files: each kept its time
 VERDICT: passed

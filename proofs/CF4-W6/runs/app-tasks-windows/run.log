@@ -1,12 +1,12 @@
-run: /tmp/cf4-app-run.SQkpyw
-on zeewin2: C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.SQkpyw
+run: /tmp/cf4-app-run.L7XRii
+on zeewin2: C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.L7XRii
 PASS  1 team: one Lead (pi) and one standard researcher from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at low (47 listed)"; no arguments
-PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (0329474f-e76f-4c96-9ab3-77f141798455 fbe0c315-6e75-4e6b-8ab3-f83583523135), opened from each card
-PASS  T3 both mid-work: T-1 asked (m-3), T-2 asked (m-5); each waits for you
-PASS  T4 restarted mid-work (host process 34912 ended): both terminals back (T-1:running T-2:running); both tasks still wait; the messages the same byte for byte
-PASS  T5 m-3 answered green, m-5 answered fox, in the inbox
-PASS  T6 T-1 finished with green and its own number, accepted from its card; T-2 was done then, and its terminal went on (T-2:running)
-PASS  T7 T-2 finished with fox and its own number, accepted from its card; no terminal of w1's left
+PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (245a8059-c863-4570-a553-774636c987f5 6453709e-d92e-41f2-a524-81832abaef93), opened from each card
+PASS  T3 both mid-work: T-1 asked (m-3), T-2 asked (m-4); each waits for you
+PASS  T4 restarted mid-work (host process 45208 ended): both terminals back (T-1:running T-2:running); both tasks still wait; the messages the same byte for byte
+PASS  T5 m-3 answered green in the inbox; m-4 left waiting
+PASS  T6 T-1 finished with green and its own number, accepted from its card while T-2 waited for its answer; only T-1's terminal ended, T-2's (41035525-0831-46b7-9e45-b8ffaa9ed04b) went on
+PASS  T7 m-4 answered fox after T-1 was accepted; T-2 finished with fox and its own number in its own terminal (41035525-0831-46b7-9e45-b8ffaa9ed04b), accepted from its card; no terminal of w1's left
 NOTE  harness settings files: each kept its time
 VERDICT: passed
-kept: /tmp/cf4-app-run.SQkpyw/out
+kept: /tmp/cf4-app-run.L7XRii/out

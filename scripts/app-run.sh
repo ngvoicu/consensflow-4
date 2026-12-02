@@ -540,7 +540,9 @@ fi
 if [ -n "${OWN_MODEL_ONLY:-}" ]; then finish 0; fi
 
 # 12. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
-# from the Lead's card, to its own model at another effort: a new conversation, handed over.
+# from the Lead's card, to its own model at another effort, or, where the model lists no other
+# (agy's models carry their effort in their names), to another model of its list: a new
+# conversation, handed over.
 door "window.__t.btn('Project settings'); return 1" > /dev/null || fail "no Project settings"
 door "window.__t.btnWhere('Change', 'table.staff tr', '@lead1'); return 1" > /dev/null || fail "no Change for lead1"
 door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "no Switch in lead1's form"
@@ -560,8 +562,8 @@ n=0
 until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for the switch of lead1\"]'); return s !== null && s.value !== ''")" = true ]; do
   n=$((n + 1)); [ "$n" -le 90 ] || fail "no model to switch lead1 to within 90 s"; sleep 1
 done
-TO=$(door "const t = window.__t; const [model, effort] = '$WAS'.split(' '); t.set('select[aria-label=\"Model for the switch of lead1\"]', model); const e = document.querySelector('select[aria-label=\"Effort for the switch of lead1\"]'); const other = [...e.options].map((o) => o.value).find((v) => v !== '' && v !== effort); if (!other) throw new Error(model + ' lists no other effort'); t.set('select[aria-label=\"Effort for the switch of lead1\"]', other); return model + ' ' + other") \
-  || fail "no other effort to switch lead1 to: $TO"
+TO=$(door "const t = window.__t; const M = 'select[aria-label=\"Model for the switch of lead1\"]', E = 'select[aria-label=\"Effort for the switch of lead1\"]'; const [model, effort] = '$WAS'.split(' '); t.set(M, model); const e = document.querySelector(E); const other = e ? [...e.options].map((o) => o.value).find((v) => v !== '' && v !== effort) : undefined; if (other) { t.set(E, other); return model + ' ' + other; } const otherModel = [...document.querySelector(M).options].map((o) => o.value).find((v) => v !== '' && v !== model); if (!otherModel) throw new Error(model + ' lists no other effort, and no other model is listed'); t.set(M, otherModel); const e2 = document.querySelector(E); return otherModel + ' ' + (e2 && e2.value ? e2.value : '')") \
+  || fail "nothing else to switch lead1 to: $TO"
 # The door answers with JSON: a string comes quoted.
 TO=$(printf '%s' "$TO" | tr -d '"')
 door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "the Switch was not sent"

@@ -27,16 +27,15 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--dangerously-skip-permissions",
         why: "agy's own mode that approves every tool request, as ConsensFlow 3 starts every team \
-              member, so that none waits on a question nobody watches. Left out when the team \
-              member's own arguments name it or a --mode",
+              member, so that none waits on a question nobody watches. Always: a --mode among the \
+              team member's own arguments is dropped",
     },
     Flag {
         flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\"]}",
         why: "trusts the project's folder for this launch, named as agy resolves it: agy asks \
               about a folder not in its trustedWorkspaces whatever its permission flag says. \
               Settings given here add to the person's own for the launch, and nothing is saved. \
-              Left out when the team member's own arguments carry --settings: agy takes one, \
-              and theirs is kept",
+              agy takes one --settings: the team member's own is dropped",
     },
     Flag {
         flag: "CF4_SESSION_FROM=ANTIGRAVITY_CONVERSATION_ID",
@@ -99,7 +98,13 @@ impl Harness for Agy {
 
     /// `--model`, `--effort` (`agy --help`).
     fn pick_flags(&self) -> crate::pick::PickFlags {
-        crate::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
+        crate::pick::PickFlags {
+            model: &["--model"],
+            effort: &["--effort"],
+            fixed: &["--mode", "--settings"],
+            fixed_flags: &["--dangerously-skip-permissions"],
+            ..Default::default()
+        }
     }
     /// `agy models`: signed out, it fails ("Please sign in to view available models").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
@@ -141,13 +146,11 @@ impl Harness for Agy {
                 crate::Named::FromTheAgent
             }
         };
-        if !crate::any_option(member.args, &["--dangerously-skip-permissions", "--mode"]) {
-            args.push("--dangerously-skip-permissions".to_owned());
-        }
-        if !crate::any_option(member.args, &["--settings"]) {
-            let trusted = serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy()] });
-            args.extend(["--settings".to_owned(), trusted.to_string()]);
-        }
+        // Without asking first, in the project's folder trusted for this launch, always: a
+        // member's own mode or settings are dropped before the launch (`pick_flags`).
+        args.push("--dangerously-skip-permissions".to_owned());
+        let trusted = serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy()] });
+        args.extend(["--settings".to_owned(), trusted.to_string()]);
         args.extend(member.args.iter().cloned());
 
         LaunchSpec {
@@ -228,18 +231,19 @@ mod tests {
             plain.args,
             ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]
         );
-        // The person's own mode stands, alone.
-        let own = vec!["--mode".to_owned(), "plan".to_owned()];
-        let with_its_own = launch(Some("gemini-4-hydrogen-low"), &own);
+        // A member's own mode or settings are dropped before the launch: it never asks.
+        let own: Vec<String> = ["--mode", "plan", "--settings", "{}", "--dangerously-skip-permissions", "--verbose"].map(str::to_owned).to_vec();
+        assert_eq!(Agy.own_pick(&own).rest, ["--verbose"]);
+        let with_its_own = launch(Some("gemini-4-hydrogen-low"), &["--verbose".to_owned()]);
         assert_eq!(
             with_its_own.args,
             [
                 "--model",
                 "gemini-4-hydrogen-low",
+                "--dangerously-skip-permissions",
                 "--settings",
                 r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#,
-                "--mode",
-                "plan"
+                "--verbose"
             ]
         );
         // A folder on Windows, as JSON reads it.
@@ -247,13 +251,6 @@ mod tests {
             launch_in(r"C:\Users\Me\demo", &[]).args,
             ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo"]}"#]
         );
-        let theirs = vec!["--dangerously-skip-permissions".to_owned()];
-        assert_eq!(launch(None, &theirs).args[..2], ["--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]);
-        // agy takes one --settings: the person's own is kept, and none is added.
-        for theirs in [vec!["--settings", "/their/settings.json"], vec!["--settings={}"]] {
-            let theirs: Vec<String> = theirs.into_iter().map(str::to_owned).collect();
-            assert_eq!(launch(None, &theirs).args, [&["--dangerously-skip-permissions".to_owned()][..], &theirs[..]].concat());
-        }
     }
 
     fn launched(conversation: Option<crate::Conversation<'_>>, own: &[String]) -> LaunchSpec {
@@ -282,10 +279,10 @@ mod tests {
         assert_eq!(new.conversation, crate::Named::FromTheAgent);
         assert!(new.env.contains(&from), "{:?}", new.env);
         assert!(!new.args.iter().any(|arg| arg == "made-by-the-host"), "{:?}", new.args);
-        let own = vec!["--mode".to_owned(), "plan".to_owned()];
+        let own = vec!["--verbose".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "c-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
-        assert_eq!(again.args, ["--conversation", "c-1", "--settings", r#"{"trustedWorkspaces":["/demo"]}"#, "--mode", "plan"]);
+        assert_eq!(again.args, ["--conversation", "c-1", "--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["/demo"]}"#, "--verbose"]);
         assert!(again.env.contains(&from));
         // Asked for none, none is kept and nothing is added.
         let none = launched(None, &[]);

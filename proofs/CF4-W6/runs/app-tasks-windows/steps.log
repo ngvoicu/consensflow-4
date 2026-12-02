@@ -1,12 +1,12 @@
-window opened on the desktop: pid 51020 session 1
-the window's host: host 34912 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+window opened on the desktop: pid 36624 session 1
+the window's host: host 45208 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
 picked from pi's list: "openai/gpt-5.6-luna at low (47 listed)"
-stop 1: the host's process before it: 34912
+stop 1: the host's process before it: 45208
 stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
-stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.SQkpyw\home\host.sock)
-stop 1: the host's process 34912 has ended (looked 0 more s after the board went quiet)
-window opened on the desktop: pid 53276 session 1
-the window's host: host 45648 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.L7XRii\home\host.sock)
+stop 1: the host's process 45208 has ended (looked 0 more s after the board went quiet)
+window opened on the desktop: pid 41424 session 1
+the window's host: host 25452 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
 terminals after the restart: T-1:running T-2:running
-T-1: result "green 527"; its number 527 was on its own screen before the restart
-T-2: result "fox 547"; its number 547 was on its own screen before the restart
+T-1: result "green 537"; its number 537 was on its own screen before the restart
+T-2: result "fox 417"; its number 417 was on its own screen before the restart

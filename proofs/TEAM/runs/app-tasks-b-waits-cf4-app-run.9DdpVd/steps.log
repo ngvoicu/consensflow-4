@@ -1,0 +1,11 @@
+window opened on the desktop: pid 19472 session 1
+the window's host: host 22340 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+picked from pi's list: "openai/gpt-5.6-luna at low (47 listed)"
+stop 1: the host's process before it: 22340
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.9DdpVd\home\host.sock)
+stop 1: the host's process 22340 has ended (looked 0 more s after the board went quiet)
+window opened on the desktop: pid 5820 session 1
+the window's host: host 16036 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+terminals after the restart: T-1:running T-2:running
+T-1: result "green 537"; its number 537 was on its own screen before the restart
