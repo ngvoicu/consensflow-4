@@ -240,7 +240,6 @@ pub trait Harness: Send + Sync {
         Vec::new()
     }
     /// The model the conversation whose record `text` is last ran on, where the record says it.
-    /// The text may have lost its front, as with [`Harness::record_entries`].
     fn record_last_used(&self, _text: &str) -> Option<record::LastUsed> {
         None
     }

@@ -573,6 +573,14 @@ mod tests {
         let mut system = lines.to_vec();
         system[4] = local_command("<local-command-stdout>Set model to `Sonnet 5.5`</local-command-stdout>");
         assert_eq!(last_used(&text(&system)), ran_on("claude-sonnet-5-5", Some("low"), false));
+        // A set before a turn is that turn's: a move after it is Claude Code's again.
+        let lines = [
+            typed("<local-command-stdout>Set model to `Opus 5.5`</local-command-stdout>"),
+            on("claude-opus-5-5", None),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            on("claude-sonnet-5-5", Some("low")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), true));
     }
 
     #[test]
@@ -597,12 +605,16 @@ mod tests {
         let result = json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": quoted}]}});
         let mut answer = on("claude-sonnet-5-5", Some("low"));
         answer["message"]["content"] = json!([{"type": "text", "text": quoted}]);
+        // Nor is a subagent's line, in a conversation of its own.
+        let mut sidechain = typed(quoted);
+        sidechain["isSidechain"] = json!(true);
         let lines = [
             typed("Hi"),
             on("claude-opus-5-5", None),
             fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
             result,
             answer,
+            sidechain,
             on("claude-sonnet-5-5", Some("low")),
         ];
         assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), true));

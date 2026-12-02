@@ -421,6 +421,15 @@ mod tests {
         // `/models` is another command.
         named[1] = command("/models");
         assert_eq!(last_used(&text(&named)), ran_on("muse-wonder-1.0", true));
+        // The command just before the move says who asked: a `/model` before another is not it.
+        let lines = [
+            configured("muse-spark-1.3"),
+            command("/model"),
+            command("/compact"),
+            reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup"),
+            configured("muse-wonder-1.0"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", true));
     }
 
     #[test]
@@ -439,6 +448,15 @@ mod tests {
     fn only_the_newest_move_to_the_turns_model_since_the_turn_before_says_how_it_came() {
         let mut unfinished = reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup");
         unfinished["payload"]["record"]["apply_outcome"] = json!("rejected");
+        // A move not completed, or to another model, is no move to the turn's model.
+        let lines = [configured("muse-spark-1.3"), unfinished.clone(), configured("muse-wonder-1.0")];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", false));
+        let lines = [
+            configured("muse-spark-1.3"),
+            reconfigured("muse-spark-1.3", "muse-spark-1.2", "startup"),
+            configured("muse-wonder-1.0"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", false));
         // A move to another model, and one not completed, are passed over for the move before.
         let lines = [
             configured("muse-spark-1.3"),
