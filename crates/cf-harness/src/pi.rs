@@ -39,6 +39,11 @@ const FLAGS: &[Flag] = &[
         why: "only when the team member names a model",
     },
     Flag {
+        flag: "--thinking <effort>",
+        why: "only when the team member's model was picked at an effort: Pi's thinking level for \
+              this run",
+    },
+    Flag {
         flag: "PI_PROGRAM_STATUS=1",
         why: "Pi reports its status without waiting to be asked",
     },
@@ -109,6 +114,10 @@ impl Harness for Pi {
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
+        }
+        // Pi's thinking level, for this run.
+        if let Some(effort) = member.effort {
+            args.extend(["--thinking".to_owned(), effort.to_owned()]);
         }
         // The conversation: Pi takes one name both to begin a session under and to come
         // back to it ("existing session with the ID, creating it otherwise").
@@ -181,6 +190,7 @@ mod tests {
         Pi.launch(&MemberLaunch {
             conversation: None,
             model,
+            effort: None,
             args: own,
             cwd: Path::new("/work/demo"),
             launch_dir: Path::new("/launch/w1"),
@@ -357,6 +367,7 @@ console.log(JSON.stringify(out))
         let spec = Pi.launch(&MemberLaunch {
             conversation: None,
             model: Some("m"),
+            effort: None,
             args: &[],
             cwd: Path::new("/work/demo"),
             launch_dir: Path::new("/launch/w1"),

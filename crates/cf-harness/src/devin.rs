@@ -211,6 +211,7 @@ mod tests {
         Devin.launch(&MemberLaunch {
             conversation: None,
             model,
+            effort: None,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),
             launch_dir: Path::new("/launch/w1"),

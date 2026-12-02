@@ -255,6 +255,9 @@ impl Harness for Scripted {
         let program = member.launch_dir.join("standin.sh");
         let door_file = member.launch_dir.join("door.txt");
         let mut env = member.agent_env.to_vec();
+        // What it was launched with, for a test to read back: its model and its effort.
+        env.push(("STANDIN_MODEL".to_owned(), member.model.unwrap_or_default().to_owned()));
+        env.push(("STANDIN_EFFORT".to_owned(), member.effort.unwrap_or_default().to_owned()));
         match self.start {
             Start::Normal => {}
             Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
@@ -1604,6 +1607,17 @@ fn a_harness_lists_its_models_and_a_pick_it_does_not_list_is_refused() {
     assert!(scene.board().members.iter().all(|member| member.name != "w9"));
     // An effort with no model is the model's to say.
     assert!(scene.cf4_fails(&["team", "add", "w9", "--harness", "scripted", "--effort", "low"]).contains("name the model too"));
+}
+
+#[test]
+fn a_member_is_launched_with_its_model_and_effort() {
+    let scene = Scene::new(Door::TypedLine);
+    let file = scene.root.join("w1.steps");
+    std::fs::write(&file, format!("printf '%s %s' \"$STANDIN_MODEL\" \"$STANDIN_EFFORT\" > {}\n", scene.o("launched.txt"))).unwrap();
+    scene.cf4(&["team", "add", "w1", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--", &file.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    wait(20, "w1 to run its step", || std::fs::read_to_string(scene.o("launched.txt")).is_ok_and(|said| !said.is_empty()));
+    assert_eq!(std::fs::read_to_string(scene.o("launched.txt")).unwrap(), "m-2 high");
 }
 
 #[test]

@@ -58,6 +58,10 @@ const FLAGS: &[Flag] = &[
         why: "only when the team member names a model",
     },
     Flag {
+        flag: "-c model_reasoning_effort=<effort>",
+        why: "only when the team member's model was picked at an effort: one setting for this run",
+    },
+    Flag {
         flag: "-c shell_environment_policy.set.CF4_SESSION_FROM=\"CODEX_THREAD_ID\"",
         why: "one of those settings: tells the cf4 command which variable names Codex's \
               thread, so the board can hand later messages in with codex queue. The board's \
@@ -418,6 +422,10 @@ impl Harness for Codex {
             args.push("-m".to_owned());
             args.push(model.to_owned());
         }
+        // Codex's effort as one setting for this run.
+        if let Some(effort) = member.effort {
+            args.extend(["-c".to_owned(), format!("model_reasoning_effort={}", toml_string(effort))]);
+        }
         args.extend(member.args.iter().cloned());
         // The conversation: Codex names its own session (its thread), and the board hears
         // that name with the agent's first call. A new one is given no name. One is taken
@@ -483,6 +491,7 @@ mod tests {
         Codex.launch(&MemberLaunch {
             conversation: None,
             model,
+            effort: None,
             args: own,
             cwd: Path::new("/Users/me/.consensflow4/copies/demo/T-1"),
             launch_dir: Path::new("/launch/w1"),
@@ -521,6 +530,7 @@ mod tests {
         let taken_up = Codex.launch(&MemberLaunch {
             conversation: Some(Conversation::TakeUp { name: "t-1" }),
             model: None,
+            effort: None,
             args: &[],
             cwd: Path::new("/work/demo"),
             launch_dir: Path::new("/launch/w1"),
@@ -544,6 +554,7 @@ mod tests {
         Codex.launch(&MemberLaunch {
             conversation: None,
             model: None,
+            effort: None,
             args: own,
             cwd: Path::new(cwd),
             launch_dir: Path::new("/launch/w1"),

@@ -52,7 +52,12 @@ pub struct McpServer {
 /// What the host asks an adapter to launch.
 #[derive(Debug, Clone)]
 pub struct MemberLaunch<'a> {
+    /// The model as `--model` takes it: picked from the harness's list (Devin's with its effort
+    /// in it); the harness's own when none.
     pub model: Option<&'a str>,
+    /// The effort its model was picked at, in the harness's own words; the harness's own when
+    /// none. Each adapter passes it as its harness takes one for a single run.
+    pub effort: Option<&'a str>,
     /// The person's own arguments for this member, passed on as they are, last.
     pub args: &'a [String],
     /// Where the pane runs, with no symbolic link in it: a harness that is told which folder
@@ -275,6 +280,7 @@ mod tests {
             harness.launch(&MemberLaunch {
                 conversation,
                 model: None,
+                effort: None,
                 args: &own,
                 cwd: Path::new("/work/demo"),
                 launch_dir: Path::new("/launch/chief"),
@@ -386,6 +392,7 @@ mod tests {
                 let spec = harness.launch(&MemberLaunch {
                     conversation: Some(conversation),
                     model: Some("m"),
+                    effort: Some("high"),
                     args: &[],
                     cwd: Path::new("/copies/demo/T-1"),
                     launch_dir: Path::new("/launch/w1"),
@@ -418,6 +425,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn each_adapter_passes_its_models_effort_for_the_one_run_and_none_where_none_is_picked() {
+        let launched = |harness: &dyn Harness, effort: Option<&str>| {
+            harness
+                .launch(&MemberLaunch {
+                    conversation: None,
+                    model: Some("m"),
+                    effort,
+                    args: &[],
+                    cwd: Path::new("/work/demo"),
+                    launch_dir: Path::new("/launch/w1"),
+                    cf4: Path::new("/bin/cf4"),
+                    agent_env: &[],
+                    mcp: None,
+                    role_brief: "",
+                })
+                .args
+        };
+        let has = |args: &[String], pair: [&str; 2]| args.windows(2).any(|two| two[0] == pair[0] && two[1] == pair[1]);
+        // As each harness takes an effort for one run, never saved: Muse Code's
+        // --reasoning-effort writes it into its settings, so its one-run -c is used.
+        for (harness, pair) in [
+            (&claude::Claude as &dyn Harness, ["--effort", "high"]),
+            (&codex::Codex, ["-c", "model_reasoning_effort=\"high\""]),
+            (&pi::Pi, ["--thinking", "high"]),
+            (&muse::Muse, ["-c", "reasoning_effort=\"high\""]),
+            (&agy::Agy, ["--effort", "high"]),
+        ] {
+            assert!(has(&launched(harness, Some("high")), pair), "{}: {:?}", harness.id(), launched(harness, Some("high")));
+            let plain = launched(harness, None);
+            assert!(!has(&plain, pair) && !plain.iter().any(|arg| arg.contains("effort") || arg == "--thinking"), "{}: {plain:?}", harness.id());
+        }
+        // Devin's effort is in the id its list gives for it: nothing more is passed.
+        assert_eq!(launched(&devin::Devin, Some("high")), launched(&devin::Devin, None));
+        assert!(!launched(&muse::Muse, Some("high")).iter().any(|arg| arg.starts_with("--reasoning-effort")));
     }
 
     #[test]

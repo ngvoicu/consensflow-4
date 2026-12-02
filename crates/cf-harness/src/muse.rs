@@ -32,6 +32,12 @@ const FLAGS: &[Flag] = &[
         why: "only when the team member names a model",
     },
     Flag {
+        flag: "-c reasoning_effort=<effort>",
+        why: "only when the team member's model was picked at an effort: one setting for this run, \
+              its value JSON. Not --reasoning-effort, which Muse Code saves in the person's \
+              settings",
+    },
+    Flag {
         flag: "resume <session>",
         why: "Muse Code's own command for coming back to a session, when the team member comes \
               back to its own: by the id Muse Code gave it, which the board heard from the \
@@ -350,6 +356,11 @@ impl Harness for Muse {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // Muse Code's effort as one setting for this run: its --reasoning-effort writes the
+        // effort into the person's own settings (a throwaway home, 2026-12-02), and this does not.
+        if let Some(effort) = member.effort {
+            args.extend(["-c".to_owned(), format!("reasoning_effort={}", serde_json::Value::from(effort))]);
+        }
         if kept && !env.contains(&from) {
             env.push(from);
         }
@@ -396,6 +407,7 @@ mod tests {
         Muse.launch(&MemberLaunch {
             conversation: None,
             model,
+            effort: None,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),
             launch_dir: Path::new("/launch/w1"),
@@ -451,6 +463,7 @@ mod tests {
         Muse.launch(&MemberLaunch {
             conversation: Some(crate::Conversation::TakeUp { name: "4f1c2d3e-0000-4000-8000-000000000001" }),
             model: Some("small"),
+            effort: None,
             args: &own,
             cwd: Path::new("/projects/demo"),
             launch_dir: Path::new("/launch/w1"),
@@ -545,6 +558,7 @@ mod tests {
             Muse.launch(&MemberLaunch {
                 conversation,
                 model: None,
+                effort: None,
                 args: own,
                 cwd: Path::new("/demo"),
                 launch_dir: Path::new("/launch/w1"),

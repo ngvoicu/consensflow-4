@@ -55,6 +55,11 @@ const FLAGS: &[Flag] = &[
         flag: "--model <model>",
         why: "only when the team member names a model",
     },
+    Flag {
+        flag: "--effort <effort>",
+        why: "only when the team member's model was picked at an effort: Claude Code's own, for \
+              this session",
+    },
 ];
 
 /// The `cf4` commands a member's agent runs, as Claude Code's allow rules name them.
@@ -301,6 +306,10 @@ impl Harness for Claude {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // Claude Code's effort "for the current session".
+        if let Some(effort) = member.effort {
+            args.extend(["--effort".to_owned(), effort.to_owned()]);
+        }
         // The conversation: named as it starts, and taken up by that name later. Claude Code
         // ends at once when asked to resume a name it has no conversation for (one that
         // never had a turn; one it was kept from saving): the host then starts a new one.
@@ -344,6 +353,7 @@ mod tests {
         Claude.launch(&MemberLaunch {
             conversation: None,
             model,
+            effort: None,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),
             launch_dir: Path::new("/launch/w1"),

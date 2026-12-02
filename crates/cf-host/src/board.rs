@@ -1940,6 +1940,7 @@ impl BoardRuntime {
         let spec = harness.launch(&MemberLaunch {
             conversation,
             model: member.model.as_deref(),
+            effort: member.effort.as_deref(),
             args: &member.args,
             cwd: &cwd,
             launch_dir: &launch_dir,

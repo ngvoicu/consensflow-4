@@ -15,6 +15,11 @@ const FLAGS: &[Flag] = &[
         why: "only when the team member names a model",
     },
     Flag {
+        flag: "--effort <effort>",
+        why: "only when the team member's model was picked at an effort: agy's own, for this \
+              session (its models carry their effort in their names, so it is rarely given)",
+    },
+    Flag {
         flag: "--conversation <id>",
         why: "agy's own way to come back to a conversation, when the team member comes back to \
               its own: by the id agy gave it, which the board heard from the agent's first call",
@@ -114,6 +119,10 @@ impl Harness for Agy {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // agy's effort "for the current CLI session".
+        if let Some(effort) = member.effort {
+            args.extend(["--effort".to_owned(), effort.to_owned()]);
+        }
         let mut env = member.agent_env.to_vec();
         // Kept where the board asks for it: a new one is named by agy, and heard from the
         // agent; one to come back to is taken up by the id it was heard by.
@@ -166,6 +175,7 @@ mod tests {
         Agy.launch(&MemberLaunch {
             conversation: None,
             model,
+            effort: None,
             args: own,
             cwd: Path::new("/copies/demo/T-1"),
             launch_dir: Path::new("/launch/w1"),
@@ -189,6 +199,7 @@ mod tests {
         Agy.launch(&MemberLaunch {
             conversation: None,
             model: None,
+            effort: None,
             args: own,
             cwd: Path::new(cwd),
             launch_dir: Path::new("/launch/w1"),
@@ -246,6 +257,7 @@ mod tests {
         Agy.launch(&MemberLaunch {
             conversation,
             model: None,
+            effort: None,
             args: own,
             cwd: Path::new("/demo"),
             launch_dir: Path::new("/launch/w1"),
