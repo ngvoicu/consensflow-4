@@ -93,7 +93,7 @@ impl Harness for Agy {
     }
 
     /// `agy models`: signed out, it fails ("Please sign in to view available models").
-    fn model_read(&self, _home: &std::path::Path) -> Option<crate::models::ModelRead> {
+    fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
             program: "agy".to_owned(),
             args: vec!["models".to_owned()],
@@ -101,6 +101,7 @@ impl Harness for Agy {
             cwd: None,
             make: None,
             also_read: None,
+            first: None,
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
             exchange: Box::new(crate::models::Whole::new(1 << 20, MODELS_HOW, models_listed)),
@@ -304,7 +305,8 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         assert_eq!(models_listed("Error: Please sign in to view available models.\n", 0).unwrap_err(), "agy lists no model");
         assert!(models_listed("", 0).is_err());
         // Signed out, agy ends with a failure: its own words.
-        let mut read = Agy.model_read(Path::new("/home")).unwrap();
+        let place = crate::models::ReadPlace { home: Path::new("/home"), codex_home: None, refresh: false };
+        let mut read = Agy.model_read(&place).unwrap();
         assert_eq!((read.program.as_str(), read.args.as_slice()), ("agy", &["models".to_owned()][..]));
         read.exchange.line("Error: Please sign in to view available models.", 0).unwrap();
         let ended = crate::models::Ended { code: Some(1), by_itself: true, ..Default::default() };

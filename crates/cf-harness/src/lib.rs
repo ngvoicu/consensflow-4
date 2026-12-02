@@ -208,9 +208,9 @@ pub trait Harness: Send + Sync {
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
         false
     }
-    /// How the harness's models are read, with no model turn: `home` is ConsensFlow 4's own
-    /// folder, for a read that needs a folder of its own. None where the adapter reads none.
-    fn model_read(&self, _home: &Path) -> Option<models::ModelRead> {
+    /// How the harness's models are read, with no model turn. None where the adapter reads
+    /// none.
+    fn model_read(&self, _place: &models::ReadPlace<'_>) -> Option<models::ModelRead> {
         None
     }
 }

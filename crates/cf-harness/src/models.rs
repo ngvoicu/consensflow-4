@@ -63,6 +63,18 @@ pub trait Exchange: Send {
     fn listing(self: Box<Self>, ended: &Ended) -> Result<ModelListing, String>;
 }
 
+/// Where a read is made: what an adapter may need to know of the host's computer.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadPlace<'a> {
+    /// ConsensFlow 4's own folder, for a read that needs a folder of its own.
+    pub home: &'a std::path::Path,
+    /// Codex's own folder (`CODEX_HOME`, else `~/.codex`), where it records when it last
+    /// fetched its list; none where it is not known.
+    pub codex_home: Option<&'a std::path::Path>,
+    /// The person asked to read anew (Refresh).
+    pub refresh: bool,
+}
+
 /// A harness's model read: the program, what is added for it, and the exchange.
 pub struct ModelRead {
     /// The harness's own program, found where programs are.
@@ -78,6 +90,10 @@ pub struct ModelRead {
     /// A file read after the run, whose contents reach [`Exchange::listing`] (Codex's record of
     /// when it last fetched its list, to say a list is not the account's as of now).
     pub also_read: Option<PathBuf>,
+    /// On a Refresh: the same program, run first with these arguments and its own bound in
+    /// milliseconds, so that the harness updates its own catalog (Pi's `update --models`).
+    /// What it says is not read; the read follows whatever it did.
+    pub first: Option<(Vec<String>, u64)>,
     /// The bound on the whole read, in milliseconds.
     pub bound_ms: u64,
     /// How the list is read, as the person could run it.
