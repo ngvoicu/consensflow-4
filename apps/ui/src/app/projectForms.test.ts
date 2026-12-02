@@ -3,7 +3,7 @@ import type { MemberView } from "../bindings/MemberView";
 import { draftOf, isMenuKey, menuItemAfter, nameFromFolder, placedWithin, specOf, projectToShow } from "./projectForms";
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: "complex" };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, terminals: [], tier: "complex" };
 
   it("is shown with what it runs on: its model as its list names it, its effort, and the arguments it was given before", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", effort: "", read: null, args: ["-a", "never"], ownHands: false, role: "worker", tier: "complex" });

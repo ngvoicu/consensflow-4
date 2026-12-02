@@ -6,7 +6,7 @@ pub mod osc7501;
 
 pub use board::{
     BoardCall, BoardReply, BoardView, CheckView, MessageKind, MessageView, ProjectView, MemberRole,
-    MemberView, RouteView, TaskState, TaskView, Tier, Withheld,
+    MemberView, RouteView, TaskState, TaskView, TerminalView, Tier, Withheld,
 };
 pub use host::{HostEvent, HostRequest, HostResponse, PaneSummary, PROTOCOL_VERSION};
 pub use lease::{DesktopLeaseHolder, DesktopLeaseSnapshot, DesktopLeaseWaiter};

@@ -340,6 +340,28 @@ pub struct MemberView {
     /// one.
     #[serde(default)]
     pub note: Option<String>,
+    /// Its terminals, oldest task first: the Chief's or a lead's one, which is its own; one for
+    /// each open task of a member that takes tasks, each on that task's own conversation. Only
+    /// those that have a pane, running or ended with its last screen kept. `pane_id`, `running`,
+    /// `status` and `held` above are the first's (its oldest task's).
+    #[serde(default)]
+    pub terminals: Vec<TerminalView>,
+}
+
+/// One terminal of a member's: the Chief's or a lead's own, or one task's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TerminalView {
+    /// The task it was started for (`T-<n>`); none for the Chief's or a lead's own.
+    pub task: Option<String>,
+    pub pane_id: String,
+    /// Whether it is running now.
+    pub running: bool,
+    /// What the harness in it reports.
+    pub status: Option<Osc7501Record>,
+    /// Why it is not getting on, when it is not: as `MemberView::held` says it of a member.
+    pub held: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

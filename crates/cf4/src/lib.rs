@@ -29,20 +29,26 @@ struct Line {
 }
 
 impl Line {
-    /// What a member's terminal shows now, as text.
-    async fn screen(&self, member: &str) -> Result<String, String> {
+    /// What a member's terminal shows now, as text: its oldest task's, or the one of `task`.
+    async fn screen(&self, member: &str, task: Option<&str>) -> Result<String, String> {
         use base64::Engine as _;
         let BoardReply::Board { board } = self.call(BoardCall::Show).await? else {
             return Err("the host did not show the board".to_owned());
         };
-        let pane_id = board
+        let shown = board
             .members
             .iter()
             .find(|shown| shown.name == member)
-            .ok_or_else(|| format!("no team member is named {member}"))?
-            .pane_id
-            .clone()
-            .ok_or_else(|| format!("{member} has no terminal running"))?;
+            .ok_or_else(|| format!("no team member is named {member}"))?;
+        let pane_id = match task {
+            None => shown.pane_id.clone().ok_or_else(|| format!("{member} has no terminal running"))?,
+            Some(task) => shown
+                .terminals
+                .iter()
+                .find(|terminal| terminal.task.as_deref() == Some(task))
+                .map(|terminal| terminal.pane_id.clone())
+                .ok_or_else(|| format!("{member} has no terminal of {task}"))?,
+        };
         let attach = HostRequest::PaneAttach {
             pane_id: pane_id.clone(),
             since_seq: None,
@@ -366,7 +372,7 @@ pub fn run(
                 1
             }
         },
-        Command::Screen { ref member } => match runtime.block_on(line.screen(member)) {
+        Command::Screen { ref member, ref task } => match runtime.block_on(line.screen(member, task.as_deref())) {
             Ok(shown) => {
                 let _ = write!(out, "{shown}");
                 0

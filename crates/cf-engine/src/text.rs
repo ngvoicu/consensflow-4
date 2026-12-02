@@ -344,7 +344,8 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             } else {
                 "The board has stopped trying by itself."
             };
-            let next = what_would_help(worker, *gave_up, with.for_the_person);
+            // Its task's own terminal: a worker has one for each task it holds.
+            let next = what_would_help(worker, &format!("{worker} {task}"), *gave_up, with.for_the_person);
             format!("{what} {gave_up_how} {next}")
         }
         Trouble::HarnessError { said } => {
@@ -355,7 +356,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                  the harness's own error, not a question that waits for an answer."
             );
             let look = if with.for_the_person {
-                format!("Look at its terminal: cf4 screen {worker}.")
+                format!("Look at its terminal: cf4 screen {worker} {task}.")
             } else {
                 "What its terminal shows is the person's to look at: cf4 say you \"<what \
                  you want of them>\"."
@@ -402,13 +403,14 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
 /// may do it: a new line is told to a member that was told and did not read; when no turn
 /// began, or its harness did not take the message, nothing more is told until the person
 /// has had a hand in its terminal; one that could not be started, the person starts.
-fn what_would_help(member: &str, gave_up: crate::delivery::GaveUp, for_the_person: bool) -> String {
+/// `terminal`: how `cf4 screen` names its terminal (`w1 T-7` for a task's).
+fn what_would_help(member: &str, terminal: &str, gave_up: crate::delivery::GaveUp, for_the_person: bool) -> String {
     use crate::delivery::GaveUp;
     let ask_the_person = "cf4 say you \"<what you want of them>\"";
     match (gave_up, for_the_person) {
         (GaveUp::NotRead, true) => format!(
             "A new line to it is told to it once more: cf4 say {member} \"<text>\". Its \
-             terminal: cf4 screen {member}."
+             terminal: cf4 screen {terminal}."
         ),
         (GaveUp::NotRead, false) => format!(
             "A new line to it is told to it once more: cf4 say {member} \"<text>\". Only the \
@@ -416,7 +418,7 @@ fn what_would_help(member: &str, gave_up: crate::delivery::GaveUp, for_the_perso
         ),
         (GaveUp::Stuck, true) => format!(
             "Nothing more is told to it until you have had a hand in its terminal: in the \
-             window, type there or press Enter. What it shows: cf4 screen {member}."
+             window, type there or press Enter. What it shows: cf4 screen {terminal}."
         ),
         (GaveUp::Stuck, false) => format!(
             "Nothing more is told to it until the person has had a hand in its terminal: \
@@ -483,7 +485,7 @@ pub fn unread_body(
     };
     format!(
         "{who} has not read what was last written to it: {why}.{waits} {gave_up_how} {}",
-        what_would_help(member, gave_up, for_the_person)
+        what_would_help(member, member, gave_up, for_the_person)
     )
 }
 

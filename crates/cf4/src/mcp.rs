@@ -116,7 +116,7 @@ fn tools(role: MemberRole) -> Value {
         json!({ "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing }),
         json!({
             "name": "task_new",
-            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), and the board gives it to a free member of them, or it waits in their line; or with `to`, to one member by name. Members work in the project's folder.",
+            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), and the board gives it to the member of them that holds the fewest tasks, or with each of them stopped it waits in their line; or with `to`, to one member by name. A member is given each task at once, beside what it holds, in a terminal of its own. Members work in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
