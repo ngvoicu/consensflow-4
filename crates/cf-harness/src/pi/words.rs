@@ -101,6 +101,11 @@ fn ends_in_place(text: &str) -> bool {
     after_digits(text, ':').and_then(|text| after_digits(text, ':')).is_some()
 }
 
+/// A text with what looks like a credential's value masked, and nothing else changed.
+pub(crate) fn text_masked(text: &str) -> String {
+    mask(text).text
+}
+
 /// Whether a text, as a whole, may hold a credential.
 pub(crate) fn text_may_hold_a_credential(text: &str) -> bool {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();

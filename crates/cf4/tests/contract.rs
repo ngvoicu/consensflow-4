@@ -1968,7 +1968,7 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
         "── lead1 on scripted (m-1 · low), ",
         "On the board, m-1 from the person: Think about it.",
         "lead1: turn 1",
-        "lead1: (withheld: it may hold a credential)",
+        "lead1: the password: [masked]",
     ] {
         assert!(history.contains(words), "{words:?} in {history}");
     }

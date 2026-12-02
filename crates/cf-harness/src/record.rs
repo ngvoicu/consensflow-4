@@ -304,3 +304,47 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod screened {
+    use crate::Harness;
+
+    /// What a history does to what was said, measured: the values of credentials are masked,
+    /// and nothing else is changed. Withholding an entry whole on its words (the screen for a
+    /// harness's failure words) took every brief below, so a history masks instead.
+    #[test]
+    fn a_history_masks_a_credentials_value_and_leaves_talk_of_secrets_and_the_ported_records_as_they_are() {
+        let fixtures: [(&dyn Harness, &str); 4] = [
+            (&crate::claude::Claude, "claude"),
+            (&crate::codex::Codex, "codex"),
+            (&crate::pi::Pi, "pi"),
+            (&crate::muse::Muse, "muse"),
+        ];
+        let mut entries = 0;
+        for (harness, name) in fixtures {
+            let text = std::fs::read_to_string(format!("{}/tests/fixtures/records/{name}.jsonl", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            for entry in harness.record_entries(&text) {
+                entries += 1;
+                assert_eq!(crate::models::masked(&entry.text), entry.text, "{name}");
+            }
+        }
+        assert!(entries >= 16, "{entries}");
+        for brief in [
+            "Add a token field to the login form, and a test that an empty token is refused.",
+            "The password reset email should say when the link expires.",
+            "Rotate how the API key is read: from the environment, never from config.rs.",
+            "Write hi into hello.txt. The secret is to keep it one word.",
+            "Fix the bug where the session token is logged at debug level.",
+        ] {
+            assert_eq!(crate::models::masked(brief), brief);
+            assert!(crate::models::may_hold_a_credential(brief), "the failure words' screen takes it: {brief}");
+        }
+        for (real, masked) in [
+            ("Use this: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "Use this: api_key = [masked]"),
+            ("export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "export GITHUB_TOKEN=[masked]"),
+            ("password: hunter2hunter2", "password: [masked]"),
+        ] {
+            assert_eq!(crate::models::masked(real), masked);
+        }
+    }
+}

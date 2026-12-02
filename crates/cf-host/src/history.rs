@@ -3,8 +3,8 @@
 //! was written to and by it on the board in the same while (which a record holds only as the
 //! board's pointer line and the output of `cf4 inbox`). Only the record of a conversation the
 //! board kept, by the harness's own name for it, is looked for; none of the person's harness
-//! settings is read. No tool output, no thinking. An entry that may hold a credential is
-//! withheld whole, and said to be.
+//! settings is read. No tool output, no thinking. What looks like a credential's value is
+//! masked.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -139,18 +139,14 @@ pub fn utc(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
-/// One entry, as a history tells it; withheld whole where it may hold a credential.
+/// One entry, as a history tells it; what looks like a credential's value masked.
 fn told_entry(who: &str, entry: &Entry) -> String {
     let label = match entry.who {
         Who::Person => "The person".to_owned(),
         Who::Agent => who.strip_prefix("the ").map_or_else(|| who.to_owned(), |rest| format!("The {rest}")),
         Who::Summary => "A summary its harness wrote".to_owned(),
     };
-    let text = entry.text.trim();
-    if cf_harness::models::may_hold_a_credential(text) {
-        return format!("{label}: (withheld: it may hold a credential)");
-    }
-    format!("{label}: {text}")
+    format!("{label}: {}", cf_harness::models::masked(entry.text.trim()))
 }
 
 /// A message on the board to or from the coordinator, as a history tells it.
@@ -162,11 +158,7 @@ fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> St
         body.push_str(" …");
     }
     let way = if message.to == Party::Member(member_id) { format!("from {from}") } else { format!("to {to}") };
-    let line = format!("On the board, {} {way}{about}:", message_label(message.id));
-    if cf_harness::models::may_hold_a_credential(&body) {
-        return format!("{line} (withheld: it may hold a credential)");
-    }
-    format!("{line} {body}")
+    format!("On the board, {} {way}{about}: {}", message_label(message.id), cf_harness::models::masked(&body))
 }
 
 /// A coordinator's earlier conversations, oldest first, as `cf4 history` tells them: a heading

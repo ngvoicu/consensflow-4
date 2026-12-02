@@ -64,9 +64,16 @@ pub fn told(reason: &str) -> String {
 }
 
 /// Whether a text, taken whole, may hold a credential, by the screen a harness's failure words
-/// go through: an entry of a conversation's history that may is withheld whole.
+/// go through. It takes plain talk of passwords, tokens and keys too: right for a harness's
+/// failure, where a line may be its config; wrong for what people say.
 pub fn may_hold_a_credential(text: &str) -> bool {
     crate::pi::words::text_may_hold_a_credential(text)
+}
+
+/// A text with what looks like a credential's value masked (`password: [masked]`), and
+/// nothing else changed: what a history tells of what was said.
+pub fn masked(text: &str) -> String {
+    crate::pi::words::text_masked(text)
 }
 
 /// One conversation with a harness about its models.
