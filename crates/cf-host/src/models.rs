@@ -20,8 +20,11 @@ use cf_proto::models::ModelListing;
 
 /// How many reads of each harness are kept, for picks made from them to be checked.
 const KEPT_READS: usize = 8;
-/// How long a read waits for a line before time passing is told to its exchange.
+/// How long a read waits for a line before time passing is told to its exchange: well under Pi's
+/// 250 ms between asks.
 const TICK: Duration = Duration::from_millis(100);
+/// How long a program that closed its output is given to end by itself.
+const EXIT_WAIT: Duration = Duration::from_secs(2);
 
 /// Every harness's reads.
 pub struct ModelReads {
@@ -189,59 +192,74 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
     let mut talk = match with(&args).converse() {
         Ok(talk) => talk,
-        Err(why) => return ModelListing::failed(format!("{how} could not be started: {why}")),
+        Err(why) => return ModelListing::failed(cf_harness::models::told(&format!("{how} could not be started: {why}"))),
     };
     let began = Instant::now();
     let bound = Duration::from_millis(bound_ms);
     let since = |began: Instant| u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut failed = None;
+    let mut refused = None;
     let mut steps = vec![Ok(Step::Write(exchange.start()))];
-    let mut done = false;
+    // How the talk ended: the exchange was done, the program closed its output (or its input),
+    // or the bound ran out. The exchange is asked for its listing however it ended.
+    let mut closed = false;
     'talk: loop {
         for step in steps.drain(..) {
             match step {
                 Ok(Step::Write(lines)) => {
                     for line in lines {
-                        if let Err(why) = talk.say(&line) {
-                            failed = Some(format!("{how}: its input closed: {why}"));
+                        if talk.say(&line).is_err() {
+                            closed = true;
                             break 'talk;
                         }
                     }
                 }
                 Ok(Step::Read) => {}
-                Ok(Step::Done) => {
-                    done = true;
-                    break 'talk;
-                }
+                Ok(Step::Done) => break 'talk,
                 Err(why) => {
-                    failed = Some(why);
+                    refused = Some(why);
                     break 'talk;
                 }
             }
         }
         let left = bound.saturating_sub(began.elapsed());
         if left.is_zero() {
-            failed = Some(format!("{how} did not answer within {} s", bound_ms / 1000));
             break;
         }
         match talk.hear(left.min(TICK)) {
             cf_process::Heard::Line(line) => steps.push(exchange.line(&line, since(began))),
             cf_process::Heard::Nothing => steps.push(exchange.tick(since(began))),
-            cf_process::Heard::Ended => break,
+            cf_process::Heard::Ended => {
+                closed = true;
+                break;
+            }
         }
     }
+    // A program that closed its output is let end by itself, so that its own exit code is heard.
+    if closed {
+        talk.finished_within(EXIT_WAIT);
+    }
     let spoken = talk.end();
-    if let Some(why) = failed {
-        return ModelListing::failed(why);
+    if let Some(why) = refused {
+        return ModelListing::failed(cf_harness::models::told(&why));
     }
     let ended = Ended {
         at: wall_ms,
         code: spoken.code,
         stderr: spoken.errors,
-        by_itself: !done && spoken.by_itself,
+        stderr_cut: spoken.errors_cut,
+        by_itself: spoken.by_itself,
         also: also_read.and_then(|file| std::fs::read_to_string(file).ok()),
     };
-    exchange.listing(&ended).unwrap_or_else(ModelListing::failed)
+    match exchange.listing(&ended) {
+        Ok(listing) => match listing.freshness {
+            cf_proto::Freshness::Stale { ref why } => {
+                let why = cf_harness::models::told(why);
+                listing.stale(why)
+            }
+            cf_proto::Freshness::Fresh => listing,
+        },
+        Err(why) => ModelListing::failed(cf_harness::models::told(&why)),
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +344,61 @@ mod tests {
         assert!(named.is_some());
         let (listing, named) = reads.read("agy", true, || ModelListing::failed("Please sign in"));
         assert!(listing.models.is_empty() && named.is_none());
+    }
+
+    fn lines(text: &str, at: i64) -> Result<ModelListing, String> {
+        if text.trim().is_empty() {
+            return Err("it lists no model".to_owned());
+        }
+        Ok(ModelListing::read(text.lines().map(|line| ModelChoice::new(line, line)).collect(), at, "sh"))
+    }
+
+    /// A read of `sh -c script`, its whole output a model a line.
+    fn sh_read(script: &str, bound_ms: u64) -> ModelRead {
+        ModelRead {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: Vec::new(),
+            cwd: None,
+            make: None,
+            also_read: None,
+            first: None,
+            bound_ms,
+            how: "lister",
+            exchange: Box::new(cf_harness::models::Whole::new(1 << 16, "lister", lines)),
+        }
+    }
+
+    fn env() -> Env {
+        Env::from_pairs([("PATH", std::ffi::OsString::from("/usr/bin:/bin"))])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_runs_its_program_to_a_listing_and_hears_its_code_after_its_output_closes() {
+        // Its output closes a moment before it ends: its code is still heard, and the list read.
+        let listing = run(&env(), sh_read("printf 'a\\nb\\n'; exec 1>&-; sleep 0.3; exit 0", 10_000), 7);
+        assert_eq!(listing.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(listing.read_at, Some(7));
+        // Ended failing: its own words, with what may be a credential masked.
+        let refused = run(&env(), sh_read("echo 'Not logged in: token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789' >&2; exit 2", 10_000), 1);
+        let cf_proto::Freshness::Stale { why } = &refused.freshness else { panic!("{refused:?}") };
+        assert!(why.starts_with("lister: Not logged in"), "{why}");
+        assert!(!why.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_given_up_on_at_its_bound_is_asked_for_its_listing_and_lists_none() {
+        let began = Instant::now();
+        let listing = run(&env(), sh_read("printf 'a\\n'; sleep 30", 500), 1);
+        assert!(began.elapsed() < Duration::from_secs(10), "it was waited for to its end");
+        assert!(listing.models.is_empty(), "half a list is no list: {listing:?}");
+        assert_eq!(listing.freshness, cf_proto::Freshness::Stale { why: "lister did not answer within 30 s".to_owned() });
+        // A program that is not there says so.
+        let mut missing = sh_read("", 500);
+        missing.program = "no-such-lister".to_owned();
+        assert!(run(&env(), missing, 1).models.is_empty());
     }
 
     #[test]

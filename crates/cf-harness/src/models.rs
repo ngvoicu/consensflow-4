@@ -36,6 +36,9 @@ pub struct Ended {
     pub code: Option<i32>,
     /// The last of what it wrote to its error stream (at most 4 KiB).
     pub stderr: String,
+    /// What it wrote there before `stderr` was let go: its front, which may have held the label
+    /// of a value that is in what is left.
+    pub stderr_cut: bool,
     /// The program ended by itself, before the exchange said it was done.
     pub by_itself: bool,
     /// The contents of [`ModelRead::also_read`], where it names a file that could be read.
@@ -51,6 +54,13 @@ pub(crate) fn unanswered(what: &str, ended: &Ended) -> String {
     } else {
         format!("{what} did not answer within {} s", LISTING_TIMEOUT_MS / 1000)
     }
+}
+
+/// `reason` as it may be told: masked, and where it carries a program's own words after
+/// [`cf_proto::models::IT_SAID`], those screened whole first (withheld where any line may hold a
+/// credential). For every harness's failure, as ConsensFlow 3 screens them.
+pub fn told(reason: &str) -> String {
+    crate::pi::words::quotable(reason)
 }
 
 /// One conversation with a harness about its models.

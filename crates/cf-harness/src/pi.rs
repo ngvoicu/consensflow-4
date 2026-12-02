@@ -8,7 +8,7 @@ use crate::{Conversation, Named,
 };
 
 mod models;
-mod words;
+pub(crate) mod words;
 
 const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
 

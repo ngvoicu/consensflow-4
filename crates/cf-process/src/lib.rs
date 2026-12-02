@@ -193,8 +193,15 @@ pub struct Conversation {
     root: Option<tree::Root>,
     input: Option<std::process::ChildStdin>,
     lines: std::sync::mpsc::Receiver<String>,
-    errors: std::sync::Arc<Mutex<std::collections::VecDeque<u8>>>,
+    errors: std::sync::Arc<Mutex<Kept>>,
     errors_read: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The last bytes of a stream, and whether any before them were let go.
+#[derive(Debug, Default)]
+struct Kept {
+    bytes: std::collections::VecDeque<u8>,
+    cut: bool,
 }
 
 /// What a conversation's program said, or that it said nothing.
@@ -217,6 +224,8 @@ pub struct Spoken {
     pub by_itself: bool,
     /// The last of what it wrote to its error stream.
     pub errors: String,
+    /// What it wrote there before those last bytes was let go: its front is not in `errors`.
+    pub errors_cut: bool,
 }
 
 impl Program {
@@ -277,7 +286,7 @@ impl Program {
                     }
                 })?;
         }
-        let errors = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(ERRORS_KEPT)));
+        let errors = std::sync::Arc::new(Mutex::new(Kept::default()));
         let errors_read = match child.stderr.take() {
             Some(mut stream) => {
                 let kept = std::sync::Arc::clone(&errors);
@@ -288,9 +297,12 @@ impl Program {
                             let mut chunk = [0_u8; 4096];
                             while let Ok(n @ 1..) = stream.read(&mut chunk) {
                                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                                kept.extend(chunk.iter().take(n));
-                                let over = kept.len().saturating_sub(ERRORS_KEPT);
-                                kept.drain(..over);
+                                kept.bytes.extend(chunk.iter().take(n));
+                                let over = kept.bytes.len().saturating_sub(ERRORS_KEPT);
+                                if over > 0 {
+                                    kept.cut = true;
+                                    kept.bytes.drain(..over);
+                                }
                             }
                         })?,
                 )
@@ -333,6 +345,21 @@ impl Conversation {
         }
     }
 
+    /// Whether the program has ended by itself, waiting at most `within`: for one whose output
+    /// closed, so that its own exit code is heard before the conversation is ended.
+    pub fn finished_within(&mut self, within: std::time::Duration) -> bool {
+        let give_up = std::time::Instant::now() + within;
+        loop {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if std::time::Instant::now() >= give_up {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// Ends the conversation: the program, and whatever it started, are ended if they still
     /// run; then how it ended, and the last of its error stream.
     pub fn end(mut self) -> Spoken {
@@ -355,13 +382,14 @@ impl Conversation {
         if let Some(reading) = self.errors_read.take() {
             let _ = reading.join();
         }
-        let errors = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
-        let (front, back) = errors.as_slices();
+        let kept = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
+        let (front, back) = kept.bytes.as_slices();
         let errors = String::from_utf8_lossy(&[front, back].concat()).into_owned();
         Spoken {
             code: if by_itself { status.and_then(|status| status.code()) } else { None },
             by_itself,
             errors,
+            errors_cut: kept.cut,
         }
     }
 }
@@ -501,9 +529,23 @@ mod tests {
         assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Line("over".to_owned()));
         assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Ended);
         let spoken = talk.end();
-        assert_eq!((spoken.code, spoken.by_itself), (Some(3), true));
+        assert_eq!((spoken.code, spoken.by_itself, spoken.errors_cut), (Some(3), true, true));
         assert!(spoken.errors.len() <= 4096, "{}", spoken.errors.len());
         assert!(spoken.errors.ends_with("e1999\n"), "{:?}", &spoken.errors[spoken.errors.len() - 20..]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_whose_output_closed_is_waited_for_and_its_code_kept() {
+        use std::time::Duration;
+        // It closes its output, and ends a moment later: its code is heard, not taken for one
+        // the conversation ended.
+        let mut talk = Program::new("/bin/sh").args(["-c", "printf 'e\\n' >&2; exec 1>&-; sleep 0.3; exit 5"]).converse().unwrap();
+        assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Ended);
+        assert!(talk.finished_within(Duration::from_secs(5)));
+        let spoken = talk.end();
+        assert_eq!((spoken.code, spoken.by_itself, spoken.errors_cut), (Some(5), true, false));
+        assert_eq!(spoken.errors, "e\n");
     }
 
     #[cfg(unix)]

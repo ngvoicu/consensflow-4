@@ -174,6 +174,11 @@ struct Ran {
 /// while it has them, then ends as `ends` says, with `stderr` and `code`; the host ticks every
 /// `tick_ms` while no line comes, and gives up at the bound.
 fn run_with(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, code: Option<i32>) -> Ran {
+    run_cut(answers, ends, tick_ms, stderr, false, code)
+}
+
+/// As [`run_with`], with whether the host let the front of Pi's error stream go.
+fn run_cut(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, cut: bool, code: Option<i32>) -> Ran {
     let mut exchange = read(&place(false)).exchange;
     let mut asks = exchange.start().len();
     let (mut now, mut answered) = (0, 0);
@@ -181,6 +186,7 @@ fn run_with(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, code: Op
         at: AT,
         code: if by_itself { code } else { None },
         stderr: stderr.to_owned(),
+        stderr_cut: cut,
         by_itself,
         also: None,
     };
@@ -409,30 +415,26 @@ fn a_read_given_up_on_says_what_pi_had_said_so_far() {
 /// Pi's error stream is kept to its last 4 KiB, and where its front was let go the label of a
 /// value may be in the part that was, and the value in the part that is kept. None of what Pi
 /// said is told, for a read that ended or one given up on; the description and the code stay.
+/// The host says whether it let any go; a stream that long and whole is quoted as any other.
 #[test]
 fn a_read_whose_error_stream_lost_its_front_tells_none_of_pis_words() {
     let line = "the provider is warming its cache\n";
-    let kept = line.repeat(SAID_KEPT / line.len() + 1)[..SAID_KEPT].to_owned();
-    let why = run_with(&[], Ends::Itself, POLL_MS, &kept, Some(1)).listed.unwrap_err();
+    let kept = line.repeat(4096 / line.len() + 1)[..4096].to_owned();
+    let why = run_cut(&[], Ends::Itself, POLL_MS, &kept, true, Some(1)).listed.unwrap_err();
     assert_eq!(why, format!("pi --mode rpc ended before it answered (exit 1){IT_SAID}{WORDS_WITHHELD}"));
-    let why = run_with(&[], Ends::Asked, POLL_MS, &kept, None).listed.unwrap_err();
+    let why = run_cut(&[], Ends::Asked, POLL_MS, &kept, true, None).listed.unwrap_err();
     assert_eq!(
         why,
         format!("pi --mode rpc did not answer within 30 s. A package or extension of Pi's may be stuck{IT_SAID}{WORDS_WITHHELD}")
     );
-    // Cut on a character's edge, it may hold up to three bytes less.
-    let edged = &kept[3..];
-    let why = run_with(&[], Ends::Itself, POLL_MS, edged, Some(1)).listed.unwrap_err();
+    // A short one let go at its front too.
+    let why = run_cut(&[], Ends::Itself, POLL_MS, line, true, Some(1)).listed.unwrap_err();
     assert!(why.ends_with(WORDS_WITHHELD), "{why}");
-    // Less than that was kept whole.
-    let whole = &kept[4..];
-    let why = run_with(&[], Ends::Itself, POLL_MS, whole, Some(1)).listed.unwrap_err();
+    // As long, and whole: quoted.
+    let why = run_cut(&[], Ends::Itself, POLL_MS, &kept, false, Some(1)).listed.unwrap_err();
     assert!(!why.contains(WORDS_WITHHELD), "{why}");
 }
 
-/// Pi's words may carry what an extension of the person's was given: where they may hold a
-/// credential, none of them is told, in a refusal or from its error stream; ConsensFlow's own
-/// words before the mark stay.
 #[test]
 fn pis_words_that_may_hold_a_credential_are_withheld_whole() {
     let refused = json!({ "type": "response", "id": "models", "success": false, "error": "provider failed\ntoken: abc" });

@@ -69,10 +69,6 @@ const KEEP_MS: u64 = 3_000;
 /// Pi's thinking levels, from the lowest (`ThinkingLevel` of its `pi-ai`).
 const LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// How much of Pi's error stream the host keeps: its last 4 KiB. One that holds this much, or
-/// within a character of it, may have lost its front.
-const SAID_KEPT: usize = 4 << 10;
-
 /// Why a list was not confirmed, in the words a picker shows beside it (ConsensFlow 3's): what a
 /// Pi window would still have been loading. Said of the list Pi gave, which stays, stale.
 const REFUSED: &str = "Pi was still loading its models: it refused to list them a second time";
@@ -359,7 +355,7 @@ fn failed(ended: &Ended) -> String {
     let said = ended.stderr.trim();
     let words = if said.is_empty() {
         head
-    } else if ended.stderr.len() + 3 >= SAID_KEPT {
+    } else if ended.stderr_cut {
         format!("{head}{IT_SAID}{WORDS_WITHHELD}")
     } else {
         format!("{head}{IT_SAID}{said}")
