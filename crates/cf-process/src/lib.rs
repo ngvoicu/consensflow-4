@@ -1,5 +1,6 @@
 //! The one place a ConsensFlow 4 program starts another process: a program run to its end
-//! ([`Program`]), and the lock every start takes, a window's program in its terminal
+//! ([`Program`]), one spoken to line by line within its caller's bound
+//! ([`Program::converse`]), and the lock every start takes, a window's program in its terminal
 //! included ([`while_starting`]).
 
 pub mod identity;
@@ -178,6 +179,193 @@ impl Program {
     }
 }
 
+/// How much of a conversation's error stream is kept: its last bytes.
+const ERRORS_KEPT: usize = 4096;
+/// The longest line of a conversation's output that is heard whole.
+const LINE_LIMIT: usize = 16 << 20;
+
+/// A program spoken to line by line, for as long as its caller keeps it (a harness asked for
+/// its models): what it writes is heard a line at a time, the last of its error stream is kept,
+/// and everything it started is ended with it at the end. The caller keeps the bound.
+#[derive(Debug)]
+pub struct Conversation {
+    child: std::process::Child,
+    root: Option<tree::Root>,
+    input: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+    errors: std::sync::Arc<Mutex<std::collections::VecDeque<u8>>>,
+    errors_read: Option<std::thread::JoinHandle<()>>,
+}
+
+/// What a conversation's program said, or that it said nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// One line of its output, without its line end.
+    Line(String),
+    /// Nothing within the wait.
+    Nothing,
+    /// Its output is closed: it ended, or will say nothing more.
+    Ended,
+}
+
+/// How a conversation ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spoken {
+    /// Its exit code, where it ended by itself with one.
+    pub code: Option<i32>,
+    /// It had ended by itself before it was ended.
+    pub by_itself: bool,
+    /// The last of what it wrote to its error stream.
+    pub errors: String,
+}
+
+impl Program {
+    /// Starts the program to be spoken to: its input and output piped to the caller, its error
+    /// stream's last bytes kept, as the leader of a process group of its own on Unix, so that
+    /// [`Conversation::end`] ends whatever it started. On Windows no window is opened for it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the single place a process is started"
+    )]
+    pub fn converse(&self) -> std::io::Result<Conversation> {
+        use std::io::{BufRead as _, Read as _};
+        let mut command = std::process::Command::new(&self.program);
+        command
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let mut child = while_starting(|| command.spawn())?;
+        let root = tree::known(child.id());
+        let input = child.stdin.take();
+        let (tell, lines) = std::sync::mpsc::channel();
+        if let Some(output) = child.stdout.take() {
+            std::thread::Builder::new()
+                .name("cf-conversation-out".to_owned())
+                .spawn(move || {
+                    let mut output = std::io::BufReader::new(output);
+                    let mut line = Vec::new();
+                    loop {
+                        line.clear();
+                        match (&mut output).take(LINE_LIMIT as u64).read_until(b'\n', &mut line) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {
+                                while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                                    line.pop();
+                                }
+                                if tell.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                })?;
+        }
+        let errors = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(ERRORS_KEPT)));
+        let errors_read = match child.stderr.take() {
+            Some(mut stream) => {
+                let kept = std::sync::Arc::clone(&errors);
+                Some(
+                    std::thread::Builder::new()
+                        .name("cf-conversation-err".to_owned())
+                        .spawn(move || {
+                            let mut chunk = [0_u8; 4096];
+                            while let Ok(n @ 1..) = stream.read(&mut chunk) {
+                                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                                kept.extend(chunk.iter().take(n));
+                                let over = kept.len().saturating_sub(ERRORS_KEPT);
+                                kept.drain(..over);
+                            }
+                        })?,
+                )
+            }
+            None => None,
+        };
+        Ok(Conversation {
+            child,
+            root,
+            input,
+            lines,
+            errors,
+            errors_read,
+        })
+    }
+}
+
+impl Conversation {
+    /// Writes `line` and a line end to the program's input.
+    ///
+    /// # Errors
+    /// When its input is closed: it has ended, or stopped reading.
+    pub fn say(&mut self, line: &str) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let input = self
+            .input
+            .as_mut()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "its input is closed"))?;
+        input.write_all(line.as_bytes())?;
+        input.write_all(b"\n")?;
+        input.flush()
+    }
+
+    /// The next line the program writes, waiting at most `within`.
+    pub fn hear(&self, within: std::time::Duration) -> Heard {
+        match self.lines.recv_timeout(within) {
+            Ok(line) => Heard::Line(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Heard::Nothing,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Heard::Ended,
+        }
+    }
+
+    /// Ends the conversation: the program, and whatever it started, are ended if they still
+    /// run; then how it ended, and the last of its error stream.
+    pub fn end(mut self) -> Spoken {
+        drop(self.input.take());
+        let ended = self.child.try_wait().ok().flatten();
+        let by_itself = ended.is_some();
+        if let Some(root) = &self.root {
+            // What it started is ended too, whether or not it has ended itself.
+            if let tree::Ending::Under(gone) = tree::end(root) {
+                let _ = gone.join();
+            }
+        }
+        if !by_itself {
+            let _ = self.child.kill();
+        }
+        let status = match ended {
+            Some(status) => Some(status),
+            None => self.child.wait().ok(),
+        };
+        if let Some(reading) = self.errors_read.take() {
+            let _ = reading.join();
+        }
+        let errors = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
+        let (front, back) = errors.as_slices();
+        let errors = String::from_utf8_lossy(&[front, back].concat()).into_owned();
+        Spoken {
+            code: if by_itself { status.and_then(|status| status.code()) } else { None },
+            by_itself,
+            errors,
+        }
+    }
+}
+
 /// Lets this program hold as many files open at once as the system allows it. A program
 /// started from the desktop is given 256 on macOS, which a host with many terminals and
 /// clients can use up; past that it can start no program and read no list of processes.
@@ -282,6 +470,62 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_writes_lines_and_hears_each_answer_as_a_line() {
+        use std::time::Duration;
+        let mut talk = Program::new("/bin/sh")
+            .args(["-c", "while read l; do printf 'got %s\\r\\n' \"$l\"; done"])
+            .converse()
+            .unwrap();
+        talk.say("a").unwrap();
+        talk.say("b").unwrap();
+        assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Line("got a".to_owned()));
+        assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Line("got b".to_owned()));
+        // Nothing more is said: the caller hears nothing, and keeps its own bound.
+        assert_eq!(talk.hear(Duration::from_millis(100)), Heard::Nothing);
+        let spoken = talk.end();
+        assert!(!spoken.by_itself, "{spoken:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_conversation_that_ends_by_itself_says_its_code_and_the_last_of_its_errors() {
+        use std::time::Duration;
+        let talk = Program::new("/bin/sh")
+            .args(["-c", "i=0; while [ $i -lt 2000 ]; do printf 'e%04d\\n' $i >&2; i=$((i+1)); done; echo over; exit 3"])
+            .converse()
+            .unwrap();
+        assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Line("over".to_owned()));
+        assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Ended);
+        let spoken = talk.end();
+        assert_eq!((spoken.code, spoken.by_itself), (Some(3), true));
+        assert!(spoken.errors.len() <= 4096, "{}", spoken.errors.len());
+        assert!(spoken.errors.ends_with("e1999\n"), "{:?}", &spoken.errors[spoken.errors.len() - 20..]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_conversation_ends_what_its_program_started_too() {
+        use std::time::{Duration, Instant};
+        let talk = Program::new("/bin/sh").args(["-c", "sleep 60 & echo $!; wait"]).converse().unwrap();
+        let Heard::Line(pid) = talk.hear(Duration::from_secs(5)) else { panic!("no pid") };
+        let began = Instant::now();
+        let spoken = talk.end();
+        assert!(!spoken.by_itself);
+        assert!(began.elapsed() < Duration::from_secs(10), "it was waited for to its end");
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !Program::new("/bin/kill").args(["-0", pid.as_str()]).output().unwrap().success()
+        });
+        assert!(gone, "what it started, {pid}, is still running");
+    }
+
+    #[test]
+    fn a_conversation_with_a_program_that_is_not_there_is_an_error() {
+        assert!(Program::new("/nonexistent/cf-process-test-program").converse().is_err());
     }
 
     #[cfg(unix)]
