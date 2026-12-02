@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt to hold exactly hi
+
+In /Users/gabrielvoicu/cf4-claude-check, hello.txt currently holds 'hi!' followed by a newline (4 bytes). Overwrite it so it holds exactly 'hi' followed by a single newline (3 bytes total), with no exclamation mark and nothing else. Do not touch any other file. Verify with od -c hello.txt and report the exact bytes.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

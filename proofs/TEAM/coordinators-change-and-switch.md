@@ -181,3 +181,13 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
 - A task goes there only when asked there.
 - A tier nobody holds goes to the nearest one held below Critical.
 - Until phase 6, a role held only at Critical is refused a task asked at another tier, with what to do.
+
+## Claude Code without asking, in the folder you trusted once (TEAM-03)
+
+**The run** (`PROJECT_DIR=~/cf4-claude-check scripts/app-run.sh claude`; [record](runs/app-claude-without-asking/)): 14 of 14.
+- Every team member ran in Claude Code's bypass mode, on `claude-haiku-5-5` picked from its own list.
+- No harness question came.
+- Steps 1 to 14 passed. Step 14 switched the Lead from medium to low effort, and the new conversation took the hand-over.
+- **`cf4 history` read Claude Code's own record:** the brief you typed, and the Lead's own words.
+- **Settings files:** only `~/.claude.json` changed, which this Claude Code session writes.
+- **Your folder:** used only because it was empty, and emptied again at the end.
