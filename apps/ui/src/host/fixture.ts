@@ -19,10 +19,10 @@ const BOARD: BoardView = {
   change: 1,
   unreadForYou: 1, approvalsForYou: 0,
   members: [
-    { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: null },
-    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", effort: null, args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
-    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", effort: null, args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
-    { name: "w3", role: "worker", harness: "devin", model: null, effort: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
+    { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: null },
+    { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
+    { name: "w2", role: "worker", harness: "pi", model: "openai/gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w2", running: true, status: { state: "done" }, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
+    { name: "w3", role: "worker", harness: "devin", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" },
   ],
   tasks: [
     { id: "T-7", title: "Expiry reminders by email", brief: "Send at 08:00 in each household's own time zone, the day before an item expires.", state: "backlog", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null },

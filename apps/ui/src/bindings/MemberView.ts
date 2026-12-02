@@ -17,6 +17,11 @@ tier: Tier | null, harness: string, model: string | null,
  */
 effort: string | null, 
 /**
+ * Its model as its harness's list names it, where it was picked from one: what a picker
+ * shows chosen (`model` is what the launch passes: Devin's holds the effort).
+ */
+modelName: string | null, 
+/**
  * The person's own launch arguments for this member, passed to the harness as they are.
  */
 args: Array<string>, paneId: string | null, 

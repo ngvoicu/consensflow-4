@@ -9,7 +9,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   name,
   role,
   harness: "codex",
-  model: null, effort: null,
+  model: null, effort: null, modelName: null,
   args: [],
   paneId: null,
   running: false,

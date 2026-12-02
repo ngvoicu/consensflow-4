@@ -302,7 +302,13 @@ pub struct BoardRuntime {
     /// How many changes of any board have been announced since the host began.
     changes: std::sync::atomic::AtomicU64,
     rt: tokio::runtime::Handle,
+    /// Each harness's model lists, as read when asked.
+    models: crate::models::ModelReads,
 }
+
+/// A member's model as its launch passes it, its effort, and the model as its harness's list
+/// names it: none of them the harness's own.
+type CheckedRuns = (Option<String>, Option<String>, Option<String>);
 
 fn refused(why: impl std::fmt::Display) -> BoardError {
     BoardError::Refused(why.to_string())
@@ -371,6 +377,7 @@ impl BoardRuntime {
             paused: Mutex::new(paused),
             wake: Notify::new(),
             began: Instant::now(),
+            models: crate::models::ModelReads::new(),
             closing: std::sync::atomic::AtomicBool::new(false),
             changed,
             changes: std::sync::atomic::AtomicU64::new(0),
@@ -471,6 +478,68 @@ impl BoardRuntime {
     }
 
     /// Refuses a harness this host does not know, naming the ones it does.
+    /// What `harness` lists now, and the read's name; read anew on a Refresh.
+    fn models_of(&self, harness: &str, refresh: bool) -> (cf_proto::ModelListing, Option<String>) {
+        let Some(adapter) = self.harnesses.get(harness) else {
+            return (cf_proto::ModelListing::failed(format!("no harness is named {harness}")), None);
+        };
+        let env = &self.cfg.env;
+        let home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
+        let codex_home = env
+            .path("CODEX_HOME")
+            .or_else(|| env.path("HOME").or_else(|| env.path("USERPROFILE")).map(|home| home.join(".codex")));
+        let place = cf_harness::models::ReadPlace { home, codex_home: codex_home.as_deref(), refresh };
+        let Some(read) = adapter.model_read(&place) else {
+            return (cf_proto::ModelListing::failed(format!("ConsensFlow 4 reads no model list of {harness}")), None);
+        };
+        self.models.read(harness, refresh, || {
+            let wall = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
+            crate::models::run(env, read, wall)
+        })
+    }
+
+    /// A member's model and effort, checked as its harness lists them: against the read the
+    /// pick was made from while it is kept, else against a new read; what its launch passes,
+    /// its effort, and the model's listed name. None of them is the harness's own. A harness
+    /// this host reads no list of keeps what it is given, as it is. `was`: the member's own,
+    /// kept as it is when it is picked again unchanged (its list may not be readable now).
+    fn checked(
+        &self,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        read: Option<&str>,
+        was: Option<&Member>,
+    ) -> Result<CheckedRuns, BoardError> {
+        let Some(model) = model else {
+            if let Some(effort) = effort {
+                return Err(refused(format!("an effort ({effort}) is a model's: name the model too")));
+            }
+            return Ok((None, None, None));
+        };
+        if let Some(was) = was.filter(|was| was.harness == harness) {
+            let named = was.model_name.as_deref().or(was.model.as_deref());
+            if named == Some(model) && was.effort.as_deref() == effort {
+                return Ok((was.model.clone(), was.effort.clone(), was.model_name.clone()));
+            }
+        }
+        let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
+        let reads_none = self.harnesses.get(harness).is_none_or(|adapter| {
+            adapter
+                .model_read(&cf_harness::models::ReadPlace { home: place_home, codex_home: None, refresh: false })
+                .is_none()
+        });
+        if reads_none {
+            return Ok((Some(model.to_owned()), effort.map(str::to_owned), None));
+        }
+        let listing = match read.and_then(|read| self.models.kept(harness, read)) {
+            Some(listing) => listing,
+            None => self.models_of(harness, false).0,
+        };
+        let checked = crate::models::check(harness, &listing, model, effort).map_err(refused)?;
+        Ok((Some(checked.launch), checked.effort, Some(checked.name)))
+    }
+
     fn known_harness(&self, harness: &str) -> Result<(), BoardError> {
         if self.harnesses.contains_key(harness) {
             return Ok(());
@@ -635,14 +704,30 @@ impl BoardRuntime {
             }
             BoardCall::ProjectStart { dir, name, members } => {
                 let dir = self.project_folder(&dir)?;
-                for member in &members {
+                let mut checked = Vec::with_capacity(members.len());
+                let mut model_names = Vec::with_capacity(members.len());
+                for member in members {
                     self.known_harness(&member.harness)?;
+                    let (model, effort, model_name) = self
+                        .checked(&member.harness, member.model.as_deref(), member.effort.as_deref(), member.read.as_deref(), None)
+                        .map_err(|why| match why {
+                            BoardError::Refused(why) => refused(format!("{}: {why}", member.name)),
+                            other => other,
+                        })?;
+                    model_names.push(model_name);
+                    checked.push(cf_proto::board::MemberSpec { model, effort, ..member });
                 }
+                let members = checked;
                 let passes: Vec<String> =
                     members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
-                let (project, added) =
-                    self.board
-                        .project_start(&caller, &dir, name.as_deref(), &members, &passes)?;
+                let (project, added) = self.board.project_start_named(
+                    &caller,
+                    &dir,
+                    name.as_deref(),
+                    &members,
+                    &passes,
+                    &model_names,
+                )?;
                 self.touched_in_the_list(&project);
                 // Its Chief's and its leads' terminals are started now, for the person to
                 // brief them there: nothing has been written to them yet, and a terminal is
@@ -696,13 +781,10 @@ impl BoardRuntime {
                 harnesses.sort_by(|a, b| a.id.cmp(&b.id));
                 Ok(BoardReply::Harnesses { harnesses })
             }
-            BoardCall::Models { harness, .. } => {
+            BoardCall::Models { harness, refresh } => {
                 self.known_harness(&harness)?;
-                Ok(BoardReply::Models {
-                    harness,
-                    listing: cf_proto::ModelListing::failed("this host reads no model list yet"),
-                    read: None,
-                })
+                let (listing, read) = self.models_of(&harness, refresh);
+                Ok(BoardReply::Models { harness, listing, read })
             }
             other => {
                 let named = project.map(str::to_owned);
@@ -768,15 +850,18 @@ impl BoardRuntime {
                 harness,
                 model,
                 effort,
-                read: _,
+                read,
                 args,
             } => {
                 self.known_harness(&harness)?;
+                let was = board.ledger().member_by_name(project.id, &name)?;
+                let (model, effort, model_name) =
+                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), was.as_ref())?;
                 let runs = cf_engine::Runs {
                     harness: &harness,
                     model: model.as_deref(),
                     effort: effort.as_deref(),
-                    model_name: None,
+                    model_name: model_name.as_deref(),
                     args: &args,
                 };
                 let member = board.member_change_runs(caller, project, &name, &runs)?;
@@ -794,16 +879,18 @@ impl BoardRuntime {
                 harness,
                 model,
                 effort,
-                read: _,
+                read,
                 args,
             } => {
                 self.known_harness(&harness)?;
+                let (model, effort, model_name) =
+                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
                 let pass = format!("s-{}", Uuid::new_v4());
                 let runs = cf_engine::Runs {
                     harness: &harness,
                     model: model.as_deref(),
                     effort: effort.as_deref(),
-                    model_name: None,
+                    model_name: model_name.as_deref(),
                     args: &args,
                 };
                 let member = board.member_add_runs(caller, project, &name, role, tier, &runs, &pass)?;
@@ -2377,6 +2464,7 @@ impl BoardRuntime {
             harness: member.harness.clone(),
             model: member.model.clone(),
             effort: member.effort.clone(),
+            model_name: member.model_name.clone(),
             args: member.args.clone(),
             pane_id,
             running,

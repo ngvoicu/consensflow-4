@@ -242,6 +242,10 @@ pub struct MemberView {
     /// The effort it runs at; the harness's own when none.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Its model as its harness's list names it, where it was picked from one: what a picker
+    /// shows chosen (`model` is what the launch passes: Devin's holds the effort).
+    #[serde(default)]
+    pub model_name: Option<String>,
     /// The person's own launch arguments for this member, passed to the harness as they are.
     pub args: Vec<String>,
     pub pane_id: Option<String>,

@@ -20,7 +20,7 @@ describe("a harness's arguments in a dialog", () => {
 });
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "complex" };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "complex" };
 
   it("is shown with what it runs on, and no model as an empty field", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever", ownHands: false, role: "worker", tier: "complex" });

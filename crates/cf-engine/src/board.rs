@@ -358,8 +358,23 @@ impl Board {
         members: &[MemberSpec],
         passes: &[String],
     ) -> Result<(Project, Vec<Member>), BoardError> {
+        let names = vec![None; members.len()];
+        self.project_start_named(caller, dir, name, members, passes, &names)
+    }
+
+    /// As [`Board::project_start`], with each member's model as its harness's list names it,
+    /// where it was checked against one (`model_names`, one for each member).
+    pub fn project_start_named(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+        members: &[MemberSpec],
+        passes: &[String],
+        model_names: &[Option<String>],
+    ) -> Result<(Project, Vec<Member>), BoardError> {
         Self::person_only(caller, "start a project")?;
-        if passes.len() != members.len() {
+        if passes.len() != members.len() || model_names.len() != members.len() {
             return refused("a project is started with one pass for each of its team members");
         }
         // Somebody leads it: a Chief, or one to three leads, or both.
@@ -382,12 +397,12 @@ impl Board {
             }
             let project = self.project_add(caller, dir, name)?;
             let mut added = Vec::with_capacity(members.len());
-            for (member, pass) in members.iter().zip(passes) {
+            for ((member, pass), model_name) in members.iter().zip(passes).zip(model_names) {
                 let runs = Runs {
                     harness: &member.harness,
                     model: member.model.as_deref(),
                     effort: member.effort.as_deref(),
-                    model_name: None,
+                    model_name: model_name.as_deref(),
                     args: &member.args,
                 };
                 let mut new = self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;

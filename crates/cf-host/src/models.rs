@@ -1,0 +1,352 @@
+//! The models each harness lists, read from it when asked (a dialog opening, `cf4 models`), and
+//! the check of a team member's model and effort against such a read, as ConsensFlow 3 does it:
+//!
+//! - **One read per harness at a time.** An ask shares a read only when that read began after the
+//!   ask was made, so no one is answered with a list older than their asking; a Refresh always
+//!   reads for itself.
+//! - **Each read has a name** (`<this host's nonce>.<count>`), and the last eight of each harness
+//!   are kept: a pick names the read it was made from, and is checked against it, or against a
+//!   new read when that one is no longer kept. Nothing is accepted unchecked: a pick no read
+//!   lists is refused, and says why.
+//! - **A failed read lists no model and says why**; a list read before is never put in its place.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use cf_base::env::Env;
+use cf_harness::models::{Ended, ModelRead, Step};
+use cf_proto::models::ModelListing;
+
+/// How many reads of each harness are kept, for picks made from them to be checked.
+const KEPT_READS: usize = 8;
+/// How long a read waits for a line before time passing is told to its exchange.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Every harness's reads.
+pub struct ModelReads {
+    /// Names this host's reads apart from another host's, or this one's before a restart.
+    nonce: String,
+    harnesses: Mutex<HashMap<String, Arc<HarnessReads>>>,
+}
+
+#[derive(Default)]
+struct HarnessReads {
+    /// Held for the whole of a read.
+    one_at_a_time: Mutex<()>,
+    state: Mutex<ReadsState>,
+}
+
+#[derive(Default)]
+struct ReadsState {
+    /// How many reads have begun.
+    begun: u64,
+    /// The last read's number and what it listed.
+    last: Option<(u64, ModelListing)>,
+    /// The last reads, by name.
+    kept: VecDeque<(String, ModelListing)>,
+}
+
+impl Default for ModelReads {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModelReads {
+    pub fn new() -> Self {
+        let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(16).collect();
+        Self {
+            nonce,
+            harnesses: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn of(&self, harness: &str) -> Arc<HarnessReads> {
+        let mut all = self.harnesses.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(all.entry(harness.to_owned()).or_default())
+    }
+
+    /// What `harness` lists now: shared with a read that began after this ask, else read by
+    /// `run`, which a Refresh always does. With the read's name, where it listed a model.
+    pub fn read(&self, harness: &str, refresh: bool, run: impl FnOnce() -> ModelListing) -> (ModelListing, Option<String>) {
+        let reads = self.of(harness);
+        let asked = reads.state.lock().unwrap_or_else(PoisonError::into_inner).begun;
+        let _mine = reads.one_at_a_time.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = {
+            let mut state = reads.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let (false, Some((number, listing))) = (refresh, &state.last) {
+                if *number > asked {
+                    let named = (!listing.models.is_empty()).then(|| self.name(*number));
+                    return (listing.clone(), named);
+                }
+            }
+            state.begun += 1;
+            state.begun
+        };
+        let listing = run();
+        let mut state = reads.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.last = Some((number, listing.clone()));
+        if listing.models.is_empty() {
+            return (listing, None);
+        }
+        let name = self.name(number);
+        state.kept.push_back((name.clone(), listing.clone()));
+        while state.kept.len() > KEPT_READS {
+            state.kept.pop_front();
+        }
+        (listing, Some(name))
+    }
+
+    fn name(&self, number: u64) -> String {
+        format!("{}.{number}", self.nonce)
+    }
+
+    /// The read named `name` of `harness`, while it is kept.
+    pub fn kept(&self, harness: &str, name: &str) -> Option<ModelListing> {
+        let reads = self.of(harness);
+        let state = reads.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.kept.iter().find(|(kept, _)| kept == name).map(|(_, listing)| listing.clone())
+    }
+}
+
+/// What a team member's model and effort are, once checked against a read: what its launch
+/// passes, the effort, and the model as the list names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub launch: String,
+    pub effort: Option<String>,
+    pub name: String,
+}
+
+/// `model` at `effort`, as `listing` lists them: the model by what `--model` takes for it
+/// (`provider/id` for Pi), an effort its model lists, or none for the harness's own.
+pub fn check(harness: &str, listing: &ModelListing, model: &str, effort: Option<&str>) -> Result<Checked, String> {
+    let Some(listed) = listing.model(model) else {
+        return Err(match &listing.freshness {
+            cf_proto::Freshness::Stale { why } if listing.models.is_empty() => {
+                format!("{harness}'s models could not be read, so {model} cannot be checked: {why}")
+            }
+            _ => format!("{harness} lists no model {model}; pick one it lists (cf4 models {harness})"),
+        });
+    };
+    if listed.disabled {
+        return Err(format!("{harness} lists {model} and will not run it"));
+    }
+    if let Some(effort) = effort {
+        if !listed.efforts.iter().any(|listed| listed == effort) {
+            return Err(if listed.efforts.is_empty() {
+                format!("{harness}'s {model} has no choice of effort; give none")
+            } else {
+                format!("{harness}'s {model} takes the effort {}; not {effort}", listed.efforts.join(", "))
+            });
+        }
+    }
+    Ok(Checked {
+        launch: listed.launch_model(effort),
+        effort: effort.map(str::to_owned),
+        name: listed.model(),
+    })
+}
+
+/// Runs one read: the harness's program found where programs are, started for the read,
+/// spoken to as its exchange says, within its bound; then ended, with whatever it started.
+/// `wall_ms` is the time of day, for when the list was read.
+pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
+    let ModelRead {
+        program,
+        args,
+        env: added,
+        cwd,
+        make,
+        also_read,
+        first,
+        bound_ms,
+        how,
+        mut exchange,
+    } = read;
+    let Some(path) = cf_base::paths::program_on_path(env.os("PATH"), env.os("PATHEXT"), &program) else {
+        return ModelListing::failed(format!("{program} is not found where programs are"));
+    };
+    if let Some(folder) = &make {
+        if let Err(why) = std::fs::create_dir_all(folder) {
+            return ModelListing::failed(format!("{} could not be made: {why}", folder.display()));
+        }
+    }
+    let with = |args: &[String]| {
+        let mut started = cf_process::Program::new(&path).args(args);
+        if let Some(dir) = &cwd {
+            started = started.cwd(dir);
+        }
+        for (name, value) in &added {
+            started = started.env(name, value);
+        }
+        started
+    };
+    // A Refresh's own update first, within its own bound; what it says is not read.
+    if let Some((args, bound)) = &first {
+        let _ = with(args).ended_within(Duration::from_millis(*bound));
+    }
+    let mut talk = match with(&args).converse() {
+        Ok(talk) => talk,
+        Err(why) => return ModelListing::failed(format!("{how} could not be started: {why}")),
+    };
+    let began = Instant::now();
+    let bound = Duration::from_millis(bound_ms);
+    let since = |began: Instant| u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut failed = None;
+    let mut steps = vec![Ok(Step::Write(exchange.start()))];
+    let mut done = false;
+    'talk: loop {
+        for step in steps.drain(..) {
+            match step {
+                Ok(Step::Write(lines)) => {
+                    for line in lines {
+                        if let Err(why) = talk.say(&line) {
+                            failed = Some(format!("{how}: its input closed: {why}"));
+                            break 'talk;
+                        }
+                    }
+                }
+                Ok(Step::Read) => {}
+                Ok(Step::Done) => {
+                    done = true;
+                    break 'talk;
+                }
+                Err(why) => {
+                    failed = Some(why);
+                    break 'talk;
+                }
+            }
+        }
+        let left = bound.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            failed = Some(format!("{how} did not answer within {} s", bound_ms / 1000));
+            break;
+        }
+        match talk.hear(left.min(TICK)) {
+            cf_process::Heard::Line(line) => steps.push(exchange.line(&line, since(began))),
+            cf_process::Heard::Nothing => steps.push(exchange.tick(since(began))),
+            cf_process::Heard::Ended => break,
+        }
+    }
+    let spoken = talk.end();
+    if let Some(why) = failed {
+        return ModelListing::failed(why);
+    }
+    let ended = Ended {
+        at: wall_ms,
+        code: spoken.code,
+        stderr: spoken.errors,
+        by_itself: !done && spoken.by_itself,
+        also: also_read.and_then(|file| std::fs::read_to_string(file).ok()),
+    };
+    exchange.listing(&ended).unwrap_or_else(ModelListing::failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cf_proto::ModelChoice;
+
+    fn listed(ids: &[&str]) -> ModelListing {
+        ModelListing::read(ids.iter().map(|id| ModelChoice::new(*id, *id)).collect(), 1, "a test")
+    }
+
+    #[test]
+    fn an_ask_shares_only_a_read_that_began_after_it_and_a_refresh_reads_for_itself() {
+        let reads = ModelReads::new();
+        let mut count = 0;
+        let mut read = |reads: &ModelReads, refresh: bool| {
+            reads.read("pi", refresh, || {
+                count += 1;
+                listed(&["a"])
+            })
+        };
+        let (_, first) = read(&reads, false);
+        // The first read began before this ask: it is not shared.
+        let (_, second) = read(&reads, false);
+        assert_ne!(first, second);
+        let (_, third) = read(&reads, true);
+        assert_ne!(second, third);
+        drop(read);
+        assert_eq!(count, 3);
+        // Each is kept by its name, the last eight.
+        assert!(reads.kept("pi", first.as_deref().unwrap()).is_some());
+        assert!(reads.kept("codex", first.as_deref().unwrap()).is_none());
+    }
+
+    #[test]
+    fn asks_made_while_a_read_runs_share_the_one_read_after_it() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::Barrier;
+        let reads = Arc::new(ModelReads::new());
+        let runs = Arc::new(AtomicU32::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let go_on = Arc::new(Barrier::new(2));
+        // A read under way, held until the other asks are made.
+        let first = {
+            let (reads, runs, entered, go_on) = (Arc::clone(&reads), Arc::clone(&runs), Arc::clone(&entered), Arc::clone(&go_on));
+            std::thread::spawn(move || {
+                reads.read("pi", false, || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    entered.wait();
+                    go_on.wait();
+                    listed(&["old"])
+                })
+            })
+        };
+        entered.wait();
+        let later: Vec<_> = (0..3)
+            .map(|_| {
+                let (reads, runs) = (Arc::clone(&reads), Arc::clone(&runs));
+                std::thread::spawn(move || {
+                    reads.read("pi", false, || {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(50));
+                        listed(&["new"])
+                    })
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(100));
+        go_on.wait();
+        assert_eq!(first.join().unwrap().0.models[0].id, "old");
+        let answers: Vec<_> = later.into_iter().map(|ask| ask.join().unwrap()).collect();
+        // None of the asks made during the first read was answered with it, and they shared one.
+        assert!(answers.iter().all(|(listing, _)| listing.models[0].id == "new"));
+        assert!(answers.iter().all(|(_, name)| name == &answers[0].1));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failed_read_has_no_name_and_is_never_replaced_by_an_older_list() {
+        let reads = ModelReads::new();
+        let (_, named) = reads.read("agy", false, || listed(&["a"]));
+        assert!(named.is_some());
+        let (listing, named) = reads.read("agy", true, || ModelListing::failed("Please sign in"));
+        assert!(listing.models.is_empty() && named.is_none());
+    }
+
+    #[test]
+    fn a_pick_is_checked_against_the_list_and_its_efforts() {
+        let mut devin = ModelChoice::new("swe-2", "SWE 2");
+        devin.efforts = vec!["low".to_owned(), "high".to_owned()];
+        devin.launch_ids.insert("low".to_owned(), "swe-2-low".to_owned());
+        let mut off = ModelChoice::new("fable", "Fable");
+        off.disabled = true;
+        let listing = ModelListing::read(vec![devin, off, ModelChoice::new("plain", "Plain")], 1, "t");
+        assert_eq!(
+            check("devin", &listing, "swe-2", Some("low")),
+            Ok(Checked { launch: "swe-2-low".to_owned(), effort: Some("low".to_owned()), name: "swe-2".to_owned() })
+        );
+        // The harness's own effort where none is given.
+        assert_eq!(check("devin", &listing, "swe-2", None).unwrap().launch, "swe-2");
+        assert!(check("devin", &listing, "swe-2", Some("max")).unwrap_err().contains("takes the effort low, high"));
+        assert!(check("devin", &listing, "plain", Some("low")).unwrap_err().contains("no choice of effort"));
+        assert!(check("devin", &listing, "fable", None).unwrap_err().contains("will not run it"));
+        assert!(check("devin", &listing, "gone", None).unwrap_err().contains("lists no model gone"));
+        let failed = ModelListing::failed("Not logged in");
+        assert!(check("devin", &failed, "swe-2", None).unwrap_err().contains("could not be read"));
+    }
+}

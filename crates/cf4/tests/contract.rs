@@ -196,6 +196,25 @@ enum Says {
     WithItsReport,
 }
 
+/// The stand-in's models, as `sh` prints them: a model and its efforts a line.
+const SCRIPTED_MODELS: &str = "m-1 low,high\nm-2 low,high\nm-3\n";
+
+fn scripted_models(text: &str, at: i64) -> Result<cf_proto::ModelListing, String> {
+    let models: Vec<cf_proto::ModelChoice> = text
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split(' ');
+            let mut model = cf_proto::ModelChoice::new(words.next()?, line);
+            model.efforts = words.next().map(|efforts| efforts.split(',').map(str::to_owned).collect()).unwrap_or_default();
+            Some(model)
+        })
+        .collect();
+    if models.is_empty() {
+        return Err("the stand-in lists no model".to_owned());
+    }
+    Ok(cf_proto::ModelListing::read(models, at, "sh -c printf"))
+}
+
 impl Harness for Scripted {
     fn id(&self) -> &'static str {
         "scripted"
@@ -203,6 +222,21 @@ impl Harness for Scripted {
 
     fn program(&self) -> &'static str {
         "sh"
+    }
+
+    fn model_read(&self, _place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
+        Some(cf_harness::models::ModelRead {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), format!("printf '{SCRIPTED_MODELS}'")],
+            env: Vec::new(),
+            cwd: None,
+            make: None,
+            also_read: None,
+            first: None,
+            bound_ms: 10_000,
+            how: "sh -c printf",
+            exchange: Box::new(cf_harness::models::Whole::new(1 << 16, "sh -c printf", scripted_models)),
+        })
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -760,6 +794,13 @@ impl Scene {
         let (ok, out, err) = self.cf4_raw(args);
         assert!(ok, "cf4 {args:?} failed: {err}");
         out
+    }
+
+    /// What cf4 says when it refuses `args`.
+    fn cf4_fails(&self, args: &[&str]) -> String {
+        let (ok, out, err) = self.cf4_raw(args);
+        assert!(!ok, "cf4 {args:?} was not refused: {out}");
+        err
     }
 
     /// The person accepts a task's result.
@@ -1426,11 +1467,11 @@ fn a_member_is_changed_and_runs_on_what_it_was_changed_to_from_its_next_start() 
     let steps = scene.root.join("w1-changed.steps");
     std::fs::write(&steps, format!("cf4 inbox > /dev/null; echo ran > {second}; cf4 task finish two\n")).unwrap();
     assert_eq!(
-        scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "small", "--", &steps.to_string_lossy()]),
-        "w1 runs on scripted (small) from its next start.\n"
+        scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-2", "--", &steps.to_string_lossy()]),
+        "w1 runs on scripted (m-2) from its next start.\n"
     );
     let now = member_shown(&scene, "w1");
-    assert_eq!((now.harness.as_str(), now.model.as_deref()), ("scripted", Some("small")));
+    assert_eq!((now.harness.as_str(), now.model.as_deref()), ("scripted", Some("m-2")));
     assert_eq!(now.args, [steps.to_string_lossy().into_owned()]);
 
     scene.cf4(&["task", "new", "Two", "--to", "w1"]);
@@ -1534,6 +1575,35 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
             harnesses: vec![cf_proto::board::HarnessView { id: "scripted".to_owned(), installed: true }]
         }
     );
+}
+
+#[test]
+fn a_harness_lists_its_models_and_a_pick_it_does_not_list_is_refused() {
+    let scene = Scene::new(Door::TypedLine);
+    assert_eq!(
+        scene.cf4(&["models", "scripted"]),
+        "m-1 (m-1 low,high) · default · effort low, high\nm-2 (m-2 low,high) · effort low, high\nm-3\n"
+    );
+    let listed = asked(&scene, cf_proto::BoardCall::Models { harness: "scripted".to_owned(), refresh: false });
+    let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
+    let BoardReply::Models { listing, read, .. } = *reply else { panic!("{reply:?}") };
+    assert_eq!(listing.models.len(), 3);
+    assert!(read.is_some());
+    for (model, effort, why) in [
+        ("nope", None, "scripted lists no model nope"),
+        ("m-1", Some("max"), "takes the effort low, high; not max"),
+        ("m-3", Some("low"), "has no choice of effort"),
+    ] {
+        let mut line = vec!["team", "add", "w9", "--harness", "scripted", "--model", model];
+        if let Some(effort) = effort {
+            line.extend(["--effort", effort]);
+        }
+        let said = scene.cf4_fails(&line);
+        assert!(said.contains(why), "{model} {effort:?}: {said}");
+    }
+    assert!(scene.board().members.iter().all(|member| member.name != "w9"));
+    // An effort with no model is the model's to say.
+    assert!(scene.cf4_fails(&["team", "add", "w9", "--harness", "scripted", "--effort", "low"]).contains("name the model too"));
 }
 
 #[test]
@@ -3860,19 +3930,19 @@ fn a_member_changed_while_its_terminal_runs_says_what_that_terminal_was_started_
     assert_eq!(before.started_on, None);
 
     let args = before.args.clone();
-    let mut change = vec!["team", "change", "w1", "--harness", "scripted", "--model", "another", "--"];
+    let mut change = vec!["team", "change", "w1", "--harness", "scripted", "--model", "m-3", "--"];
     change.extend(args.iter().map(String::as_str));
     assert_eq!(
         scene.cf4(&change),
-        "w1 runs on scripted (another) from its next start. The terminal it has now goes on as it was started.\n"
+        "w1 runs on scripted (m-3) from its next start. The terminal it has now goes on as it was started.\n"
     );
     let now = member_shown(&scene, "w1");
     assert!(now.running);
-    assert_eq!(now.model.as_deref(), Some("another"));
+    assert_eq!(now.model.as_deref(), Some("m-3"));
     assert_eq!(now.started_on.as_deref(), Some("scripted"));
     let board = scene.cf4(&["board"]);
     assert!(
-        board.contains("w1  standard worker  scripted (another), from its next start; its terminal runs scripted  "),
+        board.contains("w1  standard worker  scripted (m-3), from its next start; its terminal runs scripted  "),
         "{board}"
     );
 
