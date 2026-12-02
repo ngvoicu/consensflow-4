@@ -1,0 +1,47 @@
+ Pi can explain its own features and look up its docs. Ask it    
+ how to use or extend Pi.                                        
+
+
+[Context]                                                        
+  /tmp/cf4-app-run.M8RqCS/home/launches/project/w1.T-1/role.md   
+
+[Skills]                                                         
+  impeccable, kluris-btb-sme, kluris-consensflow-sme,            
+kluris-consensflow4-sme, kluris-iym-sme, kluris-ngvoicu-sme,     
+kluris-pi-sme, kluris-poker-lab-sme, kluris-providers-dev-sme,   
+kluris-trade-copilot-sme, kluris-zeespirevpn-sme                 
+
+[Extensions]                                                     
+  cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access:dist 
+
+                                                                 
+ Read your board inbox with cf4 inbox.                           
+                                                                 
+
+                                                                 
+ cf-board/inbox_read                                             
+                                                                 
+ m-1 · task from the person · T-1                                
+ T-1: Which colour                                               
+                                                                 
+ Pick a whole number from 100 to 999 now, and write it in your   
+ reply in this terminal only: not to the board and not in a      
+ ... (8 more lines, ctrl+o to expand)                            
+                                                                 
+
+ Selecting number and awaiting response                          
+
+ I picked 537.                                                   
+
+                                                                 
+ cf-board/ask question="Which colour?"                           
+                                                                 
+ m-3 is sent to you.                                             
+                                                                 
+
+── ⠹ Working ────────────────────────────────────────────────────
+                                                                 
+─────────────────────────────────────────────────────────────────
+/private/tmp/cf4-app-run.M8RqCS/project
+↑5.3k ↓114 R4.7k CH92.6% $0.001 (sub) 0.6%/922k (auto)  gpt-5.6-l
+lifetime – · sub/api $– · providers.dev: no data for this mode...

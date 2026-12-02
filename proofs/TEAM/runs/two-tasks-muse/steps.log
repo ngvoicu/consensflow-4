@@ -1,0 +1,8 @@
+picked from muse's list: "muse-wonder-1.0 at high (4 listed)"
+stop 1: the host's process before it: 9666
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.9Sg9HY/home/host.sock)
+stop 1: the host's process 9666 has ended (looked 0 more s after the board went quiet)
+terminals after the restart: T-1:running T-2:running
+T-1: result "green 427"; its number 427 was on its own screen before the restart
+T-2: result "fox 472"; its number 472 was on its own screen before the restart
