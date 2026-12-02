@@ -15,9 +15,9 @@ import type { Link, LinkState } from "./link";
 const RECORDINGS: Record<string, string> = { "pane-chief": claudeUrl, "pane-w1": codexUrl, "pane-w2": piUrl };
 
 const BOARD: BoardView = {
-  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false, approvals: false },
+  project: { slug: "pantry", name: "pantry", dir: "/Users/demo/projects/pantry", description: "the household app", paused: false },
   change: 1,
-  unreadForYou: 1, approvalsForYou: 0,
+  unreadForYou: 1,
   members: [
     { name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, modelName: null, args: [], paneId: "pane-chief", running: true, status: { state: "working", msg: "Reading board inbox" }, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: null },
     { name: "w1", role: "worker", harness: "codex", model: "gpt-5.6-luna", effort: null, modelName: null, args: [], paneId: "pane-w1", running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" }, unread: 1, held: "it waits for an answer in its terminal", stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: "standard" },
@@ -65,7 +65,7 @@ class FixtureLink implements Link {
       case "board":
         switch (request.call.call) {
           case "projectList":
-            return { kind: "board", reply: { reply: "projects", projects: [{ ...BOARD.project, paused }, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false, approvals: false }] } };
+            return { kind: "board", reply: { reply: "projects", projects: [{ ...BOARD.project, paused }, { slug: "ledger", name: "ledger", dir: "/Users/demo/projects/ledger", description: null, paused: false }] } };
           case "show":
             return { kind: "board", reply: { reply: "board", board: { ...BOARD, project: { ...BOARD.project, paused } } } };
           // Close pauses the made-up project and Resume opens it again, as the host does.
@@ -82,7 +82,7 @@ class FixtureLink implements Link {
                 reply: "inbox",
                 brief: null,
                 standing: null, more: 0, again: false,
-                messages: [{ id: "m-11", from: "chief", fromRole: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: 0, approval: null }],
+                messages: [{ id: "m-11", from: "chief", fromRole: "chief", to: "you", taskId: "T-6", kind: "question", body: "Should reminders go out at 08:00 local time, or at one fixed hour for everyone?", replyTo: null, createdAtMs: 0 }],
               },
             };
           default:

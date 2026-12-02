@@ -115,10 +115,9 @@ export function groupMarks(board: BoardView, lanes: Lane[]): Array<{ mark: Mark;
 
 /**
  * What waits for the person, each kind apart: a harness's own question in a member's terminal
- * (its permission prompts, answered there), what was written to them on the board, and what one
- * team member wrote to another and waits for their approval (the board's own approvals).
+ * (its permission prompts, answered there), and what was written to them on the board.
  */
-export function waitingForYou(board: BoardView): { inTerminal: MemberView[]; unread: number; approvals: number; count: number } {
+export function waitingForYou(board: BoardView): { inTerminal: MemberView[]; unread: number; count: number } {
   const inTerminal = board.members.filter((member) => member.running && member.status?.state === "blocked");
-  return { inTerminal, unread: board.unreadForYou, approvals: board.approvalsForYou, count: inTerminal.length + board.unreadForYou + board.approvalsForYou };
+  return { inTerminal, unread: board.unreadForYou, count: inTerminal.length + board.unreadForYou };
 }

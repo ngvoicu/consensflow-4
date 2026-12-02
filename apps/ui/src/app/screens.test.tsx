@@ -49,10 +49,10 @@ const task = (n: number, state: TaskState, assignee: string | null, over: Partia
   routed: null,
   ...over,
 });
-const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false, approvals: false }, members, tasks, unreadForYou, approvalsForYou: 0, change: 1 });
+const board = (members: MemberView[], tasks: TaskView[] = [], unreadForYou = 0): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused: false }, members, tasks, unreadForYou, change: 1 });
 
 const nothing = () => undefined;
-const actions = (shown: string[] = []): BoardActions => ({ shown, onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onApprovals: nothing, onChanged: nothing });
+const actions = (shown: string[] = []): BoardActions => ({ shown, onShowTerminal: nothing, onHideTerminal: nothing, onOpenTask: nothing, onOpenStack: nothing, onInbox: nothing, onChanged: nothing });
 
 /** The markup as a page, to ask it questions. */
 function drawn(element: ReactElement): Document {
@@ -143,12 +143,12 @@ describe("the board", () => {
     expect(columnOf("T-5")).toBe("working");
   });
 
-  it("shows what waits for your approval apart from a question in a terminal and from what was written to you", () => {
+  it("shows a question in a terminal apart from what was written to you, and no approval of the board's", () => {
     const blocked = member("w1", { running: true, status: { state: "blocked", kind: "permission", msg: "approve Bash: npm test" } });
-    const page = drawn(<BoardPage bridge={bridge} board={{ ...board([chief(), blocked]), unreadForYou: 1, approvalsForYou: 2 }} actions={actions()} />);
-    expect([...page.querySelectorAll(".foryou .strip")].map((strip) => strip.getAttribute("data-kind"))).toEqual(["terminal", "approval", "question"]);
-    expect(text(page.querySelector(".strip[data-kind='approval'] .strip-title"))).toBe("2 messages wait for your approval: what one team member wrote to another.");
-    expect(text(page.querySelector(".foryou-status"))).toBe("4 waiting");
+    const page = drawn(<BoardPage bridge={bridge} board={{ ...board([chief(), blocked]), unreadForYou: 1 }} actions={actions()} />);
+    expect([...page.querySelectorAll(".foryou .strip")].map((strip) => strip.getAttribute("data-kind"))).toEqual(["terminal", "question"]);
+    expect(page.querySelector(".strip[data-kind='approval']")).toBeNull();
+    expect(text(page.querySelector(".foryou-status"))).toBe("2 waiting");
   });
 
   it("says of a lead that it is a lead", () => {
@@ -382,7 +382,7 @@ describe("what the board says of a member", () => {
 });
 
 describe("what was written to the person", () => {
-  const message = (id: string, kind: MessageView["kind"], body: string): MessageView => ({ id, from: "chief", fromRole: "chief", to: "you", taskId: "T-1", kind, body, replyTo: null, createdAtMs: 0, approval: null });
+  const message = (id: string, kind: MessageView["kind"], body: string): MessageView => ({ id, from: "chief", fromRole: "chief", to: "you", taskId: "T-1", kind, body, replyTo: null, createdAtMs: 0 });
 
   it("has an answer's place under a question that is not answered, and under nothing else", () => {
     const page = drawn(
@@ -405,7 +405,7 @@ describe("what was written to the person", () => {
 });
 
 describe("a project's menu and its dialogs", () => {
-  const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for", paused: false, approvals: false };
+  const project = { slug: "demo", name: "The demo", dir: "/work/demo", description: "what it is for", paused: false };
 
   it("offers Rename, Description and Project settings, as a menu named for the project", () => {
     const page = drawn(<ProjectMenu name="The demo" at={{ x: 10, y: 20 }} onChoose={nothing} onClose={nothing} />);

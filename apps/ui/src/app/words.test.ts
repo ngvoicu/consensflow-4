@@ -137,7 +137,7 @@ describe("the roles and tiers a task may be given by", () => {
   it("are those the team has, of members that take tasks, by role and the most critical first", async () => {
     const { routesOf } = await import("./Dialogs");
     const board = {
-      project: { slug: "p", name: "p", dir: "/p", description: null, paused: false, approvals: false },
+      project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
       members: [
         member({ name: "lead1", role: "lead", tier: null }),
         member({ name: "r1", role: "reviewer", tier: "complex" }),
@@ -147,7 +147,6 @@ describe("the roles and tiers a task may be given by", () => {
       ],
       tasks: [],
       unreadForYou: 0,
-      approvalsForYou: 0,
       change: 1,
     };
     expect(routesOf(board)).toEqual([

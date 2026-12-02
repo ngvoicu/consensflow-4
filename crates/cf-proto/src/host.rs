@@ -22,7 +22,9 @@ use crate::osc7501::Osc7501Record;
 // 9: human approval required: what one team member writes to another waits for the person.
 // 12: a Chief's or a lead's model changed within its harness starts its terminal again on its
 // conversation once it is at rest (`MemberView::restarts_at_rest`).
-pub const PROTOCOL_VERSION: u32 = 12;
+// 13: no human approval (the owner, 2026-12-02); a message says why it was withheld; the nine
+// roles; a Switch's recovery; a cut turn.
+pub const PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

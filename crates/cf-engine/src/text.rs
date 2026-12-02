@@ -143,19 +143,6 @@ pub fn feature_result_body(task: &str, lead: &str, result: &str, for_person: boo
     )
 }
 
-/// Written to a member whose task or answer the person declined under human approval
-/// required: it was never brought.
-pub fn declined_body(message: &str, to: &str, task: Option<&str>) -> String {
-    let about = task.map_or_else(String::new, |task| format!(" about {task}"));
-    match task {
-        Some(task) => format!(
-            "The person declined what you wrote to {to}{about} ({message}): it was not brought to {to}. \
-             {task} is as it was before you wrote it."
-        ),
-        None => format!("The person declined what you wrote to {to} ({message}): it was not brought to {to}."),
-    }
-}
-
 /// A lead's feature checked by the Chief: what it verified, in its own words, for the person.
 pub fn checked_body(task: &str, lead: &str, what: &str) -> String {
     format!("{task}, finished by {lead}, is checked. What I verified myself: {what}")

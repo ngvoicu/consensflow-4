@@ -33,10 +33,10 @@ const task = (n: number, state: TaskState, assignee: string | null): TaskView =>
 });
 
 const board = (members: MemberView[], tasks: TaskView[]): BoardView => ({
-  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false, approvals: false },
+  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
   members,
   tasks,
-  unreadForYou: 0, approvalsForYou: 0,
+  unreadForYou: 0,
   change: 1,
 });
 

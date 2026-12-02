@@ -19,8 +19,4 @@ description: string | null,
  * Its members are not started by the board: the host was started since the project was
  * last at work, or the person closed it. One Resume brings them back.
  */
-paused: boolean, 
-/**
- * Human approval required: what one team member writes to another waits for the person.
- */
-approvals: boolean, };
+paused: boolean, };

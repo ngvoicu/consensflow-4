@@ -13,8 +13,7 @@
 #   2. Question and answer: w1 asks the Chief which word to write (the task says to), and the
 #      Chief's answer, "hi", comes back to w1, about T-1.
 #   3. File change: the Chief is stopped (away), and w1 writes hello.txt and reports T-1.
-#   4. Board approval: human approval is required while the Chief is away; w1's result to the
-#      Chief waits for you (cf4 approvals), and is approved (cf4 approve). Then it is off again.
+#   4. Pending work: w1's result waits for the Chief, unread, while the Chief is away.
 #   5. Send-back of a wrong file: this script changes hello.txt to "hi!" before the Chief reads
 #      the result, and starts the Chief again. The Chief must find it and send T-1 back.
 #   6. Verified correction: w1 fixes it and reports again; the Chief reads hello.txt and accepts
@@ -152,26 +151,20 @@ try {
     } { if ((Task-State "T-1") -eq "done") { "w1 reported T-1 before it asked which word" } }
     Passed "1. assignment" "$($given[0].id), task from chief to w1, T-1"
     Passed "2. question and answer" "$($question[0].id) w1 asked '$($question[0].body)'; $($answer[0].id) the Chief answered '$($answer[0].body)'"
-    # Away: the result waits for the Chief. And human approval required: it waits for you first.
+    # Away: the result waits for the Chief.
     & $cf4 --project $Project team stop chief | Out-Null
-    & $cf4 --project $Project project approvals on | Out-Null
 
     # 3: the file, and the report.
     Wait-For "w1's report of T-1" { (Task-State "T-1") -eq "done" }
     Passed "3. file change" "T-1 reported done; hello.txt holds $(Hex (Bytes-Of $hello))"
-    # 4: the handoff waits for you, and is approved.
-    Wait-For "w1's result waiting for your approval" {
-        $script:waiting = @(Log-Now | Where-Object { $_.kind -eq "result" -and $_.from -eq "w1" -and $_.to -eq "chief" -and $_.taskId -eq "T-1" -and $_.approval -eq "waiting" })
+    # 4: the result waits for the Chief, unread, while it is away.
+    Wait-For "w1's result to wait for the Chief" {
+        $script:waiting = @(Log-Now | Where-Object { $_.kind -eq "result" -and $_.from -eq "w1" -and $_.to -eq "chief" -and $_.taskId -eq "T-1" })
         $script:waiting.Count -gt 0
     }
-    $listed = (& $cf4 --project $Project approvals 2>&1 | Out-String)
-    # Matched without its "·": PowerShell reads cf4's UTF-8 in the console's own code page.
-    if (-not ($listed.Contains("$($waiting[0].id) ") -and $listed.Contains("result from w1 to chief"))) { throw "cf4 approvals does not list w1's result: $listed" }
-    & $cf4 --project $Project approve $waiting[0].id | Out-Null
-    $approved = @(Log-Now | Where-Object { $_.id -eq $waiting[0].id })
-    if ($approved[0].approval -ne "approved") { throw "$($waiting[0].id) is $($approved[0].approval) after cf4 approve" }
-    & $cf4 --project $Project project approvals off | Out-Null
-    Passed "4. board approval of the handoff" "$($waiting[0].id), w1's result to the Chief, waited for you (cf4 approvals) and was approved (cf4 approve)"
+    $chief = @((Board-Now).members | Where-Object { $_.name -eq "chief" })
+    if ($chief[0].unread -lt 1 -or $chief[0].running) { throw "w1's result does not wait for the Chief, away: unread $($chief[0].unread), running $($chief[0].running)" }
+    Passed "4. pending work" "$($waiting[0].id), w1's result to the Chief, waits unread while the Chief is away"
 
     # 5: a wrong file, before the Chief reads the result.
     [System.IO.File]::WriteAllBytes($hello, [byte[]](0x68, 0x69, 0x21, 0x0a))

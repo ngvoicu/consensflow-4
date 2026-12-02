@@ -52,12 +52,6 @@ You only, from a terminal of your own
   cf4 project close                   end the project's terminals and pause it
   cf4 project rename \"<name>\"         another name to show it by; its short name stays
   cf4 project describe \"<text>\"       one line of your own about it; empty takes it away
-  cf4 project approvals on|off        human approval required: every task, result, question
-                                      and answer one team member writes to another waits for
-                                      you. Off by default; turned off, what waits is approved
-  cf4 approvals                       what waits for your approval
-  cf4 approve <m-n>                   bring it to its team member
-  cf4 decline <m-n>                   a task or an answer: never brought; its writer is told
   cf4 harnesses                       the harnesses this host runs, and which are installed
   cf4 models <harness> [--refresh]    the models and efforts the harness lists, read from it
                                       now; --refresh reads anew (Pi's updates its catalog)
@@ -599,31 +593,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["project", "describe"] => Command::Call(BoardCall::ProjectDescribe {
             description: all.get(2..).unwrap_or(&[]).join(" "),
         }),
-        ["project", "approvals"] => {
-            no_more(&all, 3, &written)?;
-            let on = match one(&all, 2, "on or off")? {
-                "on" => true,
-                "off" => false,
-                other => return Err(format!("human approval is on or off, not {other}")),
-            };
-            Command::Call(BoardCall::ProjectApprovals { on })
-        }
-        ["approvals", ..] => {
-            no_more(&all, 1, "approvals")?;
-            Command::Call(BoardCall::Approvals)
-        }
-        ["approve", ..] => {
-            no_more(&all, 2, "approve")?;
-            Command::Call(BoardCall::Approve {
-                message_id: one(&all, 1, "which message (m-<n>)")?.to_owned(),
-            })
-        }
-        ["decline", ..] => {
-            no_more(&all, 2, "decline")?;
-            Command::Call(BoardCall::Decline {
-                message_id: one(&all, 1, "which message (m-<n>)")?.to_owned(),
-            })
-        }
         ["harnesses", ..] => {
             no_more(&all, 1, "harnesses")?;
             Command::Call(BoardCall::Harnesses)
@@ -1185,11 +1154,10 @@ mod tests {
             BoardCall::TaskNew { title: "Look".to_owned(), brief: String::new(), assignee: None, tier: Some(Tier::Light), role: Some(MemberRole::Reviewer) }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());
-        assert_eq!(call(&["project", "approvals", "on"]), BoardCall::ProjectApprovals { on: true });
-        assert_eq!(call(&["approvals"]), BoardCall::Approvals);
-        assert_eq!(call(&["approve", "m-3"]), BoardCall::Approve { message_id: "m-3".to_owned() });
-        assert_eq!(call(&["decline", "m-3"]), BoardCall::Decline { message_id: "m-3".to_owned() });
-        assert!(parsed(&["approve"]).is_err());
+        // Human approval is gone (the owner, 2026-12-02): no command of it is known.
+        for gone in [&["project", "approvals", "on"][..], &["approvals"], &["approve", "m-3"], &["decline", "m-3"]] {
+            assert!(parsed(gone).is_err(), "{gone:?}");
+        }
         assert_eq!(call(&["team", "hands", "lead1", "off"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: false });
         assert!(parsed(&["team", "hands", "lead1", "maybe"]).is_err());
     }

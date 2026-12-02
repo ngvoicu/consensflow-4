@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
-// For you keeps a harness's own permission prompt apart from the board's approvals: the first is
-// answered in the member's terminal, the second is what one team member wrote to another and
-// waits for the person. Each has its own strip and its own button, and neither opens the other.
+// For you shows a harness's own permission prompt as its terminal's strip, answered in the
+// member's terminal; the board has no approval of its own (removed, the owner, 2026-12-02).
 
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -30,18 +29,17 @@ const worker = (blocked: boolean): MemberView => ({
   tier: "standard",
 });
 
-const board = (blocked: boolean, approvals: number): BoardView => ({
-  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false, approvals: approvals > 0 },
+const board = (blocked: boolean): BoardView => ({
+  project: { slug: "p", name: "p", dir: "/p", description: null, paused: false },
   members: [worker(blocked)],
   tasks: [],
   unreadForYou: 0,
-  approvalsForYou: approvals,
   change: 1,
 });
 
 let root: Root | null = null;
 const pressed: string[] = [];
-const actions = { onShowTerminal: (name: string) => pressed.push(`terminal ${name}`), onInbox: () => pressed.push("inbox"), onApprovals: () => pressed.push("approvals") };
+const actions = { onShowTerminal: (name: string) => pressed.push(`terminal ${name}`), onInbox: () => pressed.push("inbox") };
 
 function drawn(view: BoardView): HTMLElement {
   const page = document.createElement("div");
@@ -65,9 +63,9 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-describe("For you: a harness's permission prompt and the board's approvals", () => {
-  it("shows a harness's prompt as its terminal's strip, and no approval", () => {
-    const page = drawn(board(true, 0));
+describe("For you: a harness's permission prompt", () => {
+  it("shows a harness's prompt as its terminal's strip, and no approval of the board's", () => {
+    const page = drawn(board(true));
     expect(strips(page)).toEqual(["terminal"]);
     expect(page.textContent).toContain("waits for you in its terminal: Allow writing hello.txt?");
     expect(page.textContent).not.toContain("approval");
@@ -75,21 +73,8 @@ describe("For you: a harness's permission prompt and the board's approvals", () 
     expect(pressed).toEqual(["terminal w1"]);
   });
 
-  it("shows a message waiting for approval as the approvals' strip, and no terminal", () => {
-    const page = drawn(board(false, 1));
-    expect(strips(page)).toEqual(["approval"]);
-    expect(page.textContent).toContain("One message waits for your approval");
-    expect(page.textContent).not.toContain("in its terminal");
-    press(page, "Review");
-    expect(pressed).toEqual(["approvals"]);
-  });
-
-  it("shows both apart when both wait, each opening only its own", () => {
-    const page = drawn(board(true, 2));
-    expect(strips(page)).toEqual(["terminal", "approval"]);
-    expect(page.querySelector(".foryou-status")?.textContent).toBe("3 waiting");
-    press(page, "Review");
-    press(page, "Show terminal");
-    expect(pressed).toEqual(["approvals", "terminal w1"]);
+  it("shows nothing when nothing waits", () => {
+    const page = drawn(board(false));
+    expect(strips(page)).toEqual([]);
   });
 });

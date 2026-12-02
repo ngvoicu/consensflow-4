@@ -15,7 +15,7 @@ use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
 use cf_harness::Harness;
 use cf_ledger::{EarlierConversation, Message, Party};
 use cf_proto::board::{message_label, task_label};
-use cf_proto::Approval;
+use cf_proto::Withheld;
 
 /// The most of a record that is read: its end.
 const READ_MOST: u64 = 4 * 1024 * 1024;
@@ -138,10 +138,10 @@ fn told_entry(who: &str, entry: &Entry) -> String {
     format!("{label}: {}", cf_harness::models::masked(entry.text.trim()))
 }
 
-/// A message on the board to or from the coordinator, as a history tells it. Human approval
-/// is kept to: what was written to it and waits for the person's approval, or was declined, was
-/// never brought to it, and is not told here either; what it wrote itself is told, with what
-/// became of it. A hand-over a later Switch replaced is told as such.
+/// A message on the board to or from the coordinator, as a history tells it. One withheld from
+/// it (declined by the person when the board had human approval) was never brought to it, and is
+/// not told here either; what it wrote itself is told, with what became of it. A hand-over a
+/// later Switch replaced is told as such.
 fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> String) -> String {
     let (from, to) = (name_of(message.from), name_of(message.to));
     let about = message.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
@@ -152,16 +152,13 @@ fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> St
     let to_it = message.to == Party::Member(member_id);
     let way = if to_it { format!("from {from}") } else { format!("to {to}") };
     let head = format!("On the board, {} {way}{about}", message_label(message.id));
-    match (message.approval, to_it) {
-        (Some(Approval::Waiting), true) => return format!("{head}: it waits for the person's approval, and was not brought"),
-        (Some(Approval::Declined), true) => return format!("{head}: the person declined it, and it was never brought"),
-        _ => {}
+    if message.withheld == Some(Withheld::Declined) && to_it {
+        return format!("{head}: the person declined it, and it was never brought");
     }
-    let note = match (message.approval, message.superseded) {
-        (Some(Approval::Waiting), _) => " (it waits for the person's approval: not brought yet)",
-        (Some(Approval::Declined), _) => " (the person declined it: never brought)",
-        (_, true) => " (a later Switch replaced this hand-over before it was read: never brought)",
-        _ => "",
+    let note = match message.withheld {
+        Some(Withheld::Declined) => " (the person declined it: never brought)",
+        Some(Withheld::Replaced) => " (a later Switch replaced this hand-over before it was read: never brought)",
+        None => "",
     };
     format!("{head}{note}: {}", cf_harness::models::masked(&body))
 }

@@ -15,7 +15,7 @@ import { type BoardActions, BoardPage } from "./Board";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const board = (paused: boolean): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused, approvals: false }, members: [], tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 1 });
+const board = (paused: boolean): BoardView => ({ project: { slug: "p", name: "p", dir: "/p", description: null, paused }, members: [], tasks: [], unreadForYou: 0, change: 1 });
 
 /** A host that resumes its project, and says which members it did not start. */
 function host(notStarted: NotStarted[], refuses: string | null = null) {
@@ -41,7 +41,7 @@ function host(notStarted: NotStarted[], refuses: string | null = null) {
 
 let root: Root | null = null;
 let changed = 0;
-const actions = (): BoardActions => ({ shown: [], onShowTerminal: () => undefined, onHideTerminal: () => undefined, onOpenTask: () => undefined, onOpenStack: () => undefined, onInbox: () => undefined, onApprovals: () => undefined, onChanged: () => (changed += 1) });
+const actions = (): BoardActions => ({ shown: [], onShowTerminal: () => undefined, onHideTerminal: () => undefined, onOpenTask: () => undefined, onOpenStack: () => undefined, onInbox: () => undefined, onChanged: () => (changed += 1) });
 
 function drawn(bridge: Bridge, paused: boolean): HTMLElement {
   const page = document.createElement("div");

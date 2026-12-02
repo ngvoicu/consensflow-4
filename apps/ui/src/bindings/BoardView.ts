@@ -9,12 +9,6 @@ export type BoardView = { project: ProjectView, members: Array<MemberView>, task
  */
 unreadForYou: number, 
 /**
- * What one team member wrote to another and waits for the person's approval (human
- * approval required): the board's own approvals, apart from a harness's question in its
- * terminal, which a member's status says.
- */
-approvalsForYou: number, 
-/**
  * The number of the last change this board is as of. Changes are announced with their
  * numbers, which count up for as long as the host runs: a board as of an older number
  * than one announced since is out of date.

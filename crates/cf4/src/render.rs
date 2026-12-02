@@ -184,11 +184,6 @@ pub fn board(view: &BoardView) -> String {
     if view.unread_for_you > 0 {
         let _ = writeln!(out, "For you: {} unread; read with: cf4 inbox", view.unread_for_you);
     }
-    // The board's approvals, apart from a harness's own question in its terminal (a member's
-    // status, "blocked", above).
-    if view.approvals_for_you > 0 {
-        let _ = writeln!(out, "Waiting for your approval: {}; see them with: cf4 approvals", view.approvals_for_you);
-    }
     out
 }
 
@@ -294,23 +289,6 @@ pub fn reply(reply: &BoardReply) -> String {
     match reply {
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
-        BoardReply::Approvals { messages } if messages.is_empty() => "Nothing waits for your approval.\n".to_owned(),
-        // Each with who wrote it to whom: the person decides on what team members write.
-        BoardReply::Approvals { messages } => messages.iter().fold(String::new(), |mut out, m| {
-            let _ = write!(out, "{} · {} from {} to {}", m.id, kind_word(m.kind), m.from, m.to);
-            if let Some(task) = &m.task_id {
-                let _ = write!(out, " · {task}");
-            }
-            let _ = write!(out, "\n{}\n", m.body);
-            let decline = matches!(m.kind, MessageKind::Task | MessageKind::Answer);
-            let _ = writeln!(
-                out,
-                "Approve with: cf4 approve {}{}\n---",
-                m.id,
-                if decline { format!(", or decline with: cf4 decline {}", m.id) } else { String::new() }
-            );
-            out
-        }),
         BoardReply::Log { messages } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
         // Every message, with who it went to: the log is the person's, of everyone's.
         BoardReply::Log { messages } => messages.iter().fold(String::new(), |mut out, m| {
@@ -334,12 +312,7 @@ pub fn reply(reply: &BoardReply) -> String {
             out
         }),
         BoardReply::Project { project } => {
-            let approval = if project.approvals {
-                " Human approval is required: what team members write to each other waits for you (cf4 approvals)."
-            } else {
-                ""
-            };
-            format!("Project {} ({}) is at {}.{approval}\n", project.name, project.slug, project.dir)
+            format!("Project {} ({}) is at {}.\n", project.name, project.slug, project.dir)
         }
         BoardReply::ProjectRenamed { project, was } if *was == project.name => {
             format!("{} keeps its name.\n", project.name)
@@ -552,7 +525,7 @@ mod tests {
             body: "T-1: Say hi".to_owned(),
             reply_to: None,
             created_at_ms: 1,
-            approval: None,
+            withheld: None,
         }
     }
 
@@ -718,7 +691,6 @@ mod tests {
                 dir: "/work/demo".to_owned(),
                 description: None,
                 paused: false,
-                approvals: false,
             },
             members: vec![
                 member("chief", MemberRole::Chief, None),
@@ -736,7 +708,6 @@ mod tests {
                 checked: None,
             }],
             unread_for_you: 2,
-            approvals_for_you: 0,
             change: 0,
         });
         assert!(text.contains("  chief  chief  pi  not running\n"), "{text}");

@@ -897,33 +897,6 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
             </p>
           ) : null}
         </fieldset>
-        <fieldset className="project-section">
-          <legend>Approvals</legend>
-          <label className="own-hands">
-            <input
-              type="checkbox"
-              aria-label="Human approval required"
-              checked={project.approvals}
-              disabled={busy}
-              onChange={(event) => {
-                const on = event.target.checked;
-                setBusy(true);
-                setRefusal(null);
-                void ask(bridge, project.slug, { call: "projectApprovals", on }).then((answer) => {
-                  setBusy(false);
-                  if (answer.ok) {
-                    setSaid(on ? "Human approval is required: what team members write to each other waits for you." : "Human approval is off: what waited is approved and brought.");
-                    onChanged();
-                  } else {
-                    setRefusal(answer.why);
-                  }
-                });
-              }}
-            />
-            Human approval required
-            <span className="dialog-help">Every task, result, question and answer one team member writes to another waits for you to approve it, under For you. A harness asking permission in its own terminal is apart: you answer that in the terminal.</span>
-          </label>
-        </fieldset>
         <div className="dialog-actions">
           <button type="button" className="quiet-button" onClick={onClose}>
             Close

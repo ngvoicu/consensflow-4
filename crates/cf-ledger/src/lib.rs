@@ -5,13 +5,13 @@
 use std::cell::Cell;
 use std::path::Path;
 
-use cf_proto::{Approval, MemberRole, MessageKind, TaskState, Tier};
+use cf_proto::{MemberRole, MessageKind, TaskState, Tier, Withheld};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 27;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -27,20 +27,19 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/24.sql"),
     include_str!("../upgrades/25.sql"),
     include_str!("../upgrades/26.sql"),
+    include_str!("../upgrades/27.sql"),
 ];
 
 const SCHEMA: &str = "
 -- A project: a folder the person added. Its short name names it to cf4 and never changes;
--- its name and description are the person's own, to show it by. approvals: human approval
--- required, the person's setting: what one team member writes to another waits for them.
+-- its name and description are the person's own, to show it by.
 CREATE TABLE projects (
     id            INTEGER PRIMARY KEY,
     slug          TEXT NOT NULL UNIQUE,
     name          TEXT NOT NULL,
     dir           TEXT NOT NULL UNIQUE,
     created_at_ms INTEGER NOT NULL,
-    description   TEXT,
-    approvals     INTEGER NOT NULL DEFAULT 0
+    description   TEXT
 );
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
@@ -102,9 +101,9 @@ CREATE TABLE tasks (
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
 -- somebody was told it did not get to its member, and is told when it is read after all.
--- approval: 0 none was needed, 1 it waits for the person's approval and is not delivered, 2
--- approved, 3 declined and never delivered. superseded: a Switch's hand-over that a later Switch
--- replaced before it was read: kept, and never brought.
+-- withheld: kept, and never brought: 1 a Switch's hand-over that a later Switch replaced before
+-- it was read; 2 declined by the person, when the board still had human approval (layout 26 and
+-- before).
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -118,8 +117,7 @@ CREATE TABLE messages (
     created_at_ms  INTEGER NOT NULL,
     read_at_ms     INTEGER,
     said_unreached INTEGER NOT NULL DEFAULT 0,
-    approval       INTEGER NOT NULL DEFAULT 0,
-    superseded     INTEGER NOT NULL DEFAULT 0
+    withheld       INTEGER NOT NULL DEFAULT 0
 );
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
@@ -277,8 +275,6 @@ pub struct Project {
     pub dir: String,
     /// What the person wrote of it, for themselves. No member is told it.
     pub description: Option<String>,
-    /// Human approval required: what one team member writes to another waits for the person.
-    pub approvals: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,12 +387,8 @@ pub struct Message {
     pub read_at_ms: Option<u64>,
     /// Whether somebody was told that it did not get to its member.
     pub said_unreached: bool,
-    /// Under human approval required: whether it waits for the person, was approved or was
-    /// declined; `None` where no approval was needed. One that waits, or was declined, is not
-    /// brought to its member.
-    pub approval: Option<Approval>,
-    /// A Switch's hand-over that a later Switch replaced before it was read: never brought.
-    pub superseded: bool,
+    /// Kept, and never brought to its member, and why; `None` for every other message.
+    pub withheld: Option<Withheld>,
 }
 
 /// A Chief's or a lead's conversation that a Switch ended: kept for its history.
@@ -567,14 +559,14 @@ fn list_text(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
 }
 
-const PROJECT_COLS: &str = "id, slug, name, dir, description, approvals";
+const PROJECT_COLS: &str = "id, slug, name, dir, description";
 const MEMBER_COLS: &str =
     "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier, effort, model_name";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
-                            reply_to, created_at_ms, read_at_ms, said_unreached, approval, superseded";
+                            reply_to, created_at_ms, read_at_ms, said_unreached, withheld";
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
@@ -586,7 +578,6 @@ fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
         name: row.get(2)?,
         dir: row.get(3)?,
         description: row.get(4)?,
-        approvals: row.get::<_, i64>(5)? != 0,
     })
 }
 
@@ -672,8 +663,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let created: i64 = row.get(9)?;
     let read: Option<i64> = row.get(10)?;
     let said_unreached: i64 = row.get(11)?;
-    let approval: i64 = row.get(12)?;
-    let superseded: i64 = row.get(13)?;
+    let withheld: i64 = row.get(12)?;
     let (id, project_id, task_id, body, reply_to) =
         (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_member, from_board != 0) {
@@ -693,27 +683,46 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
         created_at_ms: from_ms(created),
         read_at_ms: read.map(from_ms),
         said_unreached: said_unreached != 0,
-        approval: approval_from(approval),
-        superseded: superseded != 0,
+        withheld: match withheld {
+            1 => Some(Withheld::Replaced),
+            2 => Some(Withheld::Declined),
+            _ => None,
+        },
     }))
 }
 
-fn approval_from(value: i64) -> Option<Approval> {
-    match value {
-        1 => Some(Approval::Waiting),
-        2 => Some(Approval::Approved),
-        3 => Some(Approval::Declined),
-        _ => None,
+/// What a store of layout 26 lacks of the last build of it: layout 26 was made by two builds
+/// that were each given to the owner to run (`e1ead30`, `e930be0`), and by others between them
+/// that were not. The later added a hand-over a later Switch replaced (`messages.superseded`),
+/// what a conversation's last terminal was started on (`conversations.launched_*`) and a member's
+/// turn under way (`turns_under_way`, kept anew: what it held is only a cut turn's note). Each is
+/// added where it is not there, so that `upgrades/27.sql` finds the same store from either.
+fn layout_26_whole(conn: &Connection) -> Result<String, LedgerError> {
+    let columns = |table: &str| -> Result<Vec<String>, LedgerError> {
+        let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+        Ok(names.collect::<Result<_, _>>()?)
+    };
+    let mut sql = String::new();
+    if !columns("messages")?.iter().any(|column| column == "superseded") {
+        sql.push_str("ALTER TABLE messages ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;\n");
     }
-}
-
-fn approval_value(approval: Option<Approval>) -> i64 {
-    match approval {
-        None => 0,
-        Some(Approval::Waiting) => 1,
-        Some(Approval::Approved) => 2,
-        Some(Approval::Declined) => 3,
+    let conversations = columns("conversations")?;
+    for (column, kind) in [("launched_model", "TEXT"), ("launched_effort", "TEXT"), ("launched_at_ms", "INTEGER")] {
+        if !conversations.iter().any(|there| there == column) {
+            sql.push_str(&format!("ALTER TABLE conversations ADD COLUMN {column} {kind};\n"));
+        }
     }
+    sql.push_str(
+        "DROP TABLE IF EXISTS turns_under_way;
+         CREATE TABLE turns_under_way (
+             member_id    INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+             began_at_ms  INTEGER NOT NULL,
+             read_message INTEGER,
+             cut_by       INTEGER NOT NULL DEFAULT 0
+         );\n",
+    );
+    Ok(sql)
 }
 
 impl Ledger {
@@ -755,14 +764,16 @@ impl Ledger {
             }
             SCHEMA_VERSION => {}
             kept if (KEPT_FROM..SCHEMA_VERSION).contains(&kept) => {
-                // Brought up a layout at a time, all of it in one change.
+                // Brought up a layout at a time, all of it in one change. A store of layout 26
+                // is first made whole: two builds made layout 26 (see `layout_26_whole`).
+                let whole = if kept == 26 { layout_26_whole(&conn)? } else { String::new() };
                 let steps: Vec<&str> = UPGRADES
                     .iter()
                     .skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX))
                     .copied()
                     .collect();
                 conn.execute_batch(&format!(
-                    "BEGIN; {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
+                    "BEGIN; {whole} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
                     steps.join("\n")
                 ))?;
             }
@@ -863,7 +874,6 @@ impl Ledger {
             name: name.to_owned(),
             dir: dir.to_owned(),
             description: None,
-            approvals: false,
         })
     }
 
@@ -1588,18 +1598,8 @@ impl Ledger {
             created_at_ms: now_ms,
             read_at_ms: None,
             said_unreached: false,
-            approval: None,
-            superseded: false,
+            withheld: None,
         })
-    }
-
-    /// Writes a message that waits for the person's approval: not brought to its member
-    /// until they approve it.
-    pub fn message_add_waiting(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, LedgerError> {
-        let mut message = self.message_add(new, now_ms)?;
-        self.message_set_approval(message.id, Some(Approval::Waiting))?;
-        message.approval = Some(Approval::Waiting);
-        Ok(message)
     }
 
     pub fn message(&self, id: i64) -> Result<Option<Message>, LedgerError> {
@@ -1615,7 +1615,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3) AND superseded = 0 ORDER BY id"
+                 WHERE to_member = ?1 AND read_at_ms IS NULL AND withheld = 0 ORDER BY id"
             ),
             [member_id],
             message_row,
@@ -1628,7 +1628,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_member = ?1 AND task_id = ?2 AND kind = 'task' AND approval NOT IN (1, 3)
+                 WHERE to_member = ?1 AND task_id = ?2 AND kind = 'task' AND withheld = 0
                  ORDER BY id"
             ),
             params![member_id, task_id],
@@ -1687,7 +1687,7 @@ impl Ledger {
     pub fn members_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT DISTINCT to_member FROM messages
-             WHERE to_member IS NOT NULL AND read_at_ms IS NULL AND approval NOT IN (1, 3) AND superseded = 0
+             WHERE to_member IS NOT NULL AND read_at_ms IS NULL AND withheld = 0
              ORDER BY to_member",
             [],
             |row| row.get(0).map(Ok),
@@ -1698,39 +1698,18 @@ impl Ledger {
     pub fn newest_unread(&self, member_id: i64) -> Result<Option<i64>, LedgerError> {
         Ok(self
             .one(
-                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3) AND superseded = 0",
+                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL AND withheld = 0",
                 [member_id],
                 |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
             )?
             .flatten())
     }
 
-    /// Human approval required, on or off, for a project.
-    pub fn project_set_approvals(&self, id: i64, on: bool) -> Result<(), LedgerError> {
-        self.conn()?.execute("UPDATE projects SET approvals = ?2 WHERE id = ?1", params![id, i64::from(on)])?;
-        Ok(())
-    }
-
-    /// Sets a message's approval.
-    pub fn message_set_approval(&self, id: i64, approval: Option<Approval>) -> Result<(), LedgerError> {
-        self.conn()?.execute("UPDATE messages SET approval = ?2 WHERE id = ?1", params![id, approval_value(approval)])?;
-        Ok(())
-    }
-
-    /// What waits for the person's approval in a project, oldest first.
-    pub fn waiting_for_approval(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
-        self.many(
-            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE project_id = ?1 AND approval = 1 ORDER BY id"),
-            [project_id],
-            message_row,
-        )
-    }
-
     /// A member's hand-overs not yet read: replaced by the one a later Switch writes, kept, and
     /// never brought.
     pub fn handovers_supersede(&self, member_id: i64) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE messages SET superseded = 1 WHERE to_member = ?1 AND kind = 'handover' AND read_at_ms IS NULL",
+            "UPDATE messages SET withheld = 1 WHERE to_member = ?1 AND kind = 'handover' AND read_at_ms IS NULL AND withheld = 0",
             [member_id],
         )?;
         Ok(())
@@ -2109,7 +2088,12 @@ mod tests {
     /// A store made new at a kept layout, with a project, a member and two tasks waiting in
     /// line for it (the later-written one first in line), as that layout wrote them.
     fn a_store_of_layout(path: &std::path::Path, version: i64) {
-        let layout = std::fs::read_to_string(format!("{}/layouts/{version}.sql", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        a_store_of_layout_file(path, version, &version.to_string());
+    }
+
+    /// As [`a_store_of_layout`], from the kept layout file `layouts/<file>.sql`.
+    fn a_store_of_layout_file(path: &std::path::Path, version: i64, file: &str) {
+        let layout = std::fs::read_to_string(format!("{}/layouts/{file}.sql", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(&format!("BEGIN; {layout} PRAGMA user_version = {version}; COMMIT;")).unwrap();
         conn.execute_batch(
@@ -2201,6 +2185,63 @@ mod tests {
             a_store_of_layout(&path, version);
             let store = Ledger::open(&path).unwrap();
             assert_eq!(layout_of(&store.conn().unwrap()), want, "layout {version} brought up");
+        }
+        // Layout 26 as its second build made it.
+        let path = tmp.path().join("board-26-e930be0.sqlite3");
+        a_store_of_layout_file(&path, 26, "26-e930be0");
+        let store = Ledger::open(&path).unwrap();
+        assert_eq!(layout_of(&store.conn().unwrap()), want, "layout 26 of e930be0 brought up");
+    }
+
+    /// A store of either build of layout 26, with messages of every kind it could hold: none
+    /// needed approval, one approved, one waiting for approval, one declined, and (the second
+    /// build) a hand-over a later Switch replaced. Brought up, each is there as it was written;
+    /// what waited is brought, what was declined or replaced is kept and never brought.
+    #[test]
+    fn a_store_of_either_build_of_layout_26_is_brought_up_with_its_messages_intact() {
+        for (file, replaced) in [("26", false), ("26-e930be0", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("board.sqlite3");
+            a_store_of_layout_file(&path, 26, file);
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms) VALUES (2, 1, 'lead1', 'lead', 'pi', '[]', 'p-2', 1);
+                 INSERT INTO messages (project_id, to_member, from_member, task_id, kind, body, created_at_ms, approval) VALUES
+                   (1, 2, NULL, NULL, 'note', 'From the person.', 2, 0),
+                   (1, 1, 2, 1, 'task', 'Approved, and brought.', 3, 2),
+                   (1, 1, 2, 2, 'task', 'Waiting for approval.', 4, 1),
+                   (1, 1, 2, 3, 'task', 'Declined.', 5, 3);",
+            )
+            .unwrap();
+            if replaced {
+                conn.execute_batch(
+                    "INSERT INTO messages (project_id, to_member, from_board, kind, body, created_at_ms, superseded) VALUES
+                       (1, 2, 1, 'handover', 'A hand-over replaced.', 6, 1);",
+                )
+                .unwrap();
+            }
+            let before: Vec<(i64, String)> = conn
+                .prepare("SELECT id, body FROM messages ORDER BY id")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            drop(conn);
+            let store = Ledger::open(&path).unwrap();
+            let after: Vec<Message> = store.messages_of(1).unwrap();
+            assert_eq!(after.iter().map(|m| (m.id, m.body.clone())).collect::<Vec<_>>(), before, "{file}");
+            let withheld = |body: &str| after.iter().find(|m| m.body == body).unwrap().withheld;
+            assert_eq!(withheld("Approved, and brought."), None, "{file}");
+            assert_eq!(withheld("Waiting for approval."), None, "{file}");
+            assert_eq!(withheld("Declined."), Some(Withheld::Declined), "{file}");
+            if replaced {
+                assert_eq!(withheld("A hand-over replaced."), Some(Withheld::Replaced));
+            }
+            // What waited is now brought to its member; what was declined is not.
+            let unread: Vec<String> = store.unread_for_member(1).unwrap().into_iter().map(|m| m.body).collect();
+            assert!(unread.contains(&"Waiting for approval.".to_owned()) && !unread.contains(&"Declined.".to_owned()), "{file}: {unread:?}");
+            assert!(tmp.path().join("board.sqlite3.layout-26").exists(), "{file}: a copy of it as it was");
         }
     }
 

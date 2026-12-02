@@ -154,7 +154,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
   });
 
   it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
-    const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members, tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 });
+    const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members, tasks: [], unreadForYou: 0, change: 0 });
     const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: "standard" };
     const pi = host([[luna]], { held: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
@@ -251,7 +251,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
   it("is where a lead's harness would be changed in Project settings, which keeps its harness", async () => {
     const pi = host([[luna, fable]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members: [lead], tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Change lead1").click());
     expect((field(at, "Harness for lead1") as HTMLSelectElement).disabled).toBe(true);
@@ -261,7 +261,7 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
 
   it("closes only itself when it is closed (Esc) inside Project settings", async () => {
     const pi = host([[luna, fable]]);
-    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members: [lead], tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 };
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false }, members: [lead], tasks: [], unreadForYou: 0, change: 0 };
     let closed = 0;
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => (closed += 1)} />);
     await act(async () => button(at, "Change lead1").click());

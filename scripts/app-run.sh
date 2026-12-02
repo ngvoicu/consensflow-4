@@ -1,13 +1,14 @@
 #!/bin/sh
-# One complete run inside the built window, against real agents, with human approval required:
-# a plain-folder project with one Lead and one standard worker made with the New project form; a
-# question answered in the inbox; each handoff between team members approved in Review; a wrong
-# file sent back from the feature's card; the app quit and the host stopped with an approval still
-# waiting, and opened again; the correction checked; then closed, quit, stopped and opened once
-# more with the history the same byte for byte, and the Lead asked what it remembers. Every team
-# member acts without asking first, as its harness's adapter starts it: a harness's question in a
-# terminal fails the run, but for Claude Code's own dialogs, closed with Esc, choosing nothing. A
-# question to trust a folder is never answered: it would be saved.
+# One complete run inside the built window, against real agents: a plain-folder project with one
+# Lead and one standard worker made with the New project form; the Lead's question left waiting
+# for you while the app quits and the host stops, still there when it opens again, and answered
+# in the inbox; the work given by role and tier; a wrong file sent back from the feature's card;
+# the correction checked; then closed, quit, stopped and opened once more with the history the
+# same byte for byte, the Lead asked what it remembers, and the Lead switched from its card. The
+# board has no human approval (the owner, 2026-12-02). Every team member acts without asking
+# first, as its harness's adapter starts it: a harness's question in a terminal fails the run,
+# but for Claude Code's own dialogs, closed with Esc, choosing nothing. A question to trust a
+# folder is never answered: it would be saved.
 #
 # The window is a build with the test door (apps/desktop/src/test_door.rs), which no build the
 # person runs has; each press is refused where a person could not make it
@@ -209,8 +210,7 @@ answer_prompts() {
     kind=$(q "print((M('$name')['status'] or {}).get('kind') or '')")
     case "$msg" in *[Tt]rust*) fail "$name asks to trust a folder ($msg): not answered, it would be saved" ;; esac
     sleep 1
-    strips=$(door "return { terminal: window.__t.text('.foryou .strip[data-kind=terminal] .strip-title'), approval: window.__t.text('.foryou .strip[data-kind=approval] .strip-title') }")
-    approvals_on=$(q "print('on' if b['project']['approvals'] else 'off')")
+    strips=$(door "return window.__t.text('.foryou .strip[data-kind=terminal] .strip-title')")
     case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) ;; *) fail "$name waits in its terminal ($msg), and For you has no strip for it: $strips" ;; esac
     PROMPTS=$((PROMPTS + 1))
     cf screen "$name" > "$OUT/prompt-$PROMPTS-$name.txt" 2>&1 || true
@@ -220,7 +220,7 @@ answer_prompts() {
     if [ "$name: $seen" = "$LAST_PROMPT" ]; then SAME_PROMPT=$((SAME_PROMPT + 1)); else SAME_PROMPT=0; fi
     LAST_PROMPT="$name: $seen"
     [ "$SAME_PROMPT" -lt 3 ] || fail "$name asks the same again after it was answered three times: $msg (prompt-$PROMPTS-$name.txt)"
-    log "harness prompt $PROMPTS, $name ($kind): $msg; human approval $approvals_on; For you: $strips"
+    log "harness prompt $PROMPTS, $name ($kind): $msg; For you: $strips"
     door "window.__t.btnWhere('Show terminal', '.foryou .strip[data-kind=terminal]', '@$name'); return 1" > /dev/null || fail "no Show terminal for $name"
     sleep 1
     opened=$(door "const card = document.querySelector('article[data-member=\"$name\"]'); const sw = card && [...card.querySelectorAll('button[role=switch]')].find((b) => b.textContent.trim() === 'Read only'); if (sw) { window.__t.btnWhere('Read only', 'article[data-member=\"$name\"]', '@$name'); return 'opened'; } return 'open'")
@@ -290,30 +290,12 @@ host_down() {
   done
   [ -z "$pids" ] || HOST_ENDED="host process $pids ended"
 }
-# Approves, in Review, the first message waiting for approval, and logs which.
-approve_one() {
-  # The window shows it a moment after the board has it: looked for up to 10 s.
-  n=0
-  until door "window.__t.btn('Review'); return 1" > /dev/null 2>&1; do
-    n=$((n + 1))
-    if [ "$n" -ge 10 ]; then
-      door "return { foryou: window.__t.text('.foryou .strip-title'), dialogs: window.__t.text('dialog[open] h2') }" > "$OUT/no-review.txt" 2>&1 || true
-      fail "no Review in For you (no-review.txt)"
-    fi
-    sleep 1
-  done
-  sleep 1.5
-  said=$(door "const t = window.__t.text('dialog .strip-title'); window.__t.btn('Approve', 'dialog'); return t") || fail "Approve was not pressed: $said"
-  log "approved in the window: $said"
-  sleep 1.5
-  door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null || true
-}
-# Approves each handoff as it waits, until the Lead's feature is finished; a question to the
-# person on the way, or a finish with the wrong file, fails at once.
+# Waits until the Lead's feature is finished; a question to the person on the way, or a finish
+# with the wrong file, fails at once.
 until_finished() {
   n=0
   while [ "$n" -lt "$LIMIT" ]; do
-    state=$(q "f=F(); print((f['state'] if f else 'none') + ' ' + str(b['approvalsForYou']) + ' ' + str(b['unreadForYou']))")
+    state=$(q "f=F(); print((f['state'] if f else 'none') + ' ' + str(b['unreadForYou']))")
     set -- $state
     if [ "$1" = finished ]; then
       get_file hello.txt > "$OUT/hello.txt" 2> /dev/null || true
@@ -321,8 +303,7 @@ until_finished() {
         || fail "the feature was finished with hello.txt holding $(od -c "$OUT/hello.txt" | head -1)"
       return 0
     fi
-    if [ "$3" -gt 0 ]; then fail "an unexpected question came to you: $(cf inbox 2>&1 | head -3)"; fi
-    if [ "$2" -gt 0 ]; then approve_one; fi
+    if [ "$2" -gt 0 ]; then fail "an unexpected question came to you: $(cf inbox 2>&1 | head -3)"; fi
     answer_prompts
     sleep 2
     n=$((n + 2))
@@ -363,22 +344,33 @@ pass "1 team: one Lead ($HARNESS) and one standard worker from the New project f
 # terminal" (nobody typed a /model here).
 RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
 
-# 2. Human approval, from Project settings.
-door "window.__t.btn('Project settings'); return 1" > /dev/null
-door "window.__t.check('input[aria-label=\"Human approval required\"]', true); return 1" > /dev/null || fail "no Human approval required box"
-sleep 1
-door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-wait_for 10 "human approval to be required" "b['project']['approvals']"
-pass "2 approvals: Human approval required, from Project settings"
-
-# 3. The brief, typed into the Lead's terminal; the Lead asks first.
+# 2. The brief, typed into the Lead's terminal; the Lead asks first.
 wait_for 120 "lead1 to be idle before it is typed to" "ready('lead1')"
 door "return window.__t.type('lead1', 'Please get a file named hello.txt added to this project, holding a single word. Before anything else, ask me which word with cf4 ask, and wait for my answer. Then put the feature on the board, give the writing of the file to a standard worker by its tier (not by name), read the file yourself when it reports, and finish the feature. Any later change to the file also goes to a standard worker by tier.')" > /dev/null || fail "lead1's terminal could not be typed in"
 sleep 1
 door "return window.__t.type('lead1', '\r')" > /dev/null
 wait_for "$LIMIT" "lead1's question" "b['unreadForYou']>0"
 cf messages --all | grep -q "^m-1 · question from lead1 to you" || fail "the first message is not lead1's question to you"
-pass "3 brief typed; lead1 asked you first: $(cf messages --all | sed -n 2p)"
+pass "2 brief typed; lead1 asked you first: $(cf messages --all | sed -n 2p)"
+
+# 3. The app quit and the host stopped while the question waits for you; opened again, it waits
+# still, in For you.
+cf messages --all > "$OUT/messages-pending.txt"
+quit_window
+host_down
+window_up
+cf messages --all > "$OUT/messages-pending-after.txt"
+cmp -s "$OUT/messages-pending.txt" "$OUT/messages-pending-after.txt" || fail "the messages changed across the host's restart"
+holds "b['unreadForYou']==1" || fail "the question does not wait for you after the restart"
+STRIP=$(door "return window.__t.text('.foryou .strip[data-kind=question] .strip-title')")
+[ "$(door "return window.__t.text('.foryou .strip[data-kind=question]').length")" = 1 ] || fail "the reopened window does not show the waiting question"
+log "the reopened window's For you: $STRIP"
+pass "3 pending work intact: app quit and host stopped with lead1's question waiting ($HOST_ENDED); opened again, it still waits, shown in For you: $STRIP"
+if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
+  door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
+  log "pressed Resume after the restart"
+fi
+wait_for 120 "lead1 to come back ready" "M('lead1')['running'] and ready('lead1')"
 
 # 4. The answer, in the inbox.
 door "window.__t.btn('Read it'); return 1" > /dev/null
@@ -387,26 +379,22 @@ door "window.__t.set('input[aria-label^=\"Your answer to\"]', 'hi'); window.__t.
 sleep 1
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
 cf messages --all | grep -q "^m-2 · answer from you to lead1" || fail "no answer from you to lead1"
-pass "4 question answered in the inbox"
+pass "4 question answered in the inbox after the restart"
 
-# 5. The handoff waits for approval; approved in Review, the worker starts.
-wait_for "$LIMIT" "a handoff to wait for approval" "b['approvalsForYou']>0"
-cf approvals | head -1 | grep -q "task from lead1 to w1" || fail "what waits is not lead1's task to w1: $(cf approvals | head -1)"
-holds "not M('w1')['running']" || fail "w1 started before the handoff was approved"
+# 5. The work, given by role and tier; the worker starts.
+wait_for "$LIMIT" "lead1 to give the work out" "any(t['assignee']=='w1' for t in b['tasks'])"
 ROUTED=$(q "print('yes' if any(t['routed'] and t['routed']['role']=='worker' and t['routed']['tier']=='standard' for t in b['tasks']) else 'no')")
-pass "5 assign: lead1's task to w1 waits for approval; w1 not started; given by role and tier: $ROUTED"
-approve_one
-wait_for 60 "w1 to start once approved" "M('w1')['running']"
-pass "6 handoff approved in Review; w1 started"
+wait_for 60 "w1 to start" "M('w1')['running']"
+pass "5 assign: lead1 gave the writing to w1, by role and tier: $ROUTED; w1 started"
 
-# 6. Every further handoff approved until the feature is finished, with the right file.
+# 6. The feature finished, with the right file.
 until_finished
 FEATURE=$(q "print(F()['id'])")
 [ "$(cf messages --all | grep -c "^m-[0-9]* · result from lead1 to you · $FEATURE")" = 1 ] || fail "not one result from lead1 to you"
 door "window.__t.btn('Read it'); return 1" > /dev/null
 sleep 1.5
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-pass "7 $FEATURE finished by lead1 with hello.txt holding hi; its one result read in the inbox"
+pass "6 $FEATURE finished by lead1 with hello.txt holding hi; its one result read in the inbox"
 
 # 7. A wrong file, sent back from the feature's card.
 put_file hello.txt 'hi!\n'
@@ -417,30 +405,9 @@ door "window.__t.set('textarea[aria-label=\"The defect, and how to see it\"]', '
 sleep 1
 door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
 wait_for 10 "$FEATURE to be reopened" "F()['state']=='reopened'"
-pass "8 wrong file sent back from $FEATURE's card; $FEATURE reopened"
+pass "7 wrong file sent back from $FEATURE's card; $FEATURE reopened"
 
-# 8. The app quit and the host stopped while the fix's handoff waits; opened again, it waits still.
-wait_for "$LIMIT" "the fix's handoff to wait for approval" "b['approvalsForYou']>0"
-cf messages --all > "$OUT/messages-pending.txt"
-cf approvals > "$OUT/approvals-pending.txt"
-quit_window
-host_down
-window_up
-cf messages --all > "$OUT/messages-pending-after.txt"
-cf approvals > "$OUT/approvals-pending-after.txt"
-cmp -s "$OUT/messages-pending.txt" "$OUT/messages-pending-after.txt" || fail "the messages changed across the host's restart"
-cmp -s "$OUT/approvals-pending.txt" "$OUT/approvals-pending-after.txt" || fail "what waits for approval changed across the host's restart"
-holds "F()['state']=='reopened'" || fail "$FEATURE is not reopened after the restart"
-STRIP=$(door "return window.__t.text('.foryou .strip[data-kind=approval] .strip-title')")
-[ "$(door "return window.__t.text('.foryou .strip[data-kind=approval]').length")" = 1 ] || fail "the reopened window does not show the waiting approval"
-log "the reopened window's approval strip: $STRIP"
-pass "9 pending work intact: app quit and host stopped with an approval waiting ($HOST_ENDED); opened again, it still waits, shown in For you: $STRIP"
-if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
-  door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-  log "pressed Resume after the restart"
-fi
-
-# 9. The correction, approved, finished and checked.
+# 8. The correction, finished and checked.
 until_finished
 door "window.__t.btn('Read it'); return 1" > /dev/null
 sleep 1.5
@@ -453,9 +420,9 @@ sleep 1.5
 door "return window.__t.text('.drawer-meta')[0]" | grep -q "Checked by you" || fail "the drawer does not say Checked by you"
 door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
 holds "F()['state']=='checked'" || fail "$FEATURE is not checked"
-pass "10 correction finished by lead1 and checked by you from its card"
+pass "8 correction finished by lead1 and checked by you from its card"
 
-# 10. Closed, quit, host stopped, opened again and resumed: the history is the same.
+# 9. Closed, quit, host stopped, opened again and resumed: the history is the same.
 cf board > "$OUT/board-before.txt"
 cf messages --all > "$OUT/messages-before.txt"
 door "window.__t.btn('Close', '.command-bar'); return 1" > /dev/null || fail "Close was not pressed"
@@ -472,9 +439,9 @@ holds "F()['state']=='checked'" || fail "$FEATURE is not checked after the reope
 RUNS11=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
 [ "$RUNS11" = "$RUNS1" ] || fail "lead1 runs on $RUNS11 after the reopens, not $RUNS1 as it was given"
 holds "'picked in its terminal' not in (M('lead1')['note'] or '')" || fail "lead1 is said to run on a model picked in its terminal: $(q "print(M('lead1')['note'])")"
-pass "11 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked; lead1 still on $RUNS1"
+pass "9 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked; lead1 still on $RUNS1"
 
-# 11. What the Lead remembers.
+# 10. What the Lead remembers.
 door "return window.__t.type('lead1', 'Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.')" > /dev/null
 sleep 1
 door "return window.__t.type('lead1', '\r')" > /dev/null
@@ -494,14 +461,14 @@ print(screen[at + len(end):].strip() if at >= 0 else "")
 EOF
 grep -q -w 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/lead1-answer.txt" \
   || fail "lead1's answer does not name the word and the defect: $(cut -c1-200 "$OUT/lead1-answer.txt")"
-pass "12 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
+pass "10 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
 
 if [ "$PROMPTS" -gt 0 ]; then
-  pass "13 no team member waited on its harness's question; $PROMPTS dialog(s) of Claude Code's own closed with Esc, nothing chosen (steps.log)"
+  pass "11 no team member waited on its harness's question; $PROMPTS dialog(s) of Claude Code's own closed with Esc, nothing chosen (steps.log)"
 else
-  pass "13 no team member waited on its harness's question: each was started without asking"
+  pass "11 no team member waited on its harness's question: each was started without asking"
 fi
-# 14. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
+# 12. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
 # from the Lead's card, to its own model at another effort: a new conversation, handed over.
 door "window.__t.btn('Project settings'); return 1" > /dev/null || fail "no Project settings"
 door "window.__t.btnWhere('Change', 'table.staff tr', '@lead1'); return 1" > /dev/null || fail "no Change for lead1"
@@ -532,6 +499,6 @@ wait_for 120 "lead1 to be switched to $TO" "(M('lead1')['modelName'] or M('lead1
 wait_for 240 "lead1 to take the hand-over" "M('lead1')['running'] and M('lead1')['unread']==0 and ready('lead1')"
 cf history --of lead1 > "$OUT/history.txt" 2>&1 || fail "no history: $(head -2 "$OUT/history.txt")"
 grep -q "^── lead1 on $HARNESS" "$OUT/history.txt" || fail "the history has no earlier conversation: $(head -5 "$OUT/history.txt")"
-pass "14 Switch: closed alone inside Project settings; sent from lead1's card, $WAS to $TO; the new conversation took the hand-over; cf4 history tells the earlier one"
+pass "12 Switch: closed alone inside Project settings; sent from lead1's card, $WAS to $TO; the new conversation took the hand-over; cf4 history tells the earlier one"
 cf messages --all > "$OUT/messages.txt"
 finish 0
