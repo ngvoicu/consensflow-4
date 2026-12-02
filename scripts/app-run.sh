@@ -28,6 +28,11 @@
 #   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/app-run-tasks.sh):
 #                   two tasks for one team member at once, a restart mid-work, each finished and
 #                   accepted apart
+#   SCENARIO=slots  the team's slots instead (scripts/app-run-slots.sh): Suggest a team in the
+#                   New project form, checked against cf4 team suggested and on the board; in
+#                   Project settings a second role from the grid, a held slot refused, a backup
+#                   added, changed and removed, a role removed and a member edited. No task is
+#                   given: no model turn is spent
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
@@ -373,6 +378,10 @@ done
 PICKED=$(door "const t = window.__t; const listed = [...document.querySelector('select[aria-label=\"Model for lead 1\"]').options].map((o) => o.value).filter((v) => v !== ''); const want = '$MODEL'; const model = want === '' ? null : listed.find((v) => v.includes(want)); if (want !== '' && !model) throw new Error('$HARNESS lists no model with ' + want + ': ' + listed.join(', ')); for (const who of ['lead 1', 'worker 1']) { if (model) t.set('select[aria-label=\"Model for ' + who + '\"]', model); if ('$EFFORT') t.set('select[aria-label=\"Effort for ' + who + '\"]', '$EFFORT'); } return document.querySelector('select[aria-label=\"Model for lead 1\"]').value + ' at ' + (document.querySelector('select[aria-label=\"Effort for lead 1\"]').value || 'its own effort') + ' (' + listed.length + ' listed)'") \
   || fail "the model could not be picked: $PICKED"
 log "picked from $HARNESS's list: $PICKED"
+if [ "${SCENARIO:-}" = slots ]; then
+  . "$ROOT/scripts/app-run-slots.sh"
+  slots_suggested_in_the_form
+fi
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
 wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
 holds "M('w1')['role']=='$ROLE' and M('w1')['tier']=='standard'" || fail "w1 is not a standard $ROLE"
@@ -384,6 +393,9 @@ RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + 
 
 if [ "${SCENARIO:-}" = tasks ]; then
   . "$ROOT/scripts/app-run-tasks.sh"
+fi
+if [ "${SCENARIO:-}" = slots ]; then
+  slots_on_the_board
 fi
 
 if [ -z "${OWN_MODEL_ONLY:-}" ]; then

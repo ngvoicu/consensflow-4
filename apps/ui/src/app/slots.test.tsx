@@ -223,6 +223,8 @@ describe("Project settings: an empty slot given to a member of its tier", () => 
     set(field(page, "Give the standard tester slot to"), "w1");
     await press(page, "Give the standard tester slot");
     expect(calls.filter((call) => call.call === "memberRole")).toEqual([{ call: "memberRole", name: "w1", role: "tester", add: true }]);
+    // Said by its slot: "a integrator" is not how anyone says it.
+    expect(words(page.querySelector("[role=status]"))).toBe("w1 holds the standard tester slot too now.");
   });
 });
 
