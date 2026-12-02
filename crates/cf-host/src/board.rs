@@ -418,7 +418,11 @@ impl BoardRuntime {
         // A Switch that waited for a turn to end, kept across the host that ended: no terminal
         // runs now, so it is done before anything else.
         for (member_id, _) in runtime.board.ledger().switches()? {
-            runtime.switch_member(member_id)?;
+            if let Err(why) = runtime.switch_member(member_id) {
+                // Said on the member's line; the host opens whatever comes of one switch.
+                runtime.slots().entry(member_id).or_default().start_error =
+                    Some(format!("its Switch could not be done: {why}"));
+            }
         }
         Ok(runtime)
     }
@@ -928,9 +932,14 @@ impl BoardRuntime {
                     model_name: model_name.as_deref(),
                     args: &args,
                 };
+                let before = was.as_ref().map(|was| (was.harness.clone(), self.runs_on(was)));
                 let member = board.member_change_runs(caller, project, &name, &runs)?;
-                // The later of the two acts stands: a Switch that waited is not done.
-                board.ledger().switch_clear(member.id)?;
+                // The later of the two acts stands: a Switch that waited is not done, where
+                // what the member runs on was changed (a Save of its own hands alone is no
+                // such change).
+                if before != Some((member.harness.clone(), self.runs_on(&member))) {
+                    board.ledger().switch_clear(member.id)?;
+                }
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged {
                     member: self.member_view(&member, true)?,
@@ -1699,7 +1708,9 @@ impl BoardRuntime {
                     model: switch.model.as_deref(),
                     effort: switch.effort.as_deref(),
                     model_name: switch.model_name.as_deref(),
-                    args: &member.args,
+                    // Within its harness, its own arguments but those that name a model or an
+                    // effort (they would win over the ones it is switched to); none of another.
+                    args: &was.args,
                 },
                 from_words: &was.words(&member.harness),
                 to_words: &next.words(&switch.harness),

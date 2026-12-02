@@ -1865,6 +1865,9 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
     wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
     assert!(member_shown(&scene, "lead1").switching_to.is_some());
+    // A Save that changes nothing it runs on (the window's, of its own hands alone) is no act.
+    scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &steps]);
+    assert!(member_shown(&scene, "lead1").switching_to.is_some());
     scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-2", "--", &steps]);
     let lead1 = member_shown(&scene, "lead1");
     assert!(lead1.switching_to.is_none() && lead1.restarts_at_rest, "{lead1:?}");
@@ -1873,6 +1876,26 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
     let lead1 = member_shown(&scene, "lead1");
     assert!(lead1.switching_to.is_some() && !lead1.restarts_at_rest, "{lead1:?}");
     wait(30, "lead1 to be switched", || std::fs::read_to_string(format!("{steps}.harnesses")).is_ok_and(|on| on.lines().last() == Some("other")));
+}
+
+#[test]
+fn the_chief_is_switched_within_its_harness_and_its_old_model_in_its_arguments_does_not_win() {
+    let scene = Scene::new(Door::TypedLine);
+    let file = scene.root.join("chief.steps");
+    std::fs::write(&file, format!("cf4 inbox > /dev/null\ncf4 inbox > {}\n", scene.o("handover.txt"))).unwrap();
+    let file = file.to_string_lossy().into_owned();
+    // As a Chief was given its model before models were picked from lists: in its arguments.
+    scene.cf4(&["team", "add", "chief", "--role", "chief", "--harness", "scripted", "--", &file, "--model", "m-9", "--keep"]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(20, "the Chief's first turn to end", || std::fs::read_to_string(format!("{file}.turn")).is_ok_and(|turn| turn.trim() == "1") && member_shown(&scene, "chief").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    scene.cf4(&["team", "switch", "chief", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--now"]);
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    let handover = scene.out("handover.txt");
+    assert!(handover.contains("You are the Chief now. The person switched this project's Chief from scripted (m-9) to you, scripted (m-2 · high)."), "{handover}");
+    let chief = member_shown(&scene, "chief");
+    assert_eq!((chief.model.as_deref(), chief.effort.as_deref(), chief.args.clone()), (Some("m-2"), Some("high"), vec![file.clone(), "--keep".to_owned()]));
+    let models = std::fs::read_to_string(format!("{file}.models")).unwrap();
+    assert_eq!(models.lines().last(), Some("m-2 high"), "{models}");
 }
 
 #[test]
