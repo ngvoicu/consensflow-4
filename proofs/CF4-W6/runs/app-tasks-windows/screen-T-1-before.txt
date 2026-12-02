@@ -1,0 +1,52 @@
+  cf4-door.mjs                                                           
+
+
+─────────────────────────────────────────────────────────────────────────
+ Update Available                                                        
+ New version 1.7.0 is available. Run pi update                           
+ Changelog: https://pi.dev/changelog                                     
+─────────────────────────────────────────────────────────────────────────
+
+                                                                         
+ Read your board inbox with cf4 inbox.                                   
+                                                                         
+
+                                                                         
+ cf-board/inbox_read                                                     
+                                                                         
+ m-1 · task from the person · T-1                                        
+ T-1: Which colour                                                       
+                                                                         
+ Pick a whole number from 100 to 999 now, and write it in your reply in  
+ this terminal only: not to the board and not in a file. Then ask me     
+ ... (8 more lines, ctrl+o to expand)                                    
+                                                                         
+
+ Confirming number selection for reply                                   
+
+ 527                                                                     
+
+                                                                         
+ cf-board/ask question="Which colour?"                                   
+                                                                         
+ m-3 is sent to you.                                                     
+                                                                         
+
+                                                                         
+ cf-board/inbox_read                                                     
+                                                                         
+ m-1 · task from the person · T-1                                        
+ T-1: Which colour                                                       
+                                                                         
+ Pick a whole number from 100 to 999 now, and write it in your reply in  
+ this terminal only: not to the board and not in a file. Then ask me     
+ ... (11 more lines, ctrl+o to expand)                                   
+                                                                         
+
+ I’m waiting for your answer to “Which colour?”                          
+
+─────────────────────────────────────────────────────────────────────────
+                                                                         
+─────────────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.SQkpyw\project
+↑5.1k ↓186 R4.0k CH85.8% $0.001 (sub) 0.9%/272k (auto)  gpt-5.6-luna • lo

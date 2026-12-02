@@ -1,0 +1,7 @@
+PASS  1 team: one Lead (pi) and one standard researcher from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at low (116 listed)"; no arguments
+PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (a3fb403a-e8d7-4ad1-9f97-200f654daa27 4ef69be0-65d2-4bcd-96d1-e001d19fc065), opened from each card
+PASS  T3 both mid-work: T-1 asked (m-3), T-2 asked (m-4); each waits for you
+PASS  T4 restarted mid-work (host process 30426 ended): both terminals back (T-1:running T-2:running); both tasks still wait; the messages the same byte for byte
+FAIL  no Read it
+NOTE  harness settings files: ~/.claude.json  2026-12-02 20:30:10;
+VERDICT: failed

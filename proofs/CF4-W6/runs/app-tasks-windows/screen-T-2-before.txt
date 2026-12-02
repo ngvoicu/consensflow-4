@@ -1,0 +1,52 @@
+─────────────────────────────────────────────────────────────────────────
+
+                                                                         
+ Read your board inbox with cf4 inbox.                                   
+                                                                         
+
+                                                                         
+ cf-board/inbox_read                                                     
+                                                                         
+ m-2 · task from the person · T-2                                        
+ T-2: Which animal                                                       
+                                                                         
+ Pick a whole number from 100 to 999 now, and write it in your reply in  
+ this terminal only: not to the board and not in a file. Then ask me     
+ ... (8 more lines, ctrl+o to expand)                                    
+                                                                         
+
+ Confirming picked number and proceeding                                 
+
+ I picked 547.                                                           
+
+                                                                         
+ Read your board inbox with cf4 inbox.                                   
+                                                                         
+
+                                                                         
+ cf-board/ask question="Which animal?"                                   
+                                                                         
+ m-5 is sent to you.                                                     
+                                                                         
+
+ Prioritizing inbox reading                                              
+
+                                                                         
+ cf-board/inbox_read                                                     
+                                                                         
+ m-4 · nudge from board · T-2                                            
+ Your turn ended and T-2 is not finished. Reading it was not the work:   
+ do it now, in this folder. When the work is done, run: cf4 task finish  
+ "<the result in one line>". If you are blocked, run: cf4 ask "<your     
+ question>".                                                             
+                                                                         
+
+ Indicating pending answer status                                        
+
+ Inbox read. No animal answer has arrived yet; I’m waiting for it.       
+
+─────────────────────────────────────────────────────────────────────────
+                                                                         
+─────────────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.SQkpyw\project
+↑3.4k ↓212 R7.8k CH0.0% $0.001 (sub) 0.9%/272k (auto)  gpt-5.6-luna • low
