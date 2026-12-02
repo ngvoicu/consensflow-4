@@ -1,0 +1,117 @@
+# The two-task scenario of scripts/app-run.sh (SCENARIO=tasks), sourced by it after step 1 (the
+# team: one Lead and one standard team member of ROLE, here a researcher, made in New project).
+# A terminal per task (the team spec's phase 5), in the built window:
+#   T2  two tasks given to the member at once from New task, one by role and tier, one by name:
+#       each starts in a terminal of its own, opened from its card;
+#   T3  each picks a number in its own conversation, then asks you a question and waits;
+#   T4  the app quits and the host stops while both wait; opened again and resumed, each
+#       terminal comes back, each task still waiting;
+#   T5  each question answered in the inbox;
+#   T6  each task finished with its answer and its own number (said only in its own conversation
+#       before the restart: so each came back on its own conversation), and accepted from its
+#       card apart: accepting the first ends only its terminal while the second goes on.
+# The functions it uses (door, cf, q, holds, wait_for, quit_window, host_down, window_up, log,
+# pass, fail, finish) are app-run.sh's, the same on this Mac and on Windows.
+
+json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
+M1=w1
+WORDS="colour animal"
+brief_of() {
+  printf 'Pick a whole number from 100 to 999 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which %s?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.' "$1"
+}
+give() {
+  door "window.__t.btn('New task'); return 1" > /dev/null || fail "no New task"
+  sleep 0.8
+  door "const t = window.__t; t.set('dialog[open] input', $(json "$1")); t.set('dialog[open] textarea', $(json "$2")); t.set('dialog[open] select', $(json "$3")); t.btn('Put it on the board', 'dialog'); return 1" > /dev/null \
+    || fail "the task $1 could not be given"
+  sleep 1
+}
+terminals() { q "print(' '.join(t['task'] + ':' + ('running' if t['running'] else 'not') for t in (M('$M1')['terminals'] or [])))"; }
+
+# T2. Two tasks at once.
+give "Which colour" "$(brief_of colour)" "route:$ROLE:standard"
+give "Which animal" "$(brief_of animal)" "$M1"
+wait_for 30 "both tasks to be $M1's" "len([t for t in b['tasks'] if t['assignee']=='$M1' and t['state'] not in ('lined', 'backlog')])==2"
+T1=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which colour'][0])")
+T2=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which animal'][0])")
+ROUTED=$(q "print('yes' if [t for t in b['tasks'] if t['id']=='$T1'][0]['routed'] else 'no')")
+wait_for 120 "a terminal of its own for each task" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
+PANES=$(q "print(' '.join(t['paneId'] for t in M('$M1')['terminals']))")
+for T in $T1 $T2; do
+  door "window.__t.card('$T'); return 1" > /dev/null || fail "$T's card could not be opened"
+  sleep 1
+  door "window.__t.btn('Show terminal', '.drawer'); return 1" > /dev/null || fail "no Show terminal on $T's card"
+  sleep 1
+  door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
+  [ "$(door "return document.querySelectorAll('.terminal-card[data-member=\"$M1\"][data-task=\"$T\"]').length")" = 1 ] \
+    || fail "the dock does not show $T's terminal after Show terminal"
+done
+pass "T2 two tasks to $M1 ($ROLE) at once: $T1 by role and tier (routed: $ROUTED), $T2 by name; a terminal each ($PANES), opened from each card"
+
+# T3. Each picks its number and asks; both wait.
+wait_for "$LIMIT" "both questions" "b['unreadForYou']==2 and all([t for t in b['tasks'] if t['id']==i][0]['state']=='waiting' for i in ['$T1', '$T2'])"
+for T in $T1 $T2; do cf screen "$M1" "$T" > "$OUT/screen-$T-before.txt" 2>&1 || true; done
+cf messages --all > "$OUT/messages-before-restart.txt"
+Q1=$(grep "^m-[0-9]* · question from $M1 to you · $T1" "$OUT/messages-before-restart.txt" | cut -d' ' -f1)
+Q2=$(grep "^m-[0-9]* · question from $M1 to you · $T2" "$OUT/messages-before-restart.txt" | cut -d' ' -f1)
+[ -n "$Q1" ] && [ -n "$Q2" ] || fail "not one question for each task: $(grep question "$OUT/messages-before-restart.txt")"
+pass "T3 both mid-work: $T1 asked ($Q1), $T2 asked ($Q2); each waits for you"
+
+# T4. The app quits and the host stops with both mid-work; opened again and resumed.
+quit_window
+host_down
+window_up
+cf messages --all > "$OUT/messages-after-restart.txt"
+cmp -s "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" || fail "the messages changed across the restart"
+if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
+  door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
+fi
+wait_for 180 "each task's terminal to come back" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
+holds "all([t for t in b['tasks'] if t['id']==i][0]['state']=='waiting' for i in ['$T1', '$T2']) and b['unreadForYou']==2" \
+  || fail "the two tasks are not both still waiting after the restart"
+log "terminals after the restart: $(terminals)"
+pass "T4 restarted mid-work ($HOST_ENDED): both terminals back ($(terminals)); both tasks still wait; the messages the same byte for byte"
+
+# T5. Each question answered in the inbox.
+door "window.__t.btn('Read it'); return 1" > /dev/null || fail "no Read it"
+sleep 1.5
+door "window.__t.set('input[aria-label=\"Your answer to $Q1\"]', 'green'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q1 could not be answered"
+sleep 1
+door "window.__t.set('input[aria-label=\"Your answer to $Q2\"]', 'fox'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q2 could not be answered"
+sleep 1
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
+pass "T5 $Q1 answered green, $Q2 answered fox, in the inbox"
+
+# T6. Each finished with its answer and its own number, and accepted apart.
+number_in() { grep -o '\b[1-9][0-9][0-9]\b' "$1" | sort -u; }
+check_result() {
+  T=$1; WORD=$2
+  RESULT=$(q "print([t for t in b['tasks'] if t['id']=='$T'][0]['result'] or '')")
+  NUM=$(printf '%s' "$RESULT" | grep -o '\b[1-9][0-9][0-9]\b' | head -1)
+  printf '%s' "$RESULT" | grep -qi "$WORD" || fail "$T's result does not say $WORD: $RESULT"
+  [ -n "$NUM" ] || fail "$T's result names no number: $RESULT"
+  number_in "$OUT/screen-$T-before.txt" | grep -qx "$NUM" || fail "$T's number $NUM is not on its own screen from before the restart (screen-$T-before.txt): it did not come back on its own conversation"
+  log "$T: result \"$RESULT\"; its number $NUM was on its own screen before the restart"
+}
+accept() {
+  door "window.__t.card('$1'); return 1" > /dev/null || fail "$1's card could not be opened"
+  sleep 1
+  door "window.__t.btn('Accept its result', '.drawer'); return 1" > /dev/null || fail "$1 could not be accepted from its card"
+  sleep 1
+  door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
+  wait_for 20 "$1 to be accepted" "[t for t in b['tasks'] if t['id']=='$1'][0]['state']=='finished'"
+}
+wait_for "$LIMIT" "$T1 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T1'][0]['state']=='done'"
+check_result "$T1" green
+OTHER=$(q "print([t for t in b['tasks'] if t['id']=='$T2'][0]['state'])")
+accept "$T1"
+wait_for 30 "only $T1's terminal to end" "[t['task'] for t in (M('$M1')['terminals'] or []) if t['running']]==['$T2'] or [t for t in b['tasks'] if t['id']=='$T2'][0]['state'] in ('done', 'finished')"
+AFTER_FIRST=$(terminals)
+pass "T6 $T1 finished with green and its own number, accepted from its card; $T2 was $OTHER then, and its terminal went on ($AFTER_FIRST)"
+wait_for "$LIMIT" "$T2 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='done'"
+check_result "$T2" fox
+accept "$T2"
+wait_for 30 "$M1's terminals to end" "not any(t['running'] for t in (M('$M1')['terminals'] or []))"
+pass "T7 $T2 finished with fox and its own number, accepted from its card; no terminal of $M1's left"
+cf messages --all > "$OUT/messages.txt"
+finish 0

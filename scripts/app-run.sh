@@ -24,6 +24,10 @@
 #   EFFORT=<effort> the effort for both, one the model lists; else the model's own default
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
+#   ROLE=<role>     the second team member's role (worker by default; researcher, …)
+#   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/app-run-tasks.sh):
+#                   two tasks for one team member at once, a restart mid-work, each finished and
+#                   accepted apart
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
@@ -333,6 +337,7 @@ until_finished() {
 if [ "${BUILD:-1}" != 0 ]; then build_all; fi
 make_project
 EFFORT=${EFFORT:-}
+ROLE=${ROLE:-worker}
 
 # 1. The team, from the New project form.
 window_up
@@ -340,7 +345,7 @@ door "window.__t.btn('New project'); return 1" > /dev/null || fail "no New proje
 door "const t = window.__t; t.set('input[name=directory]', $(printf '%s' "$PROJECT" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')); t.check('input[aria-label=\"This project has a Chief\"]', false); t.btn('Add a lead', 'dialog'); t.btn('Add a worker', 'dialog'); return 1" > /dev/null \
   || fail "the form could not be filled"
 sleep 0.5
-door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); return 1" > /dev/null \
+door "const t = window.__t; t.set('select[aria-label=\"Harness for lead 1\"]', '$HARNESS'); t.set('select[aria-label=\"Role of worker 1\"]', '$ROLE'); t.set('select[aria-label=\"Tier of worker 1\"]', 'standard'); t.set('select[aria-label=\"Harness for worker 1\"]', '$HARNESS'); return 1" > /dev/null \
   || fail "the harnesses could not be chosen"
 # Each member's model, from the list the harness gave the form as it opened: no arguments.
 n=0
@@ -356,12 +361,16 @@ PICKED=$(door "const t = window.__t; const listed = [...document.querySelector('
 log "picked from $HARNESS's list: $PICKED"
 door "window.__t.btn('Start project', 'dialog'); return 1" > /dev/null || fail "Start project was not pressed"
 wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['running'] and not any(m['role']=='chief' for m in b['members'])"
-holds "M('w1')['role']=='worker' and M('w1')['tier']=='standard'" || fail "w1 is not a standard worker"
+holds "M('w1')['role']=='$ROLE' and M('w1')['tier']=='standard'" || fail "w1 is not a standard $ROLE"
 holds "M('lead1')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
-pass "1 team: one Lead ($HARNESS) and one standard worker from the New project form, no Chief; model picked from $HARNESS's list: $PICKED; no arguments"
+pass "1 team: one Lead ($HARNESS) and one standard $ROLE from the New project form, no Chief; model picked from $HARNESS's list: $PICKED; no arguments"
 # What lead1 runs on, as the board has it: a reopen leaves it so, with no "picked in its
 # terminal" (nobody typed a /model here).
 RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+
+if [ "${SCENARIO:-}" = tasks ]; then
+  . "$ROOT/scripts/app-run-tasks.sh"
+fi
 
 if [ -z "${OWN_MODEL_ONLY:-}" ]; then
 # 2. The brief, typed into the Lead's terminal; the Lead asks first.
