@@ -1,0 +1,7 @@
+PASS  1 team: one Lead (pi) and one standard worker from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at its own effort (116 listed)"; no arguments
+PASS  S1 Suggest a team: filled 7: ar1 (architect advisor reviewer), d1 (designer), fe1 (frontend), r1 (reviewer), rs1 (researcher reviewer tester), w2 (worker), w3 (worker); each slot as cf4 team suggested has it, each other member said skipped in the form (0 skipped); on the board with its roles and tier; no task given
+PASS  S2 w1 given the standard integrator slot from the grid: the grid and the board show it a standard worker and integrator; w4 added to that slot refused: ["the standard integrator slot is @w1's: a role and tier holds one member. Pick another tier"]
+PASS  S3 w1's backup w1-backup added on pi at anthropic/claude-fable-5 (the card said backup @w1-backup), changed to model anthropic/claude-fable-5-1, and removed; the board agreed after each
+PASS  S4 integrator taken from w1 with its slot's Remove (a standard worker alone again); w1 edited to the light tier: the grid and the board show it there; no task was given
+NOTE  harness settings files: each kept its time
+VERDICT: passed

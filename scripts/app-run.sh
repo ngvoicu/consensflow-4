@@ -96,7 +96,10 @@ make_project() {
 }
 remove_project() {
   if [ -n "${PROJECT_DIR:-}" ]; then
-    # What the run made in it, and nothing of the folder itself.
+    # What the team made there is kept with the run (not what a harness hid in a dot folder);
+    # then what the run made in it is removed, and nothing of the folder itself.
+    mkdir -p "$OUT/project-at-end"
+    find "$PROJECT" -mindepth 1 -maxdepth 1 ! -name '.*' -exec cp -R {} "$OUT/project-at-end/" \; 2> /dev/null || true
     find "$PROJECT" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true
   elif [ "$HARNESS" = claude ]; then git -C "$ROOT" worktree remove --force "$PROJECT" 2> /dev/null || true; fi
   [ -f "$OUT/settings-after.txt" ] || settings_times > "$OUT/settings-after.txt" 2> /dev/null || true

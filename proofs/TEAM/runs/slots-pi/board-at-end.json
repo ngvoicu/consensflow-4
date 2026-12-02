@@ -1,0 +1,269 @@
+{
+  "reply": "board",
+  "board": {
+    "project": {
+      "slug": "project",
+      "name": "project",
+      "dir": "/private/tmp/cf4-app-run.kEd1rD/project",
+      "description": null,
+      "paused": false
+    },
+    "members": [
+      {
+        "name": "lead1",
+        "role": "lead",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "lead"
+        ],
+        "backupOf": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": "49e315dd-e88b-4876-aeca-a0f5cef4bd34",
+        "running": true,
+        "status": {
+          "state": "idle",
+          "app": "pi"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "49e315dd-e88b-4876-aeca-a0f5cef4bd34",
+            "running": true,
+            "status": {
+              "state": "idle",
+              "app": "pi"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "w1",
+        "role": "worker",
+        "ownHands": false,
+        "tier": "light",
+        "roles": [
+          "worker"
+        ],
+        "backupOf": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "w2",
+        "role": "worker",
+        "ownHands": false,
+        "tier": "critical",
+        "roles": [
+          "worker"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "modelName": "claude-opus-5-5",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "w3",
+        "role": "worker",
+        "ownHands": false,
+        "tier": "complex",
+        "roles": [
+          "worker"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": "medium",
+        "modelName": "claude-sonnet-5-5",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "fe1",
+        "role": "frontend",
+        "ownHands": false,
+        "tier": "standard",
+        "roles": [
+          "frontend"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-opus-5-5",
+        "effort": "xhigh",
+        "modelName": "claude-opus-5-5",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "ar1",
+        "role": "architect",
+        "ownHands": false,
+        "tier": "critical",
+        "roles": [
+          "architect",
+          "advisor",
+          "reviewer"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-fable-5-2",
+        "effort": "high",
+        "modelName": "claude-fable-5-2",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "r1",
+        "role": "reviewer",
+        "ownHands": false,
+        "tier": "complex",
+        "roles": [
+          "reviewer"
+        ],
+        "backupOf": null,
+        "harness": "codex",
+        "model": "gpt-6.2-astra",
+        "effort": "xhigh",
+        "modelName": "gpt-6.2-astra",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "rs1",
+        "role": "researcher",
+        "ownHands": false,
+        "tier": "standard",
+        "roles": [
+          "researcher",
+          "reviewer",
+          "tester"
+        ],
+        "backupOf": null,
+        "harness": "codex",
+        "model": "gpt-6.2-astra",
+        "effort": "xhigh",
+        "modelName": "gpt-6.2-astra",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      },
+      {
+        "name": "d1",
+        "role": "designer",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "designer"
+        ],
+        "backupOf": null,
+        "harness": "codex",
+        "model": null,
+        "effort": null,
+        "modelName": null,
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      }
+    ],
+    "tasks": [],
+    "unreadForYou": 0,
+    "change": 10
+  }
+}

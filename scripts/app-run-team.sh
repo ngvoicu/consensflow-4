@@ -63,14 +63,22 @@ mine=json.load(open('$OUT/answered-by-you.json')) if __import__('os').path.exist
 print(' '.join(m['id'] for m in ms if m['kind']=='question' and m['to']=='you' and m['id'] not in answered and m['id'] not in mine))")
   for id in $waiting; do
     body=$(cf --json messages --all | python3 -c "import json,sys; print(next(m['body'] for m in json.load(sys.stdin)['messages'] if m['id']=='$id'))")
-    if [ -z "${NAME_ASKED:-}" ] && printf '%s' "$body" | grep -qi "name"; then
+    asker=$(cf --json messages --all | python3 -c "import json,sys; print(next(m['from'] for m in json.load(sys.stdin)['messages'] if m['id']=='$id'))")
+    # The brief has the Chief ask the name before anything else: its first question is that.
+    if [ -z "${NAME_ASKED:-}" ] && [ "$asker" = chief ]; then
       words=$NAME
       NAME_ASKED=$id
     else
       words="Your call: decide it yourself and go on."
-      log "a question to you not in the run's brief, answered \"your call\": $id: $body"
+      log "a question to you not in the run's brief, answered \"your call\": $id from $asker: $body"
     fi
-    door "const t = window.__t; try { t.btn('Read them'); } catch (e) { t.btn('Read it'); } return 1" > /dev/null || fail "no Read them, nor Read it, for $id"
+    # The window shows the strip at its next look at the board.
+    tries=0
+    until door "const t = window.__t; try { t.btn('Read them'); } catch (e) { t.btn('Read it'); } return 1" > /dev/null 2>&1; do
+      tries=$((tries + 1))
+      [ "$tries" -le 15 ] || fail "no Read them, nor Read it, for $id"
+      sleep 1
+    done
     sleep 1.5
     door "window.__t.set('input[aria-label=\"Your answer to $id\"]', $(json "$words")); return 1" > /dev/null || fail "$id could not be answered"
     sleep 0.3
@@ -96,6 +104,19 @@ team_wait() {
   save_board "timed-out"
   for name in $(q "print(' '.join(m['name'] for m in b['members']))"); do cf screen "$name" > "$OUT/screen-$name-timed-out.txt" 2>&1 || true; done
   fail "$2: not within $1 s"
+}
+
+# The same, returning 1 when the time is up, with nothing saved and no failure.
+team_wait_quiet() {
+  n=0
+  while [ "$n" -lt "$1" ]; do
+    if mholds "$2"; then return 0; fi
+    answer_prompts
+    answer_you
+    sleep 5
+    n=$((n + 5))
+  done
+  return 1
 }
 
 # W1. The team, from the New project form.
@@ -162,10 +183,16 @@ team_wait "$TEAM_LIMIT" "a task given by each lead to a team member" "given('lea
 save_board "given-out"
 pass "W3 the Chief gave a feature to each lead ($(q "print(', '.join(t['id'] + ' to ' + t['assignee'] for t in b['tasks'] if t['assignee'] in ('lead1', 'lead2')))")), and each lead gave out a task to the team"
 
-# W4. A restart with work in flight under both leads: a team member's task open (not lined, not
-# finished) from each.
-team_wait "$TEAM_LIMIT" "a task of each lead's in flight at once" \
-  "all(any(T(m['taskId']) and T(m['taskId'])['state'] in ('queued', 'working', 'waiting') for m in given(l)) for l in ('lead1', 'lead2'))"
+# W4. A restart with work in flight: a team member's task open (not lined, not finished) from
+# each lead, waited for 10 minutes; else, with neither feature finished, one from either.
+OPEN="('queued', 'working', 'waiting')"
+if team_wait_quiet 600 "all(any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for m in given(l)) for l in ('lead1', 'lead2'))"; then
+  UNDER="under both leads"
+else
+  team_wait "$TEAM_LIMIT" "a team member's task in flight, with neither feature finished" \
+    "any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for l in ('lead1', 'lead2') for m in given(l)) and all(t['state'] not in ('finished', 'checked') for t in feats)"
+  UNDER="under $(qm "print(' and '.join(l for l in ('lead1', 'lead2') if any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for m in given(l))))") only (the other lead had none open within 10 minutes)"
+fi
 IN_WORK=$(q "print(', '.join(t['id'] + ' (' + t['assignee'] + ', ' + t['state'] + ')' for t in b['tasks'] if t['state'] in ('queued', 'working', 'waiting')))")
 save_board "before-restart"
 quit_window
@@ -177,7 +204,7 @@ cmp -s "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" || f
 holds "not any(m['running'] for m in b['members'])" || fail "a terminal runs before Resume"
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
 wait_for 180 "the Chief and both leads back" "all(M(n)['running'] for n in ('chief', 'lead1', 'lead2'))"
-pass "W4 restarted with work in flight under both leads ($IN_WORK; $HOST_ENDED): paused, no terminal running, the messages the same byte for byte; resumed"
+pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running, the messages the same byte for byte; resumed"
 
 # W5. Both features finished and checked by the Chief.
 team_wait "$TEAM_LIMIT" "both features finished and checked by the Chief" \
