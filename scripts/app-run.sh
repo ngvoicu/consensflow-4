@@ -497,7 +497,14 @@ if [ -n "${OWN_MODEL:-}" ]; then
   door "return window.__t.type('lead1', 'Reply with only the word OK.')" > /dev/null
   sleep 1
   door "return window.__t.type('lead1', '\r')" > /dev/null
-  wait_for 60 "lead1 to take the turn" "(M('lead1')['status'] or {}).get('state') in ('working', 'done')"
+  # A new turn, seen to begin: the record names the model only from that turn on.
+  n=0
+  until holds "(M('lead1')['status'] or {}).get('state')=='working'"; do
+    n=$((n + 1))
+    if [ "$n" = 15 ]; then door "return window.__t.type('lead1', '\r')" > /dev/null; log "own /model: Enter pressed again, no turn had begun"; fi
+    [ "$n" -lt 60 ] || fail "no turn began on lead1's own model (lead1-screen-own-model.txt)"
+    sleep 1
+  done
   wait_for 180 "lead1's turn on its own model to end" "ready('lead1')"
   cf screen lead1 > "$OUT/lead1-screen-own-model.txt" 2>&1 || true
   BEFORE_OWN=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
