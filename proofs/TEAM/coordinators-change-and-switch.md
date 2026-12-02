@@ -173,7 +173,8 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
 **agy, attempts 2 and 3** (the owner's yes for each):
 - **Attempt 2** ([record](runs/app-agy-attempt-2/)) stopped at step 3 on a sign-in that was not there: agy shows a sign-in line for a moment as it starts. The runner now waits 20 s before taking a sign-in as real.
 - **Attempt 3** ([record](runs/app-agy-attempt-3/)): 11 of 12, on `gemini-4-hydrogen-high` picked from agy's list. All five, both reopens, and lead1 back in its own conversation after the reopen ("You chose hi for hello.txt, and sent back the defect…"). No harness question; agy's settings files kept their times.
-- **Step 12, the Switch, stopped on the runner:** it looked for another effort of the same model, and agy's models carry their effort in their names. The runner now switches to another model of the list where the model lists no other effort. Not run again.
+- **Step 12, the Switch, stopped on the runner:** it looked for another effort of the same model, and agy's models carry their effort in their names. The runner now switches to another model of the list where the model lists no other effort.
+- **Attempt 4** ([record](runs/app-agy-attempt-4/)) stopped at step 4, before the Switch: after the reopen, lead1 reported "blocked" with no words, and the runner looked for its strip in For you only once, a second later. It saved no screen. The runner now waits up to 20 s for the strip or for the state to pass, and saves the screen either way. A Switch on agy is still unshown.
 
 ## The remaining roles (phase 4)
 

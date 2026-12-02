@@ -232,9 +232,23 @@ answer_prompts() {
     msg=$(q "print((M('$name')['status'] or {}).get('msg') or '')")
     kind=$(q "print((M('$name')['status'] or {}).get('kind') or '')")
     case "$msg" in *[Tt]rust*) fail "$name asks to trust a folder ($msg): not answered, it would be saved" ;; esac
-    sleep 1
-    strips=$(door "return window.__t.text('.foryou .strip[data-kind=terminal] .strip-title')")
-    case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) ;; *) fail "$name waits in its terminal ($msg), and For you has no strip for it: $strips" ;; esac
+    # The window shows the strip at its next look at the board; a harness may also report
+    # blocked for a moment as it starts (agy does, after a reopen) and go on by itself.
+    shown=""; n=0
+    while [ "$n" -lt 20 ]; do
+      strips=$(door "return window.__t.text('.foryou .strip[data-kind=terminal] .strip-title')")
+      case "$strips" in *"@$name waits for you in its terminal"*|*"Chief of Staff waits"*) shown=yes; break ;; esac
+      q "sys.exit(0 if (M('$name')['status'] or {}).get('state')=='blocked' else 1)" 2> /dev/null || break
+      n=$((n + 1)); sleep 1
+    done
+    if [ -z "$shown" ]; then
+      cf screen "$name" > "$OUT/blocked-$name.txt" 2>&1 || true
+      if q "sys.exit(0 if (M('$name')['status'] or {}).get('state')=='blocked' else 1)" 2> /dev/null; then
+        fail "$name waits in its terminal ($msg), and For you has no strip for it after 20 s: $strips (blocked-$name.txt)"
+      fi
+      log "$name reported blocked for a moment ($msg) and went on by itself (blocked-$name.txt)"
+      continue
+    fi
     PROMPTS=$((PROMPTS + 1))
     cf screen "$name" > "$OUT/prompt-$PROMPTS-$name.txt" 2>&1 || true
     # The same question back, by what its screen shows (the words a harness reports may be the
