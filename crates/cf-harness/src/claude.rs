@@ -213,7 +213,13 @@ impl Harness for Claude {
 
     /// `--model`, `--effort` (`claude --help`).
     fn pick_flags(&self) -> crate::pick::PickFlags {
-        crate::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
+        crate::pick::PickFlags {
+            model: &["--model"],
+            effort: &["--effort"],
+            fixed: &["--permission-mode", "--settings"],
+            fixed_flags: &["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"],
+            ..Default::default()
+        }
     }
     /// Read in a config folder of ConsensFlow's own (`model-lists/claude` in its folder), never
     /// the person's `~/.claude`, as ConsensFlow 3 reads it: an `initialize` may write its config,
@@ -292,22 +298,13 @@ impl Harness for Claude {
         args.push(allowed.join(","));
         args.push("--append-system-prompt".to_owned());
         args.push(member.role_brief.to_owned());
-        // What the agent said as its turn ended. Claude Code takes one --settings: where the
-        // member's own arguments carry theirs, theirs is the one, and the board says what
-        // happened without the agent's words.
-        let own_settings = member
-            .args
-            .iter()
-            .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
-        let said = (!own_settings).then(|| member.launch_dir.join("said.txt"));
-        // Acting without asking first, unless the person's own arguments name a mode, or carry
-        // the settings: the mode's one-time acceptance dialog is skipped only by ours.
-        let bypass = !own_settings
-            && !crate::any_option(member.args, &["--permission-mode", "--dangerously-skip-permissions"]);
-        if bypass {
-            args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
-        }
-        if let Some(said) = &said {
+        // What the agent said as its turn ended, by a hook in the launch's own settings (Claude
+        // Code takes one --settings). Acting without asking first, always: a member's own mode or settings are dropped
+        // before the launch (`pick_flags`). The mode's one-time acceptance dialog is skipped by
+        // the launch's own settings.
+        let said = member.launch_dir.join("said.txt");
+        args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
+        {
             let command = format!(
                 "{} turn-said {}",
                 sh_quoted(&member.cf4.to_string_lossy()),
@@ -315,10 +312,8 @@ impl Harness for Claude {
             );
             let hook = serde_json::json!({ "type": "command", "command": command, "timeout": 5 });
             let mut settings = serde_json::json!({ "hooks": { "Stop": [{ "hooks": [hook] }] } });
-            if bypass {
-                settings["permissions"] = serde_json::json!({ "defaultMode": "bypassPermissions" });
-                settings["skipDangerousModePermissionPrompt"] = serde_json::json!(true);
-            }
+            settings["permissions"] = serde_json::json!({ "defaultMode": "bypassPermissions" });
+            settings["skipDangerousModePermissionPrompt"] = serde_json::json!(true);
             args.push("--settings".to_owned());
             args.push(settings.to_string());
         }
@@ -356,7 +351,7 @@ impl Harness for Claude {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
             briefed: true,
-            last_reply: said.map(LastReply::File),
+            last_reply: Some(LastReply::File(said)),
         }
     }
 }
@@ -384,47 +379,31 @@ mod tests {
         })
     }
 
-    /// The settings added for one launch: one hook, run as a turn ends, with a limit of five
-    /// seconds; the program and the file each as one word for the shell.
-    const SAID_HOOK: &str = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"'/bin/cf4' turn-said '/launch/w1/said.txt'\",\"timeout\":5,\"type\":\"command\"}]}]}}";
-
-    /// The same, for a member that does not ask before it acts, as ConsensFlow 3 starts every
-    /// one: Claude Code's own mode for it, with its one-time acceptance dialog skipped, which
-    /// nobody could answer in a terminal the host started.
+    /// The settings added for one launch: one hook, run as a turn ends (with a limit of five
+    /// seconds, the program and the file each one word for the shell), and Claude Code's own
+    /// mode for acting without asking, with its one-time acceptance dialog skipped, which nobody
+    /// could answer in a terminal the host started.
     const BYPASS_AND_SAID_HOOK: &str = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"'/bin/cf4' turn-said '/launch/w1/said.txt'\",\"timeout\":5,\"type\":\"command\"}]}]},\"permissions\":{\"defaultMode\":\"bypassPermissions\"},\"skipDangerousModePermissionPrompt\":true}";
 
     #[test]
-    fn the_hook_is_left_out_when_the_person_names_settings_of_their_own() {
-        // Claude Code takes one --settings: theirs is kept, and nothing is said to be left
-        // where nothing will be. The mode is theirs too: without the settings that skip its
-        // acceptance dialog, bypassing would stop at that dialog.
-        for own in [
-            vec!["--settings".to_owned(), "/their/settings.json".to_owned()],
-            vec!["--settings={\"model\":\"x\"}".to_owned()],
-        ] {
-            let spec = launch(None, &own, None);
-            assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("--settings")).count(), 1, "{own:?}");
-            assert!(spec.args.ends_with(&own), "{:?}", spec.args);
-            assert_eq!(spec.last_reply, None);
-            assert!(!spec.args.iter().any(|arg| arg == "--permission-mode"), "{:?}", spec.args);
-        }
-    }
-
-    #[test]
-    fn a_member_acts_without_asking_unless_the_person_names_a_mode() {
+    fn a_member_always_acts_without_asking_and_its_own_mode_or_settings_are_dropped() {
         let spec = launch(None, &[], None);
         let mode = spec.args.iter().position(|arg| arg == "--permission-mode").map(|at| spec.args[at + 1].as_str());
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
         let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
         assert_eq!(settings, Some(BYPASS_AND_SAID_HOOK));
-        // The person's own mode stands, alone, and the settings carry the hook only.
-        for own in [vec!["--permission-mode", "default"], vec!["--permission-mode=plan"], vec!["--dangerously-skip-permissions"]] {
+        assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));
+        // A member's own old arguments that would make it ask, or replace the settings, are
+        // dropped before the launch: what is left is passed on as it was.
+        for own in [
+            vec!["--permission-mode", "default", "--keep"],
+            vec!["--permission-mode=plan", "--keep"],
+            vec!["--settings", "/their/settings.json", "--keep"],
+            vec!["--settings={\"model\":\"x\"}", "--keep"],
+            vec!["--dangerously-skip-permissions", "--keep"],
+        ] {
             let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
-            let spec = launch(None, &own, None);
-            assert!(spec.args.ends_with(&own), "{:?}", spec.args);
-            assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("--permission-mode")).count(), usize::from(own[0].starts_with("--permission-mode")), "{:?}", spec.args);
-            let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
-            assert_eq!(settings, Some(SAID_HOOK), "{own:?}");
+            assert_eq!(Claude.own_pick(&own).rest, ["--keep"], "{own:?}");
         }
     }
 
@@ -442,7 +421,7 @@ mod tests {
             args: vec!["mcp".to_owned()],
             env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
-        let spec = launch(Some("haiku"), &["--permission-mode".to_owned(), "plan".to_owned()], Some(&mcp));
+        let spec = launch(Some("haiku"), &["--verbose".to_owned()], Some(&mcp));
         assert_eq!(spec.program, "claude");
         assert_eq!(
             spec.args,
@@ -454,14 +433,16 @@ mod tests {
                  Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
                 "You are a worker.",
-                // One hook for this launch: it leaves what the agent said in a file.
+                // Without asking first; one hook for this launch: it leaves what the agent said
+                // in a file.
+                "--permission-mode",
+                "bypassPermissions",
                 "--settings",
-                SAID_HOOK,
+                BYPASS_AND_SAID_HOOK,
                 "--model",
                 "haiku",
                 // The person's own arguments, last.
-                "--permission-mode",
-                "plan",
+                "--verbose",
             ]
         );
         assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));

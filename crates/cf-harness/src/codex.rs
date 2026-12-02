@@ -355,6 +355,9 @@ impl Harness for Codex {
             setting: &["-c", "--config"],
             model_setting: Some("model"),
             effort_setting: Some("model_reasoning_effort"),
+            fixed: &["-a", "--ask-for-approval", "-s", "--sandbox"],
+            fixed_flags: &["--full-auto", "--dangerously-bypass-approvals-and-sandbox"],
+            fixed_settings: &["approval_policy", "sandbox_mode"],
             ..Default::default()
         }
     }
@@ -393,17 +396,9 @@ impl Harness for Codex {
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
-        const ASKING: &[&str] = &[
-            "-a",
-            "--ask-for-approval",
-            "-s",
-            "--sandbox",
-            "--full-auto",
-            "--dangerously-bypass-approvals-and-sandbox",
-        ];
-        if !crate::any_option(member.args, ASKING) {
-            args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
-        }
+        // Without asking first and with no sandbox, always: a member's own approval or sandbox
+        // choice is dropped before the launch (`pick_flags`).
+        args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
         args.extend(["-c".to_owned(), "check_for_update_on_startup=false".to_owned()]);
         let mut set = |key: String, value: String| {
             args.push("-c".to_owned());
@@ -568,12 +563,12 @@ mod tests {
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
-        // The person's own word on approvals or the sandbox stands, and none is added.
-        for own in [&["-a", "never"][..], &["--ask-for-approval=on-request"], &["-s", "workspace-write"], &["--sandbox", "read-only"], &["--full-auto"], &[bypass]] {
-            let own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
-            let spec = launch(None, &own, None);
-            assert_eq!(spec.args.iter().filter(|arg| *arg == bypass).count(), usize::from(own[0] == bypass), "{own:?}: {:?}", spec.args);
-            assert!(spec.args.ends_with(&own));
+        // A member's own word on approvals or the sandbox is dropped before the launch: it
+        // never asks, and runs outside Codex's sandbox.
+        for own in [&["-a", "never"][..], &["--ask-for-approval=on-request"], &["-s", "workspace-write"], &["--sandbox", "read-only"], &["--full-auto"], &[bypass], &["-c", "approval_policy=\"on-request\""], &["-c", "sandbox_mode=\"read-only\""]] {
+            let mut own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
+            own.push("--verbose".to_owned());
+            assert_eq!(Codex.own_pick(&own).rest, ["--verbose"], "{own:?}");
         }
     }
 

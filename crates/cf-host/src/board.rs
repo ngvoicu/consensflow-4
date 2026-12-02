@@ -348,7 +348,9 @@ type CheckedRuns = (Option<String>, Option<String>, Option<String>);
 /// names it, its effort, and the rest of the member's own arguments. Where those arguments
 /// name the model or the effort (given before models were picked from lists), theirs is what
 /// the harness runs on, as they come last: they are read out ([`Harness::own_pick`]), shown
-/// as the member's model and effort, and passed once.
+/// as the member's model and effort, and passed once. Those that would make the harness ask
+/// before it acts, or undo the folder's trust, are dropped: every team member acts without
+/// asking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RunsOn {
     model: Option<String>,
