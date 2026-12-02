@@ -387,6 +387,10 @@ impl Harness for Codex {
         record::entries(text)
     }
 
+    fn record_last_used(&self, text: &str) -> Option<crate::record::LastUsed> {
+        record::last_used(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
         const ASKING: &[&str] = &[

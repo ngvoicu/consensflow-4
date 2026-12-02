@@ -17,12 +17,15 @@
 //! that are no words of the person's for the model, as ConsensFlow 3 tells them: those Codex
 //! writes of its own (the thread's environment, the project's `AGENTS.md`, a subagent's
 //! notification), and its records of a shell command the person ran or of a turn they cut.
+//!
+//! What the thread last ran on is its newest turn's context or switch applied
+//! ([`last_used`]).
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, RecordAt, RecordPlace, Who, DEPTH};
+use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH};
 
 /// Where Codex keeps the rollout of the thread `name`: the file named
 /// `rollout-<time>-<name>.jsonl` in a folder of a day (`YYYY/MM/DD`) under the `sessions`
@@ -215,6 +218,35 @@ fn content_text(content: Option<&Value>) -> String {
     }
 }
 
+/// What a rollout says its thread last ran on, as ConsensFlow 3 reads it
+/// (`codex/last_used.rs`): the newest of its `turn_context` lines (`payload.model`,
+/// `payload.effort`, written as each turn begins) and its `thread_settings_applied` events
+/// (`thread_settings.model`, `.reasoning_effort`, written when a switch is applied, before any
+/// turn of it). One that names no model is passed over. Codex is never said to have moved by
+/// itself: no move of its own was ever recorded.
+pub(super) fn last_used(text: &str) -> Option<LastUsed> {
+    lines(text).filter_map(|line| settings_of(&line)).last()
+}
+
+/// The model and effort a turn's context or an applied switch names.
+fn settings_of(line: &Value) -> Option<LastUsed> {
+    let payload = field(Some(line), "payload");
+    let (model, effort) = match text_of(Some(line), "type") {
+        Some("turn_context") => (text_of(payload, "model"), text_of(payload, "effort")),
+        Some("event_msg") if text_of(payload, "type") == Some("thread_settings_applied") => {
+            let settings = field(payload, "thread_settings");
+            (text_of(settings, "model"), text_of(settings, "reasoning_effort"))
+        }
+        _ => return None,
+    };
+    Some(LastUsed {
+        model: model.filter(|model| !model.is_empty())?.to_owned(),
+        effort: effort.map(str::to_owned),
+        at_ms: text_of(Some(line), "timestamp").and_then(iso_ms),
+        by_harness: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -335,6 +367,80 @@ mod tests {
             said(&entries(&text(&lines))),
             [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]
         );
+    }
+
+    /// A turn's context, as Codex 0.165.0 writes it as the turn begins.
+    fn turn(model: &str, effort: &str, at: &str) -> Value {
+        json!({"timestamp": at, "type": "turn_context", "payload": {"model": model, "effort": effort, "cwd": "/w"}})
+    }
+
+    /// A switch, as Codex writes it once applied, before any turn of it.
+    fn applied(model: &str, effort: &str, at: &str) -> Value {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"model": model, "reasoning_effort": effort}}})
+    }
+
+    fn answered(words: &str) -> Value {
+        json!({"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": words}]}})
+    }
+
+    fn ran_on(model: &str, effort: Option<&str>, at_ms: Option<u64>) -> Option<LastUsed> {
+        Some(LastUsed { model: model.to_owned(), effort: effort.map(str::to_owned), at_ms, by_harness: false })
+    }
+
+    #[test]
+    fn a_recorded_rollout_last_ran_on_its_newest_settings_and_one_with_none_says_nothing() {
+        // A turn's context and the settings applied with it, at the same instant, neither with
+        // an effort: none was picked (T-1939's recording, Codex on a stand-in provider).
+        let cut = include_str!("../../tests/fixtures/records/codex-cut.jsonl");
+        assert_eq!(last_used(cut), ran_on("gpt-5.1", None, Some(1_795_302_863_328)));
+        // The rollout read for its words has no turn's context left in it.
+        assert_eq!(last_used(FIXTURE), None);
+    }
+
+    #[test]
+    fn the_last_turns_context_says_the_model_and_the_effort() {
+        let lines = [
+            turn("gpt-6-luna", "high", "2026-11-02T08:00:00.000Z"),
+            answered("Hi"),
+            turn("gpt-6-luna", "low", "2026-11-02T08:00:01.000Z"),
+            answered("Done"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("gpt-6-luna", Some("low"), Some(1_793_606_401_000)));
+    }
+
+    #[test]
+    fn a_switch_applied_before_any_turn_of_it_is_the_model_used_last() {
+        let lines = [
+            turn("gpt-6-luna", "low", "2026-11-02T08:00:00.000Z"),
+            answered("Hi"),
+            applied("gpt-6.1-sol", "medium", "2026-11-02T08:00:02.000Z"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("gpt-6.1-sol", Some("medium"), Some(1_793_606_402_000)));
+        // And the next turn's context, once it begins, says the same.
+        let lines = [&lines[..], &[turn("gpt-6.1-sol", "medium", "2026-11-02T08:00:03.000Z"), answered("Done")]].concat();
+        assert_eq!(last_used(&text(&lines)), ran_on("gpt-6.1-sol", Some("medium"), Some(1_793_606_403_000)));
+    }
+
+    #[test]
+    fn settings_that_name_no_model_are_passed_over_for_the_ones_before() {
+        let mut nameless = turn("", "high", "2026-11-02T08:00:01.000Z");
+        let lines = [turn("gpt-6-luna", "low", "2026-11-02T08:00:00.000Z"), nameless.clone()];
+        assert_eq!(last_used(&text(&lines)), ran_on("gpt-6-luna", Some("low"), Some(1_793_606_400_000)));
+        nameless["payload"]["model"] = json!(null);
+        let lines = [applied("gpt-6-luna", "low", "2026-11-02T08:00:00.000Z"), nameless];
+        assert_eq!(last_used(&text(&lines)), ran_on("gpt-6-luna", Some("low"), Some(1_793_606_400_000)));
+    }
+
+    #[test]
+    fn a_line_cut_at_the_rollouts_front_or_still_being_written_at_its_end_is_left_out() {
+        let lines = text(&[
+            turn("gpt-6-luna", "low", "2026-11-02T08:00:00.000Z"),
+            turn("gpt-6.1-sol", "high", "2026-11-02T08:00:01.000Z"),
+        ]);
+        assert_eq!(last_used(&lines[..lines.len() - 5]), ran_on("gpt-6-luna", Some("low"), Some(1_793_606_400_000)));
+        let second = lines.find('\n').unwrap() + 1;
+        assert_eq!(last_used(&lines[second - 5..]), ran_on("gpt-6.1-sol", Some("high"), Some(1_793_606_401_000)));
+        assert_eq!(last_used(&lines[5..lines.len() - 5]), None);
     }
 
     fn place<'a>(home: &'a Path, codex: Option<&'a Path>) -> RecordPlace<'a> {

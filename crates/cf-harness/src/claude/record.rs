@@ -18,12 +18,15 @@
 //! printed, a bare `/compact`), which are no words of the person's for the model; and in the
 //! agent's place, a message of an API's error alone and its close of a turn it found cut.
 //! A hook's context and an attachment of any other kind are left out too.
+//!
+//! What the conversation last ran on is its last assistant entry's model and effort
+//! ([`last_used`]).
 
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, RecordAt, RecordPlace, Who, DEPTH};
+use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH};
 
 /// Where Claude Code keeps the transcript of the session `name`: the file named `<name>.jsonl`
 /// under the `projects` folder of its config folder.
@@ -232,6 +235,80 @@ fn blocks(content: Option<&Value>) -> &[Value] {
     content.and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
+/// What Claude Code writes where the person's own `/model` set a model: "Set model to `Sonnet
+/// 5.5` for this session only", or with no "for this session only" where it became the default.
+/// One the person cancelled says "Kept model as `Haiku 5.5`" (2.1.316, ConsensFlow 3's
+/// `MODEL_SET`).
+const MODEL_SET: &str = "<local-command-stdout>Set model to";
+
+/// What a transcript says its conversation last ran on, as ConsensFlow 3 reads it
+/// (`claude/last_used.rs`): its last assistant entry of the main conversation, `message.model`
+/// (the id an alias resolved to) and the entry's own `effort`. Passed over: a sidechain's
+/// entry, and one Claude Code wrote itself (a `<synthetic>` model, an API error). A `/model`
+/// shows nowhere until the next assistant entry: what the command writes names no model's id.
+///
+/// The model Claude Code moved to by itself is its `fallback` block's, the one block of an
+/// assistant entry, `{type, from: {model}, to: {model}}`: it is the harness's through the
+/// entries that go on on it, until the person's own `/model` sets one or another model runs.
+pub(super) fn last_used(text: &str) -> Option<LastUsed> {
+    let mut last: Option<LastUsed> = None;
+    // The person's `/model` set a model since the last entry.
+    let mut set = false;
+    for line in lines(text) {
+        if sets_a_model(&line) {
+            set = true;
+            continue;
+        }
+        let Some(model) = model_of(&line) else {
+            continue;
+        };
+        let fell_back = fallback_to(&line) == Some(model);
+        let went_on = !set && last.as_ref().is_some_and(|last| last.by_harness && last.model == model);
+        last = Some(LastUsed {
+            model: model.to_owned(),
+            effort: text_of(Some(&line), "effort").map(str::to_owned),
+            at_ms: text_of(Some(&line), "timestamp").and_then(iso_ms),
+            by_harness: fell_back || went_on,
+        });
+        set = false;
+    }
+    last
+}
+
+/// Whether a line is Claude Code's record that the person's `/model` set a model: a user's
+/// line, or a command's own `system` line, whose words say so. ConsensFlow 3 took the words
+/// anywhere in a line; a tool's result or the agent's answer that quotes them is none.
+fn sets_a_model(line: &Value) -> bool {
+    if line.get("isSidechain") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    let words = match text_of(Some(line), "type") {
+        Some("user") => claude_text(field(field(Some(line), "message"), "content")),
+        Some("system") => claude_text(line.get("content")),
+        _ => return false,
+    };
+    words.contains(MODEL_SET)
+}
+
+/// The model an assistant entry of the main conversation ran on, where Claude Code ran it on
+/// one: none for a sidechain's, a `<synthetic>` one, or an API error's.
+fn model_of(line: &Value) -> Option<&str> {
+    let says = |name: &str| line.get(name) == Some(&Value::Bool(true));
+    if text_of(Some(line), "type") != Some("assistant") || says("isSidechain") || says("isApiErrorMessage") {
+        return None;
+    }
+    text_of(field(Some(line), "message"), "model").filter(|model| !model.is_empty() && *model != "<synthetic>")
+}
+
+/// The model an entry's `fallback` block says Claude Code moved to.
+fn fallback_to(line: &Value) -> Option<&str> {
+    let content = field(field(Some(line), "message"), "content");
+    let fallback = blocks(content)
+        .iter()
+        .find(|block| text_of(Some(block), "type") == Some("fallback"))?;
+    text_of(field(Some(fallback), "to"), "model")
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -374,6 +451,196 @@ mod tests {
             json!({"type": "assistant", "uuid": "e2", "message": {"id": "m9", "content": [{"type": "text", "text": "Done after all."}]}}),
         ];
         assert_eq!(said(&entries(&text(&lines))), [(Who::Agent, "API Error\nDone after all.", None)]);
+    }
+
+    /// An assistant's entry of the main conversation on `model`, at `effort`, shaped as
+    /// Claude Code 2.1.312 writes one (ConsensFlow 3's `last_used` tests).
+    fn on(model: &str, effort: Option<&str>) -> Value {
+        json!({"type": "assistant", "isSidechain": false, "effort": effort, "requestedModel": model, "message": {"model": model, "role": "assistant", "content": [{"type": "text", "text": "Done"}]}})
+    }
+
+    /// Claude Code's own move: one `fallback` block, from a model to the one the entry names.
+    fn fell_back(from: &str, to: &str) -> Value {
+        json!({"type": "assistant", "isSidechain": false, "message": {"model": to, "content": [{"type": "fallback", "from": {"model": from}, "to": {"model": to}}]}})
+    }
+
+    fn typed(words: &str) -> Value {
+        json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": words}})
+    }
+
+    /// A command's echo or output as Claude Code 2.1.316 writes those of a `/model` cancelled.
+    fn local_command(content: &str) -> Value {
+        json!({"type": "system", "subtype": "local_command", "isSidechain": false, "content": content})
+    }
+
+    fn ran_on(model: &str, effort: Option<&str>, by_harness: bool) -> Option<LastUsed> {
+        Some(LastUsed { model: model.to_owned(), effort: effort.map(str::to_owned), at_ms: None, by_harness })
+    }
+
+    #[test]
+    fn a_live_chiefs_transcript_last_ran_on_its_last_assistant_entrys_model_and_effort() {
+        let read = last_used(FIXTURE);
+        assert_eq!(
+            read,
+            Some(LastUsed {
+                model: "claude-sonnet-5-5".to_owned(),
+                effort: Some("medium".to_owned()),
+                at_ms: Some(1_793_606_767_567),
+                by_harness: false,
+            })
+        );
+        // Cut in that entry, the record's front is lost with it: no entry is left to say.
+        let last = FIXTURE.find("\"text\":\"DONE.\"").unwrap();
+        assert_eq!(last_used(&FIXTURE[last..]), None);
+        assert_eq!(last_used(&text(&[typed("Hi")])), None);
+    }
+
+    #[test]
+    fn the_last_assistant_entry_says_the_model_and_the_effort_a_flagless_resume_would_lose() {
+        let lines = [typed("Hi"), on("claude-haiku-5-5", Some("low")), typed("More"), on("claude-haiku-5-5", Some("low"))];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-haiku-5-5", Some("low"), false));
+    }
+
+    #[test]
+    fn a_switch_shows_only_at_the_next_assistant_entry() {
+        // `/model`, and nothing answered yet: what the command wrote names no model.
+        let switched = [
+            typed("Hi"),
+            on("claude-opus-5-5", Some("high")),
+            typed("<command-name>/model</command-name>"),
+            typed("<local-command-stdout>Set model to Sonnet 5.5</local-command-stdout>"),
+        ];
+        assert_eq!(last_used(&text(&switched)), ran_on("claude-opus-5-5", Some("high"), false));
+        let answered = [&switched[..], &[typed("Go on"), on("claude-sonnet-5-5", Some("medium"))]].concat();
+        assert_eq!(last_used(&text(&answered)), ran_on("claude-sonnet-5-5", Some("medium"), false));
+    }
+
+    #[test]
+    fn a_sidechain_a_synthetic_entry_and_an_api_error_are_passed_over_for_the_entry_before() {
+        let mut sidechain = on("claude-haiku-5-5", Some("low"));
+        sidechain["isSidechain"] = json!(true);
+        // What Claude Code writes itself to close a turn that was cut: no model ran it.
+        let synthetic = on("<synthetic>", None);
+        let mut refused = on("claude-gone-9-9", None);
+        refused["isApiErrorMessage"] = json!(true);
+        let blank = on("", Some("low"));
+        let lines = [typed("Hi"), on("claude-opus-5-5", Some("high")), sidechain, synthetic, refused, blank];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-opus-5-5", Some("high"), false));
+    }
+
+    #[test]
+    fn a_fallback_claude_code_made_by_itself_is_the_harnesss_and_one_the_person_made_after_is_theirs() {
+        let lines = [
+            typed("Hi"),
+            on("claude-opus-5-5", Some("high")),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            on("claude-sonnet-5-5", Some("high")),
+            on("claude-sonnet-5-5", Some("high")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("high"), true));
+        // The fallback's own entry is the harness's too.
+        assert_eq!(last_used(&text(&lines[..3])), ran_on("claude-sonnet-5-5", None, true));
+        // The person's `/model` back to Sonnet after it, with an Opus turn between: theirs.
+        let chosen = [
+            &lines[..],
+            &[on("claude-opus-5-5", Some("high")), typed("<command-name>/model</command-name>"), on("claude-sonnet-5-5", Some("low"))],
+        ]
+        .concat();
+        assert_eq!(last_used(&text(&chosen)), ran_on("claude-sonnet-5-5", Some("low"), false));
+    }
+
+    #[test]
+    fn a_model_that_drifted_with_no_word_of_claude_codes_is_taken_as_the_record_says() {
+        // An alias repointed under a running session: told, never held.
+        let lines = [typed("Hi"), on("claude-opus-5", Some("high")), on("claude-opus-5-5", Some("high"))];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-opus-5-5", Some("high"), false));
+    }
+
+    #[test]
+    fn the_persons_own_set_model_ends_a_move_claude_code_made_before_it() {
+        // As 2.1.316 writes a `/model` confirmed: a user's line, before the next turn.
+        let lines = [
+            typed("Hi"),
+            on("claude-opus-5-5", None),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            typed("<command-name>/model</command-name>"),
+            typed("<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>"),
+            typed("More"),
+            on("claude-sonnet-5-5", Some("low")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), false));
+        // Written as a command's own `system` line, it is the same.
+        let mut system = lines.to_vec();
+        system[4] = local_command("<local-command-stdout>Set model to `Sonnet 5.5`</local-command-stdout>");
+        assert_eq!(last_used(&text(&system)), ran_on("claude-sonnet-5-5", Some("low"), false));
+        // A set before a turn is that turn's: a move after it is Claude Code's again.
+        let lines = [
+            typed("<local-command-stdout>Set model to `Opus 5.5`</local-command-stdout>"),
+            on("claude-opus-5-5", None),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            on("claude-sonnet-5-5", Some("low")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), true));
+    }
+
+    #[test]
+    fn a_cancelled_model_command_is_no_choice_and_the_move_before_it_stays_the_harnesss() {
+        let lines = [
+            typed("Hi"),
+            on("claude-opus-5-5", None),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            local_command("<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args></command-args>"),
+            local_command("<local-command-stdout>Kept model as `Sonnet 5.5`</local-command-stdout>"),
+            typed("More"),
+            on("claude-sonnet-5-5", Some("low")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), true));
+    }
+
+    #[test]
+    fn words_that_quote_a_set_model_in_a_tools_result_or_the_agents_answer_are_no_choice() {
+        // ConsensFlow 3 took the words anywhere in a line; an agent that reads a transcript
+        // quotes them. Only the line Claude Code writes for the command is the person's.
+        let quoted = "<local-command-stdout>Set model to `Sonnet 5.5`</local-command-stdout>";
+        let result = json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": quoted}]}});
+        let mut answer = on("claude-sonnet-5-5", Some("low"));
+        answer["message"]["content"] = json!([{"type": "text", "text": quoted}]);
+        // Nor is a subagent's line, in a conversation of its own.
+        let mut sidechain = typed(quoted);
+        sidechain["isSidechain"] = json!(true);
+        let lines = [
+            typed("Hi"),
+            on("claude-opus-5-5", None),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            result,
+            answer,
+            sidechain,
+            on("claude-sonnet-5-5", Some("low")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), true));
+    }
+
+    /// ConsensFlow 3 stopped where the model was the one the last launch asked for, and called
+    /// it the person's. Not told the launch, the reader says the move: the host, which knows
+    /// what it asked for, compares.
+    #[test]
+    fn a_launch_that_asks_for_the_model_claude_code_moved_to_still_reads_its_move() {
+        let lines = [
+            on("claude-opus-5-5", Some("high")),
+            fell_back("claude-opus-5-5", "claude-sonnet-5-5"),
+            // A reopen with `--model claude-sonnet-5-5`.
+            typed("Go on"),
+            on("claude-sonnet-5-5", Some("low")),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("claude-sonnet-5-5", Some("low"), true));
+    }
+
+    #[test]
+    fn an_entry_says_when_it_was_written() {
+        let mut later = on("claude-opus-5-5", Some("high"));
+        later["timestamp"] = json!("2026-11-02T08:00:01.000Z");
+        let read = last_used(&text(&[on("claude-opus-5-5", Some("high")), later])).unwrap();
+        assert_eq!(read.at_ms, Some(1_793_606_401_000));
     }
 
     fn place<'a>(home: &'a Path, config: Option<&'a Path>) -> RecordPlace<'a> {

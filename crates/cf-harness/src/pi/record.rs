@@ -12,12 +12,14 @@
 //! Each takes its line's time, else its message's. Left out: thinking, tool calls and their
 //! results, the system prompt, a shell command the person ran, a summary of another branch,
 //! and what an extension put in the conversation itself (a `custom_message`).
+//!
+//! What the session last ran on is its last answer's model and thinking ([`last_used`]).
 
 use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, RecordAt, RecordPlace, Who, DEPTH};
+use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH};
 
 /// Where Pi keeps the file of the session `name`: the file named `<time>_<name>.jsonl` under
 /// its sessions folder.
@@ -43,12 +45,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
     let mut omitted: HashSet<String> = HashSet::new();
     for line in lines(text) {
         let message = field(Some(&line), "message").filter(|message| !message.is_null());
-        // The line's own time first, else its message's.
-        let at_ms = [line.get("timestamp"), field(message, "timestamp")]
-            .into_iter()
-            .flatten()
-            .find(|at| !at.is_null())
-            .and_then(millis);
+        let at_ms = written_ms(&line, message);
         match text_of(Some(&line), "type") {
             Some("message") => match text_of(message, "role") {
                 Some("user") => drafts.push(Draft { who: Some(Who::Person), text: pi_text(field(message, "content")), at_ms }),
@@ -80,6 +77,15 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
     crate::record::said(drafts)
 }
 
+/// When a line was written: its own time first, else its message's.
+fn written_ms(line: &Value, message: Option<&Value>) -> Option<u64> {
+    [line.get("timestamp"), field(message, "timestamp")]
+        .into_iter()
+        .flatten()
+        .find(|at| !at.is_null())
+        .and_then(millis)
+}
+
 /// A line's time in milliseconds since the epoch: a timestamp's text, or a number of them.
 fn millis(at: &Value) -> Option<u64> {
     match at {
@@ -99,6 +105,38 @@ fn pi_text(content: Option<&Value>) -> String {
         .filter_map(|block| text_of(Some(block), "text"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What a session file says its session last ran on, as ConsensFlow 3 reads it
+/// (`pi/last_used.rs`): its last assistant message that did not end in an error, `provider`
+/// and `model` (`--model` takes them as `provider/model`; an OpenRouter model's id holds a `/`
+/// of its own) and `thinkingLevel`. Not its `model_change` and `thinking_level_change` lines:
+/// a launch's flags write neither, so after a `--thinking low` launch they say the settings'
+/// level; and a switch in Pi's window resets the thinking, which its next answer says. After a
+/// launch on a model that is gone, Pi's own resume fell back to the settings' default, never to
+/// the last model that answered: an answer that ended in an error is passed over. Pi is never
+/// said to have moved by itself: no move of its own was ever recorded.
+pub(super) fn last_used(text: &str) -> Option<LastUsed> {
+    lines(text).filter_map(|line| answered_on(&line)).last()
+}
+
+/// The model and thinking an answer that did not fail ran on.
+fn answered_on(line: &Value) -> Option<LastUsed> {
+    let message = field(Some(line), "message");
+    if text_of(Some(line), "type") != Some("message")
+        || text_of(message, "role") != Some("assistant")
+        || text_of(message, "stopReason") == Some("error")
+    {
+        return None;
+    }
+    let provider = text_of(message, "provider").filter(|provider| !provider.is_empty())?;
+    let model = text_of(message, "model").filter(|model| !model.is_empty())?;
+    Some(LastUsed {
+        model: format!("{provider}/{model}"),
+        effort: text_of(message, "thinkingLevel").map(str::to_owned),
+        at_ms: written_ms(line, message),
+        by_harness: false,
+    })
 }
 
 #[cfg(test)]
@@ -194,6 +232,105 @@ mod tests {
             json!({"type": "context_edit", "id": "e2", "targetId": "a2", "replacement": {"text": "x"}}),
         ];
         assert_eq!(said(&entries(&text(&lines))), [(Who::Agent, "kept", None)]);
+    }
+
+    /// An answer of the assistant's, as Pi 1.4.0 writes one.
+    fn answer(provider: &str, model: &str, thinking: &str, stop: &str) -> Value {
+        json!({"type": "message", "id": "a", "message": {"role": "assistant", "provider": provider, "model": model, "thinkingLevel": thinking, "stopReason": stop, "content": [{"type": "text", "text": "Done"}]}})
+    }
+
+    fn asked(words: &str) -> Value {
+        json!({"type": "message", "message": {"role": "user", "content": [{"type": "text", "text": words}]}})
+    }
+
+    fn model_change(provider: &str, model: &str) -> Value {
+        json!({"type": "model_change", "provider": provider, "modelId": model})
+    }
+
+    fn thinking_change(level: &str) -> Value {
+        json!({"type": "thinking_level_change", "thinkingLevel": level})
+    }
+
+    fn ran_on(model: &str, thinking: &str) -> Option<LastUsed> {
+        Some(LastUsed { model: model.to_owned(), effort: Some(thinking.to_owned()), at_ms: None, by_harness: false })
+    }
+
+    #[test]
+    fn a_live_chiefs_session_last_ran_on_its_last_answers_provider_model_and_thinking() {
+        assert_eq!(
+            last_used(FIXTURE),
+            Some(LastUsed {
+                model: "openrouter/meta/muse-spark-1.3".to_owned(),
+                effort: Some("medium".to_owned()),
+                at_ms: Some(1_793_608_495_195),
+                by_harness: false,
+            })
+        );
+        // A session whose every answer ended in an error (T-1939's recording, refused) says
+        // nothing, though its model's change names a model.
+        let refused = include_str!("../../tests/fixtures/records/pi-refused.jsonl");
+        assert!(refused.contains("\"stopReason\":\"error\""));
+        assert_eq!(last_used(refused), None);
+    }
+
+    #[test]
+    fn the_thinking_is_the_last_answers_never_the_settings_a_launchs_flags_left_unwritten() {
+        // A `--thinking low` launch: Pi wrote the settings' level, then answered at low.
+        let lines = [model_change("openai", "gpt-6-luna"), thinking_change("high"), asked("Hi"), answer("openai", "gpt-6-luna", "low", "stop")];
+        assert_eq!(last_used(&text(&lines)), ran_on("openai/gpt-6-luna", "low"));
+    }
+
+    #[test]
+    fn a_switch_in_the_window_shows_at_its_next_answer_which_says_the_model_and_the_thinking() {
+        let switched = [
+            asked("Hi"),
+            answer("openai", "gpt-6-luna", "low", "stop"),
+            model_change("openrouter", "anthropic/claude-fable-5"),
+            thinking_change("medium"),
+        ];
+        assert_eq!(last_used(&text(&switched)), ran_on("openai/gpt-6-luna", "low"));
+        // An OpenRouter model's id holds a `/` of its own.
+        let answered = [&switched[..], &[asked("Go on"), answer("openrouter", "anthropic/claude-fable-5", "medium", "toolUse")]].concat();
+        assert_eq!(last_used(&text(&answered)), ran_on("openrouter/anthropic/claude-fable-5", "medium"));
+    }
+
+    #[test]
+    fn an_answer_that_ended_in_an_error_or_names_no_model_is_passed_over_for_the_one_before() {
+        let mut nameless = answer("openai", "", "low", "stop");
+        let lines = [
+            asked("Hi"),
+            answer("openai", "gpt-6-luna", "low", "stop"),
+            asked("Again"),
+            answer("openai", "gpt-gone-9", "low", "error"),
+            nameless.clone(),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("openai/gpt-6-luna", "low"));
+        nameless["message"]["model"] = json!("gpt-6.1-sol");
+        nameless["message"]["provider"] = json!(null);
+        let lines = [answer("openai", "gpt-6-luna", "low", "stop"), nameless];
+        assert_eq!(last_used(&text(&lines)), ran_on("openai/gpt-6-luna", "low"));
+    }
+
+    #[test]
+    fn an_answer_with_no_thinking_level_has_no_effort_and_takes_its_lines_time_else_its_messages() {
+        let mut answered = answer("openai", "gpt-6-luna", "low", "stop");
+        answered["message"].as_object_mut().unwrap().remove("thinkingLevel");
+        answered["message"]["timestamp"] = json!(1_793_608_482_711_u64);
+        let read = last_used(&text(&[answered.clone()])).unwrap();
+        assert_eq!((read.effort, read.at_ms), (None, Some(1_793_608_482_711)));
+        answered["timestamp"] = json!("2026-11-02T08:00:00.000Z");
+        assert_eq!(last_used(&text(&[answered])).unwrap().at_ms, Some(1_793_606_400_000));
+    }
+
+    #[test]
+    fn a_line_cut_at_the_sessions_front_or_still_being_written_at_its_end_is_left_out() {
+        let last = FIXTURE.rfind("{\"type\":\"message\"").unwrap();
+        // Cut in the line before the last answer's: the last answer is read.
+        assert_eq!(last_used(&FIXTURE[last - 3..]).unwrap().at_ms, Some(1_793_608_495_195));
+        // Cut in the last answer's own line: none is left.
+        assert_eq!(last_used(&FIXTURE[last + 3..]), None);
+        // The last answer still being written: the one before is read.
+        assert_eq!(last_used(&FIXTURE[..FIXTURE.len() - 3]).unwrap().at_ms, Some(1_793_608_492_633));
     }
 
     fn place<'a>(home: &'a Path, sessions: Option<&'a Path>) -> RecordPlace<'a> {

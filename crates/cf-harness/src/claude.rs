@@ -248,6 +248,10 @@ impl Harness for Claude {
         record::entries(text)
     }
 
+    fn record_last_used(&self, text: &str) -> Option<crate::record::LastUsed> {
+        record::last_used(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         let mut files = Vec::new();

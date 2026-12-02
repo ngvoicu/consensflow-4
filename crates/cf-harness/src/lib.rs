@@ -239,6 +239,10 @@ pub trait Harness: Send + Sync {
     fn record_entries(&self, _text: &str) -> Vec<record::Entry> {
         Vec::new()
     }
+    /// The model the conversation whose record `text` is last ran on, where the record says it.
+    fn record_last_used(&self, _text: &str) -> Option<record::LastUsed> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -539,15 +543,26 @@ mod tests {
             cwd: Path::new("/made/up/project"),
         };
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        // A recorded conversation of each that names the model it ran on.
+        let ran_on = |id: &str| match id {
+            "claude" => include_str!("../tests/fixtures/records/claude.jsonl"),
+            "codex" => include_str!("../tests/fixtures/records/codex-cut.jsonl"),
+            "pi" => include_str!("../tests/fixtures/records/pi.jsonl"),
+            _ => include_str!("../tests/fixtures/records/muse-billing-spark.jsonl"),
+        };
         for harness in all() {
             let at = harness.record_at(&place, name);
             match harness.id() {
-                "claude" | "codex" | "pi" | "muse" => {
-                    assert!(matches!(at, Ok(record::RecordAt::Under { .. })), "{}: {at:?}", harness.id());
+                id @ ("claude" | "codex" | "pi" | "muse") => {
+                    assert!(matches!(at, Ok(record::RecordAt::Under { .. })), "{id}: {at:?}");
+                    assert!(harness.record_last_used(ran_on(id)).is_some(), "{id}");
                 }
                 id => {
                     assert_eq!(at, Err(format!("{id}'s records are not read yet")));
                     assert_eq!(harness.record_entries("{\"type\":\"user\"}"), []);
+                    for text in ["claude", "codex", "pi", "muse"].map(ran_on) {
+                        assert_eq!(harness.record_last_used(text), None, "{id}");
+                    }
                 }
             }
         }
