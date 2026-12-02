@@ -2,10 +2,12 @@
 
 The owner: "build and launch the Windows desktop app and run the same Pi scenario there, including approval pending across a host restart."
 
-**Where it stands.**
+**Where it stands (2026-12-02, last run).**
 - **Built:** yes.
-- **Opened over ssh:** no. ssh lands in session 0, where WebView2 cannot make the window's view.
-- **The Pi scenario on Windows:** not run yet. It needs the window opened on the desktop. One line pasted there starts a small agent that opens it on request, and the run goes on from the Mac with no other step from you.
+- **Opened over ssh:** no. ssh lands in session 0, where WebView2 cannot make the window's view. It opens on the desktop.
+- **The Pi scenario in the window on the Windows desktop: all 12 steps passed** ([below](#the-pi-scenario-passes-in-the-windows-window-all-12-steps-2026-12-02), [run](runs/app-pi-windows-passed/)). The approval left pending across the host's restart came back, the history came back byte for byte, and each host process ended when asked.
+- **The earlier "the host does not stop" was my test's error, not the product's.** The runner lost every exit code on the way back from Windows. Fixed in `5008caf`, with a test.
+- **Started by itself on Windows, the window does not find its host.** It looks for `cf-host` beside it, not `cf-host.exe`. The test agent names the host's program, so the runs did not meet this. [Below](#started-by-itself-on-windows-the-window-does-not-find-its-host).
 
 ## What was built
 
@@ -97,7 +99,7 @@ The owner said "you do it", so I created one scheduled task on zeewin2 (`cf4-des
 - the feature finished with hello.txt holding hi;
 - a wrong file sent back from the card.
 
-**Step 9 failed in both.** After the window was closed, `cf4 host stop` did not stop the host the window had started.
+**Step 9 failed in both.** _Corrected below: this was the test runner's error, not the host's._ After the window was closed, `cf4 host stop` did not stop the host the window had started.
 - In the first run the board was read right after the stop. In the second, after 30 s of asking each second, it still answered.
 - A host started over ssh (session 0), with no terminals, stopped within 3 s of the same command, asked by its home.
 - So a host started from the desktop window, with Pi terminals running under Microsoft's console host, does not end within 30 s. To be looked into on its own; not looked into further today.
@@ -106,3 +108,56 @@ The owner said "you do it", so I created one scheduled task on zeewin2 (`cf4-des
 - The task was stopped and deleted (`Unregister-ScheduledTask`).
 - The agent was asked to stop, and both runs' folders were removed.
 - No `cf-desktop` or `cf-host` process of ours was left; only the `bin` folder stays.
+
+## The Pi scenario passes in the Windows window: all 12 steps (2026-12-02)
+
+The owner: "fix the Windows test runner … rerun native Windows Pi through restart with an approval pending. Record whether the original host process exited and whether the reopened app recovered the approval and history."
+
+**The runner's error.**
+- `win()` in `scripts/app-run-windows.sh` ran each command on Windows as `ssh … | tr -d '\r'`. A pipeline's exit code is its last command's, so every command there ended 0, `tr`'s.
+- With no host running, `cf4 project list` exits 2 on zeewin2 straight over ssh, and exited 0 through `win()`.
+- So the run's check "the board still answers" could only ever say yes. The two earlier failures at step 9 said nothing about the host.
+
+**The fix** (`5008caf`).
+- `win()` keeps ssh's exit code (`pipefail`, in a subshell for that pipeline only).
+- `scripts/tests/app-run-windows.sh` checks it twice: with a stand-in for ssh, and on zeewin2 with no host running. It failed before the fix (exit 0 where cf4 said 2) and passes after.
+- The stop now keeps what `cf4 host stop` said (`host-stop-<n>.txt`) with its exit code. It waits until cf4 says no host runs, then for the host's own process to end. That process is found before the stop, by its program's path under the run's `bin` folder.
+
+**The run** (`WINDOWS_HOST=zeewin2 scripts/app-run.sh pi`, built from `5008caf`; [records](runs/app-pi-windows-passed/)).
+- **Where.** The window ran on the Windows desktop (session 1), opened by the desktop agent. The agent was started by the same one-run scheduled task as before, deleted after the run. The Mac pressed only through the window's door, from ssh (session 0).
+- **All 12 steps passed**, 05:20 to 05:23:
+  - the team made in New project, and human approval switched on;
+  - the Lead's question answered in the inbox;
+  - each handoff approved in Review, given by role and tier;
+  - a wrong file sent back from the card;
+  - the correction finished and checked;
+  - the Lead's recall after the last reopen: "You chose “hi”; you sent back the defect that it contained an exclamation mark."
+
+**The restart with an approval pending (step 9).**
+
+| What | Seen |
+|---|---|
+| Waiting for approval as the app quit | `m-7 · task from lead1 to w1 · T-3` |
+| The original host, after the window was closed | still running, process 32984 (the host outlives the window, as meant) |
+| `cf4 host stop` | exit 0: "The host is ending, with every terminal it ran." |
+| The board after it | at once: `cf4 project list` exit 2, "no ConsensFlow host is running" |
+| Process 32984 | already gone at the first look, right after the board went quiet |
+| The reopened window | started a new host (process 22856); `m-7` still waited, byte for byte the same, shown in For you as "One message waits for your approval"; approved there, and the fix went on |
+
+**The second restart (step 11).**
+- Closed, quit, and stopped: host 22856 ended the same way.
+- Opened again and resumed: all 9 messages were the same byte for byte, the feature still checked, and the Lead came back in its own conversation.
+
+**Nothing left behind.**
+- The harnesses' settings files there kept their times (`settings-before.txt`, `settings-after.txt`).
+- The scheduled task was deleted, and the agent stopped.
+- No process of the `bin` folder is running, and the run's folder was removed.
+
+## Started by itself on Windows, the window does not find its host
+
+**Found while reading the code for this run; not seen live.**
+- The window starts a host when none answers. It uses the program named by `CF4_HOST_BIN`, or else "the one beside this program": `cf-host` (`apps/desktop/src/main.rs`).
+- On Windows the file is `cf-host.exe`, so nothing is found beside it.
+- Opened by a double-click, the window would say it does not know where the host's program is.
+- The test agent sets `CF4_HOST_BIN`, so the runs never met this. A fix follows.
+

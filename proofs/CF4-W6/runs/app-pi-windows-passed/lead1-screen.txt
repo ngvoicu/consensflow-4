@@ -1,0 +1,52 @@
+                                                                         
+ Accept it with: cf4 task accept T-3, or send it back with: cf4 task     
+ rework T-3 "<what to change>".                                          
+                                                                         
+
+ Completing named task T1                                                
+
+                                                                         
+ read hello.txt:1-20                                                     
+                                                                         
+
+                                                                         
+ cf_board/task_accept task_id="T-3"                                      
+                                                                         
+ T-3 is accepted: it is finished. Nothing in the project's folder was    
+ changed by accepting it.                                                
+                                                                         
+
+                                                                         
+ cf_board/task_finish task_id="T-1" result="Corrected hello.txt via a    
+ standard-tier worker to contain exactly hi; read ...                    
+                                                                         
+ T-1  finished  lead1  Add hello.txt                                     
+ Add a file named hello.txt to the project containing exactly the single 
+ word "hi". After the worker reports, the lead will read the file and    
+ finish the feature.                                                     
+ Result: Corrected hello.txt via a standard-tier worker to contain       
+ ... (2 more lines, ctrl+o to expand)                                    
+                                                                         
+
+ Corrected hello.txt through a standard-tier worker. I read it myself    
+ and verified it contains exactly hi, then finished T-1.                 
+
+─────────────────────────────────────────────────────────────────────────
+ Update Available                                                        
+ New version 1.7.0 is available. Run pi update                           
+ Changelog: https://pi.dev/changelog                                     
+─────────────────────────────────────────────────────────────────────────
+
+                                                                         
+ Without using any tool: which word did I choose for hello.txt, and what 
+ defect did I send back? Answer in one short line.                       
+                                                                         
+
+ You chose “hi”; you sent back the defect that it contained an           
+ exclamation mark.                                                       
+
+─────────────────────────────────────────────────────────────────────────
+                                                                         
+─────────────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.Skg9c3\project
+↑13k ↓801 R70k CH80.7% $0.005 (sub) 1.9%/272k (auto)   gpt-5.6-luna • low

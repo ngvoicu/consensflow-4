@@ -1,0 +1,17 @@
+window opened on the desktop: pid 34636 session 1
+approved in the window: ["task from @lead1 to @w1 · T-2"]
+approved in the window: ["result from @w1 to @lead1 · T-2"]
+stop 1: the host's process before it: 32984
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.Skg9c3\home\host.sock)
+stop 1: the host's process 32984 has ended (looked 0 more s after the board went quiet)
+window opened on the desktop: pid 10788 session 1
+the reopened window's approval strip: ["One message waits for your approval: what one team member wrote to another."]
+pressed Resume after the restart
+approved in the window: ["task from @lead1 to @w1 · T-3"]
+approved in the window: ["result from @w1 to @lead1 · T-3"]
+stop 2: the host's process before it: 22856
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\AGV\AppData\Local\Temp\cf4-win-app\cf4-app-run.Skg9c3\home\host.sock)
+stop 2: the host's process 22856 has ended (looked 0 more s after the board went quiet)
+window opened on the desktop: pid 27028 session 1

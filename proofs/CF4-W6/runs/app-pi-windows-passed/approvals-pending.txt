@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Correct hello.txt
+
+Fix the existing project-root hello.txt so it contains exactly the single word "hi" with no exclamation mark or any other characters. Do not modify unrelated files. Report when complete so the lead can read and verify it.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---
