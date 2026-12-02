@@ -141,14 +141,17 @@ impl Tier {
     }
 
     /// The tiers to try for a task asked for this one, nearest first: itself, then one up (more
-    /// critical) before one down, then two up before two down.
+    /// critical) before one down, then two up before two down. Never Critical but where it is
+    /// asked: a task goes to Critical only when it is asked there (ConsensFlow 3's rule).
     pub fn nearest_first(self) -> Vec<Tier> {
         let at = self as i32;
         let mut order = vec![self];
         for step in 1..4 {
             for there in [at - step, at + step] {
                 if let Some(tier) = usize::try_from(there).ok().and_then(|i| Self::ALL.get(i)) {
-                    order.push(*tier);
+                    if *tier != Self::Critical {
+                        order.push(*tier);
+                    }
                 }
             }
         }

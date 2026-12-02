@@ -1523,7 +1523,14 @@ impl Board {
                 role.word()
             ));
         }
-        let tier = asked.nearest_first().into_iter().find(|tier| held.contains(tier)).unwrap_or(asked);
+        let Some(tier) = asked.nearest_first().into_iter().find(|tier| held.contains(tier)) else {
+            return refused(format!(
+                "no {role} holds {asked} or a tier near it, and a task goes to critical only when it is asked there: \
+                 add one at {asked}, ask for critical, or give the task to a member by name with --to",
+                role = role.word(),
+                asked = asked.word()
+            ));
+        };
         Ok(Route { role, tier, asked: (tier != asked).then_some(asked) })
     }
 
@@ -3037,24 +3044,40 @@ mod tests {
     }
 
     #[test]
-    fn a_tier_nobody_of_the_role_holds_goes_to_the_nearest_held_one_up_before_one_down() {
+    fn a_tier_nobody_of_the_role_holds_goes_to_the_nearest_held_one_and_never_into_critical() {
         let (board, project, lead) = tiered(&[
             ("r-critical", MemberRole::Reviewer, Tier::Critical, "pi"),
             ("r-standard", MemberRole::Reviewer, Tier::Standard, "pi"),
         ]);
-        // Complex is held by nobody: critical (up) and standard (down) are as near; up first.
+        // Complex is held by nobody: critical (up) and standard (down) are as near, and a task
+        // goes to Critical only when it is asked there (ConsensFlow 3's rule): standard.
         let task = board.task_new_routed(&lead, &project, "Review", "", MemberRole::Reviewer, Tier::Complex).unwrap();
-        assert_eq!(holder(&board, &task).as_deref(), Some("r-critical"));
-        assert_eq!(task.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Critical, asked: Some(Tier::Complex) }));
-        // Light: standard is nearest.
+        assert_eq!(holder(&board, &task).as_deref(), Some("r-standard"));
+        assert_eq!(task.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Complex) }));
+        // Light: standard is nearest; r-standard is busy, so it waits in standard's line.
         let light = board.task_new_routed(&lead, &project, "Glance", "", MemberRole::Reviewer, Tier::Light).unwrap();
-        assert_eq!(holder(&board, &light).as_deref(), Some("r-standard"));
-        assert_eq!(Tier::Standard.nearest_first(), vec![Tier::Standard, Tier::Complex, Tier::Light, Tier::Critical]);
+        assert_eq!(light.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Light) }));
+        assert_eq!(Tier::Standard.nearest_first(), vec![Tier::Standard, Tier::Complex, Tier::Light]);
+        assert_eq!(Tier::Critical.nearest_first(), vec![Tier::Critical, Tier::Complex, Tier::Standard, Tier::Light]);
+        // Asked there, it goes there.
+        let critical = board.task_new_routed(&lead, &project, "Hard", "", MemberRole::Reviewer, Tier::Critical).unwrap();
+        assert_eq!(holder(&board, &critical).as_deref(), Some("r-critical"));
         // No member of a role at all: refused, with what to do.
         let none = board.task_new_routed(&lead, &project, "Test", "", MemberRole::Tester, Tier::Standard).unwrap_err();
         assert!(none.to_string().contains("no team member is a tester: add one, or give the task to a member by name"), "{none}");
         // A coordinator is not given work by tier.
         assert!(board.task_new_routed(&lead, &project, "Lead it", "", MemberRole::Lead, Tier::Standard).is_err());
+    }
+
+    #[test]
+    fn a_role_held_only_at_critical_is_not_given_a_task_asked_at_another_tier() {
+        let (board, project, lead) = tiered(&[("a-critical", MemberRole::Architect, Tier::Critical, "pi")]);
+        let refused = board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Standard).unwrap_err();
+        assert!(
+            refused.to_string().contains("no architect holds standard or a tier near it, and a task goes to critical only when it is asked there"),
+            "{refused}"
+        );
+        assert!(board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Critical).is_ok());
     }
 
     #[test]

@@ -2106,8 +2106,13 @@ fn a_lead_reopened_after_its_own_model(picked: &str, before_the_reopen: impl FnO
     });
     before_the_reopen(&scene, &steps);
     scene.cf4(&["team", "stop", "lead1"]);
+    // The stand-in writes what it was started on just after it says it started: both are waited for.
+    let started = std::fs::read_to_string(format!("{steps}.conversations")).unwrap_or_default().lines().count();
     scene.cf4(&["team", "start", "lead1"]);
-    wait(20, "lead1 to be started again", || std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() >= 2));
+    wait(20, "lead1 to be started again", || {
+        std::fs::read_to_string(format!("{steps}.conversations")).is_ok_and(|on| on.lines().count() > started)
+            && std::fs::read_to_string(format!("{steps}.models")).is_ok_and(|on| on.lines().count() > started)
+    });
     let models = std::fs::read_to_string(format!("{steps}.models")).unwrap();
     let conversations = std::fs::read_to_string(format!("{steps}.conversations")).unwrap();
     assert!(conversations.lines().last().is_some_and(|last| last.starts_with("taken up ")), "{conversations}");
