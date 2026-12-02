@@ -27,6 +27,12 @@ steps="$1"
 # Where a step leaves what the agent says in its turn.
 SAY="$steps.say"; export SAY
 report() { printf '\033]7501;state=%s:app=standin\007' "$1"; }
+# Its own record of the conversation it is in, as a harness keeps one: who, when, what.
+record() {
+  [ -n "$STANDIN_RECORD" ] || return 0
+  mkdir -p "$(dirname "$STANDIN_RECORD")"
+  printf '%s\t%s\t%s\n' "$1" "$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')" "$2" >> "$STANDIN_RECORD"
+}
 # $1 says how the turn was started. The count of turns is kept beside the steps, so that a
 # stand-in started again goes on where the last one stopped.
 turn() {
@@ -37,6 +43,7 @@ turn() {
   report working
   step=$(sed -n "${turn_no}p" "$steps")
   if [ -n "$step" ]; then sh -c "$step"; fi
+  record agent "turn $turn_no"
   # What the agent said in this turn, handed over whole as the turn ends.
   if [ -n "$STANDIN_SAID" ] && [ -f "$SAY" ]; then mv "$SAY" "$STANDIN_SAID"; fi
   if [ -n "$STANDIN_SAYS_WITH_REPORT" ] && [ -f "$SAY" ]; then
@@ -52,6 +59,7 @@ typed_lines() {
   pending=""
   while IFS= read -r line; do
     echo "[$line]" >> "$steps.lines"
+    record person "$line"
     if [ -n "$STANDIN_LOSES_ENTER" ] && [ ! -f "$steps.lost" ]; then
       # The text arrived and the Enter after it was not taken: it stays in the prompt.
       echo lost > "$steps.lost"; pending="$line"; continue
@@ -252,6 +260,27 @@ impl Harness for Scripted {
         cf_harness::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
     }
 
+    /// Its record of a conversation: `<home>/records/<name>.txt`.
+    fn record_at(&self, place: &cf_harness::record::RecordPlace<'_>, name: &str) -> Result<cf_harness::record::RecordAt, String> {
+        Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
+    }
+
+    /// A line each: who, when, what.
+    fn record_entries(&self, text: &str) -> Vec<cf_harness::record::Entry> {
+        text.lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, '\t');
+                let who = match parts.next()? {
+                    "person" => cf_harness::record::Who::Person,
+                    "agent" => cf_harness::record::Who::Agent,
+                    _ => return None,
+                };
+                let at_ms = parts.next()?.parse().ok();
+                Some(cf_harness::record::Entry { who, text: parts.next()?.to_owned(), at_ms })
+            })
+            .collect()
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         // A test can hold a launch half way: the board has decided to start the terminal,
         // and where, and has not started it yet.
@@ -340,6 +369,12 @@ impl Harness for Scripted {
             Door::Command => cf_harness::Named::FromTheAgent,
             Door::TypedLine | Door::File => cf_harness::Named::AsAsked,
         };
+        // Its record of the conversation, by the conversation's name, in the scene's home.
+        if let (Some(cf_harness::Conversation::New { name } | cf_harness::Conversation::TakeUp { name }), Some(root)) =
+            (member.conversation, member.launch_dir.ancestors().nth(3))
+        {
+            env.push(("STANDIN_RECORD".to_owned(), root.join("home/records").join(format!("{name}.txt")).to_string_lossy().into_owned()));
+        }
         let named = match member.conversation {
             Some(cf_harness::Conversation::New { name }) => {
                 env.push(("STANDIN_CONVERSATION".to_owned(), format!("new {name}")));
@@ -393,6 +428,14 @@ impl Harness for Other {
 
     fn pick_flags(&self) -> cf_harness::pick::PickFlags {
         self.0.pick_flags()
+    }
+
+    fn record_at(&self, place: &cf_harness::record::RecordPlace<'_>, name: &str) -> Result<cf_harness::record::RecordAt, String> {
+        self.0.record_at(place, name)
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<cf_harness::record::Entry> {
+        self.0.record_entries(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -1896,6 +1939,55 @@ fn the_chief_is_switched_within_its_harness_and_its_old_model_in_its_arguments_d
     assert_eq!((chief.model.as_deref(), chief.effort.as_deref(), chief.args.clone()), (Some("m-2"), Some("high"), vec![file.clone(), "--keep".to_owned()]));
     let models = std::fs::read_to_string(format!("{file}.models")).unwrap();
     assert_eq!(models.lines().last(), Some("m-2 high"), "{models}");
+}
+
+#[test]
+fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_board() {
+    let scene = Scene::new(Door::TypedLine);
+    a_lead_with_steps(
+        &scene,
+        &[
+            // It says something its record keeps, and that may hold a credential.
+            "cf4 inbox > /dev/null && printf 'agent\\t1\\tthe password: hunter2hunter2\\n' >> \"$STANDIN_RECORD\"",
+            &format!(
+                "cf4 inbox > /dev/null && cf4 history > {} && cf4 history --find THINK > {} ; cf4 history --page 9 > {} 2>&1 ; true",
+                scene.o("history.txt"),
+                scene.o("found.txt"),
+                scene.o("no-page.txt")
+            ),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    let steps = scene.root.join("lead1.steps").to_string_lossy().into_owned();
+    wait(20, "lead1's first turn to end", || std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1") && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    wait(30, "lead1 to read its history", || !scene.out("history.txt").is_empty() && !scene.out("no-page.txt").is_empty());
+    let history = scene.out("history.txt");
+    for words in [
+        "The history of lead1, page 1 of 1: the most recent.",
+        "── lead1 on scripted (m-1 · low), ",
+        "On the board, m-1 from the person: Think about it.",
+        "lead1: turn 1",
+        "lead1: (withheld: it may hold a credential)",
+    ] {
+        assert!(history.contains(words), "{words:?} in {history}");
+    }
+    // The board's pointer, typed into its prompt, is not told as the person's words.
+    assert!(!history.contains(cf_engine::text::POINTER) && !history.contains("hunter2"), "{history}");
+    let said = history.find("On the board, m-1").unwrap();
+    assert!(said < history.find("lead1: turn 1").unwrap(), "in order of time: {history}");
+    assert!(scene.out("found.txt").contains("Think about it.") && !scene.out("found.txt").contains("turn 1"), "{}", scene.out("found.txt"));
+    assert!(scene.out("no-page.txt").contains("lead1's history has 1 page"), "{}", scene.out("no-page.txt"));
+    // The person reads it by name; a member that takes tasks has none.
+    assert_eq!(scene.cf4(&["history", "--of", "lead1"]), history);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    assert!(scene.cf4_fails(&["history", "--of", "w1"]).contains("only the Chief and the leads are switched"));
+    assert!(scene.cf4_fails(&["history"]).contains("say whose history"));
+    // A lead switched before its harness named any conversation: its heading says why.
+    scene.cf4(&["team", "add", "lead2", "--role", "lead", "--harness", "scripted", "--model", "m-1"]);
+    scene.cf4(&["team", "switch", "lead2", "--harness", "other", "--model", "m-2"]);
+    let none = scene.cf4(&["history", "--of", "lead2"]);
+    assert!(none.contains("(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"), "{none}");
 }
 
 #[test]

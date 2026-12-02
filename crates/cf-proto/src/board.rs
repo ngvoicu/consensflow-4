@@ -478,6 +478,19 @@ pub enum BoardCall {
         #[serde(default)]
         now: bool,
     },
+    /// A Chief's or a lead's earlier conversations, each ended by a Switch, read from each
+    /// harness's own record with what was written on the board meanwhile: a page of them, the
+    /// newest first, or what of them holds `find`. A member reads its own; the person names
+    /// whose (`of`). It only looks.
+    History {
+        #[serde(default)]
+        of: Option<String>,
+        /// 1 for the most recent.
+        #[serde(default)]
+        page: Option<u32>,
+        #[serde(default)]
+        find: Option<String>,
+    },
     /// A member's work tier, changed at once: what it is given from now. The person's alone.
     MemberTier {
         name: String,
@@ -604,6 +617,10 @@ pub enum BoardReply {
     /// What the person wrote of a project is saved, or taken away.
     ProjectDescribed {
         project: ProjectView,
+    },
+    /// A page of a history, whole, as it is printed.
+    History {
+        text: String,
     },
     /// A Chief or a lead switched: done (`member` runs on what it was switched to), or waiting
     /// for its turn to end (`member.switching_to` says to what).

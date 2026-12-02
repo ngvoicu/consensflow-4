@@ -17,7 +17,7 @@ use cf_engine::{
     text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way,
 };
 use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, Named, MemberLaunch};
-use cf_ledger::{Ledger, Project, Member};
+use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::{parse_label, HarnessView};
 use cf_proto::{
@@ -60,6 +60,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::ForYou
             | BoardCall::Log
             | BoardCall::Approvals
+            | BoardCall::History { .. }
     )
 }
 
@@ -741,7 +742,7 @@ impl BoardRuntime {
                 let _ = self
                     .board
                     .ledger()
-                    .conversation_set(member.id, of_task, &harness, session, self.now_ms());
+                    .conversation_set(member.id, of_task, &harness, session, SystemClock.now_ms());
             }
         }
         if caller == Caller::Person && !looks {
@@ -944,6 +945,48 @@ impl BoardRuntime {
                 Ok(BoardReply::MemberChanged {
                     member: self.member_view(&member, true)?,
                 })
+            }
+            BoardCall::History { of, page, find } => {
+                let member = match (caller, of) {
+                    (Caller::Member(member), None) => member.clone(),
+                    (Caller::Member(_), Some(_)) => return Err(refused("a team member reads its own history: cf4 history")),
+                    (Caller::Person, Some(name)) => board
+                        .ledger()
+                        .member_by_name(project.id, &name)?
+                        .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?,
+                    (Caller::Person, None) => return Err(refused("say whose history: cf4 history --of <name>")),
+                };
+                if !member.role.coordinates() {
+                    return Err(refused(format!(
+                        "{} takes tasks: only the Chief and the leads are switched, and have a history here",
+                        member.name
+                    )));
+                }
+                let who = if member.role == MemberRole::Chief { "the Chief".to_owned() } else { member.name.clone() };
+                let folders = crate::history::Folders::of(&self.cfg.env).ok_or_else(|| refused("no home folder is known to this host"))?;
+                let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+                let told = crate::history::told(
+                    &who,
+                    member.id,
+                    &board.ledger().earlier_conversations(member.id)?,
+                    &|id| self.harnesses.get(id).cloned(),
+                    &folders.place(&cwd),
+                    &board.ledger().messages_of(project.id)?,
+                    &|party| match party {
+                        Party::Person => "the person".to_owned(),
+                        Party::Board => "the board".to_owned(),
+                        party => board.party_name(party).map(|name| format!("@{name}")).unwrap_or_default(),
+                    },
+                );
+                let pages = match find.as_deref() {
+                    Some(words) => cf_engine::history::found(&who, &told, words),
+                    None => cf_engine::history::pages(&who, &told),
+                };
+                let at = usize::try_from(page.unwrap_or(1)).unwrap_or(usize::MAX);
+                let text = pages.get(at.saturating_sub(1)).cloned().ok_or_else(|| {
+                    refused(format!("{who}'s history has {} page{}", pages.len(), if pages.len() == 1 { "" } else { "s" }))
+                })?;
+                Ok(BoardReply::History { text })
             }
             BoardCall::MemberSwitch { name, harness, model, effort, read, now } => {
                 self.known_harness(&harness)?;
@@ -2411,7 +2454,7 @@ impl BoardRuntime {
                     let _ = self
                         .board
                         .ledger()
-                        .conversation_set(member_id, of_task, &harness, &name, self.now_ms());
+                        .conversation_set(member_id, of_task, &harness, &name, SystemClock.now_ms());
                 }
             }
             if live.telling.in_turn() && !was_in_turn {

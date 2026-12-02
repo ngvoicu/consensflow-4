@@ -410,6 +410,7 @@ pub fn reply(reply: &BoardReply) -> String {
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
         BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
+        BoardReply::History { text } => text.clone(),
         BoardReply::MemberSwitched { member } => match &member.switching_to {
             Some(to) => format!(
                 "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \
