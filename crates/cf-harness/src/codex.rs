@@ -812,6 +812,29 @@ mod tests {
             assert!(!listing.is_stale());
         }
 
+        /// The recorded pages, each answered as Codex answers `model/list`: the account's with a
+        /// copy fetched a minute before the read, and the one it ships with no copy at all.
+        #[test]
+        fn the_recorded_pages_read_through_the_exchange_are_the_accounts_list_or_a_stale_one() {
+            let place = ReadPlace { home: Path::new("/cf"), codex_home: Some(Path::new("/me/.codex")), refresh: false };
+            let read_of = |recorded: &str, also: Option<String>| {
+                let mut read = Codex.model_read(&place).unwrap();
+                let mut answer = json!({ "id": 2 });
+                answer["result"] = page(recorded);
+                let talked = talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), line(&answer)]).unwrap();
+                assert!(talked.done, "one page: no next cursor");
+                read.exchange.listing(&Ended { at: 1_793_217_203_955, also, ..Ended::default() }).unwrap()
+            };
+            let fetched = Some(r#"{"fetched_at":"2026-10-28T19:52:23.955109Z","models":[]}"#.to_owned());
+            let account = read_of(SIGNED_IN, fetched);
+            assert_eq!(account, models_listed(&[page(SIGNED_IN)], Some(1_793_217_143_955), 1_793_217_203_955).unwrap());
+            assert_eq!(account.models.len(), 8, "the hidden ones left out");
+            assert_eq!(account.default_model().map(|model| &*model.id), Some("gpt-6.1-sol"));
+            let shipped = read_of(BUNDLED, None);
+            assert!(shipped.is_stale());
+            assert_eq!(shipped.default_model(), None);
+        }
+
         #[test]
         fn at_most_ten_pages_are_read_and_with_no_record_of_a_fetch_the_list_is_stale() {
             let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
