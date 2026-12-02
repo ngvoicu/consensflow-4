@@ -3,8 +3,8 @@
 //! Pi reports its status itself, takes a message through its own extension API with no key
 //! typed, and adds an MCP server for one session from the same extension.
 
-use crate::{Conversation, Named,
-    DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, StatusSource,
+use crate::{
+    Conversation, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
 };
 
 mod models;
@@ -35,23 +35,14 @@ const FLAGS: &[Flag] = &[
         why: "the session's name, given as it starts and again when the team member comes back to \
               it; left out when the team member's own arguments say which session it is to be in",
     },
-    Flag {
-        flag: "--model <model>",
-        why: "only when the team member names a model",
-    },
+    Flag { flag: "--model <model>", why: "only when the team member names a model" },
     Flag {
         flag: "--thinking <effort>",
         why: "only when the team member's model was picked at an effort: Pi's thinking level for \
               this run",
     },
-    Flag {
-        flag: "PI_PROGRAM_STATUS=1",
-        why: "Pi reports its status without waiting to be asked",
-    },
-    Flag {
-        flag: "CF4_DOOR=<launch folder>/door.txt",
-        why: "tells the door extension which file to hand in",
-    },
+    Flag { flag: "PI_PROGRAM_STATUS=1", why: "Pi reports its status without waiting to be asked" },
+    Flag { flag: "CF4_DOOR=<launch folder>/door.txt", why: "tells the door extension which file to hand in" },
     Flag {
         flag: "CF4_MCP=<the board's MCP server>",
         why: "tells the door extension how to start the board's MCP server",
@@ -78,16 +69,8 @@ impl Harness for Pi {
     /// By `pi --help`: the options that say which session it is to be in, or that none is
     /// kept.
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        const NAMING: &[&str] = &[
-            "-c",
-            "--continue",
-            "-r",
-            "--resume",
-            "--session",
-            "--session-id",
-            "--fork",
-            "--no-session",
-        ];
+        const NAMING: &[&str] =
+            &["-c", "--continue", "-r", "--resume", "--session", "--session-id", "--fork", "--no-session"];
         crate::any_option(own_args, NAMING)
     }
 
@@ -163,11 +146,8 @@ impl Harness for Pi {
             ("CF4_LAST_REPLY".to_owned(), said.to_string_lossy().into_owned()),
         ];
         if let Some(mcp) = member.mcp {
-            let server_env: serde_json::Map<String, serde_json::Value> = mcp
-                .env
-                .iter()
-                .map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str())))
-                .collect();
+            let server_env: serde_json::Map<String, serde_json::Value> =
+                mcp.env.iter().map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str()))).collect();
             let config = serde_json::json!({
                 "name": mcp.name,
                 "command": mcp.command,
@@ -187,14 +167,8 @@ impl Harness for Pi {
             args,
             env,
             files: vec![
-                LaunchFile {
-                    path: extension,
-                    contents: DOOR_EXTENSION.to_owned(),
-                },
-                LaunchFile {
-                    path: role,
-                    contents: member.role_brief.to_owned(),
-                },
+                LaunchFile { path: extension, contents: DOOR_EXTENSION.to_owned() },
+                LaunchFile { path: role, contents: member.role_brief.to_owned() },
             ],
             door: DeliveryDoor::File { path: door },
             status: StatusSource { settle_ms: 500 },
@@ -234,13 +208,7 @@ mod tests {
         assert_eq!(spec.program, "pi");
         assert_eq!(
             spec.args,
-            [
-                "--extension",
-                "/launch/w1/cf4-door.mjs",
-                "--append-system-prompt",
-                "/launch/w1/role.md",
-                "--approve"
-            ]
+            ["--extension", "/launch/w1/cf4-door.mjs", "--append-system-prompt", "/launch/w1/role.md", "--approve"]
         );
         // The member's place on the board is added to Pi's instructions from a file.
         assert_eq!(spec.files.len(), 2);
@@ -252,18 +220,8 @@ mod tests {
         assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));
         assert!(spec.env.contains(&("CF4_LAST_REPLY".to_owned(), "/launch/w1/said.txt".to_owned())));
         assert!(spec.files[0].contents.contains("process.env.CF4_LAST_REPLY"));
-        assert_eq!(
-            spec.door,
-            DeliveryDoor::File {
-                path: "/launch/w1/door.txt".into()
-            }
-        );
-        let env = |name: &str| {
-            spec.env
-                .iter()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.as_str())
-        };
+        assert_eq!(spec.door, DeliveryDoor::File { path: "/launch/w1/door.txt".into() });
+        let env = |name: &str| spec.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
         assert_eq!(env("PI_PROGRAM_STATUS"), Some("1"));
         assert_eq!(env("CF4_DOOR"), Some("/launch/w1/door.txt"));
         // What must reach the agent's commands rides in Pi's own environment.
@@ -368,12 +326,7 @@ console.log(JSON.stringify(out))
             env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
         let spec = launch(None, &[], Some(&mcp));
-        let text = spec
-            .env
-            .iter()
-            .find(|(key, _)| key == "CF4_MCP")
-            .map(|(_, value)| value.clone())
-            .unwrap();
+        let text = spec.env.iter().find(|(key, _)| key == "CF4_MCP").map(|(_, value)| value.clone()).unwrap();
         let config: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(config["name"], "cf-board");
         assert_eq!(config["command"], "/app/cf4");

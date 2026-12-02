@@ -48,9 +48,8 @@ fn five_lines_that_begin_with_a_password_are_screened_before_the_cut() {
 
 #[test]
 fn a_label_far_above_the_last_lines_withholds_them_all() {
-    let lines: Vec<String> = std::iter::once("token: abc".to_owned())
-        .chain((1..=20).map(|n| format!("line {n}")))
-        .collect();
+    let lines: Vec<String> =
+        std::iter::once("token: abc".to_owned()).chain((1..=20).map(|n| format!("line {n}"))).collect();
     assert_eq!(quotable(&pi_said(&lines.join("\n"))), withheld());
 }
 
@@ -132,7 +131,8 @@ fn only_the_last_lines_that_passed_are_quoted_and_a_stack_is_never_quoted() {
 /// none is set aside from what is quoted.
 #[test]
 fn a_stack_frame_that_names_a_credential_word_withholds_the_block_though_it_is_never_quoted() {
-    let said = "Error: Failed to load extension \"/x/e.ts\": boom\n    at load (/x/node_modules/token-lib/auth/index.js:1:1)";
+    let said =
+        "Error: Failed to load extension \"/x/e.ts\": boom\n    at load (/x/node_modules/token-lib/auth/index.js:1:1)";
     assert_eq!(quotable(&pi_said(said)), withheld());
     let said = "Error: Failed to load extension \"/x/e.ts\": boom\n    at load (/x/node_modules/lib/index.js:1:1)";
     assert_eq!(quotable(&pi_said(said)), pi_said("Error: Failed to load extension \"/x/e.ts\": boom"));
@@ -142,11 +142,8 @@ fn a_stack_frame_that_names_a_credential_word_withholds_the_block_though_it_is_n
 /// it may be the label of the value below it.
 #[test]
 fn a_line_that_begins_with_at_and_is_no_frame_is_screened_with_the_rest() {
-    for words in [
-        "at the end, token:\nabcd efgh",
-        "at least one key:\nsk-abcd",
-        "at the top: password\ncorrect horse",
-    ] {
+    for words in ["at the end, token:\nabcd efgh", "at least one key:\nsk-abcd", "at the top: password\ncorrect horse"]
+    {
         assert_eq!(quotable(&pi_said(words)), withheld(), "{words}");
     }
     // Prose that begins with `at` and names no credential is no frame: it is quoted.

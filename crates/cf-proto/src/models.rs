@@ -106,10 +106,7 @@ impl ModelChoice {
     /// where the effort is part of the id ([`ModelChoice::launch_ids`]); its
     /// [`ModelChoice::model`] else.
     pub fn launch_model(&self, effort: Option<&str>) -> String {
-        effort
-            .and_then(|effort| self.launch_ids.get(effort))
-            .cloned()
-            .unwrap_or_else(|| self.model())
+        effort.and_then(|effort| self.launch_ids.get(effort)).cloned().unwrap_or_else(|| self.model())
     }
 }
 
@@ -156,21 +153,13 @@ pub enum Freshness {
 impl ModelListing {
     /// A fresh listing of `models` read at `at`, `how`.
     pub fn read(models: Vec<ModelChoice>, at: i64, how: &str) -> Self {
-        Self {
-            models,
-            read_at: Some(at),
-            freshness: Freshness::Fresh,
-            how: how.to_owned(),
-        }
+        Self { models, read_at: Some(at), freshness: Freshness::Fresh, how: how.to_owned() }
     }
 
     /// This listing, stale for `why`.
     #[must_use]
     pub fn stale(self, why: impl Into<String>) -> Self {
-        Self {
-            freshness: Freshness::Stale { why: why.into() },
-            ..self
-        }
+        Self { freshness: Freshness::Stale { why: why.into() }, ..self }
     }
 
     /// Whether it is stale.
@@ -182,13 +171,7 @@ impl ModelListing {
     /// its place: what a harness offered an hour ago is not what it offers now, and a picker that
     /// showed it would show a model the harness may not run.
     pub fn failed(why: impl Into<String>) -> Self {
-        Self {
-            models: Vec::new(),
-            read_at: None,
-            freshness: Freshness::Fresh,
-            how: String::new(),
-        }
-        .stale(why)
+        Self { models: Vec::new(), read_at: None, freshness: Freshness::Fresh, how: String::new() }.stale(why)
     }
 
     /// The model a harness is started on where nothing names one: the one the harness marks,
@@ -205,14 +188,9 @@ impl ModelListing {
         let marked = self.models.iter().find(|model| model.marked_default);
         let twin = marked.filter(|model| model.contributor).and_then(|marked| {
             let twin = marked.id.strip_suffix("-contributor")?;
-            self.models
-                .iter()
-                .find(|model| model.id == twin && model.provider == marked.provider)
+            self.models.iter().find(|model| model.id == twin && model.provider == marked.provider)
         });
-        marked
-            .filter(usable)
-            .or(twin.filter(usable))
-            .or_else(|| self.models.iter().find(usable))
+        marked.filter(usable).or(twin.filter(usable)).or_else(|| self.models.iter().find(usable))
     }
 
     /// The model `model` names ([`ModelChoice::model`]), if listed.

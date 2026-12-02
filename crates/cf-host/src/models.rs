@@ -59,10 +59,7 @@ impl Default for ModelReads {
 impl ModelReads {
     pub fn new() -> Self {
         let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(16).collect();
-        Self {
-            nonce,
-            harnesses: Mutex::new(HashMap::new()),
-        }
+        Self { nonce, harnesses: Mutex::new(HashMap::new()) }
     }
 
     fn of(&self, harness: &str) -> Arc<HarnessReads> {
@@ -72,7 +69,12 @@ impl ModelReads {
 
     /// What `harness` lists now: shared with a read that began after this ask, else read by
     /// `run`, which a Refresh always does. With the read's name, where it listed a model.
-    pub fn read(&self, harness: &str, refresh: bool, run: impl FnOnce() -> ModelListing) -> (ModelListing, Option<String>) {
+    pub fn read(
+        &self,
+        harness: &str,
+        refresh: bool,
+        run: impl FnOnce() -> ModelListing,
+    ) -> (ModelListing, Option<String>) {
         let reads = self.of(harness);
         let asked = reads.state.lock().unwrap_or_else(PoisonError::into_inner).begun;
         let _mine = reads.one_at_a_time.lock().unwrap_or_else(PoisonError::into_inner);
@@ -145,29 +147,14 @@ pub fn check(harness: &str, listing: &ModelListing, model: &str, effort: Option<
             });
         }
     }
-    Ok(Checked {
-        launch: listed.launch_model(effort),
-        effort: effort.map(str::to_owned),
-        name: listed.model(),
-    })
+    Ok(Checked { launch: listed.launch_model(effort), effort: effort.map(str::to_owned), name: listed.model() })
 }
 
 /// Runs one read: the harness's program found where programs are, started for the read,
 /// spoken to as its exchange says, within its bound; then ended, with whatever it started.
 /// `wall_ms` is the time of day, for when the list was read.
 pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
-    let ModelRead {
-        program,
-        args,
-        env: added,
-        cwd,
-        make,
-        also_read,
-        first,
-        bound_ms,
-        how,
-        mut exchange,
-    } = read;
+    let ModelRead { program, args, env: added, cwd, make, also_read, first, bound_ms, how, mut exchange } = read;
     let Some(path) = cf_base::paths::program_on_path(env.os("PATH"), env.os("PATHEXT"), &program) else {
         return ModelListing::failed(format!("{program} is not found where programs are"));
     };
@@ -197,7 +184,9 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
     let mut talk = match with(&args).converse() {
         Ok(talk) => talk,
-        Err(why) => return ModelListing::failed(cf_harness::models::told(&format!("{how} could not be started: {why}"))),
+        Err(why) => {
+            return ModelListing::failed(cf_harness::models::told(&format!("{how} could not be started: {why}")))
+        }
     };
     let began = Instant::now();
     let bound = Duration::from_millis(bound_ms);
@@ -309,7 +298,8 @@ mod tests {
         let go_on = Arc::new(Barrier::new(2));
         // A read under way, held until the other asks are made.
         let first = {
-            let (reads, runs, entered, go_on) = (Arc::clone(&reads), Arc::clone(&runs), Arc::clone(&entered), Arc::clone(&go_on));
+            let (reads, runs, entered, go_on) =
+                (Arc::clone(&reads), Arc::clone(&runs), Arc::clone(&entered), Arc::clone(&go_on));
             std::thread::spawn(move || {
                 reads.read("pi", false, || {
                     runs.fetch_add(1, Ordering::SeqCst);
@@ -386,7 +376,14 @@ mod tests {
         assert_eq!(listing.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(listing.read_at, Some(7));
         // Ended failing: its own words, with what may be a credential masked.
-        let refused = run(&env(), sh_read("echo 'Not logged in: token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789' >&2; exit 2", 10_000), 1);
+        let refused = run(
+            &env(),
+            sh_read(
+                "echo 'Not logged in: token sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789' >&2; exit 2",
+                10_000,
+            ),
+            1,
+        );
         let cf_proto::Freshness::Stale { why } = &refused.freshness else { panic!("{refused:?}") };
         assert!(why.starts_with("lister: Not logged in"), "{why}");
         assert!(!why.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{why}");
@@ -399,7 +396,10 @@ mod tests {
         let listing = run(&env(), sh_read("printf 'a\\n'; sleep 30", 500), 1);
         assert!(began.elapsed() < Duration::from_secs(10), "it was waited for to its end");
         assert!(listing.models.is_empty(), "half a list is no list: {listing:?}");
-        assert_eq!(listing.freshness, cf_proto::Freshness::Stale { why: "lister did not answer within 30 s".to_owned() });
+        assert_eq!(
+            listing.freshness,
+            cf_proto::Freshness::Stale { why: "lister did not answer within 30 s".to_owned() }
+        );
         // A program that is not there says so.
         let mut missing = sh_read("", 500);
         missing.program = "no-such-lister".to_owned();

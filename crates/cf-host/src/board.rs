@@ -14,16 +14,12 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
-use cf_engine::{
-    text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way,
-};
-use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, Named, MemberLaunch};
+use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
+use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, MemberLaunch, Named};
 use cf_ledger::{Ledger, Member, Party, Project};
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::board::{parse_label, HarnessView};
-use cf_proto::{
-    BoardCall, BoardReply, BoardView, ProgramState, MemberRole, MemberView, TerminalView,
-};
+use cf_proto::{BoardCall, BoardReply, BoardView, MemberRole, MemberView, ProgramState, TerminalView};
 use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
@@ -175,11 +171,7 @@ fn said_since(path: &Path, began_ms: Option<u64>) -> Option<String> {
         return None;
     }
     let mut text = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(SAID_READ_MOST)
-        .read_to_end(&mut text)
-        .ok()?;
+    std::fs::File::open(path).ok()?.take(SAID_READ_MOST).read_to_end(&mut text).ok()?;
     Some(String::from_utf8_lossy(&text).into_owned())
 }
 
@@ -227,18 +219,11 @@ const SIGN_IN_STANDS: Duration = Duration::from_secs(4);
 
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {
-        DeliveryDoor::TypedLine { enter_after_ms } => Way::Typed {
-            enter_after_ms: *enter_after_ms,
-        },
+        DeliveryDoor::TypedLine { enter_after_ms } => Way::Typed { enter_after_ms: *enter_after_ms },
         DeliveryDoor::File { .. } => Way::File,
-        DeliveryDoor::Command {
-            enter_after_ms,
-            taken_within_ms,
-            ..
-        } => Way::Command {
-            enter_after_ms: *enter_after_ms,
-            taken_within_ms: *taken_within_ms,
-        },
+        DeliveryDoor::Command { enter_after_ms, taken_within_ms, .. } => {
+            Way::Command { enter_after_ms: *enter_after_ms, taken_within_ms: *taken_within_ms }
+        }
     }
 }
 
@@ -386,9 +371,7 @@ fn find_program(env: &Env, name: &str) -> Option<PathBuf> {
 
 /// A folder as the board names it: resolved, so that two spellings of one folder are one.
 fn resolved(dir: &str) -> String {
-    cf_base::paths::canonical(dir)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| dir.to_owned())
+    cf_base::paths::canonical(dir).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|_| dir.to_owned())
 }
 
 impl BoardRuntime {
@@ -408,11 +391,7 @@ impl BoardRuntime {
                 }
             }));
         }
-        let harnesses = cfg
-            .harnesses
-            .iter()
-            .map(|harness| (harness.id(), Arc::clone(harness)))
-            .collect();
+        let harnesses = cfg.harnesses.iter().map(|harness| (harness.id(), Arc::clone(harness))).collect();
         let (changed, _) = broadcast::channel(64);
         // Every project the store holds opens paused: its members come back on the person's
         // word, each in its own conversation, and not by themselves for what is unread.
@@ -472,17 +451,11 @@ impl BoardRuntime {
     }
 
     fn is_paused(&self, project_id: i64) -> bool {
-        self.paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&project_id)
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project_id)
     }
 
     fn set_paused(&self, project_id: i64, paused: bool) {
-        let mut all = self
-            .paused
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut all = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if paused {
             all.insert(project_id);
         } else {
@@ -494,10 +467,7 @@ impl BoardRuntime {
     /// of them live now is kept, for [`BoardRuntime::closed`].
     pub fn closing(&self) {
         self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
-        *self
-            .lived_at_closing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.terminals_that_live();
+        *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.terminals_that_live();
     }
 
     /// Every terminal that lived when this host began to stop was ended by it, with
@@ -506,12 +476,8 @@ impl BoardRuntime {
     /// none of it. **Not** the rows of a terminal that had ended by itself before: nobody
     /// ended that one, and its command is ended at the member's next start.
     pub fn closed(&self) {
-        let lived: Vec<(i64, u64)> = std::mem::take(
-            &mut *self
-                .lived_at_closing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let lived: Vec<(i64, u64)> =
+            std::mem::take(&mut *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (member_id, terminal) in lived {
             let _ = self.board.ledger().member_processes_closed(member_id, terminal);
         }
@@ -531,12 +497,7 @@ impl BoardRuntime {
         self.board
             .ledger()
             .projects()
-            .map(|projects| {
-                projects
-                    .into_iter()
-                    .map(|project| (project.slug, now, true))
-                    .collect()
-            })
+            .map(|projects| projects.into_iter().map(|project| (project.slug, now, true)).collect())
             .unwrap_or_default()
     }
 
@@ -612,13 +573,21 @@ impl BoardRuntime {
             return None;
         }
         ledger
-            .member_change(member.id, &member.harness, Some(&used.model), effort.as_deref(), Some(&used.model), &runs.args)
+            .member_change(
+                member.id,
+                &member.harness,
+                Some(&used.model),
+                effort.as_deref(),
+                Some(&used.model),
+                &runs.args,
+            )
             .ok()?;
         let changed = ledger.member(member.id).ok().flatten()?;
         let mut slots = self.slots();
         slots.entry(PaneKey::own(member.id)).or_default().note = Some(format!(
             "on {}, the model picked in its terminal (its harness's own /model), kept at this reopen",
-            RunsOn { model: Some(used.model.clone()), model_name: Some(used.model), effort, args: Vec::new() }.words(&member.harness)
+            RunsOn { model: Some(used.model.clone()), model_name: Some(used.model), effort, args: Vec::new() }
+                .words(&member.harness)
         ));
         Some(changed)
     }
@@ -738,10 +707,7 @@ impl BoardRuntime {
         }
         let mut known: Vec<&str> = self.harnesses.keys().copied().collect();
         known.sort_unstable();
-        Err(refused(format!(
-            "no harness is named {harness:?}; this host knows: {}",
-            known.join(", ")
-        )))
+        Err(refused(format!("no harness is named {harness:?}; this host knows: {}", known.join(", "))))
     }
 
     /// A folder that can be a project: any folder there is. It is written from the top, or
@@ -765,9 +731,7 @@ impl BoardRuntime {
     }
 
     fn programs(&self) -> std::sync::MutexGuard<'_, MemberPrograms> {
-        self.programs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The program of every member's terminal that may still have something running under it,
@@ -776,13 +740,8 @@ impl BoardRuntime {
     /// A terminal that is not a member's is not among them.
     pub fn member_programs(&self) -> (Vec<cf_process::tree::Root>, bool) {
         let mut programs = self.programs();
-        programs
-            .unknown
-            .retain(|(_, pane_id)| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive));
-        (
-            programs.known.iter().map(|known| known.program.clone()).collect(),
-            !programs.unknown.is_empty(),
-        )
+        programs.unknown.retain(|(_, pane_id)| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive));
+        (programs.known.iter().map(|known| known.program.clone()).collect(), !programs.unknown.is_empty())
     }
 
     /// Everything a member's terminal started is seen to be gone: its program holds nobody.
@@ -798,9 +757,7 @@ impl BoardRuntime {
 
     fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<PaneKey, TerminalSlot>> {
         // A panic while the map was held leaves the map as it was; it is still the truth.
-        self.terminals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.terminals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Runs the delivery passes for as long as the host lives.
@@ -837,21 +794,14 @@ impl BoardRuntime {
             self.wait_for_the_terminal_to_rest(self.key_of_task(&task), task_id)?;
         }
         // One change at a time. A call that only looks waits for nobody.
-        let _turn = (!looks).then(|| {
-            self.turn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let _turn = (!looks).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if let (Caller::Member(member), false) = (&caller, looks) {
             // A member's call that changes something comes from that member's terminal (for a
             // member that takes tasks, the terminal of the task it calls from). One that waited
             // for the board's turn while its terminal was ended (its task was accepted, the
             // person stopped it) is not carried out for a terminal that is gone: a read done
             // then marked as read what nobody read.
-            let has_terminal = self
-                .slots()
-                .get(&self.key_of_caller(member))
-                .is_some_and(|slot| slot.live.is_some());
+            let has_terminal = self.slots().get(&self.key_of_caller(member)).is_some_and(|slot| slot.live.is_some());
             if !has_terminal {
                 return Err(BoardError::Refused(format!(
                     "{}'s terminal is gone: what was asked from it is not carried out",
@@ -864,18 +814,20 @@ impl BoardRuntime {
             // the name its conversation is taken up by (Codex), it is written down as it is
             // heard: kept in the store, for a host that comes after this one.
             let key = self.key_of_caller(member);
-            let to_keep = self
-                .slots()
-                .get_mut(&key)
-                .and_then(|slot| slot.live.as_mut())
-                .and_then(|live| {
-                    live.telling.session(session);
-                    live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
-                });
+            let to_keep = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
+                live.telling.session(session);
+                live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
+            });
             if let Some(((of_task, harness), runs)) = to_keep {
                 let ledger = self.board.ledger();
                 let _ = ledger.conversation_set(member.id, of_task, &harness, session, SystemClock.now_ms());
-                let _ = ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), SystemClock.now_ms());
+                let _ = ledger.conversation_launched(
+                    member.id,
+                    of_task,
+                    runs.model.as_deref(),
+                    runs.effort.as_deref(),
+                    SystemClock.now_ms(),
+                );
             }
         }
         if caller == Caller::Person && !looks {
@@ -891,9 +843,7 @@ impl BoardRuntime {
                 let dir = self.project_folder(&dir)?;
                 let project = self.board.project_add(&caller, &dir, name.as_deref())?;
                 self.touched_in_the_list(&project);
-                Ok(BoardReply::Project {
-                    project: self.project_shown(&project, &caller),
-                })
+                Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
             }
             BoardCall::ProjectStart { dir, name, members } => {
                 let dir = self.project_folder(&dir)?;
@@ -902,7 +852,13 @@ impl BoardRuntime {
                 for member in members {
                     self.known_harness(&member.harness)?;
                     let (model, effort, model_name) = self
-                        .checked(&member.harness, member.model.as_deref(), member.effort.as_deref(), member.read.as_deref(), None)
+                        .checked(
+                            &member.harness,
+                            member.model.as_deref(),
+                            member.effort.as_deref(),
+                            member.read.as_deref(),
+                            None,
+                        )
                         .map_err(|why| match why {
                             BoardError::Refused(why) => refused(format!("{}: {why}", member.name)),
                             other => other,
@@ -911,16 +867,9 @@ impl BoardRuntime {
                     checked.push(cf_proto::board::MemberSpec { model, effort, ..member });
                 }
                 let members = checked;
-                let passes: Vec<String> =
-                    members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
-                let (project, added) = self.board.project_start_named(
-                    &caller,
-                    &dir,
-                    name.as_deref(),
-                    &members,
-                    &passes,
-                    &model_names,
-                )?;
+                let passes: Vec<String> = members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
+                let (project, added) =
+                    self.board.project_start_named(&caller, &dir, name.as_deref(), &members, &passes, &model_names)?;
                 self.touched_in_the_list(&project);
                 // Its Chief's and its leads' terminals are started now, for the person to
                 // brief them there: nothing has been written to them yet, and a terminal is
@@ -929,21 +878,17 @@ impl BoardRuntime {
                 let mut not_started = Vec::new();
                 for coordinator in added.iter().filter(|member| member.role.coordinates()) {
                     self.start_pane(coordinator, PaneKey::own(coordinator.id));
-                    let failed = self
-                        .slots()
-                        .get(&PaneKey::own(coordinator.id))
-                        .filter(|slot| slot.live.is_none())
-                        .map(|slot| {
-                            slot.start_error
-                                .clone()
-                                .unwrap_or_else(|| "its terminal did not come up".to_owned())
-                        });
+                    let failed =
+                        self.slots().get(&PaneKey::own(coordinator.id)).filter(|slot| slot.live.is_none()).map(
+                            |slot| {
+                                slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned())
+                            },
+                        );
                     match (coordinator.role, failed) {
                         (MemberRole::Chief, failed) => chief_failed = failed,
-                        (_, Some(why)) => not_started.push(cf_proto::board::NotStarted {
-                            member: coordinator.name.clone(),
-                            why,
-                        }),
+                        (_, Some(why)) => {
+                            not_started.push(cf_proto::board::NotStarted { member: coordinator.name.clone(), why })
+                        }
                         (_, None) => {}
                     }
                 }
@@ -989,10 +934,7 @@ impl BoardRuntime {
             other => {
                 let named = project.map(str::to_owned);
                 let project = self.board.project_for(&caller, named.as_deref())?;
-                let in_the_list = matches!(
-                    other,
-                    BoardCall::ProjectRename { .. } | BoardCall::ProjectDescribe { .. }
-                );
+                let in_the_list = matches!(other, BoardCall::ProjectRename { .. } | BoardCall::ProjectDescribe { .. });
                 let reply = self.in_project(&caller, &project, other)?;
                 if in_the_list {
                     self.touched_in_the_list(&project);
@@ -1005,8 +947,7 @@ impl BoardRuntime {
     }
 
     fn task_id(text: &str) -> Result<i64, BoardError> {
-        parse_label('T', text)
-            .ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a task (T-<n>)")))
+        parse_label('T', text).ok_or_else(|| BoardError::NotFound(format!("{text:?} does not name a task (T-<n>)")))
     }
 
     fn in_project(
@@ -1016,16 +957,9 @@ impl BoardRuntime {
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
-        let message = |m| -> Result<BoardReply, BoardError> {
-            Ok(BoardReply::Message {
-                message: board.message_view(&m)?,
-            })
-        };
-        let task = |t| -> Result<BoardReply, BoardError> {
-            Ok(BoardReply::Task {
-                task: board.task_view(&t)?,
-            })
-        };
+        let message =
+            |m| -> Result<BoardReply, BoardError> { Ok(BoardReply::Message { message: board.message_view(&m)? }) };
+        let task = |t| -> Result<BoardReply, BoardError> { Ok(BoardReply::Task { task: board.task_view(&t)? }) };
         match call {
             BoardCall::ProjectAdd { .. }
             | BoardCall::ProjectStart { .. }
@@ -1034,26 +968,13 @@ impl BoardRuntime {
             | BoardCall::SuggestedTeam
             | BoardCall::Models { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
-                project: self.project_shown(
-                    &board.project_rename(caller, project, &name)?,
-                    caller,
-                ),
+                project: self.project_shown(&board.project_rename(caller, project, &name)?, caller),
                 was: project.name.clone(),
             }),
             BoardCall::ProjectDescribe { description } => Ok(BoardReply::ProjectDescribed {
-                project: self.project_shown(
-                    &board.project_describe(caller, project, &description)?,
-                    caller,
-                ),
+                project: self.project_shown(&board.project_describe(caller, project, &description)?, caller),
             }),
-            BoardCall::MemberChange {
-                name,
-                harness,
-                model,
-                effort,
-                read,
-                args,
-            } => {
+            BoardCall::MemberChange { name, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
                 if was.as_ref().is_some_and(|was| was.role == MemberRole::Designer) {
@@ -1086,14 +1007,14 @@ impl BoardRuntime {
                     board.ledger().switch_clear(member.id)?;
                 }
                 self.change_when_at_rest(&member);
-                Ok(BoardReply::MemberChanged {
-                    member: self.member_view(&member, true)?,
-                })
+                Ok(BoardReply::MemberChanged { member: self.member_view(&member, true)? })
             }
             BoardCall::History { of, page, find } => {
                 let member = match (caller, of) {
                     (Caller::Member(member), None) => member.clone(),
-                    (Caller::Member(_), Some(_)) => return Err(refused("a team member reads its own history: cf4 history")),
+                    (Caller::Member(_), Some(_)) => {
+                        return Err(refused("a team member reads its own history: cf4 history"))
+                    }
                     (Caller::Person, Some(name)) => board
                         .ledger()
                         .member_by_name(project.id, &name)?
@@ -1107,8 +1028,10 @@ impl BoardRuntime {
                     )));
                 }
                 let who = if member.role == MemberRole::Chief { "the Chief".to_owned() } else { member.name.clone() };
-                let folders = crate::history::Folders::of(&self.cfg.env).ok_or_else(|| refused("no home folder is known to this host"))?;
-                let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+                let folders = crate::history::Folders::of(&self.cfg.env)
+                    .ok_or_else(|| refused("no home folder is known to this host"))?;
+                let cwd =
+                    cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
                 let told = crate::history::told(
                     &who,
                     member.id,
@@ -1128,7 +1051,11 @@ impl BoardRuntime {
                 };
                 let at = usize::try_from(page.unwrap_or(1)).unwrap_or(usize::MAX);
                 let text = pages.get(at.saturating_sub(1)).cloned().ok_or_else(|| {
-                    refused(format!("{who}'s history has {} page{}", pages.len(), if pages.len() == 1 { "" } else { "s" }))
+                    refused(format!(
+                        "{who}'s history has {} page{}",
+                        pages.len(),
+                        if pages.len() == 1 { "" } else { "s" }
+                    ))
                 })?;
                 Ok(BoardReply::History { text })
             }
@@ -1138,8 +1065,12 @@ impl BoardRuntime {
                 let (model, effort, model_name) =
                     self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
                 let was = self.runs_on(&member);
-                let named = |model: &Option<String>, model_name: &Option<String>| model_name.clone().or_else(|| model.clone());
-                if harness == member.harness && named(&model, &model_name) == named(&was.model, &was.model_name) && effort == was.effort {
+                let named =
+                    |model: &Option<String>, model_name: &Option<String>| model_name.clone().or_else(|| model.clone());
+                if harness == member.harness
+                    && named(&model, &model_name) == named(&was.model, &was.model_name)
+                    && effort == was.effort
+                {
                     return Err(refused(format!("{name} runs on {} now", was.words(&member.harness))));
                 }
                 board.ledger().switch_set(
@@ -1162,9 +1093,7 @@ impl BoardRuntime {
                     .ledger()
                     .member(member.id)?
                     .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-                Ok(BoardReply::MemberSwitched {
-                    member: self.member_view(&member, true)?,
-                })
+                Ok(BoardReply::MemberSwitched { member: self.member_view(&member, true)? })
             }
             BoardCall::MemberTier { name, tier } => Ok(BoardReply::Member {
                 member: self.member_view(&board.member_tier(caller, project, &name, tier)?, true)?,
@@ -1185,9 +1114,7 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let backup = board.member_backup(caller, project, &of, name.as_deref(), &runs, &pass)?;
-                Ok(BoardReply::Member {
-                    member: self.member_view(&backup, true)?,
-                })
+                Ok(BoardReply::Member { member: self.member_view(&backup, true)? })
             }
             BoardCall::MemberRemove { name } => {
                 let backup = board
@@ -1204,21 +1131,9 @@ impl BoardRuntime {
                     self.slots().retain(|key, _| key.member != gone.id);
                 }
                 self.touched(project);
-                Ok(BoardReply::MemberRemoved {
-                    name: member.name,
-                    backup: backup.map(|backup| backup.name),
-                })
+                Ok(BoardReply::MemberRemoved { name: member.name, backup: backup.map(|backup| backup.name) })
             }
-            BoardCall::MemberAdd {
-                name,
-                role,
-                tier,
-                harness,
-                model,
-                effort,
-                read,
-                args,
-            } => {
+            BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
                 let (model, effort, model_name) =
                     self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
@@ -1231,9 +1146,7 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let member = board.member_add_runs(caller, project, &name, role, tier, &runs, &pass)?;
-                Ok(BoardReply::Member {
-                    member: self.member_view(&member, true)?,
-                })
+                Ok(BoardReply::Member { member: self.member_view(&member, true)? })
             }
             BoardCall::MemberStop { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
@@ -1245,10 +1158,7 @@ impl BoardRuntime {
                 let (_, all_ended) = self.end_panes_of(member.id);
                 self.touched(project);
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
-                Ok(BoardReply::MemberStopped {
-                    member: self.member_view(&member, true)?,
-                    all_ended,
-                })
+                Ok(BoardReply::MemberStopped { member: self.member_view(&member, true)?, all_ended })
             }
             BoardCall::ProjectResume => {
                 Board::may_resume_or_close(caller, "resume a project")?;
@@ -1272,19 +1182,12 @@ impl BoardRuntime {
                     if failures.is_empty() {
                         started.push(member.name);
                     } else {
-                        not_started.push(cf_proto::board::NotStarted {
-                            member: member.name,
-                            why: failures.join("; "),
-                        });
+                        not_started.push(cf_proto::board::NotStarted { member: member.name, why: failures.join("; ") });
                     }
                 }
                 self.touched_in_the_list(project);
                 self.wake.notify_one();
-                Ok(BoardReply::ProjectResumed {
-                    project: self.project_shown(project, caller),
-                    started,
-                    not_started,
-                })
+                Ok(BoardReply::ProjectResumed { project: self.project_shown(project, caller), started, not_started })
             }
             BoardCall::ProjectClose => {
                 Board::may_resume_or_close(caller, "close a project")?;
@@ -1303,11 +1206,7 @@ impl BoardRuntime {
                     }
                 }
                 self.touched_in_the_list(project);
-                Ok(BoardReply::ProjectClosed {
-                    project: self.project_shown(project, caller),
-                    ended,
-                    all_ended,
-                })
+                Ok(BoardReply::ProjectClosed { project: self.project_shown(project, caller), ended, all_ended })
             }
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
@@ -1331,35 +1230,24 @@ impl BoardRuntime {
                 let failed = (!failures.is_empty()).then(|| failures.join("; "));
                 self.touched(project);
                 self.wake.notify_one();
-                Ok(BoardReply::MemberStarted {
-                    member: self.member_view(&member, true)?,
-                    failed,
-                })
+                Ok(BoardReply::MemberStarted { member: self.member_view(&member, true)?, failed })
             }
             BoardCall::MemberHands { name, own_hands } => {
                 let member = board.member_hands(caller, project, &name, own_hands)?;
                 self.touched(project);
                 self.wake.notify_one();
-                Ok(BoardReply::MemberHands {
-                    member: self.member_view(&member, true)?,
-                })
+                Ok(BoardReply::MemberHands { member: self.member_view(&member, true)? })
             }
-            BoardCall::Show => Ok(BoardReply::Board {
-                board: self.view(project, caller)?,
-            }),
+            BoardCall::Show => Ok(BoardReply::Board { board: self.view(project, caller)? }),
             BoardCall::Say { to, body } => message(board.say(caller, project, &to, &body)?),
-            BoardCall::TaskNew {
-                title,
-                brief,
-                assignee,
-                tier,
-                role,
-            } => match (assignee, tier) {
+            BoardCall::TaskNew { title, brief, assignee, tier, role } => match (assignee, tier) {
                 (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
                 // Written and given in one change, or not at all.
                 (Some(member), None) => {
                     if role.is_some() {
-                        return Err(refused("a role is named with a tier (--tier); to give it to a member, name only the member"));
+                        return Err(refused(
+                            "a role is named with a tier (--tier); to give it to a member, name only the member",
+                        ));
                     }
                     let given = board.task_new_given(caller, project, &title, &brief, &member)?;
                     board.step("a task given, not yet answered");
@@ -1367,7 +1255,8 @@ impl BoardRuntime {
                 }
                 // The board picks the member: one of the role (a worker's with none) and tier.
                 (None, Some(tier)) => {
-                    let given = board.task_new_routed(caller, project, &title, &brief, role.unwrap_or_default(), tier)?;
+                    let given =
+                        board.task_new_routed(caller, project, &title, &brief, role.unwrap_or_default(), tier)?;
                     board.step("a task given, not yet answered");
                     task(given)
                 }
@@ -1399,9 +1288,7 @@ impl BoardRuntime {
                 Caller::Member(member) => task(board.task_of(member)?),
                 Caller::Person => Err(refused("name the task (T-<n>)")),
             },
-            BoardCall::TaskShow {
-                task_id: Some(task_id),
-            } => {
+            BoardCall::TaskShow { task_id: Some(task_id) } => {
                 let id = Self::task_id(&task_id)?;
                 let found = board
                     .ledger()
@@ -1424,7 +1311,11 @@ impl BoardRuntime {
                 let result = match caller {
                     Caller::Member(member) if member.role == MemberRole::Designer => {
                         let lines = crate::images::described(Path::new(&project.dir), &result);
-                        if lines.is_empty() { result } else { format!("{result}\n{}", lines.join("\n")) }
+                        if lines.is_empty() {
+                            result
+                        } else {
+                            format!("{result}\n{}", lines.join("\n"))
+                        }
                     }
                     _ => result,
                 };
@@ -1456,8 +1347,12 @@ impl BoardRuntime {
                     Caller::Member(member) => Some(self.key_of_caller(member)),
                     Caller::Person => None,
                 };
-                let earlier = key
-                    .and_then(|key| self.slots().get(&key).and_then(|slot| slot.live.as_ref()).and_then(|live| live.read_this_turn.clone()));
+                let earlier = key.and_then(|key| {
+                    self.slots()
+                        .get(&key)
+                        .and_then(|slot| slot.live.as_ref())
+                        .and_then(|live| live.read_this_turn.clone())
+                });
                 // Asked again in the same turn, it is given what it was brought again: the
                 // answer to its first read may never have arrived, and the message is
                 // marked read by now. Nothing new is brought with it.
@@ -1468,7 +1363,9 @@ impl BoardRuntime {
                     None => board.inbox(caller, project)?,
                 };
                 let more = match caller {
-                    Caller::Member(member) => u32::try_from(board.waiting_for(member.id, member.scope)?).unwrap_or(u32::MAX),
+                    Caller::Member(member) => {
+                        u32::try_from(board.waiting_for(member.id, member.scope)?).unwrap_or(u32::MAX)
+                    }
                     Caller::Person => 0,
                 };
                 let mut messages = Vec::with_capacity(read.len());
@@ -1493,7 +1390,11 @@ impl BoardRuntime {
                             live.telling.read();
                             (!live.briefed).then(|| {
                                 live.briefed = true;
-                                text::role_brief(self.role_in(member, Some(key)), member.own_hands, &self.roles_held(member.project_id))
+                                text::role_brief(
+                                    self.role_in(member, Some(key)),
+                                    member.own_hands,
+                                    &self.roles_held(member.project_id),
+                                )
                             })
                         }),
                     _ => None,
@@ -1505,14 +1406,9 @@ impl BoardRuntime {
                 // runs again what it still needs.
                 let standing = match (caller, key) {
                     (Caller::Member(member), Some(key)) => {
-                        let first = self
-                            .slots()
-                            .get_mut(&key)
-                            .and_then(|slot| slot.live.as_mut())
-                            .and_then(|live| {
-                                (!std::mem::replace(&mut live.has_read, true))
-                                    .then(|| live.ended_at_start.clone())
-                            });
+                        let first = self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).and_then(|live| {
+                            (!std::mem::replace(&mut live.has_read, true)).then(|| live.ended_at_start.clone())
+                        });
                         match first {
                             Some(ended) => {
                                 let task = board.standing_task(member, &read)?;
@@ -1529,9 +1425,8 @@ impl BoardRuntime {
                 };
                 // What an earlier read of this turn carried beside its message is given
                 // again with it; and this read is kept, for a read after it.
-                let (earlier_brief, earlier_standing) = earlier
-                    .map(|brought| (brought.brief, brought.standing))
-                    .unwrap_or_default();
+                let (earlier_brief, earlier_standing) =
+                    earlier.map(|brought| (brought.brief, brought.standing)).unwrap_or_default();
                 let brief = brief.or(earlier_brief);
                 let standing = standing.or(earlier_standing);
                 if let (Caller::Member(member), Some(key)) = (caller, key) {
@@ -1540,13 +1435,9 @@ impl BoardRuntime {
                         brief: brief.clone(),
                         standing: standing.clone(),
                     };
-                    let something =
-                        brought.message.is_some() || brought.brief.is_some() || brought.standing.is_some();
-                    if let Some(live) = self
-                        .slots()
-                        .get_mut(&key)
-                        .and_then(|slot| slot.live.as_mut())
-                        .filter(|_| something)
+                    let something = brought.message.is_some() || brought.brief.is_some() || brought.standing.is_some();
+                    if let Some(live) =
+                        self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|_| something)
                     {
                         // A Chief's or a lead's turn is kept in the store, for a Switch.
                         if let (Some(read), None) = (brought.message, key.task) {
@@ -1555,22 +1446,15 @@ impl BoardRuntime {
                         live.read_this_turn = Some(brought);
                     }
                 }
-                Ok(BoardReply::Inbox {
-                    messages,
-                    brief,
-                    standing,
-                    more,
-                    again,
-                })
+                Ok(BoardReply::Inbox { messages, brief, standing, more, again })
             }
             BoardCall::Ask { question, task_id } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
                 message(board.ask(caller, id, &question)?)
             }
             BoardCall::Answer { message_id, body } => {
-                let id = parse_label('m', &message_id).ok_or_else(|| {
-                    BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)"))
-                })?;
+                let id = parse_label('m', &message_id)
+                    .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
                 message(board.answer(caller, project, id, &body)?)
             }
         }
@@ -1590,11 +1474,7 @@ impl BoardRuntime {
     /// Waits, for a while, until the terminal of a task has ended its turn. A member reports its
     /// task from inside its turn, so whoever accepts at once arrives a moment before that turn
     /// is over. Only that terminal is waited for: its member's other tasks' go on as they are.
-    fn wait_for_the_terminal_to_rest(
-        &self,
-        key: Option<PaneKey>,
-        task_id: &str,
-    ) -> Result<(), BoardError> {
+    fn wait_for_the_terminal_to_rest(&self, key: Option<PaneKey>, task_id: &str) -> Result<(), BoardError> {
         let Some(key) = key else {
             return Ok(());
         };
@@ -1612,10 +1492,7 @@ impl BoardRuntime {
     }
 
     fn is_working(&self, key: PaneKey) -> bool {
-        self.slots()
-            .get(&key)
-            .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| live.telling.is_working())
+        self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.telling.is_working())
     }
 
     /// The terminal a member's call comes from: the Chief's or a lead's own; for a member that
@@ -1625,9 +1502,8 @@ impl BoardRuntime {
         if member.role.coordinates() {
             return PaneKey::own(member.id);
         }
-        let task = member.scope.or_else(|| {
-            self.board.ledger().open_task_of(member.id).ok().flatten().map(|task| task.id)
-        });
+        let task =
+            member.scope.or_else(|| self.board.ledger().open_task_of(member.id).ok().flatten().map(|task| task.id));
         PaneKey { member: member.id, task }
     }
 
@@ -1687,9 +1563,7 @@ impl BoardRuntime {
     /// and whether all of what they started is seen to be gone.
     fn end_panes_of(&self, member_id: i64) -> (bool, bool) {
         let mut keys: Vec<PaneKey> = self.slots().keys().filter(|key| key.member == member_id).copied().collect();
-        let had_pane = keys
-            .iter()
-            .any(|key| self.slots().get(key).is_some_and(|slot| slot.live.is_some()));
+        let had_pane = keys.iter().any(|key| self.slots().get(key).is_some_and(|slot| slot.live.is_some()));
         // Its own last, pane or no pane: what its earlier terminals left is ended there too.
         keys.retain(|key| *key != PaneKey::own(member_id));
         keys.push(PaneKey::own(member_id));
@@ -1735,9 +1609,7 @@ impl BoardRuntime {
             }
         }
         self.touched(project);
-        Ok(BoardReply::Accept {
-            task: self.board.task_view(&finished)?,
-        })
+        Ok(BoardReply::Accept { task: self.board.task_view(&finished)? })
     }
 
     // Panes
@@ -1745,10 +1617,8 @@ impl BoardRuntime {
     /// Records what the person typed into a pane, so that a draft is never typed over.
     pub fn person_typed(&self, pane_id: &str, bytes: &[u8]) {
         let mut slots = self.slots();
-        if let Some(live) = slots
-            .values_mut()
-            .filter_map(|slot| slot.live.as_mut())
-            .find(|live| live.pane_id == pane_id)
+        if let Some(live) =
+            slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
         {
             live.telling.keys(self.now_ms(), bytes);
         }
@@ -1838,12 +1708,7 @@ impl BoardRuntime {
         }
         // A terminal whose program the system could not name: nothing can be looked for
         // under it, so nothing is known to be gone.
-        if self
-            .programs()
-            .unknown
-            .iter()
-            .any(|(member, pane_id)| *member == member_id && !others.contains(pane_id))
-        {
+        if self.programs().unknown.iter().any(|(member, pane_id)| *member == member_id && !others.contains(pane_id)) {
             gone = false;
         }
         self.ended_by_the_host(member_id, ends_now);
@@ -1890,16 +1755,14 @@ impl BoardRuntime {
         let ledger = self.board.ledger();
         // Whoever leads the member: the person, or the owner of the work it holds there. The
         // board's rule says who that is.
-        let from_who_leads_it = match (
-            newest.and_then(|id| ledger.message(id).ok().flatten()),
-            ledger.member(key.member).ok().flatten(),
-        ) {
-            (Some(message), Some(member)) => {
-                let member = cf_ledger::Member { scope: key.task, ..member };
-                self.board.leads_it(&member, message.from).unwrap_or(false)
-            }
-            _ => false,
-        };
+        let from_who_leads_it =
+            match (newest.and_then(|id| ledger.message(id).ok().flatten()), ledger.member(key.member).ok().flatten()) {
+                (Some(message), Some(member)) => {
+                    let member = cf_ledger::Member { scope: key.task, ..member };
+                    self.board.leads_it(&member, message.from).unwrap_or(false)
+                }
+                _ => false,
+            };
         if !from_who_leads_it {
             return;
         }
@@ -1957,10 +1820,7 @@ impl BoardRuntime {
                 if self.next_unread(key).is_none() {
                     continue;
                 }
-                let has_pane = self
-                    .slots()
-                    .get(&key)
-                    .is_some_and(|slot| slot.live.is_some());
+                let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
                 self.more_may_have_arrived(key);
                 if has_pane {
                     self.step(key);
@@ -1980,7 +1840,11 @@ impl BoardRuntime {
         let held_no_more: Vec<PaneKey> = of_tasks
             .into_iter()
             .filter(|key| {
-                let held = self.board.ledger().open_tasks_of(key.member).map(|open| open.iter().any(|task| Some(task.id) == key.task));
+                let held = self
+                    .board
+                    .ledger()
+                    .open_tasks_of(key.member)
+                    .map(|open| open.iter().any(|task| Some(task.id) == key.task));
                 matches!(held, Ok(false))
             })
             .collect();
@@ -1993,7 +1857,11 @@ impl BoardRuntime {
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         for key in held_no_more {
-            let still = self.board.ledger().open_tasks_of(key.member).map(|open| open.iter().any(|task| Some(task.id) == key.task));
+            let still = self
+                .board
+                .ledger()
+                .open_tasks_of(key.member)
+                .map(|open| open.iter().any(|task| Some(task.id) == key.task));
             if matches!(still, Ok(false)) {
                 self.end_pane(key);
                 self.slots().remove(&key);
@@ -2217,10 +2085,7 @@ impl BoardRuntime {
         }
         // In a paused project nothing was tried: nobody is told that a member was not reached
         // while its terminal is not there. The project's own line says it is paused.
-        let has_pane = self
-            .slots()
-            .get(&key)
-            .is_some_and(|slot| slot.live.is_some());
+        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
         if !has_pane && self.is_paused(member.project_id) {
             return;
         }
@@ -2236,10 +2101,9 @@ impl BoardRuntime {
                     .held(self.now_ms(), newest)
                     .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
                 None if stopped => Some((String::new(), GaveUp::Stopped)),
-                None if slot.failed_starts >= START_TRIES => slot
-                    .start_error
-                    .clone()
-                    .map(|why| (why, GaveUp::NotStarted)),
+                None if slot.failed_starts >= START_TRIES => {
+                    slot.start_error.clone().map(|why| (why, GaveUp::NotStarted))
+                }
                 None => None,
             };
             match gave_up {
@@ -2270,8 +2134,7 @@ impl BoardRuntime {
         };
         let written = if self.board.work_under_way(key.member, key.task).unwrap_or(false) {
             // Told of by its task, and marked there: a host started again finds the mark.
-            self.board
-                .tell_of(key.member, key.task, &Trouble::NotReached { why: &why, gave_up })
+            self.board.tell_of(key.member, key.task, &Trouble::NotReached { why: &why, gave_up })
         } else {
             // The Chief, or a worker that holds no work under way there.
             self.board.tell_of_member(key.member, key.task, &why, gave_up)
@@ -2295,10 +2158,7 @@ impl BoardRuntime {
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         // Looked at again, now that nothing else changes.
-        let has_pane = self
-            .slots()
-            .get(&key)
-            .is_some_and(|slot| slot.live.is_some());
+        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
         if has_pane || self.next_unread(key).is_none() {
             return;
         }
@@ -2316,12 +2176,7 @@ impl BoardRuntime {
     /// Whether a member has work to be started for: a coordinator (the Chief, a lead) always,
     /// a worker while it holds a task. Each is started in the project's folder.
     fn has_place(&self, member: &Member) -> bool {
-        member.role.coordinates()
-            || self
-                .board
-                .ledger()
-                .open_task_of(member.id)
-                .is_ok_and(|task| task.is_some())
+        member.role.coordinates() || self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
     }
 
     /// Whether this terminal of a member's has work to be started for: the Chief's or a lead's
@@ -2331,10 +2186,7 @@ impl BoardRuntime {
             return key.task.is_none();
         }
         key.task.is_some_and(|task| {
-            self.board
-                .ledger()
-                .open_tasks_of(member.id)
-                .is_ok_and(|open| open.iter().any(|held| held.id == task))
+            self.board.ledger().open_tasks_of(member.id).is_ok_and(|open| open.iter().any(|held| held.id == task))
         })
     }
 
@@ -2366,10 +2218,7 @@ impl BoardRuntime {
                 live.read_this_turn = None;
             }
             Step::PressEnter => {
-                let pressed = self
-                    .panes
-                    .get(&live.pane_id)
-                    .is_some_and(|pane| pane.write_input(b"\r").is_ok());
+                let pressed = self.panes.get(&live.pane_id).is_some_and(|pane| pane.write_input(b"\r").is_ok());
                 if !pressed {
                     return;
                 }
@@ -2382,8 +2231,8 @@ impl BoardRuntime {
                 // Whole or not at all: the extension never reads half a line.
                 let mut partial = path.clone().into_os_string();
                 partial.push(".partial");
-                let written = std::fs::write(&partial, text::POINTER).is_ok()
-                    && std::fs::rename(&partial, path).is_ok();
+                let written =
+                    std::fs::write(&partial, text::POINTER).is_ok() && std::fs::rename(&partial, path).is_ok();
                 if !written {
                     return;
                 }
@@ -2396,34 +2245,28 @@ impl BoardRuntime {
                 };
                 let filled: Vec<String> = args
                     .iter()
-                    .map(|arg| {
-                        arg.replace("{session}", &session)
-                            .replace("{line}", text::POINTER)
-                    })
+                    .map(|arg| arg.replace("{session}", &session).replace("{line}", text::POINTER))
                     .collect();
                 let program = find_program(&self.cfg.env, program);
                 let pane_id = live.pane_id.clone();
                 // Run on a thread of its own, with a limit: a command that hangs holds up
                 // this member alone, and not for long.
                 let me = Arc::clone(self);
-                let started = std::thread::Builder::new()
-                    .name("cf-door-command".to_owned())
-                    .spawn(move || {
-                        // `None`: it did not end in time, and whether it handed the line in
-                        // is not known.
-                        let ended_well = match program {
-                            None => Some(false),
-                            Some(program) => match cf_process::Program::new(program)
-                                .args(filled)
-                                .ended_within(COMMAND_LIMIT)
-                            {
+                let started = std::thread::Builder::new().name("cf-door-command".to_owned()).spawn(move || {
+                    // `None`: it did not end in time, and whether it handed the line in
+                    // is not known.
+                    let ended_well = match program {
+                        None => Some(false),
+                        Some(program) => {
+                            match cf_process::Program::new(program).args(filled).ended_within(COMMAND_LIMIT) {
                                 Ok(Some(code)) => Some(code == 0),
                                 Ok(None) => None,
                                 Err(_) => Some(false),
-                            },
-                        };
-                        me.command_ended(key, &pane_id, ended_well, upto);
-                    });
+                            }
+                        }
+                    };
+                    me.command_ended(key, &pane_id, ended_well, upto);
+                });
                 match started {
                     Ok(_) => {
                         live.command_running = true;
@@ -2443,10 +2286,8 @@ impl BoardRuntime {
     fn command_ended(&self, key: PaneKey, pane_id: &str, ended_well: Option<bool>, upto: i64) {
         {
             let mut slots = self.slots();
-            let Some(live) = slots
-                .get_mut(&key)
-                .and_then(|slot| slot.live.as_mut())
-                .filter(|live| live.pane_id == pane_id)
+            let Some(live) =
+                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
             else {
                 return;
             };
@@ -2489,11 +2330,7 @@ impl BoardRuntime {
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = self.own_model_at_reopen(member);
         let member = own.as_ref().unwrap_or(member);
-        if self
-            .slots()
-            .get(&key)
-            .is_some_and(|slot| slot.failed_starts >= START_TRIES)
-        {
+        if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
             return;
         }
         let started = self.try_start(member, key);
@@ -2570,10 +2407,7 @@ impl BoardRuntime {
 
     fn try_start(&self, member: &Member, key: PaneKey) -> Result<(LivePane, Arc<PaneHandle>), String> {
         let ledger = self.board.ledger();
-        let project = ledger
-            .project(member.project_id)
-            .map_err(|e| e.to_string())?
-            .ok_or("its project is gone")?;
+        let project = ledger.project(member.project_id).map_err(|e| e.to_string())?.ok_or("its project is gone")?;
         let place = self.place(member, &project, key)?;
         // A member works in its own folder or is not started: a harness started anywhere else
         // would do there whatever it may do without asking.
@@ -2658,21 +2492,17 @@ impl BoardRuntime {
             mcp: Some(&mcp),
             role_brief: &brief,
         });
-        let program = find_program(&self.cfg.env, &spec.program)
-            .ok_or_else(|| format!("{} is not installed", spec.program))?;
+        let program =
+            find_program(&self.cfg.env, &spec.program).ok_or_else(|| format!("{} is not installed", spec.program))?;
         // The launch's own files, written fresh each time.
         let _ = std::fs::remove_dir_all(&launch_dir);
-        std::fs::create_dir_all(&launch_dir)
-            .map_err(|e| format!("its launch folder could not be made: {e}"))?;
+        std::fs::create_dir_all(&launch_dir).map_err(|e| format!("its launch folder could not be made: {e}"))?;
         for file in &spec.files {
             std::fs::write(&file.path, &file.contents)
                 .map_err(|e| format!("{} could not be written: {e}", file.path.display()))?;
         }
 
-        let mut config = PaneConfig::new(
-            program.to_string_lossy().into_owned(),
-            cwd.to_string_lossy().into_owned(),
-        );
+        let mut config = PaneConfig::new(program.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned());
         config.args = spec.args;
         config.env = spec.env;
         // The program is written down as a member's in the same moment it is started: nobody
@@ -2694,8 +2524,7 @@ impl BoardRuntime {
                 // Read at once, and taken only if it names this host as its starter: a
                 // number that has already passed to another process names someone else.
                 let identity = self.identities.as_ref().and_then(|identities| {
-                    cf_process::identity::of(program.pid)
-                        .filter(|its| its.starter == identities.me)
+                    cf_process::identity::of(program.pid).filter(|its| its.starter == identities.me)
                 });
                 started_as = identity;
                 programs.known.push(MemberProgram {
@@ -2736,7 +2565,13 @@ impl BoardRuntime {
         // A conversation taken up: what this terminal is started on is written down with it, to
         // tell the person's own /model in it from the board's at the next reopen.
         if spec.conversation != Named::NotKept && matches!(conversation, Some(Conversation::TakeUp { .. })) {
-            let _ = ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), SystemClock.now_ms());
+            let _ = ledger.conversation_launched(
+                member.id,
+                of_task,
+                runs.model.as_deref(),
+                runs.effort.as_deref(),
+                SystemClock.now_ms(),
+            );
         }
         Ok((
             LivePane {
@@ -2812,11 +2647,11 @@ impl BoardRuntime {
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
         self.rt.spawn(async move {
             tokio::time::sleep(SIGN_IN_STANDS).await;
-            let still = pane
-                .snapshot()
-                .root_status
-                .is_some_and(|root| root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth));
-            let its = me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.pane_id == pane_id);
+            let still = pane.snapshot().root_status.is_some_and(|root| {
+                root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth)
+            });
+            let its =
+                me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.pane_id == pane_id);
             if still && its {
                 me.moved_to_backup(key, "its harness waits to be signed in");
             }
@@ -2824,12 +2659,7 @@ impl BoardRuntime {
     }
 
     /// What a terminal's harness reports now: its state, and the line of text it sent with it.
-    fn reported(
-        self: &Arc<Self>,
-        key: PaneKey,
-        pane_id: &str,
-        report: Option<(ProgramState, Option<String>)>,
-    ) {
+    fn reported(self: &Arc<Self>, key: PaneKey, pane_id: &str, report: Option<(ProgramState, Option<String>)>) {
         let member_id = key.member;
         let (state, line) = match report {
             Some((state, line)) => (Some(state), line),
@@ -2841,10 +2671,8 @@ impl BoardRuntime {
         let errored;
         {
             let mut slots = self.slots();
-            let Some(live) = slots
-                .get_mut(&key)
-                .and_then(|slot| slot.live.as_mut())
-                .filter(|live| live.pane_id == pane_id)
+            let Some(live) =
+                slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
             else {
                 return;
             };
@@ -2861,7 +2689,13 @@ impl BoardRuntime {
                     let ledger = self.board.ledger();
                     let _ = ledger.conversation_set(member_id, of_task, &harness, &name, SystemClock.now_ms());
                     let runs = &live.started_on.1;
-                    let _ = ledger.conversation_launched(member_id, of_task, runs.model.as_deref(), runs.effort.as_deref(), SystemClock.now_ms());
+                    let _ = ledger.conversation_launched(
+                        member_id,
+                        of_task,
+                        runs.model.as_deref(),
+                        runs.effort.as_deref(),
+                        SystemClock.now_ms(),
+                    );
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
@@ -2873,7 +2707,10 @@ impl BoardRuntime {
             match (was_in_turn, live.telling.in_turn()) {
                 _ if key.task.is_some() => {}
                 (false, true) => {
-                    let _ = self.board.ledger().turn_began(member_id, live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
+                    let _ = self
+                        .board
+                        .ledger()
+                        .turn_began(member_id, live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
                 }
                 // Not as the host itself ends: the turn was cut by that, and the next host is to
                 // know it.
@@ -2895,9 +2732,7 @@ impl BoardRuntime {
                     // What the agent said came with this very report: it is this turn's.
                     // A report carries one line: the first of what was said.
                     Some(LastReply::WithReport) => {
-                        let _ = self
-                            .board
-                            .turn_ended_saying_its_first_line(member_id, key.task, line.as_deref());
+                        let _ = self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref());
                     }
                     // Its harness leaves what the agent said in a file. What is there is
                     // handed on, whatever still waits for the member: the board keeps the
@@ -2916,8 +2751,7 @@ impl BoardRuntime {
             }
         }
         if let Some((path, began)) = awaited {
-            self.rt
-                .spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
+            self.rt.spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
         }
         // What runs under its terminal is written down at each report: its harness as it
         // is once started, and what a turn has running as it begins and ends.
@@ -2932,8 +2766,7 @@ impl BoardRuntime {
         // it, and a note of an error ahead of the worker's result would send whoever reads
         // it after something that is over. It is told when the error still stands.
         if errored {
-            self.rt
-                .spawn(Arc::clone(self).told_of_an_error_that_stands(key, pane_id.to_owned(), line));
+            self.rt.spawn(Arc::clone(self).told_of_an_error_that_stands(key, pane_id.to_owned(), line));
         }
         self.wake.notify_one();
         self.announce(member_id);
@@ -2948,9 +2781,7 @@ impl BoardRuntime {
             .slots()
             .get(&key)
             .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| {
-                live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error)
-            });
+            .is_some_and(|live| live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error));
         if !stands {
             return;
         }
@@ -2963,13 +2794,7 @@ impl BoardRuntime {
         if self.moved_to_backup(key, &why) {
             return;
         }
-        let told = self.board.tell_of(
-            key.member,
-            key.task,
-            &Trouble::HarnessError {
-                said: said.as_deref(),
-            },
-        );
+        let told = self.board.tell_of(key.member, key.task, &Trouble::HarnessError { said: said.as_deref() });
         if let Ok(true) = told {
             self.announce(key.member);
             // Whoever was written to is told in turn.
@@ -2981,13 +2806,7 @@ impl BoardRuntime {
     /// everything that is held, and then the board's rule is applied with it or without.
     /// Not at all once the pane is no longer the member's, or a new turn of it began: that
     /// turn's own end is looked at.
-    async fn turn_ended_once_said(
-        self: Arc<Self>,
-        key: PaneKey,
-        pane_id: String,
-        path: PathBuf,
-        began: Option<u64>,
-    ) {
+    async fn turn_ended_once_said(self: Arc<Self>, key: PaneKey, pane_id: String, path: PathBuf, began: Option<u64>) {
         let mut said = None;
         for _ in 0..SAID_LOOKS {
             tokio::time::sleep(SAID_LOOK_EVERY).await;
@@ -3049,11 +2868,7 @@ impl BoardRuntime {
             slot.note = None;
             // A pane is started for a member that has something to read. One that ended with
             // nothing read is counted, whether it got as far as idle or not.
-            slot.failed_starts = if live.has_read {
-                0
-            } else {
-                slot.failed_starts + 1
-            };
+            slot.failed_starts = if live.has_read { 0 } else { slot.failed_starts + 1 };
             if slot.failed_starts >= START_TRIES {
                 slot.start_error = Some(if live.telling.idle_seen() {
                     format!("its harness ended {START_TRIES} times in a row without reading")
@@ -3112,10 +2927,8 @@ impl BoardRuntime {
         for key in &keys {
             shown.push((*key, self.terminal_shown(member, *key, for_the_person)?));
         }
-        let restarts_at_rest = self
-            .slots()
-            .get(&PaneKey::own(member.id))
-            .is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
+        let restarts_at_rest =
+            self.slots().get(&PaneKey::own(member.id)).is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
         let switching_to = self.board.ledger().switch_of(member.id)?.map(|switch| {
             RunsOn { model: switch.model, model_name: switch.model_name, effort: switch.effort, args: Vec::new() }
                 .words(&switch.harness)
@@ -3208,18 +3021,15 @@ impl BoardRuntime {
             let slots = self.slots();
             let slot = slots.get(&key);
             (
-                slot.and_then(|s| {
-                    s.live
-                        .as_ref()
-                        .map(|live| live.pane_id.clone())
-                        .or_else(|| s.ended_pane.clone())
-                }),
+                slot.and_then(|s| s.live.as_ref().map(|live| live.pane_id.clone()).or_else(|| s.ended_pane.clone())),
                 slot.and_then(|s| s.start_error.clone()),
             )
         };
         // The command that shows its last screen: a task's names the task.
         let screen = match key.task {
-            Some(task) if !member.role.coordinates() => format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task)),
+            Some(task) if !member.role.coordinates() => {
+                format!("cf4 screen {} {}", member.name, cf_proto::board::task_label(task))
+            }
             _ => format!("cf4 screen {}", member.name),
         };
         let start_error = start_error.map(|why| {
@@ -3342,8 +3152,7 @@ impl BoardRuntime {
             project: self.project_shown(project, caller),
             members,
             tasks,
-            unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len())
-                .unwrap_or(u32::MAX),
+            unread_for_you: u32::try_from(ledger.unread_for_person(project.id)?.len()).unwrap_or(u32::MAX),
             change,
         })
     }

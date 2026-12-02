@@ -19,8 +19,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
@@ -107,22 +107,13 @@ fn with_jobs<T>(f: impl FnOnce(&mut Vec<(u32, u64, Handle)>) -> T) -> T {
 }
 
 fn root_of(pid: u32, started: u64) -> Root {
-    Root {
-        pid,
-        started: started.to_string(),
-        tty: None,
-        group: pid,
-        session: pid,
-    }
+    Root { pid, started: started.to_string(), tty: None, group: pid, session: pid }
 }
 
 /// The process `pid`, a program this one has just started, as the system knows it.
 pub fn known(pid: u32) -> Option<Root> {
     let started = started(pid)?;
-    Some(Root {
-        session: 0,
-        ..root_of(pid, started)
-    })
+    Some(Root { session: 0, ..root_of(pid, started) })
 }
 
 /// As [`known`], for a terminal's program: it is put in a job of its own, and so is everything
@@ -163,7 +154,9 @@ fn in_a_job_of(pid: u32, roots: &[Root]) -> bool {
     };
     with_jobs(|jobs| {
         jobs.iter()
-            .filter(|(job_pid, started, _)| roots.iter().any(|root| root.pid == *job_pid && root.started == started.to_string()))
+            .filter(|(job_pid, started, _)| {
+                roots.iter().any(|root| root.pid == *job_pid && root.started == started.to_string())
+            })
             .any(|(_, _, job)| {
                 let mut inside = 0;
                 // SAFETY: both handles are open for this call; the answer is written into a local.
@@ -275,9 +268,7 @@ fn active_in(job: &Handle) -> Option<u32> {
 /// once; the handle says whether all of it is gone.
 pub fn end(root: &Root) -> Ending {
     let job = with_jobs(|jobs| {
-        let at = jobs
-            .iter()
-            .position(|(pid, started, _)| *pid == root.pid && started.to_string() == root.started)?;
+        let at = jobs.iter().position(|(pid, started, _)| *pid == root.pid && started.to_string() == root.started)?;
         Some(jobs.swap_remove(at).2)
     });
     let tree = tree_of(root);
@@ -298,9 +289,10 @@ pub fn end(root: &Root) -> Ending {
             let give_up = Instant::now() + GONE_WITHIN;
             loop {
                 let job_empty = job.as_ref().is_none_or(|job| active_in(job) == Some(0));
-                let tree_gone = tree
-                    .iter()
-                    .all(|&(pid, started)| open(pid, PROCESS_QUERY_LIMITED_INFORMATION).is_none_or(|p| has_ended(&p) || started_of(&p) != Some(started)));
+                let tree_gone = tree.iter().all(|&(pid, started)| {
+                    open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                        .is_none_or(|p| has_ended(&p) || started_of(&p) != Some(started))
+                });
                 if job_empty && tree_gone {
                     return true;
                 }

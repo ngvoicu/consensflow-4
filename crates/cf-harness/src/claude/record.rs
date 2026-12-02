@@ -26,20 +26,16 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH};
+use crate::record::{
+    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH,
+};
 
 /// Where Claude Code keeps the transcript of the session `name`: the file named `<name>.jsonl`
 /// under the `projects` folder of its config folder.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Claude Code", name)?;
-    let config = place
-        .claude_config
-        .map_or_else(|| place.home.join(".claude"), std::path::Path::to_path_buf);
-    Ok(RecordAt::Under {
-        dir: config.join("projects"),
-        depth: DEPTH,
-        path_ends_with: format!("/{name}.jsonl"),
-    })
+    let config = place.claude_config.map_or_else(|| place.home.join(".claude"), std::path::Path::to_path_buf);
+    Ok(RecordAt::Under { dir: config.join("projects"), depth: DEPTH, path_ends_with: format!("/{name}.jsonl") })
 }
 
 /// What Claude Code writes as the user's turn when the person cut its turn short.
@@ -167,9 +163,7 @@ fn user(line: &Value) -> Option<(Option<Who>, String)> {
     if says("isCompactSummary") {
         return Some((Some(Who::Summary), text));
     }
-    let holds_results = blocks(content)
-        .iter()
-        .any(|block| text_of(Some(block), "type") == Some("tool_result"));
+    let holds_results = blocks(content).iter().any(|block| text_of(Some(block), "type") == Some("tool_result"));
     let companion = says("turnCompanion") && !holds_results;
     let left_out = companion
         || says("queueTranscriptOnly")
@@ -211,9 +205,7 @@ fn is_interrupt(content: Option<&Value>, text: &str) -> bool {
 fn is_a_command(text: &str) -> bool {
     const OPENINGS: [&str; 4] = ["<command-name>", "<local-command-", "<bash-input>", "<bash-stdout>"];
     OPENINGS.iter().any(|opening| text.starts_with(opening))
-        || text
-            .strip_prefix("/compact")
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        || text.strip_prefix("/compact").is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// A message's text: text, or the text blocks of a list, a line each.
@@ -303,9 +295,7 @@ fn model_of(line: &Value) -> Option<&str> {
 /// The model an entry's `fallback` block says Claude Code moved to.
 fn fallback_to(line: &Value) -> Option<&str> {
     let content = field(field(Some(line), "message"), "content");
-    let fallback = blocks(content)
-        .iter()
-        .find(|block| text_of(Some(block), "type") == Some("fallback"))?;
+    let fallback = blocks(content).iter().find(|block| text_of(Some(block), "type") == Some("fallback"))?;
     text_of(field(Some(fallback), "to"), "model")
 }
 
@@ -334,10 +324,7 @@ mod tests {
         let read = entries(FIXTURE);
         assert_eq!(
             said(&read[..2]),
-            [
-                (Who::Person, PROMPT, Some(1_793_606_754_992)),
-                (Who::Agent, "DONE.", Some(1_793_606_767_567)),
-            ]
+            [(Who::Person, PROMPT, Some(1_793_606_754_992)), (Who::Agent, "DONE.", Some(1_793_606_767_567)),]
         );
         // The compaction's summary, in the user's place: the harness's own words.
         assert_eq!(read.len(), 3);
@@ -386,7 +373,8 @@ mod tests {
     #[test]
     fn what_claude_code_writes_of_its_own_and_what_a_sidechain_says_are_left_out() {
         let user = |extra: Value, content: Value| {
-            let mut line = json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": content}});
+            let mut line =
+                json!({"type": "user", "isSidechain": false, "message": {"role": "user", "content": content}});
             for (key, value) in extra.as_object().unwrap() {
                 line[key] = value.clone();
             }
@@ -394,7 +382,10 @@ mod tests {
         };
         let lines = [
             user(json!({"isMeta": true}), json!("<local-command-caveat>Run by the user.</local-command-caveat>")),
-            user(json!({"isMeta": true, "rowSource": "local"}), json!("A report Claude Code keeps for the model's next turn.")),
+            user(
+                json!({"isMeta": true, "rowSource": "local"}),
+                json!("A report Claude Code keeps for the model's next turn."),
+            ),
             user(json!({}), json!("<command-name>/model</command-name><command-args>haiku</command-args>")),
             user(json!({}), json!("<local-command-stdout>Set model to Haiku</local-command-stdout>")),
             user(json!({}), json!("<bash-input>ls</bash-input>")),
@@ -404,11 +395,20 @@ mod tests {
             // Claude Code's own record of an interrupt, which no one typed.
             user(json!({}), json!([{"type": "text", "text": "[Request interrupted by user]"}])),
             user(json!({}), json!([{"type": "text", "text": "[Request interrupted by user for tool use]"}])),
-            user(json!({}), json!([{"type": "tool_result", "tool_use_id": "t2", "content": "stopped", "is_error": true}, {"type": "text", "text": "[Request interrupted by user for tool use]"}])),
+            user(
+                json!({}),
+                json!([{"type": "tool_result", "tool_use_id": "t2", "content": "stopped", "is_error": true}, {"type": "text", "text": "[Request interrupted by user for tool use]"}]),
+            ),
             user(json!({"turnCompanion": true}), json!("[Image: source: /tmp/a.png]")),
             user(json!({"queueTranscriptOnly": true}), json!("jobs left running")),
-            user(json!({"promptSource": "system", "turnOrigin": "task_notification"}), json!("<task-notification>done</task-notification>")),
-            user(json!({"promptSource": "system", "origin": {"kind": "task-notification"}}), json!("<task-notification>ended</task-notification>")),
+            user(
+                json!({"promptSource": "system", "turnOrigin": "task_notification"}),
+                json!("<task-notification>done</task-notification>"),
+            ),
+            user(
+                json!({"promptSource": "system", "origin": {"kind": "task-notification"}}),
+                json!("<task-notification>ended</task-notification>"),
+            ),
             user(json!({}), json!([{"type": "tool_result", "tool_use_id": "t1", "content": "output"}])),
             user(json!({"isSidechain": true}), json!("a subagent's prompt")),
             json!({"type": "assistant", "isSidechain": true, "uuid": "s1", "message": {"id": "m-side", "content": [{"type": "text", "text": "a subagent's answer"}]}}),
@@ -426,16 +426,22 @@ mod tests {
 
     #[test]
     fn a_message_written_in_several_lines_is_one_entry_until_it_holds_a_tools_result() {
-        let assistant = |uuid: &str, at: &str, content: Value| {
-            json!({"type": "assistant", "isSidechain": false, "uuid": uuid, "timestamp": at, "message": {"id": "m1", "content": content}})
-        };
+        let assistant = |uuid: &str, at: &str, content: Value| json!({"type": "assistant", "isSidechain": false, "uuid": uuid, "timestamp": at, "message": {"id": "m1", "content": content}});
         let lines = [
             assistant("a1", "2026-11-02T08:00:00.000Z", json!([{"type": "thinking", "thinking": "first"}])),
             assistant("a2", "2026-11-02T08:00:01.000Z", json!([{"type": "text", "text": "Reading."}])),
             assistant("a3", "2026-11-02T08:00:02.000Z", json!([{"type": "text", "text": "Then asking."}])),
-            assistant("a4", "2026-11-02T08:00:03.000Z", json!([{"type": "server_tool_use", "id": "s1", "name": "advisor", "input": {}}])),
+            assistant(
+                "a4",
+                "2026-11-02T08:00:03.000Z",
+                json!([{"type": "server_tool_use", "id": "s1", "name": "advisor", "input": {}}]),
+            ),
             // The advisor's result, in the message itself: what the message says next is after it.
-            assistant("a5", "2026-11-02T08:00:04.000Z", json!([{"type": "advisor_tool_result", "tool_use_id": "s1", "content": {}}])),
+            assistant(
+                "a5",
+                "2026-11-02T08:00:04.000Z",
+                json!([{"type": "advisor_tool_result", "tool_use_id": "s1", "content": {}}]),
+            ),
             assistant("a6", "2026-11-02T08:00:05.000Z", json!([{"type": "text", "text": "Advised."}])),
         ];
         assert_eq!(
@@ -497,7 +503,8 @@ mod tests {
 
     #[test]
     fn the_last_assistant_entry_says_the_model_and_the_effort_a_flagless_resume_would_lose() {
-        let lines = [typed("Hi"), on("claude-haiku-5-5", Some("low")), typed("More"), on("claude-haiku-5-5", Some("low"))];
+        let lines =
+            [typed("Hi"), on("claude-haiku-5-5", Some("low")), typed("More"), on("claude-haiku-5-5", Some("low"))];
         assert_eq!(last_used(&text(&lines)), ran_on("claude-haiku-5-5", Some("low"), false));
     }
 
@@ -543,7 +550,11 @@ mod tests {
         // The person's `/model` back to Sonnet after it, with an Opus turn between: theirs.
         let chosen = [
             &lines[..],
-            &[on("claude-opus-5-5", Some("high")), typed("<command-name>/model</command-name>"), on("claude-sonnet-5-5", Some("low"))],
+            &[
+                on("claude-opus-5-5", Some("high")),
+                typed("<command-name>/model</command-name>"),
+                on("claude-sonnet-5-5", Some("low")),
+            ],
         ]
         .concat();
         assert_eq!(last_used(&text(&chosen)), ran_on("claude-sonnet-5-5", Some("low"), false));

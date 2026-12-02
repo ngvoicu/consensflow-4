@@ -8,7 +8,7 @@
 //! message goes in by `codex queue` once the board knows the thread, which every tool call
 //! names; until then the board's one line is typed.
 
-use crate::{Conversation, Named, DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
+use crate::{Conversation, DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, Named, StatusSource};
 
 mod record;
 
@@ -56,10 +56,7 @@ const FLAGS: &[Flag] = &[
               commands the agent runs; Codex does not pass the pane's own \
               environment on when the person's config says inherit = \"core\"",
     },
-    Flag {
-        flag: "-m <model>",
-        why: "only when the team member names a model",
-    },
+    Flag { flag: "-m <model>", why: "only when the team member names a model" },
     Flag {
         flag: "-c model_reasoning_effort=<effort>",
         why: "only when the team member's model was picked at an effort: one setting for this run",
@@ -97,10 +94,8 @@ fn toml_string(text: &str) -> String {
 }
 
 fn toml_table(pairs: &[(String, String)]) -> String {
-    let inner: Vec<String> = pairs
-        .iter()
-        .map(|(name, value)| format!("{}={}", toml_string(name), toml_string(value)))
-        .collect();
+    let inner: Vec<String> =
+        pairs.iter().map(|(name, value)| format!("{}={}", toml_string(name), toml_string(value))).collect();
     format!("{{{}}}", inner.join(","))
 }
 
@@ -131,11 +126,7 @@ const INITIALIZE_ID: u64 = 1;
 /// What the pages of `model/list` list, the hidden models left out. Stale where `fetched` (when
 /// Codex's copy was fetched, if it kept one) is more than [`MODELS_FRESH_MS`] before `at`. Fails
 /// where it lists no model.
-fn models_listed(
-    pages: &[serde_json::Value],
-    fetched: Option<i64>,
-    at: i64,
-) -> Result<cf_proto::ModelListing, String> {
+fn models_listed(pages: &[serde_json::Value], fetched: Option<i64>, at: i64) -> Result<cf_proto::ModelListing, String> {
     use serde_json::Value;
     let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
     let models: Vec<cf_proto::ModelChoice> = pages
@@ -342,10 +333,7 @@ impl Harness for Codex {
     /// By `codex --help` (0.172): `resume` and `fork` are commands of its own that say which
     /// session it is to be in; a member whose own arguments hold one gets none added.
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        own_args
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| arg == "resume" || arg == "fork")
+        own_args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == "resume" || arg == "fork")
     }
 
     /// `-m`/`--model`, and the settings `model` and `model_reasoning_effort` given with
@@ -428,18 +416,11 @@ impl Harness for Codex {
         }
         // What must reach the agent's commands. PATH is left to the pane's own environment:
         // Codex passes that one on, and adds to it itself.
-        let mut for_commands: Vec<(String, String)> = member
-            .agent_env
-            .iter()
-            .filter(|(name, _)| name != "PATH")
-            .cloned()
-            .collect();
+        let mut for_commands: Vec<(String, String)> =
+            member.agent_env.iter().filter(|(name, _)| name != "PATH").cloned().collect();
         for_commands.push(("CF4_SESSION_FROM".to_owned(), THREAD_IN_ENV.to_owned()));
         for (name, value) in &for_commands {
-            set(
-                format!("shell_environment_policy.set.{name}"),
-                toml_string(value),
-            );
+            set(format!("shell_environment_policy.set.{name}"), toml_string(value));
         }
         if let Some(model) = member.model {
             args.push("-m".to_owned());
@@ -471,9 +452,7 @@ impl Harness for Codex {
             files: Vec::new(),
             door: DeliveryDoor::Command {
                 program: "codex".to_owned(),
-                args: ["queue", "--thread", "{session}", "--message", "{line}"]
-                    .map(str::to_owned)
-                    .to_vec(),
+                args: ["queue", "--thread", "{session}", "--message", "{line}"].map(str::to_owned).to_vec(),
                 // Codex takes keys that arrive in a burst for a paste; Enter waits it out.
                 enter_after_ms: 300,
                 // A queued message is picked up some seconds after it is queued.
@@ -527,11 +506,9 @@ mod tests {
 
     /// The value given to `-c <key>=`, when it is given.
     fn config<'a>(spec: &'a LaunchSpec, key: &str) -> Option<&'a str> {
-        spec.args.windows(2).find_map(|pair| {
-            (pair[0] == "-c")
-                .then(|| pair[1].strip_prefix(key)?.strip_prefix('='))
-                .flatten()
-        })
+        spec.args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-c").then(|| pair[1].strip_prefix(key)?.strip_prefix('=')).flatten())
     }
 
     #[test]
@@ -566,7 +543,17 @@ mod tests {
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
         // A member's own word on approvals or the sandbox is dropped before the launch: it
         // never asks, and runs outside Codex's sandbox.
-        for own in [&["-a", "never"][..], &["--ask-for-approval=on-request"], &["-s", "workspace-write"], &["--sandbox", "read-only"], &["--full-auto"], &[bypass], &["-c", "approval_policy=\"on-request\""], &["-c", "sandbox_mode=\"read-only\""], &["-c", "projects.\"/p\".trust_level=\"untrusted\""]] {
+        for own in [
+            &["-a", "never"][..],
+            &["--ask-for-approval=on-request"],
+            &["-s", "workspace-write"],
+            &["--sandbox", "read-only"],
+            &["--full-auto"],
+            &[bypass],
+            &["-c", "approval_policy=\"on-request\""],
+            &["-c", "sandbox_mode=\"read-only\""],
+            &["-c", "projects.\"/p\".trust_level=\"untrusted\""],
+        ] {
             let mut own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
             own.push("--verbose".to_owned());
             assert_eq!(Codex.own_pick(&own).rest, ["--verbose"], "{own:?}");
@@ -639,10 +626,7 @@ mod tests {
             config(&spec, "shell_environment_policy.set.GIT_CONFIG_GLOBAL"),
             Some("\"/copies/demo/T-1.gitconfig\"")
         );
-        assert_eq!(
-            config(&spec, "shell_environment_policy.set.CF4_SESSION_FROM"),
-            Some("\"CODEX_THREAD_ID\"")
-        );
+        assert_eq!(config(&spec, "shell_environment_policy.set.CF4_SESSION_FROM"), Some("\"CODEX_THREAD_ID\""));
         // PATH rides in the pane's own environment, which Codex passes on and adds to.
         assert_eq!(config(&spec, "shell_environment_policy.set.PATH"), None);
         assert!(spec.env.contains(&("PATH".to_owned(), "/app:/usr/bin".to_owned())));
@@ -839,7 +823,11 @@ mod tests {
             assert_eq!(written[3]["params"]["cursor"], "n");
             assert_eq!(written[2]["params"]["includeHidden"], false);
             // Codex's copy was fetched a minute before the read: the account's list.
-            let ended = Ended { at: 1_793_217_203_955, also: Some(r#"{"fetched_at":"2026-10-28T19:52:23.955Z"}"#.to_owned()), ..Ended::default() };
+            let ended = Ended {
+                at: 1_793_217_203_955,
+                also: Some(r#"{"fetched_at":"2026-10-28T19:52:23.955Z"}"#.to_owned()),
+                ..Ended::default()
+            };
             let listing = read.exchange.listing(&ended).unwrap();
             let ids: Vec<&str> = listing.models.iter().map(|model| &*model.id).collect();
             assert_eq!(ids, ["a", "b"]);
@@ -855,7 +843,8 @@ mod tests {
                 let mut read = Codex.model_read(&place).unwrap();
                 let mut answer = json!({ "id": 2 });
                 answer["result"] = page(recorded);
-                let talked = talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), line(&answer)]).unwrap();
+                let talked =
+                    talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), line(&answer)]).unwrap();
                 assert!(talked.done, "one page: no next cursor");
                 read.exchange.listing(&Ended { at: 1_793_217_203_955, also, ..Ended::default() }).unwrap()
             };
@@ -875,7 +864,9 @@ mod tests {
             let mut read = Codex.model_read(&place).unwrap();
             assert!(read.also_read.is_none(), "Codex's folder is not known");
             let mut lines = vec![line(&json!({ "id": 1, "result": {} }))];
-            lines.extend((2..20).map(|id| line(&json!({ "id": id, "result": { "data": [{ "model": format!("m{id}") }], "nextCursor": "more" } }))));
+            lines.extend((2..20).map(|id| {
+                line(&json!({ "id": id, "result": { "data": [{ "model": format!("m{id}") }], "nextCursor": "more" } }))
+            }));
             let talked = talk(&mut *read.exchange, &lines).unwrap();
             assert!(talked.done);
             assert_eq!(sent(&talked).iter().filter(|line| line["method"] == "model/list").count(), 10);
@@ -890,7 +881,10 @@ mod tests {
             let mut read = Codex.model_read(&place).unwrap();
             let refused = talk(
                 &mut *read.exchange,
-                &[line(&json!({ "id": 1, "result": {} })), line(&json!({ "id": 2, "error": { "message": "not now" } }))],
+                &[
+                    line(&json!({ "id": 1, "result": {} })),
+                    line(&json!({ "id": 2, "error": { "message": "not now" } })),
+                ],
             );
             assert_eq!(refused.unwrap_err(), "codex app-server refused model/list: not now");
             let mut read = Codex.model_read(&place).unwrap();
@@ -907,7 +901,10 @@ mod tests {
             let ended = Ended { at: AT, code: Some(0), by_itself: true, ..Ended::default() };
             assert_eq!(read.exchange.listing(&ended).unwrap_err(), "codex app-server ended before it answered");
             let read = Codex.model_read(&place).unwrap();
-            assert_eq!(read.exchange.listing(&Ended::default()).unwrap_err(), "codex app-server did not answer within 30 s");
+            assert_eq!(
+                read.exchange.listing(&Ended::default()).unwrap_err(),
+                "codex app-server did not answer within 30 s"
+            );
         }
     }
 }

@@ -218,7 +218,8 @@ fn scripted_models(text: &str, at: i64) -> Result<cf_proto::ModelListing, String
         .filter_map(|line| {
             let mut words = line.split(' ');
             let mut model = cf_proto::ModelChoice::new(words.next()?, line);
-            model.efforts = words.next().map(|efforts| efforts.split(',').map(str::to_owned).collect()).unwrap_or_default();
+            model.efforts =
+                words.next().map(|efforts| efforts.split(',').map(str::to_owned).collect()).unwrap_or_default();
             Some(model)
         })
         .collect();
@@ -262,7 +263,11 @@ impl Harness for Scripted {
     }
 
     /// Its record of a conversation: `<home>/records/<name>.txt`.
-    fn record_at(&self, place: &cf_harness::record::RecordPlace<'_>, name: &str) -> Result<cf_harness::record::RecordAt, String> {
+    fn record_at(
+        &self,
+        place: &cf_harness::record::RecordPlace<'_>,
+        name: &str,
+    ) -> Result<cf_harness::record::RecordAt, String> {
         Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
     }
 
@@ -308,10 +313,13 @@ impl Harness for Scripted {
         }
         // With no arguments of its own (a Switch to another harness takes none of the old
         // one's), it finds its steps by the member's name, beside the others.
-        let by_name: Vec<String> = match (member.args.is_empty(), member.launch_dir.ancestors().nth(3), member.launch_dir.file_name()) {
-            (true, Some(root), Some(name)) => vec![root.join(format!("{}.steps", name.to_string_lossy())).to_string_lossy().into_owned()],
-            _ => Vec::new(),
-        };
+        let by_name: Vec<String> =
+            match (member.args.is_empty(), member.launch_dir.ancestors().nth(3), member.launch_dir.file_name()) {
+                (true, Some(root), Some(name)) => {
+                    vec![root.join(format!("{}.steps", name.to_string_lossy())).to_string_lossy().into_owned()]
+                }
+                _ => Vec::new(),
+            };
         let own_args: &[String] = if by_name.is_empty() { member.args } else { &by_name };
         let program = member.launch_dir.join("standin.sh");
         let door_file = member.launch_dir.join("door.txt");
@@ -335,10 +343,7 @@ impl Harness for Scripted {
         let door = match self.door {
             Door::TypedLine => DeliveryDoor::TypedLine { enter_after_ms: 50 },
             Door::File => {
-                env.push((
-                    "STANDIN_DOOR".to_owned(),
-                    door_file.to_string_lossy().into_owned(),
-                ));
+                env.push(("STANDIN_DOOR".to_owned(), door_file.to_string_lossy().into_owned()));
                 DeliveryDoor::File { path: door_file }
             }
             Door::Command => {
@@ -347,10 +352,7 @@ impl Harness for Scripted {
                 let queue = member.launch_dir.join("queue-{session}.txt");
                 env.push(("STANDIN_SESSION".to_owned(), "sess-1".to_owned()));
                 env.push(("CF4_SESSION_FROM".to_owned(), "STANDIN_SESSION".to_owned()));
-                env.push((
-                    "STANDIN_QUEUE".to_owned(),
-                    queue.to_string_lossy().replace("{session}", "sess-1"),
-                ));
+                env.push(("STANDIN_QUEUE".to_owned(), queue.to_string_lossy().replace("{session}", "sess-1")));
                 DeliveryDoor::Command {
                     program: "/bin/sh".to_owned(),
                     args: vec![
@@ -389,7 +391,10 @@ impl Harness for Scripted {
         if let (Some(cf_harness::Conversation::New { name } | cf_harness::Conversation::TakeUp { name }), Some(root)) =
             (member.conversation, member.launch_dir.ancestors().nth(3))
         {
-            env.push(("STANDIN_RECORD".to_owned(), root.join("home/records").join(format!("{name}.txt")).to_string_lossy().into_owned()));
+            env.push((
+                "STANDIN_RECORD".to_owned(),
+                root.join("home/records").join(format!("{name}.txt")).to_string_lossy().into_owned(),
+            ));
         }
         let named = match member.conversation {
             Some(cf_harness::Conversation::New { name }) => {
@@ -410,10 +415,7 @@ impl Harness for Scripted {
             program: "/bin/sh".to_owned(),
             args,
             env,
-            files: vec![LaunchFile {
-                path: program,
-                contents: STANDIN.to_owned(),
-            }],
+            files: vec![LaunchFile { path: program, contents: STANDIN.to_owned() }],
             door,
             status: StatusSource { settle_ms: 100 },
             briefed: self.briefed,
@@ -447,7 +449,11 @@ impl Harness for Other {
         self.1.pick_flags()
     }
 
-    fn record_at(&self, place: &cf_harness::record::RecordPlace<'_>, name: &str) -> Result<cf_harness::record::RecordAt, String> {
+    fn record_at(
+        &self,
+        place: &cf_harness::record::RecordPlace<'_>,
+        name: &str,
+    ) -> Result<cf_harness::record::RecordAt, String> {
         self.1.record_at(place, name)
     }
 
@@ -489,18 +495,12 @@ fn board_config(root: &Path, harnesses: Vec<Arc<dyn Harness>>, env: Env) -> Boar
 
 /// The environment a scene's members are started in: no harness of the person's is found.
 fn scene_env(root: &Path) -> Env {
-    Env::from_pairs([
-        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
-        ("HOME", root.join("home").into_os_string()),
-    ])
+    Env::from_pairs([("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()), ("HOME", root.join("home").into_os_string())])
 }
 
 /// Whether a process is there.
 fn is_running(pid: u32) -> bool {
-    Program::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .is_ok_and(|done| done.success())
+    Program::new("kill").args(["-0", &pid.to_string()]).output().is_ok_and(|done| done.success())
 }
 
 /// The body of a host that runs as a process of its own: this test program, started again
@@ -529,7 +529,11 @@ fn the_host_as_a_process_of_its_own() {
     // The stand-in comes with its second, another harness to switch a Chief or a lead to.
     let harnesses: Vec<Arc<dyn Harness>> = match words.strip_prefix("real ") {
         Some(_) => vec![harness],
-        None => vec![harness, Arc::new(Other("other", Scripted::from_words(&words))), Arc::new(Other("codex", Scripted::from_words(&words)))],
+        None => vec![
+            harness,
+            Arc::new(Other("other", Scripted::from_words(&words))),
+            Arc::new(Other("codex", Scripted::from_words(&words))),
+        ],
     };
     let mut config = board_config(&root, harnesses, members_env);
     // A test can have a host that only lists what a killed host's terminals left.
@@ -539,13 +543,9 @@ fn the_host_as_a_process_of_its_own() {
     // A test can have a host that ends at once at a named step of a change, as a crash does.
     config.crash_at = env.text("CF4_TEST_CRASH_AT").map(str::to_owned);
     let server = HostServer::new(root.join("host.sock")).with_board(config);
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async move {
-            server.run().await.unwrap();
-        });
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+        server.run().await.unwrap();
+    });
 }
 
 impl Host {
@@ -620,11 +620,7 @@ impl Host {
                 .output()
                 .is_ok_and(|done| done.success())
         });
-        Self {
-            socket,
-            here: None,
-            apart: Some((pid, words.to_owned())),
-        }
+        Self { socket, here: None, apart: Some((pid, words.to_owned())) }
     }
 
     /// Waits until a host that is a process of its own has ended by itself, as one a test
@@ -652,20 +648,12 @@ impl Host {
         let server = HostServer::new(&socket).with_board(board_config(root, harnesses, env));
         let shutdown = server.shutdown_handle();
         let thread = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async move {
-                    server.run().await.unwrap();
-                });
+            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async move {
+                server.run().await.unwrap();
+            });
         });
         wait(5, "the host's socket", || socket.exists());
-        Self {
-            socket,
-            here: Some((shutdown, thread)),
-            apart: None,
-        }
+        Self { socket, here: Some((shutdown, thread)), apart: None }
     }
 
     fn stop(&mut self) {
@@ -676,10 +664,8 @@ impl Host {
         // A process of its own is asked to stop as the person asks it; one that does not
         // is ended, so that no test leaves a host behind.
         if let Some((pid, _)) = self.apart.take() {
-            let _ = Program::new(env!("CARGO_BIN_EXE_cf4"))
-                .args(["host", "stop"])
-                .env("CF4_SOCKET", &self.socket)
-                .output();
+            let _ =
+                Program::new(env!("CARGO_BIN_EXE_cf4")).args(["host", "stop"]).env("CF4_SOCKET", &self.socket).output();
             let deadline = Instant::now() + Duration::from_secs(10);
             while is_running(pid) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));
@@ -712,11 +698,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .cwd(dir)
         .output()
         .unwrap();
-    assert!(
-        done.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&done.stderr)
-    );
+    assert!(done.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
     String::from_utf8_lossy(&done.stdout).into_owned()
 }
 
@@ -751,32 +733,17 @@ impl Drop for Scene {
 
 impl Scene {
     fn new(door: Door) -> Self {
-        Self::with(Scripted {
-            door,
-            start: Start::Normal,
-            briefed: true,
-            says: Says::Nothing,
-        })
+        Self::with(Scripted { door, start: Start::Normal, briefed: true, says: Says::Nothing })
     }
 
     /// A scene whose stand-in hands over what the agent said as a turn ends.
     fn saying() -> Self {
-        Self::with(Scripted {
-            door: Door::TypedLine,
-            start: Start::Normal,
-            briefed: true,
-            says: Says::InAFile,
-        })
+        Self::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::InAFile })
     }
 
     /// A scene whose stand-in sends what the agent said with its report of the turn's end.
     fn saying_with_its_report() -> Self {
-        Self::with(Scripted {
-            door: Door::TypedLine,
-            start: Start::Normal,
-            briefed: true,
-            says: Says::WithItsReport,
-        })
+        Self::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::WithItsReport })
     }
 
     fn with(harness: Scripted) -> Self {
@@ -882,14 +849,7 @@ impl Scene {
             }
         }
         let host = host(&root);
-        let scene = Self {
-            _tmp: tmp,
-            root,
-            project,
-            out,
-            host,
-            borrowed,
-        };
+        let scene = Self { _tmp: tmp, root, project, out, host, borrowed };
         scene.cf4(&["project", "add"]);
         scene
     }
@@ -934,24 +894,26 @@ impl Scene {
     fn member(&self, name: &str, role: &str, steps: &[&str]) {
         let file = self.root.join(format!("{name}.steps"));
         std::fs::write(&file, steps.join("\n") + "\n").unwrap();
-        self.cf4(&[
-            "team",
-            "add",
-            name,
-            "--role",
-            role,
-            "--harness",
-            "scripted",
-            "--",
-            &file.to_string_lossy(),
-        ]);
+        self.cf4(&["team", "add", name, "--role", role, "--harness", "scripted", "--", &file.to_string_lossy()]);
     }
 
     /// A member of a role and work tier, as `member` adds one.
     fn member_tiered(&self, name: &str, role: &str, tier: &str, steps: &[&str]) {
         let file = self.root.join(format!("{name}.steps"));
         std::fs::write(&file, steps.join("\n") + "\n").unwrap();
-        let added = self.cf4(&["team", "add", name, "--role", role, "--tier", tier, "--harness", "scripted", "--", &file.to_string_lossy()]);
+        let added = self.cf4(&[
+            "team",
+            "add",
+            name,
+            "--role",
+            role,
+            "--tier",
+            tier,
+            "--harness",
+            "scripted",
+            "--",
+            &file.to_string_lossy(),
+        ]);
         assert!(!added.contains("refused"), "{added}");
     }
 
@@ -964,11 +926,7 @@ impl Scene {
     }
 
     fn task_state(&self, id: &str) -> Option<TaskState> {
-        self.board()
-            .tasks
-            .iter()
-            .find(|task| task.id == id)
-            .map(|task| task.state)
+        self.board().tasks.iter().find(|task| task.id == id).map(|task| task.state)
     }
 
     fn wait_task(&self, id: &str, state: TaskState) {
@@ -976,9 +934,7 @@ impl Scene {
     }
 
     fn wait_task_for(&self, secs: u64, id: &str, state: TaskState) {
-        wait(secs, &format!("{id} to be {state:?}"), || {
-            self.task_state(id) == Some(state)
-        });
+        wait(secs, &format!("{id} to be {state:?}"), || self.task_state(id) == Some(state));
     }
 
     /// As [`Scene::wait_task_for`], for a real harness: when the time is up, the board and
@@ -1041,10 +997,7 @@ fn a_chief_and_a_worker_finish_a_task(door: Door) {
     // The worker worked in the project's own folder, and its file is there as it wrote
     // it: accepting its result changed nothing there.
     assert_eq!(scene.out("worker-cwd.txt").trim(), scene.project.to_string_lossy());
-    assert_eq!(
-        std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(),
-        "hi\n"
-    );
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
 
     // The worker's pane is gone, and nothing is left unread.
     wait(30, "the worker's terminal to be ended", || {
@@ -1127,7 +1080,10 @@ fn the_demo_fails_at_once_when_the_task_was_accepted_with_the_wrong_file() {
     let wrong = "cf4 inbox > /dev/null && echo hello > hello.txt && cf4 task finish 'hello.txt holds hi'";
     let (passed, said) = demo_verdict(wrong, DEMO_CHIEF, 60);
     assert!(!passed, "{said}");
-    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"hello\\n\" and not \"hi\"."), "{said}");
+    assert!(
+        said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"hello\\n\" and not \"hi\"."),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1149,7 +1105,9 @@ fn the_demo_does_not_take_an_earlier_line_of_the_chiefs_for_its_result() {
     let (passed, said) = demo_verdict_after(Some("w1 will report T-1 to you."), worker, &chief, 12);
     assert!(!passed, "{said}");
     assert!(
-        said.starts_with("DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."),
+        said.starts_with(
+            "DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."
+        ),
         "{said}"
     );
 }
@@ -1160,7 +1118,10 @@ fn the_demo_fails_when_the_file_holds_other_bytes_that_print_alike() {
     let worker = "cf4 inbox > /dev/null && printf 'h\\000i' > hello.txt && cf4 task finish 'hello.txt holds hi'";
     let (passed, said) = demo_verdict(worker, DEMO_CHIEF, 60);
     assert!(!passed, "{said}");
-    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"h\\x00i\" and not \"hi\"."), "{said}");
+    assert!(
+        said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"h\\x00i\" and not \"hi\"."),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1169,7 +1130,9 @@ fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
     let (passed, said) = demo_verdict(DEMO_WORKER, silent_chief, 12);
     assert!(!passed, "{said}");
     assert!(
-        said.starts_with("DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."),
+        said.starts_with(
+            "DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."
+        ),
         "{said}"
     );
 }
@@ -1212,10 +1175,7 @@ fn a_turn_that_ends_with_the_task_unfinished_is_nudged_and_the_mcp_server_finish
     assert!(nudge.contains("T-1 is not finished"), "{nudge}");
     let done: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     assert_eq!(done["result"]["isError"], false, "{done}");
-    assert_eq!(
-        scene.board().tasks[0].result.as_deref(),
-        Some("finished through MCP")
-    );
+    assert_eq!(scene.board().tasks[0].result.as_deref(), Some("finished through MCP"));
 
     // With no Chief, the result is the person's to read.
     let mine = scene.cf4(&["inbox"]);
@@ -1228,20 +1188,14 @@ fn a_question_goes_up_its_answer_comes_back_and_the_person_accepts() {
     scene.member(
         "chief",
         "chief",
-        &[
-            &format!("cf4 inbox > {} && cf4 answer m-2 'Use hi.'", scene.o("question.txt")),
-            "cf4 inbox > /dev/null",
-        ],
+        &[&format!("cf4 inbox > {} && cf4 answer m-2 'Use hi.'", scene.o("question.txt")), "cf4 inbox > /dev/null"],
     );
     scene.member(
         "w1",
         "worker",
         &[
             "cf4 inbox > /dev/null && cf4 ask 'Which greeting?'",
-            &format!(
-                "cf4 inbox > {} && echo hi > hello.txt && cf4 task finish 'used hi'",
-                scene.o("answer.txt")
-            ),
+            &format!("cf4 inbox > {} && echo hi > hello.txt && cf4 task finish 'used hi'", scene.o("answer.txt")),
         ],
     );
     scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
@@ -1291,10 +1245,7 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
     let pane_id = pane_id.unwrap();
 
     // The person types half a message into the worker's terminal, and does not send it.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let typed = |text: &[u8]| {
         use base64::Engine as _;
         let request = HostRequest::PaneInput {
@@ -1302,9 +1253,7 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
             data_base64: base64::engine::general_purpose::STANDARD.encode(text),
         };
         runtime.block_on(async {
-            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
-                .await
-                .unwrap();
+            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
             assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
         });
     };
@@ -1323,9 +1272,7 @@ fn a_draft_in_the_terminal_holds_the_boards_line_until_it_is_sent() {
 
     // The person sends the draft. Only then is the member told, and it reads what was held.
     typed(b"\r");
-    wait(15, "the held message to be read", || {
-        scene.out("after-draft.txt").contains("One more thing.")
-    });
+    wait(15, "the held message to be read", || scene.out("after-draft.txt").contains("One more thing."));
     assert!(scene.out.join("draft-was-sent").exists());
 }
 
@@ -1367,12 +1314,7 @@ fn a_member_the_person_stopped_is_not_started_until_they_start_it_again() {
     scene.host.stop();
     scene.host = Host::start(
         &scene.root,
-        Scripted {
-            door: Door::TypedLine,
-            start: Start::Normal,
-            briefed: true,
-            says: Says::Nothing,
-        },
+        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing },
     );
     std::thread::sleep(Duration::from_millis(1500));
     let now = member(&scene);
@@ -1381,9 +1323,7 @@ fn a_member_the_person_stopped_is_not_started_until_they_start_it_again() {
     // Started again by the person, it reads what waited.
     let said = scene.cf4(&["team", "start", "w1"]);
     assert!(said.contains("w1 is started"), "{said}");
-    wait(15, "the message that waited to be read", || {
-        scene.out("after-start.txt").contains("One more thing.")
-    });
+    wait(15, "the message that waited to be read", || scene.out("after-start.txt").contains("One more thing."));
     assert!(!member(&scene).stopped);
 
     // A member that is not there cannot be stopped.
@@ -1401,9 +1341,8 @@ fn each_change_of_the_board_is_announced_with_a_number_that_counts_up() {
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     let before = scene.board().change;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let (client, _) = runtime.block_on(async {
-        HostClient::connect(&scene.host.socket, "the person's window").await.unwrap()
-    });
+    let (client, _) =
+        runtime.block_on(async { HostClient::connect(&scene.host.socket, "the person's window").await.unwrap() });
     let mut events = client.subscribe();
 
     scene.cf4(&["task", "new", "One"]);
@@ -1438,10 +1377,7 @@ fn asked_of(scene: &Scene, project: Option<String>, call: cf_proto::BoardCall) -
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
-        client
-            .request(HostRequest::Board { member: None, project, call, session: None })
-            .await
-            .unwrap()
+        client.request(HostRequest::Board { member: None, project, call, session: None }).await.unwrap()
     })
 }
 
@@ -1455,10 +1391,7 @@ fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
         scene.cf4(&["project", "rename", "The", "demo"]),
         "demo is now The demo. Its short name for cf4 stays demo.\n"
     );
-    assert_eq!(
-        scene.cf4(&["project", "describe", "what it is for"]),
-        "The description of The demo is saved.\n"
-    );
+    assert_eq!(scene.cf4(&["project", "describe", "what it is for"]), "The description of The demo is saved.\n");
     // Shown by its new name, and found by its short name from anywhere.
     let board = scene.board();
     assert_eq!((board.project.slug.as_str(), board.project.name.as_str()), ("demo", "The demo"));
@@ -1500,9 +1433,8 @@ fn a_change_of_the_list_of_projects_is_announced_as_one() {
     // project added, renamed or described. Any other change of a board is not one.
     let scene = Scene::new(Door::TypedLine);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let (client, _) = runtime.block_on(async {
-        HostClient::connect(&scene.host.socket, "the person's window").await.unwrap()
-    });
+    let (client, _) =
+        runtime.block_on(async { HostClient::connect(&scene.host.socket, "the person's window").await.unwrap() });
     let mut events = client.subscribe();
     let mut heard = || {
         let mut all = Vec::new();
@@ -1617,7 +1549,9 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     let steps = scene.root.join("fresh.steps");
     std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
     let member = |name: &str, role: cf_proto::MemberRole, harness: &str| cf_proto::board::MemberSpec {
-        tier: None, roles: Vec::new(), backup_of: None,
+        tier: None,
+        roles: Vec::new(),
+        backup_of: None,
         own_hands: false,
         name: name.to_owned(),
         role,
@@ -1747,17 +1681,37 @@ fn a_harness_lists_its_models_and_a_pick_it_does_not_list_is_refused() {
     }
     assert!(scene.board().members.iter().all(|member| member.name != "w9"));
     // An effort with no model is the model's to say.
-    assert!(scene.cf4_fails(&["team", "add", "w9", "--harness", "scripted", "--effort", "low"]).contains("name the model too"));
+    assert!(scene
+        .cf4_fails(&["team", "add", "w9", "--harness", "scripted", "--effort", "low"])
+        .contains("name the model too"));
 }
 
 #[test]
 fn a_member_is_launched_with_its_model_and_effort() {
     let scene = Scene::new(Door::TypedLine);
     let file = scene.root.join("w1.steps");
-    std::fs::write(&file, format!("printf '%s %s' \"$STANDIN_MODEL\" \"$STANDIN_EFFORT\" > {}\n", scene.o("launched.txt"))).unwrap();
-    scene.cf4(&["team", "add", "w1", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--", &file.to_string_lossy()]);
+    std::fs::write(
+        &file,
+        format!("printf '%s %s' \"$STANDIN_MODEL\" \"$STANDIN_EFFORT\" > {}\n", scene.o("launched.txt")),
+    )
+    .unwrap();
+    scene.cf4(&[
+        "team",
+        "add",
+        "w1",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-2",
+        "--effort",
+        "high",
+        "--",
+        &file.to_string_lossy(),
+    ]);
     scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
-    wait(20, "w1 to run its step", || std::fs::read_to_string(scene.o("launched.txt")).is_ok_and(|said| !said.is_empty()));
+    wait(20, "w1 to run its step", || {
+        std::fs::read_to_string(scene.o("launched.txt")).is_ok_and(|said| !said.is_empty())
+    });
     assert_eq!(std::fs::read_to_string(scene.o("launched.txt")).unwrap(), "m-2 high");
 }
 
@@ -1777,25 +1731,88 @@ fn a_members_model_and_effort_are_kept_and_shown_and_changed() {
 fn a_members_own_arguments_naming_its_model_and_effort_are_what_the_board_shows_and_are_passed_once() {
     let scene = Scene::new(Door::TypedLine);
     let file = scene.root.join("w1.steps");
-    std::fs::write(&file, format!("printf '%s|%s|%s' \"$STANDIN_MODEL\" \"$STANDIN_EFFORT\" \"$STANDIN_ARGS\" > {}\n", scene.o("launched.txt"))).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "printf '%s|%s|%s' \"$STANDIN_MODEL\" \"$STANDIN_EFFORT\" \"$STANDIN_ARGS\" > {}\n",
+            scene.o("launched.txt")
+        ),
+    )
+    .unwrap();
     let file = file.to_string_lossy().into_owned();
     // As a member was given them before models were picked from lists: a model of its own
     // (not in the list), and an effort, in its own arguments, which come last and win.
-    scene.cf4(&["team", "add", "w1", "--harness", "scripted", "--model", "m-1", "--", &file, "--model", "m-9", "--keep", "--effort", "high"]);
+    scene.cf4(&[
+        "team",
+        "add",
+        "w1",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-1",
+        "--",
+        &file,
+        "--model",
+        "m-9",
+        "--keep",
+        "--effort",
+        "high",
+    ]);
     let w1 = || scene.board().members.into_iter().find(|member| member.name == "w1").unwrap();
     let shown = |member: cf_proto::MemberView| (member.model, member.model_name, member.effort, member.args);
-    let as_it_runs = (Some("m-9".to_owned()), Some("m-9".to_owned()), Some("high".to_owned()), vec![file.clone(), "--keep".to_owned()]);
+    let as_it_runs = (
+        Some("m-9".to_owned()),
+        Some("m-9".to_owned()),
+        Some("high".to_owned()),
+        vec![file.clone(), "--keep".to_owned()],
+    );
     assert_eq!(shown(w1()), as_it_runs);
     // Launched on what the board shows, each passed once; the rest of its arguments as they were.
     scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
-    wait(20, "w1 to run its step", || std::fs::read_to_string(scene.o("launched.txt")).is_ok_and(|said| !said.is_empty()));
+    wait(20, "w1 to run its step", || {
+        std::fs::read_to_string(scene.o("launched.txt")).is_ok_and(|said| !said.is_empty())
+    });
     assert_eq!(std::fs::read_to_string(scene.o("launched.txt")).unwrap(), format!("m-9|high|{file} --keep"));
     // Saved as the window shows it, untouched: kept as it runs, though m-9 is in no list.
-    scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-9", "--effort", "high", "--", &file, "--keep"]);
+    scene.cf4(&[
+        "team",
+        "change",
+        "w1",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-9",
+        "--effort",
+        "high",
+        "--",
+        &file,
+        "--keep",
+    ]);
     assert_eq!(shown(w1()), as_it_runs);
     // Another model picked: that is what it runs on, and its other arguments stay.
-    scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-2", "--effort", "low", "--", &file, "--keep"]);
-    assert_eq!(shown(w1()), (Some("m-2".to_owned()), Some("m-2".to_owned()), Some("low".to_owned()), vec![file.clone(), "--keep".to_owned()]));
+    scene.cf4(&[
+        "team",
+        "change",
+        "w1",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-2",
+        "--effort",
+        "low",
+        "--",
+        &file,
+        "--keep",
+    ]);
+    assert_eq!(
+        shown(w1()),
+        (
+            Some("m-2".to_owned()),
+            Some("m-2".to_owned()),
+            Some("low".to_owned()),
+            vec![file.clone(), "--keep".to_owned()]
+        )
+    );
 }
 
 #[test]
@@ -1806,10 +1823,36 @@ fn a_coordinators_model_changed_in_its_harness_starts_its_terminal_again_on_its_
     std::fs::write(&file, format!("cf4 inbox > /dev/null && touch {} && sleep 3\n", scene.o("busy"))).unwrap();
     let steps = file.to_string_lossy().into_owned();
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
-    scene.cf4(&["team", "add", "chief", "--role", "chief", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &steps]);
+    scene.cf4(&[
+        "team",
+        "add",
+        "chief",
+        "--role",
+        "chief",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-1",
+        "--effort",
+        "low",
+        "--",
+        &steps,
+    ]);
     scene.cf4(&["say", "chief", "Think about it."]);
     wait(20, "the Chief to be in its turn", || scene.out.join("busy").exists());
-    scene.cf4(&["team", "change", "chief", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--", &steps]);
+    scene.cf4(&[
+        "team",
+        "change",
+        "chief",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-2",
+        "--effort",
+        "high",
+        "--",
+        &steps,
+    ]);
     // In its turn, it goes on: the change waits for the turn to end.
     let chief = member_shown(&scene, "chief");
     assert!(chief.restarts_at_rest, "{chief:?}");
@@ -1832,7 +1875,21 @@ fn a_lead_with_steps(scene: &Scene, steps: &[&str]) -> String {
     let file = scene.root.join("lead1.steps");
     std::fs::write(&file, steps.join("\n") + "\n").unwrap();
     let file = file.to_string_lossy().into_owned();
-    scene.cf4(&["team", "add", "lead1", "--role", "lead", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &file]);
+    scene.cf4(&[
+        "team",
+        "add",
+        "lead1",
+        "--role",
+        "lead",
+        "--harness",
+        "scripted",
+        "--model",
+        "m-1",
+        "--effort",
+        "low",
+        "--",
+        &file,
+    ]);
     file
 }
 
@@ -1859,7 +1916,12 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other"]);
     assert_eq!(read("models").lines().collect::<Vec<_>>(), ["m-1 low", "m-2 high"]);
     let conversations: Vec<String> = read("conversations").lines().map(str::to_owned).collect();
-    assert!(conversations.len() == 2 && conversations.iter().all(|one| one.starts_with("new ")) && conversations[0] != conversations[1], "{conversations:?}");
+    assert!(
+        conversations.len() == 2
+            && conversations.iter().all(|one| one.starts_with("new "))
+            && conversations[0] != conversations[1],
+        "{conversations:?}"
+    );
     assert_eq!(read("turn").trim(), "2", "its turn was not cut off");
     let handover = scene.out("handover-1.txt");
     for words in [
@@ -1872,14 +1934,19 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
     }
     assert!(!handover.contains("cut off"), "{handover}");
     let lead1 = member_shown(&scene, "lead1");
-    assert_eq!((lead1.harness.as_str(), lead1.model.as_deref(), lead1.effort.as_deref(), lead1.switching_to.as_deref()), ("other", Some("m-2"), Some("high"), None));
+    assert_eq!(
+        (lead1.harness.as_str(), lead1.model.as_deref(), lead1.effort.as_deref(), lead1.switching_to.as_deref()),
+        ("other", Some("m-2"), Some("high"), None)
+    );
     // Back, at once: the same, the other way.
     scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--now"]);
     wait(30, "lead1 to be switched back", || !scene.out("handover-2.txt").is_empty());
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other", "scripted"]);
     assert!(scene.out("handover-2.txt").contains("from other (m-2 · high) to you, scripted (m-1 · low)"));
     // Switched to what it runs on now, it is refused.
-    assert!(scene.cf4_fails(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low"]).contains("runs on scripted (m-1 · low) now"));
+    assert!(scene
+        .cf4_fails(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low"])
+        .contains("runs on scripted (m-1 · low) now"));
 }
 
 #[test]
@@ -1899,7 +1966,10 @@ fn a_switch_now_cuts_the_turn_off_and_the_message_read_in_it_is_brought_again_af
     assert!(said.contains("is switched to other (m-2)"), "{said}");
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
-    assert!(handover.contains("The earlier lead was cut off in the middle of a turn (the turn that began 20"), "{handover}");
+    assert!(
+        handover.contains("The earlier lead was cut off in the middle of a turn (the turn that began 20"),
+        "{handover}"
+    );
     assert!(handover.contains("check what it left half done. The brief it was working on still needs your attention: m-1 from the person, \"Think about it.\". You are brought it again after this."), "{handover}");
     wait(30, "the message to be brought again", || !scene.out("again.txt").is_empty());
     assert!(scene.out("again.txt").contains("Think about it."), "{}", scene.out("again.txt"));
@@ -1930,7 +2000,10 @@ fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) 
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     // The switch was kept, and done: the terminal it waited for is gone with the host.
     let lead1 = member_shown(&scene, "lead1");
-    assert_eq!((lead1.harness.as_str(), lead1.model.as_deref(), lead1.switching_to.as_deref()), ("other", Some("m-2"), None));
+    assert_eq!(
+        (lead1.harness.as_str(), lead1.model.as_deref(), lead1.switching_to.as_deref()),
+        ("other", Some("m-2"), None)
+    );
     scene.cf4(&["project", "resume"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
@@ -2041,10 +2114,7 @@ fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_i
     let scene = Scene::new(Door::TypedLine);
     a_lead_with_steps(
         &scene,
-        &[
-            &format!("cf4 inbox > {}", scene.o("first.txt")),
-            &format!("cf4 inbox > {}", scene.o("second.txt")),
-        ],
+        &[&format!("cf4 inbox > {}", scene.o("first.txt")), &format!("cf4 inbox > {}", scene.o("second.txt"))],
     );
     scene.cf4(&["project", "close"]);
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
@@ -2090,7 +2160,9 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
     let lead1 = member_shown(&scene, "lead1");
     assert!(lead1.switching_to.is_some() && !lead1.restarts_at_rest, "{lead1:?}");
-    wait(30, "lead1 to be switched", || std::fs::read_to_string(format!("{steps}.harnesses")).is_ok_and(|on| on.lines().last() == Some("other")));
+    wait(30, "lead1 to be switched", || {
+        std::fs::read_to_string(format!("{steps}.harnesses")).is_ok_and(|on| on.lines().last() == Some("other"))
+    });
 }
 
 #[test]
@@ -2100,15 +2172,34 @@ fn the_chief_is_switched_within_its_harness_and_its_old_model_in_its_arguments_d
     std::fs::write(&file, format!("cf4 inbox > /dev/null\ncf4 inbox > {}\n", scene.o("handover.txt"))).unwrap();
     let file = file.to_string_lossy().into_owned();
     // As a Chief was given its model before models were picked from lists: in its arguments.
-    scene.cf4(&["team", "add", "chief", "--role", "chief", "--harness", "scripted", "--", &file, "--model", "m-9", "--keep"]);
+    scene.cf4(&[
+        "team",
+        "add",
+        "chief",
+        "--role",
+        "chief",
+        "--harness",
+        "scripted",
+        "--",
+        &file,
+        "--model",
+        "m-9",
+        "--keep",
+    ]);
     scene.cf4(&["say", "chief", "Hello."]);
-    wait(20, "the Chief's first turn to end", || std::fs::read_to_string(format!("{file}.turn")).is_ok_and(|turn| turn.trim() == "1") && member_shown(&scene, "chief").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    wait(20, "the Chief's first turn to end", || {
+        std::fs::read_to_string(format!("{file}.turn")).is_ok_and(|turn| turn.trim() == "1")
+            && member_shown(&scene, "chief").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
     scene.cf4(&["team", "switch", "chief", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--now"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
     assert!(handover.contains("You are the Chief now. The person switched this project's Chief from scripted (m-9) to you, scripted (m-2 · high)."), "{handover}");
     let chief = member_shown(&scene, "chief");
-    assert_eq!((chief.model.as_deref(), chief.effort.as_deref(), chief.args.clone()), (Some("m-2"), Some("high"), vec![file.clone(), "--keep".to_owned()]));
+    assert_eq!(
+        (chief.model.as_deref(), chief.effort.as_deref(), chief.args.clone()),
+        (Some("m-2"), Some("high"), vec![file.clone(), "--keep".to_owned()])
+    );
     let models = std::fs::read_to_string(format!("{file}.models")).unwrap();
     assert_eq!(models.lines().last(), Some("m-2 high"), "{models}");
 }
@@ -2131,9 +2222,14 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
     );
     scene.cf4(&["say", "lead1", "Think about it."]);
     let steps = scene.root.join("lead1.steps").to_string_lossy().into_owned();
-    wait(20, "lead1's first turn to end", || std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1") && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    wait(20, "lead1's first turn to end", || {
+        std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
+            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
-    wait(30, "lead1 to read its history", || !scene.out("history.txt").is_empty() && !scene.out("no-page.txt").is_empty());
+    wait(30, "lead1 to read its history", || {
+        !scene.out("history.txt").is_empty() && !scene.out("no-page.txt").is_empty()
+    });
     let history = scene.out("history.txt");
     for words in [
         "The history of lead1, page 1 of 1: the most recent.",
@@ -2148,7 +2244,11 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
     assert!(!history.contains(cf_engine::text::POINTER) && !history.contains("hunter2"), "{history}");
     let said = history.find("On the board, m-1").unwrap();
     assert!(said < history.find("lead1: turn 1").unwrap(), "in order of time: {history}");
-    assert!(scene.out("found.txt").contains("Think about it.") && !scene.out("found.txt").contains("turn 1"), "{}", scene.out("found.txt"));
+    assert!(
+        scene.out("found.txt").contains("Think about it.") && !scene.out("found.txt").contains("turn 1"),
+        "{}",
+        scene.out("found.txt")
+    );
     assert!(scene.out("no-page.txt").contains("lead1's history has 1 page"), "{}", scene.out("no-page.txt"));
     // The person reads it by name; a member that takes tasks has none.
     assert_eq!(scene.cf4(&["history", "--of", "lead1"]), history);
@@ -2159,20 +2259,38 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
     scene.cf4(&["team", "add", "lead2", "--role", "lead", "--harness", "scripted", "--model", "m-1"]);
     scene.cf4(&["team", "switch", "lead2", "--harness", "other", "--model", "m-2"]);
     let none = scene.cf4(&["history", "--of", "lead2"]);
-    assert!(none.contains("(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"), "{none}");
+    assert!(
+        none.contains(
+            "(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"
+        ),
+        "{none}"
+    );
 }
 
 /// A lead whose step writes into its record the model the person picked in its terminal (its
 /// harness's own /model) as the turn ends; then it is stopped and started again: a reopen.
-fn a_lead_reopened_after_its_own_model(picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
+fn a_lead_reopened_after_its_own_model(
+    picked: &str,
+    before_the_reopen: impl FnOnce(&Scene, &str),
+) -> (MemberViewOf, String) {
     a_lead_on_reopened_after_its_own_model(&["--effort", "low"], picked, before_the_reopen)
 }
 
-fn a_lead_on_reopened_after_its_own_model(effort: &[&str], picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
+fn a_lead_on_reopened_after_its_own_model(
+    effort: &[&str],
+    picked: &str,
+    before_the_reopen: impl FnOnce(&Scene, &str),
+) -> (MemberViewOf, String) {
     a_lead_added_and_reopened(&["--model", "m-1"], effort, &[], picked, before_the_reopen)
 }
 
-fn a_lead_added_and_reopened(model: &[&str], effort: &[&str], own_args: &[&str], picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
+fn a_lead_added_and_reopened(
+    model: &[&str],
+    effort: &[&str],
+    own_args: &[&str],
+    picked: &str,
+    before_the_reopen: impl FnOnce(&Scene, &str),
+) -> (MemberViewOf, String) {
     let scene = Scene::new(Door::TypedLine);
     let file = scene.root.join("lead1.steps");
     std::fs::write(
@@ -2206,7 +2324,10 @@ fn a_lead_added_and_reopened(model: &[&str], effort: &[&str], own_args: &[&str],
     let conversations = std::fs::read_to_string(format!("{steps}.conversations")).unwrap();
     assert!(conversations.lines().last().is_some_and(|last| last.starts_with("taken up ")), "{conversations}");
     let lead1 = member_shown(&scene, "lead1");
-    (MemberViewOf { model: lead1.model, effort: lead1.effort, note: lead1.note }, models.lines().last().unwrap_or_default().to_owned())
+    (
+        MemberViewOf { model: lead1.model, effort: lead1.effort, note: lead1.note },
+        models.lines().last().unwrap_or_default().to_owned(),
+    )
 }
 
 struct MemberViewOf {
@@ -2218,15 +2339,27 @@ struct MemberViewOf {
 #[test]
 fn a_reopened_lead_keeps_the_model_the_person_picked_in_its_terminal() {
     let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high", |_, _| {});
-    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-2"), Some("high"), "m-2 high"));
-    assert!(lead1.note.as_deref().is_some_and(|note| note.contains("the model picked in its terminal (its harness's own /model)")), "{:?}", lead1.note);
+    assert_eq!(
+        (lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()),
+        (Some("m-2"), Some("high"), "m-2 high")
+    );
+    assert!(
+        lead1
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("the model picked in its terminal (its harness's own /model)")),
+        "{:?}",
+        lead1.note
+    );
 }
 
 #[test]
 fn a_model_changed_on_the_board_after_the_persons_own_wins_at_the_reopen() {
     let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high", |scene, steps| {
         scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-3", "--", steps]);
-        wait(20, "the change to be taken at rest", || std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() == 2));
+        wait(20, "the change to be taken at rest", || {
+            std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() == 2)
+        });
     });
     assert_eq!((lead1.model.as_deref(), launched.as_str()), (Some("m-3"), "m-3 "));
 }
@@ -2242,7 +2375,10 @@ fn a_lead_on_its_harnesss_own_effort_stays_on_it_at_the_reopen_though_the_record
 #[test]
 fn an_effort_the_person_picked_in_its_terminal_is_kept_at_the_reopen_where_the_launch_passed_one() {
     let (lead1, launched) = a_lead_reopened_after_its_own_model("m-1 high", |_, _| {});
-    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), Some("high"), "m-1 high"));
+    assert_eq!(
+        (lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()),
+        (Some("m-1"), Some("high"), "m-1 high")
+    );
 }
 
 #[test]
@@ -2256,7 +2392,10 @@ fn a_model_from_old_arguments_is_not_taken_for_the_persons_own_at_the_reopen() {
 #[test]
 fn a_model_the_harness_moved_to_by_itself_is_not_kept_at_the_reopen() {
     let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high fallback", |_, _| {});
-    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), Some("low"), "m-1 low"));
+    assert_eq!(
+        (lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()),
+        (Some("m-1"), Some("low"), "m-1 low")
+    );
 }
 
 #[test]
@@ -2274,7 +2413,10 @@ fn the_handover_says_what_is_open_for_the_lead_on_the_board() {
     );
     scene.cf4(&["task", "new", "Feature A", "--brief", "Greet.", "--to", "lead1"]);
     scene.wait_task("T-2", TaskState::Waiting);
-    wait(20, "lead1 to have read the question", || member_shown(&scene, "lead1").unread == 0 && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    wait(20, "lead1 to have read the question", || {
+        member_shown(&scene, "lead1").unread == 0
+            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
@@ -2319,9 +2461,7 @@ fn what_the_terminal_reports_by_itself_is_not_the_persons_typing() {
             data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         };
         runtime.block_on(async {
-            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
-                .await
-                .unwrap();
+            let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
             assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
         });
     };
@@ -2331,19 +2471,13 @@ fn what_the_terminal_reports_by_itself_is_not_the_persons_typing() {
 
     scene.cf4(&["say", "w1", "One more thing."]);
     // Well inside the ten seconds a key of the person's would have kept the board away.
-    wait(6, "the message to be read at once", || {
-        scene.out("told-at-once.txt").contains("One more thing.")
-    });
+    wait(6, "the message to be read at once", || scene.out("told-at-once.txt").contains("One more thing."));
 }
 
 #[test]
 fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a_new_host() {
-    let mut scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Silent,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let mut scene =
+        Scene::with(Scripted { door: Door::TypedLine, start: Start::Silent, briefed: true, says: Says::Nothing });
     scene.member(
         "w1",
         "worker",
@@ -2369,12 +2503,7 @@ fn a_harness_that_never_reports_idle_is_never_typed_into_and_the_task_survives_a
     scene.host.stop();
     scene.host = Host::start(
         &scene.root,
-        Scripted {
-            door: Door::TypedLine,
-            start: Start::Normal,
-            briefed: true,
-            says: Says::Nothing,
-        },
+        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing },
     );
     // A project opens paused: still there, still unread, and nothing is started for it.
     std::thread::sleep(Duration::from_millis(1500));
@@ -2407,27 +2536,16 @@ fn live_worker(harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> 
 /// owner has trusted. Pi asks nothing.
 fn trusted_for(id: &str, project: &Path) -> Vec<String> {
     match id {
-        "codex" => vec![
-            "-c".to_owned(),
-            format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
-        ],
+        "codex" => vec!["-c".to_owned(), format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display())],
         "devin" => vec!["--respect-workspace-trust".to_owned(), "false".to_owned()],
         "muse" => vec!["--trust-workspace".to_owned()],
-        "agy" => vec![
-            "--settings".to_owned(),
-            format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
-        ],
+        "agy" => vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())],
         _ => Vec::new(),
     }
 }
 
 /// As [`live_worker`], in a project that is a worktree of the repository at `repo`.
-fn live_worker_in(
-    repo: Option<&Path>,
-    harness: Arc<dyn Harness>,
-    model: Option<&str>,
-    own: &[&str],
-) -> Scene {
+fn live_worker_in(repo: Option<&Path>, harness: Arc<dyn Harness>, model: Option<&str>, own: &[&str]) -> Scene {
     let id = harness.id();
     let scene = Scene::make(repo, |root| Host::start_with(root, harness, Env::from_process()));
     let trusted = trusted_for(id, &scene.project);
@@ -2545,12 +2663,7 @@ fn live_claude_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = std::fs::canonicalize(repo).unwrap();
     let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
-    live_worker_in(
-        Some(&repo),
-        Arc::new(cf_harness::Claude),
-        Some(&model),
-        &[],
-    );
+    live_worker_in(Some(&repo), Arc::new(cf_harness::Claude), Some(&model), &[]);
 }
 
 /// The forgotten report, with a real harness: a worker that is asked to write its file and
@@ -2615,7 +2728,8 @@ fn live_silent_worker_with(
         "--to",
         "w1",
     ]);
-    let member = |scene: &Scene, name: &str| scene.board().members.into_iter().find(|member| member.name == name).unwrap();
+    let member =
+        |scene: &Scene, name: &str| scene.board().members.into_iter().find(|member| member.name == name).unwrap();
     let told_of = |scene: &Scene| {
         if with_chief {
             // What is written to the Chief is the Chief's to read: it is seen unread first.
@@ -2631,9 +2745,7 @@ fn live_silent_worker_with(
     let mut ended_at: Vec<u64> = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(420);
     loop {
-        let working = member(&scene, "w1")
-            .status
-            .is_some_and(|status| status.state == cf_proto::ProgramState::Working);
+        let working = member(&scene, "w1").status.is_some_and(|status| status.state == cf_proto::ProgramState::Working);
         if was_working && !working {
             ended_at.push(now_ms());
         }
@@ -2655,7 +2767,10 @@ fn live_silent_worker_with(
     let told = if with_chief {
         wait(240, "the Chief to read what it was told", || member(&scene, "chief").unread == 0);
         let shown = scene.cf4(&["task", "show", "T-1"]);
-        let _ = writeln!(std::io::stdout(), "{id}: after {took} s the Chief was told, and read it. The task as the person sees it:\n{shown}");
+        let _ = writeln!(
+            std::io::stdout(),
+            "{id}: after {took} s the Chief was told, and read it. The task as the person sees it:\n{shown}"
+        );
         let _ = writeln!(std::io::stdout(), "{id}: the board then:\n{}", scene.cf4(&["board"]));
         shown
     } else {
@@ -2679,7 +2794,11 @@ fn live_silent_worker_with(
     }
     // Open, and what it did is there to be looked at.
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "{id}\n{board}");
-    let _ = writeln!(std::io::stdout(), "{id}: hello.txt is in the project's folder: {}", scene.project.join("hello.txt").exists());
+    let _ = writeln!(
+        std::io::stdout(),
+        "{id}: hello.txt is in the project's folder: {}",
+        scene.project.join("hello.txt").exists()
+    );
     // What its harness itself reported with the end of its last turn.
     let reported = member(&scene, "w1").status.map(|status| (status.state, status.msg));
     let _ = writeln!(std::io::stdout(), "{id}: with the end of its turn its harness reported: {reported:?}");
@@ -2733,7 +2852,14 @@ fn live_silent_codex() {
 #[ignore = "real Pi turns on the owner's login; run by name"]
 fn live_silent_pi() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    live_silent_worker_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], true, false);
+    live_silent_worker_in(
+        None,
+        Arc::new(cf_harness::Pi),
+        Some(&model),
+        &["--no-session", "--thinking", "low"],
+        true,
+        false,
+    );
 }
 
 /// As [`live_silent_pi`], in a project with a Chief: the Chief is who is told, and reads it.
@@ -2741,7 +2867,14 @@ fn live_silent_pi() {
 #[ignore = "real Pi turns on the owner's login; run by name"]
 fn live_silent_pi_with_a_chief() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    live_silent_worker_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], true, true);
+    live_silent_worker_in(
+        None,
+        Arc::new(cf_harness::Pi),
+        Some(&model),
+        &["--no-session", "--thinking", "low"],
+        true,
+        true,
+    );
 }
 
 #[test]
@@ -2819,14 +2952,17 @@ fn live_chief_brought_one_at_a_time_in(
     let mut turns_ended = 0;
     let deadline = Instant::now() + Duration::from_secs(300);
     while scene.board().unread_for_you < 3 {
-        let working = chief(&scene)
-            .status
-            .is_some_and(|status| status.state == cf_proto::ProgramState::Working);
+        let working = chief(&scene).status.is_some_and(|status| status.state == cf_proto::ProgramState::Working);
         if was_working && !working {
             turns_ended += 1;
         }
         was_working = working;
-        assert!(Instant::now() < deadline, "{id}: three answers did not come\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "chief"]));
+        assert!(
+            Instant::now() < deadline,
+            "{id}: three answers did not come\n{}\n{:?}",
+            scene.cf4(&["board"]),
+            scene.cf4_raw(&["screen", "chief"])
+        );
         std::thread::sleep(Duration::from_millis(15));
     }
     let answers = scene.cf4(&["inbox"]);
@@ -2880,12 +3016,7 @@ fn live_queue_codex() {
         Arc::new(cf_harness::Codex),
         Some(&model),
         &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
-        &|project| {
-            vec![
-                "-c".to_owned(),
-                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
-            ]
-        },
+        &|project| vec!["-c".to_owned(), format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display())],
     );
 }
 
@@ -2924,12 +3055,7 @@ fn live_queue_agy() {
         Arc::new(cf_harness::Agy),
         Some(&model),
         &["--dangerously-skip-permissions"],
-        &|project| {
-            vec![
-                "--settings".to_owned(),
-                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
-            ]
-        },
+        &|project| vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())],
     );
 }
 
@@ -2971,12 +3097,8 @@ fn live_chief_judges_in(
     wrong_first: bool,
 ) {
     let id = harness.id();
-    let stand_in: Arc<dyn Harness> = Arc::new(Scripted {
-        door: Door::TypedLine,
-        start: Start::Normal,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let stand_in: Arc<dyn Harness> =
+        Arc::new(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     let scene = Scene::make(repo, |root| Host::start_all(root, vec![harness, stand_in], Env::from_process()));
     let trusted = trust(&scene.project);
     let mut add = vec!["team", "add", "chief", "--role", "chief", "--harness", id];
@@ -3003,7 +3125,8 @@ fn live_chief_judges_in(
     let right = "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi'";
     let reworked = scene.o("w1-reworked.txt");
     let wrong = "cf4 inbox > /dev/null; echo hello > hello.txt; cf4 task finish 'hello.txt holds the word hi'";
-    let after_rework = format!("cf4 inbox > {reworked}; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi now'");
+    let after_rework =
+        format!("cf4 inbox > {reworked}; echo hi > hello.txt; cf4 task finish 'hello.txt holds the word hi now'");
     if wrong_first {
         scene.member("w1", "worker", &[wrong, &after_rework]);
     } else {
@@ -3015,7 +3138,8 @@ fn live_chief_judges_in(
     while scene.task_state("T-1") != Some(TaskState::Finished) {
         if Instant::now() >= deadline {
             // What the stand-in worker took and did, turn by turn, beside the board and both screens.
-            let kept = |what: &str| std::fs::read_to_string(scene.root.join(format!("w1.steps.{what}"))).unwrap_or_default();
+            let kept =
+                |what: &str| std::fs::read_to_string(scene.root.join(format!("w1.steps.{what}"))).unwrap_or_default();
             panic!(
                 "{id}: the Chief did not accept T-1\n{}\n{:?}\nw1: {:?}\nw1 typed lines: {}\nw1 turns: {} ({})",
                 scene.cf4(&["board"]),
@@ -3038,7 +3162,10 @@ fn live_chief_judges_in(
         // The Chief turned down the wrong file: w1 was brought T-1 again, sent back, before
         // the Chief accepted what it did then.
         let sent_back = scene.out("w1-reworked.txt");
-        assert!(sent_back.contains("T-1") && sent_back.contains("task from chief"), "{id}: what w1 read the second time: {sent_back}");
+        assert!(
+            sent_back.contains("T-1") && sent_back.contains("task from chief"),
+            "{id}: what w1 read the second time: {sent_back}"
+        );
         let _ = writeln!(
             std::io::stdout(),
             "{id}: the Chief sent T-1 back and accepted it after {} s; w1 read:\n{sent_back}",
@@ -3074,7 +3201,13 @@ fn live_accept_claude() {
 #[ignore = "real Pi turns on the owner's login; run by name"]
 fn live_accept_pi() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    live_chief_accepts_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], &|_| Vec::new());
+    live_chief_accepts_in(
+        None,
+        Arc::new(cf_harness::Pi),
+        Some(&model),
+        &["--no-session", "--thinking", "low"],
+        &|_| Vec::new(),
+    );
 }
 
 #[test]
@@ -3086,12 +3219,7 @@ fn live_accept_codex() {
         Arc::new(cf_harness::Codex),
         Some(&model),
         &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
-        &|project| {
-            vec![
-                "-c".to_owned(),
-                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
-            ]
-        },
+        &|project| vec!["-c".to_owned(), format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display())],
     );
 }
 
@@ -3112,13 +3240,9 @@ fn live_accept_devin() {
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
 fn live_accept_muse() {
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
-    live_chief_accepts_in(
-        None,
-        Arc::new(cf_harness::Muse),
-        model.as_deref(),
-        &["--approval-mode", "never"],
-        &|_| vec!["--trust-workspace".to_owned()],
-    );
+    live_chief_accepts_in(None, Arc::new(cf_harness::Muse), model.as_deref(), &["--approval-mode", "never"], &|_| {
+        vec!["--trust-workspace".to_owned()]
+    });
 }
 
 #[test]
@@ -3130,12 +3254,7 @@ fn live_accept_agy() {
         Arc::new(cf_harness::Agy),
         Some(&model),
         &["--dangerously-skip-permissions"],
-        &|project| {
-            vec![
-                "--settings".to_owned(),
-                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
-            ]
-        },
+        &|project| vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())],
     );
 }
 
@@ -3158,7 +3277,13 @@ fn live_send_back_claude() {
 #[ignore = "real Pi turns on the owner's login; run by name"]
 fn live_send_back_pi() {
     let model = live_model("CF4_LIVE_PI_MODEL", "openai/gpt-5.6-luna");
-    live_chief_sends_back_in(None, Arc::new(cf_harness::Pi), Some(&model), &["--no-session", "--thinking", "low"], &|_| Vec::new());
+    live_chief_sends_back_in(
+        None,
+        Arc::new(cf_harness::Pi),
+        Some(&model),
+        &["--no-session", "--thinking", "low"],
+        &|_| Vec::new(),
+    );
 }
 
 #[test]
@@ -3170,12 +3295,7 @@ fn live_send_back_codex() {
         Arc::new(cf_harness::Codex),
         Some(&model),
         &["-a", "never", "-s", "workspace-write", "-c", "model_reasoning_effort=\"low\""],
-        &|project| {
-            vec![
-                "-c".to_owned(),
-                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
-            ]
-        },
+        &|project| vec!["-c".to_owned(), format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display())],
     );
 }
 
@@ -3214,12 +3334,7 @@ fn live_send_back_agy() {
         Arc::new(cf_harness::Agy),
         Some(&model),
         &["--dangerously-skip-permissions"],
-        &|project| {
-            vec![
-                "--settings".to_owned(),
-                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
-            ]
-        },
+        &|project| vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())],
     );
 }
 
@@ -3258,7 +3373,11 @@ fn live_same_message_across_a_prompt(
          again: run cf4 say you \"second read: same\" if it did, or cf4 say you \"second read: other\" if it gave \
          you another message or nothing. Do nothing else, and then end your turn.",
     ]);
-    scene.cf4(&["say", "chief", "Tell me the one word beta: run cf4 say you beta. Do nothing else, and then end your turn."]);
+    scene.cf4(&[
+        "say",
+        "chief",
+        "Tell me the one word beta: run cf4 say you beta. Do nothing else, and then end your turn.",
+    ]);
     let chief = |scene: &Scene| member_shown(scene, "chief");
     let look_only = Env::from_process().text("CF4_PROMPT_LOOK").is_some();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -3314,13 +3433,8 @@ fn live_same_message_across_a_prompt(
             };
             unknown = None;
             // What was asked for, as the screen names it: the lines that hold the command.
-            let asked_for: Vec<&str> = screen
-                .lines()
-                .rev()
-                .take(14)
-                .filter(|line| line.contains("cf4 "))
-                .map(str::trim)
-                .collect();
+            let asked_for: Vec<&str> =
+                screen.lines().rev().take(14).filter(|line| line.contains("cf4 ")).map(str::trim).collect();
             questions.push(format!("{} (waiting for the Chief then: {})", asked_for.join(" | "), now.unread));
             let pane_id = now.pane_id.clone().unwrap();
             runtime.block_on(async {
@@ -3354,7 +3468,10 @@ fn live_same_message_across_a_prompt(
     assert!(!answers.contains("second read: other"), "{id}: {answers}");
     // And B waited for the next turn: it was still unread when the first answer came.
     assert_eq!(waiting_at_first_answer, Some(1), "{id}: B did not wait for the next turn");
-    let (first, beta) = (answers.find("second read").unwrap(), answers.find("beta").unwrap_or_else(|| panic!("{id}: no beta: {answers}")));
+    let (first, beta) = (
+        answers.find("second read").unwrap(),
+        answers.find("beta").unwrap_or_else(|| panic!("{id}: no beta: {answers}")),
+    );
     assert!(first < beta, "{id}: not in order: {answers}");
     record_pane(&scene, &format!("{id}-prompt"));
 }
@@ -3380,12 +3497,7 @@ fn live_prompt_agy() {
     live_same_message_across_a_prompt(
         Arc::new(cf_harness::Agy),
         Some(&model),
-        &|project| {
-            vec![
-                "--settings".to_owned(),
-                format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
-            ]
-        },
+        &|project| vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())],
         // agy 1.5: "> 1. Yes, run command" is chosen as the question opens; Enter takes it.
         // Its second and third choices allow for longer, and the third writes to settings.
         &|screen| screen.contains("> 1. Yes, run command").then(|| "\r".to_owned()),
@@ -3411,18 +3523,15 @@ fn what_was_left(scene: &Scene, member: &str, id: &str) -> String {
         .collect();
     let live = identity::all().unwrap_or_default();
     let named = identity::theirs(&live, &rows, None, &|_| true);
-    let command = |pid: u32| -> String {
-        cf_process::tree::command_of(pid).unwrap_or_default().chars().take(90).collect()
-    };
+    let command =
+        |pid: u32| -> String { cf_process::tree::command_of(pid).unwrap_or_default().chars().take(90).collect() };
     let folder = |pid: u32| -> String {
         Program::new("/usr/sbin/lsof")
             .args(["-a", "-d", "cwd", "-Fn", "-p", &pid.to_string()])
             .output()
             .ok()
             .and_then(|done| {
-                String::from_utf8_lossy(&done.stdout)
-                    .lines()
-                    .find_map(|line| line.strip_prefix('n').map(str::to_owned))
+                String::from_utf8_lossy(&done.stdout).lines().find_map(|line| line.strip_prefix('n').map(str::to_owned))
             })
             .unwrap_or_else(|| "?".to_owned())
     };
@@ -3535,7 +3644,12 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     ]);
     let ready = Instant::now() + Duration::from_secs(240);
     while scene.board().unread_for_you <= said_so_far {
-        assert!(Instant::now() < ready, "{id}: the worker never said it was ready\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
+        assert!(
+            Instant::now() < ready,
+            "{id}: the worker never said it was ready\n{}\n{:?}",
+            scene.cf4(&["board"]),
+            scene.cf4_raw(&["screen", "w1"])
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     // With `CF4_LIVE_STOP_FIRST=1` the member is stopped and started again before its
@@ -3571,7 +3685,11 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     while running() == 0 {
         if Instant::now() >= began {
             ends_its_own(&long);
-            panic!("{id}: the worker's command never ran\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
+            panic!(
+                "{id}: the worker's command never ran\n{}\n{:?}",
+                scene.cf4(&["board"]),
+                scene.cf4_raw(&["screen", "w1"])
+            );
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -3612,7 +3730,11 @@ fn live_a_worker_comes_back(repo: Option<&Path>, id: &str, model: Option<&str>, 
     while !matches!(scene.task_state("T-1"), Some(TaskState::Done | TaskState::Finished)) {
         if Instant::now() >= finished {
             ends_its_own(&long);
-            panic!("{id}: the worker did not finish after it came back\n{}\n{:?}", scene.cf4(&["board"]), scene.cf4_raw(&["screen", "w1"]));
+            panic!(
+                "{id}: the worker did not finish after it came back\n{}\n{:?}",
+                scene.cf4(&["board"]),
+                scene.cf4_raw(&["screen", "w1"])
+            );
         }
         std::thread::sleep(Duration::from_millis(300));
     }
@@ -3758,14 +3880,28 @@ fn live_silent_claude_beside_a_hook_of_the_projects_own() {
 #[ignore = "real Devin turns on the owner's login; run by name"]
 fn live_silent_devin() {
     let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
-    live_silent_worker_in(None, Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"], false, false);
+    live_silent_worker_in(
+        None,
+        Arc::new(cf_harness::Devin),
+        Some(&model),
+        &["--permission-mode", "dangerous"],
+        false,
+        false,
+    );
 }
 
 #[test]
 #[ignore = "real Muse Code turns on the owner's login; run by name"]
 fn live_silent_muse() {
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
-    live_silent_worker_in(None, Arc::new(cf_harness::Muse), model.as_deref(), &["--approval-mode", "never"], false, false);
+    live_silent_worker_in(
+        None,
+        Arc::new(cf_harness::Muse),
+        model.as_deref(),
+        &["--approval-mode", "never"],
+        false,
+        false,
+    );
 }
 
 #[test]
@@ -3773,7 +3909,14 @@ fn live_silent_muse() {
 fn live_silent_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     // `agy` sends the agent's last reply with its own report that the turn ended.
-    live_silent_worker_in(None, Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"], true, false);
+    live_silent_worker_in(
+        None,
+        Arc::new(cf_harness::Agy),
+        Some(&model),
+        &["--dangerously-skip-permissions"],
+        true,
+        false,
+    );
 }
 
 /// The command the timing tests have a worker run: it takes twelve seconds, and a harness
@@ -3825,9 +3968,7 @@ fn time_a_question(scene: &Scene, once_only: impl Fn(&str) -> Option<String>) {
     let pane_id = member().pane_id.unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
-            .await
-            .unwrap();
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
         let request = HostRequest::PaneInput {
             pane_id,
             data_base64: base64::engine::general_purpose::STANDARD.encode(key.as_bytes()),
@@ -3845,16 +3986,10 @@ fn time_a_question(scene: &Scene, once_only: impl Fn(&str) -> Option<String>) {
     }
     // Said to whoever runs the test with `--nocapture`.
     let _ = writeln!(std::io::stdout(), "reports after the answer, in milliseconds: {seen:?}");
-    let left = seen
-        .iter()
-        .find(|(_, state)| *state != Some(ProgramState::Blocked))
-        .map(|(at, _)| *at);
+    let left = seen.iter().find(|(_, state)| *state != Some(ProgramState::Blocked)).map(|(at, _)| *at);
     // The command itself takes twelve seconds: a question still reported while it runs
     // would show here as a report that changes only after it.
-    assert!(
-        left.is_some_and(|at| at < 3000),
-        "the question was still reported {left:?} ms after its answer: {seen:?}"
-    );
+    assert!(left.is_some_and(|at| at < 3000), "the question was still reported {left:?} ms after its answer: {seen:?}");
     scene.wait_live(180, "T-1", TaskState::Done);
     // The key that answered the question left no unsent text behind: a message for the
     // member is not held for it.
@@ -3881,12 +4016,19 @@ fn live_timing_claude_a_question_is_no_longer_reported_once_it_is_answered() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = std::fs::canonicalize(repo).unwrap();
     let model = live_model("CF4_LIVE_CLAUDE_MODEL", "haiku");
-    let scene = Scene::make(Some(&repo), |root| {
-        Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process())
-    });
+    let scene =
+        Scene::make(Some(&repo), |root| Host::start_with(root, Arc::new(cf_harness::Claude), Env::from_process()));
     scene.cf4(&[
-        "team", "add", "w1", "--harness", "claude", "--model", &model, "--",
-        "--permission-mode", "acceptEdits",
+        "team",
+        "add",
+        "w1",
+        "--harness",
+        "claude",
+        "--model",
+        &model,
+        "--",
+        "--permission-mode",
+        "acceptEdits",
     ]);
     time_a_question(&scene, |screen| {
         let once = screen.lines().find(|line| line.contains("1. Yes"))?;
@@ -3960,11 +4102,7 @@ fn live_timing_other_agy() {
 fn live_devin_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     // A model that costs nothing on the owner's plan. Never asks, in the scratch copy only.
     let model = live_model("CF4_LIVE_DEVIN_MODEL", "swe-2-1-low");
-    live_worker(
-        Arc::new(cf_harness::Devin),
-        Some(&model),
-        &["--permission-mode", "dangerous"],
-    );
+    live_worker(Arc::new(cf_harness::Devin), Some(&model), &["--permission-mode", "dangerous"]);
 }
 
 #[test]
@@ -3973,22 +4111,14 @@ fn live_muse_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     // Never asks, and its sandbox stays on: the agent reaches the board by its tools. No
     // effort is named: Muse Code may save one named on its command line as the default.
     let model = Env::from_process().text("CF4_LIVE_MUSE_MODEL").map(str::to_owned);
-    live_worker(
-        Arc::new(cf_harness::Muse),
-        model.as_deref(),
-        &["--approval-mode", "never"],
-    );
+    live_worker(Arc::new(cf_harness::Muse), model.as_deref(), &["--approval-mode", "never"]);
 }
 
 #[test]
 #[ignore = "real agy turns on the owner's login; run by name"]
 fn live_agy_a_worker_takes_a_task_by_a_typed_line_and_it_is_accepted() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
-    live_worker(
-        Arc::new(cf_harness::Agy),
-        Some(&model),
-        &["--dangerously-skip-permissions"],
-    );
+    live_worker(Arc::new(cf_harness::Agy), Some(&model), &["--dangerously-skip-permissions"]);
 }
 
 /// What a real harness's prompt makes of a line feed, which the window sends for
@@ -4022,10 +4152,7 @@ fn a_new_line_in_the_prompt(
     scene.cf4(&["team", "start", "chief"]);
     let state = |scene: &Scene| member_shown(scene, "chief").status.map(|status| status.state);
     wait(120, "the harness to say that it is idle", || {
-        matches!(
-            state(&scene),
-            Some(cf_proto::ProgramState::Idle | cf_proto::ProgramState::Done)
-        )
+        matches!(state(&scene), Some(cf_proto::ProgramState::Idle | cf_proto::ProgramState::Done))
     });
     std::thread::sleep(Duration::from_millis(2000));
     // Which key is tried: the window's, unless `CF4_NEWLINE_KEY` names another.
@@ -4049,9 +4176,7 @@ fn a_new_line_in_the_prompt(
         "{id} began a turn: the key sent what was written\n{screen}"
     );
     let lines: Vec<&str> = screen.lines().collect();
-    let first = lines
-        .iter()
-        .position(|line| line.contains("first") && !line.contains("second"));
+    let first = lines.iter().position(|line| line.contains("first") && !line.contains("second"));
     assert!(
         first.is_some_and(|at| lines.get(at + 1).is_some_and(|line| line.contains("second"))),
         "{id} did not take the key for a new line in its prompt:\n{screen}"
@@ -4067,12 +4192,7 @@ fn live_newline_codex() {
         Arc::new(cf_harness::Codex),
         Some(&model),
         &["-a", "never", "-s", "workspace-write"],
-        &|project| {
-            vec![
-                "-c".to_owned(),
-                format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display()),
-            ]
-        },
+        &|project| vec!["-c".to_owned(), format!("projects={{\"{}\"={{trust_level=\"trusted\"}}}}", project.display())],
     );
 }
 
@@ -4117,10 +4237,7 @@ fn live_newline_muse() {
 fn live_newline_agy() {
     let model = live_model("CF4_LIVE_AGY_MODEL", "gemini-4-hydrogen-low");
     a_new_line_in_the_prompt(None, Arc::new(cf_harness::Agy), Some(&model), &[], &|project| {
-        vec![
-            "--settings".to_owned(),
-            format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display()),
-        ]
+        vec!["--settings".to_owned(), format!("{{\"trustedWorkspaces\":[\"{}\"]}}", project.display())]
     });
 }
 
@@ -4173,23 +4290,16 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
     let scene = Scene::new(Door::File);
     scene.member("w1", "worker", &[]);
     scene.cf4(&["task", "new", "Not given to anybody yet"]);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let announced = runtime.block_on(async {
-        let (client, _) = HostClient::connect(&scene.host.socket, "a window")
-            .await
-            .unwrap();
+        let (client, _) = HostClient::connect(&scene.host.socket, "a window").await.unwrap();
         let mut events = client.subscribe();
         // Whatever the setting-up above announced has been sent by now.
         tokio::time::sleep(Duration::from_millis(600)).await;
         while events.try_recv().is_ok() {}
         for call in [
             cf_proto::BoardCall::Show,
-            cf_proto::BoardCall::TaskShow {
-                task_id: Some("T-1".to_owned()),
-            },
+            cf_proto::BoardCall::TaskShow { task_id: Some("T-1".to_owned()) },
             cf_proto::BoardCall::ProjectList,
         ] {
             let request = HostRequest::Board {
@@ -4198,10 +4308,7 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
                 call,
                 session: None,
             };
-            assert!(matches!(
-                client.request(request).await.unwrap(),
-                HostResponse::Board { .. }
-            ));
+            assert!(matches!(client.request(request).await.unwrap(), HostResponse::Board { .. }));
         }
         tokio::time::sleep(Duration::from_millis(600)).await;
         let mut announced = 0;
@@ -4217,23 +4324,12 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
 
 #[test]
 fn a_harness_that_ends_at_start_is_tried_twice_and_again_only_when_the_person_acts() {
-    let scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Dies,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Dies, briefed: true, says: Says::Nothing });
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
-    let starts = || {
-        std::fs::read_to_string(scene.root.join("w1.steps.starts"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
+    let starts = || std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap_or_default().lines().count();
     scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
     wait(15, "the board to stop trying", || {
-        scene.board().members[0].held.as_deref()
-            == Some("its harness ended at start 2 times in a row")
+        scene.board().members[0].held.as_deref() == Some("its harness ended at start 2 times in a row")
     });
     assert_eq!(starts(), 2);
 
@@ -4406,7 +4502,11 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
             .env("HOME", &home)
             .output()
             .unwrap();
-        (done.success(), String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
     };
     let described = |slug: &str| {
         scene
@@ -4427,7 +4527,11 @@ fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
 
     // The home folder itself is no project; a folder that is not there names none, under
     // the home or under a project in it.
-    for (folder, says) in [("~", "no project is at"), ("~/nothing here", "no folder is at"), ("~/Team Docs/not-there-yet", "no folder is at")] {
+    for (folder, says) in [
+        ("~", "no project is at"),
+        ("~/nothing here", "no folder is at"),
+        ("~/Team Docs/not-there-yet", "no folder is at"),
+    ] {
         let (ok, _, why) = describe(folder, "nowhere");
         assert!(!ok && why.contains(says), "{folder}: {why}");
     }
@@ -4466,7 +4570,9 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                 dir: dir.to_owned(),
                 name: None,
                 members: vec![cf_proto::board::MemberSpec {
-                    tier: None, roles: Vec::new(), backup_of: None,
+                    tier: None,
+                    roles: Vec::new(),
+                    backup_of: None,
                     own_hands: false,
                     name: "chief".to_owned(),
                     role: cf_proto::MemberRole::Chief,
@@ -4493,7 +4599,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     // what a folder holds, and whether it is a repository of anything.
     let below = scene.project.join("docs");
     std::fs::create_dir_all(&below).unwrap();
-    let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None });
+    let added =
+        asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None });
     assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");
     assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 2);
 
@@ -4517,12 +4624,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
     // A new project's Chief has nothing to read, so nothing starts it a second time: one
     // start that ends at once is all there is, and the member must not sit there with no
     // terminal and no reason.
-    let scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Dies,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Dies, briefed: true, says: Says::Nothing });
     let folder = scene.root.join("fresh");
     a_folder(&folder);
     let steps = scene.root.join("fresh.steps");
@@ -4533,7 +4635,9 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
             dir: folder.to_string_lossy().into_owned(),
             name: None,
             members: vec![cf_proto::board::MemberSpec {
-                tier: None, roles: Vec::new(), backup_of: None,
+                tier: None,
+                roles: Vec::new(),
+                backup_of: None,
                 own_hands: false,
                 name: "chief".to_owned(),
                 role: cf_proto::MemberRole::Chief,
@@ -4659,11 +4763,7 @@ fn a_worker_that_forgets_to_report_is_told_of_to_the_chief_once_and_its_work_can
     let chief_read = a_chief_that_gives_one_task(&scene);
     // It reads its task, writes the file, and ends its turn without `cf4 task finish`. On its
     // next turn it reads the reminder, and says nothing again.
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null; echo hi > hello.txt", "cf4 inbox > /dev/null"],
-    );
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt", "cf4 inbox > /dev/null"]);
     scene.cf4(&["say", "chief", "Get hi written."]);
 
     wait(20, "the Chief to be told of its silent worker", || notes_from_the_board(&chief_read()) >= 1);
@@ -4725,9 +4825,7 @@ fn an_assignment_its_worker_never_reads_is_told_of_to_the_chief_once() {
     scene.member("w1", "worker", &["true", "true", "true", "true"]);
     scene.cf4(&["say", "chief", "Get hi written."]);
 
-    wait(30, "the Chief to be told the task did not reach its worker", || {
-        notes_from_the_board(&chief_read()) >= 1
-    });
+    wait(30, "the Chief to be told the task did not reach its worker", || notes_from_the_board(&chief_read()) >= 1);
     let read = chief_read();
     assert!(read.contains("T-1 has not reached worker w1: it was told twice and has not read"), "{read}");
     std::thread::sleep(Duration::from_millis(2500));
@@ -4743,11 +4841,7 @@ fn a_worker_that_never_reads_its_reminder_is_told_of_once_and_not_as_unreached()
     let chief_read = a_chief_that_gives_one_task(&scene);
     // It reads its task, writes the file, and ends its turn without a word. Its reminder
     // is typed to it, and typed again, and it never reads.
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null; echo hi > hello.txt", "true", "true", "true"],
-    );
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt", "true", "true", "true"]);
     scene.cf4(&["say", "chief", "Get hi written."]);
 
     wait(30, "the Chief to be told its worker does not read", || notes_from_the_board(&chief_read()) >= 1);
@@ -4770,12 +4864,7 @@ fn a_worker_that_never_reads_its_reminder_is_told_of_once_and_not_as_unreached()
 fn a_worker_that_cannot_be_started_is_told_of_once_with_how_to_start_it() {
     // Its harness ends as it starts, each time: not installed properly, or not signed in.
     // No Chief here, so the person decides, and is told what the person can do.
-    let scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Dies,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Dies, briefed: true, says: Says::Nothing });
     scene.member("w1", "worker", &[]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     wait(20, "the person to be told the task did not reach its worker", || scene.board().unread_for_you >= 1);
@@ -5003,7 +5092,10 @@ fn a_chief_that_does_not_read_what_its_worker_reported_is_told_of_to_the_person_
     // person is told, with what the person can do.
     wait(30, "the person to be told the Chief does not read", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("The Chief (chief) has not read what was last written to it: it was told twice and has not read"), "{told}");
+    assert!(
+        told.contains("The Chief (chief) has not read what was last written to it: it was told twice and has not read"),
+        "{told}"
+    );
     assert!(told.contains("What its workers report waits there"), "{told}");
     assert!(told.contains("cf4 say chief ") && told.contains("cf4 screen chief"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
@@ -5111,8 +5203,10 @@ fn a_line_written_just_before_an_accept_is_never_marked_read_unread() {
     if !read_it {
         // It waits for the worker's next task, and is read with it.
         scene.cf4(&["task", "new", "Say bye", "--brief", "Write bye.", "--to", "w1"]);
-        wait(20, "it to read what waited", || scene.out("next.txt").contains("One more thing about T-1.")
-            || scene.out("after.txt").contains("One more thing about T-1."));
+        wait(20, "it to read what waited", || {
+            scene.out("next.txt").contains("One more thing about T-1.")
+                || scene.out("after.txt").contains("One more thing about T-1.")
+        });
     }
 }
 
@@ -5148,12 +5242,7 @@ fn turns_when(scene: &Scene, what: &str, ready: impl Fn(&[String]) -> bool) -> V
 
 /// What the Chief read, turn by turn.
 fn turns_of(scene: &Scene) -> Vec<String> {
-    scene
-        .out("chief-turns.txt")
-        .split("== turn ")
-        .skip(1)
-        .map(str::to_owned)
-        .collect()
+    scene.out("chief-turns.txt").split("== turn ").skip(1).map(str::to_owned).collect()
 }
 
 #[test]
@@ -5197,7 +5286,8 @@ fn a_member_that_reads_twice_in_one_turn_is_brought_the_same_message_and_no_othe
         scene.cf4(&["say", "chief", words]);
     }
     // Each turn reads, and reads again: its second answer ends what the turn prints.
-    let whole = |turn: &String| turn.split_once("-- again").is_some_and(|(_, again)| again.contains("nothing new is with it."));
+    let whole =
+        |turn: &String| turn.split_once("-- again").is_some_and(|(_, again)| again.contains("nothing new is with it."));
     let turns = turns_when(&scene, "the Chief to be brought both", |turns| turns.get(2).is_some_and(whole));
     assert_eq!(member_shown(&scene, "chief").unread, 0);
     assert_eq!(turns.len(), 3, "{turns:#?}");
@@ -5291,11 +5381,7 @@ fn a_harness_that_errors_before_it_reads_its_task_leaves_no_work_queued_with_nob
     // it reads anything, and the task sits queued with nobody told.
     let scene = Scene::new(Door::TypedLine);
     scene.member("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief-read.txt"))]);
-    scene.member(
-        "w1",
-        "worker",
-        &["printf '\\033]7501;state=error:app=standin\\007' > /dev/tty; sleep 600"],
-    );
+    scene.member("w1", "worker", &["printf '\\033]7501;state=error:app=standin\\007' > /dev/tty; sleep 600"]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     wait(20, "the Chief to be told of the error", || scene.out("chief-read.txt").contains("note from board"));
     let told = scene.out("chief-read.txt");
@@ -5348,7 +5434,8 @@ fn a_question_inside_a_turn_does_not_begin_another_turn() {
     for words in ["first result", "second result"] {
         scene.cf4(&["say", "chief", words]);
     }
-    let whole = |turn: &String| turn.split_once("-- again").is_some_and(|(_, again)| again.contains("nothing new is with it."));
+    let whole =
+        |turn: &String| turn.split_once("-- again").is_some_and(|(_, again)| again.contains("nothing new is with it."));
     let turns = turns_when(&scene, "the Chief to be brought both", |turns| turns.get(2).is_some_and(whole));
     assert_eq!(turns.len(), 3, "{turns:#?}");
     for (turn, words, other) in [(1, "first result", "second result"), (2, "second result", "first result")] {
@@ -5388,12 +5475,8 @@ fn a_read_whose_answer_was_lost_is_answered_again_with_the_same_message() {
 
     // What came with the lost answer comes again too: a member that reads its place on the
     // board with its first read has it once for its terminal, and that once was lost.
-    let unbriefed = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Normal,
-        briefed: false,
-        says: Says::Nothing,
-    });
+    let unbriefed =
+        Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
     unbriefed.member("chief", "chief", &[]);
     unbriefed.member(
         "w1",
@@ -5471,7 +5554,10 @@ fn a_chief_that_reads_after_all_is_said_to_have_read() {
     scene.cf4(&["say", "chief", "Once more."]);
     wait(30, "the person to be told the Chief has read", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("The Chief (chief) has now read what had not got to it. What was said of it before is over."), "{told}");
+    assert!(
+        told.contains("The Chief (chief) has now read what had not got to it. What was said of it before is over."),
+        "{told}"
+    );
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
     // The second line it was written is brought in a turn of its own.
     wait(20, "the Chief to be brought the second line", || member_shown(&scene, "chief").unread == 0);
@@ -5479,17 +5565,17 @@ fn a_chief_that_reads_after_all_is_said_to_have_read() {
 
 #[test]
 fn a_chief_that_cannot_be_started_for_what_its_worker_asks_is_told_of_to_the_person() {
-    let scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Dies,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Dies, briefed: true, says: Says::Nothing });
     scene.member("chief", "chief", &[]);
     scene.cf4(&["say", "chief", "Are you there?"]);
     wait(20, "the person to be told the Chief could not be started", || scene.board().unread_for_you >= 1);
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("The Chief (chief) has not read what was last written to it: its harness ended at start 2 times in a row"), "{told}");
+    assert!(
+        told.contains(
+            "The Chief (chief) has not read what was last written to it: its harness ended at start 2 times in a row"
+        ),
+        "{told}"
+    );
     assert!(told.contains("Start it with: cf4 team start chief"), "{told}");
     assert_eq!(told.matches("note from board").count(), 1, "{told}");
 }
@@ -5613,7 +5699,10 @@ fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
 #[test]
 fn a_result_or_a_question_reaches_the_chief_with_nothing_added() {
     for (step, expected) in [
-        ("cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'", "T-1 is done: hello.txt says hi"),
+        (
+            "cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'",
+            "T-1 is done: hello.txt says hi",
+        ),
         ("cf4 inbox > /dev/null; cf4 ask 'Which greeting?'", "Which greeting?"),
     ] {
         let scene = Scene::new(Door::TypedLine);
@@ -5731,10 +5820,8 @@ fn running_and_written_down_as(scene: &Scene, member: &str) -> Vec<u32> {
         .filter(|row| row.boot == boot)
         .map(|row| identity::Seen { unique: row.unique, version: row.version })
         .collect();
-    let mut named: Vec<u32> = identity::theirs(&identity::all().unwrap(), &seen, None, &|_| true)
-        .iter()
-        .map(|p| p.pid)
-        .collect();
+    let mut named: Vec<u32> =
+        identity::theirs(&identity::all().unwrap(), &seen, None, &|_| true).iter().map(|p| p.pid).collect();
     named.sort_unstable();
     named
 }
@@ -5749,10 +5836,8 @@ fn what_a_killed_hosts_terminal_left_is_known_by_what_was_written_down_and_a_str
     let mut scene = Scene::apart();
     let (own, left, strange) =
         (scene.out.join("standin.pid"), scene.out.join("left.pid"), scene.out.join("stranger.pid"));
-    let _ends = EndsItsOwn {
-        files: vec![left.clone(), strange.clone()],
-        mark: scene.out.to_string_lossy().into_owned(),
-    };
+    let _ends =
+        EndsItsOwn { files: vec![left.clone(), strange.clone()], mark: scene.out.to_string_lossy().into_owned() };
     scene.member(
         "w1",
         "worker",
@@ -5832,10 +5917,8 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
     let mut scene = Scene::apart();
     let (own, left, strange) =
         (scene.out.join("standin.pid"), scene.out.join("left.pid"), scene.out.join("stranger.pid"));
-    let _ends = EndsItsOwn {
-        files: vec![left.clone(), strange.clone()],
-        mark: scene.out.to_string_lossy().into_owned(),
-    };
+    let _ends =
+        EndsItsOwn { files: vec![left.clone(), strange.clone()], mark: scene.out.to_string_lossy().into_owned() };
     let w1_read = scene.o("w1-read.txt");
     scene.member(
         "w1",
@@ -5905,7 +5988,10 @@ fn a_resume_ends_what_the_killed_hosts_terminal_left_and_leaves_a_stranger_in_th
 /// holds for none of `members`: each by the system's own id of it. What a start of one of
 /// those members may not touch.
 #[cfg(target_os = "macos")]
-fn at_work_in_the_folder_and_written_down_for_none_of(scene: &Scene, members: &[&str]) -> Vec<cf_process::identity::Identity> {
+fn at_work_in_the_folder_and_written_down_for_none_of(
+    scene: &Scene,
+    members: &[&str],
+) -> Vec<cf_process::identity::Identity> {
     use cf_process::identity::{self, Folder};
     let folder = std::fs::canonicalize(&scene.project).unwrap();
     let store = store_of(scene);
@@ -5953,11 +6039,17 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
     };
     let members = ["chief", "w1", "w2"];
     for name in members {
-        let first = format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&at(name).to_string_lossy()));
+        let first =
+            format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&at(name).to_string_lossy()));
         if name == "chief" {
             scene.member(name, "chief", &[&first, "cf4 inbox > /dev/null"]);
         } else {
-            scene.member_tiered(name, "worker", if name == "w1" { "standard" } else { "complex" }, &[&first, "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'"]);
+            scene.member_tiered(
+                name,
+                "worker",
+                if name == "w1" { "standard" } else { "complex" },
+                &[&first, "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'"],
+            );
         }
     }
     scene.cf4(&["say", "chief", "Hello."]);
@@ -5968,7 +6060,9 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
     }
     let command = |name: &str| number_in(&at(name)).unwrap();
     for name in members {
-        wait(10, "each command to be written down as its team member's", || is_written_down_as(&scene, name, command(name)));
+        wait(10, "each command to be written down as its team member's", || {
+            is_written_down_as(&scene, name, command(name))
+        });
     }
     // The person's own: one in the folder, one under it.
     std::fs::create_dir_all(scene.project.join("below")).unwrap();
@@ -6084,7 +6178,8 @@ fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothin
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_terminal_lived_and_not_what_it_started_after() {
+fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_terminal_lived_and_not_what_it_started_after(
+) {
     // What the board cannot tell apart, said as it is. w1's command starts a server that
     // works in the project's folder. The server runs a job there for w2 while w1's
     // terminal lives: it is written down as w1's, as everything w1's terminal started is.
@@ -6113,7 +6208,12 @@ fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_t
             "cf4 inbox > /dev/null; cf4 task finish 'went on'",
         ],
     );
-    scene.member_tiered("w2", "worker", "complex", &[&format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600")]);
+    scene.member_tiered(
+        "w2",
+        "worker",
+        "complex",
+        &[&format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600")],
+    );
     scene.cf4(&["task", "new", "Start", "--brief", "Build.", "--to", "w1"]);
     wait(20, "the server to run", || number_in(&out.join("server.pid")).is_some());
     let server_pid = number_in(&out.join("server.pid")).unwrap();
@@ -6149,8 +6249,12 @@ fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_t
     for pid in [server_pid, for_w2] {
         assert!(ended.contains(&format!("(pid {pid})")), "{said}");
     }
-    let not_seen = said.split("; ").find(|part| part.contains("not seen itself while that terminal lived")).unwrap_or_default();
-    assert!(not_seen.contains(&format!("(pid {for_the_person})")) && !ended.contains(&format!("(pid {for_the_person})")), "{said}");
+    let not_seen =
+        said.split("; ").find(|part| part.contains("not seen itself while that terminal lived")).unwrap_or_default();
+    assert!(
+        not_seen.contains(&format!("(pid {for_the_person})")) && !ended.contains(&format!("(pid {for_the_person})")),
+        "{said}"
+    );
     // w2 itself is not touched: its harness runs, and its task is as it was.
     assert!(member_shown(&scene, "w2").running);
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
@@ -6167,10 +6271,8 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     let mut scene = Scene::apart();
     let (own, left) = (scene.out.join("standin.pid"), scene.out.join("left.pid"));
     let (shell_at, go) = (scene.out.join("left.pid.shell"), scene.out.join("left.pid.go"));
-    let _ends = EndsItsOwn {
-        files: vec![left.clone(), shell_at.clone()],
-        mark: scene.out.to_string_lossy().into_owned(),
-    };
+    let _ends =
+        EndsItsOwn { files: vec![left.clone(), shell_at.clone()], mark: scene.out.to_string_lossy().into_owned() };
     let script = scene.out.join("stubborn.sh");
     std::fs::write(
         &script,
@@ -6217,7 +6319,8 @@ fn what_a_left_shell_started_after_the_host_was_killed_is_named_and_left_alone()
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
     assert!(ended.contains(&format!("(pid {shell})")) && !ended.contains(&format!("(pid {command})")), "{said}");
-    let not_seen = said.split("; ").find(|part| part.contains("not seen itself while that terminal lived")).unwrap_or_default();
+    let not_seen =
+        said.split("; ").find(|part| part.contains("not seen itself while that terminal lived")).unwrap_or_default();
     assert!(not_seen.contains(&format!("(pid {command})")) && not_seen.contains("left alone"), "{said}");
 }
 
@@ -6247,7 +6350,12 @@ fn a_job_a_dispatcher_started_for_the_person_after_the_host_was_killed_is_left_a
         "w1",
         "worker",
         &[
-            &format!("cf4 inbox > /dev/null; cd {0}; /bin/sh {1} {2} {0} {0}; sleep 600", out.display(), client.display(), server.display()),
+            &format!(
+                "cf4 inbox > /dev/null; cd {0}; /bin/sh {1} {2} {0} {0}; sleep 600",
+                out.display(),
+                client.display(),
+                server.display()
+            ),
             "cf4 inbox > /dev/null; cf4 task finish 'went on'",
         ],
     );
@@ -6342,7 +6450,10 @@ sleep 90;
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(of(job.pid).is_none() && of(server.pid).is_none(), "{said}");
     let ended = said.split("; ").find(|part| part.contains("and asked to end, and it is gone")).unwrap_or_default();
-    assert!(ended.contains(&format!("(pid {})", server.pid)) && ended.contains(&format!("(pid {})", job.pid)), "{said}");
+    assert!(
+        ended.contains(&format!("(pid {})", server.pid)) && ended.contains(&format!("(pid {})", job.pid)),
+        "{said}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -6390,7 +6501,9 @@ while (1) { sleep 90; }
     scene.cf4(&["task", "new", "One", "--brief", "Run it.", "--to", "w1"]);
     wait(10, "both to run", || number_in(&at("a.pid")).is_some() && number_in(&at("b.pid")).is_some());
     let (a, b) = (of(number_in(&at("a.pid")).unwrap()).unwrap(), of(number_in(&at("b.pid")).unwrap()).unwrap());
-    wait(10, "both to be written down as w1's", || is_written_down_as(&scene, "w1", a.pid) && is_written_down_as(&scene, "w1", b.pid));
+    wait(10, "both to be written down as w1's", || {
+        is_written_down_as(&scene, "w1", a.pid) && is_written_down_as(&scene, "w1", b.pid)
+    });
     assert_eq!(folder_of(&a), Folder::In(scene.project.clone()));
     assert_eq!(folder_of(&b), Folder::In(out.clone()));
 
@@ -6524,7 +6637,10 @@ fn a_leftover_that_finishes_by_itself_when_asked_is_not_said_to_have_been_ended(
     assert!(!said.contains("it was ended"), "{said}");
     assert!(said.contains(&format!("asked to end, and it is gone: perl (pid {job})")), "{said}");
     let told = scene.out("w1-read.txt");
-    assert!(told.contains(&format!("They were asked to end before this terminal started, and are gone: perl (pid {job}).")), "{told}");
+    assert!(
+        told.contains(&format!("They were asked to end before this terminal started, and are gone: perl (pid {job}).")),
+        "{told}"
+    );
     assert!(!told.contains("What they would have printed is gone"), "{told}");
 }
 
@@ -6561,7 +6677,12 @@ fn a_member_started_on_a_new_conversation_is_still_told_what_was_asked_to_end() 
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(said.contains("could not be taken up") && said.contains(&format!("(pid {command})")), "{said}");
     let told = scene.out("w1-read.txt");
-    assert!(told.contains(&format!("They were asked to end before this terminal started, and are gone: perl (pid {command}).")), "{told}");
+    assert!(
+        told.contains(&format!(
+            "They were asked to end before this terminal started, and are gone: perl (pid {command})."
+        )),
+        "{told}"
+    );
 }
 
 // From the look at the rule as it now is (T-80): the reviewer's probes, as it wrote them.
@@ -6573,18 +6694,23 @@ fn a_chief_started_on_a_new_conversation_reads_what_was_asked_to_end_with_its_fi
     let mut scene = Scene::on(|root| Host::apart(root, &harness));
     let left = scene.out.join("command.pid");
     let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
-    scene.member("chief", "chief", &[
-        &format!("cf4 inbox >/dev/null; {}", a_command_in_a_session_of_its_own(&left.to_string_lossy())),
-        &format!("cf4 inbox > {}", scene.o("inbox"))]);
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            &format!("cf4 inbox >/dev/null; {}", a_command_in_a_session_of_its_own(&left.to_string_lossy())),
+            &format!("cf4 inbox > {}", scene.o("inbox")),
+        ],
+    );
     scene.cf4(&["say", "chief", "One."]);
-    wait(10, "recorded command", || number_in(&left).is_some_and(|p| is_written_down_as(&scene,"chief",p)));
+    wait(10, "recorded command", || number_in(&left).is_some_and(|p| is_written_down_as(&scene, "chief", p)));
     let pid = number_in(&left).unwrap();
     scene.kill_host();
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Two."]);
-    scene.cf4(&["project","resume"]);
+    scene.cf4(&["project", "resume"]);
     wait(20, "read", || scene.out("inbox").contains("Two."));
-    let note = member_shown(&scene,"chief").note.unwrap_or_default();
+    let note = member_shown(&scene, "chief").note.unwrap_or_default();
     let saw = scene.out("inbox").contains(&format!("(pid {pid})"));
     assert!(!is_running(pid) && saw, "{note}");
 }
@@ -6593,26 +6719,38 @@ fn a_chief_started_on_a_new_conversation_reads_what_was_asked_to_end_with_its_fi
 #[test]
 fn a_leftover_that_starts_another_program_when_asked_is_named_by_its_number_alone() {
     let mut scene = Scene::apart();
-    let left=scene.out.join("command.pid");
+    let left = scene.out.join("command.pid");
     let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
     let work = scene.out.join("work.pl");
-    std::fs::write(&work,r#"use POSIX; POSIX::setsid();
+    std::fs::write(
+        &work,
+        r#"use POSIX; POSIX::setsid();
 $SIG{TERM}=sub { exec '/bin/sleep','15'; die; };
 open(F,">$ARGV[0]"); print F $$; close F;
 while (1) { sleep 20; }
-"#).unwrap();
-    scene.member("w1","worker",&[
-        &format!("cf4 inbox >/dev/null; perl {} {}",work.display(),left.display()),
-        &format!("cf4 inbox > {}; cf4 task finish done",scene.o("inbox"))]);
-    scene.cf4(&["task","new","One","--brief","Run it.","--to","w1"]);
-    wait(10,"recorded command", ||number_in(&left).is_some_and(|p|is_written_down_as(&scene,"w1",p)));
-    let pid=number_in(&left).unwrap(); let first=cf_process::identity::of(pid).unwrap();
-    scene.kill_host();scene.open_again(&STAND_IN);
-    let res=cf4_meanwhile(&scene,&["project","resume"]);
-    wait(8,"exec to sleep", ||cf_process::tree::program_of(pid).as_deref()==Some("sleep"));
-    let second=cf_process::identity::of(pid).unwrap();
-    assert!(res.join().unwrap().0); scene.wait_task("T-1",TaskState::Done);
-    let note=member_shown(&scene,"w1").note.unwrap_or_default();
+"#,
+    )
+    .unwrap();
+    scene.member(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox >/dev/null; perl {} {}", work.display(), left.display()),
+            &format!("cf4 inbox > {}; cf4 task finish done", scene.o("inbox")),
+        ],
+    );
+    scene.cf4(&["task", "new", "One", "--brief", "Run it.", "--to", "w1"]);
+    wait(10, "recorded command", || number_in(&left).is_some_and(|p| is_written_down_as(&scene, "w1", p)));
+    let pid = number_in(&left).unwrap();
+    let first = cf_process::identity::of(pid).unwrap();
+    scene.kill_host();
+    scene.open_again(&STAND_IN);
+    let res = cf4_meanwhile(&scene, &["project", "resume"]);
+    wait(8, "exec to sleep", || cf_process::tree::program_of(pid).as_deref() == Some("sleep"));
+    let second = cf_process::identity::of(pid).unwrap();
+    assert!(res.join().unwrap().0);
+    scene.wait_task("T-1", TaskState::Done);
+    let note = member_shown(&scene, "w1").note.unwrap_or_default();
     // The same process, by its unique id, running another program.
     assert_eq!(first.unique, second.unique);
     assert_ne!(first.version, second.version);
@@ -6625,25 +6763,45 @@ while (1) { sleep 20; }
 #[cfg(target_os = "macos")]
 #[test]
 fn a_child_of_a_process_that_ended_before_its_terminal_is_not_said_to_have_been_left_by_it() {
-    let mut scene=Scene::apart();
-    let left=scene.out.join("parent.pid"); let child=scene.out.join("child.pid");
-    let _ends=EndsItsOwn {files:vec![child.clone(),left.clone()],mark:scene.o("")};
-    let script=scene.out.join("task.pl"); let out=&scene.out;
-    std::fs::write(&script,r#"use POSIX; POSIX::setsid(); my $d=$ARGV[0];
+    let mut scene = Scene::apart();
+    let left = scene.out.join("parent.pid");
+    let child = scene.out.join("child.pid");
+    let _ends = EndsItsOwn { files: vec![child.clone(), left.clone()], mark: scene.o("") };
+    let script = scene.out.join("task.pl");
+    let out = &scene.out;
+    std::fs::write(
+        &script,
+        r#"use POSIX; POSIX::setsid(); my $d=$ARGV[0];
 open(F,">$d/parent.pid"); print F $$; close F;
 sleep 4;
 my $p=fork(); exit 0 if $p; open(F,">$d/child.pid"); print F $$; close F; sleep 60;
-"#).unwrap();
-    scene.member("chief","chief",&[&format!("cf4 inbox >/dev/null; perl {} {} </dev/null >/dev/null 2>&1 & sleep 1.3",script.display(),out.display()),"cf4 inbox >/dev/null"]);
-    scene.cf4(&["say","chief","Run it."]);
-    wait(10,"recorded parent", ||number_in(&left).is_some_and(|p|is_written_down_as(&scene,"chief",p)));
-    wait(10,"parent exited", ||number_in(&child).is_some() && !is_running(number_in(&left).unwrap()));
-    let pid=number_in(&child).unwrap(); let parent=number_in(&left).unwrap();
-    assert!(!is_written_down_as(&scene,"chief",pid));
-    let running=member_shown(&scene,"chief").running;
+"#,
+    )
+    .unwrap();
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            &format!(
+                "cf4 inbox >/dev/null; perl {} {} </dev/null >/dev/null 2>&1 & sleep 1.3",
+                script.display(),
+                out.display()
+            ),
+            "cf4 inbox >/dev/null",
+        ],
+    );
+    scene.cf4(&["say", "chief", "Run it."]);
+    wait(10, "recorded parent", || number_in(&left).is_some_and(|p| is_written_down_as(&scene, "chief", p)));
+    wait(10, "parent exited", || number_in(&child).is_some() && !is_running(number_in(&left).unwrap()));
+    let pid = number_in(&child).unwrap();
+    let parent = number_in(&left).unwrap();
+    assert!(!is_written_down_as(&scene, "chief", pid));
+    let running = member_shown(&scene, "chief").running;
     assert!(running);
-    scene.kill_host();scene.open_again(&STAND_IN);scene.cf4(&["project","resume"]);
-    let note=member_shown(&scene,"chief").note.unwrap_or_default();
+    scene.kill_host();
+    scene.open_again(&STAND_IN);
+    scene.cf4(&["project", "resume"]);
+    let note = member_shown(&scene, "chief").note.unwrap_or_default();
     assert!(!is_running(parent));
     assert!(!note.contains("had left") && note.contains(&format!("(pid {pid})")), "{note}");
 }
@@ -6652,53 +6810,89 @@ my $p=fork(); exit 0 if $p; open(F,">$d/child.pid"); print F $$; close F; sleep 
 #[test]
 fn each_leftover_has_its_whole_grace_from_when_it_was_asked_however_many_there_are() {
     let mut scene = Scene::apart();
-    let out=scene.out.clone(); let dir=out.display();
-    let files: Vec<_>=(0..=64).map(|n|out.join(format!("job{n}.pid"))).collect();
-    let _ends=EndsItsOwn{files:files.clone(),mark:scene.o("")};
-    let script=out.join("batch.pl");
-    std::fs::write(&script,r#"use POSIX; use Time::HiRes qw(time sleep);
+    let out = scene.out.clone();
+    let dir = out.display();
+    let files: Vec<_> = (0..=64).map(|n| out.join(format!("job{n}.pid"))).collect();
+    let _ends = EndsItsOwn { files: files.clone(), mark: scene.o("") };
+    let script = out.join("batch.pl");
+    std::fs::write(
+        &script,
+        r#"use POSIX; use Time::HiRes qw(time sleep);
 my $d=shift; POSIX::setsid();
 sub put { my($n,$v)=@_; open(my $f, ">", "$d/$n") or die; print $f $v; close $f; }
 for my $n (1..64) { my $p=fork(); die unless defined $p; if(!$p) {put("job$n.pid",$$); sleep 30; exit; } }
 $SIG{TERM}=sub {my $t=time(); put('asked',$t); while(time()<$t+1.97) {sleep 0.005;} put('saved','yes'); exit;};
-put('job0.pid',$$); sleep 30;"#).unwrap();
-    scene.member("w1","worker",&[&format!("cf4 inbox >/dev/null; perl {} {dir}",script.display()),"cf4 inbox >/dev/null; cf4 task finish done"]);
-    scene.cf4(&["task","new","One","--brief","Run.","--to","w1"]);
-    wait(15,"batch recorded", ||{
-        let store=store_of(&scene);let member=store.member_by_name(store.projects().unwrap()[0].id,"w1").unwrap().unwrap();
-        let rows=store.member_processes(member.id).unwrap(); files.iter().all(|f| number_in(f).is_some_and(|pid|rows.iter().any(|r|r.pid==pid)))
+put('job0.pid',$$); sleep 30;"#,
+    )
+    .unwrap();
+    scene.member(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox >/dev/null; perl {} {dir}", script.display()),
+            "cf4 inbox >/dev/null; cf4 task finish done",
+        ],
+    );
+    scene.cf4(&["task", "new", "One", "--brief", "Run.", "--to", "w1"]);
+    wait(15, "batch recorded", || {
+        let store = store_of(&scene);
+        let member = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
+        let rows = store.member_processes(member.id).unwrap();
+        files.iter().all(|f| number_in(f).is_some_and(|pid| rows.iter().any(|r| r.pid == pid)))
     });
-    let parent=number_in(&files[0]).unwrap();
-    scene.kill_host();scene.open_again(&STAND_IN);
-    let res=cf4_meanwhile(&scene,&["project","resume"]);
-    while cf_process::identity::of(parent).is_some(){ std::thread::sleep(Duration::from_millis(2)); }
-    let now=cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
-    assert!(res.join().unwrap().0);scene.wait_task("T-1",TaskState::Done);
-    let asked=scene.out("asked").parse::<f64>().unwrap(); let saved=out.join("saved").exists();
-    assert!(now-asked>=1.9, "gone {:.3} s after it was asked", now-asked);
+    let parent = number_in(&files[0]).unwrap();
+    scene.kill_host();
+    scene.open_again(&STAND_IN);
+    let res = cf4_meanwhile(&scene, &["project", "resume"]);
+    while cf_process::identity::of(parent).is_some() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let now = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
+    assert!(res.join().unwrap().0);
+    scene.wait_task("T-1", TaskState::Done);
+    let asked = scene.out("asked").parse::<f64>().unwrap();
+    let saved = out.join("saved").exists();
+    assert!(now - asked >= 1.9, "gone {:.3} s after it was asked", now - asked);
     assert!(saved);
 }
 
 #[cfg(target_os = "macos")]
 #[test]
 fn a_preview_left_by_a_stop_is_said_once_when_the_member_comes_back_on_a_new_conversation() {
-    let harness=Scripted{door:Door::TypedLine,start:Start::CannotTakeUp,briefed:true,says:Says::Nothing};
-    let mut scene=Scene::on(|root|Host::apart(root,&harness));
-    let left=scene.out.join("preview");
-    let _ends=EndsItsOwn{files:vec![left.clone()],mark:scene.o("")};
-    let starter=a_command_whose_starter_goes(&scene.out);
-    scene.member("chief","chief",&[
-        &format!("cf4 inbox >/dev/null; sh {} {}; echo ready > {}",starter.display(),left.display(),scene.o("ready")),
-        &format!("cf4 inbox > {}",scene.o("answer"))]);
-    scene.cf4(&["say","chief","One."]);
-    wait(10,"preview orphaned and recorded",||scene.out.join("ready").is_file() && number_in(&left).is_some_and(|p|is_written_down_as(&scene,"chief",p)));
-    let pid=number_in(&left).unwrap();scene.cf4(&["team","stop","chief"]);assert!(is_running(pid));
-    scene.kill_host();scene.open_again(&harness);
-    scene.cf4(&["project","resume"]);scene.cf4(&["say","chief","Two."]);scene.cf4(&["team","start","chief"]);
-    wait(15,"fallback read",||scene.out("answer").contains("Two."));
-    let note=member_shown(&scene,"chief").note.unwrap_or_default();
-    let mentions=note.matches(&format!("(pid {pid})")).count();
-    assert_eq!(mentions,1);
+    let harness = Scripted { door: Door::TypedLine, start: Start::CannotTakeUp, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let left = scene.out.join("preview");
+    let _ends = EndsItsOwn { files: vec![left.clone()], mark: scene.o("") };
+    let starter = a_command_whose_starter_goes(&scene.out);
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            &format!(
+                "cf4 inbox >/dev/null; sh {} {}; echo ready > {}",
+                starter.display(),
+                left.display(),
+                scene.o("ready")
+            ),
+            &format!("cf4 inbox > {}", scene.o("answer")),
+        ],
+    );
+    scene.cf4(&["say", "chief", "One."]);
+    wait(10, "preview orphaned and recorded", || {
+        scene.out.join("ready").is_file() && number_in(&left).is_some_and(|p| is_written_down_as(&scene, "chief", p))
+    });
+    let pid = number_in(&left).unwrap();
+    scene.cf4(&["team", "stop", "chief"]);
+    assert!(is_running(pid));
+    scene.kill_host();
+    scene.open_again(&harness);
+    scene.cf4(&["project", "resume"]);
+    scene.cf4(&["say", "chief", "Two."]);
+    scene.cf4(&["team", "start", "chief"]);
+    wait(15, "fallback read", || scene.out("answer").contains("Two."));
+    let note = member_shown(&scene, "chief").note.unwrap_or_default();
+    let mentions = note.matches(&format!("(pid {pid})")).count();
+    assert_eq!(mentions, 1);
 }
 
 #[cfg(target_os = "macos")]
@@ -6710,10 +6904,12 @@ fn a_leftover_that_became_another_program_is_named_by_the_program_it_was_when_it
     // program before it runs a line, and ends it: the board asked perl then. The new program
     // writes that it started first of all, so only a child that ran as it counts as one that
     // became another program unasked.
-    let mut scene=Scene::apart();let out=scene.out.clone();let dir=out.display();
-    let paths:Vec<_>=(0..=48).map(|n|out.join(format!("p{n}"))).collect();
-    let _ends=EndsItsOwn{files:paths.clone(),mark:scene.o("")};
-    let script=out.join("pipeline.pl");
+    let mut scene = Scene::apart();
+    let out = scene.out.clone();
+    let dir = out.display();
+    let paths: Vec<_> = (0..=48).map(|n| out.join(format!("p{n}"))).collect();
+    let _ends = EndsItsOwn { files: paths.clone(), mark: scene.o("") };
+    let script = out.join("pipeline.pl");
     std::fs::write(&script,r#"use POSIX;use Time::HiRes qw(time sleep);
 POSIX::setsid();my $d=shift;sub put {my ($n,$v)=@_;open(my $f,">","$d/$n");print $f $v;close $f;}
 for my $n (1..48){my $p=fork();die unless defined $p;if(!$p){
@@ -6722,33 +6918,56 @@ my $t;while(!defined $t){if(open(my $f,"<","$d/start")){$t=<$f>;close $f;}sleep 
 while(time() < $t+($n%17)*0.018){sleep 0.001;}put("exec$n","sleep");
 exec '/bin/sh','-c','echo started > "$0"; exec /bin/sleep 15',"$d/started$n";put("failed$n","failed");exit;}}
 put('p0',$$);sleep 30;"#).unwrap();
-    scene.member("w1","worker",&[&format!("cf4 inbox >/dev/null; perl {} {dir}",script.display()),"cf4 inbox >/dev/null; cf4 task finish done"]);
-    scene.cf4(&["task","new","One","--brief","Run.","--to","w1"]);
-    wait(10,"recorded batch",||{
-        let store=store_of(&scene);let m=store.member_by_name(store.projects().unwrap()[0].id,"w1").unwrap().unwrap();
-        let rows=store.member_processes(m.id).unwrap();
-        paths.iter().all(|f|number_in(f).is_some_and(|pid|rows.iter().any(|r|r.pid==pid)))
+    scene.member(
+        "w1",
+        "worker",
+        &[
+            &format!("cf4 inbox >/dev/null; perl {} {dir}", script.display()),
+            "cf4 inbox >/dev/null; cf4 task finish done",
+        ],
+    );
+    scene.cf4(&["task", "new", "One", "--brief", "Run.", "--to", "w1"]);
+    wait(10, "recorded batch", || {
+        let store = store_of(&scene);
+        let m = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
+        let rows = store.member_processes(m.id).unwrap();
+        paths.iter().all(|f| number_in(f).is_some_and(|pid| rows.iter().any(|r| r.pid == pid)))
     });
-    scene.kill_host();scene.open_again(&STAND_IN);
-    let now=cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
-    std::fs::write(out.join("tmp"),format!("{}",now+0.060)).unwrap();
-    std::fs::rename(out.join("tmp"),out.join("start")).unwrap();
-    scene.cf4(&["project","resume"]);scene.wait_task("T-1",TaskState::Done);
-    let note=member_shown(&scene,"w1").note.unwrap_or_default();let mut wrong=Vec::new();let mut execs=0;
-    for (n, path) in paths.iter().enumerate().skip(1) {let pid=number_in(path).unwrap();
+    scene.kill_host();
+    scene.open_again(&STAND_IN);
+    let now = cf_base::time::Clock::now_ms(&cf_base::time::SystemClock) as f64 / 1000.0;
+    std::fs::write(out.join("tmp"), format!("{}", now + 0.060)).unwrap();
+    std::fs::rename(out.join("tmp"), out.join("start")).unwrap();
+    scene.cf4(&["project", "resume"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let note = member_shown(&scene, "w1").note.unwrap_or_default();
+    let mut wrong = Vec::new();
+    let mut execs = 0;
+    for (n, path) in paths.iter().enumerate().skip(1) {
+        let pid = number_in(path).unwrap();
         assert!(!is_running(pid));
         // Ran as the other program: it began it and wrote so. A TERM the board sent to perl
         // as the exec was under way ends the new program before it writes anything; the
         // board asked perl then, and says so truly.
         let ran_as_another = out.join(format!("started{n}")).exists();
-        if out.join(format!("exec{n}")).exists() && ran_as_another && !out.join(format!("failed{n}")).exists() && !out.join(format!("asked{n}")).exists(){
-            execs+=1;if note.contains(&format!("perl (pid {pid})")) {wrong.push(pid);}
+        if out.join(format!("exec{n}")).exists()
+            && ran_as_another
+            && !out.join(format!("failed{n}")).exists()
+            && !out.join(format!("asked{n}")).exists()
+        {
+            execs += 1;
+            if note.contains(&format!("perl (pid {pid})")) {
+                wrong.push(pid);
+            }
         }
     }
     // What this run tried: how many children became the other program and ran as it, unasked.
     // With none, the run shows nothing of what the test is for.
     println!("children that ran as another program unasked: {execs}");
-    assert!(wrong.is_empty(), "{execs} became another program unasked; named by the program they were: {wrong:?}\nthe line: {note}");
+    assert!(
+        wrong.is_empty(),
+        "{execs} became another program unasked; named by the program they were: {wrong:?}\nthe line: {note}"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -7059,7 +7278,9 @@ fn after_an_orderly_stop_a_command_that_had_lost_its_starter_is_said_at_resume_a
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(is_running(command), "what an orderly stop left was ended at Resume: {said}");
     assert!(
-        said.contains("a terminal of its that the board itself ended") && said.contains("left alone") && said.contains(&format!("(pid {command})")),
+        said.contains("a terminal of its that the board itself ended")
+            && said.contains("left alone")
+            && said.contains(&format!("(pid {command})")),
         "{said}"
     );
 }
@@ -7127,7 +7348,9 @@ fn a_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the_boards_d
     assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
     assert!(!is_running(command), "the command of a terminal that ended by itself runs on: {said}");
     assert!(
-        said.contains("by an earlier terminal of its") && said.contains("and asked to end, and it is gone") && said.contains(&format!("(pid {command})")),
+        said.contains("by an earlier terminal of its")
+            && said.contains("and asked to end, and it is gone")
+            && said.contains(&format!("(pid {command})")),
         "{said}"
     );
 }
@@ -7158,7 +7381,10 @@ fn an_orderly_stop_after_a_harness_ended_by_itself_does_not_make_its_command_the
     let said = member_shown(&scene, "w1").note.unwrap_or_default();
     assert!(!said.contains("the board itself ended"), "said to be of a terminal the board ended: {said}");
     assert!(!is_running(command), "the command of a terminal that ended by itself runs on: {said}");
-    assert!(said.contains("by an earlier terminal of its") && said.contains("and asked to end, and it is gone"), "{said}");
+    assert!(
+        said.contains("by an earlier terminal of its") && said.contains("and asked to end, and it is gone"),
+        "{said}"
+    );
 }
 
 // ---- The fifth look at the ending (T-65): rows per terminal. Its probe, which passed. ----
@@ -7237,7 +7463,8 @@ fn what_a_host_ended_terminal_left_starts_a_job_while_the_next_terminal_runs_and
     let project = store.projects().unwrap().remove(0);
     let member = store.member_by_name(project.id, "w1").unwrap().unwrap();
     let rows = store.member_processes(member.id).unwrap();
-    let of = |pid: u32| rows.iter().filter(|row| row.pid == pid).map(|row| (row.terminal, row.closed)).collect::<Vec<_>>();
+    let of =
+        |pid: u32| rows.iter().filter(|row| row.pid == pid).map(|row| (row.terminal, row.closed)).collect::<Vec<_>>();
     assert!(of(job).is_empty(), "the job was written down: {:?}", of(job));
     scene.kill_host();
     std::thread::sleep(Duration::from_secs(1));
@@ -7390,7 +7617,11 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.out("w1-read.txt").contains("T-1"), "{}", scene.out("w1-read.txt"));
     // Nothing of its earlier terminal was ended, and nothing of that is said to it.
-    assert!(!scene.out("w1-read.txt").contains("asked to end before this terminal started"), "{}", scene.out("w1-read.txt"));
+    assert!(
+        !scene.out("w1-read.txt").contains("asked to end before this terminal started"),
+        "{}",
+        scene.out("w1-read.txt")
+    );
     let w2 = member_shown(&scene, "w2");
     assert!(!w2.running && w2.stopped, "{w2:?}");
     assert_eq!(scene.task_state("T-2"), Some(TaskState::Working));
@@ -7408,7 +7639,12 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     // Closed with a worker in the middle of its task: its terminals end and it is paused
     // again; no member is marked stopped by it, and nobody is told that a terminal ended in
     // the middle of a task. It was the person's doing.
-    scene.member_tiered("w3", "worker", "light", &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; cf4 task finish 'went on'"]);
+    scene.member_tiered(
+        "w3",
+        "worker",
+        "light",
+        &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; cf4 task finish 'went on'"],
+    );
     scene.cf4(&["task", "new", "Wait too", "--brief", "Wait.", "--to", "w3"]);
     scene.wait_task("T-3", TaskState::Working);
     let waiting_for_the_chief = member_shown(&scene, "chief").unread;
@@ -7420,7 +7656,11 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
         let member = member_shown(&scene, name);
         assert!(!member.running && !member.stopped, "{member:?}");
     }
-    assert_eq!(member_shown(&scene, "chief").unread, waiting_for_the_chief, "the Chief was told of a terminal the person closed");
+    assert_eq!(
+        member_shown(&scene, "chief").unread,
+        waiting_for_the_chief,
+        "the Chief was told of a terminal the person closed"
+    );
     assert!(!scene.cf4(&["inbox"]).contains("terminal ended"));
     // Resumed once more, the worker that was in the middle goes on, and finishes.
     scene.cf4(&["project", "resume"]);
@@ -7440,10 +7680,7 @@ fn a_harness_that_names_its_own_session_is_taken_up_by_the_name_the_board_heard(
 
     scene.kill_host();
     // Written down as it was heard: the stand-in calls its session "sess-1".
-    assert_eq!(
-        store_of(&scene).conversation_of(1, None).unwrap(),
-        Some(("scripted".to_owned(), "sess-1".to_owned()))
-    );
+    assert_eq!(store_of(&scene).conversation_of(1, None).unwrap(), Some(("scripted".to_owned(), "sess-1".to_owned())));
     scene.open_again(&harness);
     scene.cf4(&["say", "chief", "Are you there?"]);
     scene.cf4(&["project", "resume"]);
@@ -7500,7 +7737,8 @@ fn waiting_for(scene: &Scene, name: &str) -> Vec<(cf_proto::MessageKind, Option<
 
 const LEAD_OPENS_AND_GIVES: &str = "cf4 inbox > /dev/null && cf4 feature open 'Say hi' --brief 'A file hello.txt holding the single word hi.' > /dev/null && cf4 task new 'Write hi' --brief 'Write the single word hi into hello.txt.' --to w1 > /dev/null";
 const LEAD_CHECKS_AND_FINISHES: &str = "cf4 inbox > /dev/null && grep -qx hi hello.txt && cf4 task accept T-2 > /dev/null && cf4 task finish 'hello.txt holds hi: w1 wrote it, and I read it myself' > /dev/null";
-const WORKER_WRITES_HI: &str = "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'wrote hi into hello.txt'";
+const WORKER_WRITES_HI: &str =
+    "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'wrote hi into hello.txt'";
 
 /// The Lead demo on the stand-in. The person briefs a lead while the Chief is stopped. The
 /// lead builds A (T-1) with w1, finishes it, and starts B (T-3) at once, giving its task (T-4)
@@ -7509,7 +7747,8 @@ const WORKER_WRITES_HI: &str = "cf4 inbox > /dev/null && echo hi > hello.txt && 
 /// the lead fixes A beside B and finishes it again; the Chief checks A, and then B. The demo's
 /// verdict passes, and nothing was relayed.
 #[test]
-fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_defect_of_a_back_while_b_is_under_way() {
+fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_defect_of_a_back_while_b_is_under_way()
+{
     let scene = Scene::new(Door::TypedLine);
     let (chief_read, lead_read, go_b) = (scene.o("chief-read.txt"), scene.o("lead-read.txt"), scene.o("go-b"));
     scene.member(
@@ -7584,7 +7823,10 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
     assert!(checked.contains("Checked by chief: read hello.txt: it holds hi"), "{checked}");
     // What the Chief verified is written to the person by the board, in the Chief's words.
     let for_you = scene.cf4(&["messages"]);
-    assert!(for_you.contains("T-1, finished by lead1, is checked. What I verified myself: read hello.txt: it holds hi"), "{for_you}");
+    assert!(
+        for_you.contains("T-1, finished by lead1, is checked. What I verified myself: read hello.txt: it holds hi"),
+        "{for_you}"
+    );
 
     let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
         .args(["--lead-demo", "lead1"])
@@ -7662,7 +7904,11 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
     let given = scene.cf4(&["task", "new", "Say hi", "--brief", "hello.txt holding hi", "--to", "lead1"]);
     assert!(given.starts_with("T-1  queued  lead1  Say hi"), "{given}");
     scene.wait_task("T-1", TaskState::Checked);
-    assert!(scene.out("chief-read.txt").contains("T-1 is finished by its lead, lead1"), "{}", scene.out("chief-read.txt"));
+    assert!(
+        scene.out("chief-read.txt").contains("T-1 is finished by its lead, lead1"),
+        "{}",
+        scene.out("chief-read.txt")
+    );
     // An accept is not a check: refused, with how to record one.
     assert!(scene.out("accept.txt").contains("cf4 task check T-1"), "{}", scene.out("accept.txt"));
     scene.cf4(&["say", "lead1", "Open the next one."]);
@@ -7686,7 +7932,8 @@ fn a_feature_given_to_a_lead_is_finished_by_it_checked_by_the_chief_and_comes_ba
 #[test]
 fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_result() {
     // Briefed with its first read, so that what it was told is in what it read.
-    let scene = Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
+    let scene =
+        Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
     let folder = scene.root.join("fresh");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("README.md"), "fresh\n").unwrap();
@@ -7719,7 +7966,10 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
         cf_proto::BoardCall::ProjectStart {
             dir: folder.to_string_lossy().into_owned(),
             name: Some("Solo".to_owned()),
-            members: vec![spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, true), spec("w1", cf_proto::MemberRole::Worker, &worker_steps, false)],
+            members: vec![
+                spec("lead1", cf_proto::MemberRole::Lead, &lead_steps, true),
+                spec("w1", cf_proto::MemberRole::Worker, &worker_steps, false),
+            ],
         },
     );
     let HostResponse::Board { reply } = started else { panic!("{started:?}") };
@@ -7788,7 +8038,10 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     let board = scene.cf4(&["board"]);
     assert!(board.contains("Paused"), "{board}");
-    assert_eq!((scene.task_state("T-1"), scene.task_state("T-2")), (Some(TaskState::Working), Some(TaskState::Working)));
+    assert_eq!(
+        (scene.task_state("T-1"), scene.task_state("T-2")),
+        (Some(TaskState::Working), Some(TaskState::Working))
+    );
     // Written while paused: it waits, and nobody is started for it.
     scene.cf4(&["say", "lead1", "Are you there?"]);
     std::thread::sleep(Duration::from_millis(1000));
@@ -7871,7 +8124,8 @@ fn two_tasks_given_to_one_worker_at_once_run_in_terminals_of_their_own_and_are_a
     let store = store_of(&scene);
     let w1 = store.member_by_name(store.projects().unwrap()[0].id, "w1").unwrap().unwrap();
     for (task, conversation) in &conversations {
-        let kept = store.conversation_of(w1.id, Some(task.parse().unwrap())).unwrap().map(|(_, name)| format!("new {name}"));
+        let kept =
+            store.conversation_of(w1.id, Some(task.parse().unwrap())).unwrap().map(|(_, name)| format!("new {name}"));
         assert_eq!(kept.as_deref(), Some(conversation.as_str()), "T-{task}");
     }
     // Two terminals on the board, oldest task first, each under w1's line.
@@ -7882,7 +8136,12 @@ fn two_tasks_given_to_one_worker_at_once_run_in_terminals_of_their_own_and_are_a
     let second = shown.terminals[1].pane_id.clone();
     assert_eq!(shown.pane_id.as_deref(), Some(shown.terminals[0].pane_id.as_str()));
     let board = scene.cf4(&["board"]);
-    assert!(board.contains("holds T-1, T-2") && board.contains("\n    T-1's terminal: ") && board.contains("\n    T-2's terminal: working"), "{board}");
+    assert!(
+        board.contains("holds T-1, T-2")
+            && board.contains("\n    T-1's terminal: ")
+            && board.contains("\n    T-2's terminal: working"),
+        "{board}"
+    );
 
     // T-1 accepted while T-2's terminal is in the middle of its turn: only T-1's ends.
     scene.accept("T-1");
@@ -7921,7 +8180,9 @@ fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conv
     scene.member_tiered("w1", "worker", "standard", &steps.iter().map(String::as_str).collect::<Vec<_>>());
     scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--tier", "standard"]);
     scene.cf4(&["task", "new", "B", "--brief", "Do B.", "--to", "w1"]);
-    wait(20, "both terminals to read their tasks", || scene.out.join("went-1").exists() && scene.out.join("went-2").exists());
+    wait(20, "both terminals to read their tasks", || {
+        scene.out.join("went-1").exists() && scene.out.join("went-2").exists()
+    });
     scene.wait_task("T-1", TaskState::Working);
     scene.wait_task("T-2", TaskState::Working);
     let store = store_of(&scene);
@@ -7964,18 +8225,36 @@ fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conv
 fn work_is_given_by_each_of_consensflow_3s_roles_and_tiers() {
     let scene = Scene::new(Door::TypedLine);
     for (name, role) in [("fd1", "frontend"), ("ar1", "architect"), ("re1", "researcher"), ("in1", "integrator")] {
-        scene.member_tiered(name, role, "standard", &[&format!("cf4 inbox > {} && cf4 task finish 'done' > /dev/null", scene.o(&format!("{name}.txt")))]);
+        scene.member_tiered(
+            name,
+            role,
+            "standard",
+            &[&format!("cf4 inbox > {} && cf4 task finish 'done' > /dev/null", scene.o(&format!("{name}.txt")))],
+        );
     }
     let board = scene.cf4(&["board"]);
-    for line in ["  fd1  standard frontend  scripted", "  ar1  standard architect  scripted", "  re1  standard researcher  scripted", "  in1  standard integrator  scripted"] {
+    for line in [
+        "  fd1  standard frontend  scripted",
+        "  ar1  standard architect  scripted",
+        "  re1  standard researcher  scripted",
+        "  in1  standard integrator  scripted",
+    ] {
         assert!(board.contains(line), "{line:?} in {board}");
     }
-    for (title, role, name) in [("Look", "frontend", "fd1"), ("Frame", "architect", "ar1"), ("Find", "researcher", "re1"), ("Bring together", "integrator", "in1")] {
+    for (title, role, name) in [
+        ("Look", "frontend", "fd1"),
+        ("Frame", "architect", "ar1"),
+        ("Find", "researcher", "re1"),
+        ("Bring together", "integrator", "in1"),
+    ] {
         scene.cf4(&["task", "new", title, "--brief", &format!("{title}."), "--tier", "standard", "--role", role]);
         wait(20, &format!("{name} to read its task"), || scene.out(&format!("{name}.txt")).contains(title));
     }
     let refused = scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--tier", "standard", "--role", "painter"]);
-    assert!(refused.contains("worker, frontend, architect, researcher, advisor, reviewer, tester, integrator or designer"), "{refused}");
+    assert!(
+        refused.contains("worker, frontend, architect, researcher, advisor, reviewer, tester, integrator or designer"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -7991,17 +8270,37 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
     let file = file.to_string_lossy().into_owned();
     for (line, why) in [
         (vec!["team", "add", "d1", "--role", "designer", "--harness", "scripted", "--", &file], "runs on Codex"),
-        (vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--model", "m-1", "--", &file], "no model or effort"),
-        (vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--tier", "light", "--", &file], "has no work tier"),
+        (
+            vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--model", "m-1", "--", &file],
+            "no model or effort",
+        ),
+        (
+            vec!["team", "add", "d1", "--role", "designer", "--harness", "codex", "--tier", "light", "--", &file],
+            "has no work tier",
+        ),
     ] {
         let said = scene.cf4_fails(&line);
         assert!(said.contains(why), "{why:?} in {said}");
     }
-    assert!(scene.cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer"]).contains("this project has no image designer"));
+    assert!(scene
+        .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer"])
+        .contains("this project has no image designer"));
     scene.cf4(&["team", "add", "d1", "--role", "designer", "--harness", "codex", "--", &file]);
-    assert!(scene.cf4_fails(&["team", "add", "d2", "--role", "designer", "--harness", "codex"]).contains("a project has one image designer: @d1"));
-    assert!(scene.cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"]).contains("has no tier"));
-    scene.cf4(&["task", "new", "Logo", "--brief", "A 512 by 256 logo, saved to images/logo.png.", "--role", "designer"]);
+    assert!(scene
+        .cf4_fails(&["team", "add", "d2", "--role", "designer", "--harness", "codex"])
+        .contains("a project has one image designer: @d1"));
+    assert!(scene
+        .cf4_fails(&["task", "new", "Logo", "--brief", "Draw it.", "--role", "designer", "--tier", "light"])
+        .contains("has no tier"));
+    scene.cf4(&[
+        "task",
+        "new",
+        "Logo",
+        "--brief",
+        "A 512 by 256 logo, saved to images/logo.png.",
+        "--role",
+        "designer",
+    ]);
     scene.wait_task("T-1", TaskState::Done);
     let shown = scene.cf4(&["task", "show", "T-1"]);
     assert!(shown.contains("· images/logo.png: a PNG image, 512 × 256, 24 bytes"), "{shown}");
@@ -8011,24 +8310,37 @@ fn the_image_designer_runs_on_codex_alone_takes_its_task_with_no_tier_and_its_re
 fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_while_each_is_stopped() {
     let scene = Scene::new(Door::TypedLine);
     // Each of r1's terminals reads its own task into a file of the task's, and reports.
-    let then = format!("cf4 inbox > {out}/r1-$t.txt && cf4 task finish \"reviewed T-$t\" > /dev/null", out = scene.out.display());
+    let then = format!(
+        "cf4 inbox > {out}/r1-$t.txt && cf4 task finish \"reviewed T-$t\" > /dev/null",
+        out = scene.out.display()
+    );
     let steps = steps_of_each_task(&scene, &then);
     scene.member_tiered("r1", "reviewer", "complex", &steps.iter().map(String::as_str).collect::<Vec<_>>());
     scene.member_tiered("w1", "worker", "light", &["cf4 inbox > /dev/null && cf4 task finish 'did it' > /dev/null"]);
     let board = scene.cf4(&["board"]);
-    assert!(board.contains("  r1  complex reviewer  scripted") && board.contains("  w1  light worker  scripted"), "{board}");
+    assert!(
+        board.contains("  r1  complex reviewer  scripted") && board.contains("  w1  light worker  scripted"),
+        "{board}"
+    );
 
-    let review = scene.cf4(&["task", "new", "Review A", "--brief", "Review A.", "--tier", "complex", "--role", "reviewer"]);
+    let review =
+        scene.cf4(&["task", "new", "Review A", "--brief", "Review A.", "--tier", "complex", "--role", "reviewer"]);
     assert!(review.contains("Given by role and tier to r1, a complex reviewer."), "{review}");
     // Critical is held by no reviewer: it goes to complex, the nearest, whose only member holds
     // a task already and is given this one beside it.
-    let beside = scene.cf4(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
+    let beside =
+        scene.cf4(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
     assert!(beside.starts_with("T-2  queued  r1  Review B"), "{beside}");
-    assert!(beside.contains("Given by role and tier to r1, a complex reviewer.") && beside.contains("No reviewer is critical: it went to the nearest tier held, complex."), "{beside}");
+    assert!(
+        beside.contains("Given by role and tier to r1, a complex reviewer.")
+            && beside.contains("No reviewer is critical: it went to the nearest tier held, complex."),
+        "{beside}"
+    );
     // The light worker is not given a reviewer's task.
     assert!(waiting_for(&scene, "w1").is_empty());
     // Made again: nothing new.
-    let (ok, _, again) = scene.cf4_raw(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
+    let (ok, _, again) =
+        scene.cf4_raw(&["task", "new", "Review B", "--brief", "Review B.", "--tier", "critical", "--role", "reviewer"]);
     assert!(!ok && again.contains("T-2 is this task, from you, with this title and brief, for the complex reviewers (r1 has it). Nothing new was made"), "{again}");
     // A member and a tier together, or a role with no tier, are refused.
     assert!(scene.cf4_raw(&["task", "new", "X", "--to", "w1", "--tier", "light"]).2.contains("not both"));
@@ -8042,23 +8354,38 @@ fn work_given_by_role_and_tier_goes_to_a_member_of_them_or_waits_in_their_line_w
     // With the complex reviewer slot's member stopped by the person, the next waits for the slot,
     // nobody's, and r1 started takes it and reads it.
     scene.cf4(&["team", "stop", "r1"]);
-    let lined = scene.cf4(&["task", "new", "Review C", "--brief", "Review C.", "--tier", "complex", "--role", "reviewer"]);
+    let lined =
+        scene.cf4(&["task", "new", "Review C", "--brief", "Review C.", "--tier", "complex", "--role", "reviewer"]);
     assert!(lined.starts_with("T-3  in line  the complex reviewers  Review C"), "{lined}");
-    assert!(lined.contains("It waits for the complex reviewer slot: no team member there is free to take it"), "{lined}");
+    assert!(
+        lined.contains("It waits for the complex reviewer slot: no team member there is free to take it"),
+        "{lined}"
+    );
     scene.cf4(&["team", "start", "r1"]);
     scene.wait_task("T-3", TaskState::Done);
     assert!(scene.out("r1-3.txt").contains("T-3: Review C"), "{}", scene.out("r1-3.txt"));
-    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-3").and_then(|t| t.assignee.clone()).as_deref(), Some("r1"));
+    assert_eq!(
+        scene.board().tasks.iter().find(|t| t.id == "T-3").and_then(|t| t.assignee.clone()).as_deref(),
+        Some("r1")
+    );
     // The person changes a member's tier, at once; a lead's is refused.
     assert!(scene.cf4(&["team", "tier", "w1", "complex"]).contains("w1"));
     assert!(scene.cf4(&["board"]).contains("  w1  complex worker  scripted"), "{}", scene.cf4(&["board"]));
-    assert!(scene.cf4_raw(&["team", "tier", "w1", "hard"]).2.contains("a work tier is critical, complex, standard or light"));
+    assert!(scene
+        .cf4_raw(&["team", "tier", "w1", "hard"])
+        .2
+        .contains("a work tier is critical, complex, standard or light"));
 }
 
 #[test]
 fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_member_added_there() {
     let scene = Scene::new(Door::TypedLine);
-    scene.member_tiered("w1", "worker", "standard", &["cf4 inbox > /dev/null && cf4 task finish 'reviewed' > /dev/null"]);
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &["cf4 inbox > /dev/null && cf4 task finish 'reviewed' > /dev/null"],
+    );
     // Another in w1's slot is refused, naming whose, with its code on the wire.
     let refused = scene.cf4_fails(&["team", "add", "w2", "--harness", "scripted"]);
     assert!(refused.contains("the standard worker slot is @w1's: a role and tier holds one member"), "{refused}");
@@ -8072,12 +8399,19 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
         read: None,
         args: Vec::new(),
     };
-    let HostResponse::Error { code, .. } = asked_of(&scene, Some("demo".to_owned()), add) else { panic!("w2 was added") };
+    let HostResponse::Error { code, .. } = asked_of(&scene, Some("demo".to_owned()), add) else {
+        panic!("w2 was added")
+    };
     assert_eq!(code, "slot-taken");
     // w1 holds the reviewer's role at its tier too, and takes a standard reviewer's task.
     scene.cf4(&["team", "role", "w1", "add", "reviewer"]);
-    assert!(scene.cf4(&["board"]).contains("  w1  standard worker and reviewer  scripted"), "{}", scene.cf4(&["board"]));
-    let review = scene.cf4(&["task", "new", "Review", "--brief", "Review it.", "--tier", "standard", "--role", "reviewer"]);
+    assert!(
+        scene.cf4(&["board"]).contains("  w1  standard worker and reviewer  scripted"),
+        "{}",
+        scene.cf4(&["board"])
+    );
+    let review =
+        scene.cf4(&["task", "new", "Review", "--brief", "Review it.", "--tier", "standard", "--role", "reviewer"]);
     assert!(review.contains("Given by role and tier to w1, a standard reviewer."), "{review}");
     // No tester at all: a tester's task is not refused, it waits for the slot.
     let test = scene.cf4(&["task", "new", "Test it", "--brief", "Test it.", "--tier", "light", "--role", "tester"]);
@@ -8086,14 +8420,30 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
     // A tester added to that slot takes it at once.
     scene.member_tiered("t1", "tester", "light", &["cf4 inbox > /dev/null && cf4 task finish 'tested' > /dev/null"]);
     scene.wait_task("T-2", TaskState::Done);
-    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-2").and_then(|t| t.assignee.clone()).as_deref(), Some("t1"));
-    assert!(scene.cf4_fails(&["team", "role", "t1", "remove", "tester"]).contains("tester is t1's only role: remove the team member (cf4 team remove t1)"));
+    assert_eq!(
+        scene.board().tasks.iter().find(|t| t.id == "T-2").and_then(|t| t.assignee.clone()).as_deref(),
+        Some("t1")
+    );
+    assert!(scene
+        .cf4_fails(&["team", "role", "t1", "remove", "tester"])
+        .contains("tester is t1's only role: remove the team member (cf4 team remove t1)"));
     // A backup: a member of its own, one a member, never given a task by name.
     let backup = scene.cf4(&["team", "backup", "w1", "--harness", "scripted"]);
-    assert!(backup.contains("w1-backup (scripted) is w1's backup: it takes w1's tasks only when w1 cannot run them."), "{backup}");
-    assert!(scene.cf4(&["board"]).contains("  w1-backup  backup of w1 (standard worker)  scripted"), "{}", scene.cf4(&["board"]));
-    assert!(scene.cf4_fails(&["team", "backup", "w1", "--harness", "scripted"]).contains("w1 has a backup, @w1-backup"));
-    assert!(scene.cf4_fails(&["task", "new", "X", "--brief", "x", "--to", "w1-backup"]).contains("w1-backup is a backup"));
+    assert!(
+        backup.contains("w1-backup (scripted) is w1's backup: it takes w1's tasks only when w1 cannot run them."),
+        "{backup}"
+    );
+    assert!(
+        scene.cf4(&["board"]).contains("  w1-backup  backup of w1 (standard worker)  scripted"),
+        "{}",
+        scene.cf4(&["board"])
+    );
+    assert!(scene
+        .cf4_fails(&["team", "backup", "w1", "--harness", "scripted"])
+        .contains("w1 has a backup, @w1-backup"));
+    assert!(scene
+        .cf4_fails(&["task", "new", "X", "--brief", "x", "--to", "w1-backup"])
+        .contains("w1-backup is a backup"));
     // Taken off the team once what it holds is accepted, its backup with it; its slot is free.
     scene.wait_task("T-1", TaskState::Done);
     assert!(scene.cf4_fails(&["team", "remove", "w1"]).contains("w1 holds T-1 still"));
@@ -8112,13 +8462,24 @@ fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is
     let scene = Scene::new(Door::TypedLine);
     scene.member_tiered("w1", "worker", "standard", &["#dies"]);
     let steps = scene.root.join("w1-backup.steps");
-    std::fs::write(&steps, format!("cf4 inbox > {} && cf4 task finish 'built by the backup' > /dev/null\n", scene.o("backup-read.txt"))).unwrap();
+    std::fs::write(
+        &steps,
+        format!("cf4 inbox > {} && cf4 task finish 'built by the backup' > /dev/null\n", scene.o("backup-read.txt")),
+    )
+    .unwrap();
     scene.cf4(&["team", "backup", "w1", "--harness", "scripted", "--", &steps.to_string_lossy()]);
     scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
     scene.wait_task("T-1", TaskState::Done);
-    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(), Some("w1-backup"));
+    assert_eq!(
+        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
+        Some("w1-backup")
+    );
     assert!(scene.out("backup-read.txt").contains("T-1: Build"), "{}", scene.out("backup-read.txt"));
-    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap().lines().count(), 2, "w1 was tried twice");
+    assert_eq!(
+        std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap().lines().count(),
+        2,
+        "w1 was tried twice"
+    );
     let told = scene.cf4(&["inbox"]);
     assert!(
         told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended at start 2 times in a row). It finishes there."),
@@ -8135,10 +8496,24 @@ fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is
 fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup() {
     let scene = Scene::new(Door::TypedLine);
     let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
-    scene.member_tiered("w1", "worker", "standard", &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("error"))]);
-    scene.member_tiered("w2", "worker", "complex", &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("blocked:kind=auth"))]);
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("error"))],
+    );
+    scene.member_tiered(
+        "w2",
+        "worker",
+        "complex",
+        &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("blocked:kind=auth"))],
+    );
     // w3 asks to sign in for a moment, and goes on.
-    let w3_then = format!("{}; sleep 0.5; {}; cf4 task finish 'did it' > /dev/null", report("blocked:kind=auth"), report("working"));
+    let w3_then = format!(
+        "{}; sleep 0.5; {}; cf4 task finish 'did it' > /dev/null",
+        report("blocked:kind=auth"),
+        report("working")
+    );
     scene.member_tiered("w3", "worker", "light", &[&format!("cf4 inbox > /dev/null; {w3_then}")]);
     for of in ["w1", "w2", "w3"] {
         let steps = scene.root.join(format!("{of}-backup.steps"));
@@ -8157,8 +8532,16 @@ fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup(
         [Some("w1-backup".to_owned()), Some("w2-backup".to_owned()), Some("w3".to_owned())]
     );
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness reported an error"), "{told}");
-    assert!(told.contains("T-2 is moved to @w2-backup, w2's backup: w2 could not run it (its harness waits to be signed in"), "{told}");
+    assert!(
+        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness reported an error"),
+        "{told}"
+    );
+    assert!(
+        told.contains(
+            "T-2 is moved to @w2-backup, w2's backup: w2 could not run it (its harness waits to be signed in"
+        ),
+        "{told}"
+    );
     assert!(!told.contains("T-3 is moved") && !told.contains("has not reached"), "{told}");
 }
 
@@ -8175,7 +8558,10 @@ fn a_task_given_by_name_stays_with_its_member_though_it_cannot_start() {
     wait(20, "the person to be told the task did not reach w1", || scene.board().unread_for_you >= 1);
     assert!(scene.cf4(&["inbox"]).contains("T-1 has not reached worker w1"));
     std::thread::sleep(Duration::from_millis(1500));
-    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(), Some("w1"));
+    assert_eq!(
+        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
+        Some("w1")
+    );
     assert!(!scene.root.join("w1-backup.steps.starts").exists(), "the backup was never started");
 }
 
@@ -8184,7 +8570,10 @@ fn a_task_given_by_name_stays_with_its_member_though_it_cannot_start() {
 #[test]
 fn a_member_of_two_roles_works_each_task_in_the_role_it_was_given_by() {
     let scene = Scene::new(Door::TypedLine);
-    let then = format!("echo \"$CF4_ROLE\" > {out}/role-$t.txt && cf4 inbox > /dev/null && cf4 task finish done > /dev/null", out = scene.out.display());
+    let then = format!(
+        "echo \"$CF4_ROLE\" > {out}/role-$t.txt && cf4 inbox > /dev/null && cf4 task finish done > /dev/null",
+        out = scene.out.display()
+    );
     let steps = steps_of_each_task(&scene, &then);
     scene.member_tiered("w1", "worker", "standard", &steps.iter().map(String::as_str).collect::<Vec<_>>());
     scene.cf4(&["team", "role", "w1", "add", "reviewer"]);
@@ -8203,13 +8592,16 @@ fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
     use std::io::{BufRead as _, BufReader};
     let scene = Scene::new(Door::TypedLine);
     let socket = scene.host.socket.to_string_lossy().into_owned();
-    let mut relay = Program::new(env!("CARGO_BIN_EXE_cf4"))
-        .args(["--socket", socket.as_str(), "relay"])
-        .spawn_piped()
-        .unwrap();
+    let mut relay =
+        Program::new(env!("CARGO_BIN_EXE_cf4")).args(["--socket", socket.as_str(), "relay"]).spawn_piped().unwrap();
     let mut to_relay = relay.stdin.take().unwrap();
     let from_relay = relay.stdout.take().unwrap();
-    writeln!(to_relay, r#"{{"frame":"request","id":1,"op":"hello","protocol_version":{},"client_name":"relay-test"}}"#, cf_proto::PROTOCOL_VERSION).unwrap();
+    writeln!(
+        to_relay,
+        r#"{{"frame":"request","id":1,"op":"hello","protocol_version":{},"client_name":"relay-test"}}"#,
+        cf_proto::PROTOCOL_VERSION
+    )
+    .unwrap();
     to_relay.flush().unwrap();
     // Read on a thread: a relay that never answers fails the test, it does not hang it.
     let (tell, heard) = std::sync::mpsc::channel();
@@ -8240,7 +8632,12 @@ fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
 fn a_task_waiting_for_a_tier_whose_members_are_all_stopped_goes_to_the_first_started() {
     let scene = Scene::new(Door::TypedLine);
     let read = scene.o("w1-read.txt");
-    scene.member_tiered("w1", "worker", "standard", &[&format!("cf4 inbox > {read} && cf4 task finish 'did it' > /dev/null")]);
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &[&format!("cf4 inbox > {read} && cf4 task finish 'did it' > /dev/null")],
+    );
     scene.cf4(&["team", "stop", "w1"]);
     let lined = scene.cf4(&["task", "new", "A", "--brief", "Do A.", "--tier", "standard"]);
     assert!(lined.starts_with("T-1  in line  the standard workers  A"), "{lined}");
@@ -8420,7 +8817,11 @@ fn a_lead_quiet_with_its_feature_open_is_asked_once_when_its_harness_says_it_wit
 fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
     let scene = Scene::new(Door::TypedLine);
     let o = |name: &str| scene.o(name);
-    scene.member("chief", "chief", &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))]);
+    scene.member(
+        "chief",
+        "chief",
+        &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))],
+    );
     scene.cf4(&["team", "stop", "chief"]);
     scene.member(
         "lead1",
@@ -8443,11 +8844,18 @@ fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
             ),
         ],
     );
-    scene.member("lead2", "lead", &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("other-lead-accept.txt"))]);
+    scene.member(
+        "lead2",
+        "lead",
+        &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("other-lead-accept.txt"))],
+    );
     scene.member(
         "w1",
         "worker",
-        &[&format!("cf4 inbox > /dev/null; cf4 feature open 'Mine' > {} 2>&1; echo hi > hello.txt; cf4 task finish done", o("worker-open.txt"))],
+        &[&format!(
+            "cf4 inbox > /dev/null; cf4 feature open 'Mine' > {} 2>&1; echo hi > hello.txt; cf4 task finish done",
+            o("worker-open.txt")
+        )],
     );
     scene.cf4(&["say", "lead1", "Go."]);
     scene.wait_task("T-2", TaskState::Done);
@@ -8493,11 +8901,7 @@ fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_sess
             "cf4 inbox && cf4 task accept T-1",
         ],
     );
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"],
-    );
+    scene.member("w1", "worker", &["cf4 inbox && echo hi > hello.txt && cf4 task finish 'hello.txt says hi'"]);
     scene.cf4(&["say", "chief", "Please add a hello file."]);
     scene.wait_task("T-1", TaskState::Finished);
     assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
@@ -8519,12 +8923,8 @@ fn a_door_that_is_the_harnesss_own_command_is_used_once_the_board_knows_the_sess
 
 #[test]
 fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbox() {
-    let unbriefed = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Normal,
-        briefed: false,
-        says: Says::Nothing,
-    });
+    let unbriefed =
+        Scene::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: false, says: Says::Nothing });
     unbriefed.member("chief", "chief", &[]);
     unbriefed.member(
         "w1",
@@ -8548,11 +8948,7 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
     // A harness that took the role text into its own instructions is not told it again.
     let briefed = Scene::new(Door::TypedLine);
     briefed.member("chief", "chief", &[]);
-    briefed.member(
-        "w1",
-        "worker",
-        &[&format!("cf4 inbox > {} && cf4 task finish done", briefed.o("first.txt"))],
-    );
+    briefed.member("w1", "worker", &[&format!("cf4 inbox > {} && cf4 task finish done", briefed.o("first.txt"))]);
     briefed.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     briefed.wait_task("T-1", TaskState::Done);
     let first = briefed.out("first.txt");
@@ -8563,12 +8959,8 @@ fn an_agent_that_was_not_handed_its_place_at_launch_reads_it_with_its_first_inbo
 fn a_member_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_started_again() {
     // The stand-in here also does what Codex does each time it starts: it reports idle,
     // work for a moment, and idle again, with no turn run.
-    let scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::Blips,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let scene =
+        Scene::with(Scripted { door: Door::TypedLine, start: Start::Blips, briefed: true, says: Says::Nothing });
     scene.member("chief", "chief", &[&format!("cf4 inbox > {}", scene.o("chief.txt"))]);
     scene.member(
         "w1",
@@ -8615,12 +9007,8 @@ fn a_member_whose_harness_was_gone_in_the_middle_of_a_task_goes_on_when_it_is_st
 #[test]
 fn a_typed_line_whose_enter_was_not_taken_gets_its_enter_again_and_not_the_line() {
     // Muse Code does this now and then as it starts: the line is in its prompt, unsent.
-    let scene = Scene::with(Scripted {
-        door: Door::TypedLine,
-        start: Start::LosesEnter,
-        briefed: true,
-        says: Says::Nothing,
-    });
+    let scene =
+        Scene::with(Scripted { door: Door::TypedLine, start: Start::LosesEnter, briefed: true, says: Says::Nothing });
     scene.member("w1", "worker", &["cf4 inbox && cf4 task finish done"]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.wait_task("T-1", TaskState::Done);
@@ -8646,9 +9034,7 @@ fn a_worker_resting_in_the_middle_of_its_task() -> Scene {
     scene.wait_task("T-1", TaskState::Working);
     wait(15, "the team member to be idle with nothing left to read", || {
         scene.out.join("nudge-read").exists()
-            && member_shown(&scene, "w1")
-                .status
-                .is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+            && member_shown(&scene, "w1").status.is_some_and(|s| s.state != cf_proto::ProgramState::Working)
     });
     scene
 }
@@ -8706,12 +9092,7 @@ fn a_worker_whose_terminal_is_gone_in_the_middle_of_its_task_says_so_and_goes_on
     scene.host.stop();
     scene.host = Host::start(
         &scene.root,
-        Scripted {
-            door: Door::TypedLine,
-            start: Start::Normal,
-            briefed: true,
-            says: Says::Nothing,
-        },
+        Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing },
     );
     std::thread::sleep(Duration::from_millis(1500));
     let now = member_shown(&scene, "w1");
@@ -8786,7 +9167,11 @@ fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
     let now = chief();
     assert!(!now.running, "{now:?}");
     assert!(now.held.as_deref().is_some_and(|held| held.contains("is not a folder")), "{now:?}");
-    assert!(!std::path::Path::new(&where_it_ran).exists(), "it ran in {}", std::fs::read_to_string(&where_it_ran).unwrap_or_default());
+    assert!(
+        !std::path::Path::new(&where_it_ran).exists(),
+        "it ran in {}",
+        std::fs::read_to_string(&where_it_ran).unwrap_or_default()
+    );
 
     // The person's own start is refused the same way.
     let (ok, out, why) = cf4(&["team", "start", "chief"]);
@@ -8818,11 +9203,7 @@ fn a_start_that_failed_is_not_held_against_a_member_whose_task_was_accepted_sinc
             ),
         ],
     );
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"],
-    );
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
     scene.cf4(&["say", "chief", "Get hi written."]);
     scene.wait_task("T-1", TaskState::Done);
 
@@ -8901,11 +9282,7 @@ fn calls_made_at_the_same_moment_give_a_worker_each_task_once_in_a_terminal_of_i
     // The same step for each turn: four terminals share the steps file.
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"; 8]);
     let calls = (1..=4)
-        .map(|n| {
-            ["task", "new", &format!("Job {n}"), "--brief", "Do it.", "--to", "w1"]
-                .map(str::to_owned)
-                .to_vec()
-        })
+        .map(|n| ["task", "new", &format!("Job {n}"), "--brief", "Do it.", "--to", "w1"].map(str::to_owned).to_vec())
         .collect();
     let ended = at_once(&scene, calls);
     assert!(ended.iter().all(|(ok, _)| *ok), "{ended:?}");
@@ -9011,25 +9388,13 @@ fn what_is_the_persons_alone_is_refused_from_inside_a_members_terminal() {
 /// Types into a member's terminal as the person does from the window.
 fn type_into(scene: &Scene, member: &str, text: &[u8]) {
     use base64::Engine as _;
-    let pane_id = scene
-        .board()
-        .members
-        .into_iter()
-        .find(|shown| shown.name == member)
-        .and_then(|shown| shown.pane_id)
-        .unwrap();
-    let request = HostRequest::PaneInput {
-        pane_id,
-        data_base64: base64::engine::general_purpose::STANDARD.encode(text),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let pane_id =
+        scene.board().members.into_iter().find(|shown| shown.name == member).and_then(|shown| shown.pane_id).unwrap();
+    let request =
+        HostRequest::PaneInput { pane_id, data_base64: base64::engine::general_purpose::STANDARD.encode(text) };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
-        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window")
-            .await
-            .unwrap();
+        let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
         assert_eq!(client.request(request).await.unwrap(), HostResponse::Ok);
     });
 }
@@ -9057,9 +9422,7 @@ fn a_member_is_not_started_again_while_its_task_is_being_accepted() {
     type_into(&scene, "w1", b"half a thought");
     scene.cf4(&["say", "w1", "One more thing."]);
     wait(10, "the message to be held", || {
-        member_shown(&scene, "w1")
-            .held
-            .is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
+        member_shown(&scene, "w1").held.is_some_and(|why| why.starts_with("you have unsent text in its terminal"))
     });
 
     // Accepting ends the worker's terminal. While that is under way the member has something
@@ -9075,11 +9438,7 @@ fn a_member_is_not_started_again_while_its_task_is_being_accepted() {
 #[test]
 fn a_member_that_may_not_accept_is_refused_at_once_whoever_is_working() {
     let scene = Scene::new(Door::TypedLine);
-    scene.member(
-        "w1",
-        "worker",
-        &["cf4 inbox > /dev/null; sleep 6; cf4 task finish done"],
-    );
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null; sleep 6; cf4 task finish done"]);
     scene.member_tiered(
         "w2",
         "worker",
@@ -9213,17 +9572,10 @@ fn a_harness_that_keeps_ending_before_it_reads_is_not_started_for_ever() {
     // gone, with nothing read. Each start may be a paid turn of a model.
     let scene = Scene::new(Door::TypedLine);
     scene.member("w1", "worker", &["kill -9 $PPID", "kill -9 $PPID", "kill -9 $PPID", "kill -9 $PPID"]);
-    let starts = || {
-        std::fs::read_to_string(scene.root.join("w1.steps.starts"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
+    let starts = || std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap_or_default().lines().count();
     scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
     wait(15, "the board to stop trying", || {
-        member_shown(&scene, "w1")
-            .held
-            .is_some_and(|why| why.contains("2 times in a row without reading"))
+        member_shown(&scene, "w1").held.is_some_and(|why| why.contains("2 times in a row without reading"))
     });
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(starts(), 2);
@@ -9268,15 +9620,9 @@ fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_members_and_ends_with_
 
     // It is ended with the terminal it was left by, though it ignores being asked.
     let pid = scene.out("job.pid").trim().to_owned();
-    let running = || {
-        Program::new("kill")
-            .args(["-0", &pid])
-            .output()
-            .is_ok_and(|done| done.success())
-    };
+    let running = || Program::new("kill").args(["-0", &pid]).output().is_ok_and(|done| done.success());
     wait(10, "the job that was left to be ended", || !running());
 
     let accepted = scene.accept("T-1");
     assert!(accepted.contains("T-1 is accepted"), "{accepted}");
 }
-

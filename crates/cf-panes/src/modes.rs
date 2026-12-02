@@ -76,8 +76,7 @@ impl Modes {
     fn switched(&mut self, on: bool) {
         let numbers = std::mem::take(&mut self.numbers);
         for number in numbers.split(|byte| *byte == b';') {
-            let Some(mode) = std::str::from_utf8(number).ok().and_then(|n| n.parse::<u16>().ok())
-            else {
+            let Some(mode) = std::str::from_utf8(number).ok().and_then(|n| n.parse::<u16>().ok()) else {
                 continue;
             };
             if !NOT_KEPT.contains(&mode) {
@@ -132,10 +131,7 @@ mod tests {
 
     #[test]
     fn the_other_screen_is_restored_first_and_a_batch_of_drawing_is_not_kept() {
-        assert_eq!(
-            after(&[b"\x1b[?2004h\x1b[?1049h\x1b[?2026h\x1b[?25l"]),
-            "\x1b[?1049h\x1b[?25l\x1b[?2004h"
-        );
+        assert_eq!(after(&[b"\x1b[?2004h\x1b[?1049h\x1b[?2026h\x1b[?25l"]), "\x1b[?1049h\x1b[?25l\x1b[?2004h");
         assert_eq!(after(&[b"\x1b[?1049h\x1b[?1049l"]), "\x1b[?1049l");
     }
 }

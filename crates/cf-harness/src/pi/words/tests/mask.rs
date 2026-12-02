@@ -12,10 +12,7 @@ fn hidden(text: &str) -> String {
 #[test]
 fn the_user_and_password_of_a_url_are_hidden_and_the_host_is_not() {
     let masked = mask("git clone https://alice:hunter2pass@github.com/x/y.git failed");
-    assert_eq!(
-        masked.text,
-        "git clone https://[masked]@github.com/x/y.git failed"
-    );
+    assert_eq!(masked.text, "git clone https://[masked]@github.com/x/y.git failed");
     assert_eq!(masked.count, 1);
     assert_eq!(
         hidden("see https://github.com/x/y and ssh://git@host/repo"),
@@ -39,28 +36,19 @@ fn what_follows_bearer_or_basic_is_hidden_once() {
     assert_eq!(hidden("basic dXNlcjpwYXNzd29yZA=="), "basic [masked]");
     assert_eq!(hidden("Basic QWxhZGRpbjpvcGVu"), "Basic [masked]");
     // `Basic` is a word as well: what is no credential after it stays.
-    for prose in [
-        "basic configuration is missing",
-        "a basic requirement of Bearer",
-    ] {
+    for prose in ["basic configuration is missing", "a basic requirement of Bearer"] {
         assert_eq!(hidden(prose), prose);
     }
 }
 
 #[test]
 fn the_value_of_a_name_that_says_it_is_secret_is_hidden_and_the_name_is_not() {
-    assert_eq!(
-        hidden("OPENAI_API_KEY=abcd1234efgh"),
-        "OPENAI_API_KEY=[masked]"
-    );
+    assert_eq!(hidden("OPENAI_API_KEY=abcd1234efgh"), "OPENAI_API_KEY=[masked]");
     assert_eq!(
         hidden(r#"{"password": "hunter2hunter", "user": "alice"}"#),
         r#"{"password": "[masked]", "user": "alice"}"#
     );
-    assert_eq!(
-        hidden("client_secret: s3cr3tvalue"),
-        "client_secret: [masked]"
-    );
+    assert_eq!(hidden("client_secret: s3cr3tvalue"), "client_secret: [masked]");
     assert_eq!(hidden("db_pwd = hunter2"), "db_pwd = [masked]");
     assert_eq!(
         hidden(r#"{"token": "abc12345", "key": "correct-horse-battery"}"#),
@@ -107,37 +95,21 @@ fn a_token_with_a_known_prefix_is_hidden_whatever_its_length() {
     ];
     for token in tokens {
         let masked = mask(&format!("the credential was {token} here"));
-        assert_eq!(
-            (masked.text.as_str(), masked.count),
-            ("the credential was [masked] here", 1),
-            "{token}"
-        );
+        assert_eq!((masked.text.as_str(), masked.count), ("the credential was [masked] here", 1), "{token}");
     }
 }
 
 #[test]
 fn a_long_run_of_letters_and_digits_is_hidden_and_a_long_word_is_not() {
-    assert_eq!(
-        hidden("id 0123456789abcdef0123456789abcdef ok"),
-        "id [masked] ok"
-    );
-    assert_eq!(
-        hidden("ConsensFlowSupervisorStartupFailedError"),
-        "ConsensFlowSupervisorStartupFailedError"
-    );
-    assert_eq!(
-        hidden("0123456789012345678901234567"),
-        "0123456789012345678901234567"
-    );
+    assert_eq!(hidden("id 0123456789abcdef0123456789abcdef ok"), "id [masked] ok");
+    assert_eq!(hidden("ConsensFlowSupervisorStartupFailedError"), "ConsensFlowSupervisorStartupFailedError");
+    assert_eq!(hidden("0123456789012345678901234567"), "0123456789012345678901234567");
     assert_eq!(hidden("session-2c4a"), "session-2c4a");
 }
 
 #[test]
 fn a_base64_token_with_slashes_is_hidden_whole() {
-    assert_eq!(
-        hidden("secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY!"),
-        "secret [masked]!"
-    );
+    assert_eq!(hidden("secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY!"), "secret [masked]!");
 }
 
 #[test]
@@ -155,13 +127,8 @@ fn prose_and_short_paths_are_left_alone() {
 
 #[test]
 fn each_secret_is_counted_once() {
-    let masked = mask(
-        "KEY=abcdef12 then ghp_abcdefghijklmnopqrstuvwxyz0123456789 then https://u:p4ssw0rd@h/",
-    );
-    assert_eq!(
-        masked.text,
-        "KEY=[masked] then [masked] then https://[masked]@h/"
-    );
+    let masked = mask("KEY=abcdef12 then ghp_abcdefghijklmnopqrstuvwxyz0123456789 then https://u:p4ssw0rd@h/");
+    assert_eq!(masked.text, "KEY=[masked] then [masked] then https://[masked]@h/");
     assert_eq!(masked.count, 3);
 }
 
@@ -169,9 +136,7 @@ fn each_secret_is_counted_once() {
 /// the mask let through.
 fn survives(text: &str, value: &str) -> bool {
     let chars: Vec<char> = value.chars().collect();
-    chars
-        .windows(6)
-        .any(|piece| text.contains(&piece.iter().collect::<String>()))
+    chars.windows(6).any(|piece| text.contains(&piece.iter().collect::<String>()))
 }
 
 /// A base64 value with no digit in it was no token to a masker that wanted one, and a line that
@@ -217,21 +182,14 @@ fn no_part_of_a_value_survives_the_rules_that_overlap_on_it() {
         // The same, with the tail first.
         "abcdefghijklmnopqr/AA==+Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg".to_owned(),
         // A long base64url run with its digits in the middle.
-        format!(
-            "{}0123456789{}",
-            "AbCdEfGhIj".repeat(3),
-            "KlMnOpQrSt".repeat(3)
-        ),
+        format!("{}0123456789{}", "AbCdEfGhIj".repeat(3), "KlMnOpQrSt".repeat(3)),
         // Under a label, so the label's rule and the run's overlap.
         "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY+/abcdefghijklmnopqr/AA==".to_owned(),
     ];
     for value in &values {
-        for text in [
-            value.clone(),
-            format!("secret: {value}"),
-            format!("DB_PASSWORD={value} done"),
-            format!("token {value}."),
-        ] {
+        for text in
+            [value.clone(), format!("secret: {value}"), format!("DB_PASSWORD={value} done"), format!("token {value}.")]
+        {
             let masked = mask(&text);
             assert!(!survives(&masked.text, value), "{text} -> {}", masked.text);
             assert!(masked.count >= 1, "{text}");
@@ -246,22 +204,10 @@ fn no_part_of_a_value_survives_the_rules_that_overlap_on_it() {
 #[test]
 fn the_user_and_password_of_a_commands_dash_u_are_hidden() {
     for (text, value) in [
-        (
-            "$ curl -u alice:swordfish https://example.test/",
-            "swordfish",
-        ),
-        (
-            "curl --user alice:swordfish https://example.test/",
-            "swordfish",
-        ),
-        (
-            "curl --user=alice:swordfish https://example.test/",
-            "swordfish",
-        ),
-        (
-            "curl --proxy-user alice:swordfish https://example.test/",
-            "swordfish",
-        ),
+        ("$ curl -u alice:swordfish https://example.test/", "swordfish"),
+        ("curl --user alice:swordfish https://example.test/", "swordfish"),
+        ("curl --user=alice:swordfish https://example.test/", "swordfish"),
+        ("curl --proxy-user alice:swordfish https://example.test/", "swordfish"),
         ("curl -ualice:swordfish https://example.test/", "swordfish"),
         ("curl https://example.test/ -U proxy:swordfish", "swordfish"),
     ] {
@@ -270,12 +216,7 @@ fn the_user_and_password_of_a_commands_dash_u_are_hidden() {
         assert_eq!(masked.count, 1, "{text}");
     }
     // A flag that is no user's, and a user alone, stay.
-    for text in [
-        "sort -u file.txt",
-        "git push -u origin main",
-        "curl -u alice https://x.test",
-        "ls -U",
-    ] {
+    for text in ["sort -u file.txt", "git push -u origin main", "curl -u alice https://x.test", "ls -U"] {
         assert_eq!(hidden(text), text, "{text}");
     }
 }
@@ -294,10 +235,7 @@ fn a_long_run_of_small_letters_is_hidden_too() {
         assert_eq!(masked.count, 1);
     }
     // Thirty-nine is a long word, and a run of digits is a number.
-    for text in [
-        "abcdefghijklmnopqrstuvwxyzabcdefghijklm",
-        "01234567890123456789012345678901234567890123456789",
-    ] {
+    for text in ["abcdefghijklmnopqrstuvwxyzabcdefghijklm", "01234567890123456789012345678901234567890123456789"] {
         assert_eq!(hidden(text), text, "{text}");
     }
 }
@@ -397,14 +335,8 @@ fn the_beginning_of_a_token_of_a_known_kind_is_found_with_a_few_characters_of_it
 #[test]
 fn the_user_of_a_url_with_no_password_is_hidden_unless_its_scheme_names_an_account() {
     for (text, hidden_text) in [
-        (
-            "cloned https://swordfish@vault",
-            "cloned https://[masked]@vault",
-        ),
-        (
-            "https://swordfish@vault.example.test/x.git",
-            "https://[masked]@vault.example.test/x.git",
-        ),
+        ("cloned https://swordfish@vault", "cloned https://[masked]@vault"),
+        ("https://swordfish@vault.example.test/x.git", "https://[masked]@vault.example.test/x.git"),
         ("HTTP://TOKEN@host/", "HTTP://[masked]@host/"),
         ("wss://abc123@relay", "wss://[masked]@relay"),
         ("ftp://anonymous@files.test", "ftp://[masked]@files.test"),
@@ -430,11 +362,7 @@ fn the_user_of_a_url_with_no_password_is_hidden_unless_its_scheme_names_an_accou
         assert!(url_credential_spans(text).is_empty(), "{text}");
     }
     // No user at all, and an `@` after the first `/`.
-    for text in [
-        "https://vault/x",
-        "https://vault/x@y",
-        "see https://x.test and me@home",
-    ] {
+    for text in ["https://vault/x", "https://vault/x@y", "see https://x.test and me@home"] {
         assert!(!has_url_credentials(text), "{text}");
     }
     // The span is the user's: where the wrap may cut it.

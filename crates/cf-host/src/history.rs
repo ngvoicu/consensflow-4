@@ -102,7 +102,11 @@ fn read_end(path: &Path) -> Result<(String, bool), String> {
 }
 
 /// What a harness's record of one conversation says, or why nothing of it can be read.
-fn entries_of(harness: Option<&dyn Harness>, place: &RecordPlace<'_>, earlier: &EarlierConversation) -> Result<(Vec<Entry>, bool), String> {
+fn entries_of(
+    harness: Option<&dyn Harness>,
+    place: &RecordPlace<'_>,
+    earlier: &EarlierConversation,
+) -> Result<(Vec<Entry>, bool), String> {
     let Some(harness) = harness else {
         return Err(format!("this host runs no harness named {}", earlier.harness));
     };
@@ -115,7 +119,11 @@ fn entries_of(harness: Option<&dyn Harness>, place: &RecordPlace<'_>, earlier: &
 
 /// A harness's record of the conversation it calls `name`: its text (its end), and whether its
 /// front was left out; or why none was read.
-pub(crate) fn record_text(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> Result<(String, bool), String> {
+pub(crate) fn record_text(
+    harness: &dyn Harness,
+    place: &RecordPlace<'_>,
+    name: &str,
+) -> Result<(String, bool), String> {
     let path = match harness.record_at(place, name)? {
         RecordAt::File(path) => {
             if !path.is_file() {
@@ -207,7 +215,10 @@ pub fn told(
         let mut entries: Vec<(Option<u64>, String)> = match entries_of(harness.as_deref(), place, one) {
             Ok((entries, front_cut)) => {
                 if front_cut {
-                    heading.push_str(&format!("\n(its record's first part is left out: only its last {} MiB is read)", READ_MOST / (1024 * 1024)));
+                    heading.push_str(&format!(
+                        "\n(its record's first part is left out: only its last {} MiB is read)",
+                        READ_MOST / (1024 * 1024)
+                    ));
                 }
                 entries
                     .iter()

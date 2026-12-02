@@ -9,8 +9,8 @@ const SHIPPED: &str = include_str!("suggested-team.json");
 
 /// The shipped team, checked against `harnesses` (the ids this host knows).
 pub fn suggested_team(harnesses: &[&str]) -> Result<SuggestedTeam, String> {
-    let team: SuggestedTeam = serde_json::from_str(SHIPPED)
-        .map_err(|err| format!("the suggested team cannot be read: {err}"))?;
+    let team: SuggestedTeam =
+        serde_json::from_str(SHIPPED).map_err(|err| format!("the suggested team cannot be read: {err}"))?;
     check(&team, harnesses)?;
     Ok(team)
 }
@@ -37,10 +37,7 @@ fn check(team: &SuggestedTeam, harnesses: &[&str]) -> Result<(), String> {
             ));
         }
         if !harnesses.contains(&member.harness.as_str()) {
-            return Err(format!(
-                "the suggested team names a harness this host does not know: {}",
-                member.harness
-            ));
+            return Err(format!("the suggested team names a harness this host does not know: {}", member.harness));
         }
         let designer = member.roles.contains(&MemberRole::Designer);
         if designer || member.designer {
@@ -63,11 +60,7 @@ fn check(team: &SuggestedTeam, harnesses: &[&str]) -> Result<(), String> {
         };
         for role in &member.roles {
             if !named((*role, Some(tier))) {
-                return Err(format!(
-                    "the suggested team names the {} {} slot twice",
-                    tier.word(),
-                    role.word()
-                ));
+                return Err(format!("the suggested team names the {} {} slot twice", tier.word(), role.word()));
             }
         }
     }
@@ -84,53 +77,24 @@ mod tests {
     #[test]
     fn the_shipped_team_is_read_and_checked_with_this_hosts_harness_names() {
         let team = suggested_team(HARNESSES).expect("the shipped team is checked");
-        assert!(team
-            .about
-            .starts_with("The team ConsensFlow itself is built with"));
-        let slots: Vec<(String, Vec<MemberRole>, Option<Tier>)> = team
-            .members
-            .iter()
-            .map(|one| (one.harness.clone(), one.roles.clone(), one.tier))
-            .collect();
+        assert!(team.about.starts_with("The team ConsensFlow itself is built with"));
+        let slots: Vec<(String, Vec<MemberRole>, Option<Tier>)> =
+            team.members.iter().map(|one| (one.harness.clone(), one.roles.clone(), one.tier)).collect();
         assert_eq!(
             slots,
             [
+                ("claude".to_owned(), vec![MemberRole::Worker], Some(Tier::Critical)),
+                ("claude".to_owned(), vec![MemberRole::Worker], Some(Tier::Complex)),
+                ("claude".to_owned(), vec![MemberRole::Frontend], Some(Tier::Standard)),
                 (
                     "claude".to_owned(),
-                    vec![MemberRole::Worker],
+                    vec![MemberRole::Architect, MemberRole::Advisor, MemberRole::Reviewer],
                     Some(Tier::Critical)
                 ),
-                (
-                    "claude".to_owned(),
-                    vec![MemberRole::Worker],
-                    Some(Tier::Complex)
-                ),
-                (
-                    "claude".to_owned(),
-                    vec![MemberRole::Frontend],
-                    Some(Tier::Standard)
-                ),
-                (
-                    "claude".to_owned(),
-                    vec![
-                        MemberRole::Architect,
-                        MemberRole::Advisor,
-                        MemberRole::Reviewer
-                    ],
-                    Some(Tier::Critical)
-                ),
+                ("codex".to_owned(), vec![MemberRole::Reviewer], Some(Tier::Complex)),
                 (
                     "codex".to_owned(),
-                    vec![MemberRole::Reviewer],
-                    Some(Tier::Complex)
-                ),
-                (
-                    "codex".to_owned(),
-                    vec![
-                        MemberRole::Researcher,
-                        MemberRole::Reviewer,
-                        MemberRole::Tester
-                    ],
+                    vec![MemberRole::Researcher, MemberRole::Reviewer, MemberRole::Tester],
                     Some(Tier::Standard)
                 ),
                 ("codex".to_owned(), vec![MemberRole::Designer], None),
@@ -148,37 +112,21 @@ mod tests {
             roles: roles.to_vec(),
             designer: false,
         };
-        let team = |members: Vec<SuggestedMember>| SuggestedTeam {
-            about: String::new(),
-            members,
-        };
-        let refused =
-            |members: Vec<SuggestedMember>| check(&team(members), HARNESSES).expect_err("refused");
+        let team = |members: Vec<SuggestedMember>| SuggestedTeam { about: String::new(), members };
+        let refused = |members: Vec<SuggestedMember>| check(&team(members), HARNESSES).expect_err("refused");
 
         assert_eq!(
-            refused(vec![member(
-                "claude",
-                Some(Tier::Light),
-                &[MemberRole::Lead]
-            )]),
+            refused(vec![member("claude", Some(Tier::Light), &[MemberRole::Lead])]),
             "the suggested team names a lead: only members that take tasks are suggested"
         );
         assert_eq!(
-            refused(vec![member(
-                "cursor",
-                Some(Tier::Light),
-                &[MemberRole::Worker]
-            )]),
+            refused(vec![member("cursor", Some(Tier::Light), &[MemberRole::Worker])]),
             "the suggested team names a harness this host does not know: cursor"
         );
         assert_eq!(
             refused(vec![
                 member("claude", Some(Tier::Light), &[MemberRole::Worker]),
-                member(
-                    "codex",
-                    Some(Tier::Light),
-                    &[MemberRole::Tester, MemberRole::Worker]
-                )
+                member("codex", Some(Tier::Light), &[MemberRole::Tester, MemberRole::Worker])
             ]),
             "the suggested team names the light worker slot twice"
         );
@@ -198,18 +146,24 @@ mod tests {
             roles: vec![MemberRole::Designer],
             designer: true,
         };
-        assert_eq!(refused(vec![designer("claude", None)]), "the suggested team's image designer is Codex's, with no model, effort or tier, and that role alone");
-        assert_eq!(refused(vec![designer("codex", Some("m"))]), "the suggested team's image designer is Codex's, with no model, effort or tier, and that role alone");
+        assert_eq!(
+            refused(vec![designer("claude", None)]),
+            "the suggested team's image designer is Codex's, with no model, effort or tier, and that role alone"
+        );
+        assert_eq!(
+            refused(vec![designer("codex", Some("m"))]),
+            "the suggested team's image designer is Codex's, with no model, effort or tier, and that role alone"
+        );
         assert_eq!(
             refused(vec![designer("codex", None), designer("codex", None)]),
             "the suggested team names the image designer slot twice"
         );
-        assert_eq!(refused(vec![member("codex", Some(Tier::Light), &[MemberRole::Designer])]), "the suggested team's image designer is Codex's, with no model, effort or tier, and that role alone");
+        assert_eq!(
+            refused(vec![member("codex", Some(Tier::Light), &[MemberRole::Designer])]),
+            "the suggested team's image designer is Codex's, with no model, effort or tier, and that role alone"
+        );
         assert!(check(
-            &team(vec![
-                member("claude", Some(Tier::Light), &[MemberRole::Worker]),
-                designer("codex", None)
-            ]),
+            &team(vec![member("claude", Some(Tier::Light), &[MemberRole::Worker]), designer("codex", None)]),
             HARNESSES
         )
         .is_ok());

@@ -20,17 +20,11 @@ use crate::wire::{Accepted, Listener};
 #[derive(Debug, Error)]
 pub enum ServerError {
     #[error("failed to bind unix socket {path}: {source}")]
-    Bind {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    Bind { path: PathBuf, source: std::io::Error },
     #[error("a host is already running on {path}")]
     AlreadyRunning { path: PathBuf },
     #[error("cannot tell whether a host is running on {path}: {source}")]
-    LockUnknown {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    LockUnknown { path: PathBuf, source: std::io::Error },
     #[error("a host is already running on this home, at another socket (its board is {store})")]
     HomeInUse { store: PathBuf },
     #[error("the board could not be opened: {0}")]
@@ -41,10 +35,7 @@ pub enum ServerError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "frame", rename_all = "camelCase")]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a frame is read, handled and dropped one at a time; none are kept"
-)]
+#[allow(clippy::large_enum_variant, reason = "a frame is read, handled and dropped one at a time; none are kept")]
 pub enum WireFrame {
     Request {
         id: u64,
@@ -109,9 +100,7 @@ impl HostServer {
         let give_up = tokio::time::Instant::now() + LOCK_PATIENCE;
         loop {
             match self.try_instance_lock() {
-                Err(ServerError::AlreadyRunning { .. })
-                    if tokio::time::Instant::now() < give_up =>
-                {
+                Err(ServerError::AlreadyRunning { .. }) if tokio::time::Instant::now() < give_up => {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
                 taken_or_refused => return taken_or_refused,
@@ -137,18 +126,13 @@ impl HostServer {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let unknown = |source: std::io::Error| ServerError::LockUnknown {
-                path: store.to_path_buf(),
-                source,
-            };
+            let unknown = |source: std::io::Error| ServerError::LockUnknown { path: store.to_path_buf(), source };
             let file = options.open(&lock_path).map_err(unknown)?;
             match file.try_lock() {
                 Ok(()) => return Ok(file),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if tokio::time::Instant::now() >= give_up {
-                        return Err(ServerError::HomeInUse {
-                            store: store.to_path_buf(),
-                        });
+                        return Err(ServerError::HomeInUse { store: store.to_path_buf() });
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
@@ -160,10 +144,7 @@ impl HostServer {
     fn try_instance_lock(&self) -> Result<std::fs::File, ServerError> {
         let mut lock_path = self.socket_path.clone().into_os_string();
         lock_path.push(".lock");
-        let unknown = |source: std::io::Error| ServerError::LockUnknown {
-            path: self.socket_path.clone(),
-            source,
-        };
+        let unknown = |source: std::io::Error| ServerError::LockUnknown { path: self.socket_path.clone(), source };
         let mut options = std::fs::OpenOptions::new();
         options.create(true).truncate(false).write(true);
         #[cfg(unix)]
@@ -174,9 +155,9 @@ impl HostServer {
         let file = options.open(&lock_path).map_err(unknown)?;
         match file.try_lock() {
             Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(ServerError::AlreadyRunning {
-                path: self.socket_path.clone(),
-            }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                Err(ServerError::AlreadyRunning { path: self.socket_path.clone() })
+            }
             Err(std::fs::TryLockError::Error(source)) => Err(unknown(source)),
         }
     }
@@ -195,11 +176,7 @@ impl HostServer {
         // One host per home, whatever socket it is given: two hosts on one board store
         // would each start terminals for the same members. The store's own lock is taken
         // before anything of this host's is made.
-        let store = self
-            .board
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|config| config.ledger_path.clone()));
+        let store = self.board.lock().ok().and_then(|slot| slot.as_ref().map(|config| config.ledger_path.clone()));
         let _home_lock = match store {
             Some(store) => Some(self.take_home_lock(&store).await?),
             None => None,
@@ -207,17 +184,12 @@ impl HostServer {
         if self.socket_path.exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
-        let mut listener = Listener::bind(&self.socket_path).map_err(|source| ServerError::Bind {
-            path: self.socket_path.clone(),
-            source,
-        })?;
+        let mut listener = Listener::bind(&self.socket_path)
+            .map_err(|source| ServerError::Bind { path: self.socket_path.clone(), source })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &self.socket_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600));
         }
 
         let board = match self.board.lock().ok().and_then(|mut slot| slot.take()) {
@@ -330,30 +302,16 @@ async fn forward_pane(
     let mut exit_sent = false;
     loop {
         let events = match rx.recv().await {
-            Ok(PaneEvent::Output {
-                pane_id,
-                seq,
-                bytes,
-            }) => {
+            Ok(PaneEvent::Output { pane_id, seq, bytes }) => {
                 if seq <= sent_seq {
                     continue;
                 }
                 sent_seq = seq;
-                vec![HostEvent::PaneOutput {
-                    pane_id,
-                    seq,
-                    data_base64: STANDARD.encode(bytes),
-                }]
+                vec![HostEvent::PaneOutput { pane_id, seq, data_base64: STANDARD.encode(bytes) }]
             }
-            Ok(PaneEvent::StatusChanged {
-                pane_id,
-                root,
-                subs,
-            }) => vec![HostEvent::PaneStatus {
-                pane_id,
-                root_status: root,
-                sub_statuses: subs,
-            }],
+            Ok(PaneEvent::StatusChanged { pane_id, root, subs }) => {
+                vec![HostEvent::PaneStatus { pane_id, root_status: root, sub_statuses: subs }]
+            }
             Ok(PaneEvent::Exited { pane_id, exit_code }) => {
                 if exit_sent {
                     continue;
@@ -383,10 +341,7 @@ async fn forward_pane(
                 ];
                 if !now.alive && !exit_sent {
                     exit_sent = true;
-                    events.push(HostEvent::PaneExited {
-                        pane_id: now.pane_id,
-                        exit_code: now.exit_code,
-                    });
+                    events.push(HostEvent::PaneExited { pane_id: now.pane_id, exit_code: now.exit_code });
                 }
                 events
             }
@@ -437,13 +392,7 @@ async fn handle_client(
                 Err(broadcast::error::RecvError::Lagged(_)) => lease_now.snapshot(),
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            if lease_out
-                .send(WireFrame::Event {
-                    ev: HostEvent::DesktopLeaseChanged { snapshot },
-                })
-                .await
-                .is_err()
-            {
+            if lease_out.send(WireFrame::Event { ev: HostEvent::DesktopLeaseChanged { snapshot } }).await.is_err() {
                 break;
             }
         }
@@ -506,19 +455,15 @@ async fn handle_client(
         if persons_alone(&req) && from_a_pane != Some(false) {
             // Every member's terminal that may have something running under it, from the
             // moment its program was started until all of that is seen to be gone.
-            let (members, a_member_unknown) = board
-                .as_ref()
-                .map(|board| board.member_programs())
-                .unwrap_or_default();
+            let (members, a_member_unknown) = board.as_ref().map(|board| board.member_programs()).unwrap_or_default();
             let inside = match (from_a_pane, peer) {
                 (Some(known), _) => Some(known),
                 // No member has a terminal: nothing can be inside one.
                 _ if members.is_empty() && !a_member_unknown => Some(false),
                 (None, Some(pid)) => {
-                    let found =
-                        tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &members))
-                            .await
-                            .unwrap_or(None);
+                    let found = tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &members))
+                        .await
+                        .unwrap_or(None);
                     match found {
                         // Under none of the programs the board knows, with a member's terminal
                         // running whose program it does not know: that cannot be told.
@@ -545,10 +490,7 @@ async fn handle_client(
                 ),
             };
             if let Some(message) = refusal {
-                let res = HostResponse::Error {
-                    code: "not-allowed".to_owned(),
-                    message: message.to_owned(),
-                };
+                let res = HostResponse::Error { code: "not-allowed".to_owned(), message: message.to_owned() };
                 if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
                     break;
                 }
@@ -557,15 +499,11 @@ async fn handle_client(
         }
 
         let response = match req {
-            HostRequest::Hello {
-                protocol_version, ..
-            } => {
+            HostRequest::Hello { protocol_version, .. } => {
                 if protocol_version != PROTOCOL_VERSION {
                     HostResponse::Error {
                         code: "protocol-mismatch".to_owned(),
-                        message: format!(
-                            "expected protocol {PROTOCOL_VERSION}, got {protocol_version}"
-                        ),
+                        message: format!("expected protocol {PROTOCOL_VERSION}, got {protocol_version}"),
                     }
                 } else {
                     HostResponse::Hello {
@@ -576,14 +514,7 @@ async fn handle_client(
                 }
             }
             HostRequest::Ping => HostResponse::Pong,
-            HostRequest::PaneSpawn {
-                program,
-                args,
-                cwd,
-                env,
-                cols,
-                rows,
-            } => {
+            HostRequest::PaneSpawn { program, args, cwd, env, cols, rows } => {
                 let mut cfg = PaneConfig::new(program, cwd);
                 cfg.args = args;
                 cfg.env = env;
@@ -591,28 +522,16 @@ async fn handle_client(
                 cfg.rows = rows;
                 match panes.spawn(cfg) {
                     Ok(pane_id) => HostResponse::PaneSpawned { pane_id },
-                    Err(e) => HostResponse::Error {
-                        code: "spawn-failed".to_owned(),
-                        message: e.to_string(),
-                    },
+                    Err(e) => HostResponse::Error { code: "spawn-failed".to_owned(), message: e.to_string() },
                 }
             }
-            HostRequest::PaneList => HostResponse::PaneList {
-                panes: panes.list(),
-            },
+            HostRequest::PaneList => HostResponse::PaneList { panes: panes.list() },
             HostRequest::PaneAttach { pane_id, since_seq } => {
                 match panes.attach(&pane_id, since_seq) {
                     Some((pane, replay, rx)) => {
-                        let forwarder = tokio::spawn(forward_pane(
-                            rx,
-                            panes.get(&pane_id),
-                            out_tx.clone(),
-                            replay.seq,
-                        ));
+                        let forwarder = tokio::spawn(forward_pane(rx, panes.get(&pane_id), out_tx.clone(), replay.seq));
                         let showing = SHOWINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        if let Some((_, before)) =
-                            attached.insert(pane_id.clone(), (showing, forwarder))
-                        {
+                        if let Some((_, before)) = attached.insert(pane_id.clone(), (showing, forwarder)) {
                             // Counted once as a client of the pane, however often it asks.
                             before.abort();
                             panes.detach(&pane_id);
@@ -632,9 +551,8 @@ async fn handle_client(
             }
             HostRequest::PaneDetach { pane_id, attach } => {
                 // Only the showing that is named, when one is: a newer one stays.
-                let named = attached
-                    .get(&pane_id)
-                    .is_some_and(|(shown, _)| attach.is_none_or(|ending| ending == *shown));
+                let named =
+                    attached.get(&pane_id).is_some_and(|(shown, _)| attach.is_none_or(|ending| ending == *shown));
                 if named {
                     if let Some((_, forwarder)) = attached.remove(&pane_id) {
                         forwarder.abort();
@@ -643,10 +561,7 @@ async fn handle_client(
                 }
                 HostResponse::Ok
             }
-            HostRequest::PaneInput {
-                pane_id,
-                data_base64,
-            } => match STANDARD.decode(data_base64) {
+            HostRequest::PaneInput { pane_id, data_base64 } => match STANDARD.decode(data_base64) {
                 Ok(bytes) => match panes.get(&pane_id) {
                     Some(pane) => match pane.write_input(&bytes) {
                         Ok(()) => {
@@ -660,32 +575,19 @@ async fn handle_client(
                             }
                             HostResponse::Ok
                         }
-                        Err(e) => HostResponse::Error {
-                            code: "write-failed".to_owned(),
-                            message: e.to_string(),
-                        },
+                        Err(e) => HostResponse::Error { code: "write-failed".to_owned(), message: e.to_string() },
                     },
                     None => HostResponse::Error {
                         code: "pane-not-found".to_owned(),
                         message: format!("unknown pane {pane_id}"),
                     },
                 },
-                Err(e) => HostResponse::Error {
-                    code: "bad-base64".to_owned(),
-                    message: e.to_string(),
-                },
+                Err(e) => HostResponse::Error { code: "bad-base64".to_owned(), message: e.to_string() },
             },
-            HostRequest::PaneResize {
-                pane_id,
-                cols,
-                rows,
-            } => match panes.get(&pane_id) {
+            HostRequest::PaneResize { pane_id, cols, rows } => match panes.get(&pane_id) {
                 Some(pane) => match pane.resize(cols, rows) {
                     Ok(()) => HostResponse::Ok,
-                    Err(e) => HostResponse::Error {
-                        code: "resize-failed".to_owned(),
-                        message: e.to_string(),
-                    },
+                    Err(e) => HostResponse::Error { code: "resize-failed".to_owned(), message: e.to_string() },
                 },
                 None => HostResponse::Error {
                     code: "pane-not-found".to_owned(),
@@ -704,56 +606,29 @@ async fn handle_client(
                     }
                 }
             }
-            HostRequest::DesktopLeaseAcquire {
-                task_id,
-                participant,
-                ttl_ms,
-            } => {
+            HostRequest::DesktopLeaseAcquire { task_id, participant, ttl_ms } => {
                 let leases_clone = Arc::clone(&leases);
                 let tx_clone = out_tx.clone();
                 tokio::spawn(async move {
                     let res = match leases_clone.acquire(task_id, participant, ttl_ms).await {
-                        Ok((lease_id, snapshot)) => HostResponse::DesktopLeaseGranted {
-                            lease_id,
-                            snapshot,
-                        },
-                        Err(e) => HostResponse::Error {
-                            code: "lease-failed".to_owned(),
-                            message: e.to_string(),
-                        },
+                        Ok((lease_id, snapshot)) => HostResponse::DesktopLeaseGranted { lease_id, snapshot },
+                        Err(e) => HostResponse::Error { code: "lease-failed".to_owned(), message: e.to_string() },
                     };
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
                 continue;
             }
-            HostRequest::DesktopLeaseRenew { lease_id, ttl_ms } => {
-                match leases.renew(&lease_id, ttl_ms) {
-                    Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                    Err(e) => HostResponse::Error {
-                        code: "lease-renew-failed".to_owned(),
-                        message: e.to_string(),
-                    },
-                }
-            }
+            HostRequest::DesktopLeaseRenew { lease_id, ttl_ms } => match leases.renew(&lease_id, ttl_ms) {
+                Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
+                Err(e) => HostResponse::Error { code: "lease-renew-failed".to_owned(), message: e.to_string() },
+            },
             HostRequest::DesktopLeaseRelease { lease_id } => match leases.release(&lease_id) {
                 Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                Err(e) => HostResponse::Error {
-                    code: "lease-release-failed".to_owned(),
-                    message: e.to_string(),
-                },
+                Err(e) => HostResponse::Error { code: "lease-release-failed".to_owned(), message: e.to_string() },
             },
-            HostRequest::DesktopLeaseForceStop => HostResponse::DesktopLeaseStatus {
-                snapshot: leases.force_stop(),
-            },
-            HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus {
-                snapshot: leases.snapshot(),
-            },
-            HostRequest::Board {
-                member,
-                project,
-                call,
-                session,
-            } => {
+            HostRequest::DesktopLeaseForceStop => HostResponse::DesktopLeaseStatus { snapshot: leases.force_stop() },
+            HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: leases.snapshot() },
+            HostRequest::Board { member, project, call, session } => {
                 let Some(board) = board.clone() else {
                     let res = HostResponse::Error {
                         code: "no-board".to_owned(),
@@ -772,17 +647,9 @@ async fn handle_client(
                     })
                     .await;
                     let res = match done {
-                        Ok(Ok(reply)) => HostResponse::Board {
-                            reply: Box::new(reply),
-                        },
-                        Ok(Err(e)) => HostResponse::Error {
-                            code: e.code().to_owned(),
-                            message: e.to_string(),
-                        },
-                        Err(e) => HostResponse::Error {
-                            code: "board-failed".to_owned(),
-                            message: e.to_string(),
-                        },
+                        Ok(Ok(reply)) => HostResponse::Board { reply: Box::new(reply) },
+                        Ok(Err(e)) => HostResponse::Error { code: e.code().to_owned(), message: e.to_string() },
+                        Err(e) => HostResponse::Error { code: "board-failed".to_owned(), message: e.to_string() },
                     };
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
@@ -790,21 +657,12 @@ async fn handle_client(
             }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);
-                let _ = out_tx
-                    .send(WireFrame::Response {
-                        id,
-                        res: HostResponse::Ok,
-                    })
-                    .await;
+                let _ = out_tx.send(WireFrame::Response { id, res: HostResponse::Ok }).await;
                 break;
             }
         };
 
-        if out_tx
-            .send(WireFrame::Response { id, res: response })
-            .await
-            .is_err()
-        {
+        if out_tx.send(WireFrame::Response { id, res: response }).await.is_err() {
             break;
         }
     }

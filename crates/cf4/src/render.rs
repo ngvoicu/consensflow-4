@@ -5,8 +5,8 @@ use std::fmt::Write as _;
 use cf_engine::text::guidance;
 use cf_proto::board::PERSON;
 use cf_proto::{
-    BoardReply, BoardView, MemberRole, MessageKind, MessageView, ProgramState, MemberView,
-    RouteView, TaskState, TaskView,
+    BoardReply, BoardView, MemberRole, MemberView, MessageKind, MessageView, ProgramState, RouteView, TaskState,
+    TaskView,
 };
 
 fn state_word(state: TaskState) -> &'static str {
@@ -40,7 +40,12 @@ fn member_status(member: &MemberView) -> String {
 }
 
 /// What a terminal of a member's reports: its oldest task's, or `task`'s.
-fn terminal_status(member: &MemberView, running: bool, status: Option<&cf_proto::Osc7501Record>, task: Option<&str>) -> String {
+fn terminal_status(
+    member: &MemberView,
+    running: bool,
+    status: Option<&cf_proto::Osc7501Record>,
+    task: Option<&str>,
+) -> String {
     let Some(status) = status else {
         return if running {
             match task {
@@ -75,7 +80,9 @@ fn task_state(task: &TaskView, members: &[MemberView]) -> String {
         .any(|member| Some(member.name.as_str()) == task.assignee.as_deref() && member.role == MemberRole::Lead);
     match (task.state, &task.checked) {
         (TaskState::Checked, Some(check)) => format!("checked by {}", check.by),
-        (TaskState::Finished, _) if by_a_lead => format!("finished by {}", task.assignee.as_deref().unwrap_or("its lead")),
+        (TaskState::Finished, _) if by_a_lead => {
+            format!("finished by {}", task.assignee.as_deref().unwrap_or("its lead"))
+        }
         (state, _) => state_word(state).to_owned(),
     }
 }
@@ -124,7 +131,9 @@ pub fn board(view: &BoardView) -> String {
     let mut out = format!("{} ({})\n", view.project.name, view.project.dir);
     if view.project.paused {
         // Said first: nothing below is started by the board until it is resumed.
-        out.push_str("Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n");
+        out.push_str(
+            "Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume\n",
+        );
     }
     out.push_str("Team\n");
     if view.members.is_empty() {
@@ -134,7 +143,11 @@ pub fn board(view: &BoardView) -> String {
         // "standard worker": a member that takes tasks with its tier.
         // A member of several roles at its tier: "standard worker and reviewer". A backup is
         // said as whose.
-        let roles = if member.roles.len() > 1 { member.roles.iter().map(|role| role.word()).collect::<Vec<_>>().join(" and ") } else { member.role.word().to_owned() };
+        let roles = if member.roles.len() > 1 {
+            member.roles.iter().map(|role| role.word()).collect::<Vec<_>>().join(" and ")
+        } else {
+            member.role.word().to_owned()
+        };
         let role = match member.tier {
             Some(tier) => format!("{} {roles}", tier.word()),
             None => roles,
@@ -151,7 +164,11 @@ pub fn board(view: &BoardView) -> String {
                 task.assignee.as_deref() == Some(member.name.as_str())
                     && !matches!(
                         task.state,
-                        TaskState::Backlog | TaskState::Lined | TaskState::Finished | TaskState::Checked | TaskState::Reopened
+                        TaskState::Backlog
+                            | TaskState::Lined
+                            | TaskState::Finished
+                            | TaskState::Checked
+                            | TaskState::Reopened
                     )
             })
             .map(|task| task.id.as_str())
@@ -176,15 +193,7 @@ pub fn board(view: &BoardView) -> String {
             None => runs_on,
         };
         let hands = if member.own_hands { " (own hands)" } else { "" };
-        let _ = write!(
-            out,
-            "  {}  {}{hands}  {}  {}{}",
-            member.name,
-            role,
-            runs_on,
-            member_status(member),
-            holds
-        );
+        let _ = write!(out, "  {}  {}{hands}  {}  {}{}", member.name, role, runs_on, member_status(member), holds);
         if member.unread > 0 {
             let _ = write!(out, "  {} unread", member.unread);
         }
@@ -225,11 +234,7 @@ pub fn board(view: &BoardView) -> String {
 fn message(message: &MessageView) -> String {
     // To the agent that reads it, "you" is the agent: the person is named.
     let to_agent = message.to != PERSON;
-    let from = if to_agent && message.from == PERSON {
-        "the person"
-    } else {
-        message.from.as_str()
-    };
+    let from = if to_agent && message.from == PERSON { "the person" } else { message.from.as_str() };
     let mut out = format!("{} · {} from {from}", message.id, kind_word(message.kind));
     if let Some(task) = &message.task_id {
         let _ = write!(out, " · {task}");
@@ -352,19 +357,14 @@ pub fn reply(reply: &BoardReply) -> String {
         BoardReply::ProjectRenamed { project, was } if *was == project.name => {
             format!("{} keeps its name.\n", project.name)
         }
-        BoardReply::ProjectRenamed { project, was } => format!(
-            "{was} is now {}. Its short name for cf4 stays {}.\n",
-            project.name, project.slug
-        ),
+        BoardReply::ProjectRenamed { project, was } => {
+            format!("{was} is now {}. Its short name for cf4 stays {}.\n", project.name, project.slug)
+        }
         BoardReply::ProjectDescribed { project } => match &project.description {
             Some(_) => format!("The description of {} is saved.\n", project.name),
             None => format!("{} has no description.\n", project.name),
         },
-        BoardReply::ProjectStarted {
-            project,
-            chief_failed,
-            not_started,
-        } => {
+        BoardReply::ProjectStarted { project, chief_failed, not_started } => {
             let mut out = match chief_failed {
                 None => format!("Project {} ({}) is started at {}\n", project.name, project.slug, project.dir),
                 Some(why) => format!(
@@ -383,11 +383,7 @@ pub fn reply(reply: &BoardReply) -> String {
             if member.own_hands { "on" } else { "off" },
             if member.own_hands { "it does the work itself" } else { "it has workers do the work" }
         ),
-        BoardReply::ProjectResumed {
-            project,
-            started,
-            not_started,
-        } => {
+        BoardReply::ProjectResumed { project, started, not_started } => {
             let mut out = match started.as_slice() {
                 [] => format!("{} is resumed. No team member had anything to be started for.\n", project.name),
                 members => format!("{} is resumed. Started: {}.\n", project.name, members.join(", ")),
@@ -397,11 +393,7 @@ pub fn reply(reply: &BoardReply) -> String {
             }
             out
         }
-        BoardReply::ProjectClosed {
-            project,
-            ended,
-            all_ended,
-        } => {
+        BoardReply::ProjectClosed { project, ended, all_ended } => {
             let mut out = match ended.as_slice() {
                 [] => format!("{} is closed. No terminal was running.", project.name),
                 members => format!("{} is closed. Its terminals are ended: {}.", project.name, members.join(", ")),
@@ -459,18 +451,11 @@ pub fn reply(reply: &BoardReply) -> String {
                     member.name
                 )
             } else {
-                let still = if member.running {
-                    " The terminal it has now goes on as it was started."
-                } else {
-                    ""
-                };
+                let still = if member.running { " The terminal it has now goes on as it was started." } else { "" };
                 format!("{} runs on {on} from its next start.{still}\n", member.name)
             }
         }
-        BoardReply::MemberStopped {
-            member,
-            all_ended: true,
-        } => format!(
+        BoardReply::MemberStopped { member, all_ended: true } => format!(
             "{name} is stopped: its terminal is ended, and it is not started again until you \
              run: cf4 team start {name}\n",
             name = member.name
@@ -481,19 +466,17 @@ pub fn reply(reply: &BoardReply) -> String {
              ended, or the board could not tell.\n",
             name = member.name
         ),
-        BoardReply::MemberStarted {
-            member,
-            failed: Some(why),
-        } => format!("{} could not be started: {why}\n", member.name),
+        BoardReply::MemberStarted { member, failed: Some(why) } => {
+            format!("{} could not be started: {why}\n", member.name)
+        }
         BoardReply::MemberStarted { member, .. } if member.running => {
             format!("{} is started.\n", member.name)
         }
         // Not up, and not for a start that failed: a worker that holds no task, which has
         // nowhere to be started. Nothing it is written brings its terminal up; a task does.
-        BoardReply::MemberStarted { member, .. } => format!(
-            "{} is not stopped. It holds no task: its terminal comes up when it is given one.\n",
-            member.name
-        ),
+        BoardReply::MemberStarted { member, .. } => {
+            format!("{} is not stopped. It holds no task: its terminal comes up when it is given one.\n", member.name)
+        }
         BoardReply::Board { board: view } => board(view),
         BoardReply::Task { task } => {
             // Shown alone, without the team: its state in the board's own word.
@@ -514,13 +497,7 @@ pub fn reply(reply: &BoardReply) -> String {
             out
         }
         BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
-        BoardReply::Inbox {
-            messages,
-            brief,
-            standing,
-            more,
-            again,
-        } => {
+        BoardReply::Inbox { messages, brief, standing, more, again } => {
             // A member is brought one message a turn: what waits is said, so that it ends
             // its turn to be brought the next, and does not read on for it.
             let waits = match more {
@@ -621,13 +598,7 @@ mod tests {
             again: false,
         });
         assert!(question.contains("cf4 answer m-4"), "{question}");
-        let nothing = BoardReply::Inbox {
-            messages: Vec::new(),
-            brief: None,
-            standing: None,
-            more: 0,
-            again: false,
-        };
+        let nothing = BoardReply::Inbox { messages: Vec::new(), brief: None, standing: None, more: 0, again: false };
         assert_eq!(reply(&nothing), "Nothing new.\n");
 
         // A harness that could not be handed the member's place at launch reads it first.
@@ -662,13 +633,8 @@ mod tests {
         // The person reading their own board is still "you".
         asked.from = "chief".to_owned();
         asked.to = PERSON.to_owned();
-        let own = reply(&BoardReply::Inbox {
-            messages: vec![asked],
-            brief: None,
-            standing: None,
-            more: 0,
-            again: false,
-        });
+        let own =
+            reply(&BoardReply::Inbox { messages: vec![asked], brief: None, standing: None, more: 0, again: false });
         assert!(own.starts_with("m-4 · note from chief\n"), "{own}");
         assert!(!own.contains("The person you work for"), "{own}");
     }
@@ -707,10 +673,7 @@ mod tests {
 
         // A start that failed is not "started".
         let started = |running, failed: Option<&str>| {
-            reply(&BoardReply::MemberStarted {
-                member: member(running),
-                failed: failed.map(str::to_owned),
-            })
+            reply(&BoardReply::MemberStarted { member: member(running), failed: failed.map(str::to_owned) })
         };
         assert_eq!(started(true, None), "w1 is started.\n");
         assert_eq!(started(false, Some("no such folder")), "w1 could not be started: no such folder\n");
@@ -798,7 +761,8 @@ mod tests {
         };
         let mut w1 = member("w1", MemberRole::Worker, None);
         w1.running = true;
-        w1.terminals = vec![terminal("T-1", true, None), terminal("T-2", false, Some("its harness ended as it started"))];
+        w1.terminals =
+            vec![terminal("T-1", true, None), terminal("T-2", false, Some("its harness ended as it started"))];
         let text = board(&BoardView {
             project: ProjectView {
                 slug: "demo".to_owned(),
@@ -812,7 +776,10 @@ mod tests {
             unread_for_you: 0,
             change: 0,
         });
-        assert!(text.contains("  w1  standard worker  pi  reports nothing; see: cf4 screen w1  holds T-1, T-2\n"), "{text}");
+        assert!(
+            text.contains("  w1  standard worker  pi  reports nothing; see: cf4 screen w1  holds T-1, T-2\n"),
+            "{text}"
+        );
         assert!(text.contains("\n    T-1's terminal: reports nothing; see: cf4 screen w1 T-1\n"), "{text}");
         assert!(text.contains("\n    T-2's terminal: not running  held: its harness ended as it started\n"), "{text}");
     }
@@ -832,7 +799,10 @@ mod tests {
             checked: None,
         };
         let said = reply(&BoardReply::Task { task });
-        assert!(said.contains("It waits for the complex reviewer slot: no team member there is free to take it"), "{said}");
+        assert!(
+            said.contains("It waits for the complex reviewer slot: no team member there is free to take it"),
+            "{said}"
+        );
     }
 
     #[test]

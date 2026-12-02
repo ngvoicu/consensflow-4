@@ -73,11 +73,7 @@ pub enum RecordAt {
     /// The one file under `dir`, at most `depth` folders down, whose path ends with
     /// `path_ends_with` (a harness that files its records by day, or by folder of its own).
     /// It is written with `/` between folders, whatever the system.
-    Under {
-        dir: std::path::PathBuf,
-        depth: usize,
-        path_ends_with: String,
-    },
+    Under { dir: std::path::PathBuf, depth: usize, path_ends_with: String },
 }
 
 /// How deep under its folder ConsensFlow 3 looks for a record of Claude Code's, Codex's or Pi's
@@ -97,9 +93,7 @@ pub(crate) fn plain_name(harness: &str, name: &str) -> Result<(), String> {
 /// out: the first may have lost its front (a read of the record's end), the last may still
 /// be being written.
 pub(crate) fn lines(text: &str) -> impl Iterator<Item = Value> + '_ {
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(Value::is_object)
+    text.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok()).filter(Value::is_object)
 }
 
 /// An entry while its record is read. `who` is none where it is left out: it is kept so that a
@@ -116,13 +110,7 @@ pub(crate) fn said(drafts: Vec<Draft>) -> Vec<Entry> {
     drafts
         .into_iter()
         .filter(|draft| !draft.text.trim().is_empty())
-        .filter_map(|draft| {
-            Some(Entry {
-                who: draft.who?,
-                text: draft.text,
-                at_ms: draft.at_ms,
-            })
-        })
+        .filter_map(|draft| Some(Entry { who: draft.who?, text: draft.text, at_ms: draft.at_ms }))
         .collect()
 }
 
@@ -341,7 +329,9 @@ mod screened {
         ];
         let mut entries = 0;
         for (harness, name) in fixtures {
-            let text = std::fs::read_to_string(format!("{}/tests/fixtures/records/{name}.jsonl", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let text =
+                std::fs::read_to_string(format!("{}/tests/fixtures/records/{name}.jsonl", env!("CARGO_MANIFEST_DIR")))
+                    .unwrap();
             for entry in harness.record_entries(&text) {
                 entries += 1;
                 assert_eq!(crate::models::masked(&entry.text), entry.text, "{name}");
@@ -382,7 +372,9 @@ mod last_used_times {
             (&crate::pi::Pi, "pi.jsonl"),
             (&crate::muse::Muse, "muse-launch-model-restored.jsonl"),
         ] {
-            let text = std::fs::read_to_string(format!("{}/tests/fixtures/records/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let text =
+                std::fs::read_to_string(format!("{}/tests/fixtures/records/{fixture}", env!("CARGO_MANIFEST_DIR")))
+                    .unwrap();
             let used = harness.record_last_used(&text);
             assert!(used.as_ref().is_some_and(|used| used.at_ms.is_some()), "{}: {used:?}", harness.id());
         }

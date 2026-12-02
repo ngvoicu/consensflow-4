@@ -634,13 +634,7 @@ const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, 
 type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
 
 fn project_row(row: &Row<'_>) -> rusqlite::Result<Project> {
-    Ok(Project {
-        id: row.get(0)?,
-        slug: row.get(1)?,
-        name: row.get(2)?,
-        dir: row.get(3)?,
-        description: row.get(4)?,
-    })
+    Ok(Project { id: row.get(0)?, slug: row.get(1)?, name: row.get(2)?, dir: row.get(3)?, description: row.get(4)? })
 }
 
 fn member_row(row: &Row<'_>) -> Raw<Member> {
@@ -733,8 +727,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let read: Option<i64> = row.get(10)?;
     let said_unreached: i64 = row.get(11)?;
     let withheld: i64 = row.get(12)?;
-    let (id, project_id, task_id, body, reply_to) =
-        (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
+    let (id, project_id, task_id, body, reply_to) = (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_member, from_board != 0) {
         (Some(member), _) => Party::Member(member),
         (None, true) => Party::Board,
@@ -827,44 +820,24 @@ impl Ledger {
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match found {
             0 => {
-                conn.execute_batch(&format!(
-                    "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
-                ))?;
+                conn.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"))?;
             }
             SCHEMA_VERSION => {}
             kept if (KEPT_FROM..SCHEMA_VERSION).contains(&kept) => {
                 // Brought up a layout at a time, all of it in one change. A store of layout 26
                 // is first made whole: two builds made layout 26 (see `layout_26_whole`).
                 let whole = if kept == 26 { layout_26_whole(&conn)? } else { String::new() };
-                let steps: Vec<&str> = UPGRADES
-                    .iter()
-                    .skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX))
-                    .copied()
-                    .collect();
+                let steps: Vec<&str> =
+                    UPGRADES.iter().skip(usize::try_from(kept - KEPT_FROM).unwrap_or(usize::MAX)).copied().collect();
                 conn.execute_batch(&format!(
                     "BEGIN; {whole} {} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;",
                     steps.join("\n")
                 ))?;
             }
-            newer if newer > SCHEMA_VERSION => {
-                return Err(LedgerError::Newer {
-                    found: newer,
-                    known: SCHEMA_VERSION,
-                })
-            }
-            older => {
-                return Err(LedgerError::Older {
-                    found: older,
-                    known: SCHEMA_VERSION,
-                })
-            }
+            newer if newer > SCHEMA_VERSION => return Err(LedgerError::Newer { found: newer, known: SCHEMA_VERSION }),
+            older => return Err(LedgerError::Older { found: older, known: SCHEMA_VERSION }),
         }
-        Ok(Self {
-            held: ReentrantMutex::new(Held {
-                conn,
-                in_change: Cell::new(false),
-            }),
-        })
+        Ok(Self { held: ReentrantMutex::new(Held { conn, in_change: Cell::new(false) }) })
     }
 
     fn conn(&self) -> Result<Conn<'_>, LedgerError> {
@@ -874,22 +847,14 @@ impl Ledger {
     /// Makes one change of several writes: all of what `change` writes is kept, or, when it
     /// ends in an error, none of it. Nobody else reads or writes the store until it is over.
     /// A change begun inside another is part of it.
-    pub fn atomic<T, E: From<LedgerError>>(
-        &self,
-        change: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
+    pub fn atomic<T, E: From<LedgerError>>(&self, change: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let held = self.held.lock();
         if held.in_change.get() {
             return change();
         }
-        held.conn
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(LedgerError::from)?;
+        held.conn.execute_batch("BEGIN IMMEDIATE").map_err(LedgerError::from)?;
         held.in_change.set(true);
-        let mut begun = Begun {
-            held: &held,
-            kept: false,
-        };
+        let mut begun = Begun { held: &held, kept: false };
         let done = change();
         if done.is_ok() {
             held.conn.execute_batch("COMMIT").map_err(LedgerError::from)?;
@@ -925,13 +890,7 @@ impl Ledger {
 
     // Projects
 
-    pub fn project_add(
-        &self,
-        slug: &str,
-        name: &str,
-        dir: &str,
-        now_ms: u64,
-    ) -> Result<Project, LedgerError> {
+    pub fn project_add(&self, slug: &str, name: &str, dir: &str, now_ms: u64) -> Result<Project, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO projects (slug, name, dir, created_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -948,42 +907,28 @@ impl Ledger {
 
     /// Gives a project another name to be shown by. Its short name and its folder stay.
     pub fn project_rename(&self, id: i64, name: &str) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
+        self.conn()?.execute("UPDATE projects SET name = ?2 WHERE id = ?1", params![id, name])?;
         Ok(())
     }
 
     /// Writes down what the person says of a project, or takes it away.
     pub fn project_describe(&self, id: i64, description: Option<&str>) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE projects SET description = ?2 WHERE id = ?1",
-            params![id, description],
-        )?;
+        self.conn()?.execute("UPDATE projects SET description = ?2 WHERE id = ?1", params![id, description])?;
         Ok(())
     }
 
     pub fn projects(&self) -> Result<Vec<Project>, LedgerError> {
-        self.many(
-            &format!("SELECT {PROJECT_COLS} FROM projects ORDER BY id"),
-            [],
-            |row| project_row(row).map(Ok),
-        )
+        self.many(&format!("SELECT {PROJECT_COLS} FROM projects ORDER BY id"), [], |row| project_row(row).map(Ok))
     }
 
     pub fn project(&self, id: i64) -> Result<Option<Project>, LedgerError> {
-        self.one(
-            &format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"),
-            [id],
-            |row| project_row(row).map(Ok),
-        )
+        self.one(&format!("SELECT {PROJECT_COLS} FROM projects WHERE id = ?1"), [id], |row| project_row(row).map(Ok))
     }
 
     pub fn project_by_slug(&self, slug: &str) -> Result<Option<Project>, LedgerError> {
-        self.one(
-            &format!("SELECT {PROJECT_COLS} FROM projects WHERE slug = ?1"),
-            [slug],
-            |row| project_row(row).map(Ok),
-        )
+        self.one(&format!("SELECT {PROJECT_COLS} FROM projects WHERE slug = ?1"), [slug], |row| {
+            project_row(row).map(Ok)
+        })
     }
 
     // Members
@@ -1053,8 +998,7 @@ impl Ledger {
             }
         };
         drop(conn);
-        self.member(id)?
-            .ok_or_else(|| LedgerError::Unknown(format!("team member {id}, just written")))
+        self.member(id)?.ok_or_else(|| LedgerError::Unknown(format!("team member {id}, just written")))
     }
 
     /// Every role a member holds, its first its role. Its backup's role follows its first.
@@ -1092,7 +1036,9 @@ impl Ledger {
     /// A member's backup, while it is on the team.
     pub fn backup_of(&self, member_id: i64) -> Result<Option<Member>, LedgerError> {
         self.one(
-            &format!("SELECT {MEMBER_COLS} FROM members WHERE backup_of = ?1 AND left_at_ms IS NULL ORDER BY id LIMIT 1"),
+            &format!(
+                "SELECT {MEMBER_COLS} FROM members WHERE backup_of = ?1 AND left_at_ms IS NULL ORDER BY id LIMIT 1"
+            ),
             [member_id],
             member_row,
         )
@@ -1119,19 +1065,12 @@ impl Ledger {
 
     /// Writes down that the person stopped a member, or started it again.
     pub fn member_set_stopped(&self, id: i64, stopped: bool) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE members SET stopped = ?2 WHERE id = ?1",
-            params![id, i64::from(stopped)],
-        )?;
+        self.conn()?.execute("UPDATE members SET stopped = ?2 WHERE id = ?1", params![id, i64::from(stopped)])?;
         Ok(())
     }
 
     pub fn member(&self, id: i64) -> Result<Option<Member>, LedgerError> {
-        self.one(
-            &format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1"),
-            [id],
-            member_row,
-        )
+        self.one(&format!("SELECT {MEMBER_COLS} FROM members WHERE id = ?1"), [id], member_row)
     }
 
     /// The member a pass names, while it is on the team: a removed member's pass names nobody.
@@ -1173,13 +1112,7 @@ impl Ledger {
 
     // Tasks
 
-    pub fn task_add(
-        &self,
-        project_id: i64,
-        title: &str,
-        brief: &str,
-        now_ms: u64,
-    ) -> Result<Task, LedgerError> {
+    pub fn task_add(&self, project_id: i64, title: &str, brief: &str, now_ms: u64) -> Result<Task, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
             "INSERT INTO tasks (project_id, title, brief, state, created_at_ms, updated_at_ms)
@@ -1207,27 +1140,17 @@ impl Ledger {
 
     /// Writes down who gave a task: the member that wrote it, or `None` for the person.
     pub fn task_set_given_by(&self, id: i64, member: Option<i64>) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE tasks SET given_by = ?2 WHERE id = ?1",
-            params![id, member.unwrap_or(THE_PERSON)],
-        )?;
+        self.conn()?
+            .execute("UPDATE tasks SET given_by = ?2 WHERE id = ?1", params![id, member.unwrap_or(THE_PERSON)])?;
         Ok(())
     }
 
     pub fn task(&self, id: i64) -> Result<Option<Task>, LedgerError> {
-        self.one(
-            &format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"),
-            [id],
-            task_row,
-        )
+        self.one(&format!("SELECT {TASK_COLS} FROM tasks WHERE id = ?1"), [id], task_row)
     }
 
     pub fn tasks(&self, project_id: i64) -> Result<Vec<Task>, LedgerError> {
-        self.many(
-            &format!("SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY id"),
-            [project_id],
-            task_row,
-        )
+        self.many(&format!("SELECT {TASK_COLS} FROM tasks WHERE project_id = ?1 ORDER BY id"), [project_id], task_row)
     }
 
     /// The oldest task a member holds in hand, if it holds one: a worker's that is not
@@ -1369,12 +1292,7 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn task_set_state(
-        &self,
-        id: i64,
-        state: TaskState,
-        now_ms: u64,
-    ) -> Result<(), LedgerError> {
+    pub fn task_set_state(&self, id: i64, state: TaskState, now_ms: u64) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE tasks SET state = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![id, state_text(state), ms(now_ms)],
@@ -1383,12 +1301,7 @@ impl Ledger {
     }
 
     /// Gives a task to a member; the first member it is given to is kept as that.
-    pub fn task_set_assignee(
-        &self,
-        id: i64,
-        member_id: Option<i64>,
-        now_ms: u64,
-    ) -> Result<(), LedgerError> {
+    pub fn task_set_assignee(&self, id: i64, member_id: Option<i64>, now_ms: u64) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE tasks SET assignee = ?2, updated_at_ms = ?3,
                  first_given_to = CASE WHEN first_given_to = 0 THEN COALESCE(?2, 0) ELSE first_given_to END
@@ -1409,10 +1322,7 @@ impl Ledger {
     /// Writes down that whoever decides on a task was told its worker is not getting on,
     /// or that the worker got on since.
     pub fn task_set_told(&self, id: i64, told: bool) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE tasks SET told = ?2 WHERE id = ?1",
-            params![id, i64::from(told)],
-        )?;
+        self.conn()?.execute("UPDATE tasks SET told = ?2 WHERE id = ?1", params![id, i64::from(told)])?;
         Ok(())
     }
 
@@ -1463,8 +1373,7 @@ impl Ledger {
 
     /// Forgets what was written down of a member's terminals: nothing of theirs is running.
     pub fn member_processes_forget(&self, member_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM member_processes WHERE member_id = ?1", [member_id])?;
+        self.conn()?.execute("DELETE FROM member_processes WHERE member_id = ?1", [member_id])?;
         Ok(())
     }
 
@@ -1481,12 +1390,7 @@ impl Ledger {
 
     /// Forgets these of a member's rows, each by its unique id and version: they name
     /// nothing that runs any more.
-    pub fn member_processes_drop(
-        &self,
-        member_id: i64,
-        boot: &str,
-        gone: &[(u64, u32)],
-    ) -> Result<(), LedgerError> {
+    pub fn member_processes_drop(&self, member_id: i64, boot: &str, gone: &[(u64, u32)]) -> Result<(), LedgerError> {
         let conn = self.conn()?;
         let all = conn.unchecked_transaction()?;
         for (unique, version) in gone {
@@ -1503,8 +1407,7 @@ impl Ledger {
     /// Forgets what was written down in any run of the machine but `boot`: the system's
     /// ids begin again with each run, so those rows name nothing that runs now.
     pub fn member_processes_forget_other_runs(&self, boot: &str) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM member_processes WHERE boot != ?1", [boot])?;
+        self.conn()?.execute("DELETE FROM member_processes WHERE boot != ?1", [boot])?;
         Ok(())
     }
 
@@ -1532,7 +1435,14 @@ impl Ledger {
 
     /// What the terminal that took a member's conversation was last started on: its model and
     /// effort as the launch passed them.
-    pub fn conversation_launched(&self, member_id: i64, task: Option<i64>, model: Option<&str>, effort: Option<&str>, at_ms: u64) -> Result<(), LedgerError> {
+    pub fn conversation_launched(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        at_ms: u64,
+    ) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "UPDATE conversations SET launched_model = ?3, launched_effort = ?4, launched_at_ms = ?5 WHERE member_id = ?1 AND task_id = ?2",
             params![member_id, task.unwrap_or(NO_TASK), model, effort, ms(at_ms)],
@@ -1658,11 +1568,7 @@ impl Ledger {
     }
 
     /// The harness and the name of the conversation a member is in, its own or a task's.
-    pub fn conversation_of(
-        &self,
-        member_id: i64,
-        task: Option<i64>,
-    ) -> Result<Option<(String, String)>, LedgerError> {
+    pub fn conversation_of(&self, member_id: i64, task: Option<i64>) -> Result<Option<(String, String)>, LedgerError> {
         self.one(
             "SELECT harness, name FROM conversations WHERE member_id = ?1 AND task_id = ?2",
             params![member_id, task.unwrap_or(NO_TASK)],
@@ -1682,41 +1588,32 @@ impl Ledger {
     /// Forgets every conversation of a task, whoever held it: it is accepted, and its
     /// conversation is over.
     pub fn conversations_forget_for_task(&self, task_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM conversations WHERE task_id = ?1", [task_id])?;
+        self.conn()?.execute("DELETE FROM conversations WHERE task_id = ?1", [task_id])?;
         Ok(())
     }
 
     /// Forgets every conversation of a member: it is changed to another harness or model, and
     /// starts afresh.
     pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("DELETE FROM conversations WHERE member_id = ?1", [member_id])?;
+        self.conn()?.execute("DELETE FROM conversations WHERE member_id = ?1", [member_id])?;
         Ok(())
     }
 
     /// Writes down that somebody was told a message did not get to its member, or that it
     /// did after all.
     pub fn message_set_said_unreached(&self, id: i64, said: bool) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE messages SET said_unreached = ?2 WHERE id = ?1",
-            params![id, i64::from(said)],
-        )?;
+        self.conn()?.execute("UPDATE messages SET said_unreached = ?2 WHERE id = ?1", params![id, i64::from(said)])?;
         Ok(())
     }
 
     /// Keeps what a worker said as its turn ended with nothing reported; `None` forgets it.
     pub fn task_set_said(&self, id: i64, said: Option<&str>) -> Result<(), LedgerError> {
-        self.conn()?
-            .execute("UPDATE tasks SET said = ?2 WHERE id = ?1", params![id, said])?;
+        self.conn()?.execute("UPDATE tasks SET said = ?2 WHERE id = ?1", params![id, said])?;
         Ok(())
     }
 
     pub fn task_set_nudged(&self, id: i64, nudged: bool) -> Result<(), LedgerError> {
-        self.conn()?.execute(
-            "UPDATE tasks SET nudged = ?2 WHERE id = ?1",
-            params![id, i64::from(nudged)],
-        )?;
+        self.conn()?.execute("UPDATE tasks SET nudged = ?2 WHERE id = ?1", params![id, i64::from(nudged)])?;
         Ok(())
     }
 
@@ -1769,11 +1666,7 @@ impl Ledger {
     }
 
     pub fn message(&self, id: i64) -> Result<Option<Message>, LedgerError> {
-        self.one(
-            &format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"),
-            [id],
-            message_row,
-        )
+        self.one(&format!("SELECT {MESSAGE_COLS} FROM messages WHERE id = ?1"), [id], message_row)
     }
 
     /// What a member has not read, oldest first.
@@ -1918,7 +1811,13 @@ impl Ledger {
 
     /// A turn whose terminal was ended in the middle of it, and by what (`cut_by`: 0 the host,
     /// 1 a Switch, 2 the person): kept until a start of the member uses it up.
-    pub fn turn_cut(&self, member_id: i64, began_at_ms: u64, read: Option<i64>, cut_by: i64) -> Result<(), LedgerError> {
+    pub fn turn_cut(
+        &self,
+        member_id: i64,
+        began_at_ms: u64,
+        read: Option<i64>,
+        cut_by: i64,
+    ) -> Result<(), LedgerError> {
         self.conn()?.execute(
             "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = excluded.read_message,
@@ -2000,7 +1899,12 @@ mod tests {
         let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
         let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
         let mut given = Vec::new();
-        for (title, state) in [("One", TaskState::Working), ("Two", TaskState::Queued), ("Three", TaskState::Done), ("Four", TaskState::Finished)] {
+        for (title, state) in [
+            ("One", TaskState::Working),
+            ("Two", TaskState::Queued),
+            ("Three", TaskState::Done),
+            ("Four", TaskState::Finished),
+        ] {
             let task = ledger.task_add(project.id, title, "", 2).unwrap();
             ledger.task_set_assignee(task.id, Some(worker.id), 3).unwrap();
             ledger.task_set_state(task.id, state, 3).unwrap();
@@ -2018,12 +1922,8 @@ mod tests {
     fn a_message_is_unread_until_its_member_reads_it() {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
-        let chief = ledger
-            .member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1)
-            .unwrap();
-        let worker = ledger
-            .member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1)
-            .unwrap();
+        let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1).unwrap();
+        let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
         let sent = ledger
             .message_add(
                 &NewMessage {
@@ -2129,7 +2029,12 @@ mod tests {
         ledger.member_change(added.id, "codex", Some("gpt-5.6-luna"), Some("high"), Some("gpt-5.6-luna"), &[]).unwrap();
         let changed = ledger.member(added.id).unwrap().unwrap();
         assert_eq!(
-            (changed.harness.as_str(), changed.model.as_deref(), changed.effort.as_deref(), changed.model_name.as_deref()),
+            (
+                changed.harness.as_str(),
+                changed.model.as_deref(),
+                changed.effort.as_deref(),
+                changed.model_name.as_deref()
+            ),
             ("codex", Some("gpt-5.6-luna"), Some("high"), Some("gpt-5.6-luna"))
         );
         // A member of the harness's own model and effort keeps none.
@@ -2143,20 +2048,23 @@ mod tests {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
         let worker = ledger
-            .member_add(&NewMember {
-                project_id: project.id,
-                name: "w1",
-                role: MemberRole::Worker,
-                harness: "pi",
-                model: None,
-                effort: None,
-                model_name: None,
-                args: &[],
-                pass: "pass-w1",
-                tier: None,
-                roles: &[],
-                backup_of: None,
-            }, 1)
+            .member_add(
+                &NewMember {
+                    project_id: project.id,
+                    name: "w1",
+                    role: MemberRole::Worker,
+                    harness: "pi",
+                    model: None,
+                    effort: None,
+                    model_name: None,
+                    args: &[],
+                    pass: "pass-w1",
+                    tier: None,
+                    roles: &[],
+                    backup_of: None,
+                },
+                1,
+            )
             .unwrap();
         let first = ledger.task_add(project.id, "One", "", 2).unwrap();
         let second = ledger.task_add(project.id, "Two", "", 2).unwrap();
@@ -2186,11 +2094,7 @@ mod tests {
         let now = ledger.project(project.id).unwrap().unwrap();
         assert_eq!(
             now,
-            Project {
-                name: "The demo".to_owned(),
-                description: Some("what it is for".to_owned()),
-                ..project.clone()
-            }
+            Project { name: "The demo".to_owned(), description: Some("what it is for".to_owned()), ..project.clone() }
         );
         // Found by its short name as before, and listed with what it has now.
         assert_eq!(ledger.project_by_slug("demo").unwrap(), Some(now.clone()));
@@ -2260,7 +2164,8 @@ mod tests {
         // Written after the mark, for the same terminal: marked; for another: not.
         store.member_process_seen(w1, &row(2, 7)).unwrap();
         store.member_process_seen(w1, &row(3, 8)).unwrap();
-        let closed = |unique: u64| store.member_processes(w1).unwrap().into_iter().find(|r| r.unique == unique).unwrap().closed;
+        let closed =
+            |unique: u64| store.member_processes(w1).unwrap().into_iter().find(|r| r.unique == unique).unwrap().closed;
         assert_eq!(closed(1), Closed::ByAHost);
         assert_eq!(closed(2), Closed::ByAHost);
         assert_eq!(closed(3), Closed::No);
@@ -2271,10 +2176,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         drop(Ledger::open(&path).unwrap());
-        Connection::open(&path)
-            .unwrap()
-            .pragma_update(None, "user_version", 17)
-            .unwrap();
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 17).unwrap();
         let refused = Ledger::open(&path).err().expect("an earlier layout was opened");
         assert!(matches!(refused, LedgerError::Older { found: 17, known: SCHEMA_VERSION }));
         assert!(refused.to_string().contains("move it away and a new one is made"), "{refused}");
@@ -2333,8 +2235,12 @@ mod tests {
                     .collect();
                 said.push(format!("table {name} {}", columns.join(" ")));
             } else {
-                let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |row| row.get(0)).unwrap();
-                said.push(format!("{kind} {name} {}", sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")));
+                let sql: Option<String> =
+                    conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |row| row.get(0)).unwrap();
+                said.push(format!(
+                    "{kind} {name} {}",
+                    sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")
+                ));
             }
         }
         said
@@ -2429,14 +2335,23 @@ mod tests {
         );
         assert!(members.iter().all(|m| !m.left), "nobody has left");
         let w2 = &members[1];
-        assert_eq!((w2.harness.as_str(), w2.model.as_deref(), w2.effort.as_deref(), w2.pass.as_str()), ("codex", Some("gpt-x"), Some("high"), "p-2"));
+        assert_eq!(
+            (w2.harness.as_str(), w2.model.as_deref(), w2.effort.as_deref(), w2.pass.as_str()),
+            ("codex", Some("gpt-x"), Some("high"), "p-2")
+        );
         assert_eq!(members[3].args, ["--x"]);
         // Its tasks as they were: the one given by tier to w2, the one waiting for a light reviewer.
         let by_tier = store.task(4).unwrap().unwrap();
-        assert_eq!((by_tier.state, by_tier.assignee, by_tier.given_by, by_tier.first_given_to), (TaskState::Queued, Some(2), Some(3), Some(2)));
+        assert_eq!(
+            (by_tier.state, by_tier.assignee, by_tier.given_by, by_tier.first_given_to),
+            (TaskState::Queued, Some(2), Some(3), Some(2))
+        );
         assert_eq!(by_tier.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
         let waits = store.task(5).unwrap().unwrap();
-        assert_eq!((waits.state, waits.assignee, waits.route.map(|r| (r.role, r.tier))), (TaskState::Lined, None, Some((MemberRole::Reviewer, Tier::Light))));
+        assert_eq!(
+            (waits.state, waits.assignee, waits.route.map(|r| (r.role, r.tier))),
+            (TaskState::Lined, None, Some((MemberRole::Reviewer, Tier::Light)))
+        );
         assert_eq!(store.unread_for_member(2).unwrap().iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(4)]);
         assert_eq!(store.tasks(1).unwrap().len(), 5);
         assert!(tmp.path().join("board.sqlite3.layout-28").exists(), "a copy of it as it was");
@@ -2447,7 +2362,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let fresh = Ledger::in_memory().unwrap();
         let want = layout_of(&fresh.conn().unwrap());
-        assert_eq!(UPGRADES.len(), usize::try_from(SCHEMA_VERSION - KEPT_FROM).unwrap(), "one upgrade a layout since the first kept");
+        assert_eq!(
+            UPGRADES.len(),
+            usize::try_from(SCHEMA_VERSION - KEPT_FROM).unwrap(),
+            "one upgrade a layout since the first kept"
+        );
         for version in KEPT_FROM..SCHEMA_VERSION {
             let path = tmp.path().join(format!("board-{version}.sqlite3"));
             a_store_of_layout(&path, version);
@@ -2508,7 +2427,10 @@ mod tests {
             }
             // What waited is now brought to its member; what was declined is not.
             let unread: Vec<String> = store.unread_for_member(1).unwrap().into_iter().map(|m| m.body).collect();
-            assert!(unread.contains(&"Waiting for approval.".to_owned()) && !unread.contains(&"Declined.".to_owned()), "{file}: {unread:?}");
+            assert!(
+                unread.contains(&"Waiting for approval.".to_owned()) && !unread.contains(&"Declined.".to_owned()),
+                "{file}: {unread:?}"
+            );
             assert!(tmp.path().join("board.sqlite3.layout-26").exists(), "{file}: a copy of it as it was");
         }
     }
@@ -2518,13 +2440,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("board.sqlite3");
         drop(Ledger::open(&path).unwrap());
-        Connection::open(&path)
-            .unwrap()
-            .pragma_update(None, "user_version", 99)
-            .unwrap();
-        assert!(matches!(
-            Ledger::open(&path),
-            Err(LedgerError::Newer { found: 99, .. })
-        ));
+        Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
+        assert!(matches!(Ledger::open(&path), Err(LedgerError::Newer { found: 99, .. })));
     }
 }

@@ -83,7 +83,13 @@ fn board_and_log(env: &Env, project: &Path) -> Result<(cf_proto::BoardView, Vec<
 }
 
 /// Looks until `judge` passes, fails, or the time is up; says what it found.
-fn wait_for(env: &Env, project: &Path, limit: u64, mut judge: impl FnMut() -> Verdict, passed: impl FnOnce(String) -> String) -> ExitCode {
+fn wait_for(
+    env: &Env,
+    project: &Path,
+    limit: u64,
+    mut judge: impl FnMut() -> Verdict,
+    passed: impl FnOnce(String) -> String,
+) -> ExitCode {
     let began = Instant::now();
     loop {
         match judge() {
@@ -151,7 +157,10 @@ fn lead_demo(env: &Env, args: &[String]) -> ExitCode {
 
 fn lead_alone(env: &Env, args: &[String]) -> ExitCode {
     let [lead, project, limit, file, word, hands] = args else {
-        let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict --lead-alone <lead> <project folder> <seconds> <file> <word> own|delegate");
+        let _ = writeln!(
+            io::stderr(),
+            "usage: cf4-demo-verdict --lead-alone <lead> <project folder> <seconds> <file> <word> own|delegate"
+        );
         return ExitCode::from(2);
     };
     let project = PathBuf::from(project);
@@ -174,7 +183,10 @@ fn lead_alone(env: &Env, args: &[String]) -> ExitCode {
 
 fn leads_sharing(env: &Env, args: &[String]) -> ExitCode {
     let (Some(project), Some(limit)) = (args.first().map(PathBuf::from), args.get(1)) else {
-        let _ = writeln!(io::stderr(), "usage: cf4-demo-verdict --leads-sharing <project folder> <seconds> <lead>:<file>:<word>...");
+        let _ = writeln!(
+            io::stderr(),
+            "usage: cf4-demo-verdict --leads-sharing <project folder> <seconds> <lead>:<file>:<word>..."
+        );
         return ExitCode::from(2);
     };
     let parts: Vec<Vec<&str>> = args[2..].iter().map(|one| one.splitn(3, ':').collect()).collect();
@@ -195,7 +207,8 @@ fn leads_sharing(env: &Env, args: &[String]) -> ExitCode {
         limit.parse().unwrap_or(900),
         || match board_and_log(env, &project) {
             Ok((board, log)) => {
-                let files: Vec<Option<Vec<u8>>> = leads.iter().map(|(_, a)| std::fs::read(project.join(a.file)).ok()).collect();
+                let files: Vec<Option<Vec<u8>>> =
+                    leads.iter().map(|(_, a)| std::fs::read(project.join(a.file)).ok()).collect();
                 cf4::demo::leads_sharing(&leads, &board, &log, &files)
             }
             Err(why) => Verdict::Waiting(format!("the board does not answer: {why}")),

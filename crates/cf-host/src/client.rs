@@ -42,10 +42,12 @@ impl HostClient {
     ) -> Result<(Self, HostResponse), ClientError> {
         let (client, hello) = Self::connect_any(socket_path, client_name).await?;
         match &hello {
-            HostResponse::Hello { protocol_version, .. } if *protocol_version == PROTOCOL_VERSION => Ok((client, hello)),
-            HostResponse::Hello { protocol_version, .. } => {
-                Err(ClientError::Protocol(format!("it speaks protocol {protocol_version}, this one {PROTOCOL_VERSION}")))
+            HostResponse::Hello { protocol_version, .. } if *protocol_version == PROTOCOL_VERSION => {
+                Ok((client, hello))
             }
+            HostResponse::Hello { protocol_version, .. } => Err(ClientError::Protocol(format!(
+                "it speaks protocol {protocol_version}, this one {PROTOCOL_VERSION}"
+            ))),
             HostResponse::Error { message, .. } => Err(ClientError::Protocol(message.clone())),
             other => Err(ClientError::Protocol(format!("it greeted with {other:?}"))),
         }
@@ -60,8 +62,7 @@ impl HostClient {
         let stream = crate::wire::connect(socket_path.as_ref()).await?;
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(128);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>> = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(256);
         let (gone_tx, gone) = tokio::sync::watch::channel(false);
 
@@ -87,10 +88,7 @@ impl HostClient {
                 };
                 match frame {
                     WireFrame::Response { id, res } => {
-                        let tx = pending_reader
-                            .lock()
-                            .ok()
-                            .and_then(|mut map| map.remove(&id));
+                        let tx = pending_reader.lock().ok().and_then(|mut map| map.remove(&id));
                         if let Some(tx) = tx {
                             let _ = tx.send(res);
                         }
@@ -109,18 +107,9 @@ impl HostClient {
             }
         });
 
-        let client = Self {
-            next_id: AtomicU64::new(1),
-            out_tx,
-            pending,
-            events,
-            gone,
-        };
+        let client = Self { next_id: AtomicU64::new(1), out_tx, pending, events, gone };
         let hello = client
-            .request(HostRequest::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                client_name: client_name.into(),
-            })
+            .request(HostRequest::Hello { protocol_version: PROTOCOL_VERSION, client_name: client_name.into() })
             .await?;
         Ok((client, hello))
     }
@@ -145,10 +134,7 @@ impl HostClient {
         if let Ok(mut map) = self.pending.lock() {
             map.insert(id, tx);
         }
-        self.out_tx
-            .send(WireFrame::Request { id, req })
-            .await
-            .map_err(|_| ClientError::Closed)?;
+        self.out_tx.send(WireFrame::Request { id, req }).await.map_err(|_| ClientError::Closed)?;
         rx.await.map_err(|_| ClientError::Closed)
     }
 }
@@ -232,17 +218,11 @@ mod tests {
         // Client A spawns a long-lived interactive shell that emits lines continuously
         // and echoes back anything typed to stdin.
         let (client_a, hello_a) = HostClient::connect(&sock, "client-a").await.unwrap();
-        assert!(matches!(
-            hello_a,
-            HostResponse::Hello { protocol_version: PROTOCOL_VERSION, .. }
-        ));
+        assert!(matches!(hello_a, HostResponse::Hello { protocol_version: PROTOCOL_VERSION, .. }));
         // A client from before the answers changed says the older number, and is told so:
         // it would wait for ever for an answer it cannot read.
         let older = client_a
-            .request(HostRequest::Hello {
-                protocol_version: 1,
-                client_name: "a window from before".into(),
-            })
+            .request(HostRequest::Hello { protocol_version: 1, client_name: "a window from before".into() })
             .await
             .unwrap();
         assert!(
@@ -255,7 +235,8 @@ mod tests {
                 program: "/bin/sh".into(),
                 args: vec![
                     "-c".into(),
-                    "echo LINE_BEFORE_DISCONNECT; sleep 0.25; echo LINE_WHILE_DETACHED; read line; echo ECHOED:$line".into(),
+                    "echo LINE_BEFORE_DISCONNECT; sleep 0.25; echo LINE_WHILE_DETACHED; read line; echo ECHOED:$line"
+                        .into(),
                 ],
                 cwd: tmp.path().to_string_lossy().to_string(),
                 env: vec![],
@@ -280,22 +261,12 @@ mod tests {
         let t0 = Instant::now();
         let (client_b, _) = HostClient::connect(&sock, "client-b").await.unwrap();
         let mut events_b = client_b.subscribe();
-        let attached = client_b
-            .request(HostRequest::PaneAttach {
-                pane_id: pane_id.clone(),
-                since_seq: None,
-            })
-            .await
-            .unwrap();
+        let attached =
+            client_b.request(HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None }).await.unwrap();
         let reattach_elapsed = t0.elapsed();
 
         let (pane, replay_text) = match attached {
-            HostResponse::PaneAttached {
-                pane,
-                replay_base64,
-                truncated,
-                ..
-            } => {
+            HostResponse::PaneAttached { pane, replay_base64, truncated, .. } => {
                 assert!(!truncated);
                 let bytes = STANDARD.decode(replay_base64).unwrap();
                 (pane, String::from_utf8_lossy(&bytes).to_string())
@@ -303,19 +274,13 @@ mod tests {
             other => panic!("expected PaneAttached, got {other:?}"),
         };
 
-        assert!(
-            reattach_elapsed < Duration::from_millis(200),
-            "reattach took {reattach_elapsed:?}, budget is 200ms"
-        );
+        assert!(reattach_elapsed < Duration::from_millis(200), "reattach took {reattach_elapsed:?}, budget is 200ms");
         assert!(pane.alive, "child process must stay alive across client disconnect");
         assert!(
             replay_text.contains("LINE_BEFORE_DISCONNECT"),
             "missing pre-disconnect line in replay: {replay_text:?}"
         );
-        assert!(
-            replay_text.contains("LINE_WHILE_DETACHED"),
-            "missing detached output in replay: {replay_text:?}"
-        );
+        assert!(replay_text.contains("LINE_WHILE_DETACHED"), "missing detached output in replay: {replay_text:?}");
 
         // Send live input from Client B to prove full bidirectional reattachment
         client_b
@@ -343,10 +308,7 @@ mod tests {
                 }
             }
         }
-        assert!(
-            live_out.contains("ECHOED:HELLO_FROM_B"),
-            "expected live echo after reattach, got {live_out:?}"
-        );
+        assert!(live_out.contains("ECHOED:HELLO_FROM_B"), "expected live echo after reattach, got {live_out:?}");
 
         let _ = shutdown.send(true);
         let _ = srv_task.await;
@@ -399,11 +361,7 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
-        match client_a
-            .request(HostRequest::DesktopLeaseStatus)
-            .await
-            .unwrap()
-        {
+        match client_a.request(HostRequest::DesktopLeaseStatus).await.unwrap() {
             HostResponse::DesktopLeaseStatus { snapshot } => {
                 assert_eq!(snapshot.holder.unwrap().task_id, "T-10");
                 assert_eq!(snapshot.queue.len(), 1);
@@ -412,10 +370,7 @@ mod tests {
             other => panic!("expected status, got {other:?}"),
         }
 
-        client_a
-            .request(HostRequest::DesktopLeaseRelease { lease_id: lease_a })
-            .await
-            .unwrap();
+        client_a.request(HostRequest::DesktopLeaseRelease { lease_id: lease_a }).await.unwrap();
 
         match acquire_b.await.unwrap().unwrap() {
             HostResponse::DesktopLeaseGranted { snapshot, .. } => {
@@ -463,19 +418,10 @@ mod tests {
         let refused = tokio::time::timeout(Duration::from_secs(2), second.run())
             .await
             .expect("the second host must refuse to start, not serve");
-        assert!(
-            matches!(refused, Err(ServerError::AlreadyRunning { .. })),
-            "expected AlreadyRunning, got {refused:?}"
-        );
-        assert!(matches!(
-            client.request(HostRequest::Ping).await.unwrap(),
-            HostResponse::Pong
-        ));
+        assert!(matches!(refused, Err(ServerError::AlreadyRunning { .. })), "expected AlreadyRunning, got {refused:?}");
+        assert!(matches!(client.request(HostRequest::Ping).await.unwrap(), HostResponse::Pong));
         let (late_client, _) = HostClient::connect(&sock, "late-client").await.unwrap();
-        assert!(matches!(
-            late_client.request(HostRequest::Ping).await.unwrap(),
-            HostResponse::Pong
-        ));
+        assert!(matches!(late_client.request(HostRequest::Ping).await.unwrap(), HostResponse::Pong));
 
         let _ = first_shutdown.send(true);
         let _ = first_task.await;
@@ -506,10 +452,7 @@ mod tests {
             tokio::spawn(async move { srv.run().await })
         };
         let (client, _) = connect_when_ready(&sock, "client").await;
-        assert!(matches!(
-            client.request(HostRequest::Ping).await.unwrap(),
-            HostResponse::Pong
-        ));
+        assert!(matches!(client.request(HostRequest::Ping).await.unwrap(), HostResponse::Pong));
         let _ = shutdown.send(true);
         assert!(task.await.unwrap().is_ok());
         letting_go.join().unwrap();
@@ -534,8 +477,7 @@ mod tests {
                 program: "/bin/sh".into(),
                 args: vec![
                     "-c".into(),
-                    "stty -echo; for word in ONE TWO THREE; do read line; echo $word; done; sleep 5"
-                        .into(),
+                    "stty -echo; for word in ONE TWO THREE; do read line; echo $word; done; sleep 5".into(),
                 ],
                 cwd: tmp.path().to_string_lossy().to_string(),
                 env: vec![],
@@ -548,18 +490,9 @@ mod tests {
             HostResponse::PaneSpawned { pane_id } => pane_id,
             other => panic!("expected PaneSpawned, got {other:?}"),
         };
-        let attach = || HostRequest::PaneAttach {
-            pane_id: pane_id.clone(),
-            since_seq: None,
-        };
-        let detach = |attach: Option<u64>| HostRequest::PaneDetach {
-            pane_id: pane_id.clone(),
-            attach,
-        };
-        let enter = || HostRequest::PaneInput {
-            pane_id: pane_id.clone(),
-            data_base64: STANDARD.encode(b"\n"),
-        };
+        let attach = || HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
+        let detach = |attach: Option<u64>| HostRequest::PaneDetach { pane_id: pane_id.clone(), attach };
+        let enter = || HostRequest::PaneInput { pane_id: pane_id.clone(), data_base64: STANDARD.encode(b"\n") };
         async fn pieces(events: &mut broadcast::Receiver<HostEvent>, wait_ms: u64) -> usize {
             let mut seen = 0;
             let until = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
@@ -608,10 +541,7 @@ mod tests {
         let _ = pieces(&mut events, 50).await;
         assert_eq!(again.request(detach(Some(old))).await.unwrap(), HostResponse::Ok);
         again.request(enter()).await.unwrap();
-        assert!(
-            pieces(&mut events, 600).await > 0,
-            "ended by the ending of a showing on the connection before"
-        );
+        assert!(pieces(&mut events, 600).await > 0, "ended by the ending of a showing on the connection before");
 
         let _ = shutdown.send(true);
         assert!(srv_task.await.unwrap().is_ok());
@@ -709,8 +639,7 @@ mod tests {
                 program: "/bin/sh".into(),
                 args: vec![
                     "-c".into(),
-                    "stty -echo; for word in ONE TWO THREE; do read line; echo $word; done; sleep 5"
-                        .into(),
+                    "stty -echo; for word in ONE TWO THREE; do read line; echo $word; done; sleep 5".into(),
                 ],
                 cwd: tmp.path().to_string_lossy().to_string(),
                 env: vec![],
@@ -723,14 +652,8 @@ mod tests {
             HostResponse::PaneSpawned { pane_id } => pane_id,
             other => panic!("expected PaneSpawned, got {other:?}"),
         };
-        let attach = || HostRequest::PaneAttach {
-            pane_id: pane_id.clone(),
-            since_seq: None,
-        };
-        let enter = || HostRequest::PaneInput {
-            pane_id: pane_id.clone(),
-            data_base64: STANDARD.encode(b"\n"),
-        };
+        let attach = || HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
+        let enter = || HostRequest::PaneInput { pane_id: pane_id.clone(), data_base64: STANDARD.encode(b"\n") };
         // What the client is sent of the pane's output within a moment: each piece's number.
         async fn pieces(events: &mut broadcast::Receiver<HostEvent>, wait_ms: u64) -> Vec<u64> {
             let mut seen = Vec::new();
@@ -798,8 +721,7 @@ mod tests {
                 program: "/bin/sh".into(),
                 args: vec![
                     "-c".into(),
-                    "sleep 0.5; head -c 16000000 /dev/zero | tr '\\0' x; echo; echo END_OF_FLOOD"
-                        .into(),
+                    "sleep 0.5; head -c 16000000 /dev/zero | tr '\\0' x; echo; echo END_OF_FLOOD".into(),
                 ],
                 cwd: tmp.path().to_string_lossy().to_string(),
                 env: vec![],
@@ -816,13 +738,8 @@ mod tests {
         // A raw client, so the test decides when it reads: it attaches, then stops reading
         // while the pane floods.
         let mut raw = UnixStream::connect(&sock).await.unwrap();
-        let attach = WireFrame::Request {
-            id: 1,
-            req: HostRequest::PaneAttach {
-                pane_id: pane_id.clone(),
-                since_seq: None,
-            },
-        };
+        let attach =
+            WireFrame::Request { id: 1, req: HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None } };
         let mut line = serde_json::to_string(&attach).unwrap();
         line.push('\n');
         raw.write_all(line.as_bytes()).await.unwrap();
@@ -850,12 +767,8 @@ mod tests {
                     continue;
                 };
                 let data = match frame {
-                    WireFrame::Event {
-                        ev: HostEvent::PaneOutput { data_base64, .. },
-                    } => data_base64,
-                    WireFrame::Event {
-                        ev: HostEvent::PaneResync { data_base64, .. },
-                    } => {
+                    WireFrame::Event { ev: HostEvent::PaneOutput { data_base64, .. } } => data_base64,
+                    WireFrame::Event { ev: HostEvent::PaneResync { data_base64, .. } } => {
                         resyncs += 1;
                         data_base64
                     }

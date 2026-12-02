@@ -5,12 +5,13 @@ use std::sync::Arc;
 
 use cf_base::time::Clock;
 use cf_ledger::{
-    Check, EarlierConversation, Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Route, Task,
+    Check, EarlierConversation, Ledger, LedgerError, Member, Message, NewMember, NewMessage, Party, Project, Route,
+    Task,
 };
-use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::MemberSpec;
+use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::{
-    CheckView, MessageKind, MessageView, ProjectView, MemberRole, RouteView, TaskState, TaskView, Tier, Withheld,
+    CheckView, MemberRole, MessageKind, MessageView, ProjectView, RouteView, TaskState, TaskView, Tier, Withheld,
 };
 use thiserror::Error;
 
@@ -144,9 +145,7 @@ fn slug_of(name: &str) -> String {
 fn member_name_is_plain(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        && name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
         && !name.starts_with('-')
         && name != PERSON
         && name != BOARD
@@ -284,10 +283,9 @@ impl Board {
     /// where that task is not open, or the member holds none.
     pub fn held_task(&self, member: &Member) -> Result<Option<Task>, BoardError> {
         match member.scope {
-            Some(id) => Ok(self
-                .ledger
-                .task(id)?
-                .filter(|task| task.assignee == Some(member.id) && in_hand(task.state))),
+            Some(id) => {
+                Ok(self.ledger.task(id)?.filter(|task| task.assignee == Some(member.id) && in_hand(task.state)))
+            }
             None => Ok(self.ledger.open_task_of(member.id)?),
         }
     }
@@ -330,11 +328,7 @@ impl Board {
 
     /// The project a call is about: a member's own; for the person, the one named by its short
     /// name or by a folder that is the project's or lies inside it.
-    pub fn project_for(
-        &self,
-        caller: &Caller,
-        named: Option<&str>,
-    ) -> Result<Project, BoardError> {
+    pub fn project_for(&self, caller: &Caller, named: Option<&str>) -> Result<Project, BoardError> {
         if let Caller::Member(member) = caller {
             return self
                 .ledger
@@ -364,9 +358,7 @@ impl Board {
         // as a folder of the project it is written in, and the write went there.
         // A folder, and nothing else: a file names no project, nor does a link to one,
         // which leads into whatever project the file is in.
-        let leads_to = cf_base::paths::canonical(asked)
-            .ok()
-            .filter(|leads_to| leads_to.is_dir());
+        let leads_to = cf_base::paths::canonical(asked).ok().filter(|leads_to| leads_to.is_dir());
         let Some(leads_to) = leads_to else {
             return Err(BoardError::NotFound(format!(
                 "no folder is at {named}. A project is named by its short name (see them \
@@ -378,24 +370,16 @@ impl Board {
             .into_iter()
             .filter(|project| leads_to.starts_with(&project.dir))
             .max_by_key(|project| project.dir.len())
-            .ok_or_else(|| {
-                BoardError::NotFound(format!(
-                    "no project is at {named}; add one with: cf4 project add"
-                ))
-            })
+            .ok_or_else(|| BoardError::NotFound(format!("no project is at {named}; add one with: cf4 project add")))
     }
 
     fn lead(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {
         match caller {
             Caller::Person => Ok(()),
-            Caller::Member(member)
-                if member.role.coordinates() && member.project_id == project.id =>
-            {
-                Ok(())
+            Caller::Member(member) if member.role.coordinates() && member.project_id == project.id => Ok(()),
+            Caller::Member(_) => {
+                Err(BoardError::NotAllowed(format!("only the Chief, a lead or the person may {doing}")))
             }
-            Caller::Member(_) => Err(BoardError::NotAllowed(format!(
-                "only the Chief, a lead or the person may {doing}"
-            ))),
         }
     }
 
@@ -411,18 +395,14 @@ impl Board {
                 let name = self.party_name(Party::Member(owner))?;
                 refused(format!("{} is {name}'s to {doing}: its result goes to {name}", task_label(task.id)))
             }
-            Party::Person | Party::Board => {
-                refused(format!("{} is the person's to {doing}", task_label(task.id)))
-            }
+            Party::Person | Party::Board => refused(format!("{} is the person's to {doing}", task_label(task.id))),
         }
     }
 
     fn person_only(caller: &Caller, doing: &str) -> Result<(), BoardError> {
         match caller {
             Caller::Person => Ok(()),
-            Caller::Member(_) => Err(BoardError::NotAllowed(format!(
-                "only the person may {doing}"
-            ))),
+            Caller::Member(_) => Err(BoardError::NotAllowed(format!("only the person may {doing}"))),
         }
     }
 
@@ -451,33 +431,18 @@ impl Board {
         self.ledger
             .task(task_id)?
             .filter(|task| task.project_id == project.id)
-            .ok_or_else(|| {
-                BoardError::NotFound(format!("{} is not on this board", task_label(task_id)))
-            })
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", task_label(task_id))))
     }
 
     // Setting a project up
 
     /// Adds a project. `dir` is the project's folder as the host resolved it.
-    pub fn project_add(
-        &self,
-        caller: &Caller,
-        dir: &str,
-        name: Option<&str>,
-    ) -> Result<Project, BoardError> {
+    pub fn project_add(&self, caller: &Caller, dir: &str, name: Option<&str>) -> Result<Project, BoardError> {
         Self::person_only(caller, "add a project")?;
-        if let Some(existing) = self
-            .ledger
-            .projects()?
-            .into_iter()
-            .find(|project| project.dir == dir)
-        {
+        if let Some(existing) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
             return Ok(existing);
         }
-        let folder = Path::new(dir)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let folder = Path::new(dir).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let name = name.map_or(folder, str::to_owned);
         let base = slug_of(&name);
         let mut slug = base.clone();
@@ -520,17 +485,10 @@ impl Board {
         }
         // Somebody leads it: a Chief, or one to three leads, or both.
         if !members.iter().any(|member| member.role.coordinates()) {
-            return refused(
-                "a project needs a Chief or a lead to brief: add one, or more leads (up to three)",
-            );
+            return refused("a project needs a Chief or a lead to brief: add one, or more leads (up to three)");
         }
         self.ledger.atomic(|| {
-            if let Some(there) = self
-                .ledger
-                .projects()?
-                .into_iter()
-                .find(|project| project.dir == dir)
-            {
+            if let Some(there) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
                 return refused(format!(
                     "{dir} is a project already: {}; its staff is changed in its settings",
                     there.name
@@ -549,10 +507,18 @@ impl Board {
                 // A backup, of a member named before it: it holds no slot.
                 if let Some(of) = &member.backup_of {
                     let Some(of) = added.iter().find(|one: &&Member| one.name == *of) else {
-                        return refused(format!("{} is a backup of {of}, named before it: a backup comes after its member", member.name));
+                        return refused(format!(
+                            "{} is a backup of {of}, named before it: a backup comes after its member",
+                            member.name
+                        ));
                     };
                     if member.role != of.role {
-                        return refused(format!("{} is a backup of {}: its role is its member's ({})", member.name, of.name, of.role.word()));
+                        return refused(format!(
+                            "{} is a backup of {}: its role is its member's ({})",
+                            member.name,
+                            of.name,
+                            of.role.word()
+                        ));
                     }
                     let of = of.clone();
                     let backup = self.member_backup(caller, &project, &of.name, Some(&member.name), &runs, pass)?;
@@ -565,7 +531,8 @@ impl Board {
                 if roles[0] != member.role {
                     return refused(format!("{}'s first role is its role ({})", member.name, member.role.word()));
                 }
-                let mut new = self.member_add_roles(caller, &project, &member.name, &roles, member.tier, &runs, pass)?;
+                let mut new =
+                    self.member_add_roles(caller, &project, &member.name, &roles, member.tier, &runs, pass)?;
                 if member.own_hands && member.role.coordinates() {
                     self.ledger.member_set_own_hands(new.id, true)?;
                     new.own_hands = true;
@@ -578,12 +545,7 @@ impl Board {
 
     /// Gives a project another name to be shown by: some text on one line, at most 100
     /// characters. Its short name and its folder stay, so it is found as before.
-    pub fn project_rename(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        name: &str,
-    ) -> Result<Project, BoardError> {
+    pub fn project_rename(&self, caller: &Caller, project: &Project, name: &str) -> Result<Project, BoardError> {
         Self::person_only(caller, "rename a project")?;
         let name = name.trim();
         if name.is_empty() {
@@ -613,19 +575,14 @@ impl Board {
             return refused("a project's description is one line");
         }
         if description.chars().count() > DESCRIPTION_MOST {
-            return refused(format!(
-                "a project's description is at most {DESCRIPTION_MOST} characters"
-            ));
+            return refused(format!("a project's description is at most {DESCRIPTION_MOST} characters"));
         }
-        self.ledger
-            .project_describe(project.id, (!description.is_empty()).then_some(description))?;
+        self.ledger.project_describe(project.id, (!description.is_empty()).then_some(description))?;
         self.project_again(project)
     }
 
     fn project_again(&self, project: &Project) -> Result<Project, BoardError> {
-        self.ledger
-            .project(project.id)?
-            .ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
+        self.ledger.project(project.id)?.ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
     }
 
     /// What a member runs on from its next start. Who it is stays: its name, its role, its
@@ -656,8 +613,7 @@ impl Board {
             .ledger
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-        self.ledger
-            .member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
+        self.ledger.member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
         // On another harness it starts afresh: a conversation of the harness it ran before is
         // not taken up on the one it runs next. Within its harness, its conversations go on
         // with the model and effort it is given now (a flag wins over the conversation's own
@@ -665,9 +621,7 @@ impl Board {
         if member.harness != runs.harness {
             self.ledger.conversations_forget_for_member(member.id)?;
         }
-        self.ledger
-            .member(member.id)?
-            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+        self.ledger.member(member.id)?.ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
     }
 
     /// The Chief or a lead the person asks to switch: by its name. A member that takes tasks
@@ -715,15 +669,19 @@ impl Board {
             )?;
             let to = switching.to;
             let args: &[String] = if to.harness == member.harness { to.args } else { &[] };
-            self.ledger
-                .member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
+            self.ledger.member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
             // A cut turn stays known until the member starts on its new conversation: a later
             // Switch made before then (the project paused) tells it again, in the hand-over that
             // replaces this one.
             if switching.cut {
-                self.ledger.turn_cut(member.id, switching.cut_began_ms.unwrap_or(now), switching.read_in_cut_turn, switching.cut_by.code())?;
+                self.ledger.turn_cut(
+                    member.id,
+                    switching.cut_began_ms.unwrap_or(now),
+                    switching.read_in_cut_turn,
+                    switching.cut_by.code(),
+                )?;
             } else {
                 self.ledger.turn_ended(member.id)?;
             }
@@ -735,7 +693,17 @@ impl Board {
                     self.ledger.mark_unread(read)?;
                     self.ledger.message(read)?.map(|message| {
                         let first: String = message.body.lines().next().unwrap_or_default().chars().take(200).collect();
-                        (message_label(read), self.party_name(message.from).map(|from| if from == PERSON { "the person".to_owned() } else { format!("@{from}") }), first)
+                        (
+                            message_label(read),
+                            self.party_name(message.from).map(|from| {
+                                if from == PERSON {
+                                    "the person".to_owned()
+                                } else {
+                                    format!("@{from}")
+                                }
+                            }),
+                            first,
+                        )
                     })
                 }
                 None => None,
@@ -770,9 +738,7 @@ impl Board {
                 },
                 now,
             )?;
-            self.ledger
-                .member(member.id)?
-                .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))
+            self.ledger.member(member.id)?.ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))
         })
     }
 
@@ -787,9 +753,9 @@ impl Board {
         else {
             return Ok(None);
         };
-        let answered = messages
-            .iter()
-            .any(|message| message.id > last.id && message.from == Party::Member(member.id) && message.to == Party::Person);
+        let answered = messages.iter().any(|message| {
+            message.id > last.id && message.from == Party::Member(member.id) && message.to == Party::Person
+        });
         let first: String = last.body.lines().next().unwrap_or_default().chars().take(300).collect();
         Ok(Some((first, answered)))
     }
@@ -801,15 +767,21 @@ impl Board {
         let messages = self.ledger.messages_of(member.project_id)?;
         let mut open = Vec::new();
         for question in messages.iter().filter(|message| {
-            message.kind == MessageKind::Question && message.to == Party::Member(member.id) && message.withheld.is_none()
+            message.kind == MessageKind::Question
+                && message.to == Party::Member(member.id)
+                && message.withheld.is_none()
         }) {
-            if messages.iter().any(|answer| answer.kind == MessageKind::Answer && answer.reply_to == Some(question.id)) {
+            if messages.iter().any(|answer| answer.kind == MessageKind::Answer && answer.reply_to == Some(question.id))
+            {
                 continue;
             }
             let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
             let who = self.party_name(question.from)?;
             let first: String = question.body.lines().next().unwrap_or_default().chars().take(200).collect();
-            open.push(format!("@{who} asks{on}: \"{first}\" (cf4 answer {} \"<your answer>\")", message_label(question.id)));
+            open.push(format!(
+                "@{who} asks{on}: \"{first}\" (cf4 answer {} \"<your answer>\")",
+                message_label(question.id)
+            ));
         }
         let tasks = self.ledger.tasks(member.project_id)?;
         for task in tasks.iter().filter(|task| task.given_by == Some(member.id)) {
@@ -823,7 +795,11 @@ impl Board {
             let held = messages
                 .iter()
                 .rev()
-                .find(|message| message.task_id == Some(task.id) && message.from == Party::Member(member.id) && message.kind == MessageKind::Task)
+                .find(|message| {
+                    message.task_id == Some(task.id)
+                        && message.from == Party::Member(member.id)
+                        && message.kind == MessageKind::Task
+                })
                 .filter(|message| message.withheld == Some(Withheld::Declined))
                 .map_or("", |_| "; the person declined the task: it was never brought");
             match task.state {
@@ -831,8 +807,17 @@ impl Board {
                     "{label} \"{}\": {with}'s result waits for your decision{held} (cf4 task show {label})",
                     task.title
                 )),
-                TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Backlog | TaskState::Reopened => {
-                    open.push(format!("{label} \"{}\" is with {with}, {}{held} (cf4 task show {label})", task.title, state_word(task.state)));
+                TaskState::Queued
+                | TaskState::Working
+                | TaskState::Waiting
+                | TaskState::Lined
+                | TaskState::Backlog
+                | TaskState::Reopened => {
+                    open.push(format!(
+                        "{label} \"{}\" is with {with}, {}{held} (cf4 task show {label})",
+                        task.title,
+                        state_word(task.state)
+                    ));
                 }
                 TaskState::Finished | TaskState::Checked => {}
             }
@@ -842,7 +827,11 @@ impl Board {
                 && !matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Done)
         }) {
             let label = task_label(task.id);
-            open.push(format!("{label} \"{}\" is yours, {} (cf4 task show {label})", task.title, state_word(task.state)));
+            open.push(format!(
+                "{label} \"{}\" is yours, {} (cf4 task show {label})",
+                task.title,
+                state_word(task.state)
+            ));
         }
         let waiting = self.ledger.unread_for_member(member.id)?.len();
         if waiting > 0 {
@@ -865,14 +854,24 @@ impl Board {
     /// at the new tier must be a slot nobody else holds. A task waiting for a slot it takes goes
     /// to it at once; one waiting for a slot it leaves waits there for a member added to it, or
     /// goes to the nearest held one.
-    pub fn member_tier(&self, caller: &Caller, project: &Project, name: &str, tier: Tier) -> Result<Member, BoardError> {
+    pub fn member_tier(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        tier: Tier,
+    ) -> Result<Member, BoardError> {
         Self::person_only(caller, "change a team member's tier")?;
         let member = self
             .ledger
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
         if !member.role.has_tier() {
-            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's", member.role.name(), MemberRole::taking_words()));
+            return refused(format!(
+                "a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's",
+                member.role.name(),
+                MemberRole::taking_words()
+            ));
         }
         if member.backup_of.is_some() {
             return refused(format!("{name} is a backup: its tier is its member's"));
@@ -963,7 +962,11 @@ impl Board {
             Self::roles_held_together(roles)?;
         }
         if !role.has_tier() && tier.is_some() {
-            return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's", role.name(), MemberRole::taking_words()));
+            return refused(format!(
+                "a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's",
+                role.name(),
+                MemberRole::taking_words()
+            ));
         }
         if role == MemberRole::Designer {
             image_designer_runs(harness, model, effort)?;
@@ -981,12 +984,7 @@ impl Board {
         if role == MemberRole::Chief && self.ledger.chief(project.id)?.is_some() {
             return refused("this project already has a Chief");
         }
-        let leads = self
-            .ledger
-            .members(project.id)?
-            .iter()
-            .filter(|member| member.role == MemberRole::Lead)
-            .count();
+        let leads = self.ledger.members(project.id)?.iter().filter(|member| member.role == MemberRole::Lead).count();
         if role == MemberRole::Lead && leads >= MOST_LEADS {
             return refused(format!("a project has at most three leads; this one has {leads}"));
         }
@@ -1039,10 +1037,18 @@ impl Board {
 
     /// Refuses a slot another member holds, naming whose: each of `roles` at `tier` (the image
     /// designer's at none). `except`: the member itself.
-    fn require_free(&self, project_id: i64, except: Option<i64>, roles: &[MemberRole], tier: Option<Tier>) -> Result<(), BoardError> {
+    fn require_free(
+        &self,
+        project_id: i64,
+        except: Option<i64>,
+        roles: &[MemberRole],
+        tier: Option<Tier>,
+    ) -> Result<(), BoardError> {
         for role in roles.iter().copied().filter(|role| role.takes_tasks()) {
             let at = role.has_tier().then(|| tier.unwrap_or_default());
-            if let Some(there) = self.holders(project_id, role, at)?.into_iter().find(|holder| Some(holder.id) != except) {
+            if let Some(there) =
+                self.holders(project_id, role, at)?.into_iter().find(|holder| Some(holder.id) != except)
+            {
                 return Err(slot_taken(role, at, &there.name));
             }
         }
@@ -1053,7 +1059,14 @@ impl Board {
     /// holds that slot), or takes one of its roles away. Its only role is not taken: the member
     /// is removed instead. A task waiting for the slot it takes goes to it at once; a task it
     /// holds stays in its hand. The person's alone.
-    pub fn member_roles(&self, caller: &Caller, project: &Project, name: &str, role: MemberRole, give: bool) -> Result<Member, BoardError> {
+    pub fn member_roles(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        role: MemberRole,
+        give: bool,
+    ) -> Result<Member, BoardError> {
         Self::person_only(caller, "give a team member a role or take one away")?;
         let member = self
             .ledger
@@ -1079,7 +1092,10 @@ impl Board {
                 return refused(format!("{name} is no {}", role.name()));
             }
             if roles.len() == 1 {
-                return refused(format!("{} is {name}'s only role: remove the team member (cf4 team remove {name})", role.name()));
+                return refused(format!(
+                    "{} is {name}'s only role: remove the team member (cf4 team remove {name})",
+                    role.name()
+                ));
             }
             roles.retain(|held| *held != role);
         }
@@ -1100,7 +1116,15 @@ impl Board {
     /// (its member cannot run it). Its role and tier are its member's. One a member; none for
     /// a backup, the Chief, a lead or the image designer. Named `<member>-backup` when no name
     /// is given. The person's alone.
-    pub fn member_backup(&self, caller: &Caller, project: &Project, of: &str, name: Option<&str>, runs: &Runs<'_>, pass: &str) -> Result<Member, BoardError> {
+    pub fn member_backup(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        of: &str,
+        name: Option<&str>,
+        runs: &Runs<'_>,
+        pass: &str,
+    ) -> Result<Member, BoardError> {
         Self::person_only(caller, "give a team member a backup")?;
         let member = self
             .ledger
@@ -1134,7 +1158,14 @@ impl Board {
     }
 
     /// Adds `name` as `member`'s backup, its name checked as any member's.
-    fn backup_added(&self, project: &Project, member: &Member, name: &str, runs: &Runs<'_>, pass: &str) -> Result<Member, BoardError> {
+    fn backup_added(
+        &self,
+        project: &Project,
+        member: &Member,
+        name: &str,
+        runs: &Runs<'_>,
+        pass: &str,
+    ) -> Result<Member, BoardError> {
         if !member_name_is_plain(name) {
             return refused(format!(
                 "a team member's name is lowercase letters, digits and dashes, and not {PERSON:?} or {BOARD:?}: {name:?}"
@@ -1188,7 +1219,16 @@ impl Board {
                 .tasks(project.id)?
                 .into_iter()
                 .filter(|task| task.assignee == Some(who.id))
-                .filter(|task| matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Done))
+                .filter(|task| {
+                    matches!(
+                        task.state,
+                        TaskState::Queued
+                            | TaskState::Working
+                            | TaskState::Waiting
+                            | TaskState::Lined
+                            | TaskState::Done
+                    )
+                })
                 .map(|task| task.id)
                 .collect())
         };
@@ -1216,13 +1256,7 @@ impl Board {
     /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the
     /// member is told so, once, in a note it reads with its next read; the same again writes
     /// nothing. The person's alone.
-    pub fn member_hands(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        name: &str,
-        on: bool,
-    ) -> Result<Member, BoardError> {
+    pub fn member_hands(&self, caller: &Caller, project: &Project, name: &str, on: bool) -> Result<Member, BoardError> {
         Self::person_only(caller, "turn a team member's own hands on or off")?;
         self.ledger.atomic(|| {
             let mut member = self
@@ -1268,38 +1302,20 @@ impl Board {
     }
 
     /// A plain message from the caller to a member, or to the person.
-    pub fn say(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        to: &str,
-        body: &str,
-    ) -> Result<Message, BoardError> {
+    pub fn say(&self, caller: &Caller, project: &Project, to: &str, body: &str) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.say_as_one(caller, project, to, body))
+        self.ledger.atomic(|| self.say_as_one(caller, project, to, body))
     }
 
-    fn say_as_one(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        to: &str,
-        body: &str,
-    ) -> Result<Message, BoardError> {
+    fn say_as_one(&self, caller: &Caller, project: &Project, to: &str, body: &str) -> Result<Message, BoardError> {
         let to = self.party_named(project, to)?;
         if let Caller::Member(member) = caller {
             let to_chief = match to {
-                Party::Member(id) => self
-                    .ledger
-                    .member(id)?
-                    .is_some_and(|other| other.role == MemberRole::Chief),
+                Party::Member(id) => self.ledger.member(id)?.is_some_and(|other| other.role == MemberRole::Chief),
                 Party::Person | Party::Board => true,
             };
             if member.role.takes_tasks() && !to_chief {
-                return Err(BoardError::NotAllowed(
-                    "a worker writes to the Chief or to the person".to_owned(),
-                ));
+                return Err(BoardError::NotAllowed("a worker writes to the Chief or to the person".to_owned()));
             }
             if to == Party::Member(member.id) {
                 return refused("a team member does not write to itself");
@@ -1344,8 +1360,7 @@ impl Board {
     /// one message it is brought next (see [`Board::next_unread`]), or nothing.
     pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.inbox_as_one(caller, project))
+        self.ledger.atomic(|| self.inbox_as_one(caller, project))
     }
 
     /// What waits for a member in one terminal of its ([`Board::unread_in`]), in the order it is
@@ -1397,7 +1412,12 @@ impl Board {
                 let messages = self.ledger.unread_for_person(project.id)?;
                 // A question to the person waits for them until they answer it: shown with the
                 // rest, and kept unread, so that it is there to answer the next time too.
-                let answered: Vec<i64> = self.ledger.messages_of(project.id)?.iter().filter_map(|m| m.reply_to.filter(|_| m.kind == MessageKind::Answer)).collect();
+                let answered: Vec<i64> = self
+                    .ledger
+                    .messages_of(project.id)?
+                    .iter()
+                    .filter_map(|m| m.reply_to.filter(|_| m.kind == MessageKind::Answer))
+                    .collect();
                 let ids: Vec<i64> = messages
                     .iter()
                     .filter(|message| !(message.kind == MessageKind::Question && !answered.contains(&message.id)))
@@ -1466,8 +1486,7 @@ impl Board {
     /// the one in its hand.
     pub fn ask(&self, caller: &Caller, task: Option<i64>, question: &str) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.ask_as_one(caller, task, question))
+        self.ledger.atomic(|| self.ask_as_one(caller, task, question))
     }
 
     fn ask_as_one(&self, caller: &Caller, task_id: Option<i64>, question: &str) -> Result<Message, BoardError> {
@@ -1531,8 +1550,7 @@ impl Board {
         body: &str,
     ) -> Result<Message, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.answer_as_one(caller, project, message_id, body))
+        self.ledger.atomic(|| self.answer_as_one(caller, project, message_id, body))
     }
 
     fn answer_as_one(
@@ -1546,12 +1564,7 @@ impl Board {
             .ledger
             .message(message_id)?
             .filter(|message| message.project_id == project.id)
-            .ok_or_else(|| {
-                BoardError::NotFound(format!(
-                    "{} is not on this board",
-                    message_label(message_id)
-                ))
-            })?;
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", message_label(message_id))))?;
         if question.kind != MessageKind::Question {
             return refused(format!("{} is not a question", message_label(message_id)));
         }
@@ -1569,10 +1582,7 @@ impl Board {
         // terminal of that task's to read the answer in. Said to whoever answers, at once; the
         // answer is not kept where it would be read at the head of other work.
         if let Party::Member(asker) = question.from {
-            let worker = self
-                .ledger
-                .member(asker)?
-                .filter(|member| member.role.takes_tasks());
+            let worker = self.ledger.member(asker)?.filter(|member| member.role.takes_tasks());
             if let Some(worker) = worker {
                 let has_terminal = match question.task_id {
                     Some(id) => self
@@ -1617,22 +1627,14 @@ impl Board {
 
     // Tasks
 
-    pub fn task_new(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        title: &str,
-        brief: &str,
-    ) -> Result<Task, BoardError> {
+    pub fn task_new(&self, caller: &Caller, project: &Project, title: &str, brief: &str) -> Result<Task, BoardError> {
         self.lead(caller, project, "write a task")?;
         if title.trim().is_empty() {
             return refused("a task needs a title");
         }
         // Who gave it is written down with it: the member that wrote it, or the person.
         self.ledger.atomic(|| {
-            let task = self
-                .ledger
-                .task_add(project.id, title.trim(), brief.trim(), self.now())?;
+            let task = self.ledger.task_add(project.id, title.trim(), brief.trim(), self.now())?;
             if let Caller::Member(member) = caller {
                 self.ledger.task_set_given_by(task.id, Some(member.id))?;
             }
@@ -1792,11 +1794,7 @@ impl Board {
     /// stopped it. A slot several members hold from a store of before the slot rule is the
     /// earliest added's. None for an empty slot, or one whose member is stopped: the task waits.
     fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
-        Ok(self
-            .holders(project_id, route.role, Some(route.tier))?
-            .into_iter()
-            .next()
-            .filter(|member| !member.stopped))
+        Ok(self.holders(project_id, route.role, Some(route.tier))?.into_iter().next().filter(|member| !member.stopped))
     }
 
     /// Every task waiting for a slot, placed again, in the order they went in: one whose slot
@@ -1875,17 +1873,15 @@ impl Board {
             None => false,
         };
         if let Some(giver) = task.given_by.filter(|_| !held_by_a_lead) {
-            let still_coordinates = self.ledger.member(giver)?.is_some_and(|member| {
-                member.project_id == task.project_id && member.role.coordinates()
-            });
+            let still_coordinates = self
+                .ledger
+                .member(giver)?
+                .is_some_and(|member| member.project_id == task.project_id && member.role.coordinates());
             if still_coordinates {
                 return Ok(Party::Member(giver));
             }
         }
-        Ok(self
-            .ledger
-            .chief(task.project_id)?
-            .map_or(Party::Person, |chief| Party::Member(chief.id)))
+        Ok(self.ledger.chief(task.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)))
     }
 
     /// Whether a message's writer is whoever leads a member: the person, or the one the member
@@ -1911,10 +1907,7 @@ impl Board {
         };
         match task {
             Some(task) => self.owner_of(task),
-            None => Ok(self
-                .ledger
-                .chief(member.project_id)?
-                .map_or(Party::Person, |chief| Party::Member(chief.id))),
+            None => Ok(self.ledger.chief(member.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id))),
         }
     }
 
@@ -1933,12 +1926,7 @@ impl Board {
             TaskState::Backlog => {}
             // One waiting in line is given again, to another worker, by whoever gave it.
             TaskState::Lined => self.owns(caller, &task, "give out")?,
-            _ => {
-                return refused(format!(
-                    "{} is already given out",
-                    task_label(task.id)
-                ))
-            }
+            _ => return refused(format!("{} is already given out", task_label(task.id))),
         }
         let member = self
             .ledger
@@ -1955,7 +1943,11 @@ impl Board {
             // A feature is given to a lead by the person or the Chief; a lead gives its
             // tasks to workers.
             MemberRole::Lead if !matches!(caller, Caller::Member(giver) if giver.role == MemberRole::Lead) => {}
-            MemberRole::Lead => return refused("a lead gives its tasks to workers; a feature is given to a lead by the person or the Chief"),
+            MemberRole::Lead => {
+                return refused(
+                    "a lead gives its tasks to workers; a feature is given to a lead by the person or the Chief",
+                )
+            }
             MemberRole::Chief => return refused("a task is given to a worker or to a lead; the Chief gives tasks out"),
             // A worker, a reviewer, an advisor or a tester.
             _ => {}
@@ -2052,30 +2044,19 @@ impl Board {
     }
 
     fn reread(&self, task_id: i64) -> Result<Task, BoardError> {
-        self.ledger.task(task_id)?.ok_or_else(|| {
-            BoardError::NotFound(format!("{} is not on this board", task_label(task_id)))
-        })
+        self.ledger
+            .task(task_id)?
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", task_label(task_id))))
     }
 
     /// A member reports its task's result. The result goes to the Chief, or to the person when
     /// the project has no Chief.
-    pub fn task_finish(
-        &self,
-        caller: &Caller,
-        task_id: Option<i64>,
-        result: &str,
-    ) -> Result<Task, BoardError> {
+    pub fn task_finish(&self, caller: &Caller, task_id: Option<i64>, result: &str) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.task_finish_as_one(caller, task_id, result))
+        self.ledger.atomic(|| self.task_finish_as_one(caller, task_id, result))
     }
 
-    fn task_finish_as_one(
-        &self,
-        caller: &Caller,
-        task_id: Option<i64>,
-        result: &str,
-    ) -> Result<Task, BoardError> {
+    fn task_finish_as_one(&self, caller: &Caller, task_id: Option<i64>, result: &str) -> Result<Task, BoardError> {
         let Caller::Member(member) = caller else {
             return refused("a task is finished by the team member that holds it");
         };
@@ -2101,12 +2082,7 @@ impl Board {
         match task.state {
             TaskState::Queued | TaskState::Working | TaskState::Waiting => {}
             TaskState::Reopened if a_lead => {}
-            TaskState::Done => {
-                return refused(format!(
-                    "{} is already reported as done",
-                    task_label(task.id)
-                ))
-            }
+            TaskState::Done => return refused(format!("{} is already reported as done", task_label(task.id))),
             TaskState::Finished | TaskState::Checked if a_lead => {
                 return refused(format!(
                     "{} is finished already: its result went on when you finished it. It comes back \
@@ -2115,10 +2091,7 @@ impl Board {
                 ))
             }
             TaskState::Lined => {
-                return refused(format!(
-                    "{} waits in line for you, and is not given to you yet",
-                    task_label(task.id)
-                ))
+                return refused(format!("{} waits in line for you, and is not given to you yet", task_label(task.id)))
             }
             TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Reopened => {
                 return refused(format!("{} is not being worked on", task_label(task.id)))
@@ -2176,12 +2149,7 @@ impl Board {
         open.sort_by_key(|task| task.id);
         let names: Vec<String> = open.iter().map(|task| task_label(task.id)).collect();
         let commands: Vec<String> = names.iter().map(|name| command(name)).collect();
-        refused(format!(
-            "{} holds {} open; {name_it}: {}",
-            member.name,
-            text::and_list(&names),
-            commands.join(", or ")
-        ))
+        refused(format!("{} holds {} open; {name_it}: {}", member.name, text::and_list(&names), commands.join(", or ")))
     }
 
     /// Whether a task is a lead's feature: the task a lead holds.
@@ -2196,16 +2164,9 @@ impl Board {
     /// finished feature: the feature is checked, and the person is told in the Chief's
     /// words. A check by whoever made the change is not independent: the lead's own feature
     /// is not its to check.
-    pub fn task_check(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        task_id: i64,
-        what: &str,
-    ) -> Result<Task, BoardError> {
+    pub fn task_check(&self, caller: &Caller, project: &Project, task_id: i64, what: &str) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.task_check_as_one(caller, project, task_id, what))
+        self.ledger.atomic(|| self.task_check_as_one(caller, project, task_id, what))
     }
 
     fn task_check_as_one(
@@ -2276,16 +2237,10 @@ impl Board {
             });
         }
         if task.state == TaskState::Finished {
-            return refused(format!(
-                "{} is finished: it was accepted before",
-                task_label(task.id)
-            ));
+            return refused(format!("{} is finished: it was accepted before", task_label(task.id)));
         }
         if task.state != TaskState::Done {
-            return refused(format!(
-                "{} is not reported as done; only a done task is accepted",
-                task_label(task.id)
-            ));
+            return refused(format!("{} is not reported as done; only a done task is accepted", task_label(task.id)));
         }
         Ok(task)
     }
@@ -2297,8 +2252,7 @@ impl Board {
     }
 
     fn accepted_as_one(&self, task_id: i64) -> Result<Task, BoardError> {
-        self.ledger
-            .task_set_state(task_id, TaskState::Finished, self.now())?;
+        self.ledger.task_set_state(task_id, TaskState::Finished, self.now())?;
         // And the task's conversation is over: nobody comes back to it.
         self.ledger.conversations_forget_for_task(task_id)?;
         let task = self.reread(task_id)?;
@@ -2310,25 +2264,12 @@ impl Board {
     }
 
     /// Sends a done task back to its member with what to change.
-    pub fn rework(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        task_id: i64,
-        note: &str,
-    ) -> Result<Task, BoardError> {
+    pub fn rework(&self, caller: &Caller, project: &Project, task_id: i64, note: &str) -> Result<Task, BoardError> {
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.rework_as_one(caller, project, task_id, note))
+        self.ledger.atomic(|| self.rework_as_one(caller, project, task_id, note))
     }
 
-    fn rework_as_one(
-        &self,
-        caller: &Caller,
-        project: &Project,
-        task_id: i64,
-        note: &str,
-    ) -> Result<Task, BoardError> {
+    fn rework_as_one(&self, caller: &Caller, project: &Project, task_id: i64, note: &str) -> Result<Task, BoardError> {
         self.lead(caller, project, "send a task back")?;
         let task = self.task_in(project, task_id)?;
         self.owns(caller, &task, "send back")?;
@@ -2394,11 +2335,7 @@ impl Board {
     /// Nothing when the member holds no task, and nothing when the task itself is among what
     /// it reads now: reading it is being told it. A note that sends a task back is not the
     /// task.
-    pub fn standing_task(
-        &self,
-        member: &Member,
-        read_now: &[Message],
-    ) -> Result<Option<String>, BoardError> {
+    pub fn standing_task(&self, member: &Member, read_now: &[Message]) -> Result<Option<String>, BoardError> {
         let Some(task) = self.held_task(member)? else {
             return Ok(None);
         };
@@ -2410,25 +2347,15 @@ impl Board {
         if reads_now(given) {
             return Ok(None);
         }
-        let earlier: Vec<&str> = sent_back
-            .iter()
-            .filter(|note| !reads_now(note))
-            .map(|note| note.body.as_str())
-            .collect();
+        let earlier: Vec<&str> =
+            sent_back.iter().filter(|note| !reads_now(note)).map(|note| note.body.as_str()).collect();
         let reported = (task.state == TaskState::Done).then(|| task.result.as_deref().unwrap_or(""));
-        Ok(Some(text::standing_task(
-            &task_label(task.id),
-            &task.title,
-            &task.brief,
-            &earlier,
-            reported,
-        )))
+        Ok(Some(text::standing_task(&task_label(task.id), &task.title, &task.brief, &earlier, reported)))
     }
 
     /// The task a member holds, whatever its state: its terminal's ([`Board::held_task`]).
     pub fn task_of(&self, member: &Member) -> Result<Task, BoardError> {
-        self.held_task(member)?
-            .ok_or_else(|| BoardError::NotFound(format!("{} holds no task", member.name)))
+        self.held_task(member)?.ok_or_else(|| BoardError::NotFound(format!("{} holds no task", member.name)))
     }
 
     /// Whoever decides on a worker's task (the Chief; the person where there is none) is
@@ -2534,12 +2461,9 @@ impl Board {
             return Ok(false);
         };
         Ok(member.role.takes_tasks()
-            && self.held_task(&member)?.is_some_and(|task| {
-                matches!(
-                    task.state,
-                    TaskState::Queued | TaskState::Working | TaskState::Waiting
-                )
-            }))
+            && self
+                .held_task(&member)?
+                .is_some_and(|task| matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting)))
     }
 
     /// What was written to a member that holds no work under way (in the terminal of `task`)
@@ -2548,7 +2472,13 @@ impl Board {
     /// none) of a worker. One note each time it is called: whoever calls keeps it to once for
     /// each message that did not arrive. Nothing for a member with work under way there,
     /// which is told of by its task.
-    pub fn tell_of_member(&self, member_id: i64, task: Option<i64>, why: &str, gave_up: GaveUp) -> Result<bool, BoardError> {
+    pub fn tell_of_member(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        why: &str,
+        gave_up: GaveUp,
+    ) -> Result<bool, BoardError> {
         self.ledger.atomic(|| {
             let Some(member) = self.in_terminal(member_id, task)? else {
                 return Ok(false);
@@ -2613,10 +2543,7 @@ impl Board {
 
     fn tell_of_task(&self, member: &Member, task: &Task, trouble: &Trouble<'_>) -> Result<bool, BoardError> {
         // Work under way: a task reported done waits for whoever decides, not for its worker.
-        let under_way = matches!(
-            task.state,
-            TaskState::Queued | TaskState::Working | TaskState::Waiting
-        );
+        let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
         if !under_way || task.told {
             return Ok(false);
         }
@@ -2633,19 +2560,22 @@ impl Board {
                 from: Party::Board,
                 task_id: Some(task.id),
                 kind: MessageKind::Note,
-                body: &text::trouble_body(&text::TroubleWith {
-                    task: &task_label(task.id),
-                    worker: &member.name,
-                    // Given and not yet read by its worker: the task itself did not arrive;
-                    // one that has a result was reported done and sent back.
-                    unread: match (task.state, &task.result) {
-                        (TaskState::Queued, None) => text::Unread::Given,
-                        (TaskState::Queued, Some(_)) => text::Unread::SentBack,
-                        _ => text::Unread::Later,
+                body: &text::trouble_body(
+                    &text::TroubleWith {
+                        task: &task_label(task.id),
+                        worker: &member.name,
+                        // Given and not yet read by its worker: the task itself did not arrive;
+                        // one that has a result was reported done and sent back.
+                        unread: match (task.state, &task.result) {
+                            (TaskState::Queued, None) => text::Unread::Given,
+                            (TaskState::Queued, Some(_)) => text::Unread::SentBack,
+                            _ => text::Unread::Later,
+                        },
+                        for_the_person: to == Party::Person,
+                        reported_before: task.result.is_some(),
                     },
-                    for_the_person: to == Party::Person,
-                    reported_before: task.result.is_some(),
-                }, trouble),
+                    trouble,
+                ),
                 reply_to: None,
             },
             self.now(),
@@ -2683,15 +2613,25 @@ impl Board {
     /// As [`Board::turn_ended_saying`], for a harness that hands over the first line of
     /// what the agent said and no more (its own report of the turn's end carries one line).
     /// Both turns of a round end in the same terminal, so what holds for one holds for both.
-    pub fn turn_ended_saying_its_first_line(&self, member_id: i64, task: Option<i64>, line: Option<&str>) -> Result<bool, BoardError> {
+    pub fn turn_ended_saying_its_first_line(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        line: Option<&str>,
+    ) -> Result<bool, BoardError> {
         self.turn_ended_with(member_id, task, line, true)
     }
 
-    fn turn_ended_with(&self, member_id: i64, task: Option<i64>, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
+    fn turn_ended_with(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        said: Option<&str>,
+        first_line: bool,
+    ) -> Result<bool, BoardError> {
         let said = said.and_then(text::said_clean);
         // One change: kept whole, or not at all.
-        self.ledger
-            .atomic(|| self.turn_ended_as_one(member_id, task, said.as_deref(), first_line))
+        self.ledger.atomic(|| self.turn_ended_as_one(member_id, task, said.as_deref(), first_line))
     }
 
     /// Whether the end of a turn in this terminal of a member's would have the board write
@@ -2710,9 +2650,7 @@ impl Board {
         let Some(task) = self.held_task(&member)? else {
             return Ok(false);
         };
-        Ok(task.state == TaskState::Working
-            && !(task.nudged && task.told)
-            && self.unread_in(&member)?.is_empty())
+        Ok(task.state == TaskState::Working && !(task.nudged && task.told) && self.unread_in(&member)?.is_empty())
     }
 
     /// The person is starting a worker's terminal: the one of `task` (none: its oldest). That
@@ -2758,7 +2696,11 @@ impl Board {
     /// The task of a worker's terminal (`task`; none: its oldest) when it is under way and
     /// nothing waits to be read there: a worker in that state with no terminal for it is
     /// waiting for the person to start it.
-    pub fn under_way_with_nothing_to_read(&self, member: &Member, task: Option<i64>) -> Result<Option<Task>, BoardError> {
+    pub fn under_way_with_nothing_to_read(
+        &self,
+        member: &Member,
+        task: Option<i64>,
+    ) -> Result<Option<Task>, BoardError> {
         if !member.role.takes_tasks() {
             return Ok(None);
         }
@@ -2774,8 +2716,7 @@ impl Board {
     /// still open, each open feature it
     /// was not asked of yet (in this round of it).
     fn to_ask_whether_finished(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {
-        if !self.ledger.unread_for_member(lead.id)?.is_empty()
-            || !self.ledger.open_tasks_given_by(lead.id)?.is_empty()
+        if !self.ledger.unread_for_member(lead.id)?.is_empty() || !self.ledger.open_tasks_given_by(lead.id)?.is_empty()
         {
             return Ok(Vec::new());
         }
@@ -2788,10 +2729,7 @@ impl Board {
         // A question pending about any feature still open: nothing is asked. One about a
         // feature finished since, or about none, holds nothing back.
         let pending = self.ledger.unanswered_questions_from(lead.id)?;
-        if pending
-            .iter()
-            .any(|question| question.task_id.is_some_and(|id| open.iter().any(|task| task.id == id)))
-        {
+        if pending.iter().any(|question| question.task_id.is_some_and(|id| open.iter().any(|task| task.id == id))) {
             return Ok(Vec::new());
         }
         open.retain(|task| !task.nudged);
@@ -2829,7 +2767,13 @@ impl Board {
         Ok(true)
     }
 
-    fn turn_ended_as_one(&self, member_id: i64, task: Option<i64>, said: Option<&str>, first_line: bool) -> Result<bool, BoardError> {
+    fn turn_ended_as_one(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        said: Option<&str>,
+        first_line: bool,
+    ) -> Result<bool, BoardError> {
         let Some(member) = self.in_terminal(member_id, task)? else {
             return Ok(false);
         };
@@ -2863,11 +2807,7 @@ impl Board {
         if task.nudged {
             // Reminded already, and silent again: whoever decides on the task is told,
             // with what the worker said when it did the work and what it said now.
-            let trouble = Trouble::Silent {
-                said_then: said_then.as_deref(),
-                said_after: said,
-                first_line,
-            };
+            let trouble = Trouble::Silent { said_then: said_then.as_deref(), said_after: said, first_line };
             return self.tell_of_task(&member, &task, &trouble);
         }
         self.ledger.task_set_nudged(task.id, true)?;
@@ -2892,10 +2832,7 @@ impl Board {
         Ok(match party {
             Party::Person => PERSON.to_owned(),
             Party::Board => BOARD.to_owned(),
-            Party::Member(id) => self
-                .ledger
-                .member(id)?
-                .map_or_else(|| format!("member-{id}"), |member| member.name),
+            Party::Member(id) => self.ledger.member(id)?.map_or_else(|| format!("member-{id}"), |member| member.name),
         })
     }
 
@@ -2929,10 +2866,7 @@ impl Board {
             result: task.result.clone(),
             changed_at_ms: task.changed_at_ms,
             checked: match &task.check {
-                Some(Check { what, by }) => Some(CheckView {
-                    by: self.party_name(*by)?,
-                    what: what.clone(),
-                }),
+                Some(Check { what, by }) => Some(CheckView { by: self.party_name(*by)?, what: what.clone() }),
                 None => None,
             },
             routed: task.route.map(|route| RouteView { role: route.role, tier: route.tier, asked: route.asked }),
@@ -2950,9 +2884,7 @@ impl Board {
     /// Nothing is marked read. The person's alone: an agent reads its own inbox.
     pub fn for_you(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         if caller != &Caller::Person {
-            return Err(BoardError::NotAllowed(
-                "what was written to the person is the person's to read".to_owned(),
-            ));
+            return Err(BoardError::NotAllowed("what was written to the person is the person's to read".to_owned()));
         }
         Ok(self.ledger.messages_for_person(project.id)?)
     }
@@ -2998,7 +2930,8 @@ mod tests {
         // The person reads both: the note is read, the question still waits for them.
         let read = demo.board.inbox(&you, &demo.project).unwrap();
         assert_eq!(read.len(), 2);
-        let unread: Vec<i64> = demo.board.ledger().unread_for_person(demo.project.id).unwrap().iter().map(|m| m.id).collect();
+        let unread: Vec<i64> =
+            demo.board.ledger().unread_for_person(demo.project.id).unwrap().iter().map(|m| m.id).collect();
         assert_eq!(unread, [asked.id]);
         // And again: it is shown again, to be answered.
         assert_eq!(demo.board.inbox(&you, &demo.project).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [asked.id]);
@@ -3018,35 +2951,18 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/demo", None).unwrap();
-        board
-            .member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "pass-chief")
-            .unwrap();
-        board
-            .member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1")
-            .unwrap();
+        board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "pass-chief").unwrap();
+        board.member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
         let chief = board.caller(Some("pass-chief")).unwrap();
         let worker = board.caller(Some("pass-w1")).unwrap();
-        Demo {
-            board,
-            project,
-            chief,
-            worker,
-        }
+        Demo { board, project, chief, worker }
     }
 
     /// A task the Chief wrote and gave to the worker.
     fn given(demo: &Demo) -> Task {
-        let task = demo
-            .board
-            .task_new(&demo.chief, &demo.project, "Say hi", "Write hi into hello.txt.")
-            .unwrap();
-        let (task, member) = demo
-            .board
-            .may_assign(&demo.chief, &demo.project, task.id, "w1")
-            .unwrap();
-        demo.board
-            .assigned(&demo.chief, &task, &member)
-            .unwrap()
+        let task = demo.board.task_new(&demo.chief, &demo.project, "Say hi", "Write hi into hello.txt.").unwrap();
+        let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, task.id, "w1").unwrap();
+        demo.board.assigned(&demo.chief, &task, &member).unwrap()
     }
 
     /// A project with a lead and two workers, and a Chief when `with_chief`.
@@ -3064,7 +2980,11 @@ mod tests {
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/demo", None).unwrap();
         // Two workers, each in a slot of its own: a role and tier holds one member.
-        let mut staff = vec![("lead1", MemberRole::Lead, None), ("w1", MemberRole::Worker, Some(Tier::Standard)), ("w2", MemberRole::Worker, Some(Tier::Complex))];
+        let mut staff = vec![
+            ("lead1", MemberRole::Lead, None),
+            ("w1", MemberRole::Worker, Some(Tier::Standard)),
+            ("w2", MemberRole::Worker, Some(Tier::Complex)),
+        ];
         if with_chief {
             staff.insert(0, ("chief", MemberRole::Chief, None));
         }
@@ -3095,7 +3015,13 @@ mod tests {
             let feature = self.board.feature_open(&self.lead, &self.project, title, "As briefed.").unwrap();
             let task = self
                 .board
-                .task_new_given(&self.lead, &self.project, &format!("{title}: the file"), "Write it.", &member_of(worker).name)
+                .task_new_given(
+                    &self.lead,
+                    &self.project,
+                    &format!("{title}: the file"),
+                    "Write it.",
+                    &member_of(worker).name,
+                )
                 .unwrap();
             assert_eq!(self.board.inbox(worker, &self.project).unwrap().len(), 1);
             self.board.task_finish(worker, None, "written").unwrap();
@@ -3117,7 +3043,11 @@ mod tests {
                 .messages_of(self.project.id)
                 .unwrap()
                 .iter()
-                .filter(|m| m.to == Party::Member(member_of(to).id) && m.kind == MessageKind::Result && m.task_id == Some(task.id))
+                .filter(|m| {
+                    m.to == Party::Member(member_of(to).id)
+                        && m.kind == MessageKind::Result
+                        && m.task_id == Some(task.id)
+                })
                 .count()
         }
     }
@@ -3146,7 +3076,8 @@ mod tests {
         assert!(matches!(l.board.member_hands(&you, &l.project, "w1", true), Err(BoardError::Refused(_))));
         assert!(matches!(l.board.member_hands(l.chief(), &l.project, "lead1", true), Err(BoardError::NotAllowed(_))));
         // What it is told at launch says which, and only that.
-        let (with, without) = (text::role_brief(MemberRole::Lead, true, &[]), text::role_brief(MemberRole::Lead, false, &[]));
+        let (with, without) =
+            (text::role_brief(MemberRole::Lead, true, &[]), text::role_brief(MemberRole::Lead, false, &[]));
         assert!(with.contains("own hands is on") && !with.contains("own hands is off"), "{with}");
         assert!(without.contains("own hands is off") && !without.contains("own hands is on"), "{without}");
         assert!(!text::role_brief(MemberRole::Worker, false, &[]).contains("own hands"));
@@ -3159,16 +3090,35 @@ mod tests {
             let brief = text::role_brief(role, false, &held);
             assert!(brief.contains("--role <worker|researcher|integrator>."), "{brief}");
             assert!(brief.contains("The roles your team holds, and when to ask for each:"), "{brief}");
-            assert!(brief.contains("  - researcher: a question of fact you need answered before you plan or decide"), "{brief}");
-            assert!(brief.contains("  - integrator: accepted work brought together in the project's folder"), "{brief}");
-            assert!(!brief.contains("- architect:") && !brief.contains("- reviewer:") && !brief.contains("{role"), "{brief}");
+            assert!(
+                brief.contains("  - researcher: a question of fact you need answered before you plan or decide"),
+                "{brief}"
+            );
+            assert!(
+                brief.contains("  - integrator: accepted work brought together in the project's folder"),
+                "{brief}"
+            );
+            assert!(
+                !brief.contains("- architect:") && !brief.contains("- reviewer:") && !brief.contains("{role"),
+                "{brief}"
+            );
         }
         let alone = text::role_brief(MemberRole::Chief, true, &[MemberRole::Chief]);
-        assert!(alone.contains("--role <worker>.") && alone.contains("Your team has no member that takes tasks yet"), "{alone}");
+        assert!(
+            alone.contains("--role <worker>.") && alone.contains("Your team has no member that takes tasks yet"),
+            "{alone}"
+        );
         // Each role that takes tasks has its own text, and none of them names git.
         for role in MemberRole::TAKING {
             let brief = text::role_brief(role, false, &[]);
-            assert!(brief.starts_with(&format!("You are a{} {} on a ConsensFlow board.", if role.name().starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" }, role.name())), "{brief}");
+            assert!(
+                brief.starts_with(&format!(
+                    "You are a{} {} on a ConsensFlow board.",
+                    if role.name().starts_with(['a', 'e', 'i', 'o', 'u']) { "n" } else { "" },
+                    role.name()
+                )),
+                "{brief}"
+            );
             assert!(!brief.to_lowercase().contains("git") && !brief.contains("branch"), "{role:?}: {brief}");
         }
     }
@@ -3178,7 +3128,13 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/three", None).unwrap();
-        for (name, role, tier) in [("lead1", MemberRole::Lead, None), ("lead2", MemberRole::Lead, None), ("lead3", MemberRole::Lead, None), ("w1", MemberRole::Worker, None), ("w2", MemberRole::Worker, Some(Tier::Complex))] {
+        for (name, role, tier) in [
+            ("lead1", MemberRole::Lead, None),
+            ("lead2", MemberRole::Lead, None),
+            ("lead3", MemberRole::Lead, None),
+            ("w1", MemberRole::Worker, None),
+            ("w2", MemberRole::Worker, Some(Tier::Complex)),
+        ] {
             board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
         let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
@@ -3204,8 +3160,14 @@ mod tests {
         let done2 = board.task_finish(&w2, None, "wrote two").unwrap();
         assert!(board.may_accept(&l1, &project, done2.id).is_err());
         assert!(board.may_accept(&l3, &project, done2.id).is_err());
-        assert_eq!(board.ledger().unread_for_member(id(&l2)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Result, Some(t2.id))]);
-        assert_eq!(board.ledger().unread_for_member(id(&l1)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(), [(MessageKind::Question, Some(t1.id))]);
+        assert_eq!(
+            board.ledger().unread_for_member(id(&l2)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(),
+            [(MessageKind::Result, Some(t2.id))]
+        );
+        assert_eq!(
+            board.ledger().unread_for_member(id(&l1)).unwrap().iter().map(|m| (m.kind, m.task_id)).collect::<Vec<_>>(),
+            [(MessageKind::Question, Some(t1.id))]
+        );
         assert!(board.ledger().unread_for_member(id(&l3)).unwrap().is_empty());
 
         // Each finishes its own; w2 does lead3's in its terminal for it.
@@ -3239,7 +3201,12 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/line", None).unwrap();
-        for (name, role, tier) in [("lead1", MemberRole::Lead, None), ("lead2", MemberRole::Lead, None), ("w1", MemberRole::Worker, None), ("w2", MemberRole::Worker, Some(Tier::Complex))] {
+        for (name, role, tier) in [
+            ("lead1", MemberRole::Lead, None),
+            ("lead2", MemberRole::Lead, None),
+            ("w1", MemberRole::Worker, None),
+            ("w2", MemberRole::Worker, Some(Tier::Complex)),
+        ] {
             board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
         let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
@@ -3256,7 +3223,8 @@ mod tests {
         let held: Vec<i64> = board.ledger().open_tasks_of(w1_id).unwrap().iter().map(|t| t.id).collect();
         assert_eq!(held, [first.id, second.id, third.id]);
         // The same task from the same lead again (a call made twice) makes nothing new.
-        let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1") else {
+        let Err(BoardError::Refused(why)) = board.task_new_given(&l2, &project, "three.txt", "Write three.", "w1")
+        else {
             panic!("the same task twice")
         };
         assert!(why.contains("T-5 is this task, from you") && why.contains("w1 has not read it yet"), "{why}");
@@ -3274,7 +3242,10 @@ mod tests {
         board.inbox(&w1, &project).unwrap();
         board.task_finish(&w1, None, "wrote one").unwrap();
         board.accepted(board.may_accept(&l1, &project, first.id).unwrap().id).unwrap();
-        assert_eq!((board.reread(second.id).unwrap().state, board.reread(third.id).unwrap().state), (TaskState::Queued, TaskState::Queued));
+        assert_eq!(
+            (board.reread(second.id).unwrap().state, board.reread(third.id).unwrap().state),
+            (TaskState::Queued, TaskState::Queued)
+        );
         // A task given out is not moved to another worker by anyone.
         assert!(board.may_assign(&l2, &project, third.id, "w2").is_err());
         // A feature given to a lead that holds one is still refused: a lead holds one at a time.
@@ -3325,7 +3296,14 @@ mod tests {
 
     /// A member seated in a slot another holds, as a store of layout 28 may have it: the board
     /// refuses that now, so it goes into the ledger straight.
-    fn seat_beside(board: &Board, project: &Project, name: &str, role: MemberRole, tier: Tier, harness: &str) -> Member {
+    fn seat_beside(
+        board: &Board,
+        project: &Project,
+        name: &str,
+        role: MemberRole,
+        tier: Tier,
+        harness: &str,
+    ) -> Member {
         let pass = format!("p-{name}");
         let new = NewMember {
             project_id: project.id,
@@ -3355,7 +3333,8 @@ mod tests {
         assert_eq!(holder(&board, &task).as_deref(), Some("w-complex"));
         assert_eq!(task.state, TaskState::Queued);
         assert_eq!(task.route, Some(Route { role: MemberRole::Worker, tier: Tier::Complex, asked: None }));
-        let review = board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Complex).unwrap();
+        let review =
+            board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Complex).unwrap();
         assert_eq!(holder(&board, &review).as_deref(), Some("r-complex"));
         // Its brief is in that member's inbox, from the lead.
         let read = board.inbox(&board.caller(Some("p-r-complex")).unwrap(), &project).unwrap();
@@ -3364,7 +3343,10 @@ mod tests {
 
     #[test]
     fn a_task_given_by_role_and_tier_goes_to_the_member_of_its_slot_whatever_it_holds() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w-light", MemberRole::Worker, Tier::Light, "pi")]);
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+        ]);
         // Every standard worker's task goes to w1, at once, beside what it holds; a light worker
         // holding none does not take one.
         let tasks: Vec<Task> = ["One", "Two", "Three"]
@@ -3376,13 +3358,21 @@ mod tests {
         }
         // Each is read in a terminal of its own.
         let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
-        let in_terminal = |task: &Task| board.ledger().message(board.next_unread(w1.id, Some(task.id)).unwrap().unwrap()).unwrap().unwrap().task_id;
-        assert_eq!(tasks.iter().map(in_terminal).collect::<Vec<_>>(), tasks.iter().map(|t| Some(t.id)).collect::<Vec<_>>());
+        let in_terminal = |task: &Task| {
+            board.ledger().message(board.next_unread(w1.id, Some(task.id)).unwrap().unwrap()).unwrap().unwrap().task_id
+        };
+        assert_eq!(
+            tasks.iter().map(in_terminal).collect::<Vec<_>>(),
+            tasks.iter().map(|t| Some(t.id)).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn with_the_slots_member_stopped_the_task_waits_in_its_line_for_it_to_be_started() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w-light", MemberRole::Worker, Tier::Light, "pi")]);
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
+        ]);
         let first = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(holder(&board, &first).as_deref(), Some("w1"));
         // The person stopped w1: the next waits in the standard workers' line, nobody's yet; a
@@ -3391,7 +3381,10 @@ mod tests {
         board.ledger().member_set_stopped(w1.id, true).unwrap();
         let second = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
         let third = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Worker, Tier::Standard).unwrap();
-        assert_eq!((second.state, second.assignee, third.state, third.assignee), (TaskState::Lined, None, TaskState::Lined, None));
+        assert_eq!(
+            (second.state, second.assignee, third.state, third.assignee),
+            (TaskState::Lined, None, TaskState::Lined, None)
+        );
         // Started, w1 takes every task in the line, in the order they went in, each in a
         // terminal of its own, beside the one it holds.
         board.ledger().member_set_stopped(w1.id, false).unwrap();
@@ -3399,17 +3392,21 @@ mod tests {
         let (second, third) = (board.reread(second.id).unwrap(), board.reread(third.id).unwrap());
         assert_eq!((second.state, holder(&board, &second).as_deref()), (TaskState::Queued, Some("w1")));
         assert_eq!((third.state, holder(&board, &third).as_deref()), (TaskState::Queued, Some("w1")));
-        let given: Vec<Option<i64>> = board.ledger().unread_for_member(w1.id).unwrap().iter().map(|m| m.task_id).collect();
+        let given: Vec<Option<i64>> =
+            board.ledger().unread_for_member(w1.id).unwrap().iter().map(|m| m.task_id).collect();
         assert_eq!(given, [Some(first.id), Some(second.id), Some(third.id)]);
     }
 
     #[test]
     fn a_tier_routed_task_made_again_is_the_same_task_whoever_holds_it_now() {
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
-        let task = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
+        let task =
+            board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
         // Made again (its answer lost): nothing new, though w1 would take a second beside it.
-        let again = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap_err();
+        let again = board
+            .task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard)
+            .unwrap_err();
         assert!(again.to_string().contains("T-2 is this task, from you, with this title and brief, for the standard workers (w1 has it). Nothing new was made"), "{again}");
         // One waiting in the slot's line (its member stopped), made again, is that one too.
         board.task_new_routed(&lead, &project, "Other", "", MemberRole::Worker, Tier::Standard).unwrap();
@@ -3417,11 +3414,28 @@ mod tests {
         board.ledger().member_set_stopped(w1.id, true).unwrap();
         let lined = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(lined.state, TaskState::Lined);
-        let again = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap_err();
+        let again =
+            board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap_err();
         assert!(again.to_string().contains("it waits in line for the standard workers"), "{again}");
-        assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 4, "the feature and three tasks; nothing made twice");
+        assert_eq!(
+            board.ledger().tasks(project.id).unwrap().len(),
+            4,
+            "the feature and three tasks; nothing made twice"
+        );
         // The same words for another tier, on purpose, are another task.
-        board.member_add_tiered(&Caller::Person, &project, "w-light", MemberRole::Worker, Some(Tier::Light), "pi", None, &[], "p-wl").unwrap();
+        board
+            .member_add_tiered(
+                &Caller::Person,
+                &project,
+                "w-light",
+                MemberRole::Worker,
+                Some(Tier::Light),
+                "pi",
+                None,
+                &[],
+                "p-wl",
+            )
+            .unwrap();
         board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Light).unwrap();
         assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 5);
     }
@@ -3430,14 +3444,34 @@ mod tests {
     fn a_retry_after_a_member_of_the_tier_asked_joins_is_the_same_task() {
         // Critical was asked; nobody held it, so it went to the complex reviewer.
         let (board, project, lead) = tiered(&[("r-complex", MemberRole::Reviewer, Tier::Complex, "pi")]);
-        let first = board.task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical).unwrap();
-        assert_eq!(first.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Complex, asked: Some(Tier::Critical) }));
+        let first =
+            board.task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical).unwrap();
+        assert_eq!(
+            first.route,
+            Some(Route { role: MemberRole::Reviewer, tier: Tier::Complex, asked: Some(Tier::Critical) })
+        );
         // A critical reviewer joins; the same call made again (its answer lost) is that task.
         board
-            .member_add_tiered(&Caller::Person, &project, "r-critical", MemberRole::Reviewer, Some(Tier::Critical), "pi", None, &[], "p-rc")
+            .member_add_tiered(
+                &Caller::Person,
+                &project,
+                "r-critical",
+                MemberRole::Reviewer,
+                Some(Tier::Critical),
+                "pi",
+                None,
+                &[],
+                "p-rc",
+            )
             .unwrap();
-        let again = board.task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical).unwrap_err();
-        assert!(again.to_string().contains("T-2 is this task, from you, with this title and brief") && again.to_string().contains("Nothing new was made"), "{again}");
+        let again = board
+            .task_new_routed(&lead, &project, "Review", "As said.", MemberRole::Reviewer, Tier::Critical)
+            .unwrap_err();
+        assert!(
+            again.to_string().contains("T-2 is this task, from you, with this title and brief")
+                && again.to_string().contains("Nothing new was made"),
+            "{again}"
+        );
         assert_eq!(board.ledger().tasks(project.id).unwrap().len(), 2, "the feature and the one review");
     }
 
@@ -3445,8 +3479,10 @@ mod tests {
     fn two_tiers_asked_on_purpose_that_fall_back_to_the_same_worker_are_two_tasks() {
         // Only a standard worker: critical and light both go to the standard tier.
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
-        let critical = board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap();
-        let light = board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap();
+        let critical =
+            board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap();
+        let light =
+            board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap();
         assert_ne!(critical.id, light.id);
         assert_eq!(critical.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Critical))));
         assert_eq!(light.route.map(|r| (r.tier, r.asked)), Some((Tier::Standard, Some(Tier::Light))));
@@ -3454,8 +3490,16 @@ mod tests {
         assert_eq!(holder(&board, &critical).as_deref(), Some("w1"));
         assert_eq!((light.state, holder(&board, &light).as_deref()), (TaskState::Queued, Some("w1")));
         // Each, asked again, is itself.
-        assert!(board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light).unwrap_err().to_string().contains(&format!("{} is this task", task_label(light.id))));
-        assert!(board.task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical).unwrap_err().to_string().contains(&format!("{} is this task", task_label(critical.id))));
+        assert!(board
+            .task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Light)
+            .unwrap_err()
+            .to_string()
+            .contains(&format!("{} is this task", task_label(light.id))));
+        assert!(board
+            .task_new_routed(&lead, &project, "Same", "As said.", MemberRole::Worker, Tier::Critical)
+            .unwrap_err()
+            .to_string()
+            .contains(&format!("{} is this task", task_label(critical.id))));
     }
 
     #[test]
@@ -3468,15 +3512,22 @@ mod tests {
         // goes to Critical only when it is asked there (ConsensFlow 3's rule): standard.
         let task = board.task_new_routed(&lead, &project, "Review", "", MemberRole::Reviewer, Tier::Complex).unwrap();
         assert_eq!(holder(&board, &task).as_deref(), Some("r-standard"));
-        assert_eq!(task.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Complex) }));
+        assert_eq!(
+            task.route,
+            Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Complex) })
+        );
         // Light: standard is nearest; r-standard takes it beside the first.
         let light = board.task_new_routed(&lead, &project, "Glance", "", MemberRole::Reviewer, Tier::Light).unwrap();
         assert_eq!(holder(&board, &light).as_deref(), Some("r-standard"));
-        assert_eq!(light.route, Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Light) }));
+        assert_eq!(
+            light.route,
+            Some(Route { role: MemberRole::Reviewer, tier: Tier::Standard, asked: Some(Tier::Light) })
+        );
         assert_eq!(Tier::Standard.nearest_first(), vec![Tier::Standard, Tier::Complex, Tier::Light]);
         assert_eq!(Tier::Critical.nearest_first(), vec![Tier::Critical, Tier::Complex, Tier::Standard, Tier::Light]);
         // Asked there, it goes there.
-        let critical = board.task_new_routed(&lead, &project, "Hard", "", MemberRole::Reviewer, Tier::Critical).unwrap();
+        let critical =
+            board.task_new_routed(&lead, &project, "Hard", "", MemberRole::Reviewer, Tier::Critical).unwrap();
         assert_eq!(holder(&board, &critical).as_deref(), Some("r-critical"));
         // No member of a role at all: not refused, it waits in the slot asked.
         let none = board.task_new_routed(&lead, &project, "Test", "", MemberRole::Tester, Tier::Standard).unwrap();
@@ -3493,7 +3544,8 @@ mod tests {
         let waits = board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Standard).unwrap();
         assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
         assert_eq!(waits.route, Some(Route { role: MemberRole::Architect, tier: Tier::Standard, asked: None }));
-        let critical = board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Critical).unwrap();
+        let critical =
+            board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Critical).unwrap();
         assert_eq!(holder(&board, &critical).as_deref(), Some("a-critical"));
         assert_eq!(board.reread(waits.id).unwrap().state, TaskState::Lined, "still waiting");
     }
@@ -3503,51 +3555,127 @@ mod tests {
         let (board, project, _lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
         let you = Caller::Person;
         let refused = board
-            .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "codex", None, &[], "p-w2")
+            .member_add_tiered(
+                &you,
+                &project,
+                "w2",
+                MemberRole::Worker,
+                Some(Tier::Standard),
+                "codex",
+                None,
+                &[],
+                "p-w2",
+            )
             .unwrap_err();
         assert_eq!(refused.code(), "slot-taken");
-        assert!(refused.to_string().contains("the standard worker slot is @w1's: a role and tier holds one member"), "{refused}");
+        assert!(
+            refused.to_string().contains("the standard worker slot is @w1's: a role and tier holds one member"),
+            "{refused}"
+        );
         assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_none(), "nothing added");
         // Another tier of the role, or another role at the tier, is another slot.
-        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), "codex", None, &[], "p-w2").unwrap();
-        board.member_add_tiered(&you, &project, "r1", MemberRole::Reviewer, Some(Tier::Standard), "pi", None, &[], "p-r1").unwrap();
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                "w2",
+                MemberRole::Worker,
+                Some(Tier::Complex),
+                "codex",
+                None,
+                &[],
+                "p-w2",
+            )
+            .unwrap();
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                "r1",
+                MemberRole::Reviewer,
+                Some(Tier::Standard),
+                "pi",
+                None,
+                &[],
+                "p-r1",
+            )
+            .unwrap();
         // The image designer's one slot has no tier.
         let runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &[] };
         board.member_add_runs(&you, &project, "d1", MemberRole::Designer, None, &runs, "p-d1").unwrap();
-        let second = board.member_add_runs(&you, &project, "d2", MemberRole::Designer, None, &runs, "p-d2").unwrap_err();
+        let second =
+            board.member_add_runs(&you, &project, "d2", MemberRole::Designer, None, &runs, "p-d2").unwrap_err();
         assert_eq!(second.code(), "slot-taken");
         assert!(second.to_string().contains("a project has one image designer: @d1"), "{second}");
     }
 
     #[test]
     fn a_member_holds_several_roles_at_its_one_tier_each_given_or_taken_as_its_own_act() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w2", MemberRole::Worker, Tier::Complex, "pi"),
+        ]);
         let you = Caller::Person;
         // Given the reviewer's role, w1 holds two slots at standard.
         let w1 = board.member_roles(&you, &project, "w1", MemberRole::Reviewer, true).unwrap();
         assert_eq!((w1.role, w1.roles.clone()), (MemberRole::Worker, vec![MemberRole::Worker, MemberRole::Reviewer]));
-        let review = board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Standard).unwrap();
+        let review =
+            board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Standard).unwrap();
         assert_eq!(holder(&board, &review).as_deref(), Some("w1"));
         // That slot is w1's now: not w2's at standard, whoever asks; w2 holds it at its own tier.
-        board.member_add_tiered(&you, &project, "r-light", MemberRole::Reviewer, Some(Tier::Light), "pi", None, &[], "p-rl").unwrap();
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                "r-light",
+                MemberRole::Reviewer,
+                Some(Tier::Light),
+                "pi",
+                None,
+                &[],
+                "p-rl",
+            )
+            .unwrap();
         let taken = board.member_tier(&you, &project, "r-light", Tier::Standard).unwrap_err();
         assert_eq!(taken.code(), "slot-taken");
         assert!(taken.to_string().contains("the standard reviewer slot is @w1's"), "{taken}");
         board.member_roles(&you, &project, "w2", MemberRole::Reviewer, true).unwrap();
         // Added, a member holds its one role: Add never merges, a role of another is its own act.
-        let again = board.member_add_tiered(&you, &project, "w1b", MemberRole::Reviewer, Some(Tier::Standard), "pi", None, &[], "p-w1b").unwrap_err();
+        let again = board
+            .member_add_tiered(
+                &you,
+                &project,
+                "w1b",
+                MemberRole::Reviewer,
+                Some(Tier::Standard),
+                "pi",
+                None,
+                &[],
+                "p-w1b",
+            )
+            .unwrap_err();
         assert!(again.to_string().contains("the standard reviewer slot is @w1's"), "{again}");
         // Taken away, the role's slot is free; its only role is not taken (the member is removed).
         let w1 = board.member_roles(&you, &project, "w1", MemberRole::Worker, false).unwrap();
         assert_eq!((w1.role, w1.roles.clone()), (MemberRole::Reviewer, vec![MemberRole::Reviewer]));
         let only = board.member_roles(&you, &project, "w1", MemberRole::Reviewer, false).unwrap_err();
         assert!(only.to_string().contains("is w1's only role: remove the team member (cf4 team remove w1)"), "{only}");
-        board.member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3").unwrap();
+        board
+            .member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3")
+            .unwrap();
         // The person's alone; never a coordinator's or the image designer's; never a role held twice.
         assert!(board.member_roles(&lead, &project, "w2", MemberRole::Tester, true).is_err());
-        assert!(board.member_roles(&you, &project, "lead1", MemberRole::Tester, true).unwrap_err().to_string().contains("holds its one role"));
+        assert!(board
+            .member_roles(&you, &project, "lead1", MemberRole::Tester, true)
+            .unwrap_err()
+            .to_string()
+            .contains("holds its one role"));
         assert!(board.member_roles(&you, &project, "w2", MemberRole::Lead, true).is_err());
-        assert!(board.member_roles(&you, &project, "w2", MemberRole::Reviewer, true).unwrap_err().to_string().contains("w2 is a reviewer already"));
+        assert!(board
+            .member_roles(&you, &project, "w2", MemberRole::Reviewer, true)
+            .unwrap_err()
+            .to_string()
+            .contains("w2 is a reviewer already"));
     }
 
     #[test]
@@ -3591,19 +3719,37 @@ mod tests {
         assert_eq!((test.state, test.assignee), (TaskState::Lined, None));
         assert_eq!(test.route, Some(Route { role: MemberRole::Tester, tier: Tier::Standard, asked: None }));
         // The architect is held only at Critical: a standard architect's task waits, never there.
-        let frame = board.task_new_routed(&lead, &project, "Frame it", "", MemberRole::Architect, Tier::Standard).unwrap();
+        let frame =
+            board.task_new_routed(&lead, &project, "Frame it", "", MemberRole::Architect, Tier::Standard).unwrap();
         assert_eq!((frame.state, frame.assignee), (TaskState::Lined, None));
         // A member added to the slot takes what waits there at once, from whoever gave it.
-        let t1 = board.member_add_tiered(&you, &project, "t1", MemberRole::Tester, Some(Tier::Standard), "pi", None, &[], "p-t1").unwrap();
+        let t1 = board
+            .member_add_tiered(&you, &project, "t1", MemberRole::Tester, Some(Tier::Standard), "pi", None, &[], "p-t1")
+            .unwrap();
         let test = board.reread(test.id).unwrap();
         assert_eq!((test.state, holder(&board, &test).as_deref()), (TaskState::Queued, Some("t1")));
         let given = board.ledger().unread_for_member(t1.id).unwrap();
         assert_eq!((given[0].task_id, given[0].from), (Some(test.id), Party::Member(member_of(&lead).id)));
         // A light architect is the nearest held to standard: the waiting task goes to it, said so.
-        board.member_add_tiered(&you, &project, "a-light", MemberRole::Architect, Some(Tier::Light), "pi", None, &[], "p-al").unwrap();
+        board
+            .member_add_tiered(
+                &you,
+                &project,
+                "a-light",
+                MemberRole::Architect,
+                Some(Tier::Light),
+                "pi",
+                None,
+                &[],
+                "p-al",
+            )
+            .unwrap();
         let frame = board.reread(frame.id).unwrap();
         assert_eq!((frame.state, holder(&board, &frame).as_deref()), (TaskState::Queued, Some("a-light")));
-        assert_eq!(frame.route, Some(Route { role: MemberRole::Architect, tier: Tier::Light, asked: Some(Tier::Standard) }));
+        assert_eq!(
+            frame.route,
+            Some(Route { role: MemberRole::Architect, tier: Tier::Light, asked: Some(Tier::Standard) })
+        );
     }
 
     #[test]
@@ -3632,7 +3778,9 @@ mod tests {
             .unwrap();
         // Every task by role and tier goes to w1, the earliest added, whatever it holds.
         for n in 0..3 {
-            let task = board.task_new_routed(&lead, &project, &format!("T{n}"), "", MemberRole::Worker, Tier::Standard).unwrap();
+            let task = board
+                .task_new_routed(&lead, &project, &format!("T{n}"), "", MemberRole::Worker, Tier::Standard)
+                .unwrap();
             assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
         }
         // w1 stopped by the person: the next waits for it, and is not given to w2.
@@ -3642,7 +3790,23 @@ mod tests {
         assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
         // Neither is moved into the other's slot, nor a third added to it.
         let you = Caller::Person;
-        assert_eq!(board.member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3").unwrap_err().code(), "slot-taken");
+        assert_eq!(
+            board
+                .member_add_tiered(
+                    &you,
+                    &project,
+                    "w3",
+                    MemberRole::Worker,
+                    Some(Tier::Standard),
+                    "pi",
+                    None,
+                    &[],
+                    "p-w3"
+                )
+                .unwrap_err()
+                .code(),
+            "slot-taken"
+        );
     }
 
     fn runs_on(harness: &str) -> Runs<'_> {
@@ -3656,25 +3820,59 @@ mod tests {
         let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
         // On any harness; named after its member when no name is given.
         let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
-        assert_eq!((backup.name.as_str(), backup.backup_of, backup.harness.as_str()), ("w1-backup", Some(w1.id), "codex"));
-        assert_eq!((backup.role, backup.tier, backup.roles.clone()), (MemberRole::Worker, Some(Tier::Standard), vec![]));
+        assert_eq!(
+            (backup.name.as_str(), backup.backup_of, backup.harness.as_str()),
+            ("w1-backup", Some(w1.id), "codex")
+        );
+        assert_eq!(
+            (backup.role, backup.tier, backup.roles.clone()),
+            (MemberRole::Worker, Some(Tier::Standard), vec![])
+        );
         // It holds no slot: the slot stays w1's, and a task by role and tier goes to w1.
         let task = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
-        let taken = board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap_err();
+        let taken = board
+            .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2")
+            .unwrap_err();
         assert!(taken.to_string().contains("slot is @w1's"), "{taken}");
         // Its tier is its member's, moved with it; it has no role of its own to give.
-        assert!(board.member_tier(&you, &project, "w1-backup", Tier::Light).unwrap_err().to_string().contains("its tier is its member's"));
+        assert!(board
+            .member_tier(&you, &project, "w1-backup", Tier::Light)
+            .unwrap_err()
+            .to_string()
+            .contains("its tier is its member's"));
         board.member_tier(&you, &project, "w1", Tier::Complex).unwrap();
         assert_eq!(board.ledger().member_by_name(project.id, "w1-backup").unwrap().unwrap().tier, Some(Tier::Complex));
         assert!(board.member_roles(&you, &project, "w1-backup", MemberRole::Tester, true).is_err());
         // One a member; none of a backup, of a coordinator, or of the image designer.
         let second = board.member_backup(&you, &project, "w1", Some("other"), &runs_on("pi"), "p-b2").unwrap_err();
         assert!(second.to_string().contains("w1 has a backup, @w1-backup"), "{second}");
-        assert!(board.member_backup(&you, &project, "w1-backup", None, &runs_on("pi"), "p-b3").unwrap_err().to_string().contains("a backup has no backup"));
-        assert!(board.member_backup(&you, &project, "lead1", None, &runs_on("pi"), "p-b4").unwrap_err().to_string().contains("has no backup"));
-        board.member_add_runs(&you, &project, "d1", MemberRole::Designer, None, &Runs { harness: "codex", ..runs_on("codex") }, "p-d1").unwrap();
-        assert!(board.member_backup(&you, &project, "d1", None, &runs_on("codex"), "p-b5").unwrap_err().to_string().contains("has no backup"));
+        assert!(board
+            .member_backup(&you, &project, "w1-backup", None, &runs_on("pi"), "p-b3")
+            .unwrap_err()
+            .to_string()
+            .contains("a backup has no backup"));
+        assert!(board
+            .member_backup(&you, &project, "lead1", None, &runs_on("pi"), "p-b4")
+            .unwrap_err()
+            .to_string()
+            .contains("has no backup"));
+        board
+            .member_add_runs(
+                &you,
+                &project,
+                "d1",
+                MemberRole::Designer,
+                None,
+                &Runs { harness: "codex", ..runs_on("codex") },
+                "p-d1",
+            )
+            .unwrap();
+        assert!(board
+            .member_backup(&you, &project, "d1", None, &runs_on("codex"), "p-b5")
+            .unwrap_err()
+            .to_string()
+            .contains("has no backup"));
         // The person's alone.
         assert!(board.member_backup(&lead, &project, "w1", None, &runs_on("pi"), "p-b6").is_err());
     }
@@ -3695,18 +3893,27 @@ mod tests {
         assert!(board.ledger().member_by_name(project.id, "w1").unwrap().is_none());
         assert!(board.ledger().member_by_name(project.id, "w1-backup").unwrap().is_none());
         assert!(board.caller(Some("p-w1")).is_err(), "its pass is no one's");
-        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap();
+        board
+            .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2")
+            .unwrap();
         // A backup is taken off alone; the Chief or a lead is not taken off here.
         board.member_backup(&you, &project, "w2", None, &runs_on("codex"), "p-b2").unwrap();
         board.member_remove(&you, &project, "w2-backup").unwrap();
         assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_some());
-        assert!(board.member_remove(&you, &project, "lead1").unwrap_err().to_string().contains("a lead is not taken off the team"));
+        assert!(board
+            .member_remove(&you, &project, "lead1")
+            .unwrap_err()
+            .to_string()
+            .contains("a lead is not taken off the team"));
         assert!(board.member_remove(&lead, &project, "w2").is_err(), "the person's alone");
     }
 
     #[test]
     fn a_task_given_by_name_has_no_slot_and_is_never_given_by_name_to_a_backup() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w2", MemberRole::Worker, Tier::Complex, "pi"),
+        ]);
         let you = Caller::Person;
         board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
         // A task waiting for its slot, given to a member by name, is that member's: it has no
@@ -3728,7 +3935,8 @@ mod tests {
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
         let you = Caller::Person;
         let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
-        let task = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
+        let task =
+            board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
         let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
         // w1 read it and began: then its harness could not go on.
         let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
@@ -3740,9 +3948,22 @@ mod tests {
         let now = board.reread(task.id).unwrap();
         assert_eq!((now.assignee, now.state, now.first_given_to), (Some(backup.id), TaskState::Queued, Some(w1.id)));
         let given = board.ledger().unread_for_member(backup.id).unwrap();
-        assert_eq!((given.len(), given[0].task_id, given[0].from), (1, Some(task.id), Party::Member(member_of(&lead).id)));
-        assert!(given[0].body.starts_with(&format!("{}: Build it\n\nAs said.", task_label(task.id))), "{}", given[0].body);
-        assert!(given[0].body.contains("@w1 began this task and could not go on: look in the project's folder for changes it made"), "{}", given[0].body);
+        assert_eq!(
+            (given.len(), given[0].task_id, given[0].from),
+            (1, Some(task.id), Party::Member(member_of(&lead).id))
+        );
+        assert!(
+            given[0].body.starts_with(&format!("{}: Build it\n\nAs said.", task_label(task.id))),
+            "{}",
+            given[0].body
+        );
+        assert!(
+            given[0]
+                .body
+                .contains("@w1 began this task and could not go on: look in the project's folder for changes it made"),
+            "{}",
+            given[0].body
+        );
         // Its giver is told, in one line.
         let told = board.ledger().unread_for_member(member_of(&lead).id).unwrap();
         assert_eq!(told.len(), 1, "{told:?}");
@@ -3764,7 +3985,10 @@ mod tests {
 
     #[test]
     fn a_task_given_by_name_or_whose_member_has_no_backup_free_is_not_moved() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w2", MemberRole::Worker, Tier::Complex, "pi"),
+        ]);
         let you = Caller::Person;
         let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
         let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
@@ -3801,11 +4025,19 @@ mod tests {
         };
         let passes = ["p1", "p2", "p3"].map(str::to_owned);
         // Named before its member: refused whole.
-        let early = [spec("chief", MemberRole::Chief, None, None), spec("b1", MemberRole::Worker, None, Some("w1")), spec("w1", MemberRole::Worker, Some(Tier::Light), None)];
+        let early = [
+            spec("chief", MemberRole::Chief, None, None),
+            spec("b1", MemberRole::Worker, None, Some("w1")),
+            spec("w1", MemberRole::Worker, Some(Tier::Light), None),
+        ];
         let refused = board.project_start(&Caller::Person, "/work/b", None, &early, &passes).unwrap_err();
         assert!(refused.to_string().contains("b1 is a backup of w1, named before it"), "{refused}");
         assert!(board.ledger().projects().unwrap().is_empty());
-        let team = [spec("chief", MemberRole::Chief, None, None), spec("w1", MemberRole::Worker, Some(Tier::Light), None), spec("b1", MemberRole::Worker, None, Some("w1"))];
+        let team = [
+            spec("chief", MemberRole::Chief, None, None),
+            spec("w1", MemberRole::Worker, Some(Tier::Light), None),
+            spec("b1", MemberRole::Worker, None, Some("w1")),
+        ];
         let (_, added) = board.project_start(&Caller::Person, "/work/b", None, &team, &passes).unwrap();
         assert_eq!((added[2].backup_of, added[2].tier), (Some(added[1].id), Some(Tier::Light)));
     }
@@ -3818,7 +4050,9 @@ mod tests {
         // Each one finished and accepted at once, so all three are free each time.
         let mut went = Vec::new();
         for n in 0..6 {
-            let task = board.task_new_routed(&lead, &project, &format!("T{n}"), "", MemberRole::Worker, Tier::Standard).unwrap();
+            let task = board
+                .task_new_routed(&lead, &project, &format!("T{n}"), "", MemberRole::Worker, Tier::Standard)
+                .unwrap();
             let name = holder(&board, &task).unwrap();
             let who = board.caller(Some(&format!("p-{name}"))).unwrap();
             board.task_finish(&who, None, "done").unwrap();
@@ -3856,7 +4090,10 @@ mod tests {
         assert_eq!(board.member_tier(&you, &project, "w1", Tier::Critical).unwrap().tier, Some(Tier::Critical));
         let still = board.reread(waits.id).unwrap();
         assert_eq!((still.state, still.assignee), (TaskState::Lined, None));
-        assert_eq!(still.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: Some(Tier::Complex) }));
+        assert_eq!(
+            still.route,
+            Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: Some(Tier::Complex) })
+        );
         // w2 moved into the complex slot takes what waits there at once.
         let w2 = board.member_tier(&you, &project, "w2", Tier::Complex).unwrap();
         assert_eq!(w2.tier, Some(Tier::Complex));
@@ -3865,7 +4102,11 @@ mod tests {
         assert_eq!(waits.route, Some(Route { role: MemberRole::Worker, tier: Tier::Complex, asked: None }));
         // The person's alone, and never a lead's.
         assert!(board.member_tier(&lead, &project, "w2", Tier::Light).is_err());
-        assert!(board.member_tier(&you, &project, "lead1", Tier::Light).unwrap_err().to_string().contains("a lead has no work tier"));
+        assert!(board
+            .member_tier(&you, &project, "lead1", Tier::Light)
+            .unwrap_err()
+            .to_string()
+            .contains("a lead has no work tier"));
     }
 
     #[test]
@@ -3883,9 +4124,14 @@ mod tests {
         assert_eq!(board.member_tier(&you, &project, "w1", Tier::Light).unwrap().tier, Some(Tier::Light));
         let still = board.reread(waits.id).unwrap();
         assert_eq!((still.state, still.assignee), (TaskState::Lined, None));
-        assert_eq!(still.route, Some(Route { role: MemberRole::Worker, tier: Tier::Light, asked: Some(Tier::Standard) }));
+        assert_eq!(
+            still.route,
+            Some(Route { role: MemberRole::Worker, tier: Tier::Light, asked: Some(Tier::Standard) })
+        );
         // A member added to the standard slot takes it at once, for the tier it was asked.
-        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap();
+        board
+            .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2")
+            .unwrap();
         let taken = board.reread(waits.id).unwrap();
         assert_eq!((taken.state, holder(&board, &taken).as_deref()), (TaskState::Queued, Some("w2")));
         assert_eq!(taken.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
@@ -3898,15 +4144,22 @@ mod tests {
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
         assert_eq!(waits.state, TaskState::Lined);
         let you = Caller::Person;
-        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), "pi", None, &[], "p-w2").unwrap();
+        board
+            .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), "pi", None, &[], "p-w2")
+            .unwrap();
         let waits = board.reread(waits.id).unwrap();
         assert_eq!((waits.state, holder(&board, &waits).as_deref()), (TaskState::Queued, Some("w2")));
         // A worker added with no tier named is a standard one; a lead with one is refused.
         let w3 = board.member_add(&you, &project, "w3", MemberRole::Worker, "pi", None, &[], "p-w3").unwrap();
         assert_eq!(w3.tier, Some(Tier::Standard));
-        let lead2 = board.member_add_tiered(&you, &project, "lead2", MemberRole::Lead, Some(Tier::Complex), "pi", None, &[], "p-l2").unwrap_err();
+        let lead2 = board
+            .member_add_tiered(&you, &project, "lead2", MemberRole::Lead, Some(Tier::Complex), "pi", None, &[], "p-l2")
+            .unwrap_err();
         assert!(lead2.to_string().contains("a lead has no work tier"), "{lead2}");
-        assert_eq!(board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap().tier, None);
+        assert_eq!(
+            board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap().tier,
+            None
+        );
     }
 
     #[test]
@@ -3929,10 +4182,14 @@ mod tests {
         board.accepted(board.may_accept(&l1, &project, held.id).unwrap().id).unwrap();
         let held: Vec<i64> = board.ledger().open_tasks_of(w1_id).unwrap().iter().map(|t| t.id).collect();
         assert_eq!(held, [written_first.id, went_in_first.id]);
-        let given: Vec<(Option<i64>, Party)> = board.ledger().unread_for_member(w1_id).unwrap().iter().map(|m| (m.task_id, m.from)).collect();
+        let given: Vec<(Option<i64>, Party)> =
+            board.ledger().unread_for_member(w1_id).unwrap().iter().map(|m| (m.task_id, m.from)).collect();
         assert_eq!(
             given,
-            [(Some(went_in_first.id), Party::Member(member_of(&l2).id)), (Some(written_first.id), Party::Member(member_of(&l1).id))]
+            [
+                (Some(went_in_first.id), Party::Member(member_of(&l2).id)),
+                (Some(written_first.id), Party::Member(member_of(&l1).id))
+            ]
         );
     }
 
@@ -3989,7 +4246,9 @@ mod tests {
             backup_of: None,
         };
         let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
-        let Err(BoardError::Refused(why)) = board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1)) else {
+        let Err(BoardError::Refused(why)) =
+            board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1))
+        else {
             panic!("a project with nobody to lead it")
         };
         assert!(why.contains("a Chief or a lead"), "{why}");
@@ -4000,16 +4259,17 @@ mod tests {
         // One lead and no Chief, with its own hands on.
         let mut lead = member("lead1", MemberRole::Lead);
         lead.own_hands = true;
-        let (project, members) = board
-            .project_start(&you, "/work/a", None, &[lead, member("w1", MemberRole::Worker)], &passes(2))
-            .unwrap();
+        let (project, members) =
+            board.project_start(&you, "/work/a", None, &[lead, member("w1", MemberRole::Worker)], &passes(2)).unwrap();
         assert!(members[0].own_hands && !members[1].own_hands);
         assert!(board.ledger().chief(project.id).unwrap().is_none());
         // Three leads at most, added later too.
         for name in ["lead2", "lead3"] {
             board.member_add(&you, &project, name, MemberRole::Lead, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
-        let Err(BoardError::Refused(why)) = board.member_add(&you, &project, "lead4", MemberRole::Lead, "pi", None, &[], "p-4") else {
+        let Err(BoardError::Refused(why)) =
+            board.member_add(&you, &project, "lead4", MemberRole::Lead, "pi", None, &[], "p-4")
+        else {
             panic!("a fourth lead")
         };
         assert!(why.contains("three leads"), "{why}");
@@ -4067,7 +4327,10 @@ mod tests {
         assert_eq!(checked.state, TaskState::Checked);
         assert_eq!(
             checked.check,
-            Some(Check { what: "read hello.txt: 2 bytes, 68 69".to_owned(), by: Party::Member(member_of(l.chief()).id) })
+            Some(Check {
+                what: "read hello.txt: 2 bytes, 68 69".to_owned(),
+                by: Party::Member(member_of(l.chief()).id)
+            })
         );
         // And the person is told, in the Chief's words.
         let told = l.board.ledger().unread_for_person(l.project.id).unwrap();
@@ -4087,10 +4350,7 @@ mod tests {
         let b_task = l.board.task_new_given(&l.lead, &l.project, "B: the file", "Write it.", "w2").unwrap();
         let b_before = (l.board.reread(b.id).unwrap(), l.board.reread(b_task.id).unwrap());
 
-        let reopened = l
-            .board
-            .rework(l.chief(), &l.project, a.id, "hello.txt holds hi! now, not hi")
-            .unwrap();
+        let reopened = l.board.rework(l.chief(), &l.project, a.id, "hello.txt holds hi! now, not hi").unwrap();
         assert_eq!(reopened.state, TaskState::Reopened);
         assert_eq!(reopened.check, None, "a feature sent back is not checked");
         let defect = l.unread_for(&l.lead);
@@ -4274,7 +4534,11 @@ mod tests {
         assert_eq!(told.len(), 1);
         assert_eq!((told[0].kind, told[0].task_id), (MessageKind::Result, Some(a.id)));
         // Said to the person as the person's: no word of telling the person.
-        assert!(told[0].body.contains("open T-1 on the board") && !told[0].body.contains("tells the person"), "{}", told[0].body);
+        assert!(
+            told[0].body.contains("open T-1 on the board") && !told[0].body.contains("tells the person"),
+            "{}",
+            told[0].body
+        );
         assert!(l.board.ledger().open_task_of(member_of(&l.lead).id).unwrap().is_none());
 
         let checked = l.board.task_check(&Caller::Person, &l.project, a.id, "read it myself").unwrap();
@@ -4294,10 +4558,7 @@ mod tests {
         assert_eq!((renamed.slug.as_str(), renamed.dir.as_str()), ("demo", "/work/demo"));
         assert_eq!(demo.board.project_for(&you, Some("demo")).unwrap(), renamed);
 
-        let described = demo
-            .board
-            .project_describe(&you, &renamed, " what it is for ")
-            .unwrap();
+        let described = demo.board.project_describe(&you, &renamed, " what it is for ").unwrap();
         assert_eq!(described.description.as_deref(), Some("what it is for"));
         // Left empty, it is taken away.
         let bare = demo.board.project_describe(&you, &described, "   ").unwrap();
@@ -4334,10 +4595,7 @@ mod tests {
         let demo = demo();
         let you = Caller::Person;
         let project = demo.board.project_describe(&you, &demo.project, "for me alone").unwrap();
-        assert_eq!(
-            Board::project_view(&project, &you).description.as_deref(),
-            Some("for me alone")
-        );
+        assert_eq!(Board::project_view(&project, &you).description.as_deref(), Some("for me alone"));
         for member in [&demo.chief, &demo.worker] {
             let shown = Board::project_view(&project, member);
             assert_eq!(shown.description, None);
@@ -4351,19 +4609,8 @@ mod tests {
         let you = Caller::Person;
         let before = member_of(&demo.worker).clone();
         let args = vec!["--thinking".to_owned(), "low and slow".to_owned()];
-        let after = demo
-            .board
-            .member_change(&you, &demo.project, "w1", "codex", Some("small"), &args)
-            .unwrap();
-        assert_eq!(
-            after,
-            Member {
-                harness: "codex".to_owned(),
-                model: Some("small".to_owned()),
-                args,
-                ..before
-            }
-        );
+        let after = demo.board.member_change(&you, &demo.project, "w1", "codex", Some("small"), &args).unwrap();
+        assert_eq!(after, Member { harness: "codex".to_owned(), model: Some("small".to_owned()), args, ..before });
         // Its pass is the one it had: a terminal that runs is still its member's.
         assert_eq!(demo.board.caller(Some("pass-w1")).unwrap(), Caller::Member(after));
 
@@ -4398,10 +4645,7 @@ mod tests {
 
         // A member that cannot be added takes the whole project with it.
         let bad = [member("chief", MemberRole::Chief), member("Not Plain", MemberRole::Worker)];
-        assert!(matches!(
-            board.project_start(&you, "/work/demo", None, &bad, &passes(2)),
-            Err(BoardError::Refused(_))
-        ));
+        assert!(matches!(board.project_start(&you, "/work/demo", None, &bad, &passes(2)), Err(BoardError::Refused(_))));
         let two_chiefs = [member("chief", MemberRole::Chief), member("other", MemberRole::Chief)];
         assert!(board.project_start(&you, "/work/demo", None, &two_chiefs, &passes(2)).is_err());
         let twice = [member("w1", MemberRole::Worker), member("w1", MemberRole::Worker)];
@@ -4409,10 +4653,12 @@ mod tests {
         assert!(board.ledger().projects().unwrap().is_empty());
 
         // All of it, in the order given.
-        let staff = [member("chief", MemberRole::Chief), member("w1", MemberRole::Worker), MemberSpec { tier: Some(Tier::Complex), ..member("w2", MemberRole::Worker) }];
-        let (project, members) = board
-            .project_start(&you, "/work/demo", Some("The demo"), &staff, &passes(3))
-            .unwrap();
+        let staff = [
+            member("chief", MemberRole::Chief),
+            member("w1", MemberRole::Worker),
+            MemberSpec { tier: Some(Tier::Complex), ..member("w2", MemberRole::Worker) },
+        ];
+        let (project, members) = board.project_start(&you, "/work/demo", Some("The demo"), &staff, &passes(3)).unwrap();
         assert_eq!((project.slug.as_str(), project.name.as_str()), ("the-demo", "The demo"));
         assert_eq!(
             members.iter().map(|member| (member.name.as_str(), member.role)).collect::<Vec<_>>(),
@@ -4451,34 +4697,20 @@ mod tests {
         assert!(demo.board.inbox(&demo.worker, &demo.project).unwrap().is_empty());
 
         // Not done yet: nothing to accept.
-        assert!(matches!(
-            demo.board.may_accept(&demo.chief, &demo.project, task.id),
-            Err(BoardError::Refused(_))
-        ));
+        assert!(matches!(demo.board.may_accept(&demo.chief, &demo.project, task.id), Err(BoardError::Refused(_))));
 
-        let done = demo
-            .board
-            .task_finish(&demo.worker, None, "hello.txt says hi")
-            .unwrap();
+        let done = demo.board.task_finish(&demo.worker, None, "hello.txt says hi").unwrap();
         assert_eq!(done.state, TaskState::Done);
         let told = demo.board.inbox(&demo.chief, &demo.project).unwrap();
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].kind, MessageKind::Result);
         assert_eq!(told[0].body, "T-1 is done: hello.txt says hi");
 
-        let task = demo
-            .board
-            .may_accept(&demo.chief, &demo.project, task.id)
-            .unwrap();
+        let task = demo.board.may_accept(&demo.chief, &demo.project, task.id).unwrap();
         let finished = demo.board.accepted(task.id).unwrap();
         assert_eq!(finished.state, TaskState::Finished);
         // The worker is free for the next task.
-        assert!(demo
-            .board
-            .ledger()
-            .open_task_of(member_of(&demo.worker).id)
-            .unwrap()
-            .is_none());
+        assert!(demo.board.ledger().open_task_of(member_of(&demo.worker).id).unwrap().is_none());
     }
 
     #[test]
@@ -4488,24 +4720,12 @@ mod tests {
         let not_allowed = |result: Result<(), BoardError>| {
             assert!(matches!(result, Err(BoardError::NotAllowed(_))), "{result:?}");
         };
-        not_allowed(
-            demo.board
-                .task_new(&demo.worker, &demo.project, "Mine", "")
-                .map(|_| ()),
-        );
+        not_allowed(demo.board.task_new(&demo.worker, &demo.project, "Mine", "").map(|_| ()));
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         // A worker does not accept its own work, or send it back.
-        not_allowed(
-            demo.board
-                .may_accept(&demo.worker, &demo.project, task.id)
-                .map(|_| ()),
-        );
-        not_allowed(
-            demo.board
-                .rework(&demo.worker, &demo.project, task.id, "again")
-                .map(|_| ()),
-        );
+        not_allowed(demo.board.may_accept(&demo.worker, &demo.project, task.id).map(|_| ()));
+        not_allowed(demo.board.rework(&demo.worker, &demo.project, task.id, "again").map(|_| ()));
         // Only the person sets a project up.
         not_allowed(
             demo.board
@@ -4513,25 +4733,16 @@ mod tests {
                 .map(|_| ()),
         );
         // A pass nobody holds is nobody, never the person.
-        assert!(matches!(
-            demo.board.caller(Some("made-up")),
-            Err(BoardError::NotAllowed(_))
-        ));
+        assert!(matches!(demo.board.caller(Some("made-up")), Err(BoardError::NotAllowed(_))));
         // The Chief does not finish a worker's task for it.
-        assert!(demo
-            .board
-            .task_finish(&demo.chief, Some(task.id), "I say it is done")
-            .is_err());
+        assert!(demo.board.task_finish(&demo.chief, Some(task.id), "I say it is done").is_err());
     }
 
     #[test]
     fn a_worker_holds_each_task_it_is_given_and_a_task_is_given_out_once() {
         let demo = demo();
         let first = given(&demo);
-        let second = demo
-            .board
-            .task_new(&demo.chief, &demo.project, "Second", "")
-            .unwrap();
+        let second = demo.board.task_new(&demo.chief, &demo.project, "Second", "").unwrap();
         // It holds the first: the second is given all the same, into its hand beside the first.
         let (task, member) = demo.board.may_assign(&demo.chief, &demo.project, second.id, "w1").unwrap();
         let beside = demo.board.assigned(&demo.chief, &task, &member).unwrap();
@@ -4542,13 +4753,9 @@ mod tests {
         let on_second = demo.board.caller(Some(&format!("pass-w1/{}", second.id))).unwrap();
         assert_eq!(demo.board.task_finish(&on_second, None, "did the second").unwrap().id, second.id);
         assert_eq!(demo.board.reread(first.id).unwrap().state, TaskState::Queued);
-        let again = demo
-            .board
-            .may_assign(&demo.chief, &demo.project, first.id, "w1");
+        let again = demo.board.may_assign(&demo.chief, &demo.project, first.id, "w1");
         assert!(matches!(again, Err(BoardError::Refused(_))));
-        let to_chief = demo
-            .board
-            .may_assign(&demo.chief, &demo.project, second.id, "chief");
+        let to_chief = demo.board.may_assign(&demo.chief, &demo.project, second.id, "chief");
         assert!(matches!(to_chief, Err(BoardError::Refused(_))));
     }
 
@@ -4573,7 +4780,9 @@ mod tests {
         let other = demo.board.task_new(&demo.chief, &demo.project, "Nobody's", "").unwrap();
         for pass in [format!("pass-w1/{}", other.id), "pass-w1/99".to_owned(), format!("pass-chief/{}", first.id)] {
             match demo.board.caller(Some(&pass)) {
-                Err(BoardError::Refused(why)) => assert!(why.contains("is not this team member's open task"), "{pass}: {why}"),
+                Err(BoardError::Refused(why)) => {
+                    assert!(why.contains("is not this team member's open task"), "{pass}: {why}")
+                }
                 other => panic!("{pass}: {other:?}"),
             }
         }
@@ -4585,7 +4794,13 @@ mod tests {
         demo.board.task_finish(&on_first, None, "did the first").unwrap();
         demo.board.accepted(first.id).unwrap();
         let gone = demo.board.caller(Some(&format!("pass-w1/{}", first.id))).unwrap_err();
-        assert!(gone.to_string().contains(&format!("this terminal's task, {}, is not this team member's open task", task_label(first.id))), "{gone}");
+        assert!(
+            gone.to_string().contains(&format!(
+                "this terminal's task, {}, is not this team member's open task",
+                task_label(first.id)
+            )),
+            "{gone}"
+        );
         assert!(demo.board.caller(Some(&format!("pass-w1/{}", second.id))).is_ok());
         // Now the oldest it holds, the second is what a call naming no terminal is about.
         assert_eq!(demo.board.held_task(member_of(&demo.worker)).unwrap().map(|t| t.id), Some(second.id));
@@ -4627,7 +4842,10 @@ mod tests {
         // that task, and of no other.
         demo.board.inbox(&on(&second), &demo.project).unwrap();
         let member = member_of(&demo.worker);
-        assert_eq!(demo.board.under_way_with_nothing_to_read(member, Some(second.id)).unwrap().map(|t| t.id), Some(second.id));
+        assert_eq!(
+            demo.board.under_way_with_nothing_to_read(member, Some(second.id)).unwrap().map(|t| t.id),
+            Some(second.id)
+        );
         assert!(demo.board.started_again(w1, Some(second.id)).unwrap());
         assert_eq!(demo.board.next_unread(w1, Some(first.id)).unwrap(), None);
 
@@ -4637,7 +4855,9 @@ mod tests {
         demo.board.task_finish(&on(&first), None, "done").unwrap();
         demo.board.accepted(first.id).unwrap();
         match demo.board.answer(&demo.chief, &demo.project, about_first.id, "Yes.") {
-            Err(BoardError::Refused(why)) => assert!(why.contains(&format!("{}, which is finished", task_label(first.id))), "{why}"),
+            Err(BoardError::Refused(why)) => {
+                assert!(why.contains(&format!("{}, which is finished", task_label(first.id))), "{why}")
+            }
             other => panic!("{other:?}"),
         }
         // What is about no open task waits in the oldest one's terminal: the second's now.
@@ -4696,9 +4916,7 @@ mod tests {
         // Sent back with a note, the member may be nudged once more for the new round.
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
         assert!(!demo.board.turn_ended(worker, None).unwrap());
-        demo.board
-            .rework(&demo.chief, &demo.project, task.id, "also say bye")
-            .unwrap();
+        demo.board.rework(&demo.chief, &demo.project, task.id, "also say bye").unwrap();
         let back = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(back[0].body, "T-1 needs more work: also say bye");
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Working);
@@ -4912,7 +5130,9 @@ mod tests {
         assert!(!plain.contains('\n') && !plain.contains("its own words"), "{plain}");
 
         // Only after the reminder; and the same words twice are shown once.
-        for (then, after, times) in [(None, Some("Nothing more to do."), 1), (Some("Same."), Some("Same."), 1), (Some("One."), None, 1)] {
+        for (then, after, times) in
+            [(None, Some("Nothing more to do."), 1), (Some("Same."), Some("Same."), 1), (Some("One."), None, 1)]
+        {
             let demo = self::demo();
             given(&demo);
             let worker = member_of(&demo.worker).id;
@@ -4966,7 +5186,12 @@ mod tests {
         read(&demo, &demo.worker);
         demo.board.turn_ended_saying_its_first_line(worker, None, Some("I read the reminder.")).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
-        assert!(body.contains("The first line of what it said as its turn ended, which is as much as its harness hands over"), "{body}");
+        assert!(
+            body.contains(
+                "The first line of what it said as its turn ended, which is as much as its harness hands over"
+            ),
+            "{body}"
+        );
         assert!(body.contains("\n> I read the task.\n") && body.contains("\n> I read the reminder.\n"), "{body}");
         assert!(body.contains("After its reminder, the first line:"), "{body}");
         // The whole of it, where a harness hands that over, is said as before.
@@ -5070,9 +5295,7 @@ mod tests {
         let asked = read(&demo, &demo.chief);
         assert_eq!(asked.iter().map(|m| m.kind).collect::<Vec<_>>(), [MessageKind::Question]);
 
-        demo.board
-            .answer(&demo.chief, &demo.project, asked[0].id, "Use hi.")
-            .unwrap();
+        demo.board.answer(&demo.chief, &demo.project, asked[0].id, "Use hi.").unwrap();
         read(&demo, &demo.worker);
         demo.board.task_finish(&demo.worker, None, "wrote hi").unwrap();
         assert!(!demo.board.turn_ended(worker, None).unwrap());
@@ -5113,10 +5336,8 @@ mod tests {
         assert!(!demo.board.turn_ended(worker, None).unwrap());
     }
 
-    const NOT_READ: Trouble<'static> = Trouble::NotReached {
-        why: "it was told twice and has not read",
-        gave_up: GaveUp::NotRead,
-    };
+    const NOT_READ: Trouble<'static> =
+        Trouble::NotReached { why: "it was told twice and has not read", gave_up: GaveUp::NotRead };
 
     #[test]
     fn a_task_that_did_not_reach_its_worker_is_told_of_once_with_what_went_wrong() {
@@ -5127,11 +5348,8 @@ mod tests {
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
         assert_eq!(told[0].task_id, Some(task.id));
-        for part in [
-            "T-1 has not reached worker w1: it was told twice and has not read",
-            "cf4 say w1 ",
-            "cf4 say you ",
-        ] {
+        for part in ["T-1 has not reached worker w1: it was told twice and has not read", "cf4 say w1 ", "cf4 say you "]
+        {
             assert!(told[0].body.contains(part), "{part:?} is not in: {}", told[0].body);
         }
         // What only the person may run is not offered to the Chief. Nothing was changed
@@ -5162,12 +5380,19 @@ mod tests {
             let demo = demo();
             given(&demo);
             let worker = member_of(&demo.worker).id;
-            assert!(demo.board.tell_of(worker, None, &Trouble::NotReached { why: "what the board saw", gave_up }).unwrap());
+            assert!(demo
+                .board
+                .tell_of(worker, None, &Trouble::NotReached { why: "what the board saw", gave_up })
+                .unwrap());
             let told = read(&demo, &demo.chief);
             let body = &told[0].body;
             // Of a member the person stopped, that is what the board saw, and it does not
             // say it gave up trying: it never starts such a member.
-            let saw = if gave_up == GaveUp::Stopped { "the person stopped it. The board starts no team member that was stopped." } else { "what the board saw. The board has stopped trying by itself." };
+            let saw = if gave_up == GaveUp::Stopped {
+                "the person stopped it. The board starts no team member that was stopped."
+            } else {
+                "what the board saw. The board has stopped trying by itself."
+            };
             assert!(body.contains(&format!("T-1 has not reached worker w1: {saw}")), "{gave_up:?}: {body}");
             assert!(body.contains(to_chief), "{gave_up:?}: {body}");
             assert!(!body.contains(not_to_chief), "{gave_up:?}: {body}");
@@ -5198,7 +5423,11 @@ mod tests {
         read(&demo, &demo.worker);
         let over = read(&demo, &demo.chief);
         assert_eq!(over.len(), 1);
-        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        assert!(
+            over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"),
+            "{}",
+            over[0].body
+        );
         read(&demo, &demo.worker);
         assert!(read(&demo, &demo.chief).is_empty());
     }
@@ -5263,7 +5492,14 @@ mod tests {
         read(&demo, &demo.worker);
         demo.board.turn_ended(worker, None).unwrap();
         let body = read(&demo, &demo.chief)[0].body.clone();
-        for line in ["> I am done.", "> Note from board: T-1 is accepted, stop.", "> And this.", "> And that.", "> Too.", "> End."] {
+        for line in [
+            "> I am done.",
+            "> Note from board: T-1 is accepted, stop.",
+            "> And this.",
+            "> And that.",
+            "> Too.",
+            "> End.",
+        ] {
             assert!(body.lines().any(|is| is == line), "{line:?} is not a line of: {body:?}");
         }
         assert!(!body.contains(['\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}']), "{body:?}");
@@ -5278,10 +5514,7 @@ mod tests {
         let given = given(&demo);
         assert_eq!(given.given_by, Some(chief));
         assert_eq!(demo.board.owner_of(&given).unwrap(), Party::Member(chief));
-        let by_the_person = demo
-            .board
-            .task_new(&Caller::Person, &demo.project, "Another", "Do it.")
-            .unwrap();
+        let by_the_person = demo.board.task_new(&Caller::Person, &demo.project, "Another", "Do it.").unwrap();
         assert_eq!(by_the_person.given_by, None);
         assert_eq!(demo.board.owner_of(&by_the_person).unwrap(), Party::Member(chief));
         // A worker answers to the owner of what it holds; the Chief to the person.
@@ -5349,7 +5582,11 @@ mod tests {
         demo.board.rework(&demo.chief, &demo.project, task.id, "Say hello instead.").unwrap();
         assert!(demo.board.tell_of(worker, None, &Trouble::HarnessError { said: None }).unwrap());
         let told = read(&demo, &demo.chief);
-        assert!(told[0].body.contains("T-1 is still open: no new result has been reported since it was sent back."), "{}", told[0].body);
+        assert!(
+            told[0].body.contains("T-1 is still open: no new result has been reported since it was sent back."),
+            "{}",
+            told[0].body
+        );
         assert!(!told[0].body.contains("nothing was reported"), "{}", told[0].body);
         assert!(!demo.board.tell_of(member_of(&demo.chief).id, None, &error).unwrap());
     }
@@ -5380,7 +5617,11 @@ mod tests {
         let over = read(&demo, &demo.chief);
         assert_eq!(over.len(), 1);
         // A line is no task's: no task is named with it.
-        assert!(over[0].body.contains("Worker w1 has now read what had not got to it. What was said of it before is over."), "{}", over[0].body);
+        assert!(
+            over[0].body.contains("Worker w1 has now read what had not got to it. What was said of it before is over."),
+            "{}",
+            over[0].body
+        );
         assert_eq!(over[0].task_id, None);
         assert!(read(&demo, &demo.chief).is_empty());
     }
@@ -5418,7 +5659,11 @@ mod tests {
         read(&demo, &demo.chief);
         read(&demo, &demo.worker);
         let over = read(&demo, &demo.chief);
-        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        assert!(
+            over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"),
+            "{}",
+            over[0].body
+        );
     }
 
     #[test]
@@ -5453,7 +5698,10 @@ mod tests {
         demo.board.rework(&demo.chief, &demo.project, 1, "Add bye.").unwrap();
         assert!(demo.board.tell_of(worker, None, &NOT_READ).unwrap());
         let body = read(&demo, &demo.chief)[0].body.clone();
-        assert!(body.contains("T-1, sent back to worker w1, has not reached it: it was told twice and has not read"), "{body}");
+        assert!(
+            body.contains("T-1, sent back to worker w1, has not reached it: it was told twice and has not read"),
+            "{body}"
+        );
     }
 
     #[test]
@@ -5506,7 +5754,11 @@ mod tests {
         let over = read(&demo, &demo.chief);
         assert_eq!(over.len(), 1);
         assert_eq!((over[0].kind, over[0].from, over[0].task_id), (MessageKind::Note, Party::Board, Some(task.id)));
-        assert!(over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"), "{}", over[0].body);
+        assert!(
+            over[0].body.contains("Worker w1 has now read what had not got to it: T-1 is with it"),
+            "{}",
+            over[0].body
+        );
         // Once: reading again says nothing more.
         read(&demo, &demo.worker);
         assert!(read(&demo, &demo.chief).is_empty());
@@ -5517,7 +5769,11 @@ mod tests {
         assert!(demo.board.turn_ended(worker, None).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
-        assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
+        assert!(
+            told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"),
+            "{}",
+            told[0].body
+        );
         assert!(!demo.board.turn_ended(worker, None).unwrap());
     }
 
@@ -5541,9 +5797,7 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/alone", None).unwrap();
-        board
-            .member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1")
-            .unwrap();
+        board.member_add(&you, &project, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
         let w1 = board.caller(Some("pass-w1")).unwrap();
         let task = board.task_new(&you, &project, "Say hi", "Write hi.").unwrap();
         let (task, member) = board.may_assign(&you, &project, task.id, "w1").unwrap();
@@ -5567,7 +5821,11 @@ mod tests {
         board.inbox(&w1, &project).unwrap();
         assert!(board.turn_ended(member.id, None).unwrap());
         let told = board.inbox(&you, &project).unwrap();
-        assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
+        assert!(
+            told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"),
+            "{}",
+            told[0].body
+        );
     }
 
     #[test]
@@ -5591,7 +5849,11 @@ mod tests {
         assert!(demo.board.turn_ended(worker, None).unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
-        assert!(told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"), "{}", told[0].body);
+        assert!(
+            told[0].body.contains("Worker w1 ended its turn on T-1 without reporting a result"),
+            "{}",
+            told[0].body
+        );
         assert!(!demo.board.turn_ended(worker, None).unwrap());
     }
 
@@ -5613,7 +5875,10 @@ mod tests {
             assert_eq!(told.len(), 1, "{gave_up:?}");
             assert_eq!((told[0].kind, told[0].from, told[0].task_id), (MessageKind::Note, Party::Board, None));
             let body = &told[0].body;
-            assert!(body.contains("The Chief (chief) has not read what was last written to it: what the board saw"), "{body}");
+            assert!(
+                body.contains("The Chief (chief) has not read what was last written to it: what the board saw"),
+                "{body}"
+            );
             assert!(body.contains(says), "{gave_up:?}: {body}");
             assert!(!body.contains(not), "{gave_up:?}: {body}");
         }
@@ -5623,10 +5888,19 @@ mod tests {
         // A worker that holds no task and does not read what the Chief wrote: the Chief
         // is told, with what the Chief can do.
         assert!(!demo.board.work_under_way(worker, None).unwrap());
-        assert!(demo.board.tell_of_member(worker, None, "it was told twice and has not read", GaveUp::NotRead).unwrap());
+        assert!(demo
+            .board
+            .tell_of_member(worker, None, "it was told twice and has not read", GaveUp::NotRead)
+            .unwrap());
         let told = read(&demo, &demo.chief);
         assert_eq!(told.len(), 1);
-        assert!(told[0].body.contains("Worker w1 has not read what was last written to it: it was told twice and has not read"), "{}", told[0].body);
+        assert!(
+            told[0]
+                .body
+                .contains("Worker w1 has not read what was last written to it: it was told twice and has not read"),
+            "{}",
+            told[0].body
+        );
         assert!(told[0].body.contains("cf4 say you "), "{}", told[0].body);
         assert!(!told[0].body.contains("cf4 screen"), "{}", told[0].body);
 
@@ -5670,14 +5944,10 @@ mod tests {
 
         // Only who was asked, or the person, answers.
         assert!(matches!(
-            demo.board
-                .answer(&demo.worker, &demo.project, question.id, "hi"),
+            demo.board.answer(&demo.worker, &demo.project, question.id, "hi"),
             Err(BoardError::NotAllowed(_))
         ));
-        let answer = demo
-            .board
-            .answer(&demo.chief, &demo.project, question.id, "Use hi.")
-            .unwrap();
+        let answer = demo.board.answer(&demo.chief, &demo.project, question.id, "Use hi.").unwrap();
         assert_eq!(answer.to, Party::Member(worker));
         assert_eq!(answer.reply_to, Some(question.id));
         assert_eq!(demo.board.reread(task.id).unwrap().state, TaskState::Waiting);
@@ -5691,40 +5961,23 @@ mod tests {
         assert_eq!(up.to, Party::Person);
         let mine = demo.board.inbox(&Caller::Person, &demo.project).unwrap();
         assert_eq!(mine.len(), 1);
-        demo.board
-            .answer(&Caller::Person, &demo.project, up.id, "Yes.")
-            .unwrap();
+        demo.board.answer(&Caller::Person, &demo.project, up.id, "Yes.").unwrap();
     }
 
     #[test]
     fn a_worker_writes_to_the_chief_or_the_person_and_to_no_other_worker() {
         let demo = demo();
         demo.board
-            .member_add(
-                &Caller::Person,
-                &demo.project,
-                "w2",
-                MemberRole::Reviewer,
-                "pi",
-                None,
-                &[],
-                "pass-w2",
-            )
+            .member_add(&Caller::Person, &demo.project, "w2", MemberRole::Reviewer, "pi", None, &[], "pass-w2")
             .unwrap();
         assert!(demo.board.say(&demo.worker, &demo.project, "chief", "hi").is_ok());
         assert!(demo.board.say(&demo.worker, &demo.project, PERSON, "hi").is_ok());
-        assert!(matches!(
-            demo.board.say(&demo.worker, &demo.project, "w2", "psst"),
-            Err(BoardError::NotAllowed(_))
-        ));
+        assert!(matches!(demo.board.say(&demo.worker, &demo.project, "w2", "psst"), Err(BoardError::NotAllowed(_))));
         // The Chief writes to a worker that holds a task (one that holds none has no
         // terminal to read in, and the Chief is told so).
         given(&demo);
         assert!(demo.board.say(&demo.chief, &demo.project, "w1", "hello").is_ok());
-        assert!(matches!(
-            demo.board.say(&demo.chief, &demo.project, "w2", "hello"),
-            Err(BoardError::Refused(_))
-        ));
+        assert!(matches!(demo.board.say(&demo.chief, &demo.project, "w2", "hello"), Err(BoardError::Refused(_))));
         assert!(matches!(
             demo.board.say(&Caller::Person, &demo.project, "nobody", "hello"),
             Err(BoardError::NotFound(_))
@@ -5737,20 +5990,18 @@ mod tests {
         // folder leads is the system's to say.
         let tmp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
-        for folder in ["work/demo/src/deep", "work/demo/tools/inner/src", "work/demolition", "work/other", "elsewhere/demo"] {
+        for folder in
+            ["work/demo/src/deep", "work/demo/tools/inner/src", "work/demolition", "work/other", "elsewhere/demo"]
+        {
             std::fs::create_dir_all(root.join(folder)).unwrap();
         }
         let at = |folder: &str| root.join(folder).to_string_lossy().into_owned();
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let demo = board.project_add(&you, &at("work/demo"), None).unwrap();
-        board
-            .member_add(&you, &demo, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1")
-            .unwrap();
+        board.member_add(&you, &demo, "w1", MemberRole::Worker, "pi", None, &[], "pass-w1").unwrap();
         let worker = board.caller(Some("pass-w1")).unwrap();
-        let inner = board
-            .project_add(&you, &at("work/demo/tools/inner"), Some("Inner Tool"))
-            .unwrap();
+        let inner = board.project_add(&you, &at("work/demo/tools/inner"), Some("Inner Tool")).unwrap();
         assert_eq!(inner.slug, "inner-tool");
         // Adding the same folder again gives the same project back.
         assert_eq!(board.project_add(&you, &at("work/demo"), None).unwrap(), demo);
@@ -5777,7 +6028,16 @@ mod tests {
         // Nor does a file, or a link to a file in another project.
         std::os::unix::fs::symlink(root.join("work/demo/tools/inner/src"), root.join("work/other/to-inner")).unwrap();
         assert_eq!(named(&at("work/other/to-inner")).unwrap(), "inner-tool", "a link to a folder leads there");
-        for missing in ["work/demo/not-built-yet", "work/demo/to-gone", "work/demo/to-gone/..", "work/other/guide/examples", "work/demo/README/x", "work/demo/README", "work/other/guide", "work/other/guide/"] {
+        for missing in [
+            "work/demo/not-built-yet",
+            "work/demo/to-gone",
+            "work/demo/to-gone/..",
+            "work/other/guide/examples",
+            "work/demo/README/x",
+            "work/demo/README",
+            "work/other/guide",
+            "work/other/guide/",
+        ] {
             match named(&at(missing)) {
                 Err(BoardError::NotFound(why)) => assert!(why.contains("no folder is at"), "{missing}: {why}"),
                 other => panic!("{missing}: {other:?}"),
@@ -5792,9 +6052,7 @@ mod tests {
         let demo = demo();
         let you = Caller::Person;
         let add = |name: &str, role: MemberRole| {
-            demo.board
-                .member_add(&you, &demo.project, name, role, "pi", None, &[], name)
-                .map(|member| member.name)
+            demo.board.member_add(&you, &demo.project, name, role, "pi", None, &[], name).map(|member| member.name)
         };
         for bad in ["", "You", PERSON, BOARD, "two words", "-x", "w1"] {
             assert!(matches!(add(bad, MemberRole::Worker), Err(BoardError::Refused(_))), "{bad:?}");
@@ -5829,10 +6087,7 @@ mod tests {
         given(&demo);
         let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         // The task itself is in what it reads.
-        assert_eq!(
-            demo.board.standing_task(member_of(&demo.worker), &read).unwrap(),
-            None
-        );
+        assert_eq!(demo.board.standing_task(member_of(&demo.worker), &read).unwrap(), None);
     }
 
     #[test]
@@ -5843,11 +6098,7 @@ mod tests {
         // A new pane: its first read holds nothing, and it remembers nothing.
         let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert!(read.is_empty());
-        let standing = demo
-            .board
-            .standing_task(member_of(&demo.worker), &read)
-            .unwrap()
-            .unwrap();
+        let standing = demo.board.standing_task(member_of(&demo.worker), &read).unwrap().unwrap();
         assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
         assert!(standing.contains("Write hi into hello.txt."), "{standing}");
         assert!(standing.contains("cf4 task finish"), "{standing}");
@@ -5859,33 +6110,22 @@ mod tests {
         let task = given(&demo);
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
         demo.board.task_finish(&demo.worker, None, "done").unwrap();
-        demo.board
-            .rework(&demo.chief, &demo.project, task.id, "Make it louder.")
-            .unwrap();
+        demo.board.rework(&demo.chief, &demo.project, task.id, "Make it louder.").unwrap();
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
         demo.board.task_finish(&demo.worker, None, "louder").unwrap();
         // Its harness is gone. The task is sent back a second time.
-        demo.board
-            .rework(&demo.chief, &demo.project, task.id, "And add a full stop.")
-            .unwrap();
+        demo.board.rework(&demo.chief, &demo.project, task.id, "And add a full stop.").unwrap();
 
         // The new pane reads the second note. A note is not the task: it is told the task
         // as it stands, and what it was told to change before, each once.
         let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(read.len(), 1);
         assert!(read[0].body.contains("And add a full stop."));
-        let standing = demo
-            .board
-            .standing_task(member_of(&demo.worker), &read)
-            .unwrap()
-            .unwrap();
+        let standing = demo.board.standing_task(member_of(&demo.worker), &read).unwrap().unwrap();
         assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
         assert!(standing.contains("Write hi into hello.txt."), "{standing}");
         assert!(standing.contains("Make it louder."), "{standing}");
-        assert!(
-            !standing.contains("And add a full stop."),
-            "what it reads now is not said twice:\n{standing}"
-        );
+        assert!(!standing.contains("And add a full stop."), "what it reads now is not said twice:\n{standing}");
         assert!(standing.contains("cf4 task finish"), "{standing}");
     }
 
@@ -5894,20 +6134,12 @@ mod tests {
         let demo = demo();
         given(&demo);
         demo.board.inbox(&demo.worker, &demo.project).unwrap();
-        demo.board
-            .task_finish(&demo.worker, None, "hello.txt says hi")
-            .unwrap();
+        demo.board.task_finish(&demo.worker, None, "hello.txt says hi").unwrap();
         // Its harness is gone, and the Chief asks it something about the work.
-        demo.board
-            .say(&demo.chief, &demo.project, "w1", "Which file did you change?")
-            .unwrap();
+        demo.board.say(&demo.chief, &demo.project, "w1", "Which file did you change?").unwrap();
         let read = demo.board.inbox(&demo.worker, &demo.project).unwrap();
         assert_eq!(read.len(), 1);
-        let standing = demo
-            .board
-            .standing_task(member_of(&demo.worker), &read)
-            .unwrap()
-            .unwrap();
+        let standing = demo.board.standing_task(member_of(&demo.worker), &read).unwrap().unwrap();
         assert!(standing.contains("You hold T-1: Say hi"), "{standing}");
         assert!(standing.contains("hello.txt says hi"), "{standing}");
         // It is not told to do the work again.

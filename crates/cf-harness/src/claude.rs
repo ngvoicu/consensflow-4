@@ -8,8 +8,8 @@
 
 mod record;
 
-use crate::{Conversation, Named, 
-    sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch,
+use crate::{
+    sh_quoted, Conversation, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named,
     StatusSource,
 };
 
@@ -96,10 +96,8 @@ const MODELS_ARGS: [&str; 9] = [
 /// listed, marked so. Fails where it lists no model.
 fn models_listed(response: &serde_json::Value, at: i64) -> Result<cf_proto::ModelListing, String> {
     use serde_json::Value;
-    let rows = response
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or("Claude Code's initialize answer has no models")?;
+    let rows =
+        response.get("models").and_then(Value::as_array).ok_or("Claude Code's initialize answer has no models")?;
     let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
     let pointed = rows
         .iter()
@@ -263,16 +261,10 @@ impl Harness for Claude {
         let mut files = Vec::new();
         // The commands a member has, one by one: `cf4 *` would also name what is the person's
         // alone, such as stopping the host.
-        let mut allowed: Vec<String> = MEMBER_COMMANDS
-            .iter()
-            .map(|command| format!("Bash(cf4 {command})"))
-            .collect();
+        let mut allowed: Vec<String> = MEMBER_COMMANDS.iter().map(|command| format!("Bash(cf4 {command})")).collect();
         if let Some(mcp) = member.mcp {
-            let env: serde_json::Map<String, serde_json::Value> = mcp
-                .env
-                .iter()
-                .map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str())))
-                .collect();
+            let env: serde_json::Map<String, serde_json::Value> =
+                mcp.env.iter().map(|(name, value)| (name.clone(), serde_json::Value::from(value.as_str()))).collect();
             let mut servers = serde_json::Map::new();
             servers.insert(
                 mcp.name.clone(),
@@ -286,10 +278,7 @@ impl Harness for Claude {
             let config = member.launch_dir.join("mcp.json");
             args.push("--mcp-config".to_owned());
             args.push(config.to_string_lossy().into_owned());
-            files.push(LaunchFile {
-                path: config,
-                contents: serde_json::json!({ "mcpServers": servers }).to_string(),
-            });
+            files.push(LaunchFile { path: config, contents: serde_json::json!({ "mcpServers": servers }).to_string() });
             allowed.insert(0, format!("mcp__{}", mcp.name));
         }
         // Each of these two takes a list: the option that follows ends it, so that none of
@@ -409,7 +398,10 @@ mod tests {
 
     #[test]
     fn a_folder_with_a_space_or_a_quote_in_its_name_is_one_word_for_the_shell() {
-        assert_eq!(sh_quoted("/Users/me/Library/Application Support/cf4"), "'/Users/me/Library/Application Support/cf4'");
+        assert_eq!(
+            sh_quoted("/Users/me/Library/Application Support/cf4"),
+            "'/Users/me/Library/Application Support/cf4'"
+        );
         assert_eq!(sh_quoted("/it's/here"), "'/it'\\''s/here'");
     }
 
@@ -629,10 +621,7 @@ mod tests {
             let ended = Ended { at: AT, code: Some(1), by_itself: true, ..Ended::default() };
             assert_eq!(read.exchange.listing(&ended).unwrap_err(), "claude -p ended before it answered");
             let read = Claude.model_read(&place(Path::new("/cf"))).unwrap();
-            assert_eq!(
-                read.exchange.listing(&Ended::default()).unwrap_err(),
-                "claude -p did not answer within 30 s"
-            );
+            assert_eq!(read.exchange.listing(&Ended::default()).unwrap_err(), "claude -p did not answer within 30 s");
         }
     }
 }

@@ -49,27 +49,18 @@ impl Line {
                 .map(|terminal| terminal.pane_id.clone())
                 .ok_or_else(|| format!("{member} has no terminal of {task}"))?,
         };
-        let attach = HostRequest::PaneAttach {
-            pane_id: pane_id.clone(),
-            since_seq: None,
-        };
+        let attach = HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
         let shown = match self.client.request(attach).await {
-            Ok(HostResponse::PaneAttached {
-                pane, replay_base64, ..
-            }) => {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(replay_base64)
-                    .map_err(|e| e.to_string())?;
+            Ok(HostResponse::PaneAttached { pane, replay_base64, .. }) => {
+                let bytes =
+                    base64::engine::general_purpose::STANDARD.decode(replay_base64).map_err(|e| e.to_string())?;
                 render::screen(pane.rows, pane.cols, &bytes)
             }
             Ok(HostResponse::Error { message, .. }) => return Err(message),
             Ok(other) => return Err(format!("the host answered something else: {other:?}")),
             Err(e) => return Err(format!("the host did not answer: {e}")),
         };
-        let _ = self
-            .client
-            .request(HostRequest::PaneDetach { pane_id, attach: None })
-            .await;
+        let _ = self.client.request(HostRequest::PaneDetach { pane_id, attach: None }).await;
         Ok(shown)
     }
 
@@ -169,9 +160,7 @@ pub fn is_relay(args: &[String], cwd: &Path) -> bool {
 /// Serves the host of another computer on `socket`, through `ssh <ssh> <far…>`: until it cannot.
 #[cfg(unix)]
 fn remote(socket: &Path, ssh: &str, far: &[String], err: &mut dyn Write) -> u8 {
-    let program = cf_process::Program::new("ssh")
-        .args(["-o", "BatchMode=yes", "-T", ssh])
-        .args(far.iter().cloned());
+    let program = cf_process::Program::new("ssh").args(["-o", "BatchMode=yes", "-T", ssh]).args(far.iter().cloned());
     let _ = writeln!(err, "cf4: the host of {ssh} is served on {}", socket.display());
     match remote::serve(socket, &program) {
         Ok(()) => 0,
@@ -231,10 +220,7 @@ pub fn run(
     if env.os("CF4_MEMBER").is_some_and(|pass| pass.is_empty()) {
         // An empty pass is no pass, and no pass is the person. An agent whose pass was
         // emptied on the way (a subshell, a script) must not become the person by it.
-        let _ = writeln!(
-            err,
-            "cf4: CF4_MEMBER is set and empty; the board cannot tell which team member this is"
-        );
+        let _ = writeln!(err, "cf4: CF4_MEMBER is set and empty; the board cannot tell which team member this is");
         return 2;
     }
     let socket = match socket_of(&invocation, env) {
@@ -244,10 +230,7 @@ pub fn run(
             return 2;
         }
     };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         let _ = writeln!(err, "cf4: could not start");
         return 2;
     };
@@ -306,11 +289,7 @@ pub fn run(
             return 2;
         }
         Err(_) => {
-            let _ = writeln!(
-                err,
-                "cf4: no ConsensFlow host is running on {}",
-                socket.display()
-            );
+            let _ = writeln!(err, "cf4: no ConsensFlow host is running on {}", socket.display());
             return 2;
         }
     };
@@ -326,28 +305,20 @@ pub fn run(
         // Each was done above, with no line of cf4's own to the host.
         Command::Help | Command::TurnSaid { .. } | Command::Relay | Command::Remote { .. } => 0,
         Command::Mcp => {
-            let role = env
-                .text("CF4_ROLE")
-                .and_then(cf_proto::MemberRole::from_word)
-                .unwrap_or(cf_proto::MemberRole::Worker);
+            let role =
+                env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
             // The role's text, with "do with your own hands" as it was when the terminal
             // was started.
-            let brief = env
-                .text("CF4_BRIEF")
-                .map(|_| {
-                    let held: Vec<cf_proto::MemberRole> = env
-                        .text("CF4_ROLES")
-                        .unwrap_or_default()
-                        .split(',')
-                        .filter_map(cf_proto::MemberRole::from_word)
-                        .collect();
-                    cf_engine::text::role_brief(role, env.text("CF4_OWN_HANDS") == Some("1"), &held)
-                });
-            let served = mcp::Served {
-                role,
-                session_key: env.text("CF4_SESSION_META"),
-                brief: brief.as_deref(),
-            };
+            let brief = env.text("CF4_BRIEF").map(|_| {
+                let held: Vec<cf_proto::MemberRole> = env
+                    .text("CF4_ROLES")
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter_map(cf_proto::MemberRole::from_word)
+                    .collect();
+                cf_engine::text::role_brief(role, env.text("CF4_OWN_HANDS") == Some("1"), &held)
+            });
+            let served = mcp::Served { role, session_key: env.text("CF4_SESSION_META"), brief: brief.as_deref() };
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;
                 let text = render::reply(&reply);

@@ -25,19 +25,12 @@ impl PaneRegistry {
     }
 
     pub fn get(&self, pane_id: &str) -> Option<Arc<PaneHandle>> {
-        self.panes
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(pane_id).cloned())
+        self.panes.lock().ok().and_then(|guard| guard.get(pane_id).cloned())
     }
 
     pub fn list(&self) -> Vec<PaneSummary> {
-        let handles: Vec<Arc<PaneHandle>> = self
-            .panes
-            .lock()
-            .ok()
-            .map(|guard| guard.values().cloned().collect())
-            .unwrap_or_default();
+        let handles: Vec<Arc<PaneHandle>> =
+            self.panes.lock().ok().map(|guard| guard.values().cloned().collect()).unwrap_or_default();
         handles.into_iter().map(|h| summary_of(h.snapshot())).collect()
     }
 
@@ -61,11 +54,7 @@ impl PaneRegistry {
     }
 
     pub fn kill(&self, pane_id: &str) -> bool {
-        let removed = self
-            .panes
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(pane_id));
+        let removed = self.panes.lock().ok().and_then(|mut guard| guard.remove(pane_id));
         if let Some(pane) = removed {
             pane.kill();
             true
@@ -79,22 +68,14 @@ impl PaneRegistry {
     /// it is gone, `false` when something is still running or that cannot be told; `None`
     /// when no such pane is held here, which says nothing about what it started.
     pub fn kill_and_wait(&self, pane_id: &str) -> Option<bool> {
-        let removed = self
-            .panes
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.remove(pane_id))?;
+        let removed = self.panes.lock().ok().and_then(|mut guard| guard.remove(pane_id))?;
         removed.kill();
         Some(removed.wait_ended())
     }
 
     pub fn kill_all(&self) {
-        let all: Vec<Arc<PaneHandle>> = self
-            .panes
-            .lock()
-            .ok()
-            .map(|mut guard| guard.drain().map(|(_, v)| v).collect())
-            .unwrap_or_default();
+        let all: Vec<Arc<PaneHandle>> =
+            self.panes.lock().ok().map(|mut guard| guard.drain().map(|(_, v)| v).collect()).unwrap_or_default();
         for pane in &all {
             pane.kill();
         }

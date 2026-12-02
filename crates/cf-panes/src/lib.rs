@@ -8,6 +8,4 @@ pub mod terminal_queries;
 
 pub use pty::{PaneConfig, PaneError, PaneEvent, PaneHandle, PaneSnapshot};
 pub use ring::{ReplayChunk, ScrollbackRing};
-pub use terminal_queries::{
-    Osc7501State, ProgramStatusTable, QueryScanner, ScanOutcome, OSC_7501_QUERY_REPLY_BODY,
-};
+pub use terminal_queries::{Osc7501State, ProgramStatusTable, QueryScanner, ScanOutcome, OSC_7501_QUERY_REPLY_BODY};

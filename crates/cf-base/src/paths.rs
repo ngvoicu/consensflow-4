@@ -73,7 +73,8 @@ fn program_found(search: Option<&OsStr>, extensions: Option<&OsStr>, name: &str)
 
 /// `PATH` with `first` before the rest of it, joined as this system joins it.
 pub fn with_first(first: &Path, rest: Option<&OsStr>) -> OsString {
-    let all = std::iter::once(first.to_path_buf()).chain(rest.map(|rest| std::env::split_paths(rest).collect::<Vec<_>>()).unwrap_or_default());
+    let all = std::iter::once(first.to_path_buf())
+        .chain(rest.map(|rest| std::env::split_paths(rest).collect::<Vec<_>>()).unwrap_or_default());
     std::env::join_paths(all).unwrap_or_else(|_| first.as_os_str().to_owned())
 }
 

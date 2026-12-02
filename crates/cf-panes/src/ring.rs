@@ -71,40 +71,24 @@ impl ScrollbackRing {
     /// Everything the ring holds, with the modes that were switched in what it no longer
     /// holds in front. Nothing is in front while the ring still holds its beginning.
     fn all_held(&self) -> Vec<u8> {
-        let mut bytes = if self.start_seq > 0 {
-            self.lost.restore()
-        } else {
-            Vec::new()
-        };
+        let mut bytes = if self.start_seq > 0 { self.lost.restore() } else { Vec::new() };
         bytes.extend(self.buf.iter().copied());
         bytes
     }
 
     pub fn replay_since(&self, since_seq: Option<u64>) -> ReplayChunk {
         match since_seq {
-            None => ReplayChunk {
-                bytes: self.all_held(),
-                seq: self.end_seq,
-                truncated: self.start_seq > 0,
-            },
-            Some(cursor) if cursor >= self.end_seq => ReplayChunk {
-                bytes: Vec::new(),
-                seq: self.end_seq,
-                truncated: false,
-            },
-            Some(cursor) if cursor < self.start_seq => ReplayChunk {
-                bytes: self.all_held(),
-                seq: self.end_seq,
-                truncated: true,
-            },
+            None => ReplayChunk { bytes: self.all_held(), seq: self.end_seq, truncated: self.start_seq > 0 },
+            Some(cursor) if cursor >= self.end_seq => {
+                ReplayChunk { bytes: Vec::new(), seq: self.end_seq, truncated: false }
+            }
+            Some(cursor) if cursor < self.start_seq => {
+                ReplayChunk { bytes: self.all_held(), seq: self.end_seq, truncated: true }
+            }
             Some(cursor) => {
                 let offset = usize::try_from(cursor - self.start_seq).unwrap_or(0);
                 let bytes: Vec<u8> = self.buf.iter().skip(offset).copied().collect();
-                ReplayChunk {
-                    bytes,
-                    seq: self.end_seq,
-                    truncated: false,
-                }
+                ReplayChunk { bytes, seq: self.end_seq, truncated: false }
             }
         }
     }

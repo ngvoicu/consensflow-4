@@ -79,14 +79,7 @@ fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
                 }
             }
             let started = words.collect::<Vec<_>>().join(" ");
-            Some(Listed {
-                pid,
-                parent,
-                group,
-                session: None,
-                tty,
-                started,
-            })
+            Some(Listed { pid, parent, group, session: None, tty, started })
         })
         .collect()
 }
@@ -95,10 +88,7 @@ fn parse_as(listing: &str, with_terminals: bool) -> Vec<Listed> {
 /// takes several times as long over this as over [`listed_quickly`].
 #[cfg(unix)]
 fn listed() -> Option<Vec<Listed>> {
-    let done = Program::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid=,tty=,stat=,lstart="])
-        .output()
-        .ok()?;
+    let done = Program::new("ps").args(["-axo", "pid=,ppid=,pgid=,tty=,stat=,lstart="]).output().ok()?;
     let all = parse(&String::from_utf8_lossy(&done.stdout));
     // A list with nobody in it is a list that could not be read.
     (done.success() && !all.is_empty()).then(|| with_sessions(all))
@@ -126,10 +116,7 @@ fn with_sessions(mut all: Vec<Listed>) -> Vec<Listed> {
 /// started it.
 #[cfg(unix)]
 fn listed_quickly() -> Option<Vec<Listed>> {
-    let done = Program::new("ps")
-        .args(["-axo", "pid=,ppid=,pgid=,lstart="])
-        .output()
-        .ok()?;
+    let done = Program::new("ps").args(["-axo", "pid=,ppid=,pgid=,lstart="]).output().ok()?;
     let all = parse_as(&String::from_utf8_lossy(&done.stdout), false);
     (done.success() && !all.is_empty()).then(|| with_sessions(all))
 }
@@ -137,10 +124,7 @@ fn listed_quickly() -> Option<Vec<Listed>> {
 /// The terminal one process is attached to.
 #[cfg(unix)]
 fn terminal_of(pid: u32) -> Option<String> {
-    let done = Program::new("ps")
-        .args(["-o", "tty=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let done = Program::new("ps").args(["-o", "tty=", "-p", &pid.to_string()]).output().ok()?;
     terminal(&String::from_utf8_lossy(&done.stdout))
 }
 
@@ -177,38 +161,23 @@ fn alive(all: &[Listed], root: &Root) -> bool {
 /// number to no new process while it has members, so the number is another's only when a
 /// process has it now that is not the leader of then.
 fn same_still(all: &[Listed], led: &Led) -> bool {
-    all.iter()
-        .find(|p| p.pid == led.id)
-        .is_none_or(|p| p.started == led.leader_started)
+    all.iter().find(|p| p.pid == led.id).is_none_or(|p| p.started == led.leader_started)
 }
 
 /// The group `root` led, when it led one.
 fn own_group(root: &Root) -> Option<Led> {
-    (root.group == root.pid).then(|| Led {
-        id: root.group,
-        leader_started: root.started.clone(),
-    })
+    (root.group == root.pid).then(|| Led { id: root.group, leader_started: root.started.clone() })
 }
 
 /// The session `root` led, when it led one.
 fn own_session(root: &Root) -> Option<Led> {
-    (root.session == root.pid).then(|| Led {
-        id: root.session,
-        leader_started: root.started.clone(),
-    })
+    (root.session == root.pid).then(|| Led { id: root.session, leader_started: root.started.clone() })
 }
 
 /// The groups led by one of `members`. A group that a member is merely in is not among them:
 /// it may hold processes that are nobody's here.
 fn groups_led_by(members: &[Listed]) -> Vec<Led> {
-    members
-        .iter()
-        .filter(|p| p.group == p.pid)
-        .map(|p| Led {
-            id: p.pid,
-            leader_started: p.started.clone(),
-        })
-        .collect()
+    members.iter().filter(|p| p.group == p.pid).map(|p| Led { id: p.pid, leader_started: p.started.clone() }).collect()
 }
 
 /// The sessions led by one of `members`: a member that began a session of its own, seen
@@ -217,10 +186,7 @@ fn sessions_led_by(members: &[Listed]) -> Vec<Led> {
     members
         .iter()
         .filter(|p| p.session == Some(p.pid))
-        .map(|p| Led {
-            id: p.pid,
-            leader_started: p.started.clone(),
-        })
+        .map(|p| Led { id: p.pid, leader_started: p.started.clone() })
         .collect()
 }
 
@@ -236,10 +202,7 @@ impl Marks {
     fn of(all: &[Listed], root: &Root, tree: &[Listed]) -> Self {
         let mut marks = Self::default();
         marks.add(tree);
-        for (own, into) in [
-            (own_group(root), &mut marks.groups),
-            (own_session(root), &mut marks.sessions),
-        ] {
+        for (own, into) in [(own_group(root), &mut marks.groups), (own_session(root), &mut marks.sessions)] {
             if let Some(own) = own.filter(|own| same_still(all, own)) {
                 if !into.contains(&own) {
                     into.push(own);
@@ -264,13 +227,8 @@ impl Marks {
 
     /// Whether a process is in one of the groups or sessions, each still the one it was.
     fn hold(&self, all: &[Listed], p: &Listed) -> bool {
-        self.groups
-            .iter()
-            .any(|group| p.group == group.id && same_still(all, group))
-            || self
-                .sessions
-                .iter()
-                .any(|session| p.session == Some(session.id) && same_still(all, session))
+        self.groups.iter().any(|group| p.group == group.id && same_still(all, group))
+            || self.sessions.iter().any(|session| p.session == Some(session.id) && same_still(all, session))
     }
 }
 
@@ -278,17 +236,11 @@ impl Marks {
 /// leads, however far down.
 fn with_what_they_started(all: &[Listed], mut found: HashSet<u32>, me: u32) -> Vec<Listed> {
     loop {
-        let leaders: HashSet<u32> = all
-            .iter()
-            .filter(|p| found.contains(&p.pid) && p.group == p.pid)
-            .map(|p| p.pid)
-            .collect();
+        let leaders: HashSet<u32> =
+            all.iter().filter(|p| found.contains(&p.pid) && p.group == p.pid).map(|p| p.pid).collect();
         let before = found.len();
         for p in all {
-            if p.pid > 1
-                && p.pid != me
-                && (found.contains(&p.parent) || leaders.contains(&p.group))
-            {
+            if p.pid > 1 && p.pid != me && (found.contains(&p.parent) || leaders.contains(&p.group)) {
                 found.insert(p.pid);
             }
         }
@@ -296,10 +248,7 @@ fn with_what_they_started(all: &[Listed], mut found: HashSet<u32>, me: u32) -> V
             break;
         }
     }
-    all.iter()
-        .filter(|p| found.contains(&p.pid))
-        .cloned()
-        .collect()
+    all.iter().filter(|p| found.contains(&p.pid)).cloned().collect()
 }
 
 /// The processes that are `root`'s, `root` included while it runs: every process on the
@@ -314,10 +263,7 @@ fn tree_of(all: &[Listed], root: &Root, me: u32) -> Vec<Listed> {
     let mut found: HashSet<u32> = HashSet::new();
     if alive(all, root) {
         found.insert(root.pid);
-        let terminal = all
-            .iter()
-            .find(|p| p.pid == root.pid)
-            .and_then(|p| p.tty.as_deref());
+        let terminal = all.iter().find(|p| p.pid == root.pid).and_then(|p| p.tty.as_deref());
         if let Some(terminal) = terminal {
             for p in all {
                 if p.pid > 1 && p.pid != me && p.tty.as_deref() == Some(terminal) {
@@ -326,10 +272,8 @@ fn tree_of(all: &[Listed], root: &Root, me: u32) -> Vec<Listed> {
             }
         }
     }
-    let own = Marks {
-        groups: own_group(root).into_iter().collect(),
-        sessions: own_session(root).into_iter().collect(),
-    };
+    let own =
+        Marks { groups: own_group(root).into_iter().collect(), sessions: own_session(root).into_iter().collect() };
     for p in all {
         if p.pid > 1 && p.pid != me && own.hold(all, p) {
             found.insert(p.pid);
@@ -345,10 +289,7 @@ fn left_of(now: &[Listed], known: &[Listed], marks: &Marks, me: u32) -> Vec<List
     let found: HashSet<u32> = now
         .iter()
         .filter(|p| p.pid > 1 && p.pid != me)
-        .filter(|p| {
-            known.iter().any(|was| was.pid == p.pid && was.started == p.started)
-                || marks.hold(now, p)
-        })
+        .filter(|p| known.iter().any(|was| was.pid == p.pid && was.started == p.started) || marks.hold(now, p))
         .map(|p| p.pid)
         .collect();
     with_what_they_started(now, found, me)
@@ -380,13 +321,7 @@ fn may_signal(all: &[Listed], pid: u32, me: u32) -> bool {
 /// Whether `pid` is inside one of the trees whose programs are `roots`. `on_terminal` is the
 /// terminal `pid` is attached to: a process left on a running root's own terminal is that
 /// root's, whoever started it has ended since.
-fn under(
-    all: &[Listed],
-    pid: u32,
-    on_terminal: Option<&str>,
-    roots: &[Root],
-    me: u32,
-) -> bool {
+fn under(all: &[Listed], pid: u32, on_terminal: Option<&str>, roots: &[Root], me: u32) -> bool {
     roots.iter().any(|root| {
         tree_of(all, root, me).iter().any(|member| member.pid == pid)
             // A terminal's name is used again once its program has ended: it says whose a
@@ -418,22 +353,13 @@ pub fn is_under(pid: u32, roots: &[Root]) -> Option<bool> {
 /// [`end`] and [`is_under`] to know it by later.
 #[cfg(unix)]
 pub fn known(pid: u32) -> Option<Root> {
-    let done = Program::new("ps")
-        .args(["-o", "pgid=,tty=,lstart=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let done = Program::new("ps").args(["-o", "pgid=,tty=,lstart=", "-p", &pid.to_string()]).output().ok()?;
     let line = String::from_utf8_lossy(&done.stdout);
     let mut words = line.split_whitespace();
     let group = words.next()?.parse().ok()?;
     let tty = terminal(words.next()?);
     let started = words.collect::<Vec<_>>().join(" ");
-    (!started.is_empty()).then_some(Root {
-        pid,
-        started,
-        tty,
-        group,
-        session: session_of(pid).unwrap_or(0),
-    })
+    (!started.is_empty()).then_some(Root { pid, started, tty, group, session: session_of(pid).unwrap_or(0) })
 }
 
 #[cfg(windows)]
@@ -455,20 +381,12 @@ pub fn known_session_leader(pid: u32) -> Option<Root> {
 
 #[cfg(unix)]
 pub fn known_session_leader(pid: u32) -> Option<Root> {
-    known(pid).map(|root| Root {
-        group: pid,
-        session: pid,
-        ..root
-    })
+    known(pid).map(|root| Root { group: pid, session: pid, ..root })
 }
 
 #[cfg(unix)]
 fn signal(name: &str, all: &[Listed], chosen: &[Listed], me: u32) {
-    let pids: Vec<String> = chosen
-        .iter()
-        .filter(|p| may_signal(all, p.pid, me))
-        .map(|p| p.pid.to_string())
-        .collect();
+    let pids: Vec<String> = chosen.iter().filter(|p| may_signal(all, p.pid, me)).map(|p| p.pid.to_string()).collect();
     if pids.is_empty() {
         return;
     }
@@ -479,14 +397,8 @@ fn signal(name: &str, all: &[Listed], chosen: &[Listed], me: u32) {
 /// line. Shown and never gone by: nothing is anyone's, and nothing is ended, on a name.
 #[cfg(unix)]
 pub fn command_of(pid: u32) -> Option<String> {
-    let done = Program::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
-    let line = String::from_utf8_lossy(&done.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let done = Program::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output().ok()?;
+    let line = String::from_utf8_lossy(&done.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
     (!line.is_empty()).then_some(line)
 }
 
@@ -499,10 +411,7 @@ pub fn command_of(_pid: u32) -> Option<String> {
 /// system gives that path whole (a path may hold spaces). Shown and never gone by.
 #[cfg(unix)]
 pub fn program_of(pid: u32) -> Option<String> {
-    let done = Program::new("ps")
-        .args(["-o", "comm=", "-p", &pid.to_string()])
-        .output()
-        .ok()?;
+    let done = Program::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
     let path = String::from_utf8_lossy(&done.stdout).trim().to_owned();
     let name = path.rsplit('/').next().unwrap_or_default().to_owned();
     (!name.is_empty()).then_some(name)
@@ -537,10 +446,8 @@ pub fn working_in(dir: &std::path::Path) -> Option<Vec<u32>> {
             .collect();
         return Some(found);
     }
-    let lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"]
-        .into_iter()
-        .find(|at| std::path::Path::new(at).is_file())
-        .unwrap_or("lsof");
+    let lsof =
+        ["/usr/sbin/lsof", "/usr/bin/lsof"].into_iter().find(|at| std::path::Path::new(at).is_file()).unwrap_or("lsof");
     // One look at a time: a lister stands in the folder it looks at, and two that look at
     // one folder at once would each take the other for somebody working there.
     static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -571,10 +478,7 @@ pub fn working_in(_dir: &std::path::Path) -> Option<Vec<u32>> {
 /// not in its own list: how it writes the folder's name is then not known.
 fn working_where(listing: &str, lister: u32, me: u32) -> Option<Vec<u32>> {
     let found = working_folders(listing);
-    let here = found
-        .iter()
-        .find(|at| at.pid == lister)
-        .map(|at| at.folder.clone())?;
+    let here = found.iter().find(|at| at.pid == lister).map(|at| at.folder.clone())?;
     // Inside it is whatever begins with its name and a slash: a folder beside it whose name
     // only begins the same is another folder.
     let inside = format!("{}/", here.trim_end_matches('/'));
@@ -614,11 +518,7 @@ fn working_folders(listing: &str) -> Vec<WorksIn> {
         } else if let Some(number) = line.strip_prefix('R') {
             parent = number.parse::<u32>().ok();
         } else if let (Some(folder), Some(pid)) = (line.strip_prefix('n'), pid) {
-            found.push(WorksIn {
-                pid,
-                parent,
-                folder: folder.to_owned(),
-            });
+            found.push(WorksIn { pid, parent, folder: folder.to_owned() });
         }
     }
     found
@@ -720,13 +620,7 @@ mod tests {
     }
 
     fn root(pid: u32, started: &str, tty: &str) -> Root {
-        Root {
-            pid,
-            started: started.to_owned(),
-            tty: Some(tty.to_owned()),
-            group: pid,
-            session: pid,
-        }
+        Root { pid, started: started.to_owned(), tty: Some(tty.to_owned()), group: pid, session: pid }
     }
 
     /// The two panes' programs of the listing above.
@@ -777,10 +671,7 @@ mod tests {
         let nobody = root(999, "Fri Nov 27 10:00:00 2026", "ttys007");
         assert!(tree_of(&without(&[400]), &nobody, 100).is_empty());
         // The program that asks is never a member, even when it sits inside the tree.
-        let host = Root {
-            tty: None,
-            ..root(100, "Fri Nov 27 10:00:00 2026", "")
-        };
+        let host = Root { tty: None, ..root(100, "Fri Nov 27 10:00:00 2026", "") };
         assert_eq!(pids(&tree_of(&all(), &host, 300)), [100, 200, 201, 202, 203]);
     }
 
@@ -802,11 +693,7 @@ mod tests {
         let after: Vec<Listed> = without(&[300])
             .into_iter()
             .map(|p| match p.pid {
-                301 => Listed {
-                    parent: 1,
-                    tty: None,
-                    ..p
-                },
+                301 => Listed { parent: 1, tty: None, ..p },
                 _ => p,
             })
             .collect();
@@ -832,10 +719,7 @@ mod tests {
     fn a_process_is_known_to_be_inside_a_tree_or_outside_all_of_them() {
         let panes = [pane_200(), pane_300()];
         // The quick listing, as `is_under` reads it: who started whom, and no terminals.
-        let all: Vec<Listed> = all()
-            .into_iter()
-            .map(|p| Listed { tty: None, ..p })
-            .collect();
+        let all: Vec<Listed> = all().into_iter().map(|p| Listed { tty: None, ..p }).collect();
         // A command an agent ran, three levels down, and one whose own parent has ended.
         assert!(under(&all, 202, None, &panes, 100));
         assert!(under(&all, 203, None, &panes, 100));
@@ -983,18 +867,10 @@ mod tests {
     #[test]
     fn a_list_of_working_folders_is_read_process_by_process() {
         let listing = "p250\nR1\nfcwd\nn/Users/me/project\np410\nfcwd\nn/\np7\nR250\nfcwd\nn/copies/demo/T-1/sub dir\n";
-        let at = |pid, parent, folder: &str| WorksIn {
-            pid,
-            parent,
-            folder: folder.to_owned(),
-        };
+        let at = |pid, parent, folder: &str| WorksIn { pid, parent, folder: folder.to_owned() };
         assert_eq!(
             working_folders(listing),
-            [
-                at(250, Some(1), "/Users/me/project"),
-                at(410, None, "/"),
-                at(7, Some(250), "/copies/demo/T-1/sub dir")
-            ]
+            [at(250, Some(1), "/Users/me/project"), at(410, None, "/"), at(7, Some(250), "/copies/demo/T-1/sub dir")]
         );
         assert!(working_folders("").is_empty());
     }

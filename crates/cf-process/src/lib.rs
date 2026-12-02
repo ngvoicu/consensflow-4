@@ -52,13 +52,7 @@ impl Finished {
 
 impl Program {
     pub fn new(program: impl Into<OsString>) -> Self {
-        Self {
-            program: program.into(),
-            args: Vec::new(),
-            cwd: None,
-            env: Vec::new(),
-            without: Vec::new(),
-        }
+        Self { program: program.into(), args: Vec::new(), cwd: None, env: Vec::new(), without: Vec::new() }
     }
 
     /// Leaves one variable of this program's own environment out of the started one's.
@@ -90,26 +84,16 @@ impl Program {
 
     /// Runs the program to its end, with nothing to read on its input, and returns how it
     /// ended and what it wrote. An error means it could not be started or waited for.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place a process is started"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn output(&self) -> std::io::Result<Finished> {
         self.output_and_pid().map(|(_, finished)| finished)
     }
 
     /// As [`Program::output`], with the number the system gave the program while it ran.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place a process is started"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn output_and_pid(&self) -> std::io::Result<(u32, Finished)> {
         let mut command = std::process::Command::new(&self.program);
-        command
-            .args(&self.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
@@ -122,30 +106,16 @@ impl Program {
         let child = while_starting(|| command.spawn())?;
         let pid = child.id();
         let out = child.wait_with_output()?;
-        Ok((
-            pid,
-            Finished {
-                code: out.status.code(),
-                stdout: out.stdout,
-                stderr: out.stderr,
-            },
-        ))
+        Ok((pid, Finished { code: out.status.code(), stdout: out.stdout, stderr: out.stderr }))
     }
 
     /// Starts the program with its input and output piped to the caller, and its errors where
     /// the caller's go, for as long as the caller holds it: a program spoken to, such as ssh
     /// carrying a connection to another computer. The caller waits for it, or ends it.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place a process is started"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn spawn_piped(&self) -> std::io::Result<std::process::Child> {
         let mut command = std::process::Command::new(&self.program);
-        command
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        command.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
@@ -160,17 +130,10 @@ impl Program {
 
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
     /// one still running then is ended, and `None` is returned. What it wrote is not kept.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place a process is started"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn ended_within(&self, limit: std::time::Duration) -> std::io::Result<Option<i32>> {
         let mut command = std::process::Command::new(&self.program);
-        command
-            .args(&self.args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
@@ -250,18 +213,11 @@ impl Program {
     /// Starts the program to be spoken to: its input and output piped to the caller, its error
     /// stream's last bytes kept, as the leader of a process group of its own on Unix, so that
     /// [`Conversation::end`] ends whatever it started. On Windows no window is opened for it.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place a process is started"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
     pub fn converse(&self) -> std::io::Result<Conversation> {
         use std::io::{BufRead as _, Read as _};
         let mut command = std::process::Command::new(&self.program);
-        command
-            .args(&self.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
@@ -286,58 +242,45 @@ impl Program {
         let input = child.stdin.take();
         let (tell, lines) = std::sync::mpsc::channel();
         if let Some(output) = child.stdout.take() {
-            std::thread::Builder::new()
-                .name("cf-conversation-out".to_owned())
-                .spawn(move || {
-                    let mut output = std::io::BufReader::new(output);
-                    let mut line = Vec::new();
-                    loop {
-                        line.clear();
-                        match (&mut output).take(LINE_LIMIT as u64).read_until(b'\n', &mut line) {
-                            Ok(0) | Err(_) => return,
-                            Ok(_) => {
-                                while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-                                    line.pop();
-                                }
-                                if tell.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
-                                    return;
-                                }
+            std::thread::Builder::new().name("cf-conversation-out".to_owned()).spawn(move || {
+                let mut output = std::io::BufReader::new(output);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match (&mut output).take(LINE_LIMIT as u64).read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {
+                            while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+                                line.pop();
+                            }
+                            if tell.send(String::from_utf8_lossy(&line).into_owned()).is_err() {
+                                return;
                             }
                         }
                     }
-                })?;
+                }
+            })?;
         }
         let errors = std::sync::Arc::new(Mutex::new(Kept::default()));
         let errors_read = match child.stderr.take() {
             Some(mut stream) => {
                 let kept = std::sync::Arc::clone(&errors);
-                Some(
-                    std::thread::Builder::new()
-                        .name("cf-conversation-err".to_owned())
-                        .spawn(move || {
-                            let mut chunk = [0_u8; 4096];
-                            while let Ok(n @ 1..) = stream.read(&mut chunk) {
-                                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                                kept.bytes.extend(chunk.iter().take(n));
-                                let over = kept.bytes.len().saturating_sub(ERRORS_KEPT);
-                                if over > 0 {
-                                    kept.cut = true;
-                                    kept.bytes.drain(..over);
-                                }
-                            }
-                        })?,
-                )
+                Some(std::thread::Builder::new().name("cf-conversation-err".to_owned()).spawn(move || {
+                    let mut chunk = [0_u8; 4096];
+                    while let Ok(n @ 1..) = stream.read(&mut chunk) {
+                        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+                        kept.bytes.extend(chunk.iter().take(n));
+                        let over = kept.bytes.len().saturating_sub(ERRORS_KEPT);
+                        if over > 0 {
+                            kept.cut = true;
+                            kept.bytes.drain(..over);
+                        }
+                    }
+                })?)
             }
             None => None,
         };
-        Ok(Conversation {
-            child,
-            root,
-            input,
-            lines,
-            errors,
-            errors_read,
-        })
+        Ok(Conversation { child, root, input, lines, errors, errors_read })
     }
 }
 
@@ -428,13 +371,7 @@ pub fn raise_open_files() {
     if now.current.is_none_or(|current| current >= wanted) {
         return;
     }
-    let _ = setrlimit(
-        Resource::Nofile,
-        Rlimit {
-            current: Some(wanted),
-            maximum: now.maximum,
-        },
-    );
+    let _ = setrlimit(Resource::Nofile, Rlimit { current: Some(wanted), maximum: now.maximum });
 }
 
 #[cfg(not(unix))]
@@ -447,10 +384,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_program_is_run_to_its_end_with_its_code_and_both_streams() {
-        let done = Program::new("/bin/sh")
-            .args(["-c", "printf out; printf err >&2; exit 3"])
-            .output()
-            .unwrap();
+        let done = Program::new("/bin/sh").args(["-c", "printf out; printf err >&2; exit 3"]).output().unwrap();
         assert_eq!(done.code, Some(3));
         assert!(!done.success());
         assert_eq!(done.stdout, b"out");
@@ -555,7 +489,10 @@ mod tests {
     fn a_conversation_that_ends_by_itself_says_its_code_and_the_last_of_its_errors() {
         use std::time::Duration;
         let talk = Program::new("/bin/sh")
-            .args(["-c", "i=0; while [ $i -lt 2000 ]; do printf 'e%04d\\n' $i >&2; i=$((i+1)); done; echo over; exit 3"])
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 2000 ]; do printf 'e%04d\\n' $i >&2; i=$((i+1)); done; echo over; exit 3",
+            ])
             .converse()
             .unwrap();
         assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Line("over".to_owned()));
@@ -572,7 +509,8 @@ mod tests {
         use std::time::Duration;
         // It closes its output, and ends a moment later: its code is heard, not taken for one
         // the conversation ended.
-        let mut talk = Program::new("/bin/sh").args(["-c", "printf 'e\\n' >&2; exec 1>&-; sleep 0.3; exit 5"]).converse().unwrap();
+        let mut talk =
+            Program::new("/bin/sh").args(["-c", "printf 'e\\n' >&2; exec 1>&-; sleep 0.3; exit 5"]).converse().unwrap();
         assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Ended);
         assert!(talk.finished_within(Duration::from_secs(5)));
         let spoken = talk.end();

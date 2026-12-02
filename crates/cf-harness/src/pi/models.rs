@@ -141,9 +141,8 @@ fn parse(answer: &Value, at: i64) -> Result<ModelListing, Unlisted> {
             _ => "pi refused get_available_models: no reason given".to_owned(),
         }));
     }
-    let rows = answer["data"]["models"]
-        .as_array()
-        .ok_or_else(|| Unlisted::Said("Pi's answer has no models".to_owned()))?;
+    let rows =
+        answer["data"]["models"].as_array().ok_or_else(|| Unlisted::Said("Pi's answer has no models".to_owned()))?;
     let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
     let models: Vec<ModelChoice> = rows
         .iter()
@@ -284,10 +283,7 @@ impl Asked {
                 // An ask is given what the wait has left, a quarter of a second at the least,
                 // so that the last of them ends within what the bound keeps.
                 let left = self.until.saturating_sub(at);
-                self.waiting = Waiting::Answer {
-                    id,
-                    by: at + ASK_MS.min(left).max(POLL_MS),
-                };
+                self.waiting = Waiting::Answer { id, by: at + ASK_MS.min(left).max(POLL_MS) };
                 Step::Write(vec![line])
             }
             Waiting::Answer { by, .. } if at >= by => self.over(Some(NO_ANSWER)),

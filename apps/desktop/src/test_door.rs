@@ -115,7 +115,8 @@ pub fn open(app: AppHandle, door: Arc<Door>, path: PathBuf) {
     use tokio::net::windows::named_pipe::ServerOptions;
     tauri::async_runtime::spawn(async move {
         let name = path.into_os_string();
-        let Ok(mut waiting) = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name) else {
+        let Ok(mut waiting) = ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&name)
+        else {
             return;
         };
         loop {
@@ -161,7 +162,8 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let (mine, theirs) = tokio::io::duplex(4096);
-            let served = tokio::spawn(serve(theirs, |js: String| async move { Said { ok: true, value: format!("ran {js}") } }));
+            let served =
+                tokio::spawn(serve(theirs, |js: String| async move { Said { ok: true, value: format!("ran {js}") } }));
             let (read, mut write) = tokio::io::split(mine);
             let mut answers = BufReader::new(read).lines();
             // A caller on Windows ends its line with a carriage return too.
@@ -170,7 +172,9 @@ mod tests {
             let first = tokio::time::timeout(within, answers.next_line()).await.expect("an answer to the first line");
             let first: Said = serde_json::from_str(&first.unwrap().unwrap()).unwrap();
             assert!(first.ok && first.value == "ran return 1", "{first:?}");
-            let second = tokio::time::timeout(within, answers.next_line()).await.expect("an answer to the line that is not JSON");
+            let second = tokio::time::timeout(within, answers.next_line())
+                .await
+                .expect("an answer to the line that is not JSON");
             let second: Said = serde_json::from_str(&second.unwrap().unwrap()).unwrap();
             assert!(!second.ok && second.value.starts_with("not a line of {\"js\": …}"), "{second:?}");
             // The caller gone, it ends.

@@ -66,13 +66,7 @@ mod sys {
 
     extern "C" {
         /// From the system's own library, which every program on macOS is linked with.
-        pub fn proc_pidinfo(
-            pid: c_int,
-            flavor: c_int,
-            arg: u64,
-            buffer: *mut c_void,
-            buffersize: c_int,
-        ) -> c_int;
+        pub fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buffer: *mut c_void, buffersize: c_int) -> c_int;
 
         /// The number of every process, written into `buffer`; how many there are, when
         /// asked with no buffer. (`libproc.h`, public.)
@@ -152,10 +146,7 @@ pub fn end_now(_its: &Identity) -> Sent {
 /// another version than its own the child must not be reached; with its own it must end.
 #[cfg(target_os = "macos")]
 pub fn signals_work() -> bool {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a child of this program's own, to try the sending on"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "a child of this program's own, to try the sending on")]
     let child = crate::while_starting(|| {
         std::process::Command::new("/bin/sleep")
             .arg("5")
@@ -168,10 +159,7 @@ pub fn signals_work() -> bool {
         return false;
     };
     let works = of(child.id()).is_some_and(|its| {
-        let another = Identity {
-            version: its.version.wrapping_add(1),
-            ..its
-        };
+        let another = Identity { version: its.version.wrapping_add(1), ..its };
         let spared = ask_to_end(&another) == Sent::NotThere
             && matches!(child.try_wait(), Ok(None))
             && of(its.pid).is_some_and(|now| now.unique == its.unique);
@@ -242,12 +230,7 @@ pub fn numbers() -> Option<Vec<u32>> {
         let got = usize::try_from(got).ok().filter(|got| *got > 0)?;
         if got < pids.len() {
             pids.truncate(got);
-            return Some(
-                pids.into_iter()
-                    .filter_map(|pid| u32::try_from(pid).ok())
-                    .filter(|pid| *pid > 0)
-                    .collect(),
-            );
+            return Some(pids.into_iter().filter_map(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0).collect());
         }
         room *= 4;
     }
@@ -343,11 +326,7 @@ pub fn theirs(
     use std::collections::{HashMap, HashSet};
     let running: HashMap<u64, &Identity> = live.iter().map(|p| (p.unique, p)).collect();
     // What was written down, but for whoever asks: by unique id, and by version.
-    let written: HashSet<u64> = seen
-        .iter()
-        .map(|seen| seen.unique)
-        .filter(|unique| Some(*unique) != not)
-        .collect();
+    let written: HashSet<u64> = seen.iter().map(|seen| seen.unique).filter(|unique| Some(*unique) != not).collect();
     let mut by_version: HashMap<u32, Vec<u64>> = HashMap::new();
     for seen in seen.iter().filter(|seen| Some(seen.unique) != not) {
         by_version.entry(seen.version).or_default().push(seen.unique);
@@ -366,10 +345,7 @@ pub fn theirs(
             // written down; or one that runs, is theirs, and vouches.
             let mut through = |by: u64| match running.get(&by) {
                 None => written.contains(&by),
-                Some(by) => {
-                    named_ids.contains(&by.unique)
-                        && *asked.entry(by.unique).or_insert_with(|| vouches(by))
-                }
+                Some(by) => named_ids.contains(&by.unique) && *asked.entry(by.unique).or_insert_with(|| vouches(by)),
             };
             // Whoever started or forked a process came before it: a unique id is counted
             // up. A version is believed only from one that is near.
@@ -378,10 +354,7 @@ pub fn theirs(
             let mut forked = || {
                 // By a version that was written down, or the version one of theirs has now.
                 let of_written = by_version.get(&p.forker_version).into_iter().flatten().copied();
-                let of_named = named
-                    .iter()
-                    .filter(|by| by.version == p.forker_version)
-                    .map(|by| by.unique);
+                let of_named = named.iter().filter(|by| by.version == p.forker_version).map(|by| by.unique);
                 let forkers: Vec<u64> = of_written.chain(of_named).collect();
                 forkers.into_iter().any(|by| came_from(by) && through(by))
             };
@@ -410,9 +383,7 @@ pub fn still_matter(live: &[Identity], seen: &[Seen]) -> Vec<Seen> {
     }
     seen.iter()
         .filter(|seen| {
-            uniques.contains(&seen.unique)
-                || starters.contains(&seen.unique)
-                || forkers.contains(&seen.version)
+            uniques.contains(&seen.unique) || starters.contains(&seen.unique) || forkers.contains(&seen.version)
         })
         .copied()
         .collect()
@@ -446,9 +417,8 @@ pub fn folder_of(its: &Identity) -> Folder {
     };
     // SAFETY: `info` is alive for the call and is `size` bytes long, which is what the
     // system is told; it writes at most that.
-    let wrote = unsafe {
-        sys::proc_pidinfo(pid, sys::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast::<c_void>(), size)
-    };
+    let wrote =
+        unsafe { sys::proc_pidinfo(pid, sys::PROC_PIDVNODEPATHINFO, 0, info.as_mut_ptr().cast::<c_void>(), size) };
     if !is_still() {
         return Folder::Gone;
     }
@@ -494,10 +464,7 @@ pub fn folder_of(_its: &Identity) -> Folder {
 /// started, so what was written down in another run names nothing in this one.
 #[cfg(target_os = "macos")]
 pub fn boot() -> Option<String> {
-    let done = crate::Program::new("/usr/sbin/sysctl")
-        .args(["-n", "kern.bootsessionuuid"])
-        .output()
-        .ok()?;
+    let done = crate::Program::new("/usr/sbin/sysctl").args(["-n", "kern.bootsessionuuid"]).output().ok()?;
     let id = String::from_utf8_lossy(&done.stdout).trim().to_owned();
     (done.success() && !id.is_empty()).then_some(id)
 }
@@ -516,10 +483,7 @@ pub fn works() -> bool {
         return false;
     };
     // A child of our own, held by its handle and ended by it: nothing else is signalled.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a child of this program's own, to try the reading on"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "a child of this program's own, to try the reading on")]
     let child = crate::while_starting(|| {
         std::process::Command::new("/bin/sleep")
             .arg("5")
@@ -534,9 +498,7 @@ pub fn works() -> bool {
     let its = of(child.id());
     let _ = child.kill();
     let _ = child.wait();
-    its.is_some_and(|its| {
-        its.unique != me.unique && its.starter == me.unique && its.forker_version == me.version
-    })
+    its.is_some_and(|its| its.unique != me.unique && its.starter == me.unique && its.forker_version == me.version)
 }
 
 #[cfg(not(unix))]
@@ -778,7 +740,8 @@ mod tests {
         let shell_file = pid_file.with_extension("pid.shell");
         let _ = std::fs::remove_file(&shell_file);
         let run = std::thread::spawn(move || crate::Program::new("/bin/sh").args(["-c", &script]).output());
-        let number = |file: &std::path::Path| -> Option<u32> { std::fs::read_to_string(file).ok()?.trim().parse().ok() };
+        let number =
+            |file: &std::path::Path| -> Option<u32> { std::fs::read_to_string(file).ok()?.trim().parse().ok() };
         let mut shell = None;
         for _ in 0..200 {
             shell = number(&shell_file).and_then(of);

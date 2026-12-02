@@ -28,17 +28,15 @@ pub(crate) fn program_end(mut child: Box<dyn Child + Send + Sync>, _master: &Mas
 #[cfg(windows)]
 pub(crate) fn program_end(mut child: Box<dyn Child + Send + Sync>, master: &Master) -> ProgramEnded {
     let master = Arc::clone(master);
-    let waiter = std::thread::Builder::new()
-        .name("cf-pty-wait".to_owned())
-        .spawn(move || {
-            let ended = child.wait().ok().map(|status| code(&status));
-            // The pseudoconsole is closed with the last of the pane's own hold on it: the
-            // output ends, and the reading with it.
-            if let Ok(mut held) = master.lock() {
-                *held = Box::new(Closed);
-            }
-            ended
-        });
+    let waiter = std::thread::Builder::new().name("cf-pty-wait".to_owned()).spawn(move || {
+        let ended = child.wait().ok().map(|status| code(&status));
+        // The pseudoconsole is closed with the last of the pane's own hold on it: the
+        // output ends, and the reading with it.
+        if let Ok(mut held) = master.lock() {
+            *held = Box::new(Closed);
+        }
+        ended
+    });
     match waiter {
         Ok(waiter) => Box::new(move || waiter.join().ok().flatten()),
         // No thread for it: the end is not seen, as before.

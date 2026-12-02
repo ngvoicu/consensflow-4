@@ -437,7 +437,8 @@ fn a_read_whose_error_stream_lost_its_front_tells_none_of_pis_words() {
 
 #[test]
 fn pis_words_that_may_hold_a_credential_are_withheld_whole() {
-    let refused = json!({ "type": "response", "id": "models", "success": false, "error": "provider failed\ntoken: abc" });
+    let refused =
+        json!({ "type": "response", "id": "models", "success": false, "error": "provider failed\ntoken: abc" });
     let why = run(&[refused.to_string()], Ends::Asked).listed.unwrap_err();
     assert_eq!(why, format!("pi refused get_available_models{IT_SAID}{WORDS_WITHHELD}"));
     let said = "Error: extension failed\nAPI_KEY: sk-abcd\nefghijkl\nmnopqrst\n";
@@ -486,7 +487,8 @@ mod homes {
     }
 
     fn providers(models: &[String]) -> Vec<String> {
-        let mut providers: Vec<String> = models.iter().map(|model| model.split('/').next().unwrap().to_owned()).collect();
+        let mut providers: Vec<String> =
+            models.iter().map(|model| model.split('/').next().unwrap().to_owned()).collect();
         providers.sort();
         providers.dedup();
         providers

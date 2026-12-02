@@ -219,9 +219,7 @@ fn a_screen_with_no_secret_and_no_key_on_it_is_quoted_as_it_always_was() {
 /// Whether any six characters in a row of `value` are in `text`.
 fn leaks(text: &str, value: &str) -> bool {
     let chars: Vec<char> = value.chars().collect();
-    chars
-        .windows(6.min(chars.len()))
-        .any(|piece| text.contains(&piece.iter().collect::<String>()))
+    chars.windows(6.min(chars.len())).any(|piece| text.contains(&piece.iter().collect::<String>()))
 }
 
 /// Values with no name before them, on lines that name nothing: the masker's.
@@ -278,7 +276,13 @@ fn the_twenty_four_screens_of_the_reviews_leak_nothing() {
         ),
         (
             "name and value two rows down",
-            vec!["start".into(), "Password:".into(), "Enter the value below".into(), "red green blue".into(), "end".into()],
+            vec![
+                "start".into(),
+                "Password:".into(),
+                "Enter the value below".into(),
+                "red green blue".into(),
+                "end".into(),
+            ],
             vec!["red green"],
         ),
         (
@@ -318,12 +322,24 @@ fn the_twenty_four_screens_of_the_reviews_leak_nothing() {
         ),
         (
             "YAML folded scalar",
-            vec!["start".into(), "PASSWORD: >-".into(), "  correct horse".into(), "  battery staple".into(), "end".into()],
+            vec![
+                "start".into(),
+                "PASSWORD: >-".into(),
+                "  correct horse".into(),
+                "  battery staple".into(),
+                "end".into(),
+            ],
             vec!["battery staple"],
         ),
         (
             "hard-wrapped value",
-            vec!["start".into(), "password: correct horse".into(), "battery staple".into(), "alpha bravo".into(), "end".into()],
+            vec![
+                "start".into(),
+                "password: correct horse".into(),
+                "battery staple".into(),
+                "alpha bravo".into(),
+                "end".into(),
+            ],
             vec!["battery staple", "alpha bravo"],
         ),
         (
@@ -362,14 +378,16 @@ fn the_twenty_four_screens_of_the_reviews_leak_nothing() {
             vec!["ok".into(), "MIIEvQIBADANBgkq".into(), "hkiG9w0BAQEFAASC".into(), "done".into()],
             vec!["MIIEvQIB", "hkiG9w0B"],
         ),
-        (
-            "a key's short endings",
-            vec!["ok".into(), "YQ==".into(), "Yg==".into(), "done".into()],
-            vec!["YQ==", "Yg=="],
-        ),
+        ("a key's short endings", vec!["ok".into(), "YQ==".into(), "Yg==".into(), "done".into()], vec!["YQ==", "Yg=="]),
         (
             "a prompt with the value below",
-            vec!["start".into(), "The password is".into(), "correct horse".into(), "battery staple".into(), "end".into()],
+            vec![
+                "start".into(),
+                "The password is".into(),
+                "correct horse".into(),
+                "battery staple".into(),
+                "end".into(),
+            ],
             vec!["correct horse", "battery staple"],
         ),
         (
@@ -520,16 +538,9 @@ fn a_name_the_window_split_over_rows_is_found_at_the_join() {
 /// ends, and the blanks beside them.
 #[test]
 fn the_frame_a_program_draws_round_its_rows_is_no_part_of_them() {
-    for (left, right) in [
-        ("│", "│"),
-        ("┃", "┃"),
-        ("║", "║"),
-        ("|", "|"),
-        ("│ ", " │"),
-        ("| ", "   |"),
-        ("│", ""),
-        ("", "│"),
-    ] {
+    for (left, right) in
+        [("│", "│"), ("┃", "┃"), ("║", "║"), ("|", "|"), ("│ ", " │"), ("| ", "   |"), ("│", ""), ("", "│")]
+    {
         let rows = [format!("{left} MIIEvQIBADANBgkq {right}"), format!("{left} hkiG9w0BAQEFAASC {right}")];
         let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
         assert_eq!(withheld(&rows), KEY, "{rows:?}");
@@ -663,12 +674,9 @@ fn a_lone_padding_row_withholds_the_screen_whatever_stands_beside_it() {
         assert_eq!(withheld(&between), KEY, "{label}: {between:?}");
     }
     // A longer line of `=` is a rule, which is chrome, as is a framed one.
-    for rows in [
-        vec!["Summary", "=======", "ok"],
-        vec!["Summary", "===", "ok"],
-        vec!["╞═══════╡", "ok"],
-        vec!["│ ═══ │", "ok"],
-    ] {
+    for rows in
+        [vec!["Summary", "=======", "ok"], vec!["Summary", "===", "ok"], vec!["╞═══════╡", "ok"], vec!["│ ═══ │", "ok"]]
+    {
         assert_eq!(withheld(&rows), QUOTED, "{rows:?}");
     }
 }

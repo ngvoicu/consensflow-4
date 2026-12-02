@@ -96,10 +96,8 @@ impl Live {
     /// The readable end of what the pane has shown, for a failure's message.
     fn shown(&self) -> String {
         let replay = self.pane.replay_since(None);
-        let text: String = String::from_utf8_lossy(&replay.bytes)
-            .chars()
-            .filter(|c| !c.is_control() || *c == '\n')
-            .collect();
+        let text: String =
+            String::from_utf8_lossy(&replay.bytes).chars().filter(|c| !c.is_control() || *c == '\n').collect();
         text.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect()
     }
 }
@@ -120,15 +118,8 @@ fn scratch(root: &Path) -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(&work).unwrap();
     let work = std::fs::canonicalize(&work).unwrap();
     let receipt = work.join("receipt.txt");
-    std::fs::write(
-        work.join("inbox.sh"),
-        format!("env | grep '^CF_PROBE' > '{}'\n", receipt.display()),
-    )
-    .unwrap();
-    let _ = cf_process::Program::new("git")
-        .args(["init", "-q"])
-        .cwd(&work)
-        .output();
+    std::fs::write(work.join("inbox.sh"), format!("env | grep '^CF_PROBE' > '{}'\n", receipt.display())).unwrap();
+    let _ = cf_process::Program::new("git").args(["init", "-q"]).cwd(&work).output();
     (work, receipt)
 }
 
@@ -142,14 +133,7 @@ async fn message_is_delivered(launch: Launch, receipt: &Path) {
     cfg.env = launch.env;
     let pane = PaneHandle::spawn(cfg).unwrap();
     let rx = pane.subscribe();
-    let mut live = Live {
-        label: launch.label,
-        pane,
-        rx,
-        started: Instant::now(),
-        state: None,
-        exited: false,
-    };
+    let mut live = Live { label: launch.label, pane, rx, started: Instant::now(), state: None, exited: false };
 
     // Idle first, and still idle once its startup work is over (Codex reports idle, works
     // for a second, and reports idle again).
@@ -169,12 +153,7 @@ async fn message_is_delivered(launch: Launch, receipt: &Path) {
     }
 
     let arrived = live.until(150, |_| receipt.exists()).await;
-    assert!(
-        arrived,
-        "[{}] the agent never ran the command; it showed: {:?}",
-        live.label,
-        live.shown()
-    );
+    assert!(arrived, "[{}] the agent never ran the command; it showed: {:?}", live.label, live.shown());
     let ended = live.until(90, Live::settled).await;
     assert!(ended, "[{}] never reported the end of its turn", live.label);
 
@@ -240,12 +219,7 @@ async fn devin_takes_a_typed_line() {
         Launch {
             label: "devin",
             program: "devin",
-            args: strings(&[
-                "--permission-mode",
-                "dangerous",
-                "--respect-workspace-trust",
-                "false",
-            ]),
+            args: strings(&["--permission-mode", "dangerous", "--respect-workspace-trust", "false"]),
             env: plain_env(),
             cwd: work,
             door: Door::TypedLine,
@@ -290,12 +264,7 @@ async fn muse_takes_a_typed_line_in_a_workspace_trusted_for_one_run() {
         Launch {
             label: "muse",
             program: "muse",
-            args: strings(&[
-                "--trust-workspace",
-                "--approval-mode",
-                "never",
-                "--no-session-log",
-            ]),
+            args: strings(&["--trust-workspace", "--approval-mode", "never", "--no-session-log"]),
             env,
             cwd: work,
             door: Door::TypedLine,
@@ -336,15 +305,7 @@ export default function cfDoorProbe(pi) {
     let mut args = strings(&["--no-session", "-e"]);
     args.push(extension.to_string_lossy().into_owned());
     message_is_delivered(
-        Launch {
-            label: "pi",
-            program: "pi",
-            args,
-            env,
-            cwd: work,
-            door: Door::File(inbox),
-            line: LINE.to_owned(),
-        },
+        Launch { label: "pi", program: "pi", args, env, cwd: work, door: Door::File(inbox), line: LINE.to_owned() },
         &receipt,
     )
     .await;
@@ -372,10 +333,7 @@ async fn claude_takes_a_typed_line_with_one_command_allowed() {
             env: plain_env(),
             cwd: repo,
             door: Door::TypedLine,
-            line: format!(
-                "Run this shell command exactly, then reply DONE: sh {}",
-                script.display()
-            ),
+            line: format!("Run this shell command exactly, then reply DONE: sh {}", script.display()),
         },
         &receipt,
     )

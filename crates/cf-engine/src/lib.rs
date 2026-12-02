@@ -2,9 +2,9 @@
 //! told that it has something to read. No terminal, no git and no process is touched here;
 //! the host does those and asks this crate what is allowed.
 
-pub mod history;
 pub mod board;
 pub mod delivery;
+pub mod history;
 pub mod telling;
 pub mod text;
 pub mod unsent;

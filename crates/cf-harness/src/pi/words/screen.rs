@@ -95,7 +95,12 @@ pub(super) fn withheld(lines: &[&str]) -> Option<Withheld> {
             }
         }
     }
-    if holds_a_key(&rows) || grouped(&spaced) || bare_words(&rows) || escapes_plainly(&joined) || escapes_plainly(&spaced) {
+    if holds_a_key(&rows)
+        || grouped(&spaced)
+        || bare_words(&rows)
+        || escapes_plainly(&joined)
+        || escapes_plainly(&spaced)
+    {
         return Some(Withheld::Key);
     }
     None
@@ -111,9 +116,7 @@ fn splits_url_credentials(rows: &[&str], joined: &str) -> bool {
         at += row.len();
         ends.push(at);
     }
-    url_credential_spans(joined)
-        .into_iter()
-        .any(|(from, to)| ends.iter().any(|end| (from..=to).contains(end)))
+    url_credential_spans(joined).into_iter().any(|(from, to)| ends.iter().any(|end| (from..=to).contains(end)))
 }
 
 /// `text` with its `%XX` escapes spelled out, or none where it has none.
@@ -167,14 +170,9 @@ fn escapes_plainly(text: &str) -> bool {
             .filter_map(|at| hex_byte(&bytes[at + 1..at + 3]))
             .collect();
         let nested = word.contains("%25")
-            && bytes
-                .windows(5)
-                .any(|five| &five[..3] == b"%25" && hex_byte(&five[3..5]).is_some());
+            && bytes.windows(5).any(|five| &five[..3] == b"%25" && hex_byte(&five[3..5]).is_some());
         nested
-            || (escapes.len() >= 2
-                && escapes
-                    .iter()
-                    .any(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte)))
+            || (escapes.len() >= 2 && escapes.iter().any(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(byte)))
     })
 }
 
@@ -184,11 +182,9 @@ fn escapes_plainly(text: &str) -> bool {
 /// joined with nothing and joined with a blank, so that a name a line end cut in two is whole at
 /// the join, and as what they spell where they hold escapes.
 pub(super) fn names_a_value(lines: &[&str]) -> bool {
-    [lines.join("\n"), lines.concat(), lines.join(" ")].iter().any(|text| {
-        std::iter::once(text.clone())
-            .chain(percent_levels(text))
-            .any(|text| names_a_value_in(&text))
-    })
+    [lines.join("\n"), lines.concat(), lines.join(" ")]
+        .iter()
+        .any(|text| std::iter::once(text.clone()).chain(percent_levels(text)).any(|text| names_a_value_in(&text)))
 }
 
 /// The byte two hex digits spell.
@@ -265,8 +261,7 @@ fn is_base64_char(c: char) -> bool {
 /// well), or it is one word of letters (`redgreenblue`, a value whose name is out of sight). A
 /// row of digits alone is a number.
 fn is_a_body(row: &str) -> bool {
-    row.len() >= BODY_ROW
-        && (looks_encoded(row) || row.contains('/') || row.chars().all(|c| c.is_ascii_alphabetic()))
+    row.len() >= BODY_ROW && (looks_encoded(row) || row.contains('/') || row.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
 /// Whether a row of base64's characters says by them that it is not a word: it has a `+` or an
@@ -281,9 +276,7 @@ fn looks_encoded(row: &str) -> bool {
         return true;
     }
     let chars: Vec<char> = row.chars().collect();
-    chars
-        .windows(2)
-        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+    chars.windows(2).any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }
 
 /// How a group of a value in groups is parted from the one before it.
@@ -336,9 +329,7 @@ fn parted_word(word: &str) -> bool {
     let word = word.trim_matches(|c: char| !(is_base64_char(c) || "_:.-".contains(c)));
     let parts: Vec<&str> = word.split(['_', ':', '.', '-']).collect();
     parts.len() >= GROUPS
-        && parts
-            .iter()
-            .all(|part| part.len() >= GROUP && part.chars().all(is_base64_char))
+        && parts.iter().all(|part| part.len() >= GROUP && part.chars().all(is_base64_char))
         && (parts.iter().all(|part| part.len() == parts[0].len()) || parts.iter().all(|part| is_grouped_value(part)))
 }
 
@@ -386,9 +377,7 @@ fn bare_words(rows: &[&str]) -> bool {
     for row in rows {
         let row_words: Vec<&str> = row.split_whitespace().collect();
         if row_words.len() >= 2
-            && row_words
-                .iter()
-                .all(|word| word.chars().count() >= GROUP && word.chars().all(char::is_alphabetic))
+            && row_words.iter().all(|word| word.chars().count() >= GROUP && word.chars().all(char::is_alphabetic))
         {
             words += row_words.len();
             if words >= GROUPS {
@@ -416,7 +405,5 @@ fn is_grouped_value(group: &str) -> bool {
         return true;
     }
     let chars: Vec<char> = group.chars().collect();
-    chars
-        .windows(2)
-        .any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
+    chars.windows(2).any(|pair| pair[0].is_ascii_lowercase() && pair[1].is_ascii_uppercase())
 }

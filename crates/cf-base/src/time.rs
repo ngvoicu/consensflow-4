@@ -14,14 +14,9 @@ pub trait Clock: std::fmt::Debug + Send + Sync {
 pub struct SystemClock;
 
 impl Clock for SystemClock {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place the time of day is read"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place the time of day is read")]
     fn now_ms(&self) -> u64 {
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO);
+        let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
         u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
     }
 }
@@ -34,9 +29,7 @@ pub struct ManualClock {
 
 impl ManualClock {
     pub fn at(now_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(now_ms),
-        }
+        Self { now_ms: AtomicU64::new(now_ms) }
     }
 
     pub fn advance(&self, by_ms: u64) {

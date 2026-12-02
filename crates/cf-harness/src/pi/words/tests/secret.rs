@@ -7,10 +7,7 @@ fn a_name_s_parts_and_the_words_of_a_line_are_told_apart() {
     assert_eq!(words_of("DB_PASSWORD=x"), ["db", "password", "x"]);
     assert_eq!(words_of("OAuth apiKey"), ["o", "auth", "api", "key"]);
     assert_eq!(words_of("x-api-key: 1"), ["x", "api", "key", "1"]);
-    assert_eq!(
-        words_of("HTTPServer password2"),
-        ["http", "server", "password", "2"]
-    );
+    assert_eq!(words_of("HTTPServer password2"), ["http", "server", "password", "2"]);
     assert_eq!(words_of("API    key:\tabc"), ["api", "key", "abc"]);
 }
 
@@ -116,13 +113,7 @@ fn authenticating_is_named_whatever_its_ending_and_an_author_is_not() {
     ] {
         assert!(names_a_secret(line), "{line}");
     }
-    for line in [
-        "authentic leather",
-        "authority",
-        "authoritative answer",
-        "author: Ada",
-        "the authors",
-    ] {
+    for line in ["authentic leather", "authority", "authoritative answer", "author: Ada", "the authors"] {
         assert!(!names_a_secret(line), "{line}");
     }
 }

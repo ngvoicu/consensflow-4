@@ -10,10 +10,7 @@
 use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, MemberLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
-    Flag {
-        flag: "--model <model>",
-        why: "only when the team member names a model",
-    },
+    Flag { flag: "--model <model>", why: "only when the team member names a model" },
     Flag {
         flag: "--effort <effort>",
         why: "only when the team member's model was picked at an effort: agy's own, for this \
@@ -232,7 +229,9 @@ mod tests {
             ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]
         );
         // A member's own mode or settings are dropped before the launch: it never asks.
-        let own: Vec<String> = ["--mode", "plan", "--settings", "{}", "--dangerously-skip-permissions", "--verbose"].map(str::to_owned).to_vec();
+        let own: Vec<String> = ["--mode", "plan", "--settings", "{}", "--dangerously-skip-permissions", "--verbose"]
+            .map(str::to_owned)
+            .to_vec();
         assert_eq!(Agy.own_pick(&own).rest, ["--verbose"]);
         let with_its_own = launch(Some("gemini-4-hydrogen-low"), &["--verbose".to_owned()]);
         assert_eq!(
@@ -282,14 +281,25 @@ mod tests {
         let own = vec!["--verbose".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "c-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
-        assert_eq!(again.args, ["--conversation", "c-1", "--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["/demo"]}"#, "--verbose"]);
+        assert_eq!(
+            again.args,
+            [
+                "--conversation",
+                "c-1",
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"trustedWorkspaces":["/demo"]}"#,
+                "--verbose"
+            ]
+        );
         assert!(again.env.contains(&from));
         // Asked for none, none is kept and nothing is added.
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);
         assert!(!none.env.iter().any(|(name, _)| name == "CF4_SESSION_FROM"));
         // The person's own arguments that say which conversation: none is added.
-        for own in [["--conversation", "x"], ["-r", "x"], ["--resume", "x"], ["--continue", "--mode"], ["-c", "--mode"]] {
+        for own in [["--conversation", "x"], ["-r", "x"], ["--resume", "x"], ["--continue", "--mode"], ["-c", "--mode"]]
+        {
             let own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
             assert!(Agy.names_a_conversation(&own), "{own:?}");
         }
@@ -315,7 +325,10 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
 
     #[test]
     fn a_sign_in_refusal_or_an_empty_list_is_no_listing() {
-        assert_eq!(models_listed("Error: Please sign in to view available models.\n", 0).unwrap_err(), "agy lists no model");
+        assert_eq!(
+            models_listed("Error: Please sign in to view available models.\n", 0).unwrap_err(),
+            "agy lists no model"
+        );
         assert!(models_listed("", 0).is_err());
         // Signed out, agy ends with a failure: its own words.
         let place = crate::models::ReadPlace { home: Path::new("/home"), codex_home: None, refresh: false };

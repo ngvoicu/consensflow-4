@@ -44,11 +44,8 @@ fn main() -> ExitCode {
     let mut out = io::stdout().lock();
     match prepare(&PINNED, &cache, &into, &mut sources, &mut out) {
         Ok(()) => {
-            let _ = writeln!(
-                out,
-                "conpty: Microsoft.Windows.Console.ConPTY {}, SHA-256 {}",
-                PINNED.version, PINNED.sha256
-            );
+            let _ =
+                writeln!(out, "conpty: Microsoft.Windows.Console.ConPTY {}, SHA-256 {}", PINNED.version, PINNED.sha256);
             ExitCode::SUCCESS
         }
         Err(why) => {

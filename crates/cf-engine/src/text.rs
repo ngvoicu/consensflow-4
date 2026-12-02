@@ -1,7 +1,7 @@
 //! The words the board itself writes to an agent. One place, so the command line and the
 //! MCP server say the same thing.
 
-use cf_proto::{MessageKind, MemberRole};
+use cf_proto::{MemberRole, MessageKind};
 
 /// The one short line that tells a pane it has something to read. It is the only text the
 /// board ever puts into a terminal or a harness's own door; the message itself is fetched.
@@ -44,8 +44,13 @@ pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> Str
 
 /// The roles a coordinator's team holds, in the team's order, as `--role` takes them.
 fn roles_asked(held: &[MemberRole]) -> String {
-    let words: Vec<&str> = MemberRole::TAKING.iter().filter(|role| held.contains(role)).map(|role| role.word()).collect();
-    if words.is_empty() { "worker".to_owned() } else { words.join("|") }
+    let words: Vec<&str> =
+        MemberRole::TAKING.iter().filter(|role| held.contains(role)).map(|role| role.word()).collect();
+    if words.is_empty() {
+        "worker".to_owned()
+    } else {
+        words.join("|")
+    }
 }
 
 /// When to ask for each role the team holds (ConsensFlow 3's `chief.md` `work` lines, in
@@ -57,7 +62,8 @@ fn role_uses(held: &[MemberRole]) -> String {
         .map(|role| format!("\n  - {}: {}", role.word(), role_use(*role)))
         .collect();
     if uses.is_empty() {
-        return "\n  - Your team has no member that takes tasks yet: the person adds them in Project settings.".to_owned();
+        return "\n  - Your team has no member that takes tasks yet: the person adds them in Project settings."
+            .to_owned();
     }
     format!("\n  The roles your team holds, and when to ask for each:{}", uses.concat())
 }
@@ -170,7 +176,11 @@ pub fn feature_rework_body(task: &str, by: &str, defect: &str, in_hand: Option<&
 /// whether they are finished. `to`: who the result goes to.
 pub fn finished_yet_body(features: &[String], to: &str) -> String {
     let (named, them, finish) = match features {
-        [one] => (one.clone(), "it", format!("cf4 task finish {one} \"<one line: what was asked, what changed, what you checked and how>\"")),
+        [one] => (
+            one.clone(),
+            "it",
+            format!("cf4 task finish {one} \"<one line: what was asked, what changed, what you checked and how>\""),
+        ),
         _ => (
             and_list(features),
             "each",
@@ -200,13 +210,7 @@ pub fn rework_body(task: &str, note: &str) -> String {
 /// What a worker is told of the task it holds when its harness was started again in the
 /// middle of it: the task as it was given, what it was told to change since (`sent_back`),
 /// and, when it has reported the work, what it reported.
-pub fn standing_task(
-    task: &str,
-    title: &str,
-    brief: &str,
-    sent_back: &[&str],
-    reported: Option<&str>,
-) -> String {
+pub fn standing_task(task: &str, title: &str, brief: &str, sent_back: &[&str], reported: Option<&str>) -> String {
     let mut text = format!(
         "You hold {task}: {title}. Your harness was started again, so this is the task as it \
          stands."
@@ -313,11 +317,9 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 (None, Some(after)) => {
                     format!("{head}\n{after_alone_is}\n{}\n{tail}", quoted(after))
                 }
-                (Some(then), Some(after)) => format!(
-                    "{head}\n{then_is}\n{}\n{after_is}\n{}\n{tail}",
-                    quoted(then),
-                    quoted(after)
-                ),
+                (Some(then), Some(after)) => {
+                    format!("{head}\n{then_is}\n{}\n{after_is}\n{}\n{tail}", quoted(then), quoted(after))
+                }
             }
         }
         Trouble::NotReached { why, gave_up } => {
@@ -331,9 +333,7 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             };
             let what = match with.unread {
                 Unread::Given => format!("{task} has not reached worker {worker}: {why}."),
-                Unread::SentBack => format!(
-                    "{task}, sent back to worker {worker}, has not reached it: {why}."
-                ),
+                Unread::SentBack => format!("{task}, sent back to worker {worker}, has not reached it: {why}."),
                 Unread::Later => format!(
                     "Worker {worker}, in the middle of {task}, has not read what was last \
                      written to it: {why}."
@@ -436,19 +436,13 @@ fn what_would_help(member: &str, terminal: &str, gave_up: crate::delivery::GaveU
 /// What whoever was told a member was not reached is told when it reads after all: what was
 /// said before is over, and nobody need look into it.
 pub fn read_after_all_body(member: &str, is_chief: bool, task: Option<&str>) -> String {
-    let who = if is_chief {
-        format!("The Chief ({member})")
-    } else {
-        format!("Worker {member}")
-    };
+    let who = if is_chief { format!("The Chief ({member})") } else { format!("Worker {member}") };
     match task {
         Some(task) => format!(
             "{who} has now read what had not got to it: {task} is with it. What was said of \
              it before is over."
         ),
-        None => format!(
-            "{who} has now read what had not got to it. What was said of it before is over."
-        ),
+        None => format!("{who} has now read what had not got to it. What was said of it before is over."),
     }
 }
 
@@ -462,16 +456,8 @@ pub fn unread_body(
     gave_up: crate::delivery::GaveUp,
     for_the_person: bool,
 ) -> String {
-    let who = if is_chief {
-        format!("The Chief ({member})")
-    } else {
-        format!("Worker {member}")
-    };
-    let waits = if is_chief {
-        " What its workers report waits there until it reads."
-    } else {
-        ""
-    };
+    let who = if is_chief { format!("The Chief ({member})") } else { format!("Worker {member}") };
+    let waits = if is_chief { " What its workers report waits there until it reads." } else { "" };
     let stopped = gave_up == crate::delivery::GaveUp::Stopped;
     let why = match (stopped, for_the_person) {
         (true, true) => "you stopped it",
@@ -555,10 +541,7 @@ pub fn said_clean(text: &str) -> Option<String> {
 /// Words that are somebody's, set apart from the note they are in: each line marked, so
 /// that none of them stands as a line of the note's own.
 fn quoted(said: &str) -> String {
-    said.lines()
-        .map(|line| format!("> {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    said.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
 }
 
 pub fn nudge_body(task: &str) -> String {
@@ -616,9 +599,7 @@ pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead:
             "Accept it with: cf4 task accept {task}, or send it back with: cf4 task rework \
              {task} \"<what to change>\"."
         )),
-        (MessageKind::Question, _) => {
-            Some(format!("Answer with: cf4 answer {message} \"<your answer>\"."))
-        }
+        (MessageKind::Question, _) => Some(format!("Answer with: cf4 answer {message} \"<your answer>\".")),
         _ => None,
     }
 }
@@ -742,4 +723,3 @@ fn capitalised(words: &str) -> String {
     let mut chars = words.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
-

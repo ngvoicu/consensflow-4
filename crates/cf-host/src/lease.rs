@@ -57,11 +57,7 @@ impl DesktopLeaseManager {
     /// A lease manager on a clock of the caller's: a test hands it one it moves by hand.
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         let (events, _) = broadcast::channel(64);
-        Self {
-            inner: Mutex::new(Inner::default()),
-            events,
-            clock,
-        }
+        Self { inner: Mutex::new(Inner::default()), events, clock }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<DesktopLeaseSnapshot> {
@@ -105,11 +101,7 @@ impl DesktopLeaseManager {
             }
             let (tx, rx) = oneshot::channel();
             guard.queue.push_back(QueuedRequest {
-                waiter: DesktopLeaseWaiter {
-                    task_id,
-                    participant,
-                    queued_at_ms: now,
-                },
+                waiter: DesktopLeaseWaiter { task_id, participant, queued_at_ms: now },
                 ttl_ms: ttl,
                 tx,
             });
@@ -127,11 +119,7 @@ impl DesktopLeaseManager {
     /// Extends the lease its holder still has, by `ttl_ms` or by the time it was granted for,
     /// counted from now. A lease that has expired or was revoked is not brought back: its id
     /// is unknown.
-    pub fn renew(
-        &self,
-        lease_id: &str,
-        ttl_ms: Option<u64>,
-    ) -> Result<DesktopLeaseSnapshot, LeaseError> {
+    pub fn renew(&self, lease_id: &str, ttl_ms: Option<u64>) -> Result<DesktopLeaseSnapshot, LeaseError> {
         let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
         let now = self.clock.now_ms();
         let reaped = reap_expired(&mut guard, now);
@@ -156,10 +144,7 @@ impl DesktopLeaseManager {
 
     pub fn release(&self, lease_id: &str) -> Result<DesktopLeaseSnapshot, LeaseError> {
         let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
-        let matches = guard
-            .active
-            .as_ref()
-            .is_some_and(|a| a.holder.lease_id == lease_id);
+        let matches = guard.active.as_ref().is_some_and(|a| a.holder.lease_id == lease_id);
         if !matches {
             return Err(LeaseError::UnknownLease(lease_id.to_owned()));
         }
@@ -198,10 +183,7 @@ impl DesktopLeaseManager {
 }
 
 fn reap_expired(inner: &mut Inner, now: u64) -> bool {
-    let expired = inner
-        .active
-        .as_ref()
-        .is_some_and(|a| now >= a.holder.expires_at_ms);
+    let expired = inner.active.as_ref().is_some_and(|a| now >= a.holder.expires_at_ms);
     if expired {
         inner.active = None;
         promote_next(inner, now);
@@ -250,18 +232,12 @@ mod tests {
     #[tokio::test]
     async fn fifo_queue_promotes_next_waiter_on_release() {
         let mgr = Arc::new(DesktopLeaseManager::new());
-        let (lease1, snap1) = mgr
-            .acquire("T-1".into(), "claude".into(), Some(10_000))
-            .await
-            .unwrap();
+        let (lease1, snap1) = mgr.acquire("T-1".into(), "claude".into(), Some(10_000)).await.unwrap();
         assert_eq!(snap1.holder.as_ref().unwrap().task_id, "T-1");
         assert!(snap1.queue.is_empty());
 
         let mgr2 = Arc::clone(&mgr);
-        let waiter = tokio::spawn(async move {
-            mgr2.acquire("T-2".into(), "codex".into(), Some(10_000))
-                .await
-        });
+        let waiter = tokio::spawn(async move { mgr2.acquire("T-2".into(), "codex".into(), Some(10_000)).await });
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         let mid = mgr.snapshot();
@@ -279,15 +255,10 @@ mod tests {
     #[tokio::test]
     async fn force_stop_revokes_active_and_queued_waiters() {
         let mgr = Arc::new(DesktopLeaseManager::new());
-        let (_lease1, _) = mgr
-            .acquire("T-1".into(), "claude".into(), Some(10_000))
-            .await
-            .unwrap();
+        let (_lease1, _) = mgr.acquire("T-1".into(), "claude".into(), Some(10_000)).await.unwrap();
 
         let mgr2 = Arc::clone(&mgr);
-        let waiter = tokio::spawn(async move {
-            mgr2.acquire("T-2".into(), "pi".into(), Some(10_000)).await
-        });
+        let waiter = tokio::spawn(async move { mgr2.acquire("T-2".into(), "pi".into(), Some(10_000)).await });
 
         tokio::time::sleep(Duration::from_millis(30)).await;
         let cleared = mgr.force_stop();
@@ -300,10 +271,7 @@ mod tests {
     async fn renew_keeps_a_lease_past_its_first_expiry_and_an_unknown_id_is_refused() {
         let clock = Arc::new(ManualClock::at(1_000_000));
         let mgr = DesktopLeaseManager::with_clock(clock.clone());
-        let (lease, granted) = mgr
-            .acquire("T-1".into(), "claude".into(), Some(600))
-            .await
-            .unwrap();
+        let (lease, granted) = mgr.acquire("T-1".into(), "claude".into(), Some(600)).await.unwrap();
         assert_eq!(granted.holder.unwrap().expires_at_ms, 1_000_600);
 
         clock.advance(400);
@@ -317,17 +285,11 @@ mod tests {
             Some(lease.clone()),
             "a renewed lease must still be held after its first expiry"
         );
-        assert!(matches!(
-            mgr.renew("not-a-lease", None),
-            Err(LeaseError::UnknownLease(_))
-        ));
+        assert!(matches!(mgr.renew("not-a-lease", None), Err(LeaseError::UnknownLease(_))));
 
         // Not renewed again: it runs out, and renewing it then does not bring it back.
         clock.advance(700);
         assert!(mgr.snapshot().holder.is_none());
-        assert!(matches!(
-            mgr.renew(&lease, None),
-            Err(LeaseError::UnknownLease(_))
-        ));
+        assert!(matches!(mgr.renew(&lease, None), Err(LeaseError::UnknownLease(_))));
     }
 }

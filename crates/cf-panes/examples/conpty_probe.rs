@@ -182,7 +182,8 @@ async fn main() {
     let _ = writeln!(summary, "program: {} {:?}", a.program, a.args);
     let _ = writeln!(summary, "env added (names): {:?}", a.env.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>());
     let _ = writeln!(summary, "ran for: {} ms", started.elapsed().as_millis());
-    let _ = writeln!(summary, "exited by itself: {exited}, exit code: {exit_code:?}, ended by the probe: {ended_by_probe}");
+    let _ =
+        writeln!(summary, "exited by itself: {exited}, exit code: {exit_code:?}, ended by the probe: {ended_by_probe}");
     let _ = writeln!(
         summary,
         "queries the pane answered: osc7501={} da1={} dsr={}",

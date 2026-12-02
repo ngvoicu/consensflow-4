@@ -286,7 +286,9 @@ mod tests {
         }
         // A button pressed, let go, or held while the pointer moves is the person at the
         // pane: a harness that takes the mouse lets a click pick from a list.
-        for click in [&b"\x1b[<0;10;5M"[..], b"\x1b[<0;10;5m", b"\x1b[<2;10;5M", b"\x1b[<32;10;5M", b"\x1b[<35;1;1M\x1b[<0;2;1M"] {
+        for click in
+            [&b"\x1b[<0;10;5M"[..], b"\x1b[<0;10;5m", b"\x1b[<2;10;5M", b"\x1b[<32;10;5M", b"\x1b[<35;1;1M\x1b[<0;2;1M"]
+        {
             assert!(!is_report(click), "{:?}", String::from_utf8_lossy(click));
         }
         // Keys, a paste, an arrow, nothing at all, a report cut short, a report with a key

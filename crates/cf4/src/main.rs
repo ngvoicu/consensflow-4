@@ -13,14 +13,7 @@ fn main() -> ExitCode {
     let code = if cf4::is_relay(&args, &cwd) {
         cf4::run(&args, &env, &cwd, &mut io::empty(), &mut io::sink(), &mut io::stderr().lock())
     } else {
-        cf4::run(
-            &args,
-            &env,
-            &cwd,
-            &mut io::stdin().lock(),
-            &mut io::stdout().lock(),
-            &mut io::stderr().lock(),
-        )
+        cf4::run(&args, &env, &cwd, &mut io::stdin().lock(), &mut io::stdout().lock(), &mut io::stderr().lock())
     };
     ExitCode::from(code)
 }

@@ -185,18 +185,12 @@ fn tools(role: MemberRole) -> Value {
 }
 
 fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, String> {
-    let offered = tools(role)
-        .as_array()
-        .is_some_and(|list| list.iter().any(|tool| tool["name"] == name));
+    let offered = tools(role).as_array().is_some_and(|list| list.iter().any(|tool| tool["name"] == name));
     if !offered {
         return Err(format!("the board has no tool named {name} for this team member"));
     }
     let need = |key: &str| {
-        arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{name} needs {key}"))
+        arguments.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("{name} needs {key}"))
     };
     // An argument that may be left out. One that is given and is not text is refused, not
     // taken as left out: a name of work passed as a number would otherwise merge whatever
@@ -204,40 +198,28 @@ fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall
     let may = |key: &str| match arguments.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(other) => Err(format!(
-            "{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done."
-        )),
+        Some(other) => {
+            Err(format!("{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done."))
+        }
     };
     Ok(match name {
         "inbox_read" => BoardCall::Inbox,
         "board_show" => BoardCall::Show,
         "task_show" => BoardCall::TaskShow { task_id: None },
-        "task_finish" => BoardCall::TaskFinish {
-            task_id: may("task_id")?,
-            result: need("result")?,
-        },
-        "task_check" => BoardCall::TaskCheck {
-            task_id: need("task_id")?,
-            what: need("what")?,
-        },
-        "ask" => BoardCall::Ask {
-            question: need("question")?,
-            task_id: may("task_id")?,
-        },
-        "answer" => BoardCall::Answer {
-            message_id: need("message_id")?,
-            body: need("body")?,
-        },
-        "say" => BoardCall::Say {
-            to: need("to")?,
-            body: need("body")?,
-        },
+        "task_finish" => BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")? },
+        "task_check" => BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")? },
+        "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
+        "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
+        "say" => BoardCall::Say { to: need("to")?, body: need("body")? },
         "task_new" => BoardCall::TaskNew {
             title: need("title")?,
             brief: need("brief")?,
             assignee: may("to")?,
             tier: may("tier")?
-                .map(|word| Tier::from_word(&word).ok_or(format!("a work tier is critical, complex, standard or light, not {word}")))
+                .map(|word| {
+                    Tier::from_word(&word)
+                        .ok_or(format!("a work tier is critical, complex, standard or light, not {word}"))
+                })
                 .transpose()?,
             role: may("role")?
                 .map(|word| {
@@ -247,21 +229,10 @@ fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall
                 })
                 .transpose()?,
         },
-        "task_assign" => BoardCall::TaskAssign {
-            task_id: need("task_id")?,
-            member: need("member")?,
-        },
-        "task_accept" => BoardCall::TaskAccept {
-            task_id: need("task_id")?,
-        },
-        "feature_open" => BoardCall::FeatureOpen {
-            title: need("title")?,
-            brief: need("brief")?,
-        },
-        "task_rework" => BoardCall::TaskRework {
-            task_id: need("task_id")?,
-            note: need("note")?,
-        },
+        "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
+        "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")? },
+        "feature_open" => BoardCall::FeatureOpen { title: need("title")?, brief: need("brief")? },
+        "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
         other => return Err(format!("the board has no tool named {other} for this team member")),
     })
 }
@@ -287,10 +258,7 @@ pub fn serve(
     role: MemberRole,
     board: &mut dyn FnMut(BoardCall) -> Result<String, String>,
 ) -> u8 {
-    let served = Served {
-        role,
-        ..Served::default()
-    };
+    let served = Served { role, ..Served::default() };
     serve_as(input, out, &served, &mut |call, _session| board(call))
 }
 
@@ -301,11 +269,7 @@ pub fn serve_as(
     served: &Served<'_>,
     board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
 ) -> u8 {
-    let Served {
-        role,
-        session_key,
-        brief,
-    } = *served;
+    let Served { role, session_key, brief } = *served;
     let mut line = String::new();
     loop {
         line.clear();
@@ -339,11 +303,8 @@ pub fn serve_as(
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-                let session = session_key
-                    .and_then(|key| params.get("_meta")?.get(key)?.as_str())
-                    .map(str::to_owned);
-                let called =
-                    call_for(role, name, &arguments).and_then(|call| board(call, session));
+                let session = session_key.and_then(|key| params.get("_meta")?.get(key)?.as_str()).map(str::to_owned);
+                let called = call_for(role, name, &arguments).and_then(|call| board(call, session));
                 let (text, failed) = match called {
                     Ok(text) => (text, false),
                     Err(why) => (why, true),
@@ -378,11 +339,7 @@ mod tests {
         let input: String = lines.iter().map(|line| format!("{line}\n")).collect();
         let mut out = Vec::new();
         assert_eq!(serve(&mut input.as_bytes(), &mut out, role, board), 0);
-        String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
     #[test]
@@ -413,13 +370,7 @@ mod tests {
         assert_eq!(names, ["inbox_read", "task_show", "task_finish", "ask", "say"]);
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
-        assert_eq!(
-            seen,
-            vec![BoardCall::TaskFinish {
-                task_id: None,
-                result: "hello.txt says hi".to_owned()
-            }]
-        );
+        assert_eq!(seen, vec![BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }]);
     }
 
     #[test]
@@ -432,10 +383,7 @@ mod tests {
         let input = format!("{call}\n{plain}\n");
         let mut seen = Vec::new();
         let mut out = Vec::new();
-        let codex = Served {
-            session_key: Some("threadId"),
-            ..Served::default()
-        };
+        let codex = Served { session_key: Some("threadId"), ..Served::default() };
         serve_as(&mut input.as_bytes(), &mut out, &codex, &mut |_, session| {
             seen.push(session);
             Ok("Nothing new.".to_owned())
@@ -472,10 +420,7 @@ mod tests {
             serve_as(&mut input.as_bytes(), &mut out, served, &mut |_, _| Ok(String::new()));
             serde_json::from_slice(&out).unwrap()
         };
-        let with = answer(&Served {
-            brief: Some("You are a worker."),
-            ..Served::default()
-        });
+        let with = answer(&Served { brief: Some("You are a worker."), ..Served::default() });
         assert_eq!(with["result"]["instructions"], "You are a worker.");
         assert!(answer(&Served::default())["result"].get("instructions").is_none());
     }
@@ -520,19 +465,22 @@ mod tests {
         assert_eq!(
             names(&chief[0]),
             [
-                "inbox_read", "board_show", "task_new", "task_assign", "task_accept", "task_rework",
-                "task_check", "answer", "ask", "say"
+                "inbox_read",
+                "board_show",
+                "task_new",
+                "task_assign",
+                "task_accept",
+                "task_rework",
+                "task_check",
+                "answer",
+                "ask",
+                "say"
             ]
         );
         // The Chief holds no task: it is not offered a way to finish one.
         assert_eq!(chief[1]["result"]["isError"], true);
         assert_eq!(chief[2]["result"]["isError"], false);
-        assert_eq!(
-            seen,
-            vec![BoardCall::TaskAccept {
-                task_id: "T-1".to_owned(),
-            }]
-        );
+        assert_eq!(seen, vec![BoardCall::TaskAccept { task_id: "T-1".to_owned() }]);
 
         // A worker is not offered the Chief's tools; the board would refuse them anyway.
         let mut asked = 0;
@@ -548,15 +496,29 @@ mod tests {
         // reading and finishing the one it holds.
         let open = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feature_open","arguments":{"title":"Say hi","brief":"hello.txt"}}});
         let mut called = Vec::new();
-        let lead = talk_as(MemberRole::Lead, &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), open, finish], &mut |call| {
-            called.push(call);
-            Ok("done".to_owned())
-        });
+        let lead = talk_as(
+            MemberRole::Lead,
+            &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), open, finish],
+            &mut |call| {
+                called.push(call);
+                Ok("done".to_owned())
+            },
+        );
         assert_eq!(
             names(&lead[0]),
             [
-                "inbox_read", "board_show", "feature_open", "task_new", "task_assign", "task_accept", "task_rework",
-                "answer", "ask", "say", "task_show", "task_finish"
+                "inbox_read",
+                "board_show",
+                "feature_open",
+                "task_new",
+                "task_assign",
+                "task_accept",
+                "task_rework",
+                "answer",
+                "ask",
+                "say",
+                "task_show",
+                "task_finish"
             ]
         );
         assert_eq!(

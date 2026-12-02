@@ -80,10 +80,24 @@ mod tests {
 
     #[test]
     fn a_session_is_marked_and_a_setting_is_not() {
-        for name in ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CODEX_THREAD_ID", "PI_SESSION_ID", "CHISEL_SESSION_DB", "GEMINI_CLI"] {
+        for name in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CODEX_THREAD_ID",
+            "PI_SESSION_ID",
+            "CHISEL_SESSION_DB",
+            "GEMINI_CLI",
+        ] {
             assert!(is_session_variable(OsStr::new(name)), "{name}");
         }
-        for name in ["CLAUDE_CONFIG_DIR", "CLAUDE_CODE_USE_BEDROCK", "CODEX_HOME", "PI_CODING_AGENT_DIR", "ANTHROPIC_API_KEY", "PATH"] {
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CODEX_HOME",
+            "PI_CODING_AGENT_DIR",
+            "ANTHROPIC_API_KEY",
+            "PATH",
+        ] {
             assert!(!is_session_variable(OsStr::new(name)), "{name}");
         }
         assert_eq!(is_session_variable(OsStr::new("claudecode")), cfg!(windows));

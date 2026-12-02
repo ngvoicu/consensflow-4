@@ -52,10 +52,7 @@ struct ShellFacts {
 
 #[tauri::command]
 fn shell_facts(shell: tauri::State<'_, Shell>) -> ShellFacts {
-    ShellFacts {
-        socket: shell.socket.to_string_lossy().into_owned(),
-        can_start_host: shell.host_program.is_some(),
-    }
+    ShellFacts { socket: shell.socket.to_string_lossy().into_owned(), can_start_host: shell.host_program.is_some() }
 }
 
 /// The host's program in `dir`, by its name with the system's own ending for a program
@@ -66,10 +63,7 @@ fn host_beside(dir: &Path, exe_suffix: &str) -> Option<PathBuf> {
 }
 
 /// Starts the host as a program of its own, which goes on when the window is closed.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the host is started to outlive this program, not run to its end"
-)]
+#[allow(clippy::disallowed_methods, reason = "the host is started to outlive this program, not run to its end")]
 fn start_host(program: &PathBuf, socket: &PathBuf) -> Result<(), String> {
     let mut command = std::process::Command::new(program);
     command
@@ -84,20 +78,14 @@ fn start_host(program: &PathBuf, socket: &PathBuf) -> Result<(), String> {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
+    command.spawn().map(|_| ()).map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
 }
 
 /// Connects to the host, starting one when none answers and this shell knows its program,
 /// and sends everything the host says from then on into `events`. Answers with the host's
 /// greeting.
 #[tauri::command]
-async fn host_connect(
-    shell: tauri::State<'_, Shell>,
-    events: Channel<FromHost>,
-) -> Result<HostResponse, String> {
+async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>) -> Result<HostResponse, String> {
     let connect = || HostClient::connect(&shell.socket, "the window");
     let (client, hello) = match connect().await {
         Ok(pair) => pair,
@@ -159,10 +147,7 @@ async fn host_connect(
 
 /// One request to the host, and its answer.
 #[tauri::command]
-async fn host_request(
-    shell: tauri::State<'_, Shell>,
-    request: HostRequest,
-) -> Result<HostResponse, String> {
+async fn host_request(shell: tauri::State<'_, Shell>, request: HostRequest) -> Result<HostResponse, String> {
     let client = shell.client.lock().await.clone();
     let Some(client) = client else {
         return Err("this window is not connected to the host".to_owned());
@@ -177,12 +162,9 @@ async fn host_request(
 async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt as _;
     let (chosen, answer) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("The project's folder")
-        .pick_folder(move |folder| {
-            let _ = chosen.send(folder);
-        });
+    app.dialog().file().set_title("The project's folder").pick_folder(move |folder| {
+        let _ = chosen.send(folder);
+    });
     let folder = answer.await.ok().flatten()?;
     let path = folder.into_path().ok()?;
     Some(path.to_string_lossy().into_owned())
@@ -191,28 +173,16 @@ async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
 fn main() -> ExitCode {
     // The one read of the environment.
     let env = Env::from_process();
-    let Some(socket) = env
-        .path("CF4_SOCKET")
-        .or_else(|| env.cf_home().map(|home| home.join("host.sock")))
-    else {
-        let _ = writeln!(
-            std::io::stderr(),
-            "consensflow4: no home folder is known (HOME or CONSENSFLOW4_HOME)"
-        );
+    let Some(socket) = env.path("CF4_SOCKET").or_else(|| env.cf_home().map(|home| home.join("host.sock"))) else {
+        let _ = writeln!(std::io::stderr(), "consensflow4: no home folder is known (HOME or CONSENSFLOW4_HOME)");
         return ExitCode::FAILURE;
     };
     // The host's program: named, or the one beside this program.
-    let host_program = env.path("CF4_HOST_BIN").or_else(|| {
-        host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX)
-    });
-    let shell = Shell {
-        socket,
-        host_program,
-        client: Mutex::new(None),
-    };
-    let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .manage(shell);
+    let host_program = env
+        .path("CF4_HOST_BIN")
+        .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
+    let shell = Shell { socket, host_program, client: Mutex::new(None) };
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(shell);
     // Only in a build for tests, and only when a socket (a named pipe on Windows) is named for it.
     #[cfg(feature = "test-door")]
     let builder = {
@@ -235,12 +205,8 @@ fn main() -> ExitCode {
             })
     };
     #[cfg(not(feature = "test-door"))]
-    let builder = builder.invoke_handler(tauri::generate_handler![
-        shell_facts,
-        host_connect,
-        host_request,
-        choose_folder
-    ]);
+    let builder =
+        builder.invoke_handler(tauri::generate_handler![shell_facts, host_connect, host_request, choose_folder]);
     let ran = builder.run(tauri::generate_context!());
     match ran {
         Ok(()) => ExitCode::SUCCESS,

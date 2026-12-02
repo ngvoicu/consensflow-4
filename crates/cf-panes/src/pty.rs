@@ -69,20 +69,9 @@ impl PaneConfig {
 
 #[derive(Debug, Clone)]
 pub enum PaneEvent {
-    Output {
-        pane_id: String,
-        seq: u64,
-        bytes: Vec<u8>,
-    },
-    StatusChanged {
-        pane_id: String,
-        root: Option<Osc7501Record>,
-        subs: Vec<Osc7501Record>,
-    },
-    Exited {
-        pane_id: String,
-        exit_code: Option<i32>,
-    },
+    Output { pane_id: String, seq: u64, bytes: Vec<u8> },
+    StatusChanged { pane_id: String, root: Option<Osc7501Record>, subs: Vec<Osc7501Record> },
+    Exited { pane_id: String, exit_code: Option<i32> },
 }
 
 #[derive(Debug, Clone)]
@@ -146,12 +135,7 @@ impl PaneHandle {
             return Err(PaneError::NotAFolder(config.cwd));
         }
         let pty_system = native_pty_system();
-        let size = PtySize {
-            rows: config.rows.max(4),
-            cols: config.cols.max(20),
-            pixel_width: 0,
-            pixel_height: 0,
-        };
+        let size = PtySize { rows: config.rows.max(4), cols: config.cols.max(20), pixel_width: 0, pixel_height: 0 };
         let mut cmd = CommandBuilder::new(&config.program);
         cmd.args(&config.args);
         cmd.cwd(&config.cwd);
@@ -173,12 +157,7 @@ impl PaneHandle {
         cmd.env("PWD", &config.cwd);
         cmd.env("TERM", "xterm-256color");
         // Strip inherited ConsensFlow 3 env vars so v4 panes never leak into a v3 board.
-        for v3_key in [
-            "CONSENSFLOW_URL",
-            "CONSENSFLOW_TOKEN",
-            "CONSENSFLOW_HOME",
-            "CONSENSFLOW_CF",
-        ] {
+        for v3_key in ["CONSENSFLOW_URL", "CONSENSFLOW_TOKEN", "CONSENSFLOW_HOME", "CONSENSFLOW_CF"] {
             cmd.env_remove(v3_key);
         }
         for (k, v) in &config.env {
@@ -188,13 +167,8 @@ impl PaneHandle {
         // The terminal is opened and its program started under cf-process's lock, like every
         // other process start.
         let (pair, child) = cf_process::while_starting(|| {
-            let pair = pty_system
-                .openpty(size)
-                .map_err(|e| PaneError::OpenPty(e.to_string()))?;
-            let child = pair
-                .slave
-                .spawn_command(cmd)
-                .map_err(|e| PaneError::Spawn(e.to_string()))?;
+            let pair = pty_system.openpty(size).map_err(|e| PaneError::OpenPty(e.to_string()))?;
+            let child = pair.slave.spawn_command(cmd).map_err(|e| PaneError::Spawn(e.to_string()))?;
             Ok::<_, PaneError>((pair, child))
         })?;
         drop(pair.slave);
@@ -205,14 +179,8 @@ impl PaneHandle {
         // that ends at once (a launcher that starts the real one and is done) is still
         // known, and so is what it started.
         let program = child_pid.and_then(cf_process::tree::known_session_leader);
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| PaneError::OpenPty(e.to_string()))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| PaneError::OpenPty(e.to_string()))?;
+        let mut reader = pair.master.try_clone_reader().map_err(|e| PaneError::OpenPty(e.to_string()))?;
+        let writer = pair.master.take_writer().map_err(|e| PaneError::OpenPty(e.to_string()))?;
         let master = Arc::new(Mutex::new(pair.master));
         // How the end of the program is waited for, once the terminal has ended.
         let program_ended = crate::ending::program_end(child, &master);
@@ -252,13 +220,8 @@ impl PaneHandle {
                             let chunk = &buf[..n];
                             let scan = scanner.feed(chunk);
 
-                            let detached = HOST_ANSWERS_WHILE_ATTACHED
-                                || reader_attached.load(Ordering::Acquire) == 0;
-                            let replies = if detached {
-                                &scan.ordered_replies_detached
-                            } else {
-                                &scan.replies_always
-                            };
+                            let detached = HOST_ANSWERS_WHILE_ATTACHED || reader_attached.load(Ordering::Acquire) == 0;
+                            let replies = if detached { &scan.ordered_replies_detached } else { &scan.replies_always };
                             if !replies.is_empty() {
                                 if let Ok(mut w) = reader_writer.lock() {
                                     for r in replies {
@@ -307,10 +270,7 @@ impl PaneHandle {
                     guard.alive = false;
                     guard.exit_code = exit_code;
                 }
-                let _ = reader_events.send(PaneEvent::Exited {
-                    pane_id: reader_pane_id,
-                    exit_code,
-                });
+                let _ = reader_events.send(PaneEvent::Exited { pane_id: reader_pane_id, exit_code });
             })
             .map_err(|e| PaneError::Spawn(e.to_string()))?;
 
@@ -349,12 +309,7 @@ impl PaneHandle {
         let mut cur = self.attached_clients.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_sub(1);
-            match self.attached_clients.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self.attached_clients.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
             }
@@ -395,11 +350,7 @@ impl PaneHandle {
     pub fn replay_since(&self, since_seq: Option<u64>) -> ReplayChunk {
         match self.state.lock() {
             Ok(guard) => guard.ring.replay_since(since_seq),
-            Err(_) => ReplayChunk {
-                bytes: Vec::new(),
-                seq: 0,
-                truncated: false,
-            },
+            Err(_) => ReplayChunk { bytes: Vec::new(), seq: 0, truncated: false },
         }
     }
 
@@ -407,10 +358,7 @@ impl PaneHandle {
         if self.closed.load(Ordering::Acquire) {
             return Err(PaneError::Closed);
         }
-        let mut w = self
-            .writer
-            .lock()
-            .map_err(|_| PaneError::Write("writer lock poisoned".to_owned()))?;
+        let mut w = self.writer.lock().map_err(|_| PaneError::Write("writer lock poisoned".to_owned()))?;
         w.write_all(data).map_err(|e| PaneError::Write(e.to_string()))?;
         w.flush().map_err(|e| PaneError::Write(e.to_string()))?;
         Ok(())
@@ -419,17 +367,9 @@ impl PaneHandle {
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PaneError> {
         let cols = cols.max(20);
         let rows = rows.max(4);
-        let m = self
-            .master
-            .lock()
-            .map_err(|_| PaneError::Resize("master lock poisoned".to_owned()))?;
-        m.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| PaneError::Resize(e.to_string()))?;
+        let m = self.master.lock().map_err(|_| PaneError::Resize("master lock poisoned".to_owned()))?;
+        m.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| PaneError::Resize(e.to_string()))?;
         if let Ok(mut guard) = self.state.lock() {
             guard.cols = cols;
             guard.rows = rows;
@@ -443,10 +383,7 @@ impl PaneHandle {
     pub fn kill(&self) {
         // Held from the first look to the answer being in its place: whoever closes the pane
         // a moment later, and then waits for its end, waits here and is told the same.
-        let mut slot = self
-            .tree_end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.tree_end.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -479,10 +416,7 @@ impl PaneHandle {
     /// is. `false` when something is still running, when that cannot be told, and for a pane
     /// that was not closed.
     pub fn wait_ended(&self) -> bool {
-        let mut slot = self
-            .tree_end
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut slot = self.tree_end.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Whoever else asks meanwhile waits here, and is given the same answer.
         let ended = match std::mem::replace(&mut *slot, TreeEnd::Ended(false)) {
             TreeEnd::NotAsked => {
@@ -538,7 +472,10 @@ mod tests {
         let exited = ended_within(&pane, Duration::from_secs(5)).await;
         let text = String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
         assert!(exited && text.contains("ENV_DONE"), "{text:?}");
-        assert!(!text.contains("the-parents") && !text.contains("/the/parents") && !text.contains("CLAUDECODE="), "{text:?}");
+        assert!(
+            !text.contains("the-parents") && !text.contains("/the/parents") && !text.contains("CLAUDECODE="),
+            "{text:?}"
+        );
         assert!(!text.contains("CLAUDE_CODE_CHILD_SESSION"), "{text:?}");
         assert!(text.contains("CLAUDE_CONFIG_DIR=/kept/config") && text.contains("CODEX_HOME=/kept/codex"), "{text:?}");
     }
@@ -663,10 +600,7 @@ IFS= read -r go
 
     /// Whether a process is still there.
     fn alive(pid: &str) -> bool {
-        cf_process::Program::new("kill")
-            .args(["-0", pid])
-            .output()
-            .is_ok_and(|done| done.success())
+        cf_process::Program::new("kill").args(["-0", pid]).output().is_ok_and(|done| done.success())
     }
 
     #[tokio::test]
@@ -686,10 +620,7 @@ IFS= read -r go
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let pwd: Vec<&str> = printed
-            .lines()
-            .filter_map(|line| line.trim_end().strip_prefix("PWD="))
-            .collect();
+        let pwd: Vec<&str> = printed.lines().filter_map(|line| line.trim_end().strip_prefix("PWD=")).collect();
         // Only this one variable is shown when it fails: the rest is the runner's own.
         assert_eq!(pwd, [dir.to_string_lossy()]);
     }
@@ -859,8 +790,7 @@ while [ ! -s job.pid ]; do sleep 0.02; done
         for _ in 0..10 {
             // A program that is over almost before it began.
             let tmp = tempfile::tempdir().unwrap();
-            let pane = PaneHandle::spawn(PaneConfig::new("/usr/bin/true", tmp.path().to_string_lossy()))
-                .unwrap();
+            let pane = PaneHandle::spawn(PaneConfig::new("/usr/bin/true", tmp.path().to_string_lossy())).unwrap();
             let program = pane.program().expect("the pane's program was not written down");
             assert_eq!(program.session, program.pid);
             assert_eq!(program.group, program.pid);
@@ -879,10 +809,7 @@ while [ ! -s job.pid ]; do sleep 0.02; done
             assert!(ended_within(&pane, Duration::from_secs(5)).await);
             let mut pid = String::new();
             for _ in 0..100 {
-                pid = std::fs::read_to_string(tmp.path().join("job.pid"))
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
+                pid = std::fs::read_to_string(tmp.path().join("job.pid")).unwrap_or_default().trim().to_owned();
                 if !pid.is_empty() {
                     break;
                 }
@@ -962,10 +889,7 @@ esac
         let replay = pane.replay_since(None);
         let text = String::from_utf8_lossy(&replay.bytes);
         pane.kill();
-        assert!(
-            exited,
-            "the program is still waiting for a terminal reply nobody sent; output={text:?}"
-        );
+        assert!(exited, "the program is still waiting for a terminal reply nobody sent; output={text:?}");
         assert!(text.contains("ATTACHED_QUERIES_OK"), "unexpected output: {text:?}");
     }
 }

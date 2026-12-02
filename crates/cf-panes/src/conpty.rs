@@ -76,9 +76,8 @@ mod windows_tests {
     #[test]
     fn asker_in_a_pane() {
         use windows_sys::Win32::System::Console::{
-            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
-            ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-            STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
         };
         let Some(into) = cf_base::env::Env::from_process().path(HEARD_INTO) else { return };
         // Keys as they come, as sequences: what a program that takes raw input asks for.
@@ -88,7 +87,8 @@ mod windows_tests {
             GetConsoleMode(input, &mut mode);
             SetConsoleMode(
                 input,
-                (mode | ENABLE_VIRTUAL_TERMINAL_INPUT) & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT),
+                (mode | ENABLE_VIRTUAL_TERMINAL_INPUT)
+                    & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT),
             );
             let output = GetStdHandle(STD_OUTPUT_HANDLE);
             let mut mode = 0;
@@ -139,10 +139,7 @@ mod windows_tests {
             "the program heard {shown:?}: the answer to its status question {}, before the terminal's description",
             if answer.is_some() { "came, but not" } else { "never came" }
         );
-        assert!(
-            super::beside_this_program().is_some(),
-            "the answer came, without the ConPTY beside this program"
-        );
+        assert!(super::beside_this_program().is_some(), "the answer came, without the ConPTY beside this program");
     }
 
     #[test]

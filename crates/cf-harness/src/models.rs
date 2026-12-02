@@ -164,12 +164,7 @@ pub struct Whole {
 impl Whole {
     /// Keeps at most `limit` bytes of what is printed.
     pub fn new(limit: usize, how: &'static str, parse: fn(&str, i64) -> Result<ModelListing, String>) -> Self {
-        Self {
-            printed: String::new(),
-            limit,
-            parse,
-            how,
-        }
+        Self { printed: String::new(), limit, parse, how }
     }
 }
 
@@ -218,10 +213,7 @@ pub(crate) mod testing {
     /// `exchange` driven as the host drives it with no time passing: its start, then each of
     /// `lines` the program writes, until it is done. A refusal comes back as it came.
     pub(crate) fn talk(exchange: &mut dyn Exchange, lines: &[String]) -> Result<Talk, String> {
-        let mut talk = Talk {
-            written: exchange.start(),
-            done: false,
-        };
+        let mut talk = Talk { written: exchange.start(), done: false };
         for line in lines {
             match exchange.line(line, 0)? {
                 Step::Write(more) => talk.written.extend(more),
@@ -237,10 +229,7 @@ pub(crate) mod testing {
 
     /// The lines `talk` wrote, each read as JSON.
     pub(crate) fn sent(talk: &Talk) -> Vec<serde_json::Value> {
-        talk.written
-            .iter()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+        talk.written.iter().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 }
 
@@ -252,11 +241,7 @@ mod tests {
         if text.trim().is_empty() {
             return Err("it lists no model".to_owned());
         }
-        Ok(ModelListing::read(
-            text.lines().map(|line| cf_proto::ModelChoice::new(line, line)).collect(),
-            at,
-            "a test",
-        ))
+        Ok(ModelListing::read(text.lines().map(|line| cf_proto::ModelChoice::new(line, line)).collect(), at, "a test"))
     }
 
     #[test]
@@ -273,9 +258,15 @@ mod tests {
         assert_eq!(refused.listing(&ended).unwrap_err(), "lister: Please sign in");
         let mut printed = Box::new(Whole::new(64, "lister", listed));
         printed.line("Not logged in.", 0).unwrap();
-        assert_eq!(printed.listing(&Ended { code: Some(2), ..Ended::default() }).unwrap_err(), "lister: Not logged in.");
+        assert_eq!(
+            printed.listing(&Ended { code: Some(2), ..Ended::default() }).unwrap_err(),
+            "lister: Not logged in."
+        );
         let silent = Box::new(Whole::new(64, "lister", listed));
-        assert_eq!(silent.listing(&Ended { code: Some(3), ..Ended::default() }).unwrap_err(), "lister ended with exit 3");
+        assert_eq!(
+            silent.listing(&Ended { code: Some(3), ..Ended::default() }).unwrap_err(),
+            "lister ended with exit 3"
+        );
         // More than it may print is no list.
         let mut long = Box::new(Whole::new(4, "lister", listed));
         assert!(long.line("abcdef", 0).is_err());

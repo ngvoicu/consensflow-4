@@ -45,11 +45,7 @@ mod system {
         /// says.
         pub async fn accept(&mut self) -> io::Result<(Accepted, Option<u32>)> {
             let (stream, _) = self.0.accept().await?;
-            let peer = stream
-                .peer_cred()
-                .ok()
-                .and_then(|cred| cred.pid())
-                .and_then(|pid| u32::try_from(pid).ok());
+            let peer = stream.peer_cred().ok().and_then(|cred| cred.pid()).and_then(|pid| u32::try_from(pid).ok());
             Ok((stream, peer))
         }
     }
@@ -110,9 +106,8 @@ mod system {
         let mut pid: u32 = 0;
         // SAFETY: the handle is the pipe's own and lives for this call; the number is
         // written into a local.
-        let told = unsafe {
-            windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid)
-        };
+        let told =
+            unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) };
         (told != 0 && pid != 0).then_some(pid)
     }
 

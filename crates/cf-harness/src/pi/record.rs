@@ -19,21 +19,18 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH};
+use crate::record::{
+    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH,
+};
 
 /// Where Pi keeps the file of the session `name`: the file named `<time>_<name>.jsonl` under
 /// its sessions folder.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Pi", name)?;
-    let sessions = place.pi_sessions.map_or_else(
-        || place.home.join(".pi").join("agent").join("sessions"),
-        std::path::Path::to_path_buf,
-    );
-    Ok(RecordAt::Under {
-        dir: sessions,
-        depth: DEPTH,
-        path_ends_with: format!("_{name}.jsonl"),
-    })
+    let sessions = place
+        .pi_sessions
+        .map_or_else(|| place.home.join(".pi").join("agent").join("sessions"), std::path::Path::to_path_buf);
+    Ok(RecordAt::Under { dir: sessions, depth: DEPTH, path_ends_with: format!("_{name}.jsonl") })
 }
 
 /// What a session file says.
@@ -48,7 +45,9 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
         let at_ms = written_ms(&line, message);
         match text_of(Some(&line), "type") {
             Some("message") => match text_of(message, "role") {
-                Some("user") => drafts.push(Draft { who: Some(Who::Person), text: pi_text(field(message, "content")), at_ms }),
+                Some("user") => {
+                    drafts.push(Draft { who: Some(Who::Person), text: pi_text(field(message, "content")), at_ms })
+                }
                 Some("assistant") => {
                     drafts.push(Draft { who: Some(Who::Agent), text: pi_text(field(message, "content")), at_ms });
                     if let Some(id) = text_of(Some(&line), "id") {
@@ -79,11 +78,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
 
 /// When a line was written: its own time first, else its message's.
 fn written_ms(line: &Value, message: Option<&Value>) -> Option<u64> {
-    [line.get("timestamp"), field(message, "timestamp")]
-        .into_iter()
-        .flatten()
-        .find(|at| !at.is_null())
-        .and_then(millis)
+    [line.get("timestamp"), field(message, "timestamp")].into_iter().flatten().find(|at| !at.is_null()).and_then(millis)
 }
 
 /// A line's time in milliseconds since the epoch: a timestamp's text, or a number of them.
@@ -166,9 +161,17 @@ mod tests {
             said(&entries(FIXTURE)),
             [
                 (Who::Person, PROMPT, Some(1_793_608_482_808)),
-                (Who::Agent, "I'll start by reading notes.txt, then run the remaining steps in order.", Some(1_793_608_486_417)),
+                (
+                    Who::Agent,
+                    "I'll start by reading notes.txt, then run the remaining steps in order.",
+                    Some(1_793_608_486_417)
+                ),
                 (Who::Agent, "First step done \u{2014} file read. Now the second step.", Some(1_793_608_490_296)),
-                (Who::Agent, "Second step done \u{2014} command failed as expected. Now the final edit.", Some(1_793_608_492_633)),
+                (
+                    Who::Agent,
+                    "Second step done \u{2014} command failed as expected. Now the final edit.",
+                    Some(1_793_608_492_633)
+                ),
                 (Who::Agent, "DONE", Some(1_793_608_495_195)),
             ]
         );
@@ -212,17 +215,12 @@ mod tests {
             json!({"type": "branch_summary", "id": "b1", "summary": "another branch"}),
             json!({"type": "compaction", "id": "k1", "timestamp": "2026-11-02T08:00:09.000Z", "summary": "What was done so far.", "tokensBefore": 9000}),
         ];
-        assert_eq!(
-            said(&entries(&text(&lines))),
-            [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]
-        );
+        assert_eq!(said(&entries(&text(&lines))), [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]);
     }
 
     #[test]
     fn a_step_pi_left_out_of_the_models_context_is_left_out() {
-        let step = |id: &str, words: &str| {
-            json!({"type": "message", "id": id, "message": {"role": "assistant", "stopReason": "error", "content": [{"type": "text", "text": words}]}})
-        };
+        let step = |id: &str, words: &str| json!({"type": "message", "id": id, "message": {"role": "assistant", "stopReason": "error", "content": [{"type": "text", "text": words}]}});
         let lines = [
             step("a1", "a retry's words"),
             // Omitted, with no replacement.
@@ -276,7 +274,12 @@ mod tests {
     #[test]
     fn the_thinking_is_the_last_answers_never_the_settings_a_launchs_flags_left_unwritten() {
         // A `--thinking low` launch: Pi wrote the settings' level, then answered at low.
-        let lines = [model_change("openai", "gpt-6-luna"), thinking_change("high"), asked("Hi"), answer("openai", "gpt-6-luna", "low", "stop")];
+        let lines = [
+            model_change("openai", "gpt-6-luna"),
+            thinking_change("high"),
+            asked("Hi"),
+            answer("openai", "gpt-6-luna", "low", "stop"),
+        ];
         assert_eq!(last_used(&text(&lines)), ran_on("openai/gpt-6-luna", "low"));
     }
 
@@ -290,7 +293,9 @@ mod tests {
         ];
         assert_eq!(last_used(&text(&switched)), ran_on("openai/gpt-6-luna", "low"));
         // An OpenRouter model's id holds a `/` of its own.
-        let answered = [&switched[..], &[asked("Go on"), answer("openrouter", "anthropic/claude-fable-5", "medium", "toolUse")]].concat();
+        let answered =
+            [&switched[..], &[asked("Go on"), answer("openrouter", "anthropic/claude-fable-5", "medium", "toolUse")]]
+                .concat();
         assert_eq!(last_used(&text(&answered)), ran_on("openrouter/anthropic/claude-fable-5", "medium"));
     }
 

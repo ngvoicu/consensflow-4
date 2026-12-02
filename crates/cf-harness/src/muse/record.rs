@@ -31,9 +31,7 @@ use crate::record::{field, lines, plain_name, text_of, Draft, Entry, LastUsed, R
 /// its data folder. A child agent's log, further down (`subagent/<child>/`), is not it.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Muse Code", name)?;
-    let data = place
-        .data_home
-        .map_or_else(|| place.home.join(".local").join("share"), std::path::Path::to_path_buf);
+    let data = place.data_home.map_or_else(|| place.home.join(".local").join("share"), std::path::Path::to_path_buf);
     Ok(RecordAt::Under {
         dir: data.join("muse").join("sessions"),
         depth: 4,
@@ -72,11 +70,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                     continue;
                 }
                 let given = messages_text(field(payload, "model_messages"));
-                let text = if given.trim().is_empty() {
-                    blocks_text(field(payload, "refill_blocks"))
-                } else {
-                    given
-                };
+                let text = if given.trim().is_empty() { blocks_text(field(payload, "refill_blocks")) } else { given };
                 if !text.trim().is_empty() {
                     add(text_of(payload, "intent_id"), Who::Person, text, at_ms);
                 }
@@ -112,10 +106,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
 /// microseconds, where they are a time a date holds.
 fn recorded_ms(line: &Value) -> Option<u64> {
     const LAST_MS: u64 = 8_640_000_000_000_000;
-    line.get("recorded_at")
-        .and_then(Value::as_u64)
-        .map(|micros| micros / 1000)
-        .filter(|ms| *ms <= LAST_MS)
+    line.get("recorded_at").and_then(Value::as_u64).map(|micros| micros / 1000).filter(|ms| *ms <= LAST_MS)
 }
 
 /// The words of a list of blocks: each text block's text, on a line of its own.
@@ -203,10 +194,7 @@ pub(super) fn last_used(text: &str) -> Option<LastUsed> {
 fn said_of(line: &Value) -> Option<Said> {
     let record = field(field(Some(line), "payload"), "record");
     let said = match text_of(Some(line), "payload_type")? {
-        "run.model.configured" => Said::Turn {
-            model: model_id(record).map(str::to_owned),
-            at_ms: recorded_ms(line),
-        },
+        "run.model.configured" => Said::Turn { model: model_id(record).map(str::to_owned), at_ms: recorded_ms(line) },
         "runtime.model_reconfigure.completed" => Said::Moved {
             completed: text_of(record, "apply_outcome") == Some("completed"),
             to: model_id(field(record, "effective")).map(str::to_owned),
@@ -255,7 +243,11 @@ mod tests {
             said(&entries(FIXTURE)),
             [
                 (Who::Person, PROMPT, Some(1_793_614_240_857)),
-                (Who::Agent, "I'll start by reading notes.txt, then run the failing command, then apply the edit.", Some(1_793_614_247_853)),
+                (
+                    Who::Agent,
+                    "I'll start by reading notes.txt, then run the failing command, then apply the edit.",
+                    Some(1_793_614_247_853)
+                ),
                 (Who::Agent, "Read complete. Now running the expected-to-fail command.", Some(1_793_614_251_536)),
                 (Who::Agent, "Command failed as expected. Now applying the edit.", Some(1_793_614_254_703)),
                 (Who::Agent, "DONE", Some(1_793_614_257_838)),
@@ -307,11 +299,17 @@ mod tests {
             run(json!({"kind": "reasoning_committed", "message_id": "t1", "text": "thinking"})),
             run(json!({"kind": "context_block_updated", "text": "a context block"})),
             run(json!({"kind": "hook_run_terminal", "stdout": "a hook's words"})),
-            run(json!({"kind": "inbox_item_queued", "source": {"source": "background_task_terminal"}, "body": "a command ended"})),
+            run(
+                json!({"kind": "inbox_item_queued", "source": {"source": "background_task_terminal"}, "body": "a command ended"}),
+            ),
             run(json!({"kind": "inbox_item_queued", "source": {"source": "user_steer"}, "body": "pasted mid-turn"})),
-            run(json!({"kind": "assistant_tool_calls_committed", "tool_calls": [{"call_id": "c1", "name": "bash", "args": "{}"}]})),
+            run(
+                json!({"kind": "assistant_tool_calls_committed", "tool_calls": [{"call_id": "c1", "name": "bash", "args": "{}"}]}),
+            ),
             run(json!({"kind": "tool_result_batch_committed", "results": [{"tool_call_id": "c1", "text": "output"}]})),
-            run(json!({"kind": "context_compaction_installed", "replacement": {"kind": "preserved_suffix", "text": "no summary"}})),
+            run(
+                json!({"kind": "context_compaction_installed", "replacement": {"kind": "preserved_suffix", "text": "no summary"}}),
+            ),
             run(json!({"kind": "terminal", "terminal": "completed"})),
         ];
         assert_eq!(said(&entries(&text(&lines))), []);
@@ -341,7 +339,10 @@ mod tests {
 
     /// The model a turn runs on, as Muse 1.4.14 writes it for each turn.
     fn configured(model: &str) -> Value {
-        envelope("run.model.configured", json!({"kind": "run_model", "record": {"model_id": model, "source": "startup"}}))
+        envelope(
+            "run.model.configured",
+            json!({"kind": "run_model", "record": {"model_id": model, "source": "startup"}}),
+        )
     }
 
     fn reconfigured(from: &str, to: &str, previous_source: &str) -> Value {
@@ -369,7 +370,10 @@ mod tests {
         newest["recorded_at"] = json!(2_000_999_u64);
         let lines = [configured("muse-spark-1.3"), newest];
         let read = last_used(&text(&lines));
-        assert_eq!(read, Some(LastUsed { model: "muse-wonder-1.0".to_owned(), effort: None, at_ms: Some(2_000), by_harness: false }));
+        assert_eq!(
+            read,
+            Some(LastUsed { model: "muse-wonder-1.0".to_owned(), effort: None, at_ms: Some(2_000), by_harness: false })
+        );
         // The log read for its words names no turn's model.
         assert_eq!(last_used(FIXTURE), None);
     }
@@ -381,14 +385,24 @@ mod tests {
         let billing = include_str!("../../tests/fixtures/records/muse-billing-spark.jsonl");
         assert_eq!(
             last_used(billing),
-            Some(LastUsed { model: "muse-spark-1.3".to_owned(), effort: None, at_ms: Some(1_793_033_177_428), by_harness: false })
+            Some(LastUsed {
+                model: "muse-spark-1.3".to_owned(),
+                effort: None,
+                at_ms: Some(1_793_033_177_428),
+                by_harness: false
+            })
         );
         // T-705's control: a resume whose launch named the contributor model. Muse put the
         // session on it from the model the stored session held (`replay`): the launch's own.
         let restored = include_str!("../../tests/fixtures/records/muse-launch-model-restored.jsonl");
         assert_eq!(
             last_used(restored),
-            Some(LastUsed { model: "muse-spark-1.3-contributor".to_owned(), effort: None, at_ms: Some(1_793_035_375_754), by_harness: false })
+            Some(LastUsed {
+                model: "muse-spark-1.3-contributor".to_owned(),
+                effort: None,
+                at_ms: Some(1_793_035_375_754),
+                by_harness: false
+            })
         );
     }
 
@@ -434,13 +448,18 @@ mod tests {
 
     #[test]
     fn a_resumed_session_put_back_on_its_launchs_model_is_no_move() {
-        let lines = [reconfigured("muse-spark-1.3-contributor", "muse-spark-1.3", "replay"), configured("muse-spark-1.3")];
+        let lines =
+            [reconfigured("muse-spark-1.3-contributor", "muse-spark-1.3", "replay"), configured("muse-spark-1.3")];
         assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3", false));
     }
 
     #[test]
     fn a_switch_with_no_turn_since_shows_at_the_next_turn() {
-        let lines = [configured("muse-spark-1.3"), command("/model"), reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup")];
+        let lines = [
+            configured("muse-spark-1.3"),
+            command("/model"),
+            reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup"),
+        ];
         assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3", false));
     }
 
@@ -521,11 +540,7 @@ mod tests {
     #[test]
     fn the_log_is_in_the_sessions_own_folder_in_a_folder_of_its_day() {
         let name = "01a19bbd-425c-7251-a574-dbe6e17f25a4";
-        let under = |dir: PathBuf| RecordAt::Under {
-            dir,
-            depth: 4,
-            path_ends_with: format!("/{name}/session.jsonl"),
-        };
+        let under = |dir: PathBuf| RecordAt::Under { dir, depth: 4, path_ends_with: format!("/{name}/session.jsonl") };
         let home = Path::new("/made/up/home");
         let default = home.join(".local").join("share").join("muse").join("sessions");
         assert_eq!(at(&place(home, None), name), Ok(under(default)));

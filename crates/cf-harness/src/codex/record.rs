@@ -25,21 +25,17 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH};
+use crate::record::{
+    field, iso_ms, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who, DEPTH,
+};
 
 /// Where Codex keeps the rollout of the thread `name`: the file named
 /// `rollout-<time>-<name>.jsonl` in a folder of a day (`YYYY/MM/DD`) under the `sessions`
 /// folder of its home. Compressed, the same name ends in `.zst`.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Codex", name)?;
-    let home = place
-        .codex_home
-        .map_or_else(|| place.home.join(".codex"), std::path::Path::to_path_buf);
-    Ok(RecordAt::Under {
-        dir: home.join("sessions"),
-        depth: DEPTH,
-        path_ends_with: format!("-{name}.jsonl"),
-    })
+    let home = place.codex_home.map_or_else(|| place.home.join(".codex"), std::path::Path::to_path_buf);
+    Ok(RecordAt::Under { dir: home.join("sessions"), depth: DEPTH, path_ends_with: format!("-{name}.jsonl") })
 }
 
 /// How the user's messages that Codex writes itself begin, and those that record what the
@@ -273,10 +269,7 @@ mod tests {
         // compaction wrote no summary, and is none.
         assert_eq!(
             said(&entries(FIXTURE)),
-            [
-                (Who::Person, PROMPT, Some(1_793_609_949_122)),
-                (Who::Agent, "DONE", Some(1_793_609_956_213)),
-            ]
+            [(Who::Person, PROMPT, Some(1_793_609_949_122)), (Who::Agent, "DONE", Some(1_793_609_956_213)),]
         );
     }
 
@@ -286,10 +279,7 @@ mod tests {
         let cut = &FIXTURE[first + 20..];
         assert_eq!(
             said(&entries(cut)),
-            [
-                (Who::Person, PROMPT, Some(1_793_609_949_123)),
-                (Who::Agent, "DONE", Some(1_793_609_956_213)),
-            ]
+            [(Who::Person, PROMPT, Some(1_793_609_949_123)), (Who::Agent, "DONE", Some(1_793_609_956_213)),]
         );
     }
 
@@ -307,13 +297,29 @@ mod tests {
             json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
             told("t1", "m1", "user", "continue", "2026-11-02T08:00:00.000Z"),
             told("t1", "m2", "user", "continue", "2026-11-02T08:00:01.000Z"),
-            completed("t1", json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "continue"}]}), "2026-11-02T08:00:02.000Z"),
-            completed("t1", json!({"type": "UserMessage", "id": "u2", "content": [{"type": "text", "text": "continue"}]}), "2026-11-02T08:00:03.000Z"),
+            completed(
+                "t1",
+                json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "continue"}]}),
+                "2026-11-02T08:00:02.000Z",
+            ),
+            completed(
+                "t1",
+                json!({"type": "UserMessage", "id": "u2", "content": [{"type": "text", "text": "continue"}]}),
+                "2026-11-02T08:00:03.000Z",
+            ),
             // In another turn, the same words are another input.
-            completed("t2", json!({"type": "UserMessage", "id": "u3", "content": [{"type": "text", "text": "continue"}]}), "2026-11-02T08:00:04.000Z"),
+            completed(
+                "t2",
+                json!({"type": "UserMessage", "id": "u3", "content": [{"type": "text", "text": "continue"}]}),
+                "2026-11-02T08:00:04.000Z",
+            ),
             // A turn named by none of its lines is the one that began last.
             json!({"timestamp": "2026-11-02T08:00:05.000Z", "type": "response_item", "payload": {"type": "message", "id": "m3", "role": "user", "content": [{"type": "input_text", "text": "and now"}]}}),
-            completed("t1", json!({"type": "UserMessage", "id": "u4", "content": [{"type": "text", "text": "and now"}]}), "2026-11-02T08:00:06.000Z"),
+            completed(
+                "t1",
+                json!({"type": "UserMessage", "id": "u4", "content": [{"type": "text", "text": "and now"}]}),
+                "2026-11-02T08:00:06.000Z",
+            ),
         ];
         assert_eq!(
             said(&entries(&text(&lines))),
@@ -329,8 +335,16 @@ mod tests {
     #[test]
     fn an_answer_marked_final_keeps_its_words_and_takes_the_latest_time() {
         let lines = [
-            completed("t1", json!({"type": "AgentMessage", "id": "a1", "phase": "commentary", "content": [{"type": "Text", "text": "Reading the diff."}]}), "2026-11-02T08:00:00.000Z"),
-            completed("t1", json!({"type": "AgentMessage", "id": "a2", "phase": "final_answer", "content": [{"type": "Text", "text": "Done."}]}), "2026-11-02T08:00:01.000Z"),
+            completed(
+                "t1",
+                json!({"type": "AgentMessage", "id": "a1", "phase": "commentary", "content": [{"type": "Text", "text": "Reading the diff."}]}),
+                "2026-11-02T08:00:00.000Z",
+            ),
+            completed(
+                "t1",
+                json!({"type": "AgentMessage", "id": "a2", "phase": "final_answer", "content": [{"type": "Text", "text": "Done."}]}),
+                "2026-11-02T08:00:01.000Z",
+            ),
             json!({"timestamp": "2026-11-02T08:00:02.000Z", "type": "response_item", "payload": {"type": "message", "id": "a2", "role": "assistant", "content": [{"type": "output_text", "text": "Done, said again."}]}}),
             // No time.
             json!({"type": "response_item", "payload": {"type": "message", "id": "a3", "role": "assistant", "content": [{"type": "output_text", "text": "Later."}]}}),
@@ -349,8 +363,18 @@ mod tests {
     fn what_codex_writes_of_its_own_and_its_tools_are_left_out_and_a_summary_is_kept() {
         let lines = [
             json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
-            told("t1", "m1", "user", "<environment_context>\n  <cwd>/work</cwd>\n</environment_context>", "2026-11-02T08:00:00.000Z"),
-            completed("t1", json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "<environment_context>\n  <cwd>/work</cwd>\n</environment_context>"}]}), "2026-11-02T08:00:00.000Z"),
+            told(
+                "t1",
+                "m1",
+                "user",
+                "<environment_context>\n  <cwd>/work</cwd>\n</environment_context>",
+                "2026-11-02T08:00:00.000Z",
+            ),
+            completed(
+                "t1",
+                json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "<environment_context>\n  <cwd>/work</cwd>\n</environment_context>"}]}),
+                "2026-11-02T08:00:00.000Z",
+            ),
             told("t1", "m2", "user", "# AGENTS.md instructions for /work", "2026-11-02T08:00:00.000Z"),
             told("t1", "m3", "user", "<subagent_notification>done</subagent_notification>", "2026-11-02T08:00:00.000Z"),
             told("t1", "m4", "user", "<user_shell_command>ls</user_shell_command>", "2026-11-02T08:00:00.000Z"),
@@ -359,14 +383,19 @@ mod tests {
             json!({"type": "response_item", "payload": {"type": "reasoning", "id": "r1", "summary": [{"type": "summary_text", "text": "thinking"}]}}),
             json!({"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"}}),
             json!({"type": "response_item", "payload": {"type": "function_call_output", "id": "o1", "call_id": "c1", "output": "out"}}),
-            completed("t1", json!({"type": "CommandExecution", "id": "x1", "aggregated_output": "out"}), "2026-11-02T08:00:00.000Z"),
-            completed("t1", json!({"type": "Reasoning", "id": "r1", "summary_text": ["thinking"]}), "2026-11-02T08:00:00.000Z"),
+            completed(
+                "t1",
+                json!({"type": "CommandExecution", "id": "x1", "aggregated_output": "out"}),
+                "2026-11-02T08:00:00.000Z",
+            ),
+            completed(
+                "t1",
+                json!({"type": "Reasoning", "id": "r1", "summary_text": ["thinking"]}),
+                "2026-11-02T08:00:00.000Z",
+            ),
             json!({"timestamp": "2026-11-02T08:00:09.000Z", "type": "compacted", "payload": {"message": "What was done so far."}}),
         ];
-        assert_eq!(
-            said(&entries(&text(&lines))),
-            [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]
-        );
+        assert_eq!(said(&entries(&text(&lines))), [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]);
     }
 
     /// A turn's context, as Codex 0.165.0 writes it as the turn begins.
@@ -417,7 +446,8 @@ mod tests {
         ];
         assert_eq!(last_used(&text(&lines)), ran_on("gpt-6.1-sol", Some("medium"), Some(1_793_606_402_000)));
         // And the next turn's context, once it begins, says the same.
-        let lines = [&lines[..], &[turn("gpt-6.1-sol", "medium", "2026-11-02T08:00:03.000Z"), answered("Done")]].concat();
+        let lines =
+            [&lines[..], &[turn("gpt-6.1-sol", "medium", "2026-11-02T08:00:03.000Z"), answered("Done")]].concat();
         assert_eq!(last_used(&text(&lines)), ran_on("gpt-6.1-sol", Some("medium"), Some(1_793_606_403_000)));
     }
 

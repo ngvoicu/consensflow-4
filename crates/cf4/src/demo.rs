@@ -89,9 +89,9 @@ pub fn look(asked: Asked<'_>, board: &BoardView, for_you: &[MessageView], file: 
             said.id,
             said.body.lines().next().unwrap_or_default()
         )),
-        None => Verdict::Waiting(format!(
-            "{task} is finished, but the Chief has not written to you since it was accepted"
-        )),
+        None => {
+            Verdict::Waiting(format!("{task} is finished, but the Chief has not written to you since it was accepted"))
+        }
     }
 }
 
@@ -111,14 +111,14 @@ pub fn lead_away(board: &BoardView, log: &[MessageView], lead: &str) -> Verdict 
     }
     let held: Vec<&TaskView> = board.tasks.iter().filter(|t| t.assignee.as_deref() == Some(lead)).collect();
     let finished: Vec<&TaskView> = held.iter().copied().filter(|t| t.state == TaskState::Finished).collect();
-    let in_hand = held
-        .iter()
-        .copied()
-        .find(|t| matches!(t.state, TaskState::Queued | TaskState::Working | TaskState::Waiting));
+    let in_hand =
+        held.iter().copied().find(|t| matches!(t.state, TaskState::Queued | TaskState::Working | TaskState::Waiting));
     let (a, b) = match (finished.as_slice(), in_hand) {
         ([], Some(t)) => return Verdict::Waiting(format!("{lead} holds {}, which is {}", t.id, state_of(t))),
         ([], None) => return Verdict::Waiting(format!("{lead} has opened no feature yet")),
-        ([a], None) => return Verdict::Waiting(format!("{lead} finished {} and has not started its next feature yet", a.id)),
+        ([a], None) => {
+            return Verdict::Waiting(format!("{lead} finished {} and has not started its next feature yet", a.id))
+        }
         ([a], Some(b)) => (*a, b),
         (more, _) => {
             let names: Vec<&str> = more.iter().map(|t| t.id.as_str()).collect();
@@ -138,7 +138,10 @@ pub fn lead_away(board: &BoardView, log: &[MessageView], lead: &str) -> Verdict 
             "{} is finished, and {} messages wait for the Chief, where its one result was to: {}",
             a.id,
             more.len(),
-            more.iter().map(|m| format!("{} {:?} about {}", m.id, m.kind, m.task_id.as_deref().unwrap_or("nothing"))).collect::<Vec<_>>().join(", ")
+            more.iter()
+                .map(|m| format!("{} {:?} about {}", m.id, m.kind, m.task_id.as_deref().unwrap_or("nothing")))
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
@@ -167,10 +170,9 @@ pub fn lead_demo(
             from_you.iter().map(|m| format!("{} to {}", m.id, m.to)).collect::<Vec<_>>().join(", ")
         ));
     }
-    let (Some(task_a), Some(task_b)) = (
-        board.tasks.iter().find(|t| t.id == a.task),
-        board.tasks.iter().find(|t| t.id == b.task),
-    ) else {
+    let (Some(task_a), Some(task_b)) =
+        (board.tasks.iter().find(|t| t.id == a.task), board.tasks.iter().find(|t| t.id == b.task))
+    else {
         return Verdict::Failed(format!("{} or {} is not on the board", a.task, b.task));
     };
     // A check is of what is in the folder: one of the wrong bytes can never come right.
@@ -194,10 +196,16 @@ pub fn lead_demo(
     };
     let defects = |task: &str| -> Vec<&MessageView> {
         log.iter()
-            .filter(|m| m.from == chief.name && m.to == lead && m.kind == MessageKind::Task && m.task_id.as_deref() == Some(task))
+            .filter(|m| {
+                m.from == chief.name
+                    && m.to == lead
+                    && m.kind == MessageKind::Task
+                    && m.task_id.as_deref() == Some(task)
+            })
             .collect()
     };
-    let (a_results, a_defects, b_results, b_defects) = (results(a.task), defects(a.task), results(b.task), defects(b.task));
+    let (a_results, a_defects, b_results, b_defects) =
+        (results(a.task), defects(a.task), results(b.task), defects(b.task));
     // One result for each finish: each defect after a result, and one result after each.
     for (task, results, defects) in [(a.task, &a_results, &a_defects), (b.task, &b_results, &b_defects)] {
         if results.len() > defects.len() + 1 {
@@ -259,7 +267,14 @@ pub fn lead_demo(
 /// finished a feature whose file holds exactly the word; its one result came to the person
 /// (and no other result about it); with its own hands on it gave no worker a task, and with
 /// it off it gave at least one. Passed names the feature.
-pub fn lead_alone(lead: &str, asked: Asked<'_>, own_hands: bool, board: &BoardView, log: &[MessageView], file: Option<&[u8]>) -> Verdict {
+pub fn lead_alone(
+    lead: &str,
+    asked: Asked<'_>,
+    own_hands: bool,
+    board: &BoardView,
+    log: &[MessageView],
+    file: Option<&[u8]>,
+) -> Verdict {
     if board.members.iter().any(|m| m.role == MemberRole::Chief) {
         return Verdict::Failed("the project has a Chief: this is the one with a lead and no Chief".to_owned());
     }
@@ -275,10 +290,19 @@ pub fn lead_alone(lead: &str, asked: Asked<'_>, own_hands: bool, board: &BoardVi
         });
     };
     let Some(bytes) = file else {
-        return Verdict::Failed(format!("{} is finished, but there is no {} in the project's folder", feature.id, asked.file));
+        return Verdict::Failed(format!(
+            "{} is finished, but there is no {} in the project's folder",
+            feature.id, asked.file
+        ));
     };
     if !holds_exactly(bytes, asked.word) {
-        return Verdict::Failed(format!("{} is finished, but {} holds \"{}\" and not \"{}\"", feature.id, asked.file, shown(bytes), asked.word));
+        return Verdict::Failed(format!(
+            "{} is finished, but {} holds \"{}\" and not \"{}\"",
+            feature.id,
+            asked.file,
+            shown(bytes),
+            asked.word
+        ));
     }
     let results: Vec<&MessageView> = log
         .iter()
@@ -288,12 +312,14 @@ pub fn lead_alone(lead: &str, asked: Asked<'_>, own_hands: bool, board: &BoardVi
         return Verdict::Failed(format!("{} is finished, and its result did not come to you", feature.id));
     };
     if results.len() != 1 {
-        return Verdict::Failed(format!("{} results of {} were written, where one was to come to you", results.len(), feature.id));
+        return Verdict::Failed(format!(
+            "{} results of {} were written, where one was to come to you",
+            results.len(),
+            feature.id
+        ));
     }
-    let given: Vec<&MessageView> = log
-        .iter()
-        .filter(|m| m.kind == MessageKind::Task && m.from == lead && m.to != lead)
-        .collect();
+    let given: Vec<&MessageView> =
+        log.iter().filter(|m| m.kind == MessageKind::Task && m.from == lead && m.to != lead).collect();
     match (own_hands, given.as_slice()) {
         (true, []) | (false, [_, ..]) => Verdict::Passed(format!(
             "{lead} finished {} with no Chief, {}; its one result came to you ({}): {}; {} holds {}",
@@ -320,12 +346,15 @@ pub fn lead_alone(lead: &str, asked: Asked<'_>, own_hands: bool, board: &BoardVi
 /// gave work to a worker, a worker asked it a question about that work and the question came
 /// to it (and no question to a lead other than the one that gave the task), it finished its
 /// feature with the file's bytes right, and its one result came to the person.
-pub fn leads_sharing(leads: &[(&str, Asked<'_>)], board: &BoardView, log: &[MessageView], files: &[Option<Vec<u8>>]) -> Verdict {
+pub fn leads_sharing(
+    leads: &[(&str, Asked<'_>)],
+    board: &BoardView,
+    log: &[MessageView],
+    files: &[Option<Vec<u8>>],
+) -> Verdict {
     // Who gave each task: the writer of the message that gave it.
     let giver = |task: &str| {
-        log.iter()
-            .find(|m| m.kind == MessageKind::Task && m.task_id.as_deref() == Some(task))
-            .map(|m| m.from.as_str())
+        log.iter().find(|m| m.kind == MessageKind::Task && m.task_id.as_deref() == Some(task)).map(|m| m.from.as_str())
     };
     for question in log.iter().filter(|m| m.kind == MessageKind::Question) {
         let Some(task) = question.task_id.as_deref() else { continue };
@@ -340,16 +369,21 @@ pub fn leads_sharing(leads: &[(&str, Asked<'_>)], board: &BoardView, log: &[Mess
     }
     let mut said = Vec::new();
     for ((lead, asked), file) in leads.iter().zip(files) {
-        let Some(feature) = board
-            .tasks
-            .iter()
-            .find(|t| t.assignee.as_deref() == Some(*lead) && matches!(t.state, TaskState::Finished | TaskState::Checked))
-        else {
+        let Some(feature) = board.tasks.iter().find(|t| {
+            t.assignee.as_deref() == Some(*lead) && matches!(t.state, TaskState::Finished | TaskState::Checked)
+        }) else {
             return Verdict::Waiting(format!("{lead} has not finished a feature"));
         };
         match file.as_deref() {
             Some(bytes) if holds_exactly(bytes, asked.word) => {}
-            Some(bytes) => return Verdict::Failed(format!("{lead} finished {}, and {} holds \"{}\"", feature.id, asked.file, shown(bytes))),
+            Some(bytes) => {
+                return Verdict::Failed(format!(
+                    "{lead} finished {}, and {} holds \"{}\"",
+                    feature.id,
+                    asked.file,
+                    shown(bytes)
+                ))
+            }
             None => return Verdict::Failed(format!("{lead} finished {}, and there is no {}", feature.id, asked.file)),
         }
         let results = log
@@ -357,10 +391,15 @@ pub fn leads_sharing(leads: &[(&str, Asked<'_>)], board: &BoardView, log: &[Mess
             .filter(|m| m.kind == MessageKind::Result && m.task_id.as_deref() == Some(feature.id.as_str()))
             .count();
         let to_you = log.iter().any(|m| {
-            m.kind == MessageKind::Result && m.task_id.as_deref() == Some(feature.id.as_str()) && m.to == cf_proto::board::PERSON
+            m.kind == MessageKind::Result
+                && m.task_id.as_deref() == Some(feature.id.as_str())
+                && m.to == cf_proto::board::PERSON
         });
         if results != 1 || !to_you {
-            return Verdict::Failed(format!("{} result(s) of {lead}'s {} were written, and one was to come to you", results, feature.id));
+            return Verdict::Failed(format!(
+                "{} result(s) of {lead}'s {} were written, and one was to come to you",
+                results, feature.id
+            ));
         }
         let gave: Vec<&str> = log
             .iter()
@@ -377,10 +416,17 @@ pub fn leads_sharing(leads: &[(&str, Asked<'_>)], board: &BoardView, log: &[Mess
         }
         let asked_it = log
             .iter()
-            .filter(|m| m.kind == MessageKind::Question && m.to == *lead && m.task_id.as_deref().is_some_and(|t| gave.contains(&t)))
+            .filter(|m| {
+                m.kind == MessageKind::Question
+                    && m.to == *lead
+                    && m.task_id.as_deref().is_some_and(|t| gave.contains(&t))
+            })
             .count();
         if asked_it == 0 {
-            return Verdict::Failed(format!("{lead} finished {}, and no worker asked it a question about its work", feature.id));
+            return Verdict::Failed(format!(
+                "{lead} finished {}, and no worker asked it a question about its work",
+                feature.id
+            ));
         }
         said.push(format!("{lead}: {} by {} ({} question(s) to it)", feature.id, workers.join("+"), asked_it));
     }
@@ -503,9 +549,13 @@ mod tests {
             look(ASKED, &finished, std::slice::from_ref(&after), Some(b"h\0i")),
             Verdict::Failed("T-1 was accepted, but hello.txt holds \"h\\x00i\" and not \"hi\".".to_owned())
         );
-        assert!(matches!(look(ASKED, &finished, &[after], None), Verdict::Failed(why) if why.contains("there is no hello.txt")));
+        assert!(
+            matches!(look(ASKED, &finished, &[after], None), Verdict::Failed(why) if why.contains("there is no hello.txt"))
+        );
         // A task not finished yet is waited for, whatever the file holds.
-        assert!(matches!(look(ASKED, &board(TaskState::Done, 900), &[], Some(b"x")), Verdict::Waiting(why) if why == "T-1 is done"));
+        assert!(
+            matches!(look(ASKED, &board(TaskState::Done, 900), &[], Some(b"x")), Verdict::Waiting(why) if why == "T-1 is done")
+        );
     }
 
     fn lead_board(chief_stopped: bool, tasks: &[(&str, TaskState, bool)]) -> BoardView {
@@ -553,12 +603,23 @@ mod tests {
         assert_eq!(lead_away(&away, std::slice::from_ref(&result), "lead1"), Verdict::Passed("T-1 T-3".to_owned()));
         // Not yet: A at work, or finished with no next in hand.
         assert!(matches!(lead_away(&lead_board(true, &[("T-1", Working, false)]), &[], "lead1"), Verdict::Waiting(_)));
-        assert!(matches!(lead_away(&lead_board(true, &[("T-1", Finished, false)]), std::slice::from_ref(&result), "lead1"), Verdict::Waiting(_)));
+        assert!(matches!(
+            lead_away(&lead_board(true, &[("T-1", Finished, false)]), std::slice::from_ref(&result), "lead1"),
+            Verdict::Waiting(_)
+        ));
         // Both finished before the Chief is back; a second message for the Chief; the Chief not away.
-        assert!(matches!(lead_away(&lead_board(true, &[("T-1", Finished, false), ("T-3", Finished, false)]), &[], "lead1"), Verdict::Failed(_)));
+        assert!(matches!(
+            lead_away(&lead_board(true, &[("T-1", Finished, false), ("T-3", Finished, false)]), &[], "lead1"),
+            Verdict::Failed(_)
+        ));
         let note = sent("m-5", "board", "chief", MessageKind::Note, "T-2", 11);
-        assert!(matches!(lead_away(&away, &[result.clone(), note], "lead1"), Verdict::Failed(why) if why.contains("2 messages")));
-        assert!(matches!(lead_away(&lead_board(false, &[("T-1", Finished, false), ("T-3", Working, false)]), &[result], "lead1"), Verdict::Failed(_)));
+        assert!(
+            matches!(lead_away(&away, &[result.clone(), note], "lead1"), Verdict::Failed(why) if why.contains("2 messages"))
+        );
+        assert!(matches!(
+            lead_away(&lead_board(false, &[("T-1", Finished, false), ("T-3", Working, false)]), &[result], "lead1"),
+            Verdict::Failed(_)
+        ));
     }
 
     #[test]
@@ -575,15 +636,22 @@ mod tests {
         let done = lead_board(false, &[("T-1", Checked, true), ("T-3", Checked, true)]);
         let log = [brief.clone(), a1.clone(), defect.clone(), a2.clone(), b1.clone()];
         let verdict = lead_demo("lead1", a, b, &done, &log, good);
-        assert!(matches!(&verdict, Verdict::Passed(why) if why.contains("(m-7)") && why.contains("read T-1")), "{verdict:?}");
+        assert!(
+            matches!(&verdict, Verdict::Passed(why) if why.contains("(m-7)") && why.contains("read T-1")),
+            "{verdict:?}"
+        );
 
         // The next feature finished before the defect: not under way.
         let early_b = sent("m-6", "lead1", "chief", MessageKind::Result, "T-3", 15);
-        let verdict = lead_demo("lead1", a, b, &done, &[brief.clone(), a1.clone(), early_b, defect.clone(), a2.clone()], good);
+        let verdict =
+            lead_demo("lead1", a, b, &done, &[brief.clone(), a1.clone(), early_b, defect.clone(), a2.clone()], good);
         assert!(matches!(&verdict, Verdict::Failed(why) if why.contains("not under way")), "{verdict:?}");
         // Two results of one finish.
         let twice = sent("m-5", "lead1", "chief", MessageKind::Result, "T-1", 11);
-        assert!(matches!(lead_demo("lead1", a, b, &done, &[a1.clone(), twice, defect.clone()], good), Verdict::Failed(_)));
+        assert!(matches!(
+            lead_demo("lead1", a, b, &done, &[a1.clone(), twice, defect.clone()], good),
+            Verdict::Failed(_)
+        ));
         // Checked with the wrong bytes: never comes right.
         let wrong = (Some(&b"hi!"[..]), good.1);
         assert!(matches!(lead_demo("lead1", a, b, &done, &log, wrong), Verdict::Failed(why) if why.contains("hi!")));
@@ -592,12 +660,17 @@ mod tests {
         assert!(matches!(lead_demo("lead1", a, b, &no_defect, std::slice::from_ref(&a1), good), Verdict::Failed(_)));
         // A relayed message from you.
         let relayed = sent("m-8", "you", "chief", MessageKind::Note, "T-1", 21);
-        assert!(matches!(lead_demo("lead1", a, b, &done, &[brief, a1.clone(), defect.clone(), relayed], good), Verdict::Failed(_)));
+        assert!(matches!(
+            lead_demo("lead1", a, b, &done, &[brief, a1.clone(), defect.clone(), relayed], good),
+            Verdict::Failed(_)
+        ));
         // Still going: A not finished again, or B not checked.
         let fixing = lead_board(false, &[("T-1", Reopened, false), ("T-3", Working, false)]);
         assert!(matches!(lead_demo("lead1", a, b, &fixing, &[a1.clone(), defect.clone()], good), Verdict::Waiting(_)));
         let b_open = lead_board(false, &[("T-1", Checked, true), ("T-3", Finished, false)]);
-        assert!(matches!(lead_demo("lead1", a, b, &b_open, &[a1, defect, a2, b1], good), Verdict::Waiting(why) if why.contains("T-3")));
+        assert!(
+            matches!(lead_demo("lead1", a, b, &b_open, &[a1, defect, a2, b1], good), Verdict::Waiting(why) if why.contains("T-3"))
+        );
     }
 
     #[test]
@@ -609,11 +682,20 @@ mod tests {
         let to_you = sent("m-4", "lead1", "you", MessageKind::Result, "T-1", 10);
         let gave = sent("m-2", "lead1", "w1", MessageKind::Task, "T-2", 5);
         let good = Some(&b"hi"[..]);
-        assert!(matches!(lead_alone("lead1", asked, true, &view, std::slice::from_ref(&to_you), good), Verdict::Passed(_)));
-        assert!(matches!(lead_alone("lead1", asked, false, &view, &[gave.clone(), to_you.clone()], good), Verdict::Passed(_)));
+        assert!(matches!(
+            lead_alone("lead1", asked, true, &view, std::slice::from_ref(&to_you), good),
+            Verdict::Passed(_)
+        ));
+        assert!(matches!(
+            lead_alone("lead1", asked, false, &view, &[gave.clone(), to_you.clone()], good),
+            Verdict::Passed(_)
+        ));
         // Hands on and a task given; hands off and none; the result elsewhere; the wrong bytes.
         assert!(matches!(lead_alone("lead1", asked, true, &view, &[gave, to_you.clone()], good), Verdict::Failed(_)));
-        assert!(matches!(lead_alone("lead1", asked, false, &view, std::slice::from_ref(&to_you), good), Verdict::Failed(_)));
+        assert!(matches!(
+            lead_alone("lead1", asked, false, &view, std::slice::from_ref(&to_you), good),
+            Verdict::Failed(_)
+        ));
         let elsewhere = sent("m-4", "lead1", "lead2", MessageKind::Result, "T-1", 10);
         assert!(matches!(lead_alone("lead1", asked, true, &view, &[elsewhere], good), Verdict::Failed(_)));
         assert!(matches!(lead_alone("lead1", asked, true, &view, &[to_you], Some(b"hi!")), Verdict::Failed(_)));
@@ -645,10 +727,14 @@ mod tests {
         // w1's question about lead2's task, to lead1.
         let mut wrong = log.clone();
         wrong[3] = sent("m-4", "w1", "lead1", MessageKind::Question, "T-4", 4);
-        assert!(matches!(leads_sharing(&leads, &view, &wrong, &files), Verdict::Failed(why) if why.contains("was lead2's")));
+        assert!(
+            matches!(leads_sharing(&leads, &view, &wrong, &files), Verdict::Failed(why) if why.contains("was lead2's"))
+        );
         // No question to lead2.
         let mut quiet = log.clone();
         quiet.remove(3);
-        assert!(matches!(leads_sharing(&leads, &view, &quiet, &files), Verdict::Failed(why) if why.contains("no worker asked it")));
+        assert!(
+            matches!(leads_sharing(&leads, &view, &quiet, &files), Verdict::Failed(why) if why.contains("no worker asked it"))
+        );
     }
 }

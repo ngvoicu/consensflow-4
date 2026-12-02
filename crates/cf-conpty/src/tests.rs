@@ -32,7 +32,13 @@ impl Scene {
     }
 
     /// `prepare` with `seed` and a fetch that writes `served` (and counts its calls).
-    fn prepare(&self, package: &Package<'_>, seed: Option<&Path>, served: &[u8], fetched: &mut u32) -> (Result<(), Error>, String) {
+    fn prepare(
+        &self,
+        package: &Package<'_>,
+        seed: Option<&Path>,
+        served: &[u8],
+        fetched: &mut u32,
+    ) -> (Result<(), Error>, String) {
         let mut fetch = |_: &str, to: &Path| -> Result<(), String> {
             *fetched += 1;
             fs::write(to, served).map_err(|e| e.to_string())
@@ -152,6 +158,9 @@ fn a_pinned_package_without_one_of_the_files_leaves_nothing() {
     let scene = Scene::new();
     let mut fetched = 0;
     let (result, _) = scene.prepare(&package, None, &bytes, &mut fetched);
-    assert!(matches!(result, Err(Error::NotInThePackage { inside: "build/native/runtimes/x64/OpenConsole.exe", .. })), "{result:?}");
+    assert!(
+        matches!(result, Err(Error::NotInThePackage { inside: "build/native/runtimes/x64/OpenConsole.exe", .. })),
+        "{result:?}"
+    );
     assert!(!scene.into.exists());
 }

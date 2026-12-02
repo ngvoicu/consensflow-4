@@ -10,7 +10,10 @@ const KINDS: [&str; 6] = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"];
 /// Where the image extension at `at` (of `ext`'s length) ends a word: the line's end, a blank, or
 /// a mark that closes a word.
 fn ends_a_word(line: &str, end: usize) -> bool {
-    line[end..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | ')' | '"' | '\'' | '`' | '>' | ']'))
+    line[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | ')' | '"' | '\'' | '`' | '>' | ']'))
 }
 
 /// The image extensions in `line`, by where each ends.
@@ -42,7 +45,11 @@ fn bare(word: &str) -> &str {
 }
 
 fn path_of(dir: &Path, word: &str) -> PathBuf {
-    if Path::new(word).is_absolute() { PathBuf::from(word) } else { dir.join(word) }
+    if Path::new(word).is_absolute() {
+        PathBuf::from(word)
+    } else {
+        dir.join(word)
+    }
 }
 
 /// The paths a result names that end as an image's, each whole though it holds spaces: one in
@@ -66,7 +73,9 @@ fn named(dir: &Path, result: &str) -> Vec<(String, PathBuf)> {
             while let Some(open) = line[from..].find(quote).map(|at| from + at) {
                 let Some(close) = line[open + 1..].find(quote).map(|at| open + 1 + at) else { break };
                 let inner = &line[open + 1..close];
-                if KINDS.iter().any(|kind| inner.to_lowercase().ends_with(kind)) && !taken.iter().any(|(a, b)| open < *b && close > *a) {
+                if KINDS.iter().any(|kind| inner.to_lowercase().ends_with(kind))
+                    && !taken.iter().any(|(a, b)| open < *b && close > *a)
+                {
                     taken.push((open, close + 1));
                     add(inner);
                 }
@@ -81,8 +90,14 @@ fn named(dir: &Path, result: &str) -> Vec<(String, PathBuf)> {
             // Where a path may begin: past what was taken before it, at a word's start.
             let floor = taken.iter().filter(|(_, b)| *b <= end).map(|(_, b)| *b).max().unwrap_or(0).max(after);
             let mut starts: Vec<usize> = vec![floor];
-            starts.extend(line[floor..end].char_indices().filter(|(_, c)| c.is_whitespace() || *c == ':').map(|(at, c)| floor + at + c.len_utf8()));
-            let words: Vec<&str> = starts.iter().map(|start| bare(&line[*start..end])).filter(|word| !word.is_empty()).collect();
+            starts.extend(
+                line[floor..end]
+                    .char_indices()
+                    .filter(|(_, c)| c.is_whitespace() || *c == ':')
+                    .map(|(at, c)| floor + at + c.len_utf8()),
+            );
+            let words: Vec<&str> =
+                starts.iter().map(|start| bare(&line[*start..end])).filter(|word| !word.is_empty()).collect();
             // None there: a line that holds the path alone is taken whole, else its last word.
             let alone = words.first().filter(|_| floor == 0 && line[end..].trim().trim_end_matches('.').is_empty());
             let found = words.iter().find(|word| path_of(dir, word).is_file()).or(alone).or_else(|| words.last());
@@ -119,7 +134,13 @@ fn kind_of(head: &[u8]) -> (&'static str, Option<(u32, u32)>) {
 }
 
 fn size_words(bytes: u64) -> String {
-    if bytes < 1024 { format!("{bytes} bytes") } else if bytes < 1024 * 1024 { format!("{} KB", bytes.div_ceil(1024)) } else { format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)) }
+    if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// A line for each image file `result` names, as it is under `dir`.
@@ -154,7 +175,10 @@ mod tests {
         png.resize(2048, 0);
         std::fs::write(tmp.path().join("images/logo.png"), &png).unwrap();
         std::fs::write(tmp.path().join("icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
-        let result = format!("Saved:\n`images/logo.png`\n{}/icon.svg.\nimages/missing.jpg\nimages/logo.png again", tmp.path().display());
+        let result = format!(
+            "Saved:\n`images/logo.png`\n{}/icon.svg.\nimages/missing.jpg\nimages/logo.png again",
+            tmp.path().display()
+        );
         assert_eq!(
             described(tmp.path(), &result),
             [

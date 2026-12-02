@@ -69,15 +69,10 @@ fn label_without(label: &str, effort: &str) -> String {
 /// sidekick, each with its effort) are left out, as ConsensFlow 3 leaves them. Fails where it
 /// lists no model.
 fn parse(listed: &Value, at: i64) -> Result<ModelListing, String> {
-    let families = listed
-        .get("families")
-        .and_then(Value::as_array)
-        .ok_or("Devin's model list has no families")?;
+    let families = listed.get("families").and_then(Value::as_array).ok_or("Devin's model list has no families")?;
     let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
     let fusion = |family: &&Value| {
-        ["family_uid", "slug"]
-            .iter()
-            .any(|name| text(family, name).is_some_and(|uid| uid.starts_with("fusion")))
+        ["family_uid", "slug"].iter().any(|name| text(family, name).is_some_and(|uid| uid.starts_with("fusion")))
     };
     let mut models: Vec<ModelChoice> = Vec::new();
     for family in families.iter().filter(|family| !fusion(family)) {
@@ -101,11 +96,8 @@ fn parse(listed: &Value, at: i64) -> Result<ModelListing, String> {
         }
     }
     for model in &mut models {
-        model.efforts = EFFORTS
-            .into_iter()
-            .filter(|effort| model.launch_ids.contains_key(*effort))
-            .map(str::to_owned)
-            .collect();
+        model.efforts =
+            EFFORTS.into_iter().filter(|effort| model.launch_ids.contains_key(*effort)).map(str::to_owned).collect();
     }
     if models.is_empty() {
         return Err("Devin lists no model".to_owned());
@@ -115,8 +107,7 @@ fn parse(listed: &Value, at: i64) -> Result<ModelListing, String> {
 
 /// The models `text`, what `devin models list --format json` printed, lists.
 fn models_listed(text: &str, at: i64) -> Result<ModelListing, String> {
-    let listed: Value =
-        serde_json::from_str(text).map_err(|error| format!("{MODELS_HOW} said no JSON: {error}"))?;
+    let listed: Value = serde_json::from_str(text).map_err(|error| format!("{MODELS_HOW} said no JSON: {error}"))?;
     parse(&listed, at)
 }
 
@@ -138,10 +129,7 @@ const FLAGS: &[Flag] = &[
         why: "Devin does not stop to ask whether to trust the project's folder, for this launch; \
               nothing is saved. Always: the team member's own word on it is dropped",
     },
-    Flag {
-        flag: "--model <model>",
-        why: "only when the team member names a model",
-    },
+    Flag { flag: "--model <model>", why: "only when the team member names a model" },
 ];
 
 pub struct Devin;
@@ -360,7 +348,8 @@ mod tests {
         assert_eq!(read.how, MODELS_HOW);
         assert!(read.exchange.start().is_empty() && read.first.is_none() && read.env.is_empty());
 
-        let ended = |code: i32| crate::models::Ended { at: AT, code: Some(code), by_itself: true, ..Default::default() };
+        let ended =
+            |code: i32| crate::models::Ended { at: AT, code: Some(code), by_itself: true, ..Default::default() };
         assert_eq!(read_of(RECORDED, ended(0)).unwrap(), recorded());
         let said: Value = serde_json::from_str(SIGNED_OUT).unwrap();
         let signed_out = crate::models::Ended { stderr: said["stderr"].as_str().unwrap().to_owned(), ..ended(1) };
@@ -369,7 +358,10 @@ mod tests {
             "devin models list --format json: Not logged in. Run `devin auth login` to authenticate."
         );
         assert!(read_of("{", ended(0)).unwrap_err().starts_with("devin models list --format json said no JSON: "));
-        assert_eq!(read_of(&serde_json::json!({ "families": [] }).to_string(), ended(0)).unwrap_err(), "Devin lists no model");
+        assert_eq!(
+            read_of(&serde_json::json!({ "families": [] }).to_string(), ended(0)).unwrap_err(),
+            "Devin lists no model"
+        );
         // Given up on at the bound, half a list is no list.
         let half = &RECORDED[..RECORDED.len() / 2];
         let given_up = crate::models::Ended { at: AT, ..Default::default() };

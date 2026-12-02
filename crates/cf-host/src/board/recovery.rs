@@ -76,8 +76,8 @@ pub(super) fn said_line(ended: &[String], others: &[String]) -> Option<String> {
 /// exec) is not named by the program it was. Where that cannot be told, its number alone.
 fn verified_name(its: &cf_process::identity::Identity) -> String {
     let program = cf_process::tree::program_of(its.pid);
-    let same = cf_process::identity::of(its.pid)
-        .is_some_and(|now| now.unique == its.unique && now.version == its.version);
+    let same =
+        cf_process::identity::of(its.pid).is_some_and(|now| now.unique == its.unique && now.version == its.version);
     match (program, same) {
         (Some(program), true) => format!("{program} (pid {})", its.pid),
         _ => format!("pid {}", its.pid),
@@ -159,7 +159,6 @@ fn open_by_terminal(rows: &[SeenRow]) -> std::collections::BTreeMap<u64, Vec<cf_
     by_terminal
 }
 
-
 /// How often the processes of a member's terminal are written down while its agent is in a
 /// turn, beside each time its harness reports: a command's shell that lives this long is
 /// seen, and what it started is then known by it after it has gone. One reading of every
@@ -200,10 +199,7 @@ impl BoardRuntime {
             .into_iter()
             .filter(|row| row.boot == identities.boot)
             .map(|row| SeenRow {
-                seen: cf_process::identity::Seen {
-                    unique: row.unique,
-                    version: row.version,
-                },
+                seen: cf_process::identity::Seen { unique: row.unique, version: row.version },
                 closed: row.closed,
                 terminal: row.terminal,
             })
@@ -395,7 +391,10 @@ impl BoardRuntime {
             } else {
                 format!(
                     "asked to end what its earlier terminals left running, and what became of it could not be read: {}",
-                    ids.iter().filter_map(|id| signalled_as.get(id).map(|(_, said)| said.clone())).collect::<Vec<_>>().join(", ")
+                    ids.iter()
+                        .filter_map(|id| signalled_as.get(id).map(|(_, said)| said.clone()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             }];
             return Some(SeenTo { ended: Vec::new(), others });
@@ -482,10 +481,7 @@ impl BoardRuntime {
         }
         // One at a time: the processes are read before the rows, and a row another recorder
         // wrote in between would be taken for one that names nothing and be forgotten.
-        let _one_at_a_time = self
-            .recording
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _one_at_a_time = self.recording.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(live) = cf_process::identity::all() else {
             return;
         };
@@ -504,15 +500,9 @@ impl BoardRuntime {
             if seen.len() > FORGET_OVER {
                 let matter = cf_process::identity::still_matter(&live, &seen);
                 if matter.len() < seen.len() {
-                    let gone: Vec<(u64, u32)> = seen
-                        .iter()
-                        .filter(|row| !matter.contains(row))
-                        .map(|row| (row.unique, row.version))
-                        .collect();
-                    let _ = self
-                        .board
-                        .ledger()
-                        .member_processes_drop(*member_id, &identities.boot, &gone);
+                    let gone: Vec<(u64, u32)> =
+                        seen.iter().filter(|row| !matter.contains(row)).map(|row| (row.unique, row.version)).collect();
+                    let _ = self.board.ledger().member_processes_drop(*member_id, &identities.boot, &gone);
                     seen = matter;
                 }
             }
@@ -523,16 +513,12 @@ impl BoardRuntime {
                 let new: Vec<cf_process::identity::Identity> = theirs
                     .into_iter()
                     .filter(|one| {
-                        !seen.contains(&cf_process::identity::Seen {
-                            unique: one.unique,
-                            version: one.version,
-                        })
+                        !seen.contains(&cf_process::identity::Seen { unique: one.unique, version: one.version })
                     })
                     .collect();
-                seen.extend(new.iter().map(|one| cf_process::identity::Seen {
-                    unique: one.unique,
-                    version: one.version,
-                }));
+                seen.extend(
+                    new.iter().map(|one| cf_process::identity::Seen { unique: one.unique, version: one.version }),
+                );
                 self.write_down(*member_id, identities, &new, terminal);
             };
             let leaders: Vec<cf_process::identity::Identity> = self
@@ -567,10 +553,7 @@ impl BoardRuntime {
             return;
         }
         {
-            let mut last = self
-                .written_down
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut last = self.written_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if last.elapsed() < WRITE_DOWN_EVERY {
                 return;
             }
@@ -595,12 +578,7 @@ mod tests {
     use super::*;
 
     fn known(of_no_hosts_ending: bool, of_a_hosts_ending: bool, asked: bool, runs: bool) -> Known {
-        Known {
-            of_no_hosts_ending,
-            of_a_hosts_ending,
-            asked,
-            runs,
-        }
+        Known { of_no_hosts_ending, of_a_hosts_ending, asked, runs }
     }
 
     #[test]

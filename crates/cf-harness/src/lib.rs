@@ -32,14 +32,7 @@ pub use pi::Pi;
 
 /// Every harness there is an adapter for.
 pub fn all() -> Vec<Arc<dyn Harness>> {
-    vec![
-        Arc::new(Claude),
-        Arc::new(Codex),
-        Arc::new(Pi),
-        Arc::new(Devin),
-        Arc::new(Muse),
-        Arc::new(Agy),
-    ]
+    vec![Arc::new(Claude), Arc::new(Codex), Arc::new(Pi), Arc::new(Devin), Arc::new(Muse), Arc::new(Agy)]
 }
 
 /// The board's MCP server, added beside the person's own servers for one launch.
@@ -361,8 +354,14 @@ mod tests {
         let again = launched(&muse, Some(Conversation::TakeUp { name }));
         assert!(again.args.windows(2).any(|pair| pair == ["resume".to_owned(), name.to_owned()]));
         // Devin, whose session is learnt another way, keeps none yet.
-        for harness in all().iter().filter(|harness| !["claude", "pi", "codex", "agy", "muse"].contains(&harness.id())) {
-            assert_eq!(launched(harness.as_ref(), Some(Conversation::New { name })).conversation, Named::NotKept, "{}", harness.id());
+        for harness in all().iter().filter(|harness| !["claude", "pi", "codex", "agy", "muse"].contains(&harness.id()))
+        {
+            assert_eq!(
+                launched(harness.as_ref(), Some(Conversation::New { name })).conversation,
+                Named::NotKept,
+                "{}",
+                harness.id()
+            );
         }
     }
 
@@ -370,7 +369,14 @@ mod tests {
     fn a_members_own_arguments_that_name_a_conversation_are_known_for_what_they_are() {
         let args = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
         let (claude, pi) = (claude::Claude, pi::Pi);
-        for own in [&["--resume", "abc"][..], &["-c"], &["--continue"], &["--session-id=abc"], &["--fork-session"], &["--from-pr"]] {
+        for own in [
+            &["--resume", "abc"][..],
+            &["-c"],
+            &["--continue"],
+            &["--session-id=abc"],
+            &["--fork-session"],
+            &["--from-pr"],
+        ] {
             assert!(claude.names_a_conversation(&args(own)), "{own:?}");
         }
         for own in [&["--no-session"][..], &["--session", "abc"], &["--session-id", "abc"], &["-c"], &["--fork=abc"]] {
@@ -400,10 +406,8 @@ mod tests {
             args: vec!["mcp".to_owned()],
             env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
-        let agent_env = vec![
-            ("CF4_MEMBER".to_owned(), "pass".to_owned()),
-            ("PATH".to_owned(), "/app:/usr/bin".to_owned()),
-        ];
+        let agent_env =
+            vec![("CF4_MEMBER".to_owned(), "pass".to_owned()), ("PATH".to_owned(), "/app:/usr/bin".to_owned())];
         let harnesses = all();
         let ids: Vec<&str> = harnesses.iter().map(|harness| harness.id()).collect();
         assert_eq!(ids, ["claude", "codex", "pi", "devin", "muse", "agy"]);
@@ -481,9 +485,18 @@ mod tests {
             (&muse::Muse, ["-c", "reasoning_effort=\"high\""]),
             (&agy::Agy, ["--effort", "high"]),
         ] {
-            assert!(has(&launched(harness, Some("high")), pair), "{}: {:?}", harness.id(), launched(harness, Some("high")));
+            assert!(
+                has(&launched(harness, Some("high")), pair),
+                "{}: {:?}",
+                harness.id(),
+                launched(harness, Some("high"))
+            );
             let plain = launched(harness, None);
-            assert!(!has(&plain, pair) && !plain.iter().any(|arg| arg.contains("effort") || arg == "--thinking"), "{}: {plain:?}", harness.id());
+            assert!(
+                !has(&plain, pair) && !plain.iter().any(|arg| arg.contains("effort") || arg == "--thinking"),
+                "{}: {plain:?}",
+                harness.id()
+            );
         }
         // Devin's effort is in the id its list gives for it: nothing more is passed.
         assert_eq!(launched(&devin::Devin, Some("high")), launched(&devin::Devin, None));
@@ -496,14 +509,32 @@ mod tests {
         // As each harness's own --help spells them, and as members were given them before
         // models were picked from lists (scripts/demo-lead.sh: Pi's --thinking, Codex's -c).
         for (harness, own, model, effort, rest) in [
-            (&claude::Claude as &dyn Harness, "--model opus --keep --effort=high", Some("opus"), Some("high"), "--keep"),
+            (
+                &claude::Claude as &dyn Harness,
+                "--model opus --keep --effort=high",
+                Some("opus"),
+                Some("high"),
+                "--keep",
+            ),
             (&codex::Codex, "-m gpt-6 -c model_reasoning_effort=\"low\" -c x=1", Some("gpt-6"), Some("low"), "-c x=1"),
             (&codex::Codex, "--config model=\"o3\" --keep", Some("o3"), None, "--keep"),
-            (&pi::Pi, "--provider openai --model gpt-5.6-luna --thinking low --keep", Some("openai/gpt-5.6-luna"), Some("low"), "--keep"),
+            (
+                &pi::Pi,
+                "--provider openai --model gpt-5.6-luna --thinking low --keep",
+                Some("openai/gpt-5.6-luna"),
+                Some("low"),
+                "--keep",
+            ),
             (&pi::Pi, "--model anthropic/fable:high", Some("anthropic/fable"), Some("high"), ""),
             (&pi::Pi, "--thinking low", None, Some("low"), ""),
             (&devin::Devin, "--model swe-2-1-low --keep", Some("swe-2-1-low"), None, "--keep"),
-            (&muse::Muse, "--model muse-wonder-1.0 --reasoning-effort low --provider meta", Some("muse-wonder-1.0"), Some("low"), "--provider meta"),
+            (
+                &muse::Muse,
+                "--model muse-wonder-1.0 --reasoning-effort low --provider meta",
+                Some("muse-wonder-1.0"),
+                Some("low"),
+                "--provider meta",
+            ),
             (&muse::Muse, "--effort=high -c reasoning_effort=\"low\"", None, Some("low"), ""),
             (&agy::Agy, "--model gemini-3 --effort max", Some("gemini-3"), Some("max"), ""),
         ] {
@@ -529,7 +560,11 @@ mod tests {
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
-            assert!(!spec.args.iter().any(|arg| arg == "--reasoning-effort") || harness.id() != "muse", "{:?}", spec.args);
+            assert!(
+                !spec.args.iter().any(|arg| arg == "--reasoning-effort") || harness.id() != "muse",
+                "{:?}",
+                spec.args
+            );
         }
     }
 
@@ -572,18 +607,9 @@ mod tests {
     #[test]
     fn a_flag_that_is_not_listed_or_is_listed_with_another_value_is_found() {
         let flags = [
-            Flag {
-                flag: "--model <model>",
-                why: "only when the team member names a model",
-            },
-            Flag {
-                flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox)",
-                why: "the board's own",
-            },
-            Flag {
-                flag: "-c check=false",
-                why: "one setting",
-            },
+            Flag { flag: "--model <model>", why: "only when the team member names a model" },
+            Flag { flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox)", why: "the board's own" },
+            Flag { flag: "-c check=false", why: "one setting" },
         ];
         assert!(listed(&flags, "--model m"));
         assert!(listed(&flags, "--allowedTools mcp__cf-board,Bash(cf4 inbox)"));

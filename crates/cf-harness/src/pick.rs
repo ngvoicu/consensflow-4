@@ -58,9 +58,7 @@ fn value_at<'a>(args: &'a [String], at: usize, options: &[&str]) -> Option<(&'a 
         if arg == *option {
             args.get(at + 1).map(|value| (value.as_str(), 2))
         } else {
-            arg.strip_prefix(option)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(|value| (value, 1))
+            arg.strip_prefix(option).and_then(|rest| rest.strip_prefix('=')).map(|value| (value, 1))
         }
     })
 }
@@ -192,7 +190,16 @@ mod tests {
 
     #[test]
     fn a_setting_names_them_as_toml_writes_them() {
-        let read = own_pick(&FLAGS, &["-c".to_owned(), "model_reasoning_effort=\"low\"".to_owned(), "--config=model='o3'".to_owned(), "-c".to_owned(), "sandbox=x".to_owned()]);
+        let read = own_pick(
+            &FLAGS,
+            &[
+                "-c".to_owned(),
+                "model_reasoning_effort=\"low\"".to_owned(),
+                "--config=model='o3'".to_owned(),
+                "-c".to_owned(),
+                "sandbox=x".to_owned(),
+            ],
+        );
         assert_eq!((read.model.as_deref(), read.effort.as_deref()), (Some("o3"), Some("low")));
         assert_eq!(read.rest, ["-c", "sandbox=x"]);
     }

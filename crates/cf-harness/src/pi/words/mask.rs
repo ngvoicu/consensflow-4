@@ -71,21 +71,12 @@ impl<'a> Chars<'a> {
         let (at, chars): (Vec<usize>, Vec<char>) = text.char_indices().unzip();
         let mut at = at;
         at.push(text.len());
-        let in_doubt = chars
-            .iter()
-            .any(|&c| !c.is_ascii() && !c.is_whitespace() && c != KELVIN && c != LONG_S);
+        let in_doubt = chars.iter().any(|&c| !c.is_ascii() && !c.is_whitespace() && c != KELVIN && c != LONG_S);
         let mut scheme_ends = vec![chars.len(); chars.len() + 1];
         for (i, &c) in chars.iter().enumerate().rev() {
             scheme_ends[i] = if in_a_scheme(c) { scheme_ends[i + 1] } else { i };
         }
-        Self {
-            text,
-            chars,
-            at,
-            wide: false,
-            in_doubt,
-            scheme_ends,
-        }
+        Self { text, chars, at, wide: false, in_doubt, scheme_ends }
     }
 
     /// Every match of a rule that begins at a word's edge, whose match at a start `at` finds: in a
@@ -106,10 +97,7 @@ impl<'a> Chars<'a> {
     /// blank is taken for a word's, as the expressions' `\w` took no more. An edge here is one
     /// the expressions saw too.
     pub(super) fn fewest_edges(text: &'a str) -> Self {
-        Self {
-            wide: true,
-            ..Self::new(text)
-        }
+        Self { wide: true, ..Self::new(text) }
     }
 
     fn len(&self) -> usize {
@@ -256,10 +244,7 @@ fn url_user_password_at(t: &Chars<'_>, s: usize) -> Option<Hit> {
     if password_end == user_end + 1 || t.get(password_end) != Some('@') {
         return None;
     }
-    Some(Hit {
-        whole: (s, password_end + 1),
-        secret: (user, password_end),
-    })
+    Some(Hit { whole: (s, password_end + 1), secret: (user, password_end) })
 }
 
 /// `scheme://user@` at `s`, the user its secret: the scheme is what stands before the user's
@@ -270,10 +255,7 @@ fn url_user_at(t: &Chars<'_>, s: usize) -> Option<Hit> {
     if user_end == user || t.get(user_end) != Some('@') {
         return None;
     }
-    Some(Hit {
-        whole: (s, user_end + 1),
-        secret: (user, user_end),
-    })
+    Some(Hit { whole: (s, user_end + 1), secret: (user, user_end) })
 }
 
 /// The schemes whose URL names the account to log in as, and not a token: their user is seen on
@@ -321,11 +303,7 @@ pub(super) fn has_url_credentials(text: &str) -> bool {
 /// bytes, and the user of each one that has none (see [`url_users`]).
 pub(super) fn url_credential_spans(text: &str) -> Vec<(usize, usize)> {
     let t = Chars::new(text);
-    url_users_and_passwords(&t)
-        .into_iter()
-        .chain(url_users(&t))
-        .map(|span| t.bytes(span))
-        .collect()
+    url_users_and_passwords(&t).into_iter().chain(url_users(&t)).map(|span| t.bytes(span)).collect()
 }
 
 /// Every email address: a run of letters, digits and `._%+-`, `@`, then labels parted by `.`,
@@ -342,10 +320,7 @@ fn emails(t: &Chars<'_>) -> Vec<Hit> {
         let at = t.run(s, local);
         if t.get(at) == Some('@') {
             if let Some(end) = domain(t, at + 1) {
-                found.push(Hit {
-                    whole: (s, end),
-                    secret: (s, end),
-                });
+                found.push(Hit { whole: (s, end), secret: (s, end) });
                 s = end;
                 continue;
             }
@@ -407,10 +382,7 @@ fn curl_user_at(t: &Chars<'_>, s: usize) -> Option<Hit> {
                     return None;
                 }
                 let value_end = t.run(colon + 1, |c| !blank(c));
-                (value_end > colon + 1).then_some(Hit {
-                    whole: (s, value_end),
-                    secret: (value, value_end),
-                })
+                (value_end > colon + 1).then_some(Hit { whole: (s, value_end), secret: (value, value_end) })
             })
         })
     })
@@ -428,10 +400,7 @@ fn scheme_value_at(t: &Chars<'_>, s: usize, scheme: &str, least: usize) -> Optio
         return None;
     }
     let end = t.run(value, |c| letter_in_any_case(c) || c.is_ascii_digit() || "._~+/=-".contains(c));
-    (end - value >= least).then_some(Hit {
-        whole: (s, end),
-        secret: (value, end),
-    })
+    (end - value >= least).then_some(Hit { whole: (s, end), secret: (value, end) })
 }
 
 /// The value of a name with one of `names` in it (in any case), `:` or `=` between them, and
@@ -454,10 +423,7 @@ fn named_values(t: &Chars<'_>, names: &[&str], least: usize) -> Vec<Hit> {
         let hit = (s..end).find(|&start| t.edge(start)).and_then(|start| {
             let named = (start..end).any(|at| names.iter().any(|name| t.word_in_any_case(at, name).is_some()));
             let (value, value_end) = named.then(|| value_after(t, end, least)).flatten()?;
-            Some(Hit {
-                whole: (start, value_end),
-                secret: (value, value_end),
-            })
+            Some(Hit { whole: (start, value_end), secret: (value, value_end) })
         });
         s = match hit {
             Some(hit) if !t.in_doubt => hit.whole.1,
@@ -519,10 +485,7 @@ fn token_at(t: &Chars<'_>, s: usize) -> Option<Hit> {
         .or_else(|| body(t.word(s, "ya29."), &|c: char| alnum(c) || "._-".contains(c), 20))
         .or_else(|| dotted(t.word(s, "SG."), 16, false))
         .or_else(|| dotted(t.word(s, "eyJ"), 8, true))?;
-    Some(Hit {
-        whole: (s, end),
-        secret: (s, end),
-    })
+    Some(Hit { whole: (s, end), secret: (s, end) })
 }
 
 /// Every run of `class` `least` long or more, each with up to two `=` after it where `padded`.
@@ -543,10 +506,7 @@ fn runs(t: &Chars<'_>, class: fn(char) -> bool, least: usize, padded: bool) -> V
         while padded && padding < end + 2 && t.get(padding) == Some('=') {
             padding += 1;
         }
-        found.push(Hit {
-            whole: (s, padding),
-            secret: (s, padding),
-        });
+        found.push(Hit { whole: (s, padding), secret: (s, padding) });
         s = padding;
     }
     found
@@ -611,21 +571,14 @@ struct Rule {
 }
 
 const fn rule(find: fn(&Chars<'_>) -> Vec<Hit>, is_secret: fn(&str) -> bool) -> Rule {
-    Rule {
-        find,
-        is_secret,
-        yields_to_url: false,
-    }
+    Rule { find, is_secret, yields_to_url: false }
 }
 
 /// The masker's rules, in ConsensFlow 3's order. Those that begin at a word's edge are tried at
 /// every start where an edge is in doubt ([`Chars::matches`]).
 const RULES: [Rule; 12] = [
     rule(|t| t.matches(url_user_password_at), always),
-    Rule {
-        yields_to_url: true,
-        ..rule(emails, always)
-    },
+    Rule { yields_to_url: true, ..rule(emails, always) },
     rule(|t| every(t, curl_user_at), always),
     rule(|t| t.matches(|t, s| scheme_value_at(t, s, "bearer", 8)), always),
     rule(|t| t.matches(|t, s| scheme_value_at(t, s, "basic", 8)), base64_credentials),
@@ -726,11 +679,8 @@ pub(super) fn mask(text: &str) -> Masked {
     // edges, which the expressions found too. Read with the most, an address would give way to
     // a user they never found, and be hidden less.
     let fewest = Chars::fewest_edges(text);
-    let users: Vec<(usize, usize)> = url_users_and_passwords(&fewest)
-        .into_iter()
-        .chain(url_users(&fewest))
-        .map(|span| fewest.bytes(span))
-        .collect();
+    let users: Vec<(usize, usize)> =
+        url_users_and_passwords(&fewest).into_iter().chain(url_users(&fewest)).map(|span| fewest.bytes(span)).collect();
     for rule in &RULES {
         for hit in (rule.find)(&t) {
             let span = t.bytes(hit.secret);
@@ -760,8 +710,5 @@ pub(super) fn mask(text: &str) -> Masked {
         at = end;
     }
     hidden.push_str(&text[at..]);
-    Masked {
-        text: hidden,
-        count: joined.len(),
-    }
+    Masked { text: hidden, count: joined.len() }
 }

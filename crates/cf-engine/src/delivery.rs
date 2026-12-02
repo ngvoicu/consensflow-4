@@ -73,9 +73,7 @@ impl Hold {
             Hold::Blocked => "it waits for an answer in its terminal",
             Hold::Errored => "its harness reports an error",
             Hold::Settling => "it has only just become idle",
-            Hold::UnsentInput => {
-                "you have unsent text in its terminal; send it, or clear it and press Enter there"
-            }
+            Hold::UnsentInput => "you have unsent text in its terminal; send it, or clear it and press Enter there",
             Hold::PersonAtIt => "you are typing in its terminal",
             Hold::ScreenOpen => {
                 "you ran a command of its harness's own in its terminal, and its screen may \
@@ -199,27 +197,16 @@ mod tests {
     #[test]
     fn an_idle_settled_pane_with_no_draft_may_be_told() {
         assert_eq!(may_point(&idle()), Ok(()));
-        let ended = PaneFacts {
-            state: Some(ProgramState::Done),
-            ..idle()
-        };
+        let ended = PaneFacts { state: Some(ProgramState::Done), ..idle() };
         assert_eq!(may_point(&ended), Ok(()));
     }
 
     #[test]
     fn a_pane_that_never_reported_idle_is_never_typed_into() {
         // A startup screen that reports nothing (a trust or update chooser) looks like this.
-        let silent = PaneFacts {
-            idle_since_launch: false,
-            state: None,
-            ..idle()
-        };
+        let silent = PaneFacts { idle_since_launch: false, state: None, ..idle() };
         assert_eq!(may_point(&silent), Err(Hold::Starting));
-        let asking = PaneFacts {
-            idle_since_launch: false,
-            state: Some(ProgramState::Blocked),
-            ..idle()
-        };
+        let asking = PaneFacts { idle_since_launch: false, state: Some(ProgramState::Blocked), ..idle() };
         assert_eq!(may_point(&asking), Err(Hold::Starting));
     }
 

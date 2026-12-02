@@ -116,17 +116,27 @@ pub enum Command {
     Mcp,
     /// Run by a harness's own hook as a turn of the agent's ends, and by nobody else: it
     /// leaves what the agent said in this file. Never an error, whatever it is handed.
-    TurnSaid { to: Option<PathBuf> },
-    Board { watch: bool },
+    TurnSaid {
+        to: Option<PathBuf>,
+    },
+    Board {
+        watch: bool,
+    },
     /// What a member's terminal shows now: its oldest task's, or the one of the task named
     /// (`T-<n>`).
-    Screen { member: String, task: Option<String> },
+    Screen {
+        member: String,
+        task: Option<String>,
+    },
     HostStop,
     /// Run on the host's computer by ssh: this program's input and output joined to the host.
     Relay,
     /// The host of another computer, reached through `ssh <ssh>` running `far` there (`cf4
     /// relay`), served on this computer's `--socket`.
-    Remote { ssh: String, far: Vec<String> },
+    Remote {
+        ssh: String,
+        far: Vec<String>,
+    },
     Call(BoardCall),
 }
 
@@ -153,58 +163,25 @@ struct Shape {
 }
 
 fn shape_of(verb: &[&str]) -> Shape {
-    let text = |from| Shape {
-        text_from: Some(from),
-        ..Shape::default()
-    };
+    let text = |from| Shape { text_from: Some(from), ..Shape::default() };
     match verb {
-        ["board" | "status", ..] => Shape {
-            switches: &["--watch"],
-            ..Shape::default()
-        },
-        ["messages", ..] => Shape {
-            switches: &["--all"],
-            ..Shape::default()
-        },
-        ["models", ..] => Shape {
-            switches: &["--refresh"],
-            ..Shape::default()
-        },
-        ["project", "add"] => Shape {
-            values: &["--name"],
-            ..Shape::default()
-        },
-        ["team", "add"] => Shape {
-            values: &["--role", "--tier", "--harness", "--model", "--effort"],
-            ..Shape::default()
-        },
-        ["team", "change"] => Shape {
-            values: &["--harness", "--model", "--effort"],
-            ..Shape::default()
-        },
-        ["team", "backup"] => Shape {
-            values: &["--harness", "--model", "--effort", "--name"],
-            ..Shape::default()
-        },
-        ["history", ..] => Shape {
-            values: &["--page", "--find", "--of"],
-            ..Shape::default()
-        },
-        ["team", "switch"] => Shape {
-            values: &["--harness", "--model", "--effort"],
-            switches: &["--now"],
-            ..Shape::default()
-        },
-        ["task", "new"] => Shape {
-            values: &["--brief", "--to", "--tier", "--role"],
-            text_from: Some(2),
-            ..Shape::default()
-        },
-        ["feature", "open"] => Shape {
-            values: &["--brief"],
-            text_from: Some(2),
-            ..Shape::default()
-        },
+        ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
+        ["messages", ..] => Shape { switches: &["--all"], ..Shape::default() },
+        ["models", ..] => Shape { switches: &["--refresh"], ..Shape::default() },
+        ["project", "add"] => Shape { values: &["--name"], ..Shape::default() },
+        ["team", "add"] => {
+            Shape { values: &["--role", "--tier", "--harness", "--model", "--effort"], ..Shape::default() }
+        }
+        ["team", "change"] => Shape { values: &["--harness", "--model", "--effort"], ..Shape::default() },
+        ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
+        ["history", ..] => Shape { values: &["--page", "--find", "--of"], ..Shape::default() },
+        ["team", "switch"] => {
+            Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
+        }
+        ["task", "new"] => {
+            Shape { values: &["--brief", "--to", "--tier", "--role"], text_from: Some(2), ..Shape::default() }
+        }
+        ["feature", "open"] => Shape { values: &["--brief"], text_from: Some(2), ..Shape::default() },
         ["ask", ..] => text(1),
         ["say" | "answer", ..] | ["project", "rename" | "describe"] | ["task", "finish"] => text(2),
         ["task", "rework" | "check"] => text(3),
@@ -216,9 +193,8 @@ fn shape_of(verb: &[&str]) -> Shape {
 fn role_of(word: Option<String>) -> Result<MemberRole, String> {
     match word {
         None => Ok(MemberRole::Worker),
-        Some(word) => MemberRole::from_word(&word).ok_or_else(|| {
-            format!("a team member's role is chief, lead, {}, not {word}", MemberRole::taking_words())
-        }),
+        Some(word) => MemberRole::from_word(&word)
+            .ok_or_else(|| format!("a team member's role is chief, lead, {}, not {word}", MemberRole::taking_words())),
     }
 }
 
@@ -274,13 +250,8 @@ impl Line {
     }
 
     fn read_as(args: &[String], shape: Shape, written: &str) -> Result<Self, String> {
-        let mut line = Line {
-            options: Vec::new(),
-            switches: Vec::new(),
-            help: false,
-            words: Vec::new(),
-            after: Vec::new(),
-        };
+        let mut line =
+            Line { options: Vec::new(), switches: Vec::new(), help: false, words: Vec::new(), after: Vec::new() };
         // One of the command's own options that stood after its free text had begun, and
         // how many words there were before it: more words after it, and it stands inside
         // the text.
@@ -331,10 +302,7 @@ impl Line {
             let option = if let Some(option) = among(EVERYWHERE_VALUES).or(among(shape.values)) {
                 let value = match joined {
                     Some(value) => value.to_owned(),
-                    None => rest
-                        .next()
-                        .ok_or_else(|| format!("{option} needs a value"))?
-                        .clone(),
+                    None => rest.next().ok_or_else(|| format!("{option} needs a value"))?.clone(),
                 };
                 if line.options.iter().any(|(given, _)| *given == option) {
                     return Err(format!("{option} is given twice"));
@@ -418,11 +386,7 @@ fn text_of(words: &[String], what: &str) -> Result<String, String> {
 }
 
 fn one<'a>(words: &'a [String], at: usize, what: &str) -> Result<&'a str, String> {
-    words
-        .get(at)
-        .map(String::as_str)
-        .filter(|word| !word.is_empty())
-        .ok_or_else(|| format!("{what} is missing"))
+    words.get(at).map(String::as_str).filter(|word| !word.is_empty()).ok_or_else(|| format!("{what} is missing"))
 }
 
 fn looks_like_a_task(word: &str) -> bool {
@@ -434,9 +398,7 @@ fn looks_like_a_task(word: &str) -> bool {
 /// something, and the command is not run without it.
 fn no_more(words: &[String], most: usize, written: &str) -> Result<(), String> {
     match words.get(most) {
-        Some(extra) => Err(format!(
-            "cf4 {written} takes nothing more: {extra:?} would have been left unread"
-        )),
+        Some(extra) => Err(format!("cf4 {written} takes nothing more: {extra:?} would have been left unread")),
         None => Ok(()),
     }
 }
@@ -447,12 +409,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let project = line.option("--project");
     let json = line.switch("--json");
     if line.asks_for_help() {
-        return Ok(Invocation {
-            socket,
-            project,
-            json,
-            command: Command::Help,
-        });
+        return Ok(Invocation { socket, project, json, command: Command::Help });
     }
 
     // The command as it was written, for what is said of it afterwards.
@@ -471,9 +428,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 socket,
                 project,
                 json,
-                command: Command::TurnSaid {
-                    to: words.get(1).map(PathBuf::from),
-                },
+                command: Command::TurnSaid { to: words.get(1).map(PathBuf::from) },
             })
         }
         ["mcp", ..] => {
@@ -493,16 +448,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             if after.is_empty() {
                 return Err("say what to run there, after --: cf4 remote <ssh host> -- <cf4 there> relay --socket <its host's socket>".to_owned());
             }
-            Command::Remote {
-                ssh: one(&words, 1, "the ssh host")?.to_owned(),
-                far: after.clone(),
-            }
+            Command::Remote { ssh: one(&words, 1, "the ssh host")?.to_owned(), far: after.clone() }
         }
         ["board" | "status", ..] => {
             no_more(&all, 1, verb[0])?;
-            Command::Board {
-                watch: line.switch("--watch"),
-            }
+            Command::Board { watch: line.switch("--watch") }
         }
         ["screen", ..] => {
             no_more(&all, 3, "screen")?;
@@ -513,10 +463,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                     Err(format!("cf4 screen <name> [<T-n>]: {task:?} does not name a task"))
                 }
             });
-            Command::Screen {
-                member: one(&all, 1, "which team member")?.to_owned(),
-                task: task.transpose()?,
-            }
+            Command::Screen { member: one(&all, 1, "which team member")?.to_owned(), task: task.transpose()? }
         }
         ["inbox", ..] => {
             no_more(&all, 1, "inbox")?;
@@ -535,9 +482,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             // before `--` only.
             let before = words.get(1..).unwrap_or(&[]);
             let (task_id, before) = match before.split_first() {
-                Some((first, more))
-                    if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) =>
-                {
+                Some((first, more)) if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) => {
                     (Some(first.clone()), more)
                 }
                 _ => (None, before),
@@ -590,17 +535,13 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 Some(dir) if from_home(dir) => PathBuf::from(dir),
                 Some(dir) => cwd.join(dir),
             };
-            Command::Call(BoardCall::ProjectAdd {
-                dir: dir.to_string_lossy().into_owned(),
-                name,
-            })
+            Command::Call(BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name })
         }
         ["team", "add"] => {
             let role = role_of(line.option("--role"))?;
             let tier = tier_of(line.option("--tier"))?;
-            let harness = line
-                .option("--harness")
-                .ok_or("say which harness the team member runs: --harness <harness>")?;
+            let harness =
+                line.option("--harness").ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
             // What comes after `--` is the harness's own arguments for this member.
@@ -617,13 +558,13 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 args: after,
             })
         }
-        ["project", "rename"] => Command::Call(BoardCall::ProjectRename {
-            name: text_of(all.get(2..).unwrap_or(&[]), "the name")?,
-        }),
+        ["project", "rename"] => {
+            Command::Call(BoardCall::ProjectRename { name: text_of(all.get(2..).unwrap_or(&[]), "the name")? })
+        }
         // Empty takes the description away, so no text is not an error here.
-        ["project", "describe"] => Command::Call(BoardCall::ProjectDescribe {
-            description: all.get(2..).unwrap_or(&[]).join(" "),
-        }),
+        ["project", "describe"] => {
+            Command::Call(BoardCall::ProjectDescribe { description: all.get(2..).unwrap_or(&[]).join(" ") })
+        }
         ["harnesses", ..] => {
             no_more(&all, 1, "harnesses")?;
             Command::Call(BoardCall::Harnesses)
@@ -636,9 +577,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["team", "change"] => {
-            let harness = line
-                .option("--harness")
-                .ok_or("say which harness the team member runs: --harness <harness>")?;
+            let harness =
+                line.option("--harness").ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
             no_more(&words, 3, &written)?;
@@ -654,19 +594,18 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["history", ..] => {
             no_more(&all, 1, "history")?;
             let page = match line.option("--page") {
-                Some(page) => Some(page.parse::<u32>().ok().filter(|n| *n > 0).ok_or("--page takes a page's number: 1 is the most recent")?),
+                Some(page) => Some(
+                    page.parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .ok_or("--page takes a page's number: 1 is the most recent")?,
+                ),
                 None => None,
             };
-            Command::Call(BoardCall::History {
-                of: line.option("--of"),
-                page,
-                find: line.option("--find"),
-            })
+            Command::Call(BoardCall::History { of: line.option("--of"), page, find: line.option("--find") })
         }
         ["team", "switch"] => {
-            let harness = line
-                .option("--harness")
-                .ok_or("say which harness it is switched to: --harness <harness>")?;
+            let harness = line.option("--harness").ok_or("say which harness it is switched to: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
             let now = line.switch("--now");
@@ -682,31 +621,28 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["team", "stop"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberStop {
-                name: one(&all, 2, "the team member's name")?.to_owned(),
-            })
+            Command::Call(BoardCall::MemberStop { name: one(&all, 2, "the team member's name")?.to_owned() })
         }
         ["team", "start"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberStart {
-                name: one(&all, 2, "the team member's name")?.to_owned(),
-            })
+            Command::Call(BoardCall::MemberStart { name: one(&all, 2, "the team member's name")?.to_owned() })
         }
         ["team", "tier"] => {
             no_more(&all, 4, &written)?;
             let tier = tier_of(Some(one(&all, 3, "the tier: critical, complex, standard or light")?.to_owned()))?
                 .ok_or("say the tier: critical, complex, standard or light")?;
-            Command::Call(BoardCall::MemberTier {
-                name: one(&all, 2, "the team member's name")?.to_owned(),
-                tier,
-            })
+            Command::Call(BoardCall::MemberTier { name: one(&all, 2, "the team member's name")?.to_owned(), tier })
         }
         ["team", "role"] => {
             no_more(&all, 5, &written)?;
             let add = match one(&all, 3, "add or remove")? {
                 "add" => true,
                 "remove" => false,
-                other => return Err(format!("a role is added or removed, not {other}: cf4 team role <name> add|remove <role>")),
+                other => {
+                    return Err(format!(
+                        "a role is added or removed, not {other}: cf4 team role <name> add|remove <role>"
+                    ))
+                }
             };
             Command::Call(BoardCall::MemberRole {
                 name: one(&all, 2, "the team member's name")?.to_owned(),
@@ -715,9 +651,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["team", "backup"] => {
-            let harness = line
-                .option("--harness")
-                .ok_or("say which harness the backup runs: --harness <harness>")?;
+            let harness = line.option("--harness").ok_or("say which harness the backup runs: --harness <harness>")?;
             let model = line.option("--model");
             let effort = line.option("--effort");
             no_more(&words, 3, &written)?;
@@ -737,9 +671,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["team", "remove"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberRemove {
-                name: one(&all, 2, "the team member's name")?.to_owned(),
-            })
+            Command::Call(BoardCall::MemberRemove { name: one(&all, 2, "the team member's name")?.to_owned() })
         }
         ["team", "hands"] => {
             no_more(&all, 4, &written)?;
@@ -780,15 +712,11 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         // With no task named, a member's own.
         ["task", "show"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::TaskShow {
-                task_id: all.get(2).cloned(),
-            })
+            Command::Call(BoardCall::TaskShow { task_id: all.get(2).cloned() })
         }
         ["task", "accept"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::TaskAccept {
-                task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-            })
+            Command::Call(BoardCall::TaskAccept { task_id: one(&all, 2, "which task (T-<n>)")?.to_owned() })
         }
         ["task", "rework"] => Command::Call(BoardCall::TaskRework {
             task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
@@ -804,9 +732,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             // task's name too.
             let before = words.get(2..).unwrap_or(&[]);
             let (task_id, before) = match before.split_first() {
-                Some((first, more))
-                    if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) =>
-                {
+                Some((first, more)) if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) => {
                     (Some(first.clone()), more)
                 }
                 _ => (None, before),
@@ -820,22 +746,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     };
     // Every option a command lists is taken above. One left here is a slip in this file,
     // and it is said rather than dropped.
-    if let Some(unread) = line
-        .options
-        .first()
-        .map(|(name, _)| *name)
-        .or_else(|| line.switches.first().copied())
-    {
-        return Err(format!(
-            "cf4 {written} takes no {unread}. To write {unread} as text, put it after --"
-        ));
+    if let Some(unread) = line.options.first().map(|(name, _)| *name).or_else(|| line.switches.first().copied()) {
+        return Err(format!("cf4 {written} takes no {unread}. To write {unread} as text, put it after --"));
     }
-    Ok(Invocation {
-        socket,
-        project,
-        json,
-        command,
-    })
+    Ok(Invocation { socket, project, json, command })
 }
 
 #[cfg(test)]
@@ -870,10 +784,17 @@ mod tests {
         );
         assert_eq!(added(&["project", "add", "--", "-odd"]).0, "/work/demo/-odd");
         assert_eq!(added(&["project", "add", "--", "~/Fresh Repo"]).0, "~/Fresh Repo");
-        for two in [&["project", "add", "/a", "--", "/b"][..], &["project", "add", "--", "/a", "/b"], &["project", "add", "/a", "/b"]] {
+        for two in [
+            &["project", "add", "/a", "--", "/b"][..],
+            &["project", "add", "--", "/a", "/b"],
+            &["project", "add", "/a", "/b"],
+        ] {
             assert_eq!(parsed(two).unwrap_err(), "project add takes one folder", "{two:?}");
         }
-        assert_eq!(parsed(&["project", "add", "--name", "Imported", "--", ""]).unwrap_err().split(';').next().unwrap(), "the folder to add is empty");
+        assert_eq!(
+            parsed(&["project", "add", "--name", "Imported", "--", ""]).unwrap_err().split(';').next().unwrap(),
+            "the folder to add is empty"
+        );
         assert!(parsed(&["project", "add", "  "]).is_err());
         // A command that takes just so many words is not run with one left over.
         for line in [
@@ -957,15 +878,33 @@ mod tests {
         );
         assert_eq!(
             call(&["task", "new", "A", "--brief=--to", "--to=w1"]),
-            BoardCall::TaskNew { title: "A".to_owned(), brief: "--to".to_owned(), assignee: Some("w1".to_owned()), tier: None, role: None }
+            BoardCall::TaskNew {
+                title: "A".to_owned(),
+                brief: "--to".to_owned(),
+                assignee: Some("w1".to_owned()),
+                tier: None,
+                role: None
+            }
         );
         assert_eq!(
             call(&["task", "new", "A", "--brief", "--"]),
-            BoardCall::TaskNew { title: "A".to_owned(), brief: "--".to_owned(), assignee: None, tier: None, role: None }
+            BoardCall::TaskNew {
+                title: "A".to_owned(),
+                brief: "--".to_owned(),
+                assignee: None,
+                tier: None,
+                role: None
+            }
         );
         assert_eq!(
             call(&["task", "new", "--to", "w1", "Fix", "it", "--brief", "As said."]),
-            BoardCall::TaskNew { title: "Fix it".to_owned(), brief: "As said.".to_owned(), assignee: Some("w1".to_owned()), tier: None, role: None }
+            BoardCall::TaskNew {
+                title: "Fix it".to_owned(),
+                brief: "As said.".to_owned(),
+                assignee: Some("w1".to_owned()),
+                tier: None,
+                role: None
+            }
         );
 
         // A word with two dashes that is no option of the command is not run as text: a
@@ -1069,32 +1008,17 @@ mod tests {
         );
         assert_eq!(
             call(&["task", "finish", "hello.txt", "says", "hi"]),
-            BoardCall::TaskFinish {
-                task_id: None,
-                result: "hello.txt says hi".to_owned()
-            }
+            BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }
         );
         assert_eq!(
             call(&["task", "finish", "T-3", "done as asked"]),
-            BoardCall::TaskFinish {
-                task_id: Some("T-3".to_owned()),
-                result: "done as asked".to_owned()
-            }
+            BoardCall::TaskFinish { task_id: Some("T-3".to_owned()), result: "done as asked".to_owned() }
         );
         // A result that is only a task's name is a result.
-        assert_eq!(
-            call(&["task", "finish", "T-3"]),
-            BoardCall::TaskFinish {
-                task_id: None,
-                result: "T-3".to_owned()
-            }
-        );
+        assert_eq!(call(&["task", "finish", "T-3"]), BoardCall::TaskFinish { task_id: None, result: "T-3".to_owned() });
         assert_eq!(
             call(&["ask", "Which greeting?"]),
-            BoardCall::Ask {
-                question: "Which greeting?".to_owned(),
-                task_id: None
-            }
+            BoardCall::Ask { question: "Which greeting?".to_owned(), task_id: None }
         );
         assert_eq!(
             call(&["ask", "T-1", "Is", "a", "line", "end", "a", "defect?"]),
@@ -1108,10 +1032,7 @@ mod tests {
         );
         assert_eq!(
             call(&["answer", "m-4", "Use", "hi."]),
-            BoardCall::Answer {
-                message_id: "m-4".to_owned(),
-                body: "Use hi.".to_owned()
-            }
+            BoardCall::Answer { message_id: "m-4".to_owned(), body: "Use hi.".to_owned() }
         );
         assert!(parsed(&["ask"]).is_err());
         assert!(parsed(&["task", "finish"]).is_err());
@@ -1119,24 +1040,24 @@ mod tests {
 
     #[test]
     fn setting_up_reads_folders_roles_and_the_persons_own_arguments() {
-        assert_eq!(
-            call(&["project", "add"]),
-            BoardCall::ProjectAdd {
-                dir: "/work/demo".to_owned(),
-                name: None
-            }
-        );
+        assert_eq!(call(&["project", "add"]), BoardCall::ProjectAdd { dir: "/work/demo".to_owned(), name: None });
         assert_eq!(
             call(&["project", "add", "sub", "--name", "Sub Project"]),
-            BoardCall::ProjectAdd {
-                dir: "/work/demo/sub".to_owned(),
-                name: Some("Sub Project".to_owned())
-            }
+            BoardCall::ProjectAdd { dir: "/work/demo/sub".to_owned(), name: Some("Sub Project".to_owned()) }
         );
         assert_eq!(
             call(&[
-                "team", "add", "w1", "--harness", "pi", "--model", "openai/small", "--",
-                "--no-session", "--thinking", "off"
+                "team",
+                "add",
+                "w1",
+                "--harness",
+                "pi",
+                "--model",
+                "openai/small",
+                "--",
+                "--no-session",
+                "--thinking",
+                "off"
             ]),
             BoardCall::MemberAdd {
                 name: "w1".to_owned(),
@@ -1178,7 +1099,10 @@ mod tests {
                 now: true,
             }
         );
-        assert!(matches!(call(&["team", "switch", "chief", "--harness", "pi"]), BoardCall::MemberSwitch { now: false, model: None, .. }));
+        assert!(matches!(
+            call(&["team", "switch", "chief", "--harness", "pi"]),
+            BoardCall::MemberSwitch { now: false, model: None, .. }
+        ));
         assert!(parsed(&["team", "switch", "chief"]).is_err());
         assert_eq!(call(&["history"]), BoardCall::History { of: None, page: None, find: None });
         assert_eq!(
@@ -1206,10 +1130,7 @@ mod tests {
         );
         assert_eq!(
             call(&["task", "rework", "T-1", "also", "say", "bye"]),
-            BoardCall::TaskRework {
-                task_id: "T-1".to_owned(),
-                note: "also say bye".to_owned()
-            }
+            BoardCall::TaskRework { task_id: "T-1".to_owned(), note: "also say bye".to_owned() }
         );
         assert!(parsed(&["task", "assign", "T-1"]).is_err());
         assert_eq!(
@@ -1217,8 +1138,14 @@ mod tests {
             BoardCall::TaskCheck { task_id: "T-1".to_owned(), what: "read hello.txt: 2 bytes".to_owned() }
         );
         assert!(parsed(&["task", "check", "T-1"]).is_err());
-        assert_eq!(call(&["team", "hands", "lead1", "on"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: true });
-        assert_eq!(call(&["team", "tier", "w1", "complex"]), BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex });
+        assert_eq!(
+            call(&["team", "hands", "lead1", "on"]),
+            BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: true }
+        );
+        assert_eq!(
+            call(&["team", "tier", "w1", "complex"]),
+            BoardCall::MemberTier { name: "w1".to_owned(), tier: Tier::Complex }
+        );
         assert_eq!(
             call(&["team", "role", "w1", "add", "reviewer"]),
             BoardCall::MemberRole { name: "w1".to_owned(), role: MemberRole::Reviewer, add: true }
@@ -1238,36 +1165,43 @@ mod tests {
                 args: vec!["-x".to_owned()],
             }
         );
-        assert!(matches!(call(&["team", "backup", "w1", "--harness", "pi", "--name", "spare"]), BoardCall::MemberBackup { name: Some(n), .. } if n == "spare"));
+        assert!(
+            matches!(call(&["team", "backup", "w1", "--harness", "pi", "--name", "spare"]), BoardCall::MemberBackup { name: Some(n), .. } if n == "spare")
+        );
         assert!(parsed(&["team", "backup", "w1"]).is_err());
         assert_eq!(call(&["team", "remove", "w1"]), BoardCall::MemberRemove { name: "w1".to_owned() });
         assert!(parsed(&["team", "tier", "w1", "hard"]).is_err());
         assert_eq!(
             call(&["task", "new", "Look", "--tier", "light", "--role", "reviewer"]),
-            BoardCall::TaskNew { title: "Look".to_owned(), brief: String::new(), assignee: None, tier: Some(Tier::Light), role: Some(MemberRole::Reviewer) }
+            BoardCall::TaskNew {
+                title: "Look".to_owned(),
+                brief: String::new(),
+                assignee: None,
+                tier: Some(Tier::Light),
+                role: Some(MemberRole::Reviewer)
+            }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());
         // Human approval is gone (the owner, 2026-12-02): no command of it is known.
         for gone in [&["project", "approvals", "on"][..], &["approvals"], &["approve", "m-3"], &["decline", "m-3"]] {
             assert!(parsed(gone).is_err(), "{gone:?}");
         }
-        assert_eq!(call(&["team", "hands", "lead1", "off"]), BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: false });
+        assert_eq!(
+            call(&["team", "hands", "lead1", "off"]),
+            BoardCall::MemberHands { name: "lead1".to_owned(), own_hands: false }
+        );
         assert!(parsed(&["team", "hands", "lead1", "maybe"]).is_err());
     }
 
     #[test]
     fn where_and_how_are_said_anywhere_on_the_line() {
-        let it = parsed(&["--json", "board", "--project", "demo", "--socket", "/tmp/h.sock", "--watch"])
-            .unwrap();
+        let it = parsed(&["--json", "board", "--project", "demo", "--socket", "/tmp/h.sock", "--watch"]).unwrap();
         assert!(it.json);
         assert_eq!(it.project.as_deref(), Some("demo"));
         assert_eq!(it.socket, Some(PathBuf::from("/tmp/h.sock")));
         assert_eq!(it.command, Command::Board { watch: true });
         assert_eq!(parsed(&[]).unwrap().command, Command::Help);
-        assert_eq!(
-            parsed(&["screen", "w1"]).unwrap().command,
-            Command::Screen { member: "w1".to_owned(), task: None }
-        );
+        assert_eq!(parsed(&["screen", "w1"]).unwrap().command, Command::Screen { member: "w1".to_owned(), task: None });
         assert_eq!(
             parsed(&["screen", "w1", "t-7"]).unwrap().command,
             Command::Screen { member: "w1".to_owned(), task: Some("T-7".to_owned()) }

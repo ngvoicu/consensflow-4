@@ -24,14 +24,9 @@ pub struct Env {
 
 impl Env {
     /// The one read of the process environment.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "the single place the process environment is read"
-    )]
+    #[allow(clippy::disallowed_methods, reason = "the single place the process environment is read")]
     pub fn from_process() -> Self {
-        Self {
-            vars: std::env::vars_os().collect(),
-        }
+        Self { vars: std::env::vars_os().collect() }
     }
 
     /// An environment of the caller's making: a test's, or one put together for a program.
@@ -40,12 +35,7 @@ impl Env {
         K: Into<OsString>,
         V: Into<OsString>,
     {
-        Self {
-            vars: pairs
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-        }
+        Self { vars: pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect() }
     }
 
     /// A variable exactly as it was set, an empty value included. On Windows a variable's name
@@ -69,16 +59,12 @@ impl Env {
 
     /// A variable's value when it is set, not empty and valid Unicode.
     pub fn text(&self, name: &str) -> Option<&str> {
-        self.os(name)
-            .and_then(OsStr::to_str)
-            .filter(|value| !value.is_empty())
+        self.os(name).and_then(OsStr::to_str).filter(|value| !value.is_empty())
     }
 
     /// A variable's value as a path, when it is set and not empty.
     pub fn path(&self, name: &str) -> Option<PathBuf> {
-        self.os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+        self.os(name).filter(|value| !value.is_empty()).map(PathBuf::from)
     }
 
     /// The person's home folder: `HOME`, or `USERPROFILE` where there is no `HOME`.
@@ -90,15 +76,12 @@ impl Env {
     /// `.consensflow4` in the person's home folder. `None` when neither is known; a caller
     /// must not make a folder up.
     pub fn cf_home(&self) -> Option<PathBuf> {
-        self.path(HOME_VAR)
-            .or_else(|| self.user_home().map(|home| home.join(HOME_FOLDER)))
+        self.path(HOME_VAR).or_else(|| self.user_home().map(|home| home.join(HOME_FOLDER)))
     }
 
     /// Every variable, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
-        self.vars
-            .iter()
-            .map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+        self.vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str()))
     }
 }
 
@@ -125,10 +108,7 @@ mod tests {
         assert_eq!(default.cf_home(), Some(PathBuf::from("/home/u/.consensflow4")));
 
         let windows = Env::from_pairs([("USERPROFILE", "C:\\Users\\u")]);
-        assert_eq!(
-            windows.cf_home(),
-            Some(PathBuf::from("C:\\Users\\u").join(HOME_FOLDER))
-        );
+        assert_eq!(windows.cf_home(), Some(PathBuf::from("C:\\Users\\u").join(HOME_FOLDER)));
 
         // No home known: no folder is made up, and ConsensFlow 3's variable means nothing here.
         let unknown = Env::from_pairs([("CONSENSFLOW_HOME", "/home/u/.consensflow")]);

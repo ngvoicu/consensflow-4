@@ -27,10 +27,7 @@ const FLAGS: &[Flag] = &[
               own word on how it asks or on the folder's trust (--yolo, --approval-mode, \
               --disable-approval, --permission-profile, --trust-workspace) is dropped",
     },
-    Flag {
-        flag: "--model <model>",
-        why: "only when the team member names a model",
-    },
+    Flag { flag: "--model <model>", why: "only when the team member names a model" },
     Flag {
         flag: "-c reasoning_effort=<effort>",
         why: "only when the team member's model was picked at an effort: one setting for this run, \
@@ -141,10 +138,7 @@ fn contributor(id: &str, description: Option<&str>) -> bool {
 /// fresh config, and the listing's default is then its twin. Fails where it names no model.
 fn models_listed(result: &serde_json::Value, at: i64) -> Result<cf_proto::ModelListing, String> {
     use serde_json::Value;
-    let rows = result
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or("Muse's model list has no models")?;
+    let rows = result.get("models").and_then(Value::as_array).ok_or("Muse's model list has no models")?;
     let text = |row: &Value, name: &str| row.get(name).and_then(Value::as_str).map(str::to_owned);
     let words = |list: Option<&Value>| -> Vec<String> {
         list.and_then(Value::as_array)
@@ -288,10 +282,7 @@ impl Harness for Muse {
     /// By `muse --help`: its `resume` command says which session it is to be in, and
     /// `--no-session-log` keeps none.
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
-        own_args
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .any(|arg| arg == "resume" || arg == "--no-session-log")
+        own_args.iter().take_while(|arg| arg.as_str() != "--").any(|arg| arg == "resume" || arg == "--no-session-log")
     }
 
     /// `--model`; `--reasoning-effort` and its alias `--effort`, which save the effort in the
@@ -322,10 +313,7 @@ impl Harness for Muse {
             first: None,
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
-            exchange: Box::new(ModelsAsked {
-                awaited: Awaited::Initialize,
-                result: None,
-            }),
+            exchange: Box::new(ModelsAsked { awaited: Awaited::Initialize, result: None }),
         })
     }
 
@@ -421,11 +409,7 @@ mod tests {
         launch_with(model, own, None)
     }
 
-    fn launch_with(
-        model: Option<&str>,
-        own: &[String],
-        mcp: Option<&crate::McpServer>,
-    ) -> LaunchSpec {
+    fn launch_with(model: Option<&str>, own: &[String], mcp: Option<&crate::McpServer>) -> LaunchSpec {
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
         Muse.launch(&MemberLaunch {
             conversation: None,
@@ -447,10 +431,7 @@ mod tests {
             name: "cf-board".to_owned(),
             command: "/app/cf4".to_owned(),
             args: vec!["mcp".to_owned()],
-            env: vec![
-                ("CF4_MEMBER".to_owned(), "pass".to_owned()),
-                ("CF4_ROLE".to_owned(), "worker".to_owned()),
-            ],
+            env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned()), ("CF4_ROLE".to_owned(), "worker".to_owned())],
         };
         let spec = launch_with(None, &[], Some(&mcp));
         assert_eq!(spec.args[0], "-c");
@@ -460,10 +441,7 @@ mod tests {
         let server: serde_json::Value = serde_json::from_str(value).unwrap();
         assert_eq!(server["command"], "/app/cf4");
         assert_eq!(server["args"][0], "mcp");
-        assert_eq!(
-            server["env"],
-            serde_json::json!({ "CF4_MEMBER": "${CF4_MEMBER}", "CF4_ROLE": "${CF4_ROLE}" })
-        );
+        assert_eq!(server["env"], serde_json::json!({ "CF4_MEMBER": "${CF4_MEMBER}", "CF4_ROLE": "${CF4_ROLE}" }));
         // Muse Code refuses the run for a key it does not know there.
         assert_eq!(server.as_object().unwrap().len(), 3);
         // The pass itself is nowhere on the command line.
@@ -471,10 +449,7 @@ mod tests {
         // The pane's environment holds what the server is handed, each once.
         assert_eq!(
             spec.env,
-            [
-                ("CF4_MEMBER".to_owned(), "pass".to_owned()),
-                ("CF4_ROLE".to_owned(), "worker".to_owned())
-            ]
+            [("CF4_MEMBER".to_owned(), "pass".to_owned()), ("CF4_ROLE".to_owned(), "worker".to_owned())]
         );
         // Muse Code does not hand a server's instructions to its model.
         assert!(!spec.briefed);
@@ -510,10 +485,7 @@ mod tests {
             let session = ["--yolo", "--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"];
             session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect()
         };
-        assert_eq!(
-            taken_up(&["--echo-delay-ms", "5", "Start by reading README.md"]),
-            with(&["--echo-delay-ms", "5"])
-        );
+        assert_eq!(taken_up(&["--echo-delay-ms", "5", "Start by reading README.md"]), with(&["--echo-delay-ms", "5"]));
         // Options written with their value after an equals sign, or stuck to `-c`; a value
         // that is not an option's own is the prompt.
         assert_eq!(
@@ -532,7 +504,8 @@ mod tests {
     /// A first launch keeps the person's startup prompt: it begins the conversation.
     #[test]
     fn a_first_launch_keeps_the_persons_startup_prompt() {
-        let spec = launch(None, &["--echo-delay-ms".to_owned(), "5".to_owned(), "Start by reading README.md".to_owned()]);
+        let spec =
+            launch(None, &["--echo-delay-ms".to_owned(), "5".to_owned(), "Start by reading README.md".to_owned()]);
         assert_eq!(spec.args, ["--yolo", "--echo-delay-ms", "5", "Start by reading README.md"]);
     }
 
@@ -558,10 +531,7 @@ mod tests {
             assert_eq!(Muse.own_pick(&own).rest, ["--verbose"], "{own:?}");
         }
         let with_its_own = launch(Some("muse-spark-1.3"), &["--verbose".to_owned()]);
-        assert_eq!(
-            with_its_own.args,
-            ["--yolo", "--model", "muse-spark-1.3", "--verbose"]
-        );
+        assert_eq!(with_its_own.args, ["--yolo", "--model", "muse-spark-1.3", "--verbose"]);
     }
 
     #[test]
@@ -796,7 +766,10 @@ mod tests {
             // It says nothing until the bound.
             let mut silent = read();
             talk(&mut *silent.exchange, &[recorded("initialize").to_string()]).unwrap();
-            assert_eq!(silent.exchange.listing(&Ended::default()).unwrap_err(), "muse serve did not answer within 30 s");
+            assert_eq!(
+                silent.exchange.listing(&Ended::default()).unwrap_err(),
+                "muse serve did not answer within 30 s"
+            );
         }
     }
 }

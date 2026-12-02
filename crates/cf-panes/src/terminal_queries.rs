@@ -4,8 +4,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use base64::Engine;
 use cf_proto::{BlockedKind, Osc7501Record, ProgramState};
 
-pub const OSC_7501_QUERY_REPLY_BODY: &str =
-    "?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+pub const OSC_7501_QUERY_REPLY_BODY: &str = "?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
 
 const MAX_OSC_PAYLOAD: usize = 8192;
 /// How much more of a sequence that is longer than that is passed over while its end is
@@ -112,9 +111,7 @@ impl Default for QueryScanner {
 
 impl QueryScanner {
     pub fn new() -> Self {
-        Self {
-            state: ParserState::Ground,
-        }
+        Self { state: ParserState::Ground }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> ScanOutcome {
@@ -322,14 +319,7 @@ fn parse_osc7501(body: &str, cut: bool) -> Option<Osc7501State> {
                 "error" => ProgramState::Error,
                 _ => return None,
             };
-            Some(Osc7501State::Record(Osc7501Record {
-                state,
-                kind,
-                app,
-                id,
-                progress,
-                msg,
-            }))
+            Some(Osc7501State::Record(Osc7501Record { state, kind, app, id, progress, msg }))
         }
     }
 }
@@ -357,10 +347,8 @@ fn decode_msg(raw: &str, cut: bool) -> Option<String> {
         Err(_) => return None,
     };
     // One line: where a line ended, a space stands, so that its words stay apart.
-    let mut one_line = text
-        .chars()
-        .map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c })
-        .filter(|c| !c.is_control());
+    let mut one_line =
+        text.chars().map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c }).filter(|c| !c.is_control());
     let mut cleaned: String = one_line.by_ref().take(MAX_MSG_LEN).collect();
     if cleaned.trim().is_empty() {
         return None;
@@ -403,7 +391,8 @@ mod tests {
         }
         // Cut in the middle of a character, or in a part that is no text: the state stands.
         let reply = "é".repeat(6000);
-        let out = QueryScanner::new().feed(format!("\x1b]7501;state=done:msg={}\x07", STANDARD.encode(&reply)).as_bytes());
+        let out =
+            QueryScanner::new().feed(format!("\x1b]7501;state=done:msg={}\x07", STANDARD.encode(&reply)).as_bytes());
         let [Osc7501State::Record(record)] = out.status_updates.as_slice() else { panic!("{:?}", out.status_updates) };
         assert!(record.msg.as_deref().is_some_and(|msg| msg.starts_with("ééé") && msg.ends_with('…')));
         let long_app = "a".repeat(9000);
@@ -411,7 +400,8 @@ mod tests {
         let [Osc7501State::Record(record)] = out.status_updates.as_slice() else { panic!("{:?}", out.status_updates) };
         assert_eq!((record.state, record.app.as_deref()), (ProgramState::Done, None));
         // A line that ends lines keeps its words apart.
-        let out = QueryScanner::new().feed(format!("\x1b]7501;state=done:msg={}\x07", STANDARD.encode("one\ntwo\r\nthree")).as_bytes());
+        let out = QueryScanner::new()
+            .feed(format!("\x1b]7501;state=done:msg={}\x07", STANDARD.encode("one\ntwo\r\nthree")).as_bytes());
         let [Osc7501State::Record(record)] = out.status_updates.as_slice() else { panic!("{:?}", out.status_updates) };
         assert_eq!(record.msg.as_deref(), Some("one two  three"));
         // A sequence with no end is no report, and what follows it is read again.
@@ -431,10 +421,7 @@ mod tests {
         assert_eq!(out.osc7501_queries_seen, 1);
         assert_eq!(out.da1_queries_seen, 1);
         assert_eq!(out.replies_always.len(), 1);
-        assert_eq!(
-            out.replies_always[0],
-            format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x07").into_bytes()
-        );
+        assert_eq!(out.replies_always[0], format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x07").into_bytes());
         assert_eq!(out.ordered_replies_detached.len(), 2);
         assert!(out.ordered_replies_detached[0].starts_with(b"\x1b]7501;?:"));
         assert_eq!(out.ordered_replies_detached[1], b"\x1b[?62;c");
@@ -449,10 +436,7 @@ mod tests {
         assert!(p2.replies_always.is_empty());
         let p3 = scanner.feed(b"\\");
         assert_eq!(p3.osc7501_queries_seen, 1);
-        assert_eq!(
-            p3.replies_always[0],
-            format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x1b\\").into_bytes()
-        );
+        assert_eq!(p3.replies_always[0], format!("\x1b]7501;{OSC_7501_QUERY_REPLY_BODY}\x1b\\").into_bytes());
     }
 
     #[test]

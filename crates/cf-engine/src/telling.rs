@@ -38,10 +38,7 @@ pub enum Way {
     File,
     /// A command of the harness's own, once its session is known; typed until then, and
     /// after the command has failed.
-    Command {
-        enter_after_ms: u64,
-        taken_within_ms: u64,
-    },
+    Command { enter_after_ms: u64, taken_within_ms: u64 },
 }
 
 /// What the host is to do now. After each, it says so with the matching call.
@@ -49,14 +46,21 @@ pub enum Way {
 pub enum Step {
     Nothing,
     /// Write the board's line into the pane, with no Enter; then [`Telling::line_typed`].
-    TypeLine { upto: i64 },
+    TypeLine {
+        upto: i64,
+    },
     /// Write Enter alone; then [`Telling::enter_pressed`].
     PressEnter,
     /// Write the door's file; then [`Telling::handed_in`].
-    HandIn { upto: i64 },
+    HandIn {
+        upto: i64,
+    },
     /// Run the harness's own command for this session; then [`Telling::handed_in`], or
     /// [`Telling::failed`] when the command did not end well.
-    Run { session: String, upto: i64 },
+    Run {
+        session: String,
+        upto: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,10 +302,7 @@ impl Telling {
     /// Whether a key of the board's may go into the pane now.
     fn may_write(&self, now_ms: u64) -> Result<(), Hold> {
         may_point(&self.facts(now_ms))?;
-        if self
-            .keys_at_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS)
-        {
+        if self.keys_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS) {
             return Err(Hold::PersonAtIt);
         }
         if self.screen_open {
@@ -326,9 +327,7 @@ impl Telling {
             let since = now_ms.saturating_sub(told.at_ms);
             match told.how {
                 How::LineInPrompt => {
-                    let (Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. }) =
-                        self.way
-                    else {
+                    let (Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. }) = self.way else {
                         return Step::Nothing;
                     };
                     // Looked at again just before the key: a question may have opened, or
@@ -400,10 +399,7 @@ impl Telling {
             Way::Command { .. } => match &self.session {
                 // Told again, it is typed: the command may have gone to a session the
                 // person has since left.
-                Some(session) if !self.command_failed && !again => Step::Run {
-                    session: session.clone(),
-                    upto,
-                },
+                Some(session) if !self.command_failed && !again => Step::Run { session: session.clone(), upto },
                 _ => Step::TypeLine { upto },
             },
         }
@@ -418,11 +414,7 @@ impl Telling {
             self.told_upto = Some(upto);
             self.told_again = 0;
         }
-        self.told = Some(Told {
-            upto,
-            at_ms: now_ms,
-            how,
-        });
+        self.told = Some(Told { upto, at_ms: now_ms, how });
     }
 
     /// The line is in the prompt.
@@ -528,7 +520,9 @@ mod tests {
         // Its end reported twice ends it once.
         assert_eq!(ended(&[Some(Working), Some(Done), Some(Done)]), [false, true, false]);
         let mut telling = Telling::new(Way::Typed { enter_after_ms: 50 }, 100, 0);
-        for (state, in_turn) in [(Working, true), (Blocked, true), (Working, true), (Error, true), (Done, false), (Blocked, false)] {
+        for (state, in_turn) in
+            [(Working, true), (Blocked, true), (Working, true), (Error, true), (Done, false), (Blocked, false)]
+        {
             telling.status(1, Some(state));
             assert_eq!(telling.in_turn(), in_turn, "{state:?}");
         }
@@ -753,10 +747,7 @@ mod tests {
         // Esc closes it; after the person's ten seconds the line goes in.
         t.keys(700_000, b"\x1b");
         assert_eq!(t.next(700_100, Some(1), false), Step::Nothing);
-        assert_eq!(
-            t.next(700_000 + PERSON_QUIET_MS, Some(1), false),
-            Step::TypeLine { upto: 1 }
-        );
+        assert_eq!(t.next(700_000 + PERSON_QUIET_MS, Some(1), false), Step::TypeLine { upto: 1 });
 
         // A command that starts a turn has opened no screen: the turn says so.
         let mut t = idle(TYPED);
@@ -959,10 +950,7 @@ mod tests {
 
     #[test]
     fn a_command_door_is_typed_until_the_session_is_known_and_after_it_fails() {
-        let way = Way::Command {
-            enter_after_ms: 300,
-            taken_within_ms: 30_000,
-        };
+        let way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(way);
         assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
         t.line_typed(1000, 1);
@@ -975,10 +963,7 @@ mod tests {
         t.status(5000, Some(Done));
 
         // From then on the harness's own command hands the line in.
-        let run = Step::Run {
-            session: "thread-1".to_owned(),
-            upto: 2,
-        };
+        let run = Step::Run { session: "thread-1".to_owned(), upto: 2 };
         assert_eq!(t.next(6000, Some(2), false), run);
         t.handed_in(6000, 2);
         // Codex takes several seconds to pick a queued message up: not told again meanwhile.
@@ -988,13 +973,7 @@ mod tests {
         t.status(25_000, Some(Done));
 
         // A command that fails is not tried over and over: the line is typed.
-        assert_eq!(
-            t.next(26_000, Some(3), false),
-            Step::Run {
-                session: "thread-1".to_owned(),
-                upto: 3
-            }
-        );
+        assert_eq!(t.next(26_000, Some(3), false), Step::Run { session: "thread-1".to_owned(), upto: 3 });
         t.failed();
         assert_eq!(t.next(26_100, Some(3), false), Step::TypeLine { upto: 3 });
         assert_eq!(t.next(26_200, Some(3), false), Step::TypeLine { upto: 3 });
@@ -1002,10 +981,7 @@ mod tests {
 
     #[test]
     fn a_command_that_hangs_is_waited_for_once_and_not_run_for_every_message() {
-        let way = Way::Command {
-            enter_after_ms: 300,
-            taken_within_ms: 30_000,
-        };
+        let way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(way);
         t.session("thread-1");
         assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
@@ -1036,10 +1012,7 @@ mod tests {
 
     #[test]
     fn a_queued_line_that_started_no_turn_is_typed_the_second_time() {
-        let way = Way::Command {
-            enter_after_ms: 300,
-            taken_within_ms: 30_000,
-        };
+        let way = Way::Command { enter_after_ms: 300, taken_within_ms: 30_000 };
         let mut t = idle(way);
         t.session("thread-1");
         assert!(matches!(t.next(1000, Some(1), false), Step::Run { .. }));
@@ -1169,12 +1142,7 @@ mod tests {
                 t.keys(5000 + i as u64 * 100, std::slice::from_ref(key));
             }
             let later = 6000 + PERSON_QUIET_MS;
-            assert_eq!(
-                t.held(later, Some(1)),
-                Some(Hold::UnsentInput),
-                "{:?}",
-                String::from_utf8_lossy(reply)
-            );
+            assert_eq!(t.held(later, Some(1)), Some(Hold::UnsentInput), "{:?}", String::from_utf8_lossy(reply));
         }
     }
 

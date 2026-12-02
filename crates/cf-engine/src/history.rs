@@ -66,7 +66,8 @@ fn parts(conversations: &[Told]) -> Vec<String> {
             let mut part = String::new();
             let mut first = true;
             for piece in pieces {
-                if !part.is_empty() && (part.len() + piece.len() > room_bytes || part.lines().count() + 1 > room_lines) {
+                if !part.is_empty() && (part.len() + piece.len() > room_bytes || part.lines().count() + 1 > room_lines)
+                {
                     parts.push(format!("{}\n(it goes on)", part.trim_end()));
                     part.clear();
                     first = false;
@@ -149,7 +150,8 @@ pub fn found(who: &str, conversations: &[Told], words: &str) -> Vec<String> {
     let held: Vec<Told> = conversations
         .iter()
         .filter_map(|told| {
-            let entries: Vec<String> = told.entries.iter().filter(|entry| entry.to_lowercase().contains(&wanted)).cloned().collect();
+            let entries: Vec<String> =
+                told.entries.iter().filter(|entry| entry.to_lowercase().contains(&wanted)).cloned().collect();
             (!entries.is_empty()).then(|| Told { heading: told.heading.clone(), entries })
         })
         .collect();
@@ -180,7 +182,10 @@ mod tests {
 
     #[test]
     fn a_short_history_is_one_page_oldest_first() {
-        let pages = pages("lead1", &[told("── first ──", &["The person: hi", "lead1: hello"]), told("── second ──", &["The person: again"])]);
+        let pages = pages(
+            "lead1",
+            &[told("── first ──", &["The person: hi", "lead1: hello"]), told("── second ──", &["The person: again"])],
+        );
         assert_eq!(pages.len(), 1);
         assert_eq!(
             pages[0],
@@ -195,7 +200,12 @@ mod tests {
         let pages = pages("the Chief", &[told("── one ──", &refs)]);
         assert!(pages.len() > 2, "{}", pages.len());
         for page in &pages {
-            assert!(page.len() <= PAGE_BYTES && page.lines().count() <= PAGE_LINES, "{} bytes, {} lines", page.len(), page.lines().count());
+            assert!(
+                page.len() <= PAGE_BYTES && page.lines().count() <= PAGE_LINES,
+                "{} bytes, {} lines",
+                page.len(),
+                page.lines().count()
+            );
         }
         assert!(pages[0].starts_with(&format!("The history of the Chief, page 1 of {}: the most recent.", pages.len())));
         assert!(pages[0].contains("entry 399") && pages[0].trim_end().ends_with("Older: cf4 history --page 2"));
@@ -215,7 +225,10 @@ mod tests {
         for page in &pages {
             assert!(page.len() <= PAGE_BYTES && page.lines().count() <= PAGE_LINES);
         }
-        assert!(pages.iter().any(|page| page.contains("(it goes on)")) && pages.iter().any(|page| page.contains("(going on)")));
+        assert!(
+            pages.iter().any(|page| page.contains("(it goes on)"))
+                && pages.iter().any(|page| page.contains("(going on)"))
+        );
         let lines = format!("lead1: {}", "a line\n".repeat(500));
         for page in pages_of(&lines) {
             assert!(page.lines().count() <= PAGE_LINES, "{}", page.lines().count());
@@ -228,9 +241,15 @@ mod tests {
 
     #[test]
     fn a_find_says_the_entries_that_hold_the_words_any_case_under_their_heading() {
-        let history = [told("── first ──", &["The person: Use the word HI.", "lead1: done"]), told("── second ──", &["The person: no"])];
+        let history = [
+            told("── first ──", &["The person: Use the word HI.", "lead1: done"]),
+            told("── second ──", &["The person: no"]),
+        ];
         let found = found("lead1", &history, "hi");
-        assert_eq!(found, ["What lead1's history says of \"hi\", page 1 of 1.\n\n── first ──\n\nThe person: Use the word HI.\n"]);
+        assert_eq!(
+            found,
+            ["What lead1's history says of \"hi\", page 1 of 1.\n\n── first ──\n\nThe person: Use the word HI.\n"]
+        );
         assert_eq!(super::found("lead1", &history, "absent"), ["Nothing in lead1's history says \"absent\".\n"]);
         assert_eq!(pages("lead1", &[]), ["lead1 has no earlier conversation: no Switch has ended one.\n"]);
     }

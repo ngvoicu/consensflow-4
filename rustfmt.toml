@@ -1,0 +1,3 @@
+# The repo's line width; everything else is rustfmt's own.
+max_width = 120
+use_small_heuristics = "Max"

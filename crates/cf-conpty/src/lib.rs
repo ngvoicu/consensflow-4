@@ -31,10 +31,8 @@ pub struct Package<'a> {
 }
 
 /// The package ConsensFlow ships: ConsensFlow 3's pin.
-pub const PINNED: Package<'static> = Package {
-    version: "1.25.260930003",
-    sha256: "02b07b349af66d801159bdf9e440d4a1ce78bb951f37fc8609731665afdae7ee",
-};
+pub const PINNED: Package<'static> =
+    Package { version: "1.25.260930003", sha256: "02b07b349af66d801159bdf9e440d4a1ce78bb951f37fc8609731665afdae7ee" };
 
 /// What is taken of it, for x64 Windows: where the package keeps each, and its name beside the
 /// host.
@@ -69,12 +67,26 @@ impl Package<'_> {
 /// What went wrong, in words a person acts on.
 #[derive(Debug)]
 pub enum Error {
-    Files { doing: &'static str, path: PathBuf, cause: io::Error },
+    Files {
+        doing: &'static str,
+        path: PathBuf,
+        cause: io::Error,
+    },
     /// The package taken is not the pinned one.
-    NotThePackage { archive: PathBuf, actual: String, pinned: String },
+    NotThePackage {
+        archive: PathBuf,
+        actual: String,
+        pinned: String,
+    },
     /// The pinned package lacks a file it is expected to hold.
-    NotInThePackage { archive: PathBuf, inside: &'static str },
-    Unzip { archive: PathBuf, cause: String },
+    NotInThePackage {
+        archive: PathBuf,
+        inside: &'static str,
+    },
+    Unzip {
+        archive: PathBuf,
+        cause: String,
+    },
     /// Taking it from nuget.org failed.
     Fetch(String),
     Said(io::Error),
@@ -172,7 +184,12 @@ fn kept(package: &Package<'_>, archive: &Path) -> Result<Option<Vec<u8>>, Error>
 
 /// Takes the package into the cache: the seed when it is the pinned package, otherwise from
 /// nuget.org. One taken that is not the pinned package is removed and refused.
-fn taken(package: &Package<'_>, archive: &Path, sources: &mut Sources<'_>, out: &mut dyn Write) -> Result<Vec<u8>, Error> {
+fn taken(
+    package: &Package<'_>,
+    archive: &Path,
+    sources: &mut Sources<'_>,
+    out: &mut dyn Write,
+) -> Result<Vec<u8>, Error> {
     if let Some(seed) = sources.seed {
         match fs::read(seed) {
             Ok(bytes) if sha256(&bytes) == package.sha256 => {
@@ -221,9 +238,7 @@ fn unzip(archive: &Path, bytes: &[u8]) -> Result<Vec<(&'static str, Vec<u8>)>, E
                 other => unreadable(told(&other)),
             })?;
             let mut contents = Vec::new();
-            entry
-                .read_to_end(&mut contents)
-                .map_err(|cause| unreadable(format!("{inside}: {cause}")))?;
+            entry.read_to_end(&mut contents).map_err(|cause| unreadable(format!("{inside}: {cause}")))?;
             Ok((named, contents))
         })
         .collect()
