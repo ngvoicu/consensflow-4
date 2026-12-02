@@ -35,7 +35,8 @@ pub struct PickFlags {
     /// "ask before acting" (the owner, 2026-12-02).
     pub fixed: &'static [&'static str],
     pub fixed_flags: &'static [&'static str],
-    /// The settings (`-c key=value`) of the same, dropped likewise.
+    /// The settings (`-c key=value`) of the same, dropped likewise: the key itself, or one
+    /// inside it (`projects` drops `projects."/p".trust_level`).
     pub fixed_settings: &'static [&'static str],
 }
 
@@ -108,7 +109,11 @@ pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
                 model = Some(unquoted(value.trim()).to_owned());
             } else if flags.effort_setting == Some(key) {
                 effort = Some(unquoted(value.trim()).to_owned());
-            } else if flags.fixed_settings.contains(&key) {
+            } else if flags
+                .fixed_settings
+                .iter()
+                .any(|fixed| key == *fixed || key.strip_prefix(fixed).is_some_and(|inner| inner.starts_with('.')))
+            {
                 // Dropped: the adapter sets it itself.
             } else {
                 rest.extend(args[at..at + took].iter().cloned());
@@ -166,8 +171,8 @@ mod tests {
 
     #[test]
     fn what_the_adapter_sets_itself_is_dropped_with_its_value_and_the_rest_stays() {
-        let read = own_pick(&FLAGS, &words("--keep --mode ask --yolo -c approval_policy=never --mode=plan -c x=1 --yolo=1 -- --mode ask"));
-        assert_eq!(read.rest, words("--keep -c x=1 -- --mode ask"));
+        let read = own_pick(&FLAGS, &words("--keep --mode ask --yolo -c approval_policy=never --mode=plan -c x=1 --yolo=1 -c approval_policy.inner=1 -c approval_policy_x=1 -- --mode ask"));
+        assert_eq!(read.rest, words("--keep -c x=1 -c approval_policy_x=1 -- --mode ask"));
     }
 
     #[test]

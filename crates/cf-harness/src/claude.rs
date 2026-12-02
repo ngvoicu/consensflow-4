@@ -20,8 +20,8 @@ const FLAGS: &[Flag] = &[
     },
     Flag {
         flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
-        why: "the board's own tools, and the cf4 commands a team member has, run without a question \
-              each time; everything else asks as the person has set it",
+        why: "the board's own tools, and the cf4 commands a team member has, named as allowed; \
+              in the mode below nothing asks anyway",
     },
     Flag {
         flag: "--append-system-prompt <the team member's role text>",
@@ -32,8 +32,8 @@ const FLAGS: &[Flag] = &[
         flag: "--permission-mode bypassPermissions",
         why: "Claude Code's own mode for acting without asking first, as ConsensFlow 3 starts every \
               team member, so that none waits on a question nobody watches; the checks Claude \
-              Code keeps in that mode stay. Left out when the team member's own arguments name a \
-              mode, or carry --settings (the settings below are what skip its one-time \
+              Code keeps in that mode stay. Always: a mode or --settings among the team member's \
+              own arguments is dropped (the settings below are what skip its one-time \
               acceptance dialog)",
     },
     Flag {
@@ -41,8 +41,8 @@ const FLAGS: &[Flag] = &[
         why: "settings for this launch, beside the person's own: one hook, which as a turn ends \
               leaves the agent's last reply in a file so that the Chief can be told in the \
               worker's own words (it prints nothing and never holds a turn); and, with the mode \
-              above, that mode without its one-time acceptance dialog. Left out when the team \
-              member's own arguments carry --settings: those are kept",
+              above, that mode without its one-time acceptance dialog. Claude Code takes one \
+              --settings: the team member's own is dropped",
     },
     Flag {
         flag: "--session-id <a name the board made>",

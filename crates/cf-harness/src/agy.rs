@@ -27,16 +27,15 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--dangerously-skip-permissions",
         why: "agy's own mode that approves every tool request, as ConsensFlow 3 starts every team \
-              member, so that none waits on a question nobody watches. Left out when the team \
-              member's own arguments name it or a --mode",
+              member, so that none waits on a question nobody watches. Always: a --mode among the \
+              team member's own arguments is dropped",
     },
     Flag {
         flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\"]}",
         why: "trusts the project's folder for this launch, named as agy resolves it: agy asks \
               about a folder not in its trustedWorkspaces whatever its permission flag says. \
               Settings given here add to the person's own for the launch, and nothing is saved. \
-              Left out when the team member's own arguments carry --settings: agy takes one, \
-              and theirs is kept",
+              agy takes one --settings: the team member's own is dropped",
     },
     Flag {
         flag: "CF4_SESSION_FROM=ANTIGRAVITY_CONVERSATION_ID",

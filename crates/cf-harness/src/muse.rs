@@ -23,11 +23,9 @@ const FLAGS: &[Flag] = &[
         flag: "--yolo",
         why: "Muse Code's own \"disable approval and sandbox, trust this workspace\", for this run, \
               as ConsensFlow 3 starts every team member, so that none waits on a question nobody \
-              watches; nothing is saved (a throwaway home, 2026-12-02). When the team member's own \
-              arguments say how it asks (--yolo, --approval-mode, --disable-approval, \
-              --permission-profile), theirs stand, and --trust-workspace is added in its place \
-              unless theirs trust the folder already: the folder trusted for this run, and Muse \
-              Code's own record of trusted folders left as it was",
+              watches; nothing is saved (a throwaway home, 2026-12-02). Always: the team member's \
+              own word on how it asks or on the folder's trust (--yolo, --approval-mode, \
+              --disable-approval, --permission-profile, --trust-workspace) is dropped",
     },
     Flag {
         flag: "--model <model>",

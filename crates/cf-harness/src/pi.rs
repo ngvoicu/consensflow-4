@@ -27,8 +27,8 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "--approve",
         why: "Pi's own \"trust project-local files for this run\": the project's files are \
-              trusted for this launch, and nothing is saved. Left out when the team member's own \
-              arguments say either way (--approve, -a, --no-approve, -na)",
+              trusted for this launch, and nothing is saved. Always: the team member's own word on \
+              it (--approve, -a, --no-approve, -na) is dropped",
     },
     Flag {
         flag: "--session-id <a name the board made>",

@@ -22,8 +22,9 @@ const FLAGS: &[Flag] = &[
         flag: "--dangerously-bypass-approvals-and-sandbox",
         why: "Codex's own mode for acting without asking first and outside its sandbox, as \
               ConsensFlow 3 starts every team member, fresh and taken up, so that none waits on a \
-              question nobody watches. Left out when the team member's own arguments say how \
-              Codex asks or sandboxes (-a, --ask-for-approval, -s, --sandbox, --full-auto)",
+              question nobody watches. Always: the team member's own word on how Codex asks or \
+              sandboxes (-a, --ask-for-approval, -s, --sandbox, --full-auto, and the settings \
+              approval_policy and sandbox_mode) is dropped",
     },
     Flag {
         flag: "resume <the session's name>",
@@ -39,8 +40,8 @@ const FLAGS: &[Flag] = &[
     Flag {
         flag: "-c projects={\"<the project's folder>\"={trust_level=\"trusted\"}}",
         why: "trusts the project's folder for this launch, named as Codex resolves it, so Codex \
-              does not stop to ask; nothing is saved in the person's config. Before the person's \
-              own arguments: a setting of theirs for it is read later, and wins",
+              does not stop to ask; nothing is saved in the person's config. A projects setting \
+              among the team member's own arguments is dropped",
     },
     Flag {
         flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
@@ -357,7 +358,7 @@ impl Harness for Codex {
             effort_setting: Some("model_reasoning_effort"),
             fixed: &["-a", "--ask-for-approval", "-s", "--sandbox"],
             fixed_flags: &["--full-auto", "--dangerously-bypass-approvals-and-sandbox"],
-            fixed_settings: &["approval_policy", "sandbox_mode"],
+            fixed_settings: &["approval_policy", "sandbox_mode", "projects"],
             ..Default::default()
         }
     }
@@ -565,7 +566,7 @@ mod tests {
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
         // A member's own word on approvals or the sandbox is dropped before the launch: it
         // never asks, and runs outside Codex's sandbox.
-        for own in [&["-a", "never"][..], &["--ask-for-approval=on-request"], &["-s", "workspace-write"], &["--sandbox", "read-only"], &["--full-auto"], &[bypass], &["-c", "approval_policy=\"on-request\""], &["-c", "sandbox_mode=\"read-only\""]] {
+        for own in [&["-a", "never"][..], &["--ask-for-approval=on-request"], &["-s", "workspace-write"], &["--sandbox", "read-only"], &["--full-auto"], &[bypass], &["-c", "approval_policy=\"on-request\""], &["-c", "sandbox_mode=\"read-only\""], &["-c", "projects.\"/p\".trust_level=\"untrusted\""]] {
             let mut own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
             own.push("--verbose".to_owned());
             assert_eq!(Codex.own_pick(&own).rest, ["--verbose"], "{own:?}");

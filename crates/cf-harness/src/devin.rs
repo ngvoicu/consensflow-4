@@ -130,13 +130,13 @@ const FLAGS: &[Flag] = &[
         flag: "--permission-mode dangerous",
         why: "Devin's own mode that approves every tool, as ConsensFlow 3 starts every team \
               member, so that none waits on a question nobody watches (in its default mode Devin \
-              asks before each of the board's own commands). Left out when the team member's own \
-              arguments name a mode",
+              asks before each of the board's own commands). Always: a mode among the team \
+              member's own arguments is dropped",
     },
     Flag {
         flag: "--respect-workspace-trust false",
         why: "Devin does not stop to ask whether to trust the project's folder, for this launch; \
-              nothing is saved. Left out when the team member's own arguments say either way",
+              nothing is saved. Always: the team member's own word on it is dropped",
     },
     Flag {
         flag: "--model <model>",
