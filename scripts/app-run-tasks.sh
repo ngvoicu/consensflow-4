@@ -4,22 +4,32 @@
 #   T2  two tasks given to the member at once from New task, one by role and tier, one by name:
 #       each starts in a terminal of its own, opened from its card;
 #   T3  each picks a number in its own conversation, then asks you a question and waits;
-#   T4  the app quits and the host stops while both wait; opened again and resumed, each
-#       terminal comes back, each task still waiting;
-#   T5  only the first question answered in the inbox;
+#   T4  the app quits and the host stops while both wait; opened again, the project is paused,
+#       no terminal running;
+#   T5  only the first question answered in the inbox, while paused: the answer waits across the
+#       restart for a terminal not yet back; then resumed, each terminal comes back;
 #   T6  the first task finished with its answer and its own number (said only in its own
 #       conversation before the restart: so it came back on its own conversation), and accepted
 #       from its card while the second still waits for its answer: only the first's terminal ends;
 #   T7  the second answered then: it finishes, with its own number, in its own terminal (the same
-#       pane), and is accepted.
+#       pane), and is accepted;
+#   T8  nothing brought twice: each task's brief, question, answer and result on the board once
+#       (a brief or an answer brought again would have its agent ask, or finish, again).
+# With BROWSER=1, the first task also opens a page this run serves on this Mac with the browser
+# tool of the person's own plugin (Playwright's, through its MCP server), and finishes with the
+# word the page shows once its script has run. The page's server writes down who asked for it:
+# the word in the result, and a browser's visit there, show the browser tool was used.
 # The functions it uses (door, cf, q, holds, wait_for, quit_window, host_down, window_up, log,
 # pass, fail, finish) are app-run.sh's, the same on this Mac and on Windows.
 
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
 M1=w1
 WORDS="colour animal"
+# Each task picks from a range of its own, so that the two numbers differ and each tells its
+# own conversation from the other's: left to themselves, two conversations of one model often
+# pick the same number.
 brief_of() {
-  printf 'Pick a whole number from 100 to 999 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which %s?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.' "$1"
+  printf 'Pick a whole number from %s now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which %s?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.' "$2" "$1"
 }
 give() {
   door "window.__t.btn('New task'); return 1" > /dev/null || fail "no New task"
@@ -28,11 +38,50 @@ give() {
     || fail "the task $1 could not be given"
   sleep 1
 }
+# The page for BROWSER=1: its word is put on the page by its script, and each visit is written
+# down with whoever asked.
+serve_page() {
+  PAGE_WORD=$(python3 -c 'import random; print(random.choice(["lantern", "harbour", "meadow", "copper", "falcon", "thistle"]))')
+  cat > "$OUT/page-server.py" <<'PY'
+import http.server, json, sys
+word, visits, port_file = sys.argv[1], sys.argv[2], sys.argv[3]
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(visits, "a") as f:
+            f.write(self.path + "\t" + self.headers.get("User-Agent", "") + "\n")
+        body = ("<!doctype html><title>The word</title><p id=w>(the word comes with the page's script)</p>"
+                "<script>document.getElementById('w').textContent = " + json.dumps(word[::-1])
+                + ".split('').reverse().join('');</script>").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+with open(port_file, "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+  : > "$OUT/page-visits.txt"
+  python3 -I "$OUT/page-server.py" "$PAGE_WORD" "$OUT/page-visits.txt" "$OUT/page-port.txt" > /dev/null 2>&1 &
+  PAGE_PID=$!
+  n=0
+  until [ -s "$OUT/page-port.txt" ]; do n=$((n + 1)); [ "$n" -le 50 ] || fail "the page's server did not start"; sleep 0.1; done
+  PAGE_URL="http://127.0.0.1:$(cat "$OUT/page-port.txt")/"
+  log "the page for the browser: $PAGE_URL, its word $PAGE_WORD"
+}
+browser_brief() {
+  printf ' Before you finish, open %s in a browser with your Playwright browser tool (its MCP server; install nothing, and use no other tool or site for it), and read the word the page shows. Then finish with: cf4 task finish "<my answer> <the number you picked> <the word>".' "$PAGE_URL"
+}
 terminals() { q "print(' '.join(t['task'] + ':' + ('running' if t['running'] else 'not') for t in (M('$M1')['terminals'] or [])))"; }
 
 # T2. Two tasks at once.
-give "Which colour" "$(brief_of colour)" "route:$ROLE:standard"
-give "Which animal" "$(brief_of animal)" "$M1"
+BRIEF1=$(brief_of colour "100 to 499")
+if [ "${BROWSER:-}" = 1 ]; then serve_page; BRIEF1="$BRIEF1$(browser_brief)"; fi
+give "Which colour" "$BRIEF1" "route:$ROLE:standard"
+give "Which animal" "$(brief_of animal "500 to 999")" "$M1"
 wait_for 30 "both tasks to be $M1's" "len([t for t in b['tasks'] if t['assignee']=='$M1' and t['state'] not in ('lined', 'backlog')])==2"
 T1=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which colour'][0])")
 T2=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which animal'][0])")
@@ -59,28 +108,29 @@ Q2=$(grep "^m-[0-9]* · question from $M1 to you · $T2" "$OUT/messages-before-r
 [ -n "$Q1" ] && [ -n "$Q2" ] || fail "not one question for each task: $(grep question "$OUT/messages-before-restart.txt")"
 pass "T3 both mid-work: $T1 asked ($Q1), $T2 asked ($Q2); each waits for you"
 
-# T4. The app quits and the host stops with both mid-work; opened again and resumed.
+# T4. The app quits and the host stops with both mid-work; opened again, the project paused.
 quit_window
 host_down
 window_up
 cf messages --all > "$OUT/messages-after-restart.txt"
 cmp -s "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" || fail "the messages changed across the restart"
-if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
-  door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-fi
-wait_for 180 "each task's terminal to come back" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
-holds "all([t for t in b['tasks'] if t['id']==i][0]['state']=='waiting' for i in ['$T1', '$T2']) and b['unreadForYou']==2" \
-  || fail "the two tasks are not both still waiting after the restart"
-log "terminals after the restart: $(terminals)"
-pass "T4 restarted mid-work ($HOST_ENDED): both terminals back ($(terminals)); both tasks still wait; the messages the same byte for byte"
+[ "$(door "return document.querySelectorAll('.paused').length")" != 0 ] \
+  || fail "the project was not paused after the restart: an answer could not be written before its terminals are back"
+holds "not any(t['running'] for t in (M('$M1')['terminals'] or []))" || fail "a terminal of $M1's runs while the project is paused"
+pass "T4 restarted mid-work ($HOST_ENDED): the project paused, no terminal running; the messages the same byte for byte"
 
-# T5. Only the first question answered; the second left waiting.
+# T5. The first question answered while the project is paused: the answer waits across the
+# restart, unread, for a terminal that is not running yet. Then resumed.
 door "const t = window.__t; try { t.btn('Read them'); } catch (e) { t.btn('Read it'); } return 1" > /dev/null || fail "no Read them, nor Read it"
 sleep 1.5
 door "window.__t.set('input[aria-label=\"Your answer to $Q1\"]', 'green'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q1 could not be answered"
 sleep 1
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-pass "T5 $Q1 answered green in the inbox; $Q2 left waiting"
+cf messages --all | grep -q "^m-[0-9]* · answer from you to $M1 · $T1" || fail "the answer to $Q1 is not on the board"
+door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
+wait_for 180 "each task's terminal to come back" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
+log "terminals after the restart: $(terminals)"
+pass "T5 $Q1 answered green while the project was paused, before its terminal was back; resumed: both terminals back ($(terminals)); $Q2 left waiting"
 
 # T6. The first finished with its answer and its own number, and accepted while the second still
 # waits for its answer: only the first's terminal ends.
@@ -91,6 +141,9 @@ check_result() {
   NUM=$(printf '%s' "$RESULT" | grep -o '\b[1-9][0-9][0-9]\b' | head -1)
   printf '%s' "$RESULT" | grep -qi "$WORD" || fail "$T's result does not say $WORD: $RESULT"
   [ -n "$NUM" ] || fail "$T's result names no number: $RESULT"
+  OTHER=$([ "$T" = "$T1" ] && echo "$T2" || echo "$T1")
+  ! number_in "$OUT/screen-$OTHER-before.txt" | grep -qx "$NUM" \
+    || fail "$T's number $NUM is on $OTHER's screen from before the restart too: the two conversations cannot be told apart"
   number_in "$OUT/screen-$T-before.txt" | grep -qx "$NUM" || fail "$T's number $NUM is not on its own screen from before the restart (screen-$T-before.txt): it did not come back on its own conversation"
   log "$T: result \"$RESULT\"; its number $NUM was on its own screen before the restart"
 }
@@ -105,6 +158,11 @@ accept() {
 pane_of() { q "print(''.join(t['paneId'] for t in (M('$M1')['terminals'] or []) if t['task']=='$1' and t['running']))"; }
 wait_for "$LIMIT" "$T1 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T1'][0]['state']=='done'"
 check_result "$T1" green
+if [ "${BROWSER:-}" = 1 ]; then
+  printf '%s' "$RESULT" | grep -qi "$PAGE_WORD" || fail "$T1's result does not carry the page's word $PAGE_WORD: $RESULT"
+  grep -qi "chrome" "$OUT/page-visits.txt" || fail "no browser asked for the page (page-visits.txt: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';'))"
+  log "$T1 read $PAGE_WORD from the page; the page's visits: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';')"
+fi
 PANE2=$(pane_of "$T2")
 [ -n "$PANE2" ] || fail "$T2 has no running terminal before $T1 is accepted"
 holds "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='waiting'" || fail "$T2 does not wait for its answer as $T1 is accepted"
@@ -131,4 +189,14 @@ accept "$T2"
 wait_for 30 "$M1's terminals to end" "not any(t['running'] for t in (M('$M1')['terminals'] or []))"
 pass "T7 $Q2 answered fox after $T1 was accepted; $T2 finished with fox and its own number in its own terminal ($PANE2), accepted from its card; no terminal of $M1's left"
 cf messages --all > "$OUT/messages.txt"
+# Nothing brought twice: each task's brief, its question, its answer and its result once. A
+# brief or an answer brought again after the restart would have its agent ask again, or
+# finish again.
+for T in "$T1" "$T2"; do
+  for kind in "task from you to $M1" "question from $M1 to you" "answer from you to $M1" "result from $M1 to you"; do
+    [ "$(grep -c "^m-[0-9]* · $kind · $T\$" "$OUT/messages.txt")" = 1 ] || fail "$T has not one $kind: $(grep " · $T\$" "$OUT/messages.txt" | tr '\n' ';')"
+  done
+done
+[ "$(grep -c "^m-[0-9]* · " "$OUT/messages.txt")" = 8 ] || fail "more on the board than the two tasks' eight messages (messages.txt)"
+pass "T8 nothing brought twice: each task's brief, question, answer and result once, eight messages in all"
 finish 0

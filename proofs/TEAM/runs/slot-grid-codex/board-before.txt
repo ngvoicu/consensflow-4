@@ -1,0 +1,8 @@
+project (/private/tmp/cf4-app-run.nZ6x85/project)
+Team
+  lead1  lead  codex (gpt-6.2-sol · low)  working  2 unread  held: it is working
+  w1  standard worker  codex (gpt-6.2-sol · low)  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  finished  w1  Restore exact hello.txt contents
