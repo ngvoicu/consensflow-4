@@ -24,6 +24,9 @@
 #   EFFORT=<effort> the effort for both, one the model lists; else the model's own default
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
+#   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
+#                   on it, and check that a reopen keeps it (the harness may save it in its own
+#                   settings: their times are noted)
 #   PROJECT_DIR=<d> the project's folder: one you made for this, empty, and trusted once in the
 #                   harness (Claude Code: ~/cf4-claude-check); emptied again at the end
 #
@@ -468,6 +471,32 @@ if [ "$PROMPTS" -gt 0 ]; then
 else
   pass "11 no team member waited on its harness's question: each was started without asking"
 fi
+# The person's own /model in the Lead's terminal, kept across a reopen.
+if [ -n "${OWN_MODEL:-}" ]; then
+  wait_for 120 "lead1 to be at rest before /model" "ready('lead1')"
+  door "return window.__t.type('lead1', '/model $OWN_MODEL')" > /dev/null || fail "/model could not be typed"
+  sleep 1
+  door "return window.__t.type('lead1', '\r')" > /dev/null
+  sleep 5
+  answer_prompts
+  door "return window.__t.type('lead1', 'Reply with only the word OK.')" > /dev/null
+  sleep 1
+  door "return window.__t.type('lead1', '\r')" > /dev/null
+  wait_for 60 "lead1 to take the turn" "(M('lead1')['status'] or {}).get('state') in ('working', 'done')"
+  wait_for 180 "lead1's turn on its own model to end" "ready('lead1')"
+  cf screen lead1 > "$OUT/lead1-screen-own-model.txt" 2>&1 || true
+  BEFORE_OWN=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+  cf team stop lead1 > /dev/null
+  cf team start lead1 > /dev/null
+  wait_for 120 "lead1 to be started again" "M('lead1')['running'] and ready('lead1')"
+  AFTER_OWN=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+  NOTE_OWN=$(q "print(M('lead1')['note'] or '')")
+  log "own /model: before the reopen $BEFORE_OWN; after it $AFTER_OWN; note: $NOTE_OWN"
+  case "$AFTER_OWN" in "$OWN_MODEL"*) ;; *) fail "the reopen did not keep the /model typed in lead1's terminal: $AFTER_OWN (was $BEFORE_OWN; note: $NOTE_OWN)" ;; esac
+  case "$NOTE_OWN" in *"picked in its terminal"*) ;; *) fail "lead1's line does not say its model was picked in its terminal: $NOTE_OWN" ;; esac
+  pass "own /model: /model $OWN_MODEL typed in lead1's terminal, one turn on it; stopped and started, lead1 runs on $AFTER_OWN: $NOTE_OWN"
+fi
+
 # 12. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
 # from the Lead's card, to its own model at another effort: a new conversation, handed over.
 door "window.__t.btn('Project settings'); return 1" > /dev/null || fail "no Project settings"
