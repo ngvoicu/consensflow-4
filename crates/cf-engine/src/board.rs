@@ -135,6 +135,18 @@ fn member_name_is_plain(name: &str) -> bool {
         && name != BOARD
 }
 
+/// What a team member runs on: its harness, the model its launch passes, the effort and the
+/// model's listed name where they were picked from the harness's list, and the person's own
+/// arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct Runs<'a> {
+    pub harness: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub model_name: Option<&'a str>,
+    pub args: &'a [String],
+}
+
 impl Board {
     pub fn new(ledger: Ledger, clock: Arc<dyn Clock>) -> Self {
         Self { ledger, clock, stop: None }
@@ -371,17 +383,14 @@ impl Board {
             let project = self.project_add(caller, dir, name)?;
             let mut added = Vec::with_capacity(members.len());
             for (member, pass) in members.iter().zip(passes) {
-                let mut new = self.member_add_tiered(
-                    caller,
-                    &project,
-                    &member.name,
-                    member.role,
-                    member.tier,
-                    &member.harness,
-                    member.model.as_deref(),
-                    &member.args,
-                    pass,
-                )?;
+                let runs = Runs {
+                    harness: &member.harness,
+                    model: member.model.as_deref(),
+                    effort: member.effort.as_deref(),
+                    model_name: None,
+                    args: &member.args,
+                };
+                let mut new = self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;
                 if member.own_hands && member.role.coordinates() {
                     self.ledger.member_set_own_hands(new.id, true)?;
                     new.own_hands = true;
@@ -455,12 +464,25 @@ impl Board {
         model: Option<&str>,
         args: &[String],
     ) -> Result<Member, BoardError> {
+        let runs = Runs { harness, model, effort: None, model_name: None, args };
+        self.member_change_runs(caller, project, name, &runs)
+    }
+
+    /// As [`Board::member_change`], with the model's effort and listed name.
+    pub fn member_change_runs(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        runs: &Runs<'_>,
+    ) -> Result<Member, BoardError> {
         Self::person_only(caller, "change a team member")?;
         let member = self
             .ledger
             .member_by_name(project.id, name)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
-        self.ledger.member_change(member.id, harness, model, args)?;
+        self.ledger
+            .member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
         // Changed, it starts afresh: a conversation of what it ran before is not taken up
         // on what it runs next.
         self.ledger.conversations_forget_for_member(member.id)?;
@@ -556,6 +578,23 @@ impl Board {
         args: &[String],
         pass: &str,
     ) -> Result<Member, BoardError> {
+        let runs = Runs { harness, model, effort: None, model_name: None, args };
+        self.member_add_runs(caller, project, name, role, tier, &runs, pass)
+    }
+
+    /// As [`Board::member_add_tiered`], with the model's effort and listed name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn member_add_runs(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        role: MemberRole,
+        tier: Option<Tier>,
+        runs: &Runs<'_>,
+        pass: &str,
+    ) -> Result<Member, BoardError> {
+        let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
         if role.coordinates() && tier.is_some() {
             return refused(format!("a {} has no work tier: a tier is a worker's, a reviewer's, an advisor's or a tester's", role.word()));
@@ -588,6 +627,8 @@ impl Board {
             role,
             harness,
             model,
+            effort,
+            model_name,
             args,
             pass,
             tier,

@@ -1537,6 +1537,18 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
 }
 
 #[test]
+fn a_members_model_and_effort_are_kept_and_shown_and_changed() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.cf4(&["team", "add", "w1", "--harness", "scripted", "--model", "m-1", "--effort", "low"]);
+    let w1 = || scene.board().members.into_iter().find(|member| member.name == "w1").unwrap();
+    assert_eq!((w1().model.as_deref(), w1().effort.as_deref()), (Some("m-1"), Some("low")));
+    scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-2", "--effort", "high"]);
+    assert_eq!((w1().model.as_deref(), w1().effort.as_deref()), (Some("m-2"), Some("high")));
+    scene.cf4(&["team", "change", "w1", "--harness", "scripted"]);
+    assert_eq!((w1().model, w1().effort), (None, None));
+}
+
+#[test]
 fn what_the_terminal_reports_by_itself_is_not_the_persons_typing() {
     // A harness asks its terminal to say when the window gets and loses focus and where
     // the pointer is. The window passes those on. They are not keys of the person's: a

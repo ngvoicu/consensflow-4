@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 24;
+const SCHEMA_VERSION: i64 = 25;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -25,6 +25,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/22.sql"),
     include_str!("../upgrades/23.sql"),
     include_str!("../upgrades/24.sql"),
+    include_str!("../upgrades/25.sql"),
 ];
 
 const SCHEMA: &str = "
@@ -43,7 +44,10 @@ CREATE TABLE projects (
 -- A team member: its role, the harness it runs on, and the pass its terminal is handed.
 -- One the person stopped stays stopped when the host is started again. own_hands: a Chief's
 -- or a lead's 'do with your own hands', set by the person. tier: the work tier of a member that
--- takes tasks (critical, complex, standard, light); none for a Chief or a lead.
+-- takes tasks (critical, complex, standard, light); none for a Chief or a lead. model: what its
+-- launch passes (Devin's id with the effort in it, Pi's provider/id); effort: the effort picked
+-- from the model's list; model_name: the model as its harness's list names it. None of the
+-- three: the harness's own.
 CREATE TABLE members (
     id            INTEGER PRIMARY KEY,
     project_id    INTEGER NOT NULL REFERENCES projects(id),
@@ -57,6 +61,8 @@ CREATE TABLE members (
     stopped       INTEGER NOT NULL DEFAULT 0,
     own_hands     INTEGER NOT NULL DEFAULT 0,
     tier          TEXT,
+    effort        TEXT,
+    model_name    TEXT,
     UNIQUE (project_id, name)
 );
 -- A task. told: whoever decides on it was told, in this round, that its worker is not
@@ -247,6 +253,11 @@ pub struct Member {
     pub own_hands: bool,
     /// The work tier of a member that takes tasks; none for a Chief or a lead.
     pub tier: Option<Tier>,
+    /// The effort it runs at, picked from its model's list; the harness's own when none.
+    pub effort: Option<String>,
+    /// Its model as its harness's list names it, where that is not what its launch passes
+    /// (Devin's, whose launch id holds the effort).
+    pub model_name: Option<String>,
 }
 
 /// A member as it is first written down.
@@ -257,6 +268,8 @@ pub struct NewMember<'a> {
     pub role: MemberRole,
     pub harness: &'a str,
     pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub model_name: Option<&'a str>,
     pub args: &'a [String],
     pub pass: &'a str,
     pub tier: Option<Tier>,
@@ -472,7 +485,8 @@ fn list_text(items: &[String]) -> String {
 }
 
 const PROJECT_COLS: &str = "id, slug, name, dir, description, approvals";
-const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier";
+const MEMBER_COLS: &str =
+    "id, project_id, name, role, harness, model, args, pass, stopped, own_hands, tier, effort, model_name";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked";
@@ -501,6 +515,7 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
     let stopped: i64 = row.get(8)?;
     let own_hands: i64 = row.get(9)?;
     let tier: Option<String> = row.get(10)?;
+    let (effort, model_name) = (row.get(11)?, row.get(12)?);
     Ok((|| {
         Ok(Member {
             id,
@@ -514,6 +529,8 @@ fn member_row(row: &Row<'_>) -> Raw<Member> {
             stopped: stopped != 0,
             own_hands: own_hands != 0,
             tier: tier_from(tier)?,
+            effort,
+            model_name,
         })
     })())
 }
@@ -816,8 +833,8 @@ impl Ledger {
     pub fn member_add(&self, member: &NewMember<'_>, now_ms: u64) -> Result<Member, LedgerError> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO members (project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 member.project_id,
                 member.name,
@@ -827,7 +844,9 @@ impl Ledger {
                 list_text(member.args),
                 member.pass,
                 ms(now_ms),
-                member.tier.map(Tier::word)
+                member.tier.map(Tier::word),
+                member.effort,
+                member.model_name
             ],
         )?;
         Ok(Member {
@@ -842,21 +861,26 @@ impl Ledger {
             stopped: false,
             own_hands: false,
             tier: member.tier,
+            effort: member.effort.map(str::to_owned),
+            model_name: member.model_name.map(str::to_owned),
         })
     }
 
-    /// What a member runs on from its next start: its harness, its model and the person's own
-    /// arguments. Its name, its role and its pass stay.
+    /// What a member runs on from its next start: its harness, its model, its effort, the
+    /// model's listed name, and the person's own arguments. Its name, its role and its pass
+    /// stay.
     pub fn member_change(
         &self,
         id: i64,
         harness: &str,
         model: Option<&str>,
+        effort: Option<&str>,
+        model_name: Option<&str>,
         args: &[String],
     ) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "UPDATE members SET harness = ?2, model = ?3, args = ?4 WHERE id = ?1",
-            params![id, harness, model, list_text(args)],
+            "UPDATE members SET harness = ?2, model = ?3, args = ?4, effort = ?5, model_name = ?6 WHERE id = ?1",
+            params![id, harness, model, list_text(args), effort, model_name],
         )?;
         Ok(())
     }
@@ -1508,6 +1532,8 @@ mod tests {
             role,
             harness: "pi",
             model: None,
+            effort: None,
+            model_name: None,
             args: &[],
             pass,
             tier: None,
@@ -1634,6 +1660,38 @@ mod tests {
     }
 
     #[test]
+    fn a_members_effort_and_its_models_listed_name_are_kept_and_changed_with_its_model() {
+        let ledger = Ledger::in_memory().unwrap();
+        let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+        // Devin's launch id holds the effort; the name its list gives the model does not.
+        let added = ledger
+            .member_add(
+                &NewMember {
+                    model: Some("swe-2-low"),
+                    effort: Some("low"),
+                    model_name: Some("swe-2"),
+                    harness: "devin",
+                    ..member(project.id, "w1", MemberRole::Worker, "pass-w1")
+                },
+                1,
+            )
+            .unwrap();
+        assert_eq!((added.effort.as_deref(), added.model_name.as_deref()), (Some("low"), Some("swe-2")));
+        let read = ledger.member(added.id).unwrap().unwrap();
+        assert_eq!(read, added);
+        ledger.member_change(added.id, "codex", Some("gpt-5.6-luna"), Some("high"), Some("gpt-5.6-luna"), &[]).unwrap();
+        let changed = ledger.member(added.id).unwrap().unwrap();
+        assert_eq!(
+            (changed.harness.as_str(), changed.model.as_deref(), changed.effort.as_deref(), changed.model_name.as_deref()),
+            ("codex", Some("gpt-5.6-luna"), Some("high"), Some("gpt-5.6-luna"))
+        );
+        // A member of the harness's own model and effort keeps none.
+        ledger.member_change(added.id, "pi", None, None, None, &[]).unwrap();
+        let plain = ledger.member(added.id).unwrap().unwrap();
+        assert_eq!((plain.model, plain.effort, plain.model_name), (None, None, None));
+    }
+
+    #[test]
     fn the_store_itself_refuses_a_worker_a_second_open_task() {
         let ledger = Ledger::in_memory().unwrap();
         let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
@@ -1644,6 +1702,8 @@ mod tests {
                 role: MemberRole::Worker,
                 harness: "pi",
                 model: None,
+                effort: None,
+                model_name: None,
                 args: &[],
                 pass: "pass-w1",
                 tier: None,
@@ -1702,6 +1762,8 @@ mod tests {
                     role: MemberRole::Worker,
                     harness: "codex",
                     model: Some("small"),
+                    effort: None,
+                    model_name: None,
                     args: &["-a".to_owned(), "never".to_owned()],
                     pass: "s-1",
                     tier: None,
@@ -1710,7 +1772,7 @@ mod tests {
             )
             .unwrap();
         ledger
-            .member_change(member.id, "claude", None, &["--permission-mode".to_owned(), "x y".to_owned()])
+            .member_change(member.id, "claude", None, None, None, &["--permission-mode".to_owned(), "x y".to_owned()])
             .unwrap();
         assert_eq!(
             ledger.member(member.id).unwrap(),
