@@ -162,6 +162,7 @@ holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
 
 stop_all() {
   [ -z "${PAGE_PID:-}" ] || kill "$PAGE_PID" 2> /dev/null || true
+  [ -z "${WATCH_PID:-}" ] || kill "$WATCH_PID" 2> /dev/null || true
   quit_window
   stop_host > "$OUT/host-stop-at-end.txt" 2>&1 || true
 }

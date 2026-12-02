@@ -1,5 +1,5 @@
 ~/.claude/settings.json  2026-12-02 19:47:36
-~/.claude.json  2026-12-02 22:22:35
+~/.claude.json  2026-12-02 22:33:13
 ~/.codex/config.toml  2026-12-02 20:00:15
 ~/.pi/agent/settings.json  2026-12-02 19:08:54
 ~/.config/muse/settings.json  2026-11-27 20:41:37

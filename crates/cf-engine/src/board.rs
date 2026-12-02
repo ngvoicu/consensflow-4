@@ -3108,6 +3108,17 @@ mod tests {
             alone.contains("--role <worker>.") && alone.contains("Your team has no member that takes tasks yet"),
             "{alone}"
         );
+        // A Chief whose team has leads is told how a feature goes to one; with none, nothing of leads
+        // but their results, and no word left unfilled.
+        let with_leads = text::role_brief(MemberRole::Chief, false, &[MemberRole::Chief, MemberRole::Lead]);
+        assert!(
+            with_leads.contains("Your team has leads. A feature, a part of the project a lead can own")
+                && with_leads.contains("--to <the lead's name>"),
+            "{with_leads}"
+        );
+        let no_leads = text::role_brief(MemberRole::Chief, false, &held);
+        assert!(!no_leads.contains("Your team has leads") && !no_leads.contains("{leads}"), "{no_leads}");
+        assert!(!text::role_brief(MemberRole::Lead, false, &[MemberRole::Lead]).contains("Your team has leads"));
         // Each role that takes tasks has its own text, and none of them names git.
         for role in MemberRole::TAKING {
             let brief = text::role_brief(role, false, &[]);

@@ -35,12 +35,21 @@ pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> Str
         include_str!("../roles/one-folder.md"),
     );
     if role.coordinates() {
-        let text = text.replace("{roles}", &roles_asked(held)).replace("{role_uses}", &role_uses(held));
+        let text = text
+            .replace("{roles}", &roles_asked(held))
+            .replace("{role_uses}", &role_uses(held))
+            .replace("{leads}", if held.contains(&MemberRole::Lead) { LEADS } else { "" });
         format!("{text}- {}\n{folder}", own_hands_brief(role, own_hands))
     } else {
         format!("{text}{folder}")
     }
 }
+
+/// How a Chief whose team has leads gives one a feature.
+const LEADS: &str = "\n- Your team has leads. A feature, a part of the project a lead can own from its brief \
+                     to its finish, goes to a lead by name: cf4 task new \"<the feature>\" --brief \"<what is \
+                     asked, complete enough to be done alone>\" --to <the lead's name>. The lead gives its \
+                     tasks out to the team itself, and its one result comes to you when it finishes.";
 
 /// The roles a coordinator's team holds, in the team's order, as `--role` takes them.
 fn roles_asked(held: &[MemberRole]) -> String {

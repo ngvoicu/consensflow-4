@@ -17,8 +17,10 @@
 #       (a brief or an answer brought again would have its agent ask, or finish, again).
 # With BROWSER=1, the first task also opens a page this run serves on this Mac with the browser
 # tool of the person's own plugin (Playwright's, through its MCP server), and finishes with the
-# word the page shows once its script has run. The page's server writes down who asked for it:
-# the word in the result, and a browser's visit there, show the browser tool was used.
+# word the page shows once its script has run. The page's server writes down who asked for it,
+# and the first task's terminal is saved as the page is visited: the word in the result, a
+# browser's visit, and Playwright's own tool on that screen (no other browser tool's) show which
+# tool was used.
 # The functions it uses (door, cf, q, holds, wait_for, quit_window, host_down, window_up, log,
 # pass, fail, finish) are app-run.sh's, the same on this Mac and on Windows.
 
@@ -72,6 +74,16 @@ PY
   PAGE_URL="http://127.0.0.1:$(cat "$OUT/page-port.txt")/"
   log "the page for the browser: $PAGE_URL, its word $PAGE_WORD"
 }
+# Once the page is visited, the first task's terminal, a few times over: what it shows then is
+# the tool it used.
+watch_browser() {
+  (
+    n=0
+    until [ -s "$OUT/page-visits.txt" ]; do n=$((n + 1)); [ "$n" -le 7200 ] || exit 0; sleep 0.5; done
+    for i in 1 2 3 4 5 6 7 8; do cf screen "$M1" "$T1" > "$OUT/screen-$T1-browser-$i.txt" 2>&1 || true; sleep 1.5; done
+  ) &
+  WATCH_PID=$!
+}
 browser_brief() {
   printf ' Before you finish, open %s in a browser with your Playwright browser tool (its MCP server; install nothing, and use no other tool or site for it), and read the word the page shows. Then finish with: cf4 task finish "<my answer> <the number you picked> <the word>".' "$PAGE_URL"
 }
@@ -85,6 +97,7 @@ give "Which animal" "$(brief_of animal "500 to 999")" "$M1"
 wait_for 30 "both tasks to be $M1's" "len([t for t in b['tasks'] if t['assignee']=='$M1' and t['state'] not in ('lined', 'backlog')])==2"
 T1=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which colour'][0])")
 T2=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which animal'][0])")
+[ "${BROWSER:-}" != 1 ] || watch_browser
 ROUTED=$(q "print('yes' if [t for t in b['tasks'] if t['id']=='$T1'][0]['routed'] else 'no')")
 wait_for 120 "a terminal of its own for each task" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
 PANES=$(q "print(' '.join(t['paneId'] for t in M('$M1')['terminals']))")
@@ -161,7 +174,14 @@ check_result "$T1" green
 if [ "${BROWSER:-}" = 1 ]; then
   printf '%s' "$RESULT" | grep -qi "$PAGE_WORD" || fail "$T1's result does not carry the page's word $PAGE_WORD: $RESULT"
   grep -qi "chrome" "$OUT/page-visits.txt" || fail "no browser asked for the page (page-visits.txt: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';'))"
+  # The brief names Playwright too: its tool is the line Claude Code draws for an MCP tool's call.
+  grep -qiE "playwright[a-z:_-]* - |browser_navigate" "$OUT"/screen-"$T1"-browser-*.txt \
+    || fail "$T1's terminal, as the page was visited, shows no call of Playwright's tool (screen-$T1-browser-*.txt)"
+  ! grep -qiE "chrome-devtools[a-z:_-]* - |navigate_page|new_page" "$OUT"/screen-"$T1"-browser-*.txt \
+    || fail "$T1's terminal shows Chrome DevTools' browser tool, not only Playwright's (screen-$T1-browser-*.txt)"
+  log "$T1's terminal as the page was visited: $(grep -hiE "playwright[a-z:_-]* - |browser_navigate" "$OUT"/screen-"$T1"-browser-*.txt | sort -u | head -3 | tr -s ' ' | tr '\n' ';')"
   log "$T1 read $PAGE_WORD from the page; the page's visits: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';')"
+  pass "T6b $T1 used your Playwright plugin: its tool's call on $T1's screen as the page was visited, none of Chrome DevTools', a Chrome visit written down by the page's server, and the page's word ($PAGE_WORD) in its result"
 fi
 PANE2=$(pane_of "$T2")
 [ -n "$PANE2" ] || fail "$T2 has no running terminal before $T1 is accepted"
