@@ -292,7 +292,16 @@ host_down() {
 }
 # Approves, in Review, the first message waiting for approval, and logs which.
 approve_one() {
-  door "window.__t.btn('Review'); return 1" > /dev/null || fail "no Review in For you"
+  # The window shows it a moment after the board has it: looked for up to 10 s.
+  n=0
+  until door "window.__t.btn('Review'); return 1" > /dev/null 2>&1; do
+    n=$((n + 1))
+    if [ "$n" -ge 10 ]; then
+      door "return { foryou: window.__t.text('.foryou .strip-title'), dialogs: window.__t.text('dialog[open] h2') }" > "$OUT/no-review.txt" 2>&1 || true
+      fail "no Review in For you (no-review.txt)"
+    fi
+    sleep 1
+  done
   sleep 1.5
   said=$(door "const t = window.__t.text('dialog .strip-title'); window.__t.btn('Approve', 'dialog'); return t") || fail "Approve was not pressed: $said"
   log "approved in the window: $said"
