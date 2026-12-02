@@ -345,6 +345,17 @@ impl Harness for Codex {
             .any(|arg| arg == "resume" || arg == "fork")
     }
 
+    /// `-m`/`--model`, and the settings `model` and `model_reasoning_effort` given with
+    /// `-c`/`--config` (`codex --help`). A profile's model (`-p`) is not known here.
+    fn pick_flags(&self) -> crate::pick::PickFlags {
+        crate::pick::PickFlags {
+            model: &["-m", "--model"],
+            setting: &["-c", "--config"],
+            model_setting: Some("model"),
+            effort_setting: Some("model_reasoning_effort"),
+            ..Default::default()
+        }
+    }
     /// `codex app-server`'s `model/list`, then Codex's own record of when it last fetched the
     /// account's list (`models_cache.json` in its folder), which says whether the list is the
     /// account's as of now. Where Codex's folder is not known, nothing says so: the list is

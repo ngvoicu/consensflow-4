@@ -5,7 +5,8 @@
 # A Chief, a lead and two workers, on your own login, on small models.
 #
 #   scripts/demo-lead.sh pi                   pi | codex | claude | devin | muse | agy
-#   MODEL=<model> scripts/demo-lead.sh pi
+#   MODEL=<model> EFFORT=<effort> scripts/demo-lead.sh pi   from `cf4 models pi`; EFFORT= for
+#                                             the harness's own
 #   WINDOW=0 scripts/demo-lead.sh pi          no window: the lead is briefed for you, and the
 #                                             board is printed at the end
 #   LIMIT=<seconds> scripts/demo-lead.sh pi   how long each half may take (900 by default)
@@ -40,19 +41,20 @@
 # git worktree of this repository, which you have trusted, on a branch of its own, removed at
 # the end. Everything happens in a scratch folder this script makes and names at the end.
 # None of your harness settings are read or changed. Each harness's adapter trusts the scratch
-# folder for the launch and starts it without asking before it acts, as for every team member;
-# only Pi's and Codex's effort is given here.
+# folder for the launch and starts it without asking before it acts, as for every team member.
+# Each member's model and effort are named as the person picks them (cf4 team add --model
+# --effort), from the harness's own list, which the host checks them against; no arguments.
 set -eu
 
 HARNESS="${1:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 case "$HARNESS" in
-    pi)     MODEL="${MODEL:-openai/gpt-5.6-luna}"; set -- --thinking low ;;
-    codex)  MODEL="${MODEL:-gpt-5.6-luna}"; set -- -c 'model_reasoning_effort="low"' ;;
-    claude) MODEL="${MODEL:-haiku}"; set -- ;;
-    devin)  MODEL="${MODEL:-swe-2-1-low}"; set -- ;;
-    muse)   MODEL="${MODEL:-}"; set -- ;;
-    agy)    MODEL="${MODEL:-gemini-4-hydrogen-low}"; set -- ;;
+    pi)     MODEL="${MODEL:-openai/gpt-5.6-luna}"; EFFORT="${EFFORT-low}" ;;
+    codex)  MODEL="${MODEL:-gpt-5.6-luna}"; EFFORT="${EFFORT-low}" ;;
+    claude) MODEL="${MODEL:-claude-haiku-5-5}"; EFFORT="${EFFORT-low}" ;;
+    devin)  MODEL="${MODEL:-swe-2-1}"; EFFORT="${EFFORT-low}" ;;
+    muse)   MODEL="${MODEL:-}"; EFFORT="${EFFORT-}" ;;
+    agy)    MODEL="${MODEL:-gemini-4-hydrogen-low}"; EFFORT="${EFFORT-}" ;;
     *)      echo "usage: [WINDOW=0] $0 pi|codex|claude|devin|muse|agy" >&2; exit 2 ;;
 esac
 
@@ -105,11 +107,11 @@ while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add >/dev/null
 # A team member, with the harness's own arguments: this script's own "$@".
-add_member() { name="$1"; role="$2"; shift 2; "$CF4" team add "$name" --role "$role" --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null; }
-add_member chief chief "$@"
-add_member lead1 lead "$@"
-add_member w1 worker "$@"
-add_member w2 worker "$@"
+add_member() { "$CF4" team add "$1" --role "$2" --harness "$HARNESS" ${MODEL:+--model "$MODEL"} ${EFFORT:+--effort "$EFFORT"} >/dev/null; }
+add_member chief chief
+add_member lead1 lead
+add_member w1 worker
+add_member w2 worker
 # Away until the lead has finished A and started B.
 "$CF4" team stop chief >/dev/null
 # The lead's terminal is started now, for you to brief it there.

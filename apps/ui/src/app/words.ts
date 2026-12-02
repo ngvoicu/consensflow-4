@@ -126,11 +126,13 @@ export function harnessName(harness: string): string {
 }
 
 /**
- * What a member runs on, as one line: its harness and its model. For a member changed while its
- * terminal runs, that is what its next terminal is started on, and the line says so.
+ * What a member runs on, as one line: its harness, its model as its list names it, and its
+ * effort (as the host reads them, from the member's own arguments where those name them). For a
+ * member changed while its terminal runs, that is what its next terminal is started on, and the
+ * line says so.
  */
 export function memberLine(member: MemberView): string {
-  const runsOn = [harnessName(member.harness), member.model].filter(Boolean).join(" · ");
+  const runsOn = [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
   return member.startedOn === null ? runsOn : `${runsOn}, from its next start`;
 }
 

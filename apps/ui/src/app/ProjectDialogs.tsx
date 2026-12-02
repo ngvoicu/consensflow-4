@@ -7,7 +7,7 @@ import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Dialog } from "./parts";
-import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, readWords, useModels } from "./models";
+import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, pickWaits, readWords, revalidated, useModels } from "./models";
 import { DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, roleWords, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
 import type { Tier } from "../bindings/Tier";
 import { harnessName } from "./words";
@@ -172,9 +172,10 @@ type Models = ReturnType<typeof useModels>;
 
 /**
  * What a member runs on: its harness, then a model from the list that harness itself gives
- * (read as the dialog opens; Refresh reads it again), then an effort the model lists. No
- * arguments are typed: trust and "don't ask" are each harness's adapter's. Arguments a member
- * was given before are shown as they are, and can be cleared.
+ * (read as the dialog opens; Refresh reads it again, and the pick is checked against the new
+ * list), then an effort the model lists. No arguments are typed: trust and "don't ask" are
+ * each harness's adapter's. Arguments a member was given before are shown as they are, but
+ * for its model and effort, which the host reads out of them, and can be cleared.
  */
 export function MemberFields({
   draft,
@@ -192,9 +193,12 @@ export function MemberFields({
   /** A member being added: given its harness's default model as the list comes. One being changed keeps what it has. */
   fresh?: boolean;
 }) {
-  // A member already on the board on its harness's own model keeps that until a model is picked.
-  const [keepsItsOwn] = useState(!fresh && draft.model === "");
-  const ownKept = keepsItsOwn && draft.model === "";
+  // What a member already on the board runs on, as the form was opened on it: kept as it is
+  // until another is picked, its harness's own model too.
+  const [own] = useState<Own>(fresh ? null : { harness: draft.harness, model: draft.model, effort: draft.effort, read: null });
+  const ownKept = own !== null && own.model === "" && own.harness === draft.harness && draft.model === "";
+  // What checking the pick against a list read again changed, said beside it.
+  const [changed, setChanged] = useState<string | null>(null);
   const known = harnesses ?? [];
   // A member on a harness this host does not list is still shown as it is.
   const listed = known.some((one) => one.id === draft.harness) || draft.harness === "" ? known : [...known, { id: draft.harness, installed: false }];
@@ -211,15 +215,34 @@ export function MemberFields({
     }
     // Only a new list or a model taken away gives a default.
   }, [draft.harness, draft.model, fallbackModel, token]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A pick checked against each new read: on Refresh, and the list the dialog opened on.
+  useEffect(() => {
+    const now = revalidated(draft, read);
+    if (now) {
+      setChanged(now.said);
+      onChange({ ...draft, ...now.pick });
+    }
+    // Only a new read, or another model, is checked again.
+  }, [token, draft.model]); // eslint-disable-line react-hooks/exhaustive-deps
   const chosen = listing?.models.find((one) => modelOf(one) === draft.model) ?? null;
-  // Its own model, not in the list now (or the list could not be read): kept as it is.
+  // A model not in the list now (or the list could not be read): its own is kept as it is;
+  // one picked here waits for another to be picked.
   const unlisted = draft.model !== "" && !chosen;
+  const itsOwn = own !== null && own.harness === draft.harness && own.model === draft.model;
   const said = draft.harness === "" ? null : readWords(draft.harness, read);
   return (
     <>
       <label>
         Harness
-        <select aria-label={`Harness for ${about}`} value={draft.harness} onChange={(event) => onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null })} required>
+        <select
+          aria-label={`Harness for ${about}`}
+          value={draft.harness}
+          onChange={(event) => {
+            setChanged(null);
+            onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null });
+          }}
+          required
+        >
           {draft.harness === "" ? <option value="">choose one</option> : null}
           {listed.map((one) => (
             <option key={one.id} value={one.id}>
@@ -238,12 +261,17 @@ export function MemberFields({
             disabled={draft.harness === "" || (reading && !unlisted && !ownKept)}
             onChange={(event) => {
               const picked = listing?.models.find((one) => modelOf(one) === event.target.value);
+              setChanged(null);
               onChange({ ...draft, model: event.target.value, effort: picked?.defaultEffort ?? "", read: token });
             }}
             required={!ownKept}
           >
             {draft.model === "" ? <option value="">{ownKept ? "the harness's own (none named)" : draft.harness === "" ? "choose a harness first" : reading ? "reading…" : "choose one"}</option> : null}
-            {unlisted ? <option value={draft.model}>{draft.model} (its own; not in the list now)</option> : null}
+            {unlisted ? (
+              <option value={draft.model}>
+                {draft.model} ({itsOwn ? "its own; " : ""}not in the list now)
+              </option>
+            ) : null}
             {(listing?.models ?? []).map((one) => (
               <option key={modelOf(one)} value={modelOf(one)} disabled={one.disabled === true}>
                 {optionText(one, one === fallback)}
@@ -260,10 +288,23 @@ export function MemberFields({
           {said}
         </p>
       ) : null}
+      {changed ? (
+        <p className="dialog-note model-read" role="status">
+          {changed}
+        </p>
+      ) : null}
       {chosen?.contributor ? <p className="dialog-note">{CONTRIBUTOR_WARNING}</p> : null}
       <label>
         Effort
-        <select aria-label={`Effort for ${about}`} value={draft.effort} disabled={!chosen || chosen.efforts.length === 0} onChange={(event) => onChange({ ...draft, effort: event.target.value })}>
+        <select
+          aria-label={`Effort for ${about}`}
+          value={draft.effort}
+          disabled={!chosen || chosen.efforts.length === 0}
+          onChange={(event) => {
+            setChanged(null);
+            onChange({ ...draft, effort: event.target.value });
+          }}
+        >
           <option value="">{!chosen ? (unlisted && draft.effort ? draft.effort : "pick a model first") : chosen.efforts.length === 0 ? "no effort to pick" : "the harness's own"}</option>
           {(chosen?.efforts ?? []).map((effort) => (
             <option key={effort} value={effort}>
@@ -370,8 +411,23 @@ export function NewProjectDialog({
   const [refusal, setRefusal] = useState<string | null>(null);
   // Somebody to brief: a Chief, or a lead.
   const nobody = !hasChief && leads.length === 0;
+  // Every member waits for a model picked from a usable list of its harness's.
+  const waits =
+    [
+      ...(hasChief ? [{ about: "the Chief", draft: chief }] : []),
+      ...leads.map((draft, at) => ({ about: `lead ${at + 1}`, draft })),
+      ...workers.map((draft, at) => ({ about: `worker ${at + 1}`, draft })),
+    ]
+      .map(({ about, draft }) => {
+        const why = pickWaits(draft, models.reads[draft.harness], null);
+        return why ? `${about[0]?.toUpperCase()}${about.slice(1)}: ${why}` : null;
+      })
+      .find((why) => why !== null) ?? null;
 
   const start = async () => {
+    if (waits) {
+      return;
+    }
     setBusy(true);
     setRefusal(null);
     const answer = await ask(bridge, null, {
@@ -513,11 +569,16 @@ export function NewProjectDialog({
             Add a Chief or a lead: someone for you to brief.
           </p>
         ) : null}
+        {waits ? (
+          <p className="dialog-note model-wait" role="status">
+            {waits}
+          </p>
+        ) : null}
         <div className="dialog-actions">
           <button type="button" className="quiet-button" onClick={onClose}>
             Cancel
           </button>
-          <button type="submit" className="primary-button" disabled={busy || nobody}>
+          <button type="submit" className="primary-button" disabled={busy || nobody || waits !== null}>
             Start project
           </button>
         </div>
@@ -542,9 +603,15 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
   const [said, setSaid] = useState<string | null>(null);
+  // The member being added, or given another model, waits for one picked from a usable list.
+  const ownOf = (name: string | null): Own => {
+    const member = board.members.find((one) => one.name === name);
+    return member ? { harness: member.harness, model: member.modelName ?? member.model ?? "", effort: member.effort ?? "", read: null } : null;
+  };
+  const waits = open ? pickWaits(open.draft, models.reads[open.draft.harness], ownOf(open.member)) : null;
 
   const save = async () => {
-    if (!open) {
+    if (!open || waits) {
       return;
     }
     setBusy(true);
@@ -638,7 +705,13 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
               {takesTasks(open.role) ? <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} tierOnly={open.member !== null} /> : null}
               <MemberFields draft={open.draft} harnesses={harnesses} models={models} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} fresh={open.member === null} key={open.member ?? "new"} />
               {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
-              <button type="submit" className="primary-button" disabled={busy}>
+              {waits ? (
+                <p className="dialog-note model-wait" role="status">
+                  {waits[0]?.toUpperCase()}
+                  {waits.slice(1)}
+                </p>
+              ) : null}
+              <button type="submit" className="primary-button" disabled={busy || waits !== null}>
                 {open.member === null ? "Add" : "Save"}
               </button>
               <button type="button" className="quiet-button" onClick={() => setOpen(null)}>

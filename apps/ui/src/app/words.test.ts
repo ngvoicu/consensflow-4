@@ -97,6 +97,9 @@ describe("the window's words", () => {
     expect(memberLine(member({ harness: "muse", model: "m" }))).toBe("Muse Code · m");
     expect(memberLine(member({ harness: "agy", model: null }))).toBe("agy");
     expect(memberLine(member({ harness: "newone", model: null }))).toBe("newone");
+    // Its model as its list names it, and its effort.
+    expect(memberLine(member({ harness: "pi", model: "openai/gpt-5.6-luna", modelName: "openai/gpt-5.6-luna", effort: "low" }))).toBe("Pi · openai/gpt-5.6-luna · low");
+    expect(memberLine(member({ harness: "devin", model: "swe-2-1-low", modelName: "swe-2-1", effort: "low" }))).toBe("Devin · swe-2-1 · low");
   });
 
   it("says of a member changed while its terminal runs what that terminal runs, and what comes next", () => {

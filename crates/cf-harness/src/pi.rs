@@ -90,6 +90,17 @@ impl Harness for Pi {
         crate::any_option(own_args, NAMING)
     }
 
+    /// `--model` (with `--provider`, or `provider/id`, and a thinking level after a colon),
+    /// `--thinking` (`pi --help`).
+    fn pick_flags(&self) -> crate::pick::PickFlags {
+        crate::pick::PickFlags {
+            model: &["--model"],
+            effort: &["--thinking"],
+            provider: Some("--provider"),
+            effort_after_model: &["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            ..Default::default()
+        }
+    }
     /// `pi --mode rpc`'s `get_available_models`, asked until the list stands still
     /// ([`models`]); on a Refresh, after `pi update --models`.
     fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {

@@ -155,6 +155,10 @@ impl Harness for Devin {
         FLAGS
     }
 
+    /// `--model`, whose id carries the effort (`devin --help`).
+    fn pick_flags(&self) -> crate::pick::PickFlags {
+        crate::pick::PickFlags { model: &["--model"], ..Default::default() }
+    }
     /// `devin models list --format json`: printed whole, then parsed. Signed out it fails in
     /// its own words ("Not logged in. Run `devin auth login` to authenticate.").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {

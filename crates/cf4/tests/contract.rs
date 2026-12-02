@@ -243,6 +243,11 @@ impl Harness for Scripted {
         &[]
     }
 
+    /// Its own `--model` and `--effort`, for a member given them in its own arguments.
+    fn pick_flags(&self) -> cf_harness::pick::PickFlags {
+        cf_harness::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         // A test can hold a launch half way: the board has decided to start the terminal,
         // and where, and has not started it yet.
@@ -258,6 +263,7 @@ impl Harness for Scripted {
         // What it was launched with, for a test to read back: its model and its effort.
         env.push(("STANDIN_MODEL".to_owned(), member.model.unwrap_or_default().to_owned()));
         env.push(("STANDIN_EFFORT".to_owned(), member.effort.unwrap_or_default().to_owned()));
+        env.push(("STANDIN_ARGS".to_owned(), member.args.join(" ")));
         match self.start {
             Start::Normal => {}
             Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
@@ -1630,6 +1636,31 @@ fn a_members_model_and_effort_are_kept_and_shown_and_changed() {
     assert_eq!((w1().model.as_deref(), w1().effort.as_deref()), (Some("m-2"), Some("high")));
     scene.cf4(&["team", "change", "w1", "--harness", "scripted"]);
     assert_eq!((w1().model, w1().effort), (None, None));
+}
+
+#[test]
+fn a_members_own_arguments_naming_its_model_and_effort_are_what_the_board_shows_and_are_passed_once() {
+    let scene = Scene::new(Door::TypedLine);
+    let file = scene.root.join("w1.steps");
+    std::fs::write(&file, format!("printf '%s|%s|%s' \"$STANDIN_MODEL\" \"$STANDIN_EFFORT\" \"$STANDIN_ARGS\" > {}\n", scene.o("launched.txt"))).unwrap();
+    let file = file.to_string_lossy().into_owned();
+    // As a member was given them before models were picked from lists: a model of its own
+    // (not in the list), and an effort, in its own arguments, which come last and win.
+    scene.cf4(&["team", "add", "w1", "--harness", "scripted", "--model", "m-1", "--", &file, "--model", "m-9", "--keep", "--effort", "high"]);
+    let w1 = || scene.board().members.into_iter().find(|member| member.name == "w1").unwrap();
+    let shown = |member: cf_proto::MemberView| (member.model, member.model_name, member.effort, member.args);
+    let as_it_runs = (Some("m-9".to_owned()), Some("m-9".to_owned()), Some("high".to_owned()), vec![file.clone(), "--keep".to_owned()]);
+    assert_eq!(shown(w1()), as_it_runs);
+    // Launched on what the board shows, each passed once; the rest of its arguments as they were.
+    scene.cf4(&["task", "new", "Say hi", "--to", "w1"]);
+    wait(20, "w1 to run its step", || std::fs::read_to_string(scene.o("launched.txt")).is_ok_and(|said| !said.is_empty()));
+    assert_eq!(std::fs::read_to_string(scene.o("launched.txt")).unwrap(), format!("m-9|high|{file} --keep"));
+    // Saved as the window shows it, untouched: kept as it runs, though m-9 is in no list.
+    scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-9", "--effort", "high", "--", &file, "--keep"]);
+    assert_eq!(shown(w1()), as_it_runs);
+    // Another model picked: that is what it runs on, and its other arguments stay.
+    scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-2", "--effort", "low", "--", &file, "--keep"]);
+    assert_eq!(shown(w1()), (Some("m-2".to_owned()), Some("m-2".to_owned()), Some("low".to_owned()), vec![file.clone(), "--keep".to_owned()]));
 }
 
 #[test]

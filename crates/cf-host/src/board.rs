@@ -119,9 +119,9 @@ struct LivePane {
     /// the task its member holds, as it stands; and a pane that ends with nothing read did not
     /// do what it was started for.
     has_read: bool,
-    /// What it was started on: the member's harness, model and arguments at that moment. A
-    /// member changed since runs this until its next start.
-    started_on: (String, Option<String>, Vec<String>),
+    /// What it was started on: the member's harness, and what that runs on, at that moment.
+    /// A member changed since runs this until its next start.
+    started_on: (String, RunsOn),
     /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
     last_reply: Option<LastReply>,
     /// What the agent was brought since it was last told, while its turn goes on: it is
@@ -310,6 +310,32 @@ pub struct BoardRuntime {
 /// names it: none of them the harness's own.
 type CheckedRuns = (Option<String>, Option<String>, Option<String>);
 
+/// What a member's harness runs on: its model as the launch passes it, the model as its list
+/// names it, its effort, and the rest of the member's own arguments. Where those arguments
+/// name the model or the effort (given before models were picked from lists), theirs is what
+/// the harness runs on, as they come last: they are read out ([`Harness::own_pick`]), shown
+/// as the member's model and effort, and passed once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunsOn {
+    model: Option<String>,
+    model_name: Option<String>,
+    effort: Option<String>,
+    args: Vec<String>,
+}
+
+impl RunsOn {
+    /// "pi (openai/gpt-5.6-luna · low)", as a terminal started on it is said to run.
+    fn words(&self, harness: &str) -> String {
+        let model = self.model_name.as_deref().or(self.model.as_deref());
+        match (model, self.effort.as_deref()) {
+            (Some(model), Some(effort)) => format!("{harness} ({model} · {effort})"),
+            (Some(model), None) => format!("{harness} ({model})"),
+            (None, Some(effort)) => format!("{harness} ({effort})"),
+            (None, None) => harness.to_owned(),
+        }
+    }
+}
+
 fn refused(why: impl std::fmt::Display) -> BoardError {
     BoardError::Refused(why.to_string())
 }
@@ -477,7 +503,22 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
-    /// Refuses a harness this host does not know, naming the ones it does.
+    /// What `member`'s harness runs on ([`RunsOn`]). A harness this host does not know is
+    /// taken as the member has it.
+    fn runs_on(&self, member: &Member) -> RunsOn {
+        let own = self
+            .harnesses
+            .get(member.harness.as_str())
+            .map(|harness| harness.own_pick(&member.args))
+            .unwrap_or_else(|| cf_harness::pick::OwnPick { rest: member.args.clone(), ..Default::default() });
+        RunsOn {
+            model_name: if own.model.is_some() { own.model.clone() } else { member.model_name.clone() },
+            model: own.model.or_else(|| member.model.clone()),
+            effort: own.effort.or_else(|| member.effort.clone()),
+            args: own.rest,
+        }
+    }
+
     /// What `harness` lists now, and the read's name; read anew on a Refresh.
     fn models_of(&self, harness: &str, refresh: bool) -> (cf_proto::ModelListing, Option<String>) {
         let Some(adapter) = self.harnesses.get(harness) else {
@@ -518,9 +559,11 @@ impl BoardRuntime {
             return Ok((None, None, None));
         };
         if let Some(was) = was.filter(|was| was.harness == harness) {
+            // As it runs: a model or an effort its own arguments name is its own too.
+            let was = self.runs_on(was);
             let named = was.model_name.as_deref().or(was.model.as_deref());
             if named == Some(model) && was.effort.as_deref() == effort {
-                return Ok((was.model.clone(), was.effort.clone(), was.model_name.clone()));
+                return Ok((was.model, was.effort, was.model_name));
             }
         }
         let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
@@ -540,6 +583,7 @@ impl BoardRuntime {
         Ok((Some(checked.launch), checked.effort, Some(checked.name)))
     }
 
+    /// Refuses a harness this host does not know, naming the ones it does.
     fn known_harness(&self, harness: &str) -> Result<(), BoardError> {
         if self.harnesses.contains_key(harness) {
             return Ok(());
@@ -1937,11 +1981,12 @@ impl BoardRuntime {
                 None => Conversation::New { name: &fresh },
             })
         };
+        let runs = self.runs_on(member);
         let spec = harness.launch(&MemberLaunch {
             conversation,
-            model: member.model.as_deref(),
-            effort: member.effort.as_deref(),
-            args: &member.args,
+            model: runs.model.as_deref(),
+            effort: runs.effort.as_deref(),
+            args: &runs.args,
             cwd: &cwd,
             launch_dir: &launch_dir,
             cf4: &self.cfg.cf4,
@@ -2032,7 +2077,7 @@ impl BoardRuntime {
                 command_running: false,
                 briefed: spec.briefed,
                 has_read: false,
-                started_on: (member.harness.clone(), member.model.clone(), member.args.clone()),
+                started_on: (member.harness.clone(), runs),
                 last_reply: spec.last_reply,
                 read_this_turn: None,
                 to_keep,
@@ -2330,6 +2375,7 @@ impl BoardRuntime {
         let unread = ledger.unread_for_member(member.id)?;
         // What it is to be brought next: the telling is of that one.
         let newest = self.board.next_unread(member.id)?;
+        let runs = self.runs_on(member);
         let (pane_id, start_error, started_on) = {
             let slots = self.slots();
             let slot = slots.get(&member.id);
@@ -2344,13 +2390,8 @@ impl BoardRuntime {
                 // Said only of a terminal that runs on something else than the member does now.
                 slot.and_then(|s| s.live.as_ref())
                     .map(|live| &live.started_on)
-                    .filter(|(harness, model, args)| {
-                        *harness != member.harness || *model != member.model || *args != member.args
-                    })
-                    .map(|(harness, model, _)| match model {
-                        Some(model) => format!("{harness} ({model})"),
-                        None => harness.clone(),
-                    }),
+                    .filter(|(harness, was)| *harness != member.harness || *was != runs)
+                    .map(|(harness, was)| was.words(harness)),
             )
         };
         let start_error = start_error.map(|why| {
@@ -2463,10 +2504,10 @@ impl BoardRuntime {
             own_hands: member.own_hands,
             tier: member.tier,
             harness: member.harness.clone(),
-            model: member.model.clone(),
-            effort: member.effort.clone(),
-            model_name: member.model_name.clone(),
-            args: member.args.clone(),
+            model: runs.model,
+            effort: runs.effort,
+            model_name: runs.model_name,
+            args: runs.args,
             pane_id,
             running,
             status,

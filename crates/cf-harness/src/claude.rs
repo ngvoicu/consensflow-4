@@ -209,6 +209,10 @@ impl Harness for Claude {
         crate::any_option(own_args, NAMING)
     }
 
+    /// `--model`, `--effort` (`claude --help`).
+    fn pick_flags(&self) -> crate::pick::PickFlags {
+        crate::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
+    }
     /// Read in a config folder of ConsensFlow's own (`model-lists/claude` in its folder), never
     /// the person's `~/.claude`, as ConsensFlow 3 reads it: an `initialize` may write its config,
     /// and the list is the same signed in, signed out and offline. So the person's own

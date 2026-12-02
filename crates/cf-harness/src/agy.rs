@@ -97,6 +97,10 @@ impl Harness for Agy {
         crate::any_option(own_args, &["--conversation", "-r", "--resume", "--continue", "-c"])
     }
 
+    /// `--model`, `--effort` (`agy --help`).
+    fn pick_flags(&self) -> crate::pick::PickFlags {
+        crate::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
+    }
     /// `agy models`: signed out, it fails ("Please sign in to view available models").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {

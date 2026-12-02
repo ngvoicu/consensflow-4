@@ -20,6 +20,7 @@ pub mod devin;
 pub mod models;
 pub mod muse;
 pub mod pi;
+pub mod pick;
 
 pub use agy::Agy;
 pub use claude::Claude;
@@ -217,6 +218,15 @@ pub trait Harness: Send + Sync {
     /// none.
     fn model_read(&self, _place: &models::ReadPlace<'_>) -> Option<models::ModelRead> {
         None
+    }
+    /// How the harness is told its model and its effort on its command line: for reading
+    /// them out of a member's own arguments ([`pick`]). None where the adapter knows none.
+    fn pick_flags(&self) -> pick::PickFlags {
+        pick::PickFlags::default()
+    }
+    /// What a member's own arguments say of its model and its effort, and the rest of them.
+    fn own_pick(&self, own_args: &[String]) -> pick::OwnPick {
+        pick::own_pick(&self.pick_flags(), own_args)
     }
 }
 
@@ -462,6 +472,49 @@ mod tests {
         // Devin's effort is in the id its list gives for it: nothing more is passed.
         assert_eq!(launched(&devin::Devin, Some("high")), launched(&devin::Devin, None));
         assert!(!launched(&muse::Muse, Some("high")).iter().any(|arg| arg.starts_with("--reasoning-effort")));
+    }
+
+    #[test]
+    fn each_adapter_reads_a_model_and_an_effort_out_of_a_members_own_arguments_and_keeps_the_rest() {
+        let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        // As each harness's own --help spells them, and as members were given them before
+        // models were picked from lists (scripts/demo-lead.sh: Pi's --thinking, Codex's -c).
+        for (harness, own, model, effort, rest) in [
+            (&claude::Claude as &dyn Harness, "--model opus --keep --effort=high", Some("opus"), Some("high"), "--keep"),
+            (&codex::Codex, "-m gpt-6 -c model_reasoning_effort=\"low\" -c x=1", Some("gpt-6"), Some("low"), "-c x=1"),
+            (&codex::Codex, "--config model=\"o3\" --keep", Some("o3"), None, "--keep"),
+            (&pi::Pi, "--provider openai --model gpt-5.6-luna --thinking low --keep", Some("openai/gpt-5.6-luna"), Some("low"), "--keep"),
+            (&pi::Pi, "--model anthropic/fable:high", Some("anthropic/fable"), Some("high"), ""),
+            (&pi::Pi, "--thinking low", None, Some("low"), ""),
+            (&devin::Devin, "--model swe-2-1-low --keep", Some("swe-2-1-low"), None, "--keep"),
+            (&muse::Muse, "--model muse-wonder-1.0 --reasoning-effort low --provider meta", Some("muse-wonder-1.0"), Some("low"), "--provider meta"),
+            (&muse::Muse, "--effort=high -c reasoning_effort=\"low\"", None, Some("low"), ""),
+            (&agy::Agy, "--model gemini-3 --effort max", Some("gemini-3"), Some("max"), ""),
+        ] {
+            let read = harness.own_pick(&words(own));
+            assert_eq!((read.model.as_deref(), read.effort.as_deref()), (model, effort), "{}: {own}", harness.id());
+            let rest: Vec<String> = if rest.is_empty() { Vec::new() } else { words(rest) };
+            assert_eq!(read.rest, rest, "{}: {own}", harness.id());
+        }
+        // Read out and passed again, a model and an effort are passed once, as a picked one is.
+        for harness in all() {
+            let read = harness.own_pick(&words("--model m --effort high --thinking high --reasoning-effort high"));
+            let spec = harness.launch(&MemberLaunch {
+                conversation: None,
+                model: read.model.as_deref(),
+                effort: read.effort.as_deref(),
+                args: &read.rest,
+                cwd: Path::new("/work/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/bin/cf4"),
+                agent_env: &[],
+                mcp: None,
+                role_brief: "",
+            });
+            let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
+            assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
+            assert!(!spec.args.iter().any(|arg| arg == "--reasoning-effort") || harness.id() != "muse", "{:?}", spec.args);
+        }
     }
 
     #[test]

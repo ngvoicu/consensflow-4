@@ -1,0 +1,208 @@
+//! A member's own arguments that name its model or its effort.
+//!
+//! Before models were picked from each harness's list, a member's model and effort could only
+//! be given in its own arguments (`--thinking low` for Pi, `-c model_reasoning_effort="low"`
+//! for Codex). Those arguments come last in a launch, so what they name is what the harness
+//! runs on. [`own_pick`] reads them out, with each harness's spellings ([`PickFlags`], from
+//! each harness's own `--help`), and leaves the rest of the arguments as they are, in their
+//! order: the host then shows what the harness runs on, and passes the model and the effort
+//! once, as the adapter passes a picked one. A harness given one option twice may refuse to
+//! start (Muse Code refuses a clashing `-c` key), and none is.
+
+/// How a harness is told its model and its effort on its command line.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PickFlags {
+    /// Options that take the model: `--model m` or `--model=m`.
+    pub model: &'static [&'static str],
+    /// Options that take the effort.
+    pub effort: &'static [&'static str],
+    /// An option naming where the harness looks the model up, read with the model only (Pi's
+    /// `--provider p --model m` is its `p/m`); alone, it is left as it is.
+    pub provider: Option<&'static str>,
+    /// Options that set one of the harness's settings for the run, as `key=value` (Codex's
+    /// and Muse Code's `-c`).
+    pub setting: &'static [&'static str],
+    /// The settings that name the model and the effort.
+    pub model_setting: Option<&'static str>,
+    pub effort_setting: Option<&'static str>,
+    /// Efforts a model may carry after a colon (Pi's `--model sonnet:high`). A model whose
+    /// name has another colon in it keeps it (`llama3:8b`).
+    pub effort_after_model: &'static [&'static str],
+}
+
+/// What a member's own arguments say of its model and effort, and the rest of them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OwnPick {
+    /// The model as `--model` takes it, where the arguments name one.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// The arguments that name neither, as they were, in their order.
+    pub rest: Vec<String>,
+}
+
+/// One option of `options` at `args[at]`: its value and how many words it took. A value that
+/// is not there leaves the option as it is.
+fn value_at<'a>(args: &'a [String], at: usize, options: &[&str]) -> Option<(&'a str, usize)> {
+    let arg = args[at].as_str();
+    options.iter().find_map(|option| {
+        if arg == *option {
+            args.get(at + 1).map(|value| (value.as_str(), 2))
+        } else {
+            arg.strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(|value| (value, 1))
+        }
+    })
+}
+
+/// A setting's value as TOML writes a string, or as it is.
+fn unquoted(value: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = value.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    value
+}
+
+/// Reads a member's own arguments for its model and its effort. Where one is named twice,
+/// the last is what the harness takes. What follows a bare `--` is no option, and stays.
+pub fn own_pick(flags: &PickFlags, args: &[String]) -> OwnPick {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let mut model = None;
+    let mut effort = None;
+    let mut provider = None;
+    let mut provider_at = Vec::new();
+    let mut rest = Vec::new();
+    let mut at = 0;
+    while at < end {
+        if let Some((value, took)) = value_at(&args[..end], at, flags.model) {
+            model = Some(value.to_owned());
+            at += took;
+        } else if let Some((value, took)) = value_at(&args[..end], at, flags.effort) {
+            effort = Some(value.to_owned());
+            at += took;
+        } else if let Some((value, took)) = flags.provider.and_then(|option| value_at(&args[..end], at, &[option])) {
+            provider = Some(value.to_owned());
+            // Left where it was, unless a model is named with it.
+            provider_at.push(rest.len());
+            rest.extend(args[at..at + took].iter().cloned());
+            at += took;
+        } else if let Some((setting, took)) = value_at(&args[..end], at, flags.setting) {
+            let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
+            let key = key.trim();
+            if flags.model_setting == Some(key) {
+                model = Some(unquoted(value.trim()).to_owned());
+            } else if flags.effort_setting == Some(key) {
+                effort = Some(unquoted(value.trim()).to_owned());
+            } else {
+                rest.extend(args[at..at + took].iter().cloned());
+            }
+            at += took;
+        } else {
+            rest.push(args[at].clone());
+            at += 1;
+        }
+    }
+    rest.extend(args[end..].iter().cloned());
+    if let Some(named) = model.as_mut() {
+        if let Some((name, after)) = named.rsplit_once(':') {
+            if flags.effort_after_model.contains(&after) {
+                if effort.is_none() {
+                    effort = Some(after.to_owned());
+                }
+                *named = name.to_owned();
+            }
+        }
+        if let Some(provider) = provider {
+            if !named.contains('/') {
+                *named = format!("{provider}/{named}");
+            }
+            // The provider is the model's now: its words go, from the last back.
+            for start in provider_at.into_iter().rev() {
+                let took = if rest[start].contains('=') { 1 } else { 2 };
+                rest.drain(start..start + took);
+            }
+        }
+    }
+    OwnPick { model, effort, rest }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').filter(|word| !word.is_empty()).map(str::to_owned).collect()
+    }
+
+    const FLAGS: PickFlags = PickFlags {
+        model: &["--model", "-m"],
+        effort: &["--effort"],
+        provider: Some("--provider"),
+        setting: &["-c", "--config"],
+        model_setting: Some("model"),
+        effort_setting: Some("model_reasoning_effort"),
+        effort_after_model: &["low", "high"],
+    };
+
+    #[test]
+    fn the_model_and_the_effort_are_read_out_and_the_rest_stays_in_its_order() {
+        let read = own_pick(&FLAGS, &words("--keep 1 --model m-2 --verbose --effort=high -c x=1 tail"));
+        assert_eq!(read.model.as_deref(), Some("m-2"));
+        assert_eq!(read.effort.as_deref(), Some("high"));
+        assert_eq!(read.rest, words("--keep 1 --verbose -c x=1 tail"));
+    }
+
+    #[test]
+    fn the_last_one_named_is_the_one_taken() {
+        let read = own_pick(&FLAGS, &words("-m first --model=second"));
+        assert_eq!(read.model.as_deref(), Some("second"));
+        assert!(read.rest.is_empty());
+    }
+
+    #[test]
+    fn a_setting_names_them_as_toml_writes_them() {
+        let read = own_pick(&FLAGS, &["-c".to_owned(), "model_reasoning_effort=\"low\"".to_owned(), "--config=model='o3'".to_owned(), "-c".to_owned(), "sandbox=x".to_owned()]);
+        assert_eq!((read.model.as_deref(), read.effort.as_deref()), (Some("o3"), Some("low")));
+        assert_eq!(read.rest, ["-c", "sandbox=x"]);
+    }
+
+    #[test]
+    fn nothing_after_a_bare_double_dash_is_read() {
+        let read = own_pick(&FLAGS, &words("--verbose -- --model m"));
+        assert_eq!(read.model, None);
+        assert_eq!(read.rest, words("--verbose -- --model m"));
+    }
+
+    #[test]
+    fn an_option_with_no_value_is_left_as_it_is() {
+        let read = own_pick(&FLAGS, &words("--verbose --model"));
+        assert_eq!(read.model, None);
+        assert_eq!(read.rest, words("--verbose --model"));
+    }
+
+    #[test]
+    fn a_provider_is_the_models_only_with_a_model() {
+        let read = own_pick(&FLAGS, &words("--provider openai --keep --model gpt"));
+        assert_eq!(read.model.as_deref(), Some("openai/gpt"));
+        assert_eq!(read.rest, words("--keep"));
+        let read = own_pick(&FLAGS, &words("--provider=openai --model anthropic/fable"));
+        assert_eq!(read.model.as_deref(), Some("anthropic/fable"));
+        assert!(read.rest.is_empty());
+        let alone = own_pick(&FLAGS, &words("--provider openai --keep"));
+        assert_eq!(alone.model, None);
+        assert_eq!(alone.rest, words("--provider openai --keep"));
+    }
+
+    #[test]
+    fn an_effort_after_the_models_colon_is_read_and_another_colon_is_the_models() {
+        let read = own_pick(&FLAGS, &words("--model sonnet:high"));
+        assert_eq!((read.model.as_deref(), read.effort.as_deref()), (Some("sonnet"), Some("high")));
+        let read = own_pick(&FLAGS, &words("--model llama3:8b"));
+        assert_eq!((read.model.as_deref(), read.effort), (Some("llama3:8b"), None));
+        // An effort of its own wins over the one after the colon.
+        let read = own_pick(&FLAGS, &words("--effort low --model sonnet:high"));
+        assert_eq!((read.model.as_deref(), read.effort.as_deref()), (Some("sonnet"), Some("low")));
+    }
+}

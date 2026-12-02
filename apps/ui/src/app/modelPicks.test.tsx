@@ -1,0 +1,231 @@
+// @vitest-environment jsdom
+// A member's model, picked in the form against its harness's list as the host reads it: a new
+// member waits for a usable list, a Refresh checks every pick on that harness against the new
+// list, and a member's own model as it is on the board is sent as it is.
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, describe, expect, it } from "vitest";
+import type { BoardCall } from "../bindings/BoardCall";
+import type { BoardView } from "../bindings/BoardView";
+import type { HostResponse } from "../bindings/HostResponse";
+import type { MemberView } from "../bindings/MemberView";
+import type { ModelChoice } from "../bindings/ModelChoice";
+import type { Bridge } from "../host/bridge";
+import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
+  this.open = true;
+};
+HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
+  this.open = false;
+};
+
+const luna: ModelChoice = { id: "gpt-5.6-luna", provider: "openai", label: "GPT-5.6 Luna", efforts: ["off", "low", "high"], defaultEffort: "low", markedDefault: true };
+const fable: ModelChoice = { id: "fable", provider: "anthropic", label: "Fable", efforts: ["low", "high"] };
+const nova: ModelChoice = { id: "nova", provider: "openai", label: "Nova", efforts: [] };
+
+/** A read of Pi's models: what it lists, or why it could not be read. */
+type Listed = ModelChoice[] | { failed: string };
+
+/**
+ * A host whose Pi lists `lists[n]` on its n-th read (the last again after them), each read
+ * answered when the test lets it go, or at once.
+ */
+function host(lists: Listed[], { held = false } = {}) {
+  const calls: BoardCall[] = [];
+  const waiting: Array<() => void> = [];
+  let reads = 0;
+  const bridge: Bridge = {
+    onEvent: () => () => undefined,
+    request: async (request): Promise<HostResponse> => {
+      if (request.op !== "board") {
+        return { kind: "ok" };
+      }
+      calls.push(request.call);
+      if (request.call.call === "harnesses") {
+        return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", installed: true }] } };
+      }
+      if (request.call.call === "models") {
+        reads += 1;
+        const n = reads;
+        const listed = lists[Math.min(n, lists.length) - 1] ?? [];
+        if (held) {
+          await new Promise<void>((go) => waiting.push(go));
+        }
+        const listing =
+          "failed" in listed
+            ? { models: [], readAt: null, freshness: { state: "stale" as const, why: listed.failed }, how: "" }
+            : { models: listed, readAt: n, freshness: { state: "fresh" as const }, how: "pi --mode rpc" };
+        return { kind: "board", reply: { reply: "models", harness: "pi", listing, read: "failed" in listed ? null : `r.${n}` } };
+      }
+      if (request.call.call === "projectStart") {
+        return { kind: "error", code: "refused", message: "seen" };
+      }
+      if (request.call.call === "memberAdd" || request.call.call === "memberChange") {
+        return { kind: "error", code: "refused", message: "seen" };
+      }
+      return { kind: "error", code: "refused", message: "not here" };
+    },
+  };
+  return {
+    bridge,
+    calls,
+    /** Lets every read asked for so far be answered. */
+    answer: async () => {
+      await act(async () => {
+        for (const go of waiting.splice(0)) {
+          go();
+        }
+      });
+    },
+  };
+}
+
+let root: Root | null = null;
+afterEach(() => {
+  act(() => root?.unmount());
+  root = null;
+  document.body.replaceChildren();
+});
+
+const page = async (draw: () => React.ReactNode) => {
+  const at = document.createElement("div");
+  document.body.append(at);
+  root = createRoot(at);
+  await act(async () => root?.render(draw()));
+  return at;
+};
+const field = (at: HTMLElement, label: string) => {
+  const found = at.querySelector<HTMLInputElement | HTMLSelectElement>(`[aria-label='${label}'], [name='${label}']`);
+  if (!found) throw new Error(`no ${label}`);
+  return found;
+};
+const set = (el: HTMLInputElement | HTMLSelectElement, value: string) => {
+  const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  act(() => {
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, value);
+    el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+  });
+};
+const button = (at: HTMLElement, words: string) => {
+  const found = [...at.querySelectorAll("button")].find((one) => one.textContent === words || one.getAttribute("aria-label") === words);
+  if (!found) throw new Error(`no button ${words}`);
+  return found;
+};
+/** Sends the form as Enter in a field would, whether its button is enabled or not. */
+const send = async (at: HTMLElement) => {
+  await act(async () => at.querySelector("form")?.requestSubmit());
+};
+const said = (at: HTMLElement) => [...at.querySelectorAll("[role=status]")].map((one) => one.textContent);
+const sent = (calls: BoardCall[], call: BoardCall["call"]) => calls.filter((one) => one.call === call);
+const value = (at: HTMLElement, label: string) => (field(at, label) as HTMLSelectElement).value;
+
+describe("a new member waits for a usable list of its harness's models", () => {
+  it("is not sent while its harness's models are being read, and is sent with the default once they are", async () => {
+    const pi = host([[luna, fable]], { held: true });
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "directory"), "/work/p");
+    set(field(at, "Harness for the Chief"), "pi");
+    expect(said(at)).toContain("The Chief: waiting for Pi's models…");
+    expect(button(at, "Start project").disabled).toBe(true);
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toEqual([]);
+
+    await pi.answer();
+    expect(value(at, "Model for the Chief")).toBe("openai/gpt-5.6-luna");
+    expect(button(at, "Start project").disabled).toBe(false);
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief", model: "openai/gpt-5.6-luna", effort: "low", read: "r.1" }] }]);
+  });
+
+  it("is not sent where its harness's models could not be read, nor where none can be run", async () => {
+    for (const listed of [{ failed: "pi: no provider is signed in" }, [{ ...luna, disabled: true }]] as Listed[]) {
+      const pi = host([listed]);
+      const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+      set(field(at, "directory"), "/work/p");
+      set(field(at, "Harness for the Chief"), "pi");
+      expect(said(at)).toContain("The Chief: no model of Pi's can be picked: Refresh reads its list again.");
+      await send(at);
+      expect(sent(pi.calls, "projectStart")).toEqual([]);
+      act(() => root?.unmount());
+    }
+  });
+
+  it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
+    const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members, tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 });
+    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard" };
+    const pi = host([[luna]], { held: true });
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Add a worker").click());
+    set(field(at, "Harness for the new team member"), "pi");
+    set(field(at, "Tier of the new team member"), "light");
+    expect(said(at)).toContain("Waiting for Pi's models…");
+    await send(at);
+    expect(sent(pi.calls, "memberAdd")).toEqual([]);
+    await act(async () => button(at, "Cancel").click());
+
+    // Its own model, as it is on the board, waits on no list.
+    await act(async () => button(at, "Change w1").click());
+    await send(at);
+    expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "w1", model: null, effort: null }]);
+  });
+});
+
+describe("a Refresh checks every pick on that harness against the new list", () => {
+  it("keeps a model still listed from the new read, takes its default where its effort is gone, and says a model that is gone", async () => {
+    // The second read: luna no longer takes "high", fable is gone, nova is new.
+    const pi = host([
+      [luna, fable],
+      [{ ...luna, efforts: ["off", "low"] }, nova],
+    ]);
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "directory"), "/work/p");
+    set(field(at, "Harness for the Chief"), "pi");
+    set(field(at, "Model for the Chief"), "anthropic/fable");
+    set(field(at, "Effort for the Chief"), "high");
+    await act(async () => button(at, "Add a worker").click());
+    set(field(at, "Harness for worker 1"), "pi");
+    set(field(at, "Tier of worker 1"), "light");
+    set(field(at, "Effort for worker 1"), "high");
+
+    // One Refresh, on the Chief's: the worker on the same harness is checked too.
+    await act(async () => button(at, "Refresh the models for the Chief").click());
+    await act(async () => undefined);
+    // The worker's model is still listed: picked from the new read, at its default effort, said.
+    expect(value(at, "Model for worker 1")).toBe("openai/gpt-5.6-luna");
+    expect(value(at, "Effort for worker 1")).toBe("low");
+    expect(said(at)).toContain("openai/gpt-5.6-luna does not take the effort high now: low is picked.");
+    // The Chief's is gone: left as it is, said, and not sent until another is picked.
+    expect(value(at, "Model for the Chief")).toBe("anthropic/fable");
+    expect([...(field(at, "Model for the Chief") as HTMLSelectElement).options].map((one) => one.textContent)).toContain("anthropic/fable (not in the list now)");
+    expect(said(at)).toContain("The Chief: anthropic/fable is not in Pi's list now: pick another.");
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toEqual([]);
+
+    set(field(at, "Model for the Chief"), "openai/nova");
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([
+      {
+        members: [
+          { name: "chief", model: "openai/nova", effort: null, read: "r.2" },
+          { name: "w1", model: "openai/gpt-5.6-luna", effort: "low", read: "r.2" },
+        ],
+      },
+    ]);
+  });
+
+  it("keeps a model and effort still listed as they are, from the new read", async () => {
+    const pi = host([[luna, fable], [fable, luna]]);
+    const at = await page(() => <NewProjectDialog bridge={pi.bridge} onStarted={() => undefined} onClose={() => undefined} />);
+    set(field(at, "directory"), "/work/p");
+    set(field(at, "Harness for the Chief"), "pi");
+    set(field(at, "Model for the Chief"), "anthropic/fable");
+    set(field(at, "Effort for the Chief"), "high");
+    await act(async () => button(at, "Refresh the models for the Chief").click());
+    await act(async () => undefined);
+    await send(at);
+    expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief", model: "anthropic/fable", effort: "high", read: "r.2" }] }]);
+  });
+});

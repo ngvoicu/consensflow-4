@@ -294,6 +294,19 @@ impl Harness for Muse {
             .any(|arg| arg == "resume" || arg == "--no-session-log")
     }
 
+    /// `--model`; `--reasoning-effort` and its alias `--effort`, which save the effort in the
+    /// person's settings (so it is passed once, as a setting of the run's: `-c
+    /// reasoning_effort`); and that setting itself (`muse --help`). Its `--provider` is a mode
+    /// of its own, not the model's.
+    fn pick_flags(&self) -> crate::pick::PickFlags {
+        crate::pick::PickFlags {
+            model: &["--model"],
+            effort: &["--reasoning-effort", "--effort"],
+            setting: &["-c", "--config"],
+            effort_setting: Some("reasoning_effort"),
+            ..Default::default()
+        }
+    }
     /// `muse serve`'s `model/list`, with no update check: `muse` is its launcher, which runs
     /// one an hour unless told not to.
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
