@@ -197,3 +197,12 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
 - **`cf4 history` read Claude Code's own record:** the brief you typed, and the Lead's own words.
 - **Settings files:** only `~/.claude.json` changed, which this Claude Code session writes.
 - **Your folder:** used only because it was empty, and emptied again at the end.
+
+## After the last fixes: the window on Pi and on Claude Code, 14 of 14 each (`7eabd39`)
+
+The app run now checks after the two reopens that the Lead still runs on what it was given, and that nothing says it runs on "a model picked in its terminal" (nobody typed a `/model`).
+- **Pi** at `low` effort ([record](runs/app-pi-after-fixes/)): 14 of 14. Lead1 was still on `openai/gpt-5.6-luna low` after the reopens. The Switch took it to `off`.
+- **Claude Code** on its own effort, in `~/cf4-claude-check` ([record](runs/app-claude-after-fixes/)): 14 of 14. Lead1 was still on `claude-haiku-5-5` at Claude Code's own effort after the reopens, so the misfire of the run before is gone. Your folder was emptied again.
+- **Also fixed and tested since:**
+  - a Lead closed mid-turn (Close or Stop), then switched while paused, is told of the cut turn and its brief, which is brought again;
+  - a model from old arguments, such as an alias, is not taken for yours at a reopen.
