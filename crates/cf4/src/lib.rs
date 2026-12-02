@@ -259,7 +259,23 @@ pub fn run(
         Command::Remote { ssh, far } => return remote(&socket, ssh, far, err),
         _ => {}
     }
-    let line = match runtime.block_on(HostClient::connect(&socket, "cf4")) {
+    // Stopping is asked of a host whatever ConsensFlow 4 it is of, so that one of another can
+    // be ended and started anew; nothing else is asked of one.
+    let connected = if invocation.command == Command::HostStop {
+        runtime.block_on(HostClient::connect_any(&socket, "cf4"))
+    } else {
+        runtime.block_on(HostClient::connect(&socket, "cf4"))
+    };
+    let line = match connected {
+        Err(cf_host::ClientError::Protocol(why)) => {
+            let _ = writeln!(
+                err,
+                "cf4: the host on {} is of another ConsensFlow 4 ({why}). Stop it with: cf4 host stop; \
+                 then start this one's (open the window, or run cf-host)",
+                socket.display()
+            );
+            return 2;
+        }
         Ok((client, _hello)) => Line {
             client,
             member: env.text("CF4_MEMBER").map(str::to_owned),

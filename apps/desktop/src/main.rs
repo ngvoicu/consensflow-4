@@ -101,6 +101,14 @@ async fn host_connect(
     let connect = || HostClient::connect(&shell.socket, "the window");
     let (client, hello) = match connect().await {
         Ok(pair) => pair,
+        // A host of another ConsensFlow 4 holds the socket: another cannot be started beside it.
+        Err(cf_host::ClientError::Protocol(why)) => {
+            return Err(format!(
+                "the host on {} is of another ConsensFlow 4 ({why}). Stop it with: cf4 host stop; \
+                 then open this window again",
+                shell.socket.display()
+            ));
+        }
         Err(first) => {
             let Some(program) = &shell.host_program else {
                 return Err(format!(

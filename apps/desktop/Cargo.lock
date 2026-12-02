@@ -346,6 +346,7 @@ dependencies = [
 name = "cf-harness"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "cf-proto",
  "serde_json",
 ]
 

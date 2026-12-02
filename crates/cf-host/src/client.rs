@@ -18,6 +18,10 @@ pub enum ClientError {
     Json(#[from] serde_json::Error),
     #[error("host connection closed")]
     Closed,
+    /// The host here is of another ConsensFlow 4: it speaks another protocol, and what is asked
+    /// of it may be taken otherwise (a field it does not know, dropped without a word).
+    #[error("the host here is of another ConsensFlow 4 ({0})")]
+    Protocol(String),
 }
 
 pub struct HostClient {
@@ -30,7 +34,26 @@ pub struct HostClient {
 }
 
 impl HostClient {
+    /// Connects to the host at `socket_path`, of this protocol: one of another is refused
+    /// ([`ClientError::Protocol`]), for what is asked of it may be taken otherwise.
     pub async fn connect(
+        socket_path: impl AsRef<Path>,
+        client_name: impl Into<String>,
+    ) -> Result<(Self, HostResponse), ClientError> {
+        let (client, hello) = Self::connect_any(socket_path, client_name).await?;
+        match &hello {
+            HostResponse::Hello { protocol_version, .. } if *protocol_version == PROTOCOL_VERSION => Ok((client, hello)),
+            HostResponse::Hello { protocol_version, .. } => {
+                Err(ClientError::Protocol(format!("it speaks protocol {protocol_version}, this one {PROTOCOL_VERSION}")))
+            }
+            HostResponse::Error { message, .. } => Err(ClientError::Protocol(message.clone())),
+            other => Err(ClientError::Protocol(format!("it greeted with {other:?}"))),
+        }
+    }
+
+    /// As [`HostClient::connect`], whatever the host's protocol: for asking a host of another
+    /// ConsensFlow 4 to stop, and for nothing else.
+    pub async fn connect_any(
         socket_path: impl AsRef<Path>,
         client_name: impl Into<String>,
     ) -> Result<(Self, HostResponse), ClientError> {
@@ -141,6 +164,52 @@ mod tests {
 
     use super::*;
     use crate::server::HostServer;
+
+    /// A host of another ConsensFlow 4: it answers a greeting of this protocol as one of the
+    /// protocol before it does, and serves what is asked of it after that.
+    #[cfg(unix)]
+    #[allow(clippy::unwrap_used, reason = "a test's stand-in host: a failure here is the test's answer")]
+    async fn an_older_host(sock: &std::path::Path) {
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = tokio::io::split(stream);
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let asked: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let res = if asked["op"] == "hello" {
+                            serde_json::json!({ "kind": "error", "code": "protocol-mismatch", "message": format!("expected protocol {}, got {}", PROTOCOL_VERSION - 1, PROTOCOL_VERSION) })
+                        } else {
+                            serde_json::json!({ "kind": "ok" })
+                        };
+                        let mut frame = serde_json::json!({ "frame": "response", "id": asked["id"] });
+                        for (key, value) in res.as_object().unwrap() {
+                            frame[key] = value.clone();
+                        }
+                        let mut out = frame.to_string();
+                        out.push('\n');
+                        if write.write_all(out.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_of_another_protocol_is_refused_and_can_still_be_asked_to_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+        an_older_host(&sock).await;
+        let refused = HostClient::connect(&sock, "cf4").await.err().expect("a host of another protocol is refused");
+        assert!(matches!(&refused, ClientError::Protocol(said) if said.contains("expected protocol")), "{refused}");
+        // To be stopped, it is spoken to whatever its protocol.
+        let (client, _) = HostClient::connect_any(&sock, "cf4").await.unwrap();
+        assert!(matches!(client.request(HostRequest::Shutdown).await.unwrap(), HostResponse::Ok));
+    }
 
     #[tokio::test]
     async fn v0_04_decoupled_host_survives_client_disconnect_and_reattaches_under_200ms() {
