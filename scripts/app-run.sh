@@ -97,10 +97,11 @@ quit_window() {
 }
 # Asks the host to stop: what cf4 said, and its exit code.
 stop_host() { CONSENSFLOW4_HOME="$RUN/home" "$ROOT/target/debug/cf4" host stop; }
-# The host processes run from this build, by name and the program's path (no command line read).
+# The run's own host: the cf-host process that holds the run's socket open (no command line
+# read). Another host of this build may run on another home, the person's own among them.
 host_pids() {
   for pid in $(pgrep -x cf-host 2> /dev/null); do
-    [ "$(ps -o comm= -p "$pid" 2> /dev/null)" = "$ROOT/target/debug/cf-host" ] && echo "$pid"
+    lsof -a -p "$pid" -U -F n 2> /dev/null | grep -qxF "n$RUN/home/host.sock" && echo "$pid"
   done
   return 0
 }
