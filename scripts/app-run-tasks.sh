@@ -4,14 +4,17 @@
 #   T2  two tasks given to the member at once from New task, one by role and tier, one by name:
 #       each starts in a terminal of its own, opened from its card;
 #   T3  each picks a number in its own conversation, then asks you a question and waits;
-#   T4  the app quits and the host stops while both wait; opened again and resumed, each
-#       terminal comes back, each task still waiting;
-#   T5  only the first question answered in the inbox;
+#   T4  the app quits and the host stops while both wait; opened again, the project is paused,
+#       no terminal running;
+#   T5  only the first question answered in the inbox, while paused: the answer waits across the
+#       restart for a terminal not yet back; then resumed, each terminal comes back;
 #   T6  the first task finished with its answer and its own number (said only in its own
 #       conversation before the restart: so it came back on its own conversation), and accepted
 #       from its card while the second still waits for its answer: only the first's terminal ends;
 #   T7  the second answered then: it finishes, with its own number, in its own terminal (the same
-#       pane), and is accepted.
+#       pane), and is accepted;
+#   T8  nothing brought twice: each task's brief, question, answer and result on the board once
+#       (a brief or an answer brought again would have its agent ask, or finish, again).
 # The functions it uses (door, cf, q, holds, wait_for, quit_window, host_down, window_up, log,
 # pass, fail, finish) are app-run.sh's, the same on this Mac and on Windows.
 
@@ -59,28 +62,29 @@ Q2=$(grep "^m-[0-9]* · question from $M1 to you · $T2" "$OUT/messages-before-r
 [ -n "$Q1" ] && [ -n "$Q2" ] || fail "not one question for each task: $(grep question "$OUT/messages-before-restart.txt")"
 pass "T3 both mid-work: $T1 asked ($Q1), $T2 asked ($Q2); each waits for you"
 
-# T4. The app quits and the host stops with both mid-work; opened again and resumed.
+# T4. The app quits and the host stops with both mid-work; opened again, the project paused.
 quit_window
 host_down
 window_up
 cf messages --all > "$OUT/messages-after-restart.txt"
 cmp -s "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" || fail "the messages changed across the restart"
-if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
-  door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
-fi
-wait_for 180 "each task's terminal to come back" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
-holds "all([t for t in b['tasks'] if t['id']==i][0]['state']=='waiting' for i in ['$T1', '$T2']) and b['unreadForYou']==2" \
-  || fail "the two tasks are not both still waiting after the restart"
-log "terminals after the restart: $(terminals)"
-pass "T4 restarted mid-work ($HOST_ENDED): both terminals back ($(terminals)); both tasks still wait; the messages the same byte for byte"
+[ "$(door "return document.querySelectorAll('.paused').length")" != 0 ] \
+  || fail "the project was not paused after the restart: an answer could not be written before its terminals are back"
+holds "not any(t['running'] for t in (M('$M1')['terminals'] or []))" || fail "a terminal of $M1's runs while the project is paused"
+pass "T4 restarted mid-work ($HOST_ENDED): the project paused, no terminal running; the messages the same byte for byte"
 
-# T5. Only the first question answered; the second left waiting.
+# T5. The first question answered while the project is paused: the answer waits across the
+# restart, unread, for a terminal that is not running yet. Then resumed.
 door "const t = window.__t; try { t.btn('Read them'); } catch (e) { t.btn('Read it'); } return 1" > /dev/null || fail "no Read them, nor Read it"
 sleep 1.5
 door "window.__t.set('input[aria-label=\"Your answer to $Q1\"]', 'green'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q1 could not be answered"
 sleep 1
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-pass "T5 $Q1 answered green in the inbox; $Q2 left waiting"
+cf messages --all | grep -q "^m-[0-9]* · answer from you to $M1 · $T1" || fail "the answer to $Q1 is not on the board"
+door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
+wait_for 180 "each task's terminal to come back" "sorted(t['task'] for t in (M('$M1')['terminals'] or []) if t['running'])==sorted(['$T1', '$T2'])"
+log "terminals after the restart: $(terminals)"
+pass "T5 $Q1 answered green while the project was paused, before its terminal was back; resumed: both terminals back ($(terminals)); $Q2 left waiting"
 
 # T6. The first finished with its answer and its own number, and accepted while the second still
 # waits for its answer: only the first's terminal ends.
@@ -131,4 +135,14 @@ accept "$T2"
 wait_for 30 "$M1's terminals to end" "not any(t['running'] for t in (M('$M1')['terminals'] or []))"
 pass "T7 $Q2 answered fox after $T1 was accepted; $T2 finished with fox and its own number in its own terminal ($PANE2), accepted from its card; no terminal of $M1's left"
 cf messages --all > "$OUT/messages.txt"
+# Nothing brought twice: each task's brief, its question, its answer and its result once. A
+# brief or an answer brought again after the restart would have its agent ask again, or
+# finish again.
+for T in "$T1" "$T2"; do
+  for kind in "task from you to $M1" "question from $M1 to you" "answer from you to $M1" "result from $M1 to you"; do
+    [ "$(grep -c "^m-[0-9]* · $kind · $T\$" "$OUT/messages.txt")" = 1 ] || fail "$T has not one $kind: $(grep " · $T\$" "$OUT/messages.txt" | tr '\n' ';')"
+  done
+done
+[ "$(grep -c "^m-[0-9]* · " "$OUT/messages.txt")" = 8 ] || fail "more on the board than the two tasks' eight messages (messages.txt)"
+pass "T8 nothing brought twice: each task's brief, question, answer and result once, eight messages in all"
 finish 0
