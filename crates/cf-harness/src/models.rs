@@ -1,0 +1,185 @@
+//! How each harness's model list is read: what is started, what is written to it, and what its
+//! answers mean, as ConsensFlow 3 reads them (its readers' parsers and their recorded answers).
+//! The adapters stay pure: a read is a conversation described here, and run by the host through
+//! `cf-process` (`cf_process::Program::converse`), with one bound for the whole of it.
+//!
+//! A read is an [`Exchange`]: lines to write as the program starts, then each line the program
+//! writes, and the passing of time with none (a read that asks again until its answer stands
+//! still), until it is done or the program ends. What it was told then makes the listing, or
+//! says why there is none. A list read before is never put in a failed read's place.
+
+use std::path::PathBuf;
+
+use cf_proto::models::ModelListing;
+
+/// What an exchange wants next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// Write these lines to the program's input, each followed by a line end.
+    Write(Vec<String>),
+    /// Nothing to write: go on reading.
+    Read,
+    /// It has what it needs: the read is over, and the program is ended.
+    Done,
+}
+
+/// How the program's run ended, for the listing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ended {
+    /// When the read was made, in milliseconds since the epoch.
+    pub at: i64,
+    /// Its exit code, where it ended by itself before the exchange was done.
+    pub code: Option<i32>,
+    /// The last of what it wrote to its error stream (at most 4 KiB).
+    pub stderr: String,
+    /// The program ended by itself, before the exchange said it was done.
+    pub by_itself: bool,
+    /// The contents of [`ModelRead::also_read`], where it names a file that could be read.
+    pub also: Option<String>,
+}
+
+/// One conversation with a harness about its models.
+pub trait Exchange: Send {
+    /// The lines written as the program starts.
+    fn start(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// A line the program wrote to its output. `at_ms` is the time since it started.
+    ///
+    /// # Errors
+    /// Why the read failed, when this line says so (a refusal).
+    fn line(&mut self, line: &str, at_ms: u64) -> Result<Step, String>;
+    /// No line came for a while. `at_ms` is the time since it started.
+    ///
+    /// # Errors
+    /// Why the read failed, when the passing of time says so.
+    fn tick(&mut self, _at_ms: u64) -> Result<Step, String> {
+        Ok(Step::Read)
+    }
+    /// The listing, from what the exchange was told, once it is done or the program ended.
+    ///
+    /// # Errors
+    /// Why there is none, in words a picker shows.
+    fn listing(self: Box<Self>, ended: &Ended) -> Result<ModelListing, String>;
+}
+
+/// A harness's model read: the program, what is added for it, and the exchange.
+pub struct ModelRead {
+    /// The harness's own program, found where programs are.
+    pub program: String,
+    pub args: Vec<String>,
+    /// Added to the host's environment for this run.
+    pub env: Vec<(String, String)>,
+    /// Where it runs; the host's own folder when none.
+    pub cwd: Option<PathBuf>,
+    /// A folder the read needs made before it starts (Claude Code's config folder of
+    /// ConsensFlow's own).
+    pub make: Option<PathBuf>,
+    /// A file read after the run, whose contents reach [`Exchange::listing`] (Codex's record of
+    /// when it last fetched its list, to say a list is not the account's as of now).
+    pub also_read: Option<PathBuf>,
+    /// The bound on the whole read, in milliseconds.
+    pub bound_ms: u64,
+    /// How the list is read, as the person could run it.
+    pub how: &'static str,
+    pub exchange: Box<dyn Exchange>,
+}
+
+impl std::fmt::Debug for ModelRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelRead")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &self.env)
+            .field("cwd", &self.cwd)
+            .field("how", &self.how)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An exchange that writes nothing and keeps every line, for a program that prints its list and
+/// ends (`agy models`, `devin models list`): the listing is `parse` of the whole of what it
+/// printed, or the program's own words where it ended with a failure.
+pub struct Whole {
+    printed: String,
+    limit: usize,
+    parse: fn(&str, i64) -> Result<ModelListing, String>,
+    how: &'static str,
+}
+
+impl Whole {
+    /// Keeps at most `limit` bytes of what is printed.
+    pub fn new(limit: usize, how: &'static str, parse: fn(&str, i64) -> Result<ModelListing, String>) -> Self {
+        Self {
+            printed: String::new(),
+            limit,
+            parse,
+            how,
+        }
+    }
+}
+
+impl Exchange for Whole {
+    fn line(&mut self, line: &str, _at_ms: u64) -> Result<Step, String> {
+        if self.printed.len() + line.len() + 1 > self.limit {
+            return Err(format!("{} printed more than {} bytes", self.how, self.limit));
+        }
+        self.printed.push_str(line);
+        self.printed.push('\n');
+        Ok(Step::Read)
+    }
+
+    fn listing(self: Box<Self>, ended: &Ended) -> Result<ModelListing, String> {
+        match ended.code {
+            // It said why itself: on its error stream, or where it prints its list.
+            Some(code) if code != 0 => {
+                let said = if ended.stderr.trim().is_empty() { self.printed.trim() } else { ended.stderr.trim() };
+                let said = said.strip_prefix("Error: ").unwrap_or(said);
+                Err(if said.is_empty() {
+                    format!("{} ended with exit {code}", self.how)
+                } else {
+                    format!("{}: {said}", self.how)
+                })
+            }
+            _ => (self.parse)(&self.printed, ended.at),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(text: &str, at: i64) -> Result<ModelListing, String> {
+        if text.trim().is_empty() {
+            return Err("it lists no model".to_owned());
+        }
+        Ok(ModelListing::read(
+            text.lines().map(|line| cf_proto::ModelChoice::new(line, line)).collect(),
+            at,
+            "a test",
+        ))
+    }
+
+    #[test]
+    fn a_whole_answer_is_parsed_once_the_program_ends_and_a_failure_says_its_own_words() {
+        let mut whole = Box::new(Whole::new(64, "lister", listed));
+        assert_eq!(whole.line("a", 1), Ok(Step::Read));
+        assert_eq!(whole.line("b", 2), Ok(Step::Read));
+        let listing = whole.listing(&Ended { at: 9, code: Some(0), by_itself: true, ..Ended::default() }).unwrap();
+        assert_eq!(listing.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(listing.read_at, Some(9));
+        // Ended with a failure: its own words, from its error stream, or else what it printed.
+        let refused = Box::new(Whole::new(64, "lister", listed));
+        let ended = Ended { code: Some(1), stderr: "Error: Please sign in\n".to_owned(), ..Ended::default() };
+        assert_eq!(refused.listing(&ended).unwrap_err(), "lister: Please sign in");
+        let mut printed = Box::new(Whole::new(64, "lister", listed));
+        printed.line("Not logged in.", 0).unwrap();
+        assert_eq!(printed.listing(&Ended { code: Some(2), ..Ended::default() }).unwrap_err(), "lister: Not logged in.");
+        let silent = Box::new(Whole::new(64, "lister", listed));
+        assert_eq!(silent.listing(&Ended { code: Some(3), ..Ended::default() }).unwrap_err(), "lister ended with exit 3");
+        // More than it may print is no list.
+        let mut long = Box::new(Whole::new(4, "lister", listed));
+        assert!(long.line("abcdef", 0).is_err());
+    }
+}

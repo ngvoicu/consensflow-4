@@ -44,6 +44,37 @@ const FLAGS: &[Flag] = &[
 /// The variable `agy` names the agent's conversation in, for the commands the agent runs.
 const CONVERSATION_IN_ENV: &str = "ANTIGRAVITY_CONVERSATION_ID";
 
+/// How agy's models are read, as the person could run it.
+const MODELS_HOW: &str = "agy models";
+
+/// The models `text`, what `agy models` printed, lists: one line each, the slug `--model` takes,
+/// then a tab (what agy prints) or two spaces (what its docs show), then the label. The effort is
+/// part of each slug, so no model here has a choice of effort, and agy marks no default. Fails
+/// where it lists none (ConsensFlow 3's reader).
+pub(crate) fn models_listed(text: &str, at: i64) -> Result<cf_proto::ModelListing, String> {
+    let mut models: Vec<cf_proto::ModelChoice> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((slug, label)) = line.split_once('\t').or_else(|| line.split_once("  ")) else {
+            continue;
+        };
+        let (slug, label) = (slug.trim(), label.trim());
+        if slug.is_empty()
+            || label.is_empty()
+            || slug.contains(char::is_whitespace)
+            || !slug.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '/' | ':'))
+            || models.iter().any(|model| model.id == slug)
+        {
+            continue;
+        }
+        models.push(cf_proto::ModelChoice::new(slug, label));
+    }
+    if models.is_empty() {
+        return Err("agy lists no model".to_owned());
+    }
+    Ok(cf_proto::ModelListing::read(models, at, MODELS_HOW))
+}
+
 pub struct Agy;
 
 impl Harness for Agy {
@@ -59,6 +90,21 @@ impl Harness for Agy {
     /// (`-c`) say which conversation it is to be in.
     fn names_a_conversation(&self, own_args: &[String]) -> bool {
         crate::any_option(own_args, &["--conversation", "-r", "--resume", "--continue", "-c"])
+    }
+
+    /// `agy models`: signed out, it fails ("Please sign in to view available models").
+    fn model_read(&self, _home: &std::path::Path) -> Option<crate::models::ModelRead> {
+        Some(crate::models::ModelRead {
+            program: "agy".to_owned(),
+            args: vec!["models".to_owned()],
+            env: Vec::new(),
+            cwd: None,
+            make: None,
+            also_read: None,
+            bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
+            how: MODELS_HOW,
+            exchange: Box::new(crate::models::Whole::new(1 << 20, MODELS_HOW, models_listed)),
+        })
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -234,6 +280,44 @@ mod tests {
             assert!(Agy.names_a_conversation(&own), "{own:?}");
         }
         assert!(!Agy.names_a_conversation(&["--mode".to_owned(), "plan".to_owned()]));
+    }
+
+    const LISTED: &str = "Fetching available models...\n\
+gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n\
+gemini-4-neon-high             Gemini 4 Neon (High)\n\
+gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
+...\n";
+
+    #[test]
+    fn each_line_of_its_model_list_is_a_model_with_its_slug_and_label() {
+        let listing = models_listed(LISTED, 7).unwrap();
+        let ids: Vec<&str> = listing.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-3.6-flash-medium"]);
+        assert_eq!(listing.models[1].label, "Gemini 4 Neon (High)");
+        assert!(listing.models.iter().all(|m| m.efforts.is_empty()));
+        assert_eq!(listing.read_at, Some(7));
+        assert_eq!(listing.default_model().map(|m| m.id.as_str()), Some("gemini-4-neon-xhigh"));
+    }
+
+    #[test]
+    fn a_sign_in_refusal_or_an_empty_list_is_no_listing() {
+        assert_eq!(models_listed("Error: Please sign in to view available models.\n", 0).unwrap_err(), "agy lists no model");
+        assert!(models_listed("", 0).is_err());
+        // Signed out, agy ends with a failure: its own words.
+        let mut read = Agy.model_read(Path::new("/home")).unwrap();
+        assert_eq!((read.program.as_str(), read.args.as_slice()), ("agy", &["models".to_owned()][..]));
+        read.exchange.line("Error: Please sign in to view available models.", 0).unwrap();
+        let ended = crate::models::Ended { code: Some(1), by_itself: true, ..Default::default() };
+        assert_eq!(read.exchange.listing(&ended).unwrap_err(), "agy models: Please sign in to view available models.");
+    }
+
+    #[test]
+    fn the_list_agy_printed_for_a_signed_in_account_names_gpt_oss_120b() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy/live/models.txt");
+        let listing = models_listed(&std::fs::read_to_string(file).unwrap(), 1).unwrap();
+        assert_eq!(listing.models.len(), 6);
+        let oss = listing.models.iter().find(|model| model.id == "gpt-oss-120b-medium").unwrap();
+        assert_eq!(oss.label, "GPT-OSS 120B (Medium)");
     }
 
     #[test]

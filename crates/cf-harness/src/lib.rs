@@ -17,6 +17,7 @@ pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod devin;
+pub mod models;
 pub mod muse;
 pub mod pi;
 
@@ -206,6 +207,11 @@ pub trait Harness: Send + Sync {
     /// then adds none of its own.
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
         false
+    }
+    /// How the harness's models are read, with no model turn: `home` is ConsensFlow 4's own
+    /// folder, for a read that needs a folder of its own. None where the adapter reads none.
+    fn model_read(&self, _home: &Path) -> Option<models::ModelRead> {
+        None
     }
 }
 
