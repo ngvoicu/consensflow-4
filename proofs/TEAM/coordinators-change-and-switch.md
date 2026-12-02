@@ -170,6 +170,11 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
 - **It stopped in the correction phase** with "no Review in For you". The runner pressed Review the moment the board's count changed, before the window showed it. The runner now waits up to 10 s, and keeps what the window showed when the button is not there.
 - **Not run again:** one attempt was allowed. agy stays pending.
 
+**agy, attempts 2 and 3** (the owner's yes for each):
+- **Attempt 2** ([record](runs/app-agy-attempt-2/)) stopped at step 3 on a sign-in that was not there: agy shows a sign-in line for a moment as it starts. The runner now waits 20 s before taking a sign-in as real.
+- **Attempt 3** ([record](runs/app-agy-attempt-3/)): 11 of 12, on `gemini-4-hydrogen-high` picked from agy's list. All five, both reopens, and lead1 back in its own conversation after the reopen ("You chose hi for hello.txt, and sent back the defect…"). No harness question; agy's settings files kept their times.
+- **Step 12, the Switch, stopped on the runner:** it looked for another effort of the same model, and agy's models carry their effort in their names. The runner now switches to another model of the list where the model lists no other effort. Not run again.
+
 ## The remaining roles (phase 4)
 
 **Four roles with tiers** (`20c8521`): frontend designer, architect, researcher, integrator.

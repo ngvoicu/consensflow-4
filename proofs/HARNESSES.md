@@ -25,7 +25,7 @@ Mac runs unless the column says otherwise.
 | **Pi** | ✅ ([run](TEAM/runs/app-tasks-mac/)) | ◐ the board's extension is added beside yours | ◐ the board's server comes through its extension | ◐ not tried | ◐ not tried | ✅ two tasks, each on its own conversation after a restart ([run](TEAM/runs/app-tasks-mac/)) |
 | **Devin** | ✅ ([run](TEAM/runs/milestone-devin/)) | ◐ | ◐ yours load as usual; the board reaches it by `cf4` commands | ◐ not tried | ◐ not tried | ✗ no Devin conversation is kept yet (TEAM-33) |
 | **Muse Code** | ✅ ([run](TEAM/runs/milestone-muse/)) | ◐ per-run `-c` settings, nothing saved | ◐ the board's server beside yours | ◐ not tried | ◐ not tried | ✅ the Lead remembers after the reopen ([run](TEAM/runs/milestone-muse/)) |
-| **agy** | ✅ its list read signed in ([attempt](TEAM/runs/app-agy-attempt/)) | ◐ the launch's settings add to yours | ◐ yours load as usual; the board reaches it by `cf4` commands | ◐ not tried | ◐ not tried | ◐ by the id agy gives its conversation; pending its live run |
+| **agy** | ✅ its list read signed in ([attempt](TEAM/runs/app-agy-attempt/)) | ◐ the launch's settings add to yours | ◐ yours load as usual; the board reaches it by `cf4` commands | ◐ not tried | ◐ not tried | ✅ by the id agy gives its conversation: the Lead remembers after the reopen ([run](TEAM/runs/app-agy-attempt-3/)) |
 
 ## 2. What the board needs from each
 
