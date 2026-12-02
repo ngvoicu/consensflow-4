@@ -1902,12 +1902,8 @@ impl BoardRuntime {
     /// task was accepted is ended by the accept itself; this is for whatever else took a task
     /// out of a member's hand. Not waited for: whoever holds the board's turn may be doing it.
     fn end_what_is_held_no_more(&self) {
-        let held_no_more: Vec<PaneKey> = self
-            .slots()
-            .keys()
-            .filter(|key| key.task.is_some())
-            .copied()
-            .collect::<Vec<_>>()
+        let of_tasks: Vec<PaneKey> = self.slots().keys().filter(|key| key.task.is_some()).copied().collect();
+        let held_no_more: Vec<PaneKey> = of_tasks
             .into_iter()
             .filter(|key| {
                 let held = self.board.ledger().open_tasks_of(key.member).map(|open| open.iter().any(|task| Some(task.id) == key.task));
