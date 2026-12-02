@@ -170,7 +170,7 @@ The owner: "rerun Pi in the native Windows app with the new picker, starting the
 - Nor is `CF4_HOST_BIN` set for the account or the machine (`where.txt`: both empty).
 - **What still differs from a double-click:** the build has the test door; the window is given its run's home (`CONSENSFLOW4_HOME`) and its door's name (`CF4_TEST_DOOR`), so that the run does not touch a ConsensFlow 4 home of the person's there; and the desktop agent was started by a one-run scheduled task, deleted after the run.
 
-**The run** (`WINDOWS_HOST=zeewin2 scripts/app-run.sh pi`, built from `963ee2b` with the agent change; [records](runs/app-pi-windows-picker-passed/)).
+**The run** (`WINDOWS_HOST=zeewin2 scripts/app-run.sh pi`; [records](runs/app-pi-windows-picker-passed/)). Built from the working tree at that time: `963ee2b` with the agent change, and perhaps one more method in `crates/cf-engine/src/telling.rs` (`Telling::at_rest`, written during the build and not yet called by anything).
 
 | What | Seen |
 |---|---|

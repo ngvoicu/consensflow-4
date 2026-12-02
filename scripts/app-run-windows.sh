@@ -23,7 +23,10 @@
 # The window is started as from Explorer, in its run's home rather than its own folder, and is
 # not told where cf-host.exe is: it finds it beside itself. What differs from a double-click:
 # the build has the test door, and the window is given its run's home and its door's name.
-# Nothing is set on the machine beyond that folder: no scheduled task, no setting.
+# The scripts set nothing on the machine beyond that folder: no scheduled task, no setting. The
+# agent is started by the person on the desktop. In the runs of 2026-12-02 it was started from
+# the Mac instead, by a one-run scheduled task (Register-ScheduledTask, interactive, for the
+# signed-in account) deleted after the run; that is done only with the owner's yes.
 #
 # The harnesses' settings files there: names and times only, before and after the run
 # (settings-before.txt, settings-after.txt in the run's out folder).

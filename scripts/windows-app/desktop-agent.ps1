@@ -2,7 +2,9 @@
 # this Windows desktop, when the Mac's scripts/app-run-windows.sh asks. The person starts it once,
 # in PowerShell on the desktop, because a window needs the desktop session: ssh lands in session
 # 0, where WebView2 cannot make its view ("Invalid window handle"), and nothing that runs there may
-# start a program on the desktop without a scheduled task or a setting, which this does not make.
+# start a program on the desktop without a scheduled task or a setting, which this does not make
+# (a one-run scheduled task that starts this agent is the one exception, made only with the
+# owner's yes, and deleted after the run: scripts/app-run-windows.sh).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Temp\cf4-win-app\bin\desktop-agent.ps1"
 #
