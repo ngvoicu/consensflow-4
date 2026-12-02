@@ -28,6 +28,8 @@
 #   SCENARIO=tasks  after the team, the two-task scenario instead (scripts/app-run-tasks.sh):
 #                   two tasks for one team member at once, a restart mid-work, each finished and
 #                   accepted apart
+#   BROWSER=1       with SCENARIO=tasks: the first task also reads a word from a page this run
+#                   serves, with the browser tool of the person's own Playwright plugin
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
@@ -154,6 +156,7 @@ $1"
 holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
 
 stop_all() {
+  [ -z "${PAGE_PID:-}" ] || kill "$PAGE_PID" 2> /dev/null || true
   quit_window
   stop_host > "$OUT/host-stop-at-end.txt" 2>&1 || true
 }

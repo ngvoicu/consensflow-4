@@ -15,6 +15,10 @@
 #       pane), and is accepted;
 #   T8  nothing brought twice: each task's brief, question, answer and result on the board once
 #       (a brief or an answer brought again would have its agent ask, or finish, again).
+# With BROWSER=1, the first task also opens a page this run serves on this Mac with the browser
+# tool of the person's own plugin (Playwright's, through its MCP server), and finishes with the
+# word the page shows once its script has run. The page's server writes down who asked for it:
+# the word in the result, and a browser's visit there, show the browser tool was used.
 # The functions it uses (door, cf, q, holds, wait_for, quit_window, host_down, window_up, log,
 # pass, fail, finish) are app-run.sh's, the same on this Mac and on Windows.
 
@@ -31,10 +35,49 @@ give() {
     || fail "the task $1 could not be given"
   sleep 1
 }
+# The page for BROWSER=1: its word is put on the page by its script, and each visit is written
+# down with whoever asked.
+serve_page() {
+  WORD=$(python3 -c 'import random; print(random.choice(["lantern", "harbour", "meadow", "copper", "falcon", "thistle"]))')
+  cat > "$OUT/page-server.py" <<'PY'
+import http.server, json, sys
+word, visits, port_file = sys.argv[1], sys.argv[2], sys.argv[3]
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(visits, "a") as f:
+            f.write(self.path + "\t" + self.headers.get("User-Agent", "") + "\n")
+        body = ("<!doctype html><title>The word</title><p id=w>(the word comes with the page's script)</p>"
+                "<script>document.getElementById('w').textContent = " + json.dumps(word[::-1])
+                + ".split('').reverse().join('');</script>").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Page)
+with open(port_file, "w") as f:
+    f.write(str(server.server_address[1]))
+server.serve_forever()
+PY
+  : > "$OUT/page-visits.txt"
+  python3 -I "$OUT/page-server.py" "$WORD" "$OUT/page-visits.txt" "$OUT/page-port.txt" > /dev/null 2>&1 &
+  PAGE_PID=$!
+  n=0
+  until [ -s "$OUT/page-port.txt" ]; do n=$((n + 1)); [ "$n" -le 50 ] || fail "the page's server did not start"; sleep 0.1; done
+  PAGE_URL="http://127.0.0.1:$(cat "$OUT/page-port.txt")/"
+  log "the page for the browser: $PAGE_URL, its word $WORD"
+}
+browser_brief() {
+  printf ' Before you finish, open %s in a browser with your Playwright browser tool (its MCP server; install nothing, and use no other tool or site for it), and read the word the page shows. Then finish with: cf4 task finish "<my answer> <the number you picked> <the word>".' "$PAGE_URL"
+}
 terminals() { q "print(' '.join(t['task'] + ':' + ('running' if t['running'] else 'not') for t in (M('$M1')['terminals'] or [])))"; }
 
 # T2. Two tasks at once.
-give "Which colour" "$(brief_of colour)" "route:$ROLE:standard"
+BRIEF1=$(brief_of colour)
+if [ "${BROWSER:-}" = 1 ]; then serve_page; BRIEF1="$BRIEF1$(browser_brief)"; fi
+give "Which colour" "$BRIEF1" "route:$ROLE:standard"
 give "Which animal" "$(brief_of animal)" "$M1"
 wait_for 30 "both tasks to be $M1's" "len([t for t in b['tasks'] if t['assignee']=='$M1' and t['state'] not in ('lined', 'backlog')])==2"
 T1=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which colour'][0])")
@@ -109,6 +152,11 @@ accept() {
 pane_of() { q "print(''.join(t['paneId'] for t in (M('$M1')['terminals'] or []) if t['task']=='$1' and t['running']))"; }
 wait_for "$LIMIT" "$T1 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T1'][0]['state']=='done'"
 check_result "$T1" green
+if [ "${BROWSER:-}" = 1 ]; then
+  printf '%s' "$RESULT" | grep -qi "$WORD" || fail "$T1's result does not carry the page's word $WORD: $RESULT"
+  grep -qi "chrome" "$OUT/page-visits.txt" || fail "no browser asked for the page (page-visits.txt: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';'))"
+  log "$T1 read $WORD from the page; the page's visits: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';')"
+fi
 PANE2=$(pane_of "$T2")
 [ -n "$PANE2" ] || fail "$T2 has no running terminal before $T1 is accepted"
 holds "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='waiting'" || fail "$T2 does not wait for its answer as $T1 is accepted"
