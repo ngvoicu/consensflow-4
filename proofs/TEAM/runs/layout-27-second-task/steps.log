@@ -1,0 +1,15 @@
+T-1  queued  w1  First
+One.
+layout made: 27
+layout now: 28; kept: board.sqlite3.layout-27
+T-2  queued  w1  Second
+Two.
+project (/private/tmp/cf4-layout-27.PBIUnV/project)
+Team
+  lead1  lead  pi  idle
+  w1  standard worker  pi  idle  holds T-1, T-2  2 unread
+    T-1's terminal: idle
+    T-2's terminal: idle
+Tasks
+  T-1  queued  w1  First
+  T-2  queued  w1  Second
