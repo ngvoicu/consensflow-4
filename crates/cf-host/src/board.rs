@@ -56,6 +56,7 @@ fn only_looks(call: &BoardCall) -> bool {
         BoardCall::Show
             | BoardCall::ProjectList
             | BoardCall::Harnesses
+            | BoardCall::SuggestedTeam
             | BoardCall::Models { .. }
             | BoardCall::TaskShow { .. }
             | BoardCall::ForYou
@@ -973,6 +974,11 @@ impl BoardRuntime {
                 harnesses.sort_by(|a, b| a.id.cmp(&b.id));
                 Ok(BoardReply::Harnesses { harnesses })
             }
+            BoardCall::SuggestedTeam => {
+                let known: Vec<&str> = self.harnesses.keys().copied().collect();
+                let team = crate::suggested::suggested_team(&known).map_err(refused)?;
+                Ok(BoardReply::SuggestedTeam { team })
+            }
             BoardCall::Models { harness, refresh } => {
                 self.known_harness(&harness)?;
                 let (listing, read) = self.models_of(&harness, refresh);
@@ -1023,6 +1029,7 @@ impl BoardRuntime {
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectList
             | BoardCall::Harnesses
+            | BoardCall::SuggestedTeam
             | BoardCall::Models { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(

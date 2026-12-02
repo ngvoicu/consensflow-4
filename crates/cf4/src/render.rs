@@ -417,6 +417,14 @@ pub fn reply(reply: &BoardReply) -> String {
             out
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
+        BoardReply::SuggestedTeam { team } => team.members.iter().fold(format!("{}\n", team.about), |mut out, one| {
+            let roles: Vec<&str> = one.roles.iter().map(|role| role.word()).collect();
+            let runs: Vec<&str> = [one.model.as_deref(), one.effort.as_deref()].into_iter().flatten().collect();
+            let tier = one.tier.map(|tier| format!("{} ", tier.word())).unwrap_or_default();
+            let runs = if runs.is_empty() { String::new() } else { format!(" · {}", runs.join(" · ")) };
+            let _ = writeln!(out, "  {tier}{} on {}{runs}", roles.join(", "), one.harness);
+            out
+        }),
         BoardReply::Member { member } => match &member.backup_of {
             Some(of) => format!(
                 "{} ({}) is {of}'s backup: it takes {of}'s tasks only when {of} cannot run them.\n",

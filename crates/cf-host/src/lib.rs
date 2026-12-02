@@ -7,6 +7,7 @@ pub mod models;
 pub mod registry;
 pub mod relay;
 pub mod server;
+pub mod suggested;
 pub mod wire;
 
 pub use board::{BoardConfig, BoardRuntime, Leftovers};

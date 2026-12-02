@@ -280,6 +280,35 @@ pub struct MemberSpec {
     pub backup_of: Option<String>,
 }
 
+/// The team ConsensFlow suggests, as it is shipped (ConsensFlow 3's): what it is, and its
+/// members. The window fills a team's empty slots from it, at models and efforts a fresh read
+/// lists, and the person saves it; it replaces nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SuggestedTeam {
+    pub about: String,
+    pub members: Vec<SuggestedMember>,
+}
+
+/// One member of the suggested team: its harness, model, effort and tier, and the roles it
+/// holds at that tier, its first its role. The image designer names no model, effort or tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SuggestedMember {
+    pub harness: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub tier: Option<Tier>,
+    pub roles: Vec<MemberRole>,
+    #[serde(default)]
+    pub designer: bool,
+}
+
 /// A harness this host can run a member on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -508,6 +537,8 @@ pub enum BoardCall {
     },
     /// The harnesses this host can run a member on.
     Harnesses,
+    /// The team ConsensFlow suggests, as it is shipped. Only looks.
+    SuggestedTeam,
     /// The models a harness lists, read from it now: one read per harness at a time, which an
     /// ask made before it began shares; `refresh` reads anew whatever is reading (Pi's first
     /// updates its own catalog).
@@ -765,6 +796,9 @@ pub enum BoardReply {
     },
     Harnesses {
         harnesses: Vec<HarnessView>,
+    },
+    SuggestedTeam {
+        team: SuggestedTeam,
     },
     /// A harness's models as one read listed them, or no model and why. `read` names that read,
     /// for a pick to be checked against; none where nothing was listed.

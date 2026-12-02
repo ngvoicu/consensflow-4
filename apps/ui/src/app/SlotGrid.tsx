@@ -14,6 +14,8 @@ export interface SlotCard {
   runsOn: string;
   state: string;
   backup: string | null;
+  /** From the suggested team, not saved yet: its Remove takes it out of the suggestion. */
+  suggested?: boolean;
 }
 
 /** "standard reviewer", or "image designer" for its one slot. */
@@ -49,7 +51,7 @@ export function SlotGrid({
     return (
       <td key={tier ?? "one"} aria-label={`the ${slot} slot`} colSpan={role === "designer" ? TIERS.length : undefined}>
         {here.map((card) => (
-          <div key={card.name} className="slot-card">
+          <div key={card.name} className={card.suggested ? "slot-card suggested" : "slot-card"}>
             <span className="member-name">@{card.name}</span>
             <span className="member-meta">{card.runsOn}</span>
             <span className="member-meta">{card.state}</span>

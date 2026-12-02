@@ -10,6 +10,7 @@ import { Dialog } from "./parts";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, pickWaits, readWords, revalidated, useModels } from "./models";
 import { DESCRIPTION_MOST, DESIGNER_HARNESS, draftOf, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, roleName, roleWords, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
 import { type SlotCard, SlotGrid } from "./SlotGrid";
+import { fillSuggested, type SuggestedFill } from "./suggested";
 import type { Tier } from "../bindings/Tier";
 import { harnessName } from "./words";
 
@@ -487,6 +488,34 @@ export function OwnHands({ draft, onChange, about }: { draft: MemberDraft; onCha
   );
 }
 
+/**
+ * The suggested team's button, and what it said: what the team is, and each member it could
+ * not fill. In Project settings, the suggestion waiting to be saved has its own buttons.
+ */
+function SuggestLine({ suggestion, onSuggest, children }: { suggestion: { about: string; said: string[] } | null; onSuggest: () => void; children?: ReactNode }) {
+  return (
+    <div className="slot-suggest">
+      {suggestion ? (
+        <>
+          <p className="dialog-help">{suggestion.about}</p>
+          {suggestion.said.map((line) => (
+            <p key={line} className="dialog-note" role="status">
+              {line}
+            </p>
+          ))}
+        </>
+      ) : null}
+      <p className="slot-suggest-tools">
+        {children ?? (
+          <button type="button" className="quiet-button" onClick={onSuggest}>
+            Suggest a team
+          </button>
+        )}
+      </p>
+    </div>
+  );
+}
+
 /** The next free name of the form `<prefix><n>`. */
 const nextName = (prefix: string, taken: string[]) => {
   let n = 1;
@@ -544,22 +573,59 @@ export function NewProjectDialog({
       })
       .find((why) => why !== null) ?? null;
 
-  // Each member placed in its slot once its tier is chosen; each form drawn in its role's row.
+  // Each member placed in its slots once its tier is chosen, its own part where it holds its
+  // role; each form drawn in its role's row.
+  const draftRoles = (draft: MemberDraft): TakingRole[] => (draft.roles && draft.roles.length > 1 ? draft.roles : [draft.role]);
   const newCards: SlotCard[] = workers.flatMap(({ draft, backup }) =>
     draft.role !== "designer" && draft.tier === ""
       ? []
-      : [
-          {
-            name: draft.name,
-            role: draft.role,
-            tier: draft.role === "designer" ? null : (draft.tier as Tier),
-            own: true,
-            runsOn: [harnessName(draft.role === "designer" ? DESIGNER_HARNESS : draft.harness), draft.role === "designer" ? null : draft.model, draft.role === "designer" ? null : draft.effort].filter(Boolean).join(" · "),
-            state: "starts with the project",
-            backup: backup?.name ?? null,
-          },
-        ],
+      : draftRoles(draft).map((role) => ({
+          name: draft.name,
+          role,
+          tier: role === "designer" ? null : (draft.tier as Tier),
+          own: role === draft.role,
+          runsOn: [harnessName(draft.role === "designer" ? DESIGNER_HARNESS : draft.harness), draft.role === "designer" ? null : draft.model, draft.role === "designer" ? null : draft.effort].filter(Boolean).join(" · "),
+          state: "starts with the project",
+          backup: backup?.name ?? null,
+        })),
   );
+  // The role's Remove: that role taken away where it holds more, else the member taken out.
+  const removeNew = (card: SlotCard) =>
+    setWorkers((was) =>
+      was.flatMap((one) => {
+        if (one.draft.name !== card.name) {
+          return [one];
+        }
+        const roles = draftRoles(one.draft).filter((role) => role !== card.role);
+        const first = roles[0];
+        return first === undefined ? [] : [{ ...one, draft: { ...one.draft, role: first, roles: roles.length > 1 ? roles : undefined }, backup: one.backup && { ...one.backup, role: first } }];
+      }),
+    );
+  // The suggested team, into the slots still empty: added as members to start, said.
+  const [suggestion, setSuggestion] = useState<{ about: string; said: string[] } | null>(null);
+  const suggest = async () => {
+    setRefusal(null);
+    const answer = await ask(bridge, null, { call: "suggestedTeam" });
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply !== "suggestedTeam") {
+      return;
+    }
+    const held = workers.flatMap(({ draft }) => (draft.role !== "designer" && draft.tier === "" ? [] : draftRoles(draft).map((role) => ({ role, tier: role === "designer" ? null : (draft.tier as Tier) }))));
+    const names = [chief.name, ...leads.map((one) => one.name), ...workers.flatMap((one) => [one.draft.name, one.backup?.name ?? ""])];
+    const installed = (harnesses ?? []).filter((one) => one.installed).map((one) => one.id);
+    const { fills, said } = fillSuggested(answer.reply.team, held, names, installed, models.reads);
+    setWorkers((was) => [
+      ...was,
+      ...fills.map((fill) => {
+        const draft: MemberDraft = { ...emptyDraft(fill.name), harness: fill.harness, model: fill.model ?? "", effort: fill.effort ?? "", read: fill.read, role: fill.roles[0] ?? "worker", tier: fill.tier ?? "", roles: fill.roles.length > 1 ? fill.roles : undefined };
+        return { draft, backup: null };
+      }),
+    ]);
+    setSuggestion({ about: answer.reply.team.about, said: fills.length === 0 ? [...said, "No slot of the suggested team is empty and can be filled here."] : said });
+  };
   const newForms: Partial<Record<TakingRole, ReactNode>> = {};
   for (const { role } of TAKING_ROLES) {
     const here = workers.flatMap((worker, at) => (worker.draft.role === role ? [{ ...worker, at }] : []));
@@ -574,7 +640,17 @@ export function NewProjectDialog({
             Name
             <input aria-label={`Name of worker ${at + 1}`} value={draft.name} onChange={(event) => setWorker(at, (one) => ({ ...one, draft: { ...one.draft, name: event.target.value } }))} required autoComplete="off" spellCheck={false} />
           </label>
-          <RoleAndTier draft={draft} onChange={(now) => setWorker(at, (one) => ({ draft: now, backup: now.role === "designer" ? null : one.backup }))} about={`worker ${at + 1}`} />
+          <RoleAndTier
+            draft={draft}
+            onChange={(now) =>
+              setWorker(at, (one) => ({
+                // Another role is its one role now.
+                draft: now.role === one.draft.role ? now : { ...now, roles: undefined },
+                backup: now.role === "designer" ? null : one.backup && { ...one.backup, role: now.role },
+              }))
+            }
+            about={`worker ${at + 1}`}
+          />
           <MemberFields draft={draft} harnesses={harnesses} models={models} onChange={(now) => setWorker(at, (one) => ({ ...one, draft: now }))} about={`worker ${at + 1}`} designer={draft.role === "designer"} />
           <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((_, i) => i !== at))}>
             Take out
@@ -721,13 +797,14 @@ export function NewProjectDialog({
             onAdd={(role, tier) =>
               setWorkers((was) => [...was, { draft: { ...emptyDraft(nextName(NAME_PREFIX[role], was.flatMap((one) => [one.draft.name, one.backup?.name ?? ""]))), role, tier: tier ?? "" }, backup: null }])
             }
-            onRemove={(card) => setWorkers((was) => was.filter((one) => one.draft.name !== card.name))}
+            onRemove={removeNew}
             onBackup={(name, what) =>
               setWorkers((was) =>
                 was.map((one) => (one.draft.name !== name ? one : { ...one, backup: what === "remove" ? null : (one.backup ?? { ...emptyDraft(`${name}-backup`.slice(0, 32)), role: one.draft.role }) })),
               )
             }
           />
+          <SuggestLine suggestion={suggestion} onSuggest={() => void suggest()} />
           <div>
             <button type="button" className="quiet-button" onClick={() => setWorkers((was) => [...was, { draft: emptyDraft(nextName("w", was.map((one) => one.draft.name))), backup: null }])}>
               Add a worker
@@ -781,7 +858,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
   // The Chief and the leads are listed; the members that take tasks are in their slots.
   const coordinators = members.filter((member) => !takesTasks(member.role));
   const backupOf = (name: string) => board.members.find((member) => member.backupOf === name) ?? null;
-  const cards: SlotCard[] = members
+  const held: SlotCard[] = members
     .filter((member) => takesTasks(member.role) && member.backupOf === null)
     .flatMap((member) => {
       const roles = rolesOf(member).filter(takesTasks) as TakingRole[];
@@ -795,11 +872,77 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
         backup: backupOf(member.name)?.name ?? null,
       }));
     });
+  // The suggested team, filled into the empty slots: shown in them until the person saves it.
+  const [suggestion, setSuggestion] = useState<{ about: string; said: string[]; fills: SuggestedFill[] } | null>(null);
+  const cards: SlotCard[] = [
+    ...held,
+    ...(suggestion?.fills ?? []).flatMap((fill) =>
+      fill.roles.map((role) => ({
+        name: fill.name,
+        role,
+        tier: fill.tier,
+        own: false,
+        runsOn: [harnessName(fill.harness), fill.model, fill.effort].filter(Boolean).join(" · "),
+        state: "suggested: not saved yet",
+        backup: null,
+        suggested: true,
+      })),
+    ),
+  ];
   // The member whose form is open, or "new" for the one being added; a backup being added
   // names whose; one opened from a slot is drawn in its role's row.
   const [open, setOpen] = useState<{ member: string | null; draft: MemberDraft; role: MemberRole; backupOf?: string; slotRole?: TakingRole } | null>(null);
   const [busy, setBusy] = useState(false);
   const [refusal, setRefusal] = useState<string | null>(null);
+  const suggest = async () => {
+    setRefusal(null);
+    const answer = await ask(bridge, null, { call: "suggestedTeam" });
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply !== "suggestedTeam") {
+      return;
+    }
+    const installed = (harnesses ?? []).filter((one) => one.installed).map((one) => one.id);
+    const { fills, said } = fillSuggested(answer.reply.team, held, board.members.map((one) => one.name), installed, models.reads);
+    setSuggestion({ about: answer.reply.team.about, said: fills.length === 0 ? [...said, "No slot of the suggested team is empty and can be filled here."] : said, fills });
+  };
+  // Each suggested member added, its other roles after it; the first refusal stops it, and
+  // what is left stays suggested.
+  const saveSuggested = async () => {
+    if (!suggestion) {
+      return;
+    }
+    setBusy(true);
+    setRefusal(null);
+    let left = [...suggestion.fills];
+    for (const fill of suggestion.fills) {
+      const [role, ...more] = fill.roles;
+      if (role === undefined) {
+        continue;
+      }
+      const calls: Parameters<typeof ask>[2][] = [
+        { call: "memberAdd", name: fill.name, role, tier: fill.tier, harness: fill.harness, model: fill.model, effort: fill.effort, read: fill.read, args: [] },
+        ...more.map((other) => ({ call: "memberRole" as const, name: fill.name, role: other, add: true })),
+      ];
+      for (const call of calls) {
+        const answer = await ask(bridge, project.slug, call);
+        if (!answer.ok) {
+          setBusy(false);
+          setRefusal(`${fill.name}: ${answer.why}`);
+          setSuggestion({ ...suggestion, fills: left });
+          onChanged();
+          return;
+        }
+      }
+      left = left.filter((one) => one !== fill);
+    }
+    setBusy(false);
+    setSuggestion(null);
+    setSaid(`${suggestion.fills.length} team members are added from the suggested team.`);
+    onChanged();
+  };
   const [said, setSaid] = useState<string | null>(null);
   // The member being added, or given another model, waits for one picked from a usable list.
   const ownOf = (name: string | null): Own => {
@@ -882,6 +1025,16 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
   };
   // The role's Remove: that role taken away, or the member taken off the team where it is its only one.
   const removeFromSlot = (card: SlotCard) => {
+    if (card.suggested) {
+      setSuggestion(
+        (was) =>
+          was && {
+            ...was,
+            fills: was.fills.flatMap((fill) => (fill.name !== card.name ? [fill] : fill.roles.length > 1 ? [{ ...fill, roles: fill.roles.filter((role) => role !== card.role) }] : [])),
+          },
+      );
+      return;
+    }
     const member = board.members.find((one) => one.name === card.name);
     if (member && rolesOf(member).length > 1) {
       void actOn({ call: "memberRole", name: card.name, role: card.role, add: false }, `${card.name} is no ${roleName(card.role)} now.`);
@@ -1016,6 +1169,18 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
             onEdit={editFromSlot}
             onBackup={backupFromSlot}
           />
+          <SuggestLine suggestion={suggestion} onSuggest={() => void suggest()}>
+            {suggestion && suggestion.fills.length > 0 ? (
+              <>
+                <button type="button" className="primary-button" disabled={busy} onClick={() => void saveSuggested()}>
+                  Save the suggested team
+                </button>
+                <button type="button" className="quiet-button" onClick={() => setSuggestion(null)}>
+                  Drop the suggestion
+                </button>
+              </>
+            ) : undefined}
+          </SuggestLine>
           {open && !open.slotRole ? form : null}
           {open ? null : (
             <div className="staff-tools">

@@ -74,6 +74,8 @@ export interface MemberDraft {
   /** For a member that takes tasks: its role, and its tier, which the person chooses. */
   role: TakingRole;
   tier: Tier | "";
+  /** Where it holds more than one role at its tier (the suggested team's): each, its role first. */
+  roles?: TakingRole[] | undefined;
 }
 
 export function draftOf(member: MemberView): MemberDraft {
@@ -104,7 +106,7 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
     args: draft.args,
     ownHands: !takesTasks(role) && draft.ownHands,
     tier: kind === "taking" && !designer && draft.tier !== "" ? draft.tier : null,
-    roles: [],
+    roles: kind === "taking" && draft.roles && draft.roles.length > 1 && draft.roles[0] === draft.role ? draft.roles : [],
     backupOf: null,
   };
 }
