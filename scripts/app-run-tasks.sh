@@ -6,10 +6,12 @@
 #   T3  each picks a number in its own conversation, then asks you a question and waits;
 #   T4  the app quits and the host stops while both wait; opened again and resumed, each
 #       terminal comes back, each task still waiting;
-#   T5  each question answered in the inbox;
-#   T6  each task finished with its answer and its own number (said only in its own conversation
-#       before the restart: so each came back on its own conversation), and accepted from its
-#       card apart: accepting the first ends only its terminal while the second goes on.
+#   T5  only the first question answered in the inbox;
+#   T6  the first task finished with its answer and its own number (said only in its own
+#       conversation before the restart: so it came back on its own conversation), and accepted
+#       from its card while the second still waits for its answer: only the first's terminal ends;
+#   T7  the second answered then: it finishes, with its own number, in its own terminal (the same
+#       pane), and is accepted.
 # The functions it uses (door, cf, q, holds, wait_for, quit_window, host_down, window_up, log,
 # pass, fail, finish) are app-run.sh's, the same on this Mac and on Windows.
 
@@ -72,17 +74,16 @@ holds "all([t for t in b['tasks'] if t['id']==i][0]['state']=='waiting' for i in
 log "terminals after the restart: $(terminals)"
 pass "T4 restarted mid-work ($HOST_ENDED): both terminals back ($(terminals)); both tasks still wait; the messages the same byte for byte"
 
-# T5. Each question answered in the inbox.
+# T5. Only the first question answered; the second left waiting.
 door "const t = window.__t; try { t.btn('Read them'); } catch (e) { t.btn('Read it'); } return 1" > /dev/null || fail "no Read them, nor Read it"
 sleep 1.5
 door "window.__t.set('input[aria-label=\"Your answer to $Q1\"]', 'green'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q1 could not be answered"
 sleep 1
-door "window.__t.set('input[aria-label=\"Your answer to $Q2\"]', 'fox'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q2 could not be answered"
-sleep 1
 door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
-pass "T5 $Q1 answered green, $Q2 answered fox, in the inbox"
+pass "T5 $Q1 answered green in the inbox; $Q2 left waiting"
 
-# T6. Each finished with its answer and its own number, and accepted apart.
+# T6. The first finished with its answer and its own number, and accepted while the second still
+# waits for its answer: only the first's terminal ends.
 number_in() { grep -o '\b[1-9][0-9][0-9]\b' "$1" | sort -u; }
 check_result() {
   T=$1; WORD=$2
@@ -101,17 +102,31 @@ accept() {
   door "window.__t.btn('Close', '.drawer'); return 1" > /dev/null || true
   wait_for 20 "$1 to be accepted" "[t for t in b['tasks'] if t['id']=='$1'][0]['state']=='finished'"
 }
+pane_of() { q "print(''.join(t['paneId'] for t in (M('$M1')['terminals'] or []) if t['task']=='$1' and t['running']))"; }
 wait_for "$LIMIT" "$T1 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T1'][0]['state']=='done'"
 check_result "$T1" green
-OTHER=$(q "print([t for t in b['tasks'] if t['id']=='$T2'][0]['state'])")
+PANE2=$(pane_of "$T2")
+[ -n "$PANE2" ] || fail "$T2 has no running terminal before $T1 is accepted"
+holds "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='waiting' and b['unreadForYou']==1" || fail "$T2 does not wait for its answer as $T1 is accepted"
 accept "$T1"
-wait_for 30 "only $T1's terminal to end" "[t['task'] for t in (M('$M1')['terminals'] or []) if t['running']]==['$T2'] or [t for t in b['tasks'] if t['id']=='$T2'][0]['state'] in ('done', 'finished')"
-AFTER_FIRST=$(terminals)
-pass "T6 $T1 finished with green and its own number, accepted from its card; $T2 was $OTHER then, and its terminal went on ($AFTER_FIRST)"
+wait_for 30 "only $T1's terminal to end" "[t['task'] for t in (M('$M1')['terminals'] or []) if t['running']]==['$T2']"
+[ "$(pane_of "$T2")" = "$PANE2" ] || fail "$T2's terminal changed as $T1 was accepted: $PANE2, now $(pane_of "$T2")"
+holds "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='waiting'" || fail "$T2 no longer waits after $T1 was accepted"
+pass "T6 $T1 finished with green and its own number, accepted from its card while $T2 waited for its answer; only $T1's terminal ended, $T2's ($PANE2) went on"
+
+# T7. The second answered after the first was accepted: it finishes in its own terminal.
+door "const t = window.__t; try { t.btn('Read it'); } catch (e) { t.btn('Read them'); } return 1" > /dev/null || fail "no Read it for $Q2"
+sleep 1.5
+door "window.__t.set('input[aria-label=\"Your answer to $Q2\"]', 'fox'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q2 could not be answered"
+sleep 1
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
 wait_for "$LIMIT" "$T2 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='done'"
 check_result "$T2" fox
+[ "$(pane_of "$T2")" = "$PANE2" ] || fail "$T2 did not finish in its own terminal: $PANE2, now $(pane_of "$T2")"
+cf screen "$M1" "$T2" > "$OUT/screen-$T2-finished.txt" 2>&1 || true
+grep -q "fox" "$OUT/screen-$T2-finished.txt" || fail "$T2's own terminal does not show its finish with fox (screen-$T2-finished.txt)"
 accept "$T2"
 wait_for 30 "$M1's terminals to end" "not any(t['running'] for t in (M('$M1')['terminals'] or []))"
-pass "T7 $T2 finished with fox and its own number, accepted from its card; no terminal of $M1's left"
+pass "T7 $Q2 answered fox after $T1 was accepted; $T2 finished with fox and its own number in its own terminal ($PANE2), accepted from its card; no terminal of $M1's left"
 cf messages --all > "$OUT/messages.txt"
 finish 0
