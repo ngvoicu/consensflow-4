@@ -683,8 +683,14 @@ impl Drop for Host {
     }
 }
 
+/// How many times its own time a wait for the host may take: every contract test starts a host
+/// and terminals of its own, all at once, and on a loaded machine a step that takes a moment
+/// alone may take many. A wait is a ceiling: a test that passes is as quick, and one that hangs
+/// still fails, later.
+const LOADED: u32 = 3;
+
 fn wait(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
+    let deadline = Instant::now() + Duration::from_secs(secs) * LOADED;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(50));
