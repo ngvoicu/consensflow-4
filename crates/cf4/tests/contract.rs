@@ -265,6 +265,21 @@ impl Harness for Scripted {
         Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
     }
 
+    /// The last `model` line of its record: `model<TAB>when<TAB><model> [effort] [fallback]`, as
+    /// a step writes it for the person's own /model (or the harness's own fallback).
+    fn record_last_used(&self, text: &str) -> Option<cf_harness::record::LastUsed> {
+        let line = text.lines().rev().find(|line| line.starts_with("model\t"))?;
+        let mut words = line.splitn(3, '\t').nth(2)?.split(' ');
+        let model = words.next()?.to_owned();
+        let rest: Vec<&str> = words.collect();
+        Some(cf_harness::record::LastUsed {
+            model,
+            effort: rest.iter().find(|word| **word != "fallback").map(|word| (*word).to_owned()),
+            at_ms: line.split('\t').nth(1).and_then(|at| at.parse().ok()),
+            by_harness: rest.contains(&"fallback"),
+        })
+    }
+
     /// A line each: who, when, what.
     fn record_entries(&self, text: &str) -> Vec<cf_harness::record::Entry> {
         text.lines()
@@ -2074,6 +2089,58 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
     scene.cf4(&["team", "switch", "lead2", "--harness", "other", "--model", "m-2"]);
     let none = scene.cf4(&["history", "--of", "lead2"]);
     assert!(none.contains("(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"), "{none}");
+}
+
+/// A lead whose step writes into its record the model the person picked in its terminal (its
+/// harness's own /model) as the turn ends; then it is stopped and started again: a reopen.
+fn a_lead_reopened_after_its_own_model(picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
+    let scene = Scene::new(Door::TypedLine);
+    let steps = a_lead_with_steps(
+        &scene,
+        &[&format!("cf4 inbox > /dev/null && printf 'model\\t%s\\t{picked}\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"")],
+    );
+    scene.cf4(&["say", "lead1", "Hello."]);
+    wait(20, "lead1's turn to end", || {
+        std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
+            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    before_the_reopen(&scene, &steps);
+    scene.cf4(&["team", "stop", "lead1"]);
+    scene.cf4(&["team", "start", "lead1"]);
+    wait(20, "lead1 to be started again", || std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() >= 2));
+    let models = std::fs::read_to_string(format!("{steps}.models")).unwrap();
+    let conversations = std::fs::read_to_string(format!("{steps}.conversations")).unwrap();
+    assert!(conversations.lines().last().is_some_and(|last| last.starts_with("taken up ")), "{conversations}");
+    let lead1 = member_shown(&scene, "lead1");
+    (MemberViewOf { model: lead1.model, effort: lead1.effort, note: lead1.note }, models.lines().last().unwrap_or_default().to_owned())
+}
+
+struct MemberViewOf {
+    model: Option<String>,
+    effort: Option<String>,
+    note: Option<String>,
+}
+
+#[test]
+fn a_reopened_lead_keeps_the_model_the_person_picked_in_its_terminal() {
+    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high", |_, _| {});
+    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-2"), Some("high"), "m-2 high"));
+    assert!(lead1.note.as_deref().is_some_and(|note| note.contains("the model picked in its terminal (its harness's own /model)")), "{:?}", lead1.note);
+}
+
+#[test]
+fn a_model_changed_on_the_board_after_the_persons_own_wins_at_the_reopen() {
+    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high", |scene, steps| {
+        scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-3", "--", steps]);
+        wait(20, "the change to be taken at rest", || std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() == 2));
+    });
+    assert_eq!((lead1.model.as_deref(), launched.as_str()), (Some("m-3"), "m-3 "));
+}
+
+#[test]
+fn a_model_the_harness_moved_to_by_itself_is_not_kept_at_the_reopen() {
+    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-2 high fallback", |_, _| {});
+    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), Some("low"), "m-1 low"));
 }
 
 #[test]

@@ -109,6 +109,13 @@ fn entries_of(harness: Option<&dyn Harness>, place: &RecordPlace<'_>, earlier: &
     let Some(name) = earlier.name.as_deref() else {
         return Err("its harness had not named it: no record of it can be looked for".to_owned());
     };
+    let (text, cut) = record_text(harness, place, name)?;
+    Ok((harness.record_entries(&text), cut))
+}
+
+/// A harness's record of the conversation it calls `name`: its text (its end), and whether its
+/// front was left out; or why none was read.
+pub(crate) fn record_text(harness: &dyn Harness, place: &RecordPlace<'_>, name: &str) -> Result<(String, bool), String> {
     let path = match harness.record_at(place, name)? {
         RecordAt::File(path) => {
             if !path.is_file() {
@@ -118,8 +125,7 @@ fn entries_of(harness: Option<&dyn Harness>, place: &RecordPlace<'_>, earlier: &
         }
         RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with)?,
     };
-    let (text, cut) = read_end(&path)?;
-    Ok((harness.record_entries(&text), cut))
+    read_end(&path)
 }
 
 /// One entry, as a history tells it; what looks like a credential's value masked.

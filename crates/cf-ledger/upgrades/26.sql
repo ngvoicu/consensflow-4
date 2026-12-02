@@ -1,8 +1,12 @@
 -- From layout 25 to 26: when a conversation was written down (none for one written before);
 -- a Chief's or a lead's earlier conversations, ended by a Switch, for cf4 history; a Switch
 -- asked for after the coordinator's turn, kept until it is done; a hand-over a later Switch
--- replaced; and a member's turn under way, for a host started again.
+-- replaced; a member's turn under way, for a host started again; and what a conversation's last
+-- terminal was started on.
 ALTER TABLE conversations ADD COLUMN began_at_ms INTEGER;
+ALTER TABLE conversations ADD COLUMN launched_model TEXT;
+ALTER TABLE conversations ADD COLUMN launched_effort TEXT;
+ALTER TABLE conversations ADD COLUMN launched_at_ms INTEGER;
 ALTER TABLE messages ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE turns_under_way (
     member_id    INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,

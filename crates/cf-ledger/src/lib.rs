@@ -125,13 +125,18 @@ CREATE TABLE messages (
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
 -- of its own, under task 0; a worker one for each task it holds. With the harness it was
 -- started on: a name means nothing to another harness. began_at_ms: when it was written down
--- under that name (none for one written before layout 26).
+-- under that name (none for one written before layout 26). launched_model, launched_effort,
+-- launched_at_ms: what its last terminal was started on, and when, to tell the person's own
+-- /model in the terminal since then from the board's at a reopen.
 CREATE TABLE conversations (
-    member_id   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    task_id     INTEGER NOT NULL DEFAULT 0,
-    harness     TEXT NOT NULL,
-    name        TEXT NOT NULL,
-    began_at_ms INTEGER,
+    member_id       INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    task_id         INTEGER NOT NULL DEFAULT 0,
+    harness         TEXT NOT NULL,
+    name            TEXT NOT NULL,
+    began_at_ms     INTEGER,
+    launched_model  TEXT,
+    launched_effort TEXT,
+    launched_at_ms  INTEGER,
     PRIMARY KEY (member_id, task_id)
 );
 -- A Chief's or a lead's earlier conversations, each ended by a Switch: on which harness, by
@@ -404,6 +409,14 @@ pub struct EarlierConversation {
     pub ended_at_ms: u64,
     /// A turn of it was under way when it was ended.
     pub cut: bool,
+}
+
+/// What a conversation's last terminal was started on, and when.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launched {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub at_ms: u64,
 }
 
 /// A Switch asked for after the coordinator's turn, not yet done.
@@ -1336,6 +1349,34 @@ impl Ledger {
             params![member_id, task.unwrap_or(NO_TASK), harness, name, ms(now_ms)],
         )?;
         Ok(())
+    }
+
+    /// What the terminal that took a member's conversation was last started on: its model and
+    /// effort as the launch passed them.
+    pub fn conversation_launched(&self, member_id: i64, task: Option<i64>, model: Option<&str>, effort: Option<&str>, at_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE conversations SET launched_model = ?3, launched_effort = ?4, launched_at_ms = ?5 WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task.unwrap_or(NO_TASK), model, effort, ms(at_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// What the terminal that took a member's conversation was last started on, and when,
+    /// where that was written down (from layout 26).
+    pub fn conversation_launched_on(&self, member_id: i64, task: Option<i64>) -> Result<Option<Launched>, LedgerError> {
+        Ok(self
+            .one(
+                "SELECT launched_model, launched_effort, launched_at_ms FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+                params![member_id, task.unwrap_or(NO_TASK)],
+                |row| {
+                    Ok(Ok(row.get::<_, Option<i64>>(2)?.map(|at| Launched {
+                        model: row.get(0).ok().flatten(),
+                        effort: row.get(1).ok().flatten(),
+                        at_ms: from_ms(at),
+                    })))
+                },
+            )?
+            .flatten())
     }
 
     /// When the conversation a member is in was written down under its name: none for one

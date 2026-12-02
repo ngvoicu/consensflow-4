@@ -521,6 +521,59 @@ impl BoardRuntime {
         self.wake.notify_one();
     }
 
+    /// A Chief or a lead about to take its own conversation up, whose harness's record says the
+    /// conversation last ran on another model than its last terminal was started on: the person
+    /// picked that one in its terminal (the harness's own /model). It is kept: written as the
+    /// member's model and effort, said on its line, and passed to the launch. Not where the
+    /// board's own model was changed since that terminal started (the later act stands), nor a
+    /// model the harness moved to by itself (a fallback), nor where the record cannot be read.
+    fn own_model_at_reopen(&self, member: &Member) -> Option<Member> {
+        if !member.role.coordinates() {
+            return None;
+        }
+        let ledger = self.board.ledger();
+        let (on, name) = ledger.conversation_of(member.id, None).ok().flatten()?;
+        if on != member.harness {
+            return None;
+        }
+        let launched = ledger.conversation_launched_on(member.id, None).ok().flatten()?;
+        let (launched_model, launched_effort) = (launched.model, launched.effort);
+        let runs = self.runs_on(member);
+        if runs.model != launched_model || runs.effort != launched_effort {
+            return None;
+        }
+        let harness = self.harnesses.get(member.harness.as_str())?;
+        let folders = crate::history::Folders::of(&self.cfg.env)?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let (text, _) = crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name).ok()?;
+        let used = harness.record_last_used(&text)?;
+        // Only what the record says since that terminal started: before, its launch's own model
+        // won over the conversation's.
+        if !used.at_ms.is_some_and(|at| at > launched.at_ms) {
+            return None;
+        }
+        let effort = used.effort.clone().or(launched_effort.clone());
+        if Some(&used.model) == launched_model.as_ref() && effort == launched_effort {
+            return None;
+        }
+        // A model its harness moved to by itself is never the person's; one the launch asked
+        // for is no change either way.
+        if used.by_harness {
+            return None;
+        }
+        ledger
+            .member_change(member.id, &member.harness, Some(&used.model), effort.as_deref(), Some(&used.model), &runs.args)
+            .ok()?;
+        let changed = ledger.member(member.id).ok().flatten()?;
+        let mut slots = self.slots();
+        slots.entry(member.id).or_default().note = Some(format!(
+            "on {}, the model picked in its terminal (its harness's own /model), kept at this reopen",
+            RunsOn { model: Some(used.model.clone()), model_name: Some(used.model), effort, args: Vec::new() }.words(&member.harness)
+        ));
+        Some(changed)
+    }
+
     /// The roles a project's team members hold, each once.
     fn roles_held(&self, project_id: i64) -> Vec<MemberRole> {
         let mut held: Vec<MemberRole> = self.board.ledger().members(project_id).unwrap_or_default().iter().map(|member| member.role).collect();
@@ -746,13 +799,12 @@ impl BoardRuntime {
                 .and_then(|slot| slot.live.as_mut())
                 .and_then(|live| {
                     live.telling.session(session);
-                    live.named_by_the_agent.clone()
+                    live.named_by_the_agent.clone().map(|named| (named, live.started_on.1.clone()))
                 });
-            if let Some((of_task, harness)) = to_keep {
-                let _ = self
-                    .board
-                    .ledger()
-                    .conversation_set(member.id, of_task, &harness, session, SystemClock.now_ms());
+            if let Some(((of_task, harness), runs)) = to_keep {
+                let ledger = self.board.ledger();
+                let _ = ledger.conversation_set(member.id, of_task, &harness, session, SystemClock.now_ms());
+                let _ = ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), SystemClock.now_ms());
             }
         }
         if caller == Caller::Person && !looks {
@@ -2180,6 +2232,10 @@ impl BoardRuntime {
     }
 
     fn start_pane(self: &Arc<Self>, member: &Member) {
+        // A Chief or a lead taking its conversation up keeps the model the person picked in its
+        // terminal (the harness's own /model), as ConsensFlow 3 does.
+        let own = self.own_model_at_reopen(member);
+        let member = own.as_ref().unwrap_or(member);
         if self
             .slots()
             .get(&member.id)
@@ -2386,6 +2442,11 @@ impl BoardRuntime {
             }
             _ => None,
         };
+        // A conversation taken up: what this terminal is started on is written down with it, to
+        // tell the person's own /model in it from the board's at the next reopen.
+        if spec.conversation != Named::NotKept && matches!(conversation, Some(Conversation::TakeUp { .. })) {
+            let _ = ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), SystemClock.now_ms());
+        }
         Ok((
             LivePane {
                 pane_id,
@@ -2480,10 +2541,10 @@ impl BoardRuntime {
             // Kept in the store, for a host that comes after this one.
             if live.telling.idle_seen() {
                 if let Some((of_task, harness, name)) = live.to_keep.take() {
-                    let _ = self
-                        .board
-                        .ledger()
-                        .conversation_set(member_id, of_task, &harness, &name, SystemClock.now_ms());
+                    let ledger = self.board.ledger();
+                    let _ = ledger.conversation_set(member_id, of_task, &harness, &name, SystemClock.now_ms());
+                    let runs = &live.started_on.1;
+                    let _ = ledger.conversation_launched(member_id, of_task, runs.model.as_deref(), runs.effort.as_deref(), SystemClock.now_ms());
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
