@@ -5,7 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,6 +56,13 @@ fn shell_facts(shell: tauri::State<'_, Shell>) -> ShellFacts {
         socket: shell.socket.to_string_lossy().into_owned(),
         can_start_host: shell.host_program.is_some(),
     }
+}
+
+/// The host's program in `dir`, by its name with the system's own ending for a program
+/// (`exe_suffix`: `.exe` on Windows, none elsewhere).
+fn host_beside(dir: &Path, exe_suffix: &str) -> Option<PathBuf> {
+    let beside = dir.join(format!("cf-host{exe_suffix}"));
+    beside.is_file().then_some(beside)
 }
 
 /// Starts the host as a program of its own, which goes on when the window is closed.
@@ -188,8 +195,7 @@ fn main() -> ExitCode {
     };
     // The host's program: named, or the one beside this program.
     let host_program = env.path("CF4_HOST_BIN").or_else(|| {
-        let beside = std::env::current_exe().ok()?.parent()?.join("cf-host");
-        beside.is_file().then_some(beside)
+        host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX)
     });
     let shell = Shell {
         socket,
@@ -234,5 +240,24 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "consensflow4: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hosts_program_beside_the_window_is_found_by_its_name_on_each_system() {
+        let dir = std::env::temp_dir().join(format!("cf4-host-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cf-host.exe"), b"").unwrap();
+        // On Windows the program is cf-host.exe, beside cf-desktop.exe.
+        assert_eq!(host_beside(&dir, ".exe"), Some(dir.join("cf-host.exe")));
+        // Where a program has no ending, cf-host.exe is not it.
+        assert_eq!(host_beside(&dir, ""), None);
+        std::fs::write(dir.join("cf-host"), b"").unwrap();
+        assert_eq!(host_beside(&dir, ""), Some(dir.join("cf-host")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
