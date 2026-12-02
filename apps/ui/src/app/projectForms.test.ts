@@ -3,7 +3,7 @@ import type { MemberView } from "../bindings/MemberView";
 import { draftOf, isMenuKey, menuItemAfter, nameFromFolder, placedWithin, specOf, projectToShow } from "./projectForms";
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, terminals: [], tier: "complex" };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [], tier: "complex" };
 
   it("is shown with what it runs on: its model as its list names it, its effort, and the arguments it was given before", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", effort: "", read: null, args: ["-a", "never"], ownHands: false, role: "worker", tier: "complex" });
@@ -13,7 +13,7 @@ describe("a member in a dialog", () => {
 
   it("is sent with its model, its effort, and the read the model was picked from", () => {
     const draft = { name: " w2 ", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], ownHands: true, role: "reviewer" as const, tier: "light" as const };
-    expect(specOf(draft, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], ownHands: false, tier: "light" });
+    expect(specOf(draft, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], ownHands: false, tier: "light", roles: [], backupOf: null });
     // No model picked: the harness's own, and so no effort.
     expect(specOf({ ...draft, model: "" }, "chief")).toMatchObject({ role: "chief", model: null, effort: null, tier: null });
     // The harness's own effort.

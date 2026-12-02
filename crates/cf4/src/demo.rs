@@ -409,6 +409,8 @@ mod tests {
         MemberView {
             own_hands: false,
             tier: None,
+            roles: vec![role],
+            backup_of: None,
             name: name.to_owned(),
             role,
             harness: "scripted".to_owned(),

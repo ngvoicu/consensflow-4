@@ -270,6 +270,14 @@ pub struct MemberSpec {
     /// a lead have none.
     #[serde(default)]
     pub tier: Option<Tier>,
+    /// Every role it holds, its first `role`: a member that takes tasks holds each at its one
+    /// tier, a slot each (a role and tier holds one member). Empty: `role` alone.
+    #[serde(default)]
+    pub roles: Vec<MemberRole>,
+    /// A backup, of the member of this name earlier in the list: it holds no slot, and takes
+    /// that member's tasks only when they are moved to it. Its name is its own.
+    #[serde(default)]
+    pub backup_of: Option<String>,
 }
 
 /// A harness this host can run a member on.
@@ -294,6 +302,13 @@ pub struct MemberView {
     pub own_hands: bool,
     /// A member that takes tasks: its work tier. A Chief and a lead have none.
     pub tier: Option<Tier>,
+    /// Every role it holds, its first `role`: a member that takes tasks holds each at its one
+    /// tier, a slot each (a role and tier holds one member). A backup holds none.
+    #[serde(default)]
+    pub roles: Vec<MemberRole>,
+    /// A backup: the name of the member whose tasks it takes when they are moved to it.
+    #[serde(default)]
+    pub backup_of: Option<String>,
     pub harness: String,
     pub model: Option<String>,
     /// The effort it runs at; the harness's own when none.

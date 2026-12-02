@@ -619,7 +619,15 @@ impl BoardRuntime {
 
     /// The roles a project's team members hold, each once.
     fn roles_held(&self, project_id: i64) -> Vec<MemberRole> {
-        let mut held: Vec<MemberRole> = self.board.ledger().members(project_id).unwrap_or_default().iter().map(|member| member.role).collect();
+        // Each role a member holds: one of several roles counts as the role of a member alone.
+        let mut held: Vec<MemberRole> = self
+            .board
+            .ledger()
+            .members(project_id)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|member| if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() })
+            .collect();
         held.sort_by_key(|role| role.word());
         held.dedup();
         held
@@ -3012,11 +3020,17 @@ impl BoardRuntime {
                 })
             })
             .collect();
+        let backup_of = match member.backup_of {
+            Some(of) => ledger.member(of)?.map(|of| of.name),
+            None => None,
+        };
         Ok(MemberView {
             name: member.name.clone(),
             role: member.role,
             own_hands: member.own_hands,
             tier: member.tier,
+            roles: member.roles.clone(),
+            backup_of,
             harness: member.harness.clone(),
             model: runs.model,
             effort: runs.effort,

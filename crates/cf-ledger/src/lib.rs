@@ -1271,26 +1271,38 @@ impl Ledger {
         Ok(())
     }
 
-    /// The first task in line for a member that takes tasks: in the line of its role and tier
-    /// (one given by them while each of them was stopped), or in a line of its own (kept from a
-    /// store of the time a member held one task at a time), whichever went in first.
+    /// The first task in a member's own line, kept from a store of the time a member held one
+    /// task at a time.
     pub fn next_in_line(&self, member_id: i64) -> Result<Option<Task>, LedgerError> {
         self.one(
             &format!(
-                "SELECT {TASK_COLS} FROM tasks
-                 WHERE state = 'lined' AND (assignee = ?1 OR (assignee IS NULL AND EXISTS (
-                     SELECT 1 FROM members m WHERE m.id = ?1 AND m.project_id = tasks.project_id
-                         AND m.role = tasks.route_role AND m.tier = tasks.route_tier)))
-                 ORDER BY lined_seq, id LIMIT 1"
+                "SELECT {TASK_COLS} FROM tasks WHERE state = 'lined' AND assignee = ?1 ORDER BY lined_seq, id LIMIT 1"
             ),
             [member_id],
             task_row,
         )
     }
 
-    /// A member's work tier.
+    /// The tasks of a project that wait for a slot (given by role and tier while it was empty,
+    /// or its member stopped), nobody's yet, in the order they went in.
+    pub fn waiting_for_a_slot(&self, project_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {TASK_COLS} FROM tasks
+                 WHERE project_id = ?1 AND state = 'lined' AND assignee IS NULL AND route_role IS NOT NULL
+                 ORDER BY lined_seq, id"
+            ),
+            [project_id],
+            task_row,
+        )
+    }
+
+    /// A member's work tier, and its backup's, which is its member's.
     pub fn member_set_tier(&self, id: i64, tier: Tier) -> Result<(), LedgerError> {
-        self.conn()?.execute("UPDATE members SET tier = ?2 WHERE id = ?1", params![id, tier.word()])?;
+        self.conn()?.execute(
+            "UPDATE members SET tier = ?2 WHERE id = ?1 OR (backup_of = ?1 AND left_at_ms IS NULL)",
+            params![id, tier.word()],
+        )?;
         Ok(())
     }
 
@@ -2402,15 +2414,17 @@ mod tests {
         drop(old);
         let store = Ledger::open(&path).unwrap();
         let members = store.members(1).unwrap();
-        let shown: Vec<(&str, MemberRole, Vec<MemberRole>, Option<Tier>, Option<i64>)> =
-            members.iter().map(|m| (m.name.as_str(), m.role, m.roles.clone(), m.tier, m.backup_of)).collect();
+        let shown: Vec<String> = members
+            .iter()
+            .map(|m| format!("{} {:?} {:?} {:?} {:?}", m.name, m.role, m.roles, m.tier, m.backup_of))
+            .collect();
         assert_eq!(
             shown,
             [
-                ("w1", MemberRole::Worker, vec![MemberRole::Worker], Some(Tier::Standard), None),
-                ("w2", MemberRole::Worker, vec![MemberRole::Worker], Some(Tier::Standard), None),
-                ("lead1", MemberRole::Lead, vec![MemberRole::Lead], None, None),
-                ("r1", MemberRole::Reviewer, vec![MemberRole::Reviewer], Some(Tier::Complex), None),
+                "w1 Worker [Worker] Some(Standard) None",
+                "w2 Worker [Worker] Some(Standard) None",
+                "lead1 Lead [Lead] None None",
+                "r1 Reviewer [Reviewer] Some(Complex) None",
             ]
         );
         assert!(members.iter().all(|m| !m.left), "nobody has left");

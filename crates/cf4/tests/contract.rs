@@ -1616,7 +1616,7 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
     let steps = scene.root.join("fresh.steps");
     std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
     let member = |name: &str, role: cf_proto::MemberRole, harness: &str| cf_proto::board::MemberSpec {
-        tier: None,
+        tier: None, roles: Vec::new(), backup_of: None,
         own_hands: false,
         name: name.to_owned(),
         role,
@@ -4448,7 +4448,7 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                 dir: dir.to_owned(),
                 name: None,
                 members: vec![cf_proto::board::MemberSpec {
-                    tier: None,
+                    tier: None, roles: Vec::new(), backup_of: None,
                     own_hands: false,
                     name: "chief".to_owned(),
                     role: cf_proto::MemberRole::Chief,
@@ -4515,7 +4515,7 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
             dir: folder.to_string_lossy().into_owned(),
             name: None,
             members: vec![cf_proto::board::MemberSpec {
-                tier: None,
+                tier: None, roles: Vec::new(), backup_of: None,
                 own_hands: false,
                 name: "chief".to_owned(),
                 role: cf_proto::MemberRole::Chief,
@@ -5212,9 +5212,10 @@ fn a_harness_error_on_an_open_task_tells_the_chief_once_and_an_approval_waits_fo
         &[&format!("cf4 inbox > /dev/null; {error}; sleep 0.5; {error}; sleep 600", error = report("error"))],
     );
     // w2's asks for an approval and waits for it.
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("blocked"))],
     );
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
@@ -5416,8 +5417,8 @@ fn a_chief_that_does_not_read_is_told_of_once_however_many_results_wait() {
 
     // Three workers' worth of results arrive behind what it has not read: each is a new
     // reason to tell it, and it is told; the person is not written a note for each.
-    for (name, task) in [("w1", "T-1"), ("w2", "T-2"), ("w3", "T-3")] {
-        scene.member(name, "worker", &["cf4 inbox > /dev/null; cf4 task finish done"]);
+    for (name, tier, task) in [("w1", "standard", "T-1"), ("w2", "complex", "T-2"), ("w3", "light", "T-3")] {
+        scene.member_tiered(name, "worker", tier, &["cf4 inbox > /dev/null; cf4 task finish done"]);
         scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", name]);
         scene.wait_task(task, TaskState::Done);
     }
@@ -5938,7 +5939,7 @@ fn after_a_killed_host_each_members_own_command_is_ended_and_whatever_else_works
         if name == "chief" {
             scene.member(name, "chief", &[&first, "cf4 inbox > /dev/null"]);
         } else {
-            scene.member(name, "worker", &[&first, "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'"]);
+            scene.member_tiered(name, "worker", if name == "w1" { "standard" } else { "complex" }, &[&first, "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'"]);
         }
     }
     scene.cf4(&["say", "chief", "Hello."]);
@@ -6016,9 +6017,10 @@ fn when_a_harness_ended_by_itself_its_next_start_ends_its_own_command_and_nothin
             "cf4 inbox > /dev/null; cf4 task finish 'went on'",
         ],
     );
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[&format!("cf4 inbox > /dev/null; {}", a_command_in_a_session_of_its_own(&at("w2").to_string_lossy()))],
     );
     scene.cf4(&["say", "chief", "Hello."]);
@@ -6093,7 +6095,7 @@ fn a_server_is_ended_at_its_team_members_next_start_with_what_it_ran_while_the_t
             "cf4 inbox > /dev/null; cf4 task finish 'went on'",
         ],
     );
-    scene.member("w2", "worker", &[&format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600")]);
+    scene.member_tiered("w2", "worker", "complex", &[&format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600")]);
     scene.cf4(&["task", "new", "Start", "--brief", "Build.", "--to", "w1"]);
     wait(20, "the server to run", || number_in(&out.join("server.pid")).is_some());
     let server_pid = number_in(&out.join("server.pid")).unwrap();
@@ -6778,9 +6780,10 @@ fn a_server_one_member_started_does_not_get_another_members_job_ended() {
             "cf4 inbox > /dev/null; cf4 task finish 'again'",
         ],
     );
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[&format!(
             // It has the server run a job in its own copy, and waits for that job.
             "cf4 inbox > /dev/null; pwd > {o}/request; while [ ! -s {o}/job.pid ]; do sleep 0.1; done; \
@@ -6908,9 +6911,10 @@ fn after_a_killed_host_a_server_a_team_member_started_is_ended_with_the_jobs_it_
             "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
         ],
     );
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[
             &format!("cf4 inbox > /dev/null; echo \"$PWD\" > {o}/request; sleep 600"),
             "cf4 inbox > /dev/null; cf4 task finish 'done after coming back'",
@@ -7331,7 +7335,7 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
             &format!("cf4 inbox > {w1_read}; echo hi > hello.txt; cf4 task finish 'done after coming back'"),
         ],
     );
-    scene.member("w2", "worker", &["cf4 inbox > /dev/null; sleep 600"; 4]);
+    scene.member_tiered("w2", "worker", "complex", &["cf4 inbox > /dev/null; sleep 600"; 4]);
     scene.cf4(&["say", "chief", "Hello."]);
     scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
     scene.cf4(&["task", "new", "Wait", "--brief", "Wait.", "--to", "w2"]);
@@ -7386,7 +7390,7 @@ fn a_project_opens_paused_and_one_resume_brings_its_members_back() {
     // Closed with a worker in the middle of its task: its terminals end and it is paused
     // again; no member is marked stopped by it, and nobody is told that a terminal ended in
     // the middle of a task. It was the person's doing.
-    scene.member("w3", "worker", &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; cf4 task finish 'went on'"]);
+    scene.member_tiered("w3", "worker", "light", &["cf4 inbox > /dev/null; sleep 600", "cf4 inbox > /dev/null; cf4 task finish 'went on'"]);
     scene.cf4(&["task", "new", "Wait too", "--brief", "Wait.", "--to", "w3"]);
     scene.wait_task("T-3", TaskState::Working);
     let waiting_for_the_chief = member_shown(&scene, "chief").unread;
@@ -7514,9 +7518,10 @@ fn a_lead_finishes_a_and_starts_b_while_the_chief_is_away_and_the_chief_sends_a_
         ],
     );
     scene.member("w1", "worker", &[WORKER_WRITES_HI]);
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
     );
     scene.cf4(&["say", "lead1", "A, then B: hello.txt holding hi, then bye.txt holding bye."]);
@@ -7680,6 +7685,8 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
     std::fs::write(&worker_steps, "cf4 inbox > /dev/null\n").unwrap();
     let spec = |name: &str, role, steps: &Path, own_hands| cf_proto::board::MemberSpec {
         tier: None,
+        roles: Vec::new(),
+        backup_of: None,
         name: name.to_owned(),
         role,
         harness: "scripted".to_owned(),
@@ -8124,9 +8131,10 @@ fn a_question_about_reopened_a_leaves_b_as_it_was_and_its_answer_comes_back_abou
         ],
     );
     scene.member("w1", "worker", &[WORKER_WRITES_HI]);
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[&format!("cf4 inbox > /dev/null && while [ ! -f {go_b} ]; do sleep 0.1; done && echo bye > bye.txt && cf4 task finish 'wrote bye'")],
     );
     scene.cf4(&["say", "lead1", "A, then B."]);
@@ -8914,9 +8922,10 @@ fn a_member_that_may_not_accept_is_refused_at_once_whoever_is_working() {
         "worker",
         &["cf4 inbox > /dev/null; sleep 6; cf4 task finish done"],
     );
-    scene.member(
+    scene.member_tiered(
         "w2",
         "worker",
+        "complex",
         &[&format!(
             "cf4 inbox > /dev/null; began=$(date +%s); cf4 task accept T-1 > {out} 2>&1; \
              echo \"took=$(( $(date +%s) - began ))\" >> {out}; cf4 task finish done",

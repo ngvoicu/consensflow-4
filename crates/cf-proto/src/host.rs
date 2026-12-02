@@ -24,7 +24,9 @@ use crate::osc7501::Osc7501Record;
 // conversation once it is at rest (`MemberView::restarts_at_rest`).
 // 13: no human approval (the owner, 2026-12-02); a message says why it was withheld; the nine
 // roles; a Switch's recovery; a cut turn.
-pub const PROTOCOL_VERSION: u32 = 13;
+// 14: a role and tier holds one team member, its slot; a member may hold several roles at its
+// tier (`MemberView::roles`); a backup of a member (`MemberView::backup_of`); the suggested team.
+pub const PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

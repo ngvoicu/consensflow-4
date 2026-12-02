@@ -28,4 +28,14 @@ ownHands: boolean,
  * For a member that takes tasks: its work tier; standard when none is named. A Chief and
  * a lead have none.
  */
-tier: Tier | null, };
+tier: Tier | null, 
+/**
+ * Every role it holds, its first `role`: a member that takes tasks holds each at its one
+ * tier, a slot each (a role and tier holds one member). Empty: `role` alone.
+ */
+roles: Array<MemberRole>, 
+/**
+ * A backup, of the member of this name earlier in the list: it holds no slot, and takes
+ * that member's tasks only when they are moved to it. Its name is its own.
+ */
+backupOf: string | null, };

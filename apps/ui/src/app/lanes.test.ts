@@ -16,7 +16,7 @@ const member = (name: string, role: MemberView["role"]): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [],
   tier: role === "chief" || role === "lead" ? null : "standard",
 });
 

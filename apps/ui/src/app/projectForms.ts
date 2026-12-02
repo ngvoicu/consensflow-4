@@ -104,6 +104,8 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
     args: draft.args,
     ownHands: !takesTasks(role) && draft.ownHands,
     tier: kind === "taking" && !designer && draft.tier !== "" ? draft.tier : null,
+    roles: [],
+    backupOf: null,
   };
 }
 

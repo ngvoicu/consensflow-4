@@ -651,6 +651,8 @@ mod tests {
         let member = |running: bool| MemberView {
             own_hands: false,
             tier: None,
+            roles: Vec::new(),
+            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),
@@ -693,6 +695,8 @@ mod tests {
         let member = |name: &str, role: MemberRole, held: Option<&str>| MemberView {
             own_hands: false,
             tier: role.takes_tasks().then_some(cf_proto::Tier::Standard),
+            roles: vec![role],
+            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),
@@ -809,6 +813,8 @@ mod tests {
         let member = |model: Option<&str>, model_name: Option<&str>, effort: Option<&str>| MemberView {
             own_hands: false,
             tier: None,
+            roles: Vec::new(),
+            backup_of: None,
             stopped: false,
             note: None,
             terminals: Vec::new(),

@@ -32,7 +32,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, terminals: [],
+  stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, roles: [], backupOf: null, terminals: [],
   tier: over.role === "chief" || over.role === "lead" ? null : "standard",
   ...over,
 });

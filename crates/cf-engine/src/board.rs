@@ -30,6 +30,9 @@ pub enum BoardError {
     /// The thing named is there, and this cannot be done to it as it stands.
     #[error("{0}")]
     Refused(String),
+    /// A role and tier another member holds: a slot holds one member. Says whose.
+    #[error("{0}")]
+    SlotTaken(String),
 }
 
 impl BoardError {
@@ -40,8 +43,21 @@ impl BoardError {
             BoardError::NotAllowed(_) => "not-allowed",
             BoardError::NotFound(_) => "not-found",
             BoardError::Refused(_) => "refused",
+            BoardError::SlotTaken(_) => "slot-taken",
         }
     }
+}
+
+/// The refusal of a slot `name` holds: `role` at `tier` (the image designer's at none).
+fn slot_taken(role: MemberRole, tier: Option<Tier>, name: &str) -> BoardError {
+    BoardError::SlotTaken(match tier {
+        Some(tier) => format!(
+            "the {} {} slot is @{name}'s: a role and tier holds one member. Pick another tier",
+            tier.word(),
+            role.name()
+        ),
+        None => format!("a project has one {}: @{name} holds its slot", role.name()),
+    })
 }
 
 /// The most leads a project has.
@@ -530,7 +546,13 @@ impl Board {
                     model_name: model_name.as_deref(),
                     args: &member.args,
                 };
-                let mut new = self.member_add_runs(caller, &project, &member.name, member.role, member.tier, &runs, pass)?;
+                // Each slot it holds is checked against those added before it: a team that names
+                // one slot twice is refused whole.
+                let roles = if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() };
+                if roles[0] != member.role {
+                    return refused(format!("{}'s first role is its role ({})", member.name, member.role.word()));
+                }
+                let mut new = self.member_add_roles(caller, &project, &member.name, &roles, member.tier, &runs, pass)?;
                 if member.own_hands && member.role.coordinates() {
                     self.ledger.member_set_own_hands(new.id, true)?;
                     new.own_hands = true;
@@ -826,8 +848,10 @@ impl Board {
         self.ledger.atomic(|| self.give_next_in_line(member_id))
     }
 
-    /// A member's work tier, changed by the person: what it is given from now. A task waiting in
-    /// the line of its role and new tier goes to it at once.
+    /// A member's work tier, changed by the person: what it is given from now. Each of its roles
+    /// at the new tier must be a slot nobody else holds. A task waiting for a slot it takes goes
+    /// to it at once; one waiting for a slot it leaves waits there for a member added to it, or
+    /// goes to the nearest held one.
     pub fn member_tier(&self, caller: &Caller, project: &Project, name: &str, tier: Tier) -> Result<Member, BoardError> {
         Self::person_only(caller, "change a team member's tier")?;
         let member = self
@@ -837,35 +861,11 @@ impl Board {
         if !member.role.has_tier() {
             return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's", member.role.name(), MemberRole::taking_words()));
         }
+        if member.backup_of.is_some() {
+            return refused(format!("{name} is a backup: its tier is its member's"));
+        }
         self.ledger.atomic(|| {
-            // The last of its tier, moved away while a task waits in that tier's line, would
-            // leave the task to nobody.
-            let was = member.tier.unwrap_or_default();
-            if was != tier {
-                let others = self
-                    .ledger
-                    .members(project.id)?
-                    .into_iter()
-                    .any(|other| other.id != member.id && other.role == member.role && other.tier.unwrap_or_default() == was);
-                let route = Route { role: member.role, tier: was, asked: None };
-                let waiting = self.ledger.tasks(project.id)?.into_iter().find(|task| {
-                    task.state == TaskState::Lined
-                        && task.assignee.is_none()
-                        && task.route.is_some_and(|r| (r.role, r.tier) == (route.role, route.tier))
-                });
-                if let (false, Some(waiting)) = (others, waiting) {
-                    return refused(format!(
-                        "{} waits in line for the {}, and {} is the last of them: give it to a member by name first \
-                         (cf4 task assign {} <name>), or add another {} {}",
-                        task_label(waiting.id),
-                        Self::route_words(&route),
-                        member.name,
-                        task_label(waiting.id),
-                        was.word(),
-                        member.role.word()
-                    ));
-                }
-            }
+            self.require_free(project.id, Some(member.id), &member.roles, Some(tier))?;
             self.ledger.member_set_tier(member.id, tier)?;
             self.give_next_in_line(member.id)?;
             self.ledger
@@ -923,16 +923,37 @@ impl Board {
         runs: &Runs<'_>,
         pass: &str,
     ) -> Result<Member, BoardError> {
+        self.member_add_roles(caller, project, name, &[role], tier, runs, pass)
+    }
+
+    /// Adds a member that holds `roles` (its first its role): a member that takes tasks holds
+    /// each at its one tier, a slot each, and is refused a slot another member holds, naming
+    /// whose (Add never merges: another role for a member on the team is
+    /// [`Board::member_roles`]). A task waiting for a slot it takes goes to it at once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn member_add_roles(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        roles: &[MemberRole],
+        tier: Option<Tier>,
+        runs: &Runs<'_>,
+        pass: &str,
+    ) -> Result<Member, BoardError> {
         let Runs { harness, model, effort, model_name, args } = *runs;
         Self::person_only(caller, "add a team member")?;
+        let Some(&role) = roles.first() else {
+            return refused("a team member holds a role");
+        };
+        if roles.len() > 1 {
+            Self::roles_held_together(roles)?;
+        }
         if !role.has_tier() && tier.is_some() {
             return refused(format!("a {} has no work tier: a tier is a member's that takes tasks ({}), but an image designer's", role.name(), MemberRole::taking_words()));
         }
         if role == MemberRole::Designer {
             image_designer_runs(harness, model, effort)?;
-            if let Some(there) = self.ledger.members(project.id)?.into_iter().find(|member| member.role == MemberRole::Designer) {
-                return refused(format!("a project has one image designer: @{}", there.name));
-            }
         }
         let tier = role.has_tier().then(|| tier.unwrap_or_default());
         if !member_name_is_plain(name) {
@@ -956,6 +977,7 @@ impl Board {
         if role == MemberRole::Lead && leads >= MOST_LEADS {
             return refused(format!("a project has at most three leads; this one has {leads}"));
         }
+        self.require_free(project.id, None, roles, tier)?;
         let member = NewMember {
             project_id: project.id,
             name,
@@ -967,13 +989,96 @@ impl Board {
             args,
             pass,
             tier,
-            roles: &[],
+            roles,
             backup_of: None,
         };
         self.ledger.atomic(|| {
             let member = self.ledger.member_add(&member, self.now())?;
             self.give_next_in_line(member.id)?;
             Ok(member)
+        })
+    }
+
+    /// Several roles held by one member: each takes tasks at a tier, and none twice. The Chief,
+    /// a lead and the image designer hold their one role.
+    fn roles_held_together(roles: &[MemberRole]) -> Result<(), BoardError> {
+        if let Some(one) = roles.iter().find(|role| !role.has_tier()) {
+            return refused(format!(
+                "a {} holds its one role: a member holds several only of those that take tasks at a tier",
+                one.name()
+            ));
+        }
+        for (at, role) in roles.iter().enumerate() {
+            if roles[..at].contains(role) {
+                return refused(format!("a team member holds a role once: {} is named twice", role.name()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The members that hold `role` at `tier` (the image designer's slot at any), the earliest
+    /// added first: one by the slot rule; more only from a store of before it. A backup, and a
+    /// member that left, hold none.
+    fn holders(&self, project_id: i64, role: MemberRole, tier: Option<Tier>) -> Result<Vec<Member>, BoardError> {
+        let tier = role.has_tier().then(|| tier.unwrap_or_default());
+        Ok(self.ledger.members(project_id)?.into_iter().filter(|member| member.holds(role, tier)).collect())
+    }
+
+    /// Refuses a slot another member holds, naming whose: each of `roles` at `tier` (the image
+    /// designer's at none). `except`: the member itself.
+    fn require_free(&self, project_id: i64, except: Option<i64>, roles: &[MemberRole], tier: Option<Tier>) -> Result<(), BoardError> {
+        for role in roles.iter().copied().filter(|role| role.takes_tasks()) {
+            let at = role.has_tier().then(|| tier.unwrap_or_default());
+            if let Some(there) = self.holders(project_id, role, at)?.into_iter().find(|holder| Some(holder.id) != except) {
+                return Err(slot_taken(role, at, &there.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives a member that takes tasks another role at its tier (refused where another member
+    /// holds that slot), or takes one of its roles away. Its only role is not taken: the member
+    /// is removed instead. A task waiting for the slot it takes goes to it at once; a task it
+    /// holds stays in its hand. The person's alone.
+    pub fn member_roles(&self, caller: &Caller, project: &Project, name: &str, role: MemberRole, give: bool) -> Result<Member, BoardError> {
+        Self::person_only(caller, "give a team member a role or take one away")?;
+        let member = self
+            .ledger
+            .member_by_name(project.id, name)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+        if member.backup_of.is_some() {
+            return refused(format!(
+                "{name} is a backup: it holds no role of its own, and takes its member's tasks only when they are moved to it"
+            ));
+        }
+        if !member.role.has_tier() {
+            return refused(format!("a {} holds its one role", member.role.name()));
+        }
+        let mut roles = member.roles.clone();
+        if give {
+            if roles.contains(&role) {
+                return refused(format!("{name} is a {} already", role.name()));
+            }
+            roles.push(role);
+            Self::roles_held_together(&roles)?;
+        } else {
+            if !roles.contains(&role) {
+                return refused(format!("{name} is no {}", role.name()));
+            }
+            if roles.len() == 1 {
+                return refused(format!("{} is {name}'s only role: remove the team member (cf4 team remove {name})", role.name()));
+            }
+            roles.retain(|held| *held != role);
+        }
+        self.ledger.atomic(|| {
+            if give {
+                self.require_free(project.id, Some(member.id), &[role], member.tier)?;
+            }
+            self.ledger.member_set_roles(member.id, &roles)?;
+            self.place_waiting(project.id)?;
+            self.ledger
+                .member(member.id)?
+                .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
         })
     }
 
@@ -1451,11 +1556,12 @@ impl Board {
     }
 
     /// A task written and given by role and tier, in one change: the board gives it to the
-    /// member of them that holds the fewest tasks ([`Board::free_member_for`]), beside what that
-    /// member holds, in a terminal of its own; with each of them stopped by the person it waits
-    /// in their line, and goes to the first of them that is started. A tier nobody of the role
-    /// holds goes to the nearest one held, the next one up before the next one down. Made again
-    /// (its answer lost), nothing new is made.
+    /// member that holds that slot ([`Board::free_member_for`]), beside what that member holds,
+    /// in a terminal of its own. A tier nobody of the role holds goes to the nearest one held,
+    /// never into Critical but where it is asked. With no slot of the role held near it, or its
+    /// member stopped by the person, it waits in the slot's line and goes to the member that
+    /// takes the slot or is started. Never refused for an empty slot. Made again (its answer
+    /// lost), nothing new is made.
     pub fn task_new_routed(
         &self,
         caller: &Caller,
@@ -1477,7 +1583,7 @@ impl Board {
             ));
         }
         self.ledger.atomic(|| {
-            let route = self.route_for(project, role, asked)?;
+            let route = self.route_for(project.id, role, asked)?;
             let giver = match caller {
                 Caller::Member(member) => Some(member.id),
                 Caller::Person => None,
@@ -1508,10 +1614,10 @@ impl Board {
             let task = self.task_new(caller, project, title, brief)?;
             self.ledger.task_set_route(task.id, Some(route))?;
             let task = self.reread(task.id)?;
-            match self.free_member_for(project, &route)? {
+            match self.free_member_for(project.id, &route)? {
                 Some(member) => self.assigned_as_one(caller, &task, &member),
                 None => {
-                    // Each of them stopped: it waits in their line, for the first started.
+                    // Its slot is empty, or its member stopped: it waits in the slot's line.
                     self.ledger.task_line_up(task.id, self.now())?;
                     self.reread(task.id)
                 }
@@ -1524,59 +1630,55 @@ impl Board {
         format!("{} {}s", route.tier.word(), route.role.word())
     }
 
-    /// The tier a task asked for a role goes to: that tier when somebody of the role holds it,
-    /// or the nearest one held.
-    fn route_for(&self, project: &Project, role: MemberRole, asked: Tier) -> Result<Route, BoardError> {
+    /// The slot a task asked of a role and tier goes to: that slot when a member holds it, or
+    /// the nearest held one (never Critical but where it is asked). Where none of the role is
+    /// held near it, the slot asked: the task waits there, never refused, and goes to a member
+    /// added to it.
+    fn route_for(&self, project_id: i64, role: MemberRole, asked: Tier) -> Result<Route, BoardError> {
         let held: Vec<Tier> = self
             .ledger
-            .members(project.id)?
-            .into_iter()
-            .filter(|member| member.role == role)
-            .map(|member| member.tier.unwrap_or_default())
+            .members(project_id)?
+            .iter()
+            .flat_map(Member::slots)
+            .filter(|(held, _)| *held == role)
+            .filter_map(|(_, tier)| tier)
             .collect();
-        if held.is_empty() {
-            return refused(format!(
-                "no team member is a {}: add one, or give the task to a member by name with --to",
-                role.word()
-            ));
-        }
-        let Some(tier) = asked.nearest_first().into_iter().find(|tier| held.contains(tier)) else {
-            return refused(format!(
-                "no {role} holds {asked} or a tier near it, and a task goes to critical only when it is asked there: \
-                 add one at {asked}, ask for critical, or give the task to a member by name with --to",
-                role = role.word(),
-                asked = asked.word()
-            ));
-        };
-        Ok(Route { role, tier, asked: (tier != asked).then_some(asked) })
+        Ok(match asked.nearest_first().into_iter().find(|tier| held.contains(tier)) {
+            Some(tier) => Route { role, tier, asked: (tier != asked).then_some(asked) },
+            None => Route { role, tier: asked, asked: None },
+        })
     }
 
-    /// Who of a role and tier takes a task now: one the person has not stopped (a member that
-    /// takes tasks is never busy: each task is given at once, in a terminal of its own). Of
-    /// those, the one that holds the fewest open tasks; then, as ConsensFlow 3 picks, the
-    /// harness whose members of this role and tier have taken the fewest tasks, so their work
-    /// is shared across harnesses; then the member that has taken the fewest; then the earliest
-    /// added. None when each of them is stopped.
-    fn free_member_for(&self, project: &Project, route: &Route) -> Result<Option<Member>, BoardError> {
-        let mut of_tier = Vec::new();
-        for member in self.ledger.members(project.id)? {
-            if member.role == route.role && member.tier.unwrap_or_default() == route.tier {
-                let taken = self.ledger.tasks_taken_by(member.id)?;
-                of_tier.push((member, taken));
+    /// Who takes a task of a role and tier now: the slot's member (a member that takes tasks
+    /// is never busy: each task is given at once, in a terminal of its own), unless the person
+    /// stopped it. A slot several members hold from a store of before the slot rule is the
+    /// earliest added's. None for an empty slot, or one whose member is stopped: the task waits.
+    fn free_member_for(&self, project_id: i64, route: &Route) -> Result<Option<Member>, BoardError> {
+        Ok(self
+            .holders(project_id, route.role, Some(route.tier))?
+            .into_iter()
+            .next()
+            .filter(|member| !member.stopped))
+    }
+
+    /// Every task waiting for a slot, placed again, in the order they went in: one whose slot
+    /// (or the nearest held to the one asked) has a member the person has not stopped goes to
+    /// it, from whoever gave it. Done whenever a member may have taken a slot.
+    fn place_waiting(&self, project_id: i64) -> Result<(), BoardError> {
+        for task in self.ledger.waiting_for_a_slot(project_id)? {
+            let Some(was) = task.route else { continue };
+            let route = self.route_for(project_id, was.role, was.asked.unwrap_or(was.tier))?;
+            if route != was {
+                self.ledger.task_set_route(task.id, Some(route))?;
+            }
+            if let Some(member) = self.free_member_for(project_id, &route)? {
+                self.ledger.task_set_assignee(task.id, Some(member.id), self.now())?;
+                let from = task.given_by.map_or(Party::Person, Party::Member);
+                let task = self.reread(task.id)?;
+                self.given_now(&task, &member, from)?;
             }
         }
-        let by_harness = |harness: &str| -> i64 {
-            of_tier.iter().filter(|(member, _)| member.harness == harness).map(|(_, taken)| taken).sum()
-        };
-        let mut free = Vec::new();
-        for (member, taken) in &of_tier {
-            if !member.stopped {
-                let holds = self.ledger.open_tasks_of(member.id)?.len();
-                free.push((holds, by_harness(&member.harness), *taken, member.id, member.clone()));
-            }
-        }
-        free.sort_by_key(|(holds, harness_taken, taken, id, _)| (*holds, *harness_taken, *taken, *id));
-        Ok(free.into_iter().next().map(|(_, _, _, _, member)| member))
+        Ok(())
     }
 
     /// A lead opens the feature it was briefed on: a task it holds itself, at work at once and
@@ -1780,27 +1882,20 @@ impl Board {
     }
 
     /// A member that takes tasks is given every task waiting in line for it, in the order they
-    /// went in, each from whoever gave it: those in the line of its role and tier (given while
-    /// each of them was stopped), unless it is stopped itself; and those in a line of its own,
-    /// kept from a store of the time a member held one task at a time. It is never busy: each
-    /// goes to it at once, beside what it holds.
+    /// went in, each from whoever gave it: those in a line of its own, kept from a store of the
+    /// time a member held one task at a time; and, unless it is stopped, those waiting for a
+    /// slot it holds (its slot was empty, or it was stopped). It is never busy: each goes to it
+    /// at once, beside what it holds.
     fn give_next_in_line(&self, member_id: i64) -> Result<(), BoardError> {
         let Some(member) = self.ledger.member(member_id)?.filter(|member| member.role.takes_tasks()) else {
             return Ok(());
         };
         while let Some(next) = self.ledger.next_in_line(member.id)? {
-            // One in the line of its role and tier is this member's from now.
-            if next.assignee.is_none() {
-                if member.stopped {
-                    return Ok(());
-                }
-                self.ledger.task_set_assignee(next.id, Some(member.id), self.now())?;
-            }
             let from = next.given_by.map_or(Party::Person, Party::Member);
             let next = self.reread(next.id)?;
             self.given_now(&next, &member, from)?;
         }
-        Ok(())
+        self.place_waiting(member.project_id)
     }
 
     fn reread(&self, task_id: i64) -> Result<Task, BoardError> {
@@ -2723,13 +2818,14 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/demo", None).unwrap();
-        let mut staff = vec![("lead1", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker)];
+        // Two workers, each in a slot of its own: a role and tier holds one member.
+        let mut staff = vec![("lead1", MemberRole::Lead, None), ("w1", MemberRole::Worker, Some(Tier::Standard)), ("w2", MemberRole::Worker, Some(Tier::Complex))];
         if with_chief {
-            staff.insert(0, ("chief", MemberRole::Chief));
+            staff.insert(0, ("chief", MemberRole::Chief, None));
         }
-        for (name, role) in staff {
+        for (name, role, tier) in staff {
             board
-                .member_add(&you, &project, name, role, "pi", None, &[], &format!("pass-{name}"))
+                .member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("pass-{name}"))
                 .unwrap();
         }
         let caller = |name: &str| board.caller(Some(&format!("pass-{name}"))).unwrap();
@@ -2837,8 +2933,8 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/three", None).unwrap();
-        for (name, role) in [("lead1", MemberRole::Lead), ("lead2", MemberRole::Lead), ("lead3", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker)] {
-            board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        for (name, role, tier) in [("lead1", MemberRole::Lead, None), ("lead2", MemberRole::Lead, None), ("lead3", MemberRole::Lead, None), ("w1", MemberRole::Worker, None), ("w2", MemberRole::Worker, Some(Tier::Complex))] {
+            board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
         let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
         let (l1, l2, l3, w1, w2) = (who("lead1"), who("lead2"), who("lead3"), who("w1"), who("w2"));
@@ -2898,8 +2994,8 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/line", None).unwrap();
-        for (name, role) in [("lead1", MemberRole::Lead), ("lead2", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker)] {
-            board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        for (name, role, tier) in [("lead1", MemberRole::Lead, None), ("lead2", MemberRole::Lead, None), ("w1", MemberRole::Worker, None), ("w2", MemberRole::Worker, Some(Tier::Complex))] {
+            board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
         let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
         let (l1, l2, w1) = (who("lead1"), who("lead2"), who("w1"));
@@ -2945,8 +3041,15 @@ mod tests {
         let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
         let you = Caller::Person;
         let project = board.project_add(&you, "/work/q", None).unwrap();
-        for (name, role) in [("lead1", MemberRole::Lead), ("lead2", MemberRole::Lead), ("w1", MemberRole::Worker), ("w2", MemberRole::Worker), ("w3", MemberRole::Worker)] {
-            board.member_add(&you, &project, name, role, "pi", None, &[], &format!("p-{name}")).unwrap();
+        // Three workers, each in a slot of its own: a role and tier holds one member.
+        for (name, role, tier) in [
+            ("lead1", MemberRole::Lead, None),
+            ("lead2", MemberRole::Lead, None),
+            ("w1", MemberRole::Worker, Some(Tier::Standard)),
+            ("w2", MemberRole::Worker, Some(Tier::Complex)),
+            ("w3", MemberRole::Worker, Some(Tier::Light)),
+        ] {
+            board.member_add_tiered(&you, &project, name, role, tier, "pi", None, &[], &format!("p-{name}")).unwrap();
         }
         let who = |name: &str| board.caller(Some(&format!("p-{name}"))).unwrap();
         let callers = [who("lead1"), who("lead2"), who("w1"), who("w2"), who("w3")];
@@ -2975,6 +3078,27 @@ mod tests {
         task.assignee.map(|id| board.ledger().member(id).unwrap().unwrap().name)
     }
 
+    /// A member seated in a slot another holds, as a store of layout 28 may have it: the board
+    /// refuses that now, so it goes into the ledger straight.
+    fn seat_beside(board: &Board, project: &Project, name: &str, role: MemberRole, tier: Tier, harness: &str) -> Member {
+        let pass = format!("p-{name}");
+        let new = NewMember {
+            project_id: project.id,
+            name,
+            role,
+            harness,
+            model: None,
+            effort: None,
+            model_name: None,
+            args: &[],
+            pass: &pass,
+            tier: Some(tier),
+            roles: &[],
+            backup_of: None,
+        };
+        board.ledger().member_add(&new, 2_000).unwrap()
+    }
+
     #[test]
     fn a_task_given_by_role_and_tier_goes_to_a_free_member_of_them_and_not_of_another() {
         let (board, project, lead) = tiered(&[
@@ -2994,50 +3118,37 @@ mod tests {
     }
 
     #[test]
-    fn a_task_given_by_role_and_tier_goes_to_the_member_of_them_that_holds_the_fewest() {
-        let (board, project, lead) = tiered(&[
-            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
-            ("w2", MemberRole::Worker, Tier::Standard, "pi"),
-            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
-        ]);
-        let first = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
-        let second = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
-        assert_eq!([holder(&board, &first), holder(&board, &second)], [Some("w1".to_owned()), Some("w2".to_owned())]);
-        // Each holds one: the third goes at once, by the order of those as even (w1, the
-        // earliest added); a light worker holding none does not take it.
-        let third = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Worker, Tier::Standard).unwrap();
-        assert_eq!((third.state, holder(&board, &third).as_deref()), (TaskState::Queued, Some("w1")));
-        // w1 holds two, w2 one: the fourth goes to w2, though w1 was added first.
-        let fourth = board.task_new_routed(&lead, &project, "Four", "", MemberRole::Worker, Tier::Standard).unwrap();
-        assert_eq!(holder(&board, &fourth).as_deref(), Some("w2"));
-        // w2's second task is read in a terminal of its own; its first terminal reads its first.
-        let w2 = board.ledger().member_by_name(project.id, "w2").unwrap().unwrap();
-        let in_terminal = |task: &Task| board.ledger().message(board.next_unread(w2.id, Some(task.id)).unwrap().unwrap()).unwrap().unwrap().task_id;
-        assert_eq!((in_terminal(&second), in_terminal(&fourth)), (Some(second.id), Some(fourth.id)));
+    fn a_task_given_by_role_and_tier_goes_to_the_member_of_its_slot_whatever_it_holds() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w-light", MemberRole::Worker, Tier::Light, "pi")]);
+        // Every standard worker's task goes to w1, at once, beside what it holds; a light worker
+        // holding none does not take one.
+        let tasks: Vec<Task> = ["One", "Two", "Three"]
+            .iter()
+            .map(|title| board.task_new_routed(&lead, &project, title, "", MemberRole::Worker, Tier::Standard).unwrap())
+            .collect();
+        for task in &tasks {
+            assert_eq!((task.state, holder(&board, task).as_deref()), (TaskState::Queued, Some("w1")));
+        }
+        // Each is read in a terminal of its own.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        let in_terminal = |task: &Task| board.ledger().message(board.next_unread(w1.id, Some(task.id)).unwrap().unwrap()).unwrap().unwrap().task_id;
+        assert_eq!(tasks.iter().map(in_terminal).collect::<Vec<_>>(), tasks.iter().map(|t| Some(t.id)).collect::<Vec<_>>());
     }
 
     #[test]
-    fn with_each_member_of_the_tier_stopped_the_task_waits_in_their_line_for_the_first_started() {
-        let (board, project, lead) = tiered(&[
-            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
-            ("w2", MemberRole::Worker, Tier::Standard, "pi"),
-            ("w-light", MemberRole::Worker, Tier::Light, "pi"),
-        ]);
+    fn with_the_slots_member_stopped_the_task_waits_in_its_line_for_it_to_be_started() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w-light", MemberRole::Worker, Tier::Light, "pi")]);
         let first = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(holder(&board, &first).as_deref(), Some("w1"));
-        // The person stopped both: the next waits in the standard workers' line, nobody's yet; a
-        // light worker that is not stopped does not take it, nor does a stopped one that holds
-        // fewer.
-        for name in ["w1", "w2"] {
-            let member = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
-            board.ledger().member_set_stopped(member.id, true).unwrap();
-        }
+        // The person stopped w1: the next waits in the standard workers' line, nobody's yet; a
+        // light worker that is not stopped does not take it.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
         let second = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
         let third = board.task_new_routed(&lead, &project, "Three", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!((second.state, second.assignee, third.state, third.assignee), (TaskState::Lined, None, TaskState::Lined, None));
-        // The first of them started takes every task in the line, in the order they went in,
-        // each in a terminal of its own: w1 here, though it holds one already.
-        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        // Started, w1 takes every task in the line, in the order they went in, each in a
+        // terminal of its own, beside the one it holds.
         board.ledger().member_set_stopped(w1.id, false).unwrap();
         board.member_started(w1.id).unwrap();
         let (second, third) = (board.reread(second.id).unwrap(), board.reread(third.id).unwrap());
@@ -3049,18 +3160,16 @@ mod tests {
 
     #[test]
     fn a_tier_routed_task_made_again_is_the_same_task_whoever_holds_it_now() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Standard, "pi")]);
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
         let task = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
-        // Made again (its answer lost): nothing new, though the board would pick w2 now.
+        // Made again (its answer lost): nothing new, though w1 would take a second beside it.
         let again = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap_err();
         assert!(again.to_string().contains("T-2 is this task, from you, with this title and brief, for the standard workers (w1 has it). Nothing new was made"), "{again}");
-        // One waiting in the tier's line (each of them stopped), made again, is that one too.
+        // One waiting in the slot's line (its member stopped), made again, is that one too.
         board.task_new_routed(&lead, &project, "Other", "", MemberRole::Worker, Tier::Standard).unwrap();
-        for name in ["w1", "w2"] {
-            let member = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
-            board.ledger().member_set_stopped(member.id, true).unwrap();
-        }
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
         let lined = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!(lined.state, TaskState::Lined);
         let again = board.task_new_routed(&lead, &project, "Third", "", MemberRole::Worker, Tier::Standard).unwrap_err();
@@ -3124,9 +3233,10 @@ mod tests {
         // Asked there, it goes there.
         let critical = board.task_new_routed(&lead, &project, "Hard", "", MemberRole::Reviewer, Tier::Critical).unwrap();
         assert_eq!(holder(&board, &critical).as_deref(), Some("r-critical"));
-        // No member of a role at all: refused, with what to do.
-        let none = board.task_new_routed(&lead, &project, "Test", "", MemberRole::Tester, Tier::Standard).unwrap_err();
-        assert!(none.to_string().contains("no team member is a tester: add one, or give the task to a member by name"), "{none}");
+        // No member of a role at all: not refused, it waits in the slot asked.
+        let none = board.task_new_routed(&lead, &project, "Test", "", MemberRole::Tester, Tier::Standard).unwrap();
+        assert_eq!((none.state, none.assignee), (TaskState::Lined, None));
+        assert_eq!(none.route, Some(Route { role: MemberRole::Tester, tier: Tier::Standard, asked: None }));
         // A coordinator is not given work by tier.
         assert!(board.task_new_routed(&lead, &project, "Lead it", "", MemberRole::Lead, Tier::Standard).is_err());
     }
@@ -3134,21 +3244,167 @@ mod tests {
     #[test]
     fn a_role_held_only_at_critical_is_not_given_a_task_asked_at_another_tier() {
         let (board, project, lead) = tiered(&[("a-critical", MemberRole::Architect, Tier::Critical, "pi")]);
-        let refused = board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Standard).unwrap_err();
-        assert!(
-            refused.to_string().contains("no architect holds standard or a tier near it, and a task goes to critical only when it is asked there"),
-            "{refused}"
-        );
-        assert!(board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Critical).is_ok());
+        // Asked at standard: it waits in the standard architects' line, never given to Critical.
+        let waits = board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Standard).unwrap();
+        assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
+        assert_eq!(waits.route, Some(Route { role: MemberRole::Architect, tier: Tier::Standard, asked: None }));
+        let critical = board.task_new_routed(&lead, &project, "Frame", "", MemberRole::Architect, Tier::Critical).unwrap();
+        assert_eq!(holder(&board, &critical).as_deref(), Some("a-critical"));
+        assert_eq!(board.reread(waits.id).unwrap().state, TaskState::Lined, "still waiting");
     }
 
     #[test]
-    fn of_the_free_members_of_a_tier_the_harness_that_took_fewest_goes_first_then_the_member() {
-        let (board, project, lead) = tiered(&[
-            ("pi-a", MemberRole::Worker, Tier::Standard, "pi"),
-            ("pi-b", MemberRole::Worker, Tier::Standard, "pi"),
-            ("codex-a", MemberRole::Worker, Tier::Standard, "codex"),
-        ]);
+    fn a_role_and_tier_holds_one_member_and_another_added_there_is_refused_naming_whose() {
+        let (board, project, _lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let you = Caller::Person;
+        let refused = board
+            .member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "codex", None, &[], "p-w2")
+            .unwrap_err();
+        assert_eq!(refused.code(), "slot-taken");
+        assert!(refused.to_string().contains("the standard worker slot is @w1's: a role and tier holds one member"), "{refused}");
+        assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_none(), "nothing added");
+        // Another tier of the role, or another role at the tier, is another slot.
+        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Complex), "codex", None, &[], "p-w2").unwrap();
+        board.member_add_tiered(&you, &project, "r1", MemberRole::Reviewer, Some(Tier::Standard), "pi", None, &[], "p-r1").unwrap();
+        // The image designer's one slot has no tier.
+        let runs = Runs { harness: "codex", model: None, effort: None, model_name: None, args: &[] };
+        board.member_add_runs(&you, &project, "d1", MemberRole::Designer, None, &runs, "p-d1").unwrap();
+        let second = board.member_add_runs(&you, &project, "d2", MemberRole::Designer, None, &runs, "p-d2").unwrap_err();
+        assert_eq!(second.code(), "slot-taken");
+        assert!(second.to_string().contains("a project has one image designer: @d1"), "{second}");
+    }
+
+    #[test]
+    fn a_member_holds_several_roles_at_its_one_tier_each_given_or_taken_as_its_own_act() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+        let you = Caller::Person;
+        // Given the reviewer's role, w1 holds two slots at standard.
+        let w1 = board.member_roles(&you, &project, "w1", MemberRole::Reviewer, true).unwrap();
+        assert_eq!((w1.role, w1.roles.clone()), (MemberRole::Worker, vec![MemberRole::Worker, MemberRole::Reviewer]));
+        let review = board.task_new_routed(&lead, &project, "Review it", "", MemberRole::Reviewer, Tier::Standard).unwrap();
+        assert_eq!(holder(&board, &review).as_deref(), Some("w1"));
+        // That slot is w1's now: not w2's at standard, whoever asks; w2 holds it at its own tier.
+        board.member_add_tiered(&you, &project, "r-light", MemberRole::Reviewer, Some(Tier::Light), "pi", None, &[], "p-rl").unwrap();
+        let taken = board.member_tier(&you, &project, "r-light", Tier::Standard).unwrap_err();
+        assert_eq!(taken.code(), "slot-taken");
+        assert!(taken.to_string().contains("the standard reviewer slot is @w1's"), "{taken}");
+        board.member_roles(&you, &project, "w2", MemberRole::Reviewer, true).unwrap();
+        // Added, a member holds its one role: Add never merges, a role of another is its own act.
+        let again = board.member_add_tiered(&you, &project, "w1b", MemberRole::Reviewer, Some(Tier::Standard), "pi", None, &[], "p-w1b").unwrap_err();
+        assert!(again.to_string().contains("the standard reviewer slot is @w1's"), "{again}");
+        // Taken away, the role's slot is free; its only role is not taken (the member is removed).
+        let w1 = board.member_roles(&you, &project, "w1", MemberRole::Worker, false).unwrap();
+        assert_eq!((w1.role, w1.roles.clone()), (MemberRole::Reviewer, vec![MemberRole::Reviewer]));
+        let only = board.member_roles(&you, &project, "w1", MemberRole::Reviewer, false).unwrap_err();
+        assert!(only.to_string().contains("is w1's only role: remove the team member (cf4 team remove w1)"), "{only}");
+        board.member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3").unwrap();
+        // The person's alone; never a coordinator's or the image designer's; never a role held twice.
+        assert!(board.member_roles(&lead, &project, "w2", MemberRole::Tester, true).is_err());
+        assert!(board.member_roles(&you, &project, "lead1", MemberRole::Tester, true).unwrap_err().to_string().contains("holds its one role"));
+        assert!(board.member_roles(&you, &project, "w2", MemberRole::Lead, true).is_err());
+        assert!(board.member_roles(&you, &project, "w2", MemberRole::Reviewer, true).unwrap_err().to_string().contains("w2 is a reviewer already"));
+    }
+
+    #[test]
+    fn a_new_projects_team_that_names_one_slot_twice_is_refused_whole() {
+        let board = Board::new(Ledger::in_memory().unwrap(), Arc::new(ManualClock::at(1_000)));
+        let spec = |name: &str, role: MemberRole, tier: Option<Tier>, roles: &[MemberRole]| MemberSpec {
+            name: name.to_owned(),
+            role,
+            harness: "pi".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+            own_hands: false,
+            tier,
+            roles: roles.to_vec(),
+            backup_of: None,
+        };
+        let team = [
+            spec("chief", MemberRole::Chief, None, &[]),
+            spec("w1", MemberRole::Worker, Some(Tier::Standard), &[MemberRole::Worker, MemberRole::Reviewer]),
+            spec("r1", MemberRole::Reviewer, Some(Tier::Standard), &[]),
+        ];
+        let passes = ["p1", "p2", "p3"].map(str::to_owned);
+        let refused = board.project_start(&Caller::Person, "/work/twice", None, &team, &passes).unwrap_err();
+        assert_eq!(refused.code(), "slot-taken");
+        assert!(refused.to_string().contains("the standard reviewer slot is @w1's"), "{refused}");
+        assert!(board.ledger().projects().unwrap().is_empty(), "nothing of it is kept");
+        // At another tier, it starts, w1 in two slots.
+        let team = [team[0].clone(), team[1].clone(), MemberSpec { tier: Some(Tier::Complex), ..team[2].clone() }];
+        let (_, added) = board.project_start(&Caller::Person, "/work/twice", None, &team, &passes).unwrap();
+        assert_eq!(added[1].roles, [MemberRole::Worker, MemberRole::Reviewer]);
+    }
+
+    #[test]
+    fn a_task_for_an_empty_slot_waits_in_its_line_never_in_critical_and_goes_to_a_member_added_there() {
+        let (board, project, lead) = tiered(&[("a-critical", MemberRole::Architect, Tier::Critical, "pi")]);
+        let you = Caller::Person;
+        // Nobody is a tester: the task waits in the standard testers' line, nobody's yet.
+        let test = board.task_new_routed(&lead, &project, "Test it", "", MemberRole::Tester, Tier::Standard).unwrap();
+        assert_eq!((test.state, test.assignee), (TaskState::Lined, None));
+        assert_eq!(test.route, Some(Route { role: MemberRole::Tester, tier: Tier::Standard, asked: None }));
+        // The architect is held only at Critical: a standard architect's task waits, never there.
+        let frame = board.task_new_routed(&lead, &project, "Frame it", "", MemberRole::Architect, Tier::Standard).unwrap();
+        assert_eq!((frame.state, frame.assignee), (TaskState::Lined, None));
+        // A member added to the slot takes what waits there at once, from whoever gave it.
+        let t1 = board.member_add_tiered(&you, &project, "t1", MemberRole::Tester, Some(Tier::Standard), "pi", None, &[], "p-t1").unwrap();
+        let test = board.reread(test.id).unwrap();
+        assert_eq!((test.state, holder(&board, &test).as_deref()), (TaskState::Queued, Some("t1")));
+        let given = board.ledger().unread_for_member(t1.id).unwrap();
+        assert_eq!((given[0].task_id, given[0].from), (Some(test.id), Party::Member(member_of(&lead).id)));
+        // A light architect is the nearest held to standard: the waiting task goes to it, said so.
+        board.member_add_tiered(&you, &project, "a-light", MemberRole::Architect, Some(Tier::Light), "pi", None, &[], "p-al").unwrap();
+        let frame = board.reread(frame.id).unwrap();
+        assert_eq!((frame.state, holder(&board, &frame).as_deref()), (TaskState::Queued, Some("a-light")));
+        assert_eq!(frame.route, Some(Route { role: MemberRole::Architect, tier: Tier::Light, asked: Some(Tier::Standard) }));
+    }
+
+    #[test]
+    fn a_slot_held_by_two_from_a_store_of_before_gives_its_tasks_to_the_earliest_added() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        // A store of layout 28 may have two standard workers: the second is seated as it had it.
+        board
+            .ledger()
+            .member_add(
+                &NewMember {
+                    project_id: project.id,
+                    name: "w2",
+                    role: MemberRole::Worker,
+                    harness: "codex",
+                    model: None,
+                    effort: None,
+                    model_name: None,
+                    args: &[],
+                    pass: "p-w2",
+                    tier: Some(Tier::Standard),
+                    roles: &[],
+                    backup_of: None,
+                },
+                2,
+            )
+            .unwrap();
+        // Every task by role and tier goes to w1, the earliest added, whatever it holds.
+        for n in 0..3 {
+            let task = board.task_new_routed(&lead, &project, &format!("T{n}"), "", MemberRole::Worker, Tier::Standard).unwrap();
+            assert_eq!(holder(&board, &task).as_deref(), Some("w1"));
+        }
+        // w1 stopped by the person: the next waits for it, and is not given to w2.
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        board.ledger().member_set_stopped(w1.id, true).unwrap();
+        let waits = board.task_new_routed(&lead, &project, "T3", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
+        // Neither is moved into the other's slot, nor a third added to it.
+        let you = Caller::Person;
+        assert_eq!(board.member_add_tiered(&you, &project, "w3", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w3").unwrap_err().code(), "slot-taken");
+    }
+
+    #[test]
+    fn of_members_sharing_a_slot_from_before_the_earliest_added_takes_each_task_never_by_harness() {
+        let (board, project, lead) = tiered(&[("pi-a", MemberRole::Worker, Tier::Standard, "pi")]);
+        seat_beside(&board, &project, "pi-b", MemberRole::Worker, Tier::Standard, "pi");
+        seat_beside(&board, &project, "codex-a", MemberRole::Worker, Tier::Standard, "codex");
         // Each one finished and accepted at once, so all three are free each time.
         let mut went = Vec::new();
         for n in 0..6 {
@@ -3160,32 +3416,50 @@ mod tests {
             board.accepted(done.id).unwrap();
             went.push(name);
         }
-        // pi-a (earliest), then codex (its harness had taken none), then pi-b (pi's members
-        // tied with codex at one; pi-b had taken fewest), and round again.
-        assert_eq!(went, ["pi-a", "codex-a", "pi-b", "codex-a", "pi-a", "codex-a"]);
+        // The slot is pi-a's, the earliest added: no turn by harness or by member.
+        assert_eq!(went, ["pi-a"; 6]);
     }
 
     #[test]
     fn a_member_whose_tier_the_person_changes_is_given_by_its_new_tier_at_once() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Complex, "pi"), ("w2", MemberRole::Worker, Tier::Light, "pi")]);
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Complex, "pi"),
+            ("w2", MemberRole::Worker, Tier::Light, "pi"),
+            ("w3", MemberRole::Worker, Tier::Standard, "pi"),
+        ]);
         board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
-        // The complex worker stopped by the person: the next waits in the complex workers' line.
-        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
-        board.ledger().member_set_stopped(w1.id, true).unwrap();
+        // The complex and standard workers stopped by the person: the next waits in the complex
+        // workers' line.
+        for name in ["w1", "w3"] {
+            let member = board.ledger().member_by_name(project.id, name).unwrap().unwrap();
+            board.ledger().member_set_stopped(member.id, true).unwrap();
+        }
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
         assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
         let you = Caller::Person;
+        // The complex slot is w1's, stopped or not: w2 is not moved into it.
+        let taken = board.member_tier(&you, &project, "w2", Tier::Complex).unwrap_err();
+        assert_eq!(taken.code(), "slot-taken");
+        assert!(taken.to_string().contains("the complex worker slot is @w1's"), "{taken}");
+        // w1 moved to critical, the slot is free. The task waits on for standard, the nearest
+        // held (w3's, stopped), not for w2's light.
+        assert_eq!(board.member_tier(&you, &project, "w1", Tier::Critical).unwrap().tier, Some(Tier::Critical));
+        let still = board.reread(waits.id).unwrap();
+        assert_eq!((still.state, still.assignee), (TaskState::Lined, None));
+        assert_eq!(still.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: Some(Tier::Complex) }));
+        // w2 moved into the complex slot takes what waits there at once.
         let w2 = board.member_tier(&you, &project, "w2", Tier::Complex).unwrap();
         assert_eq!(w2.tier, Some(Tier::Complex));
         let waits = board.reread(waits.id).unwrap();
         assert_eq!((waits.state, holder(&board, &waits).as_deref()), (TaskState::Queued, Some("w2")));
+        assert_eq!(waits.route, Some(Route { role: MemberRole::Worker, tier: Tier::Complex, asked: None }));
         // The person's alone, and never a lead's.
         assert!(board.member_tier(&lead, &project, "w2", Tier::Light).is_err());
         assert!(board.member_tier(&you, &project, "lead1", Tier::Light).unwrap_err().to_string().contains("a lead has no work tier"));
     }
 
     #[test]
-    fn the_last_member_of_a_tier_is_not_moved_away_while_a_task_waits_in_that_tiers_line() {
+    fn the_member_of_a_slot_moved_away_while_a_task_waits_there_leaves_it_waiting_for_whoever_takes_the_slot() {
         let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
         board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
         // Stopped by the person: the next waits in the standard workers' line.
@@ -3193,27 +3467,24 @@ mod tests {
         board.ledger().member_set_stopped(w1.id, true).unwrap();
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Standard).unwrap();
         assert_eq!((waits.state, waits.assignee), (TaskState::Lined, None));
-        // Moved away, nobody would ever take T-3.
+        // Moved away, w1 may go: the task is never left for nobody, a slot's line waits for a
+        // member. It waits on, now for light, the nearest held (w1's, stopped).
         let you = Caller::Person;
-        let refused = board.member_tier(&you, &project, "w1", Tier::Light).unwrap_err();
-        assert!(
-            refused.to_string().contains("T-3 waits in line for the standard workers, and w1 is the last of them"),
-            "{refused}"
-        );
-        assert_eq!(board.ledger().member_by_name(project.id, "w1").unwrap().unwrap().tier, Some(Tier::Standard));
-        // With another of the tier, it may go.
-        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap();
-        // w2 took T-3 at once; w1 may move now, nothing waits.
         assert_eq!(board.member_tier(&you, &project, "w1", Tier::Light).unwrap().tier, Some(Tier::Light));
+        let still = board.reread(waits.id).unwrap();
+        assert_eq!((still.state, still.assignee), (TaskState::Lined, None));
+        assert_eq!(still.route, Some(Route { role: MemberRole::Worker, tier: Tier::Light, asked: Some(Tier::Standard) }));
+        // A member added to the standard slot takes it at once, for the tier it was asked.
+        board.member_add_tiered(&you, &project, "w2", MemberRole::Worker, Some(Tier::Standard), "pi", None, &[], "p-w2").unwrap();
+        let taken = board.reread(waits.id).unwrap();
+        assert_eq!((taken.state, holder(&board, &taken).as_deref()), (TaskState::Queued, Some("w2")));
+        assert_eq!(taken.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
     }
 
     #[test]
     fn a_member_added_of_a_tier_takes_the_task_waiting_in_its_line_and_a_lead_has_no_tier() {
-        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Complex, "pi")]);
-        board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Complex).unwrap();
-        // Stopped by the person: the next waits in the complex workers' line.
-        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
-        board.ledger().member_set_stopped(w1.id, true).unwrap();
+        let (board, project, lead) = tiered(&[]);
+        // No worker yet: a complex worker's task waits in that slot's line.
         let waits = board.task_new_routed(&lead, &project, "Two", "", MemberRole::Worker, Tier::Complex).unwrap();
         assert_eq!(waits.state, TaskState::Lined);
         let you = Caller::Person;
@@ -3304,6 +3575,8 @@ mod tests {
             args: Vec::new(),
             own_hands: false,
             tier: None,
+            roles: Vec::new(),
+            backup_of: None,
         };
         let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
         let Err(BoardError::Refused(why)) = board.project_start(&you, "/work/a", None, &[member("w1", MemberRole::Worker)], &passes(1)) else {
@@ -3708,6 +3981,8 @@ mod tests {
             args: Vec::new(),
             own_hands: false,
             tier: None,
+            roles: Vec::new(),
+            backup_of: None,
         };
         let passes = |n: usize| (0..n).map(|at| format!("pass-{at}")).collect::<Vec<_>>();
 
@@ -3724,7 +3999,7 @@ mod tests {
         assert!(board.ledger().projects().unwrap().is_empty());
 
         // All of it, in the order given.
-        let staff = [member("chief", MemberRole::Chief), member("w1", MemberRole::Worker), member("w2", MemberRole::Worker)];
+        let staff = [member("chief", MemberRole::Chief), member("w1", MemberRole::Worker), MemberSpec { tier: Some(Tier::Complex), ..member("w2", MemberRole::Worker) }];
         let (project, members) = board
             .project_start(&you, "/work/demo", Some("The demo"), &staff, &passes(3))
             .unwrap();
@@ -5019,7 +5294,7 @@ mod tests {
                 &Caller::Person,
                 &demo.project,
                 "w2",
-                MemberRole::Worker,
+                MemberRole::Reviewer,
                 "pi",
                 None,
                 &[],
@@ -5115,7 +5390,7 @@ mod tests {
             assert!(matches!(add(bad, MemberRole::Worker), Err(BoardError::Refused(_))), "{bad:?}");
         }
         assert!(matches!(add("boss", MemberRole::Chief), Err(BoardError::Refused(_))));
-        assert_eq!(add("w-2", MemberRole::Worker).unwrap(), "w-2");
+        assert_eq!(add("w-2", MemberRole::Reviewer).unwrap(), "w-2");
     }
 
     #[test]
