@@ -1,10 +1,10 @@
 PASS  1 team: one Lead (pi) and one standard researcher from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at its own effort (116 listed)"; no arguments
-PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (c9eee79e-765b-4adf-8aff-b4061fd7d7f2 4c39a582-e70a-46d2-9c5a-989a1ab960ca), opened from each card
+PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (a27ab3e6-503b-4d8c-a0ee-09b0eba73947 c2494d0b-f253-4c1d-8cb3-34235c0c09c8), opened from each card
 PASS  T3 both mid-work: T-1 asked (m-3), T-2 asked (m-4); each waits for you
-PASS  T4 restarted mid-work (host process 92617 ended): the project paused, no terminal running; the messages the same byte for byte
+PASS  T4 restarted mid-work (host process 21469 ended): the project paused, no terminal running; the messages the same byte for byte
 PASS  T5 m-3 answered green while the project was paused, before its terminal was back; resumed: both terminals back (T-1:running T-2:running); m-4 left waiting
-PASS  T6 T-1 finished with green and its own number, accepted from its card while T-2 waited for its answer; only T-1's terminal ended, T-2's (90669217-b400-4ac1-af0e-b57ac36840b6) went on
-PASS  T7 m-4 answered fox after T-1 was accepted; T-2 finished with fox and its own number in its own terminal (90669217-b400-4ac1-af0e-b57ac36840b6), accepted from its card; no terminal of w1's left
+PASS  T6 T-1 finished with green and its own number, accepted from its card while T-2 waited for its answer; only T-1's terminal ended, T-2's (d318f5ec-ed05-4c66-8869-09669c2d5f60) went on
+PASS  T7 m-4 answered fox after T-1 was accepted; T-2 finished with fox and its own number in its own terminal (d318f5ec-ed05-4c66-8869-09669c2d5f60), accepted from its card; no terminal of w1's left
 PASS  T8 nothing brought twice: each task's brief, question, answer and result once, eight messages in all
 NOTE  harness settings files: each kept its time
 VERDICT: passed

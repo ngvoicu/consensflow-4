@@ -1,8 +1,8 @@
 picked from pi's list: "openai/gpt-5.6-luna at its own effort (116 listed)"
-stop 1: the host's process before it: 92617
+stop 1: the host's process before it: 21469
 stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
-stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.M8RqCS/home/host.sock)
-stop 1: the host's process 92617 has ended (looked 0 more s after the board went quiet)
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.SWXytT/home/host.sock)
+stop 1: the host's process 21469 has ended (looked 0 more s after the board went quiet)
 terminals after the restart: T-1:running T-2:running
-T-1: result "green 537"; its number 537 was on its own screen before the restart
-T-2: result "fox 537"; its number 537 was on its own screen before the restart
+T-1: result "green 237"; its number 237 was on its own screen before the restart
+T-2: result "fox 731"; its number 731 was on its own screen before the restart
