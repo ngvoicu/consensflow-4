@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { BoardCall } from "../bindings/BoardCall";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { Bridge } from "../host/bridge";
-import { NewProjectDialog } from "./ProjectDialogs";
+import type { BoardView } from "../bindings/BoardView";
+import type { MemberView } from "../bindings/MemberView";
+import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // jsdom draws a dialog but does not open one as a modal.
@@ -177,3 +179,38 @@ describe("the New project form and each harness's models", () => {
     ]);
   });
 });
+
+describe("Project settings and a member's model", () => {
+  const member = (over: Partial<MemberView>): MemberView => ({ name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "standard", ...over });
+  const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members, tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 });
+
+  it("keeps a member on the harness's own model as it is, and sends it so", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<ProjectSettingsDialog bridge={bridge} board={board([member({})])} onChanged={() => undefined} onClose={() => undefined} />));
+    await act(async () => press(page, "Change"));
+    await act(async () => undefined);
+    const model = field(page, "Model for w1") as HTMLSelectElement;
+    // Not given the list's default behind the person's back: its own stays, and may be saved.
+    expect(model.value).toBe("");
+    expect(model.options[0]?.textContent).toBe("the harness's own (none named)");
+    expect(model.validity.valueMissing).toBe(false);
+    set(field(page, "Tier of w1"), "complex");
+    await act(async () => press(page, "Save"));
+    const changed = calls.find((call) => call.call === "memberChange");
+    expect(changed).toMatchObject({ call: "memberChange", name: "w1", harness: "pi", model: null, effort: null });
+  });
+
+  it("shows a member's own model chosen in the list, at its effort", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<ProjectSettingsDialog bridge={bridge} board={board([member({ model: "anthropic/fable", modelName: "anthropic/fable", effort: "high" })])} onChanged={() => undefined} onClose={() => undefined} />));
+    await act(async () => press(page, "Change"));
+    await act(async () => undefined);
+    expect((field(page, "Model for w1") as HTMLSelectElement).value).toBe("anthropic/fable");
+    expect((field(page, "Effort for w1") as HTMLSelectElement).value).toBe("high");
+  });
+});
+

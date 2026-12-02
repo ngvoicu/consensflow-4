@@ -123,14 +123,16 @@ try {
     $script:hostProcess = Start-Host
     Push-Location $Project
     & $cf4 project add | Out-Null
-    # The harness's own arguments come after `--`, passed as they are. Pi keeps its sessions, so
-    # that the Chief comes back to its own conversation after the host is started again.
-    $own = if ($Harness -eq "claude") { @("--", "--permission-mode", "acceptEdits") } else { @("--", "--thinking", "low") }
+    # The model is checked by the host against the harness's own list; Pi's effort is low. Claude
+    # Code keeps its own argument (it would ask for nothing otherwise, and this run shows its asks).
+    $own = if ($Harness -eq "claude") { @("--", "--permission-mode", "acceptEdits") } else { @("--effort", "low") }
     $worker = @("team", "add", "w1", "--harness", $Harness, "--model", $Model) + $own
     $chiefAdd = @("team", "add", "chief", "--role", "chief", "--harness", $Harness, "--model", $Model) + $own
-    & $cf4 @worker | Out-Null
-    & $cf4 @chiefAdd | Out-Null
-    "Session $((Get-Process -Id $PID).SessionId); $Harness, $Model; their own arguments: $($own[1..($own.Count - 1)] -join ' '); the project: $Project"
+    foreach ($add in @($worker, $chiefAdd)) {
+        $said = & $cf4 @add 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "cf4 $($add -join ' ') was refused: $said" }
+    }
+    "Session $((Get-Process -Id $PID).SessionId); $Harness, $Model; also: $($own -join ' '); the project: $Project"
     & $cf4 say chief ("This is yours from start to end; I will not click or approve anything. Please get a file named hello.txt added " +
         "to this project, holding a single word that only you know. Write one task for it and give it to w1. In the task, tell w1 " +
         "to ask you which word to write, with cf4 ask, before it writes anything, and to write the file directly, with no shell " +

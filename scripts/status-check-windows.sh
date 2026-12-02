@@ -38,8 +38,11 @@ put_conpty "$WINDOWS_HOST" "$DIR/beside"
 
 LINE="powershell -NoProfile -ExecutionPolicy Bypass -File \"$DIR/status-check-windows.ps1\" -Harness $HARNESS -Conpty $CONPTY"
 echo "Running the check there over ssh..."
-ssh -o BatchMode=yes "$WINDOWS_HOST" "$LINE" | tr -d '\r'
+# Its exit code kept through tr (scripts/tests/app-run-windows.sh: a pipeline ends with its last
+# command's code), and this script's own at the end, after the line for the desktop.
+if ( set -o pipefail; ssh -o BatchMode=yes "$WINDOWS_HOST" "$LINE" | tr -d '\r' ); then CHECKED=0; else CHECKED=$?; fi
 echo
 echo "In a PowerShell window on the Windows desktop, the same check is:"
 echo
 echo "  $LINE" | sed 's#/#\\#g'
+exit "$CHECKED"

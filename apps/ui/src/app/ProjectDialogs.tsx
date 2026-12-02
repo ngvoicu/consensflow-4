@@ -176,7 +176,25 @@ type Models = ReturnType<typeof useModels>;
  * arguments are typed: trust and "don't ask" are each harness's adapter's. Arguments a member
  * was given before are shown as they are, and can be cleared.
  */
-export function MemberFields({ draft, harnesses, models, onChange, about }: { draft: MemberDraft; harnesses: HarnessView[] | null; models: Models; onChange: (draft: MemberDraft) => void; about: string }) {
+export function MemberFields({
+  draft,
+  harnesses,
+  models,
+  onChange,
+  about,
+  fresh = true,
+}: {
+  draft: MemberDraft;
+  harnesses: HarnessView[] | null;
+  models: Models;
+  onChange: (draft: MemberDraft) => void;
+  about: string;
+  /** A member being added: given its harness's default model as the list comes. One being changed keeps what it has. */
+  fresh?: boolean;
+}) {
+  // A member already on the board on its harness's own model keeps that until a model is picked.
+  const [keepsItsOwn] = useState(!fresh && draft.model === "");
+  const ownKept = keepsItsOwn && draft.model === "";
   const known = harnesses ?? [];
   // A member on a harness this host does not list is still shown as it is.
   const listed = known.some((one) => one.id === draft.harness) || draft.harness === "" ? known : [...known, { id: draft.harness, installed: false }];
@@ -188,7 +206,7 @@ export function MemberFields({ draft, harnesses, models, onChange, about }: { dr
   const fallbackModel = fallback ? modelOf(fallback) : null;
   // A member with no model picked is given the harness's own default once its list is read.
   useEffect(() => {
-    if (draft.harness !== "" && draft.model === "" && fallback && fallbackModel) {
+    if (!ownKept && draft.harness !== "" && draft.model === "" && fallback && fallbackModel) {
       onChange({ ...draft, model: fallbackModel, effort: fallback.defaultEffort ?? "", read: token });
     }
     // Only a new list or a model taken away gives a default.
@@ -217,14 +235,14 @@ export function MemberFields({ draft, harnesses, models, onChange, about }: { dr
           <select
             aria-label={`Model for ${about}`}
             value={draft.model}
-            disabled={draft.harness === "" || (reading && !unlisted)}
+            disabled={draft.harness === "" || (reading && !unlisted && !ownKept)}
             onChange={(event) => {
               const picked = listing?.models.find((one) => modelOf(one) === event.target.value);
               onChange({ ...draft, model: event.target.value, effort: picked?.defaultEffort ?? "", read: token });
             }}
-            required
+            required={!ownKept}
           >
-            {draft.model === "" ? <option value="">{draft.harness === "" ? "choose a harness first" : reading ? "reading…" : "choose one"}</option> : null}
+            {draft.model === "" ? <option value="">{ownKept ? "the harness's own (none named)" : draft.harness === "" ? "choose a harness first" : reading ? "reading…" : "choose one"}</option> : null}
             {unlisted ? <option value={draft.model}>{draft.model} (its own; not in the list now)</option> : null}
             {(listing?.models ?? []).map((one) => (
               <option key={modelOf(one)} value={modelOf(one)} disabled={one.disabled === true}>
@@ -618,7 +636,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 </label>
               ) : null}
               {takesTasks(open.role) ? <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} tierOnly={open.member !== null} /> : null}
-              <MemberFields draft={open.draft} harnesses={harnesses} models={models} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />
+              <MemberFields draft={open.draft} harnesses={harnesses} models={models} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} fresh={open.member === null} key={open.member ?? "new"} />
               {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
               <button type="submit" className="primary-button" disabled={busy}>
                 {open.member === null ? "Add" : "Save"}
