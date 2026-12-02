@@ -1,0 +1,6 @@
+ssh session: 0
+CF4_HOST_BIN for the account: ; for the machine: 
+window session: 1
+window 19472 host 22340 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+window session: 1
+window 5820 host 16036 C:\Users\AGV\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe

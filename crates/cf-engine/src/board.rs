@@ -1158,9 +1158,21 @@ impl Board {
 
     fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
         let now = self.now();
-        let messages = match caller {
+        let messages: Vec<Message> = match caller {
             // The person reads everything written to them at once.
-            Caller::Person => self.ledger.unread_for_person(project.id)?,
+            Caller::Person => {
+                let messages = self.ledger.unread_for_person(project.id)?;
+                // A question to the person waits for them until they answer it: shown with the
+                // rest, and kept unread, so that it is there to answer the next time too.
+                let answered: Vec<i64> = self.ledger.messages_of(project.id)?.iter().filter_map(|m| m.reply_to.filter(|_| m.kind == MessageKind::Answer)).collect();
+                let ids: Vec<i64> = messages
+                    .iter()
+                    .filter(|message| !(message.kind == MessageKind::Question && !answered.contains(&message.id)))
+                    .map(|message| message.id)
+                    .collect();
+                self.ledger.mark_read(&ids, now)?;
+                return Ok(messages);
+            }
             // A member is brought one message at a time: each gets a turn of its own, and
             // none is skimmed past in a pile. The rest wait, and stay unread. A member that
             // takes tasks reads in each task's terminal what is that task's.
@@ -2663,6 +2675,24 @@ mod tests {
         project: Project,
         chief: Caller,
         worker: Caller,
+    }
+
+    #[test]
+    fn a_question_to_the_person_waits_for_them_until_they_answer_it_read_or_not() {
+        let demo = demo();
+        let you = Caller::Person;
+        let asked = demo.board.ask(&demo.chief, None, "Which colour?").unwrap();
+        demo.board.say(&demo.chief, &demo.project, "you", "A note for you.").unwrap();
+        // The person reads both: the note is read, the question still waits for them.
+        let read = demo.board.inbox(&you, &demo.project).unwrap();
+        assert_eq!(read.len(), 2);
+        let unread: Vec<i64> = demo.board.ledger().unread_for_person(demo.project.id).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(unread, [asked.id]);
+        // And again: it is shown again, to be answered.
+        assert_eq!(demo.board.inbox(&you, &demo.project).unwrap().iter().map(|m| m.id).collect::<Vec<_>>(), [asked.id]);
+        // Answered, it is read.
+        demo.board.answer(&you, &demo.project, asked.id, "green").unwrap();
+        assert!(demo.board.ledger().unread_for_person(demo.project.id).unwrap().is_empty());
     }
 
     fn member_of(caller: &Caller) -> &Member {
