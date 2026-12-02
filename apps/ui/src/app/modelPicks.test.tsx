@@ -166,8 +166,8 @@ describe("a new member waits for a usable list of its harness's models", () => {
     expect(sent(pi.calls, "memberAdd")).toEqual([]);
     await act(async () => button(at, "Cancel").click());
 
-    // Its own model, as it is on the board, waits on no list.
-    await act(async () => button(at, "Change w1").click());
+    // Its own model, as it is on the board, waits on no list: its slot's Edit.
+    await act(async () => button(at, "Edit w1").click());
     await send(at);
     expect(sent(pi.calls, "memberChange")).toMatchObject([{ name: "w1", model: null, effort: null }]);
   });

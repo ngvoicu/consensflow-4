@@ -109,6 +109,17 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
   };
 }
 
+/** Every role a member holds, its first its role; a backup holds none of its own. */
+export function rolesOf(member: Pick<MemberView, "role" | "roles" | "backupOf">): MemberRole[] {
+  if (member.backupOf !== null) {
+    return [];
+  }
+  return member.roles.length > 0 ? member.roles : [member.role];
+}
+
+/** How a new member of a role is named first: its letters, and the next free number. */
+export const NAME_PREFIX: Record<TakingRole, string> = { worker: "w", frontend: "fe", architect: "ar", researcher: "rs", advisor: "ad", reviewer: "r", tester: "t", integrator: "i", designer: "d" };
+
 /** "standard reviewer": a member's role, with its tier when it takes tasks. */
 export function roleWords(member: { role: MemberRole; tier: Tier | null }): string {
   return member.tier ? `${member.tier} ${roleName(member.role)}` : roleName(member.role);

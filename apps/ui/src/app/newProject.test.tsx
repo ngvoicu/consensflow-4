@@ -189,7 +189,7 @@ describe("Project settings and a member's model", () => {
     document.body.append(page);
     root = createRoot(page);
     await act(async () => root?.render(<ProjectSettingsDialog bridge={bridge} board={board([member({})])} onChanged={() => undefined} onClose={() => undefined} />));
-    await act(async () => press(page, "Change"));
+    await act(async () => press(page, "Edit"));
     await act(async () => undefined);
     const model = field(page, "Model for w1") as HTMLSelectElement;
     // Not given the list's default behind the person's back: its own stays, and may be saved.
@@ -207,7 +207,7 @@ describe("Project settings and a member's model", () => {
     document.body.append(page);
     root = createRoot(page);
     await act(async () => root?.render(<ProjectSettingsDialog bridge={bridge} board={board([member({ model: "anthropic/fable", modelName: "anthropic/fable", effort: "high" })])} onChanged={() => undefined} onClose={() => undefined} />));
-    await act(async () => press(page, "Change"));
+    await act(async () => press(page, "Edit"));
     await act(async () => undefined);
     expect((field(page, "Model for w1") as HTMLSelectElement).value).toBe("anthropic/fable");
     expect((field(page, "Effort for w1") as HTMLSelectElement).value).toBe("high");

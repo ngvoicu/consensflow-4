@@ -437,16 +437,15 @@ describe("a project's menu and its dialogs", () => {
     expect(empty.querySelector("input")?.getAttribute("value")).toBe("");
   });
 
-  it("lists the staff in Project settings, the Chief first, each with what it runs on and a way to change it", () => {
-    const members = [member("w1", { args: ["-a", "never"] }), chief(), member("w2", { harness: "pi", model: null })];
+  it("lists the Chief and the leads in Project settings, the Chief first, and the members that take tasks in their slots, each with what it runs on and a way to change it", () => {
+    const members = [member("w1", { args: ["-a", "never"] }), chief(), member("lead1", { role: "lead" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(text(page.querySelector("h2"))).toBe("Project settings");
-    expect(texts(page, ".staff tbody tr")).toEqual([
-      "Chief of Staff chiefClaude Code · opusChange",
-      "@w1 standard workerCodex · small · its own arguments: -a neverChange",
-      "@w2 standard workerPi · its own modelChange",
-    ]);
-    expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change w1", "Change w2"]);
+    expect(texts(page, ".staff tbody tr")).toEqual(["Chief of Staff chiefClaude Code · opusChange", "@lead1 leadCodex · smallChange"]);
+    expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change lead1"]);
+    expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · its own arguments: -a never", "not running"]);
+    expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · its own model", "not running"]);
+    expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();
     // A worker can be added, a lead up to three, the Chief only where there is none.
     expect(texts(page, ".staff-tools button")).toEqual(["Add a worker", "Add a lead"]);
     const none = drawn(<ProjectSettingsDialog bridge={bridge} board={board([member("w1")])} onChanged={nothing} onClose={nothing} />);

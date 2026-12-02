@@ -1102,6 +1102,18 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 .staff-add .member-args, .chief-pick .member-args { flex-basis: 100%; }
 .staff-add textarea, .chief-pick textarea { font: 12px/1.5 var(--mono); }
 .staff-tools { display: flex; gap: 8px; }
+/* The team's slots: a row for each role, a column for each tier; a held slot is a card. */
+.slots { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12px; }
+.slots th { text-align: left; font: 700 10px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--muted); padding: 4px 6px 6px; }
+.slots tbody th { width: 120px; letter-spacing: .06em; }
+.slots td { padding: 6px; border-top: 1px solid var(--line-soft); vertical-align: top; }
+.slots .slot-form td { border-top: 0; padding: 0 6px 10px; }
+.slots .slot-form .staff-add { margin-top: 4px; }
+.slot-card { display: grid; gap: 2px; padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 6px; margin-bottom: 4px; }
+.slot-card .member-name { font: 600 12px var(--mono); }
+.slot-card .member-meta { color: var(--muted); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
+.slot-tools { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.slot-tools .quiet-button, .slots td > .quiet-button { padding: 2px 7px; font-size: 11px; }
 .dialog-note[role="status"] { color: var(--ok); }
 .dialog-actions { display: flex; gap: 8px; justify-content: flex-end; }
 /* What the board refused, said under what the person typed. */
