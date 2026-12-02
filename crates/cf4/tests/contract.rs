@@ -1861,37 +1861,123 @@ fn a_switch_now_cuts_the_turn_off_and_the_message_read_in_it_is_brought_again_af
     assert!(said.contains("is switched to other (m-2)"), "{said}");
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
     let handover = scene.out("handover.txt");
-    assert!(handover.contains("The earlier lead was cut off in the middle of a turn: check what it left half done."), "{handover}");
-    assert!(handover.contains("in that turn: you are brought it again after this."), "{handover}");
+    assert!(handover.contains("The earlier lead was cut off in the middle of a turn (the turn that began 20"), "{handover}");
+    assert!(handover.contains("check what it left half done. The brief it was working on still needs your attention: m-1 from the person, \"Think about it.\". You are brought it again after this."), "{handover}");
     wait(30, "the message to be brought again", || !scene.out("again.txt").is_empty());
     assert!(scene.out("again.txt").contains("Think about it."), "{}", scene.out("again.txt"));
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
     assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other"]);
 }
 
-#[test]
-fn a_switch_that_waits_for_the_turn_is_done_by_a_host_started_again() {
+/// A Switch asked for after a turn, and the host ended in the middle of that turn: killed (as
+/// a crash ends it) or stopped as the person stops it.
+fn a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(crash: bool) {
     let mut scene = Scene::apart();
     let steps = a_lead_with_steps(
         &scene,
         &[
             &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
             &format!("cf4 inbox > {}", scene.o("handover.txt")),
+            &format!("cf4 inbox > {}", scene.o("again.txt")),
         ],
     );
     scene.cf4(&["say", "lead1", "Think about it."]);
     wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
-    scene.kill_host();
+    if crash {
+        scene.kill_host();
+    } else {
+        scene.host.stop();
+    }
     scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
     // The switch was kept, and done: the terminal it waited for is gone with the host.
     let lead1 = member_shown(&scene, "lead1");
     assert_eq!((lead1.harness.as_str(), lead1.model.as_deref(), lead1.switching_to.as_deref()), ("other", Some("m-2"), None));
     scene.cf4(&["project", "resume"]);
     wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
-    assert!(scene.out("handover.txt").contains("from scripted (m-1 · low) to you, other (m-2)"), "{}", scene.out("handover.txt"));
+    let handover = scene.out("handover.txt");
+    // It is told which turn was cut, and which brief still needs it; and is brought that again.
+    for words in [
+        "from scripted (m-1 · low) to you, other (m-2)",
+        "The earlier lead was in the middle of a turn (the turn that began 20",
+        "when ConsensFlow's host ended, and that turn was cut off: check what it left half done.",
+        "The brief it was working on still needs your attention: m-1 from the person, \"Think about it.\". You are brought it again after this.",
+    ] {
+        assert!(handover.contains(words), "{words:?} in {handover}");
+    }
+    wait(30, "the brief to be brought again", || scene.out("again.txt").contains("Think about it."));
     let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
     assert_eq!(read("harnesses").lines().last(), Some("other"));
+}
+
+#[test]
+fn a_switch_that_waits_for_the_turn_is_done_by_a_host_started_again_after_a_crash() {
+    a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(true);
+}
+
+#[test]
+fn a_switch_that_waits_for_the_turn_is_done_by_a_host_started_again_after_it_was_stopped() {
+    a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(false);
+}
+
+#[test]
+fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_is_kept_in_history() {
+    let scene = Scene::new(Door::TypedLine);
+    a_lead_with_steps(
+        &scene,
+        &[
+            &format!("cf4 inbox > {}", scene.o("first.txt")),
+            &format!("cf4 inbox > {}", scene.o("second.txt")),
+        ],
+    );
+    scene.cf4(&["project", "close"]);
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-3"]);
+    assert_eq!(member_shown(&scene, "lead1").unread, 1, "one hand-over waits, the last");
+    scene.cf4(&["project", "resume"]);
+    wait(30, "the hand-over to be read", || !scene.out("first.txt").is_empty());
+    assert!(scene.out("first.txt").contains("from other (m-2) to you, scripted (m-3)"), "{}", scene.out("first.txt"));
+    // Nothing more waits: the first hand-over is not brought.
+    let lead1 = member_shown(&scene, "lead1");
+    assert_eq!(lead1.unread, 0, "{lead1:?}");
+    assert!(scene.out("second.txt").is_empty());
+    let history = scene.cf4(&["history", "--of", "lead1"]);
+    for words in [
+        "── lead1 on other (m-2)",
+        "(a later Switch replaced this hand-over before it was read: never brought): You are lead lead1 now. The person switched lead lead1 from scripted (m-1 · low) to you, other (m-2).",
+    ] {
+        assert!(history.contains(words), "{words:?} in {history}");
+    }
+}
+
+#[test]
+fn a_handover_and_history_keep_to_the_persons_approval() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 ask 'Which single word? The secret word.'"]);
+    a_lead_with_steps(
+        &scene,
+        &[
+            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+            &format!("cf4 inbox > {}", scene.o("handover.txt")),
+        ],
+    );
+    scene.cf4(&["project", "approvals", "on"]);
+    scene.cf4(&["task", "new", "Feature A", "--brief", "Greet.", "--to", "lead1"]);
+    // The lead's task to w1 waits for the person; approved, w1 asks, and that waits too.
+    wait(20, "the lead's task to wait for approval", || scene.cf4(&["approvals"]).contains("task from lead1 to w1"));
+    let task = scene.cf4(&["approvals"]);
+    let id = task.split_whitespace().next().unwrap().to_owned();
+    scene.cf4(&["approve", &id]);
+    wait(20, "w1's question to wait for approval", || scene.cf4(&["approvals"]).contains("question from w1 to lead1"));
+    wait(20, "lead1 to be at rest", || member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    let handover = scene.out("handover.txt");
+    assert!(handover.contains("@w1 asked something on T-2 that waits for the person's approval: it is brought to you once approved"), "{handover}");
+    assert!(!handover.contains("secret word"), "what waits for approval is not told: {handover}");
+    let history = scene.cf4(&["history", "--of", "lead1"]);
+    assert!(history.contains("from @w1 on T-2: it waits for the person's approval, and was not brought"), "{history}");
+    assert!(!history.contains("secret word"), "{history}");
 }
 
 #[test]

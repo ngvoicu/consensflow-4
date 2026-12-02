@@ -103,7 +103,8 @@ CREATE TABLE tasks (
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
 -- somebody was told it did not get to its member, and is told when it is read after all.
 -- approval: 0 none was needed, 1 it waits for the person's approval and is not delivered, 2
--- approved, 3 declined and never delivered.
+-- approved, 3 declined and never delivered. superseded: a Switch's hand-over that a later Switch
+-- replaced before it was read: kept, and never brought.
 CREATE TABLE messages (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id     INTEGER NOT NULL REFERENCES projects(id),
@@ -117,7 +118,8 @@ CREATE TABLE messages (
     created_at_ms  INTEGER NOT NULL,
     read_at_ms     INTEGER,
     said_unreached INTEGER NOT NULL DEFAULT 0,
-    approval       INTEGER NOT NULL DEFAULT 0
+    approval       INTEGER NOT NULL DEFAULT 0,
+    superseded     INTEGER NOT NULL DEFAULT 0
 );
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
@@ -146,6 +148,13 @@ CREATE TABLE earlier_conversations (
     began_at_ms INTEGER,
     ended_at_ms INTEGER NOT NULL,
     cut         INTEGER NOT NULL DEFAULT 0
+);
+-- A member's turn under way, as its terminal last reported it: when it began, and the message
+-- it read in it. A host started again knows by it that its turn was cut off as the host ended.
+CREATE TABLE turns_under_way (
+    member_id    INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    began_at_ms  INTEGER NOT NULL,
+    read_message INTEGER
 );
 -- A Chief's or a lead's Switch, asked for after its turn and not yet done: kept here so that a
 -- host started again does it. model: what its launch passes; model_name: as its list names it.
@@ -378,6 +387,8 @@ pub struct Message {
     /// declined; `None` where no approval was needed. One that waits, or was declined, is not
     /// brought to its member.
     pub approval: Option<Approval>,
+    /// A Switch's hand-over that a later Switch replaced before it was read: never brought.
+    pub superseded: bool,
 }
 
 /// A Chief's or a lead's conversation that a Switch ended: kept for its history.
@@ -547,7 +558,7 @@ const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
      checked, checked_by, first_given_to, route_role, route_tier, route_asked";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
-                            reply_to, created_at_ms, read_at_ms, said_unreached, approval";
+                            reply_to, created_at_ms, read_at_ms, said_unreached, approval, superseded";
 
 /// A row as SQLite hands it over, before the text in it is read as this code's own types.
 type Raw<T> = rusqlite::Result<Result<T, LedgerError>>;
@@ -646,6 +657,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
     let read: Option<i64> = row.get(10)?;
     let said_unreached: i64 = row.get(11)?;
     let approval: i64 = row.get(12)?;
+    let superseded: i64 = row.get(13)?;
     let (id, project_id, task_id, body, reply_to) =
         (row.get(0)?, row.get(1)?, row.get(5)?, row.get(7)?, row.get(8)?);
     let from = match (from_member, from_board != 0) {
@@ -666,6 +678,7 @@ fn message_row(row: &Row<'_>) -> Raw<Message> {
         read_at_ms: read.map(from_ms),
         said_unreached: said_unreached != 0,
         approval: approval_from(approval),
+        superseded: superseded != 0,
     }))
 }
 
@@ -1532,6 +1545,7 @@ impl Ledger {
             read_at_ms: None,
             said_unreached: false,
             approval: None,
+            superseded: false,
         })
     }
 
@@ -1557,7 +1571,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {MESSAGE_COLS} FROM messages
-                 WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3) ORDER BY id"
+                 WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3) AND superseded = 0 ORDER BY id"
             ),
             [member_id],
             message_row,
@@ -1629,7 +1643,7 @@ impl Ledger {
     pub fn members_with_unread(&self) -> Result<Vec<i64>, LedgerError> {
         self.many(
             "SELECT DISTINCT to_member FROM messages
-             WHERE to_member IS NOT NULL AND read_at_ms IS NULL AND approval NOT IN (1, 3)
+             WHERE to_member IS NOT NULL AND read_at_ms IS NULL AND approval NOT IN (1, 3) AND superseded = 0
              ORDER BY to_member",
             [],
             |row| row.get(0).map(Ok),
@@ -1640,7 +1654,7 @@ impl Ledger {
     pub fn newest_unread(&self, member_id: i64) -> Result<Option<i64>, LedgerError> {
         Ok(self
             .one(
-                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3)",
+                "SELECT max(id) FROM messages WHERE to_member = ?1 AND read_at_ms IS NULL AND approval NOT IN (1, 3) AND superseded = 0",
                 [member_id],
                 |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
             )?
@@ -1666,6 +1680,57 @@ impl Ledger {
             [project_id],
             message_row,
         )
+    }
+
+    /// A member's hand-overs not yet read: replaced by the one a later Switch writes, kept, and
+    /// never brought.
+    pub fn handovers_supersede(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE messages SET superseded = 1 WHERE to_member = ?1 AND kind = 'handover' AND read_at_ms IS NULL",
+            [member_id],
+        )?;
+        Ok(())
+    }
+
+    /// A member's turn began: kept until it ends, so that a host started again knows it was cut.
+    pub fn turn_began(&self, member_id: i64, at_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message) VALUES (?1, ?2, NULL)
+             ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = NULL",
+            params![member_id, ms(at_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// The message a member read in its turn under way.
+    pub fn turn_read(&self, member_id: i64, message_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE turns_under_way SET read_message = ?2 WHERE member_id = ?1",
+            params![member_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// A member's turn ended, or its terminal did.
+    pub fn turn_ended(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute("DELETE FROM turns_under_way WHERE member_id = ?1", [member_id])?;
+        Ok(())
+    }
+
+    /// The turn a member had under way, as its terminal last reported it: when it began, and
+    /// the message it read in it.
+    pub fn turn_under_way(&self, member_id: i64) -> Result<Option<(u64, Option<i64>)>, LedgerError> {
+        self.one(
+            "SELECT began_at_ms, read_message FROM turns_under_way WHERE member_id = ?1",
+            [member_id],
+            |row| Ok(Ok((from_ms(row.get(0)?), row.get(1)?))),
+        )
+    }
+
+    /// Forgets every turn under way: no terminal runs as a host begins.
+    pub fn turns_forget(&self) -> Result<(), LedgerError> {
+        self.conn()?.execute("DELETE FROM turns_under_way", [])?;
+        Ok(())
     }
 
     /// A message read in a turn that was cut off, brought again to whoever comes after.

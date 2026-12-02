@@ -590,6 +590,17 @@ pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead:
     }
 }
 
+/// A turn that was under way when the conversation was ended.
+pub struct CutTurn<'a> {
+    /// When it began ("2026-12-02 11:15 UTC"), where that is known.
+    pub began: Option<&'a str>,
+    /// It was ended because ConsensFlow's host ended, not by the Switch.
+    pub by_the_host: bool,
+    /// The brief it was working on, read in that turn: its label, whose it is, its first line.
+    /// It is brought again after the hand-over.
+    pub brief: Option<(&'a str, &'a str, &'a str)>,
+}
+
 /// What the board hands a Chief or a lead that a Switch moved to another harness or model.
 pub struct Handover<'a> {
     pub is_chief: bool,
@@ -598,9 +609,7 @@ pub struct Handover<'a> {
     pub from: &'a str,
     pub to: &'a str,
     /// A turn of the earlier conversation was under way when it was ended.
-    pub cut: bool,
-    /// The message it had read in that turn, brought again after this one.
-    pub read_again: Option<&'a str>,
+    pub cut: Option<CutTurn<'a>>,
     /// The person's last message to it on the board, its first line, and whether it wrote
     /// back to the person after it.
     pub last_words: Option<(&'a str, bool)>,
@@ -626,10 +635,21 @@ pub fn handover_body(h: &Handover<'_>) -> String {
          there, not on the board.\n",
         h.from, h.to
     );
-    if h.cut {
-        out.push_str(&format!("\n{} was cut off in the middle of a turn: check what it left half done.", capitalised(earlier)));
-        if let Some(message) = h.read_again {
-            out.push_str(&format!(" It had read {message} in that turn: you are brought it again after this."));
+    if let Some(cut) = &h.cut {
+        let which = cut.began.map(|began| format!(" (the turn that began {began})")).unwrap_or_default();
+        if cut.by_the_host {
+            out.push_str(&format!(
+                "\n{} was in the middle of a turn{which} when ConsensFlow's host ended, and that turn was cut off: check what it left half done.",
+                capitalised(earlier)
+            ));
+        } else {
+            out.push_str(&format!("\n{} was cut off in the middle of a turn{which}: check what it left half done.", capitalised(earlier)));
+        }
+        match cut.brief {
+            Some((label, from, first)) => out.push_str(&format!(
+                " The brief it was working on still needs your attention: {label} from {from}, \"{first}\". You are brought it again after this."
+            )),
+            None => out.push_str(" What it was working on is not on the board: read the end of its conversation with cf4 history."),
         }
         out.push('\n');
     }

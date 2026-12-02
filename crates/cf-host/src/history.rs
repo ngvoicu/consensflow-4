@@ -10,11 +10,12 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use cf_base::env::Env;
-use cf_engine::history::Told;
+use cf_engine::history::{utc, Told};
 use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
 use cf_harness::Harness;
 use cf_ledger::{EarlierConversation, Message, Party};
 use cf_proto::board::{message_label, task_label};
+use cf_proto::Approval;
 
 /// The most of a record that is read: its end.
 const READ_MOST: u64 = 4 * 1024 * 1024;
@@ -121,24 +122,6 @@ fn entries_of(harness: Option<&dyn Harness>, place: &RecordPlace<'_>, earlier: &
     Ok((harness.record_entries(&text), cut))
 }
 
-/// "2026-12-02 10:01 UTC".
-pub fn utc(ms: u64) -> String {
-    let secs = ms / 1000;
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let (hour, minute) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
-    // Days since 1970-01-01 to a date (Howard Hinnant's civil_from_days).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-}
-
 /// One entry, as a history tells it; what looks like a credential's value masked.
 fn told_entry(who: &str, entry: &Entry) -> String {
     let label = match entry.who {
@@ -149,7 +132,10 @@ fn told_entry(who: &str, entry: &Entry) -> String {
     format!("{label}: {}", cf_harness::models::masked(entry.text.trim()))
 }
 
-/// A message on the board to or from the coordinator, as a history tells it.
+/// A message on the board to or from the coordinator, as a history tells it. Human approval
+/// is kept to: what was written to it and waits for the person's approval, or was declined, was
+/// never brought to it, and is not told here either; what it wrote itself is told, with what
+/// became of it. A hand-over a later Switch replaced is told as such.
 fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> String) -> String {
     let (from, to) = (name_of(message.from), name_of(message.to));
     let about = message.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
@@ -157,8 +143,21 @@ fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> St
     if message.body.chars().count() > MESSAGE_MOST {
         body.push_str(" …");
     }
-    let way = if message.to == Party::Member(member_id) { format!("from {from}") } else { format!("to {to}") };
-    format!("On the board, {} {way}{about}: {}", message_label(message.id), cf_harness::models::masked(&body))
+    let to_it = message.to == Party::Member(member_id);
+    let way = if to_it { format!("from {from}") } else { format!("to {to}") };
+    let head = format!("On the board, {} {way}{about}", message_label(message.id));
+    match (message.approval, to_it) {
+        (Some(Approval::Waiting), true) => return format!("{head}: it waits for the person's approval, and was not brought"),
+        (Some(Approval::Declined), true) => return format!("{head}: the person declined it, and it was never brought"),
+        _ => {}
+    }
+    let note = match (message.approval, message.superseded) {
+        (Some(Approval::Waiting), _) => " (it waits for the person's approval: not brought yet)",
+        (Some(Approval::Declined), _) => " (the person declined it: never brought)",
+        (_, true) => " (a later Switch replaced this hand-over before it was read: never brought)",
+        _ => "",
+    };
+    format!("{head}{note}: {}", cf_harness::models::masked(&body))
 }
 
 /// A coordinator's earlier conversations, oldest first, as `cf4 history` tells them: a heading
@@ -234,13 +233,6 @@ pub fn told(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_time_is_told_as_a_date_and_a_minute_in_utc() {
-        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
-        assert_eq!(utc(1_764_672_060_000), "2025-12-02 10:41 UTC");
-        assert_eq!(utc(951_782_400_000), "2000-02-29 00:00 UTC");
-    }
 
     #[test]
     fn a_record_is_found_under_its_folder_by_its_exact_name_and_a_compressed_one_is_said() {

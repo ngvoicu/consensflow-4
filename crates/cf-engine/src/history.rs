@@ -10,6 +10,24 @@ pub const PAGE_LINES: usize = 200;
 const FRAME_BYTES: usize = 600;
 const FRAME_LINES: usize = 6;
 
+/// "2026-12-02 10:01 UTC".
+pub fn utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let (hour, minute) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    // Days since 1970-01-01 to a date (Howard Hinnant's civil_from_days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
 /// One earlier conversation as it is told: its heading, and what was said in it, oldest first,
 /// one entry each (an entry may hold several lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +169,13 @@ mod tests {
 
     fn told(heading: &str, entries: &[&str]) -> Told {
         Told { heading: heading.to_owned(), entries: entries.iter().map(|entry| (*entry).to_owned()).collect() }
+    }
+
+    #[test]
+    fn a_time_is_told_as_a_date_and_a_minute_in_utc() {
+        assert_eq!(utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc(1_764_672_060_000), "2025-12-02 10:41 UTC");
+        assert_eq!(utc(951_782_400_000), "2000-02-29 00:00 UTC");
     }
 
     #[test]

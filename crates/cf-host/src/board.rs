@@ -425,6 +425,8 @@ impl BoardRuntime {
                     Some(format!("its Switch could not be done: {why}"));
             }
         }
+        // What the host that ended had under way is over: no terminal runs now.
+        runtime.board.ledger().turns_forget()?;
         Ok(runtime)
     }
 
@@ -1420,6 +1422,9 @@ impl BoardRuntime {
                         .and_then(|slot| slot.live.as_mut())
                         .filter(|_| something)
                     {
+                        if let Some(read) = brought.message {
+                            let _ = self.board.ledger().turn_read(member.id, read);
+                        }
                         live.read_this_turn = Some(brought);
                     }
                 }
@@ -1596,6 +1601,7 @@ impl BoardRuntime {
             gone = false;
         }
         self.ended_by_the_host(member_id, ends_now);
+        let _ = self.board.ledger().turn_ended(member_id);
         gone
     }
 
@@ -1726,14 +1732,24 @@ impl BoardRuntime {
             return Ok(());
         };
         let was = self.runs_on(&member);
-        let (had_terminal, cut, read_in_cut_turn) = self
-            .slots()
-            .get(&member_id)
-            .and_then(|slot| slot.live.as_ref())
-            .map_or((false, false, None), |live| {
-                let cut = live.telling.in_turn();
-                (true, cut, live.read_this_turn.as_ref().and_then(|brought| brought.message).filter(|_| cut))
-            });
+        let live_cut = self.slots().get(&member_id).and_then(|slot| slot.live.as_ref()).map(|live| {
+            let cut = live.telling.in_turn();
+            (
+                cut,
+                live.turn_began_ms.filter(|_| cut),
+                live.read_this_turn.as_ref().and_then(|brought| brought.message).filter(|_| cut),
+            )
+        });
+        let had_terminal = live_cut.is_some();
+        let (cut, cut_began_ms, read_in_cut_turn, cut_by_the_host) = match live_cut {
+            Some((cut, began, read)) => (cut, began, read, false),
+            // No terminal: one the host's ending ended in the middle of its turn, as the store
+            // kept that turn.
+            None => match ledger.turn_under_way(member_id)? {
+                Some((began, read)) => (true, Some(began), read, true),
+                None => (false, None, None, false),
+            },
+        };
         if had_terminal {
             self.end_pane(member_id);
         }
@@ -1760,6 +1776,8 @@ impl BoardRuntime {
                 from_model: was.model_name.as_deref().or(was.model.as_deref()),
                 from_effort: was.effort.as_deref(),
                 cut,
+                cut_began_ms,
+                cut_by_the_host,
                 read_in_cut_turn,
             },
         )?;
@@ -2461,6 +2479,18 @@ impl BoardRuntime {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
             }
+            // Kept in the store as well: a host started again knows a turn was cut as it ended.
+            match (was_in_turn, live.telling.in_turn()) {
+                (false, true) => {
+                    let _ = self.board.ledger().turn_began(member_id, live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
+                }
+                // Not as the host itself ends: the turn was cut by that, and the next host is to
+                // know it.
+                (true, false) if !self.closing.load(std::sync::atomic::Ordering::SeqCst) => {
+                    let _ = self.board.ledger().turn_ended(member_id);
+                }
+                _ => {}
+            }
             errored = state == Some(ProgramState::Error);
             if turn_ended {
                 live.read_this_turn = None;
@@ -2590,6 +2620,9 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
+            if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.board.ledger().turn_ended(member_id);
+            }
             // A terminal that was started to take a conversation up and ended before it got
             // as far as idle could not take it up (the harness has no conversation by that
             // name: it never had a turn, or was not saved). Not counted as a start that

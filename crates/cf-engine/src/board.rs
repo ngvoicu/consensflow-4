@@ -162,8 +162,11 @@ pub struct Switching<'a> {
     /// What the conversation it leaves ran on: the model as its list names it, and the effort.
     pub from_model: Option<&'a str>,
     pub from_effort: Option<&'a str>,
-    /// A turn was under way when its terminal was ended; and the message it had read in it.
+    /// A turn was under way when its terminal was ended: when it began (where known), whether
+    /// the host's ending ended it, and the message it had read in it.
     pub cut: bool,
+    pub cut_began_ms: Option<u64>,
+    pub cut_by_the_host: bool,
     pub read_in_cut_turn: Option<i64>,
 }
 
@@ -591,16 +594,35 @@ impl Board {
                 .member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
-            if let Some(read) = switching.read_in_cut_turn {
-                self.ledger.mark_unread(read)?;
-            }
+            self.ledger.turn_ended(member.id)?;
+            // A hand-over an earlier Switch wrote and nobody read (switched twice while the
+            // project was paused): this one is brought in its place; that one stays on the board.
+            self.ledger.handovers_supersede(member.id)?;
+            let brief = match switching.read_in_cut_turn {
+                Some(read) => {
+                    self.ledger.mark_unread(read)?;
+                    self.ledger.message(read)?.map(|message| {
+                        let first: String = message.body.lines().next().unwrap_or_default().chars().take(200).collect();
+                        (message_label(read), self.party_name(message.from).map(|from| if from == PERSON { "the person".to_owned() } else { format!("@{from}") }), first)
+                    })
+                }
+                None => None,
+            };
+            let brief = match brief {
+                Some((label, from, first)) => Some((label, from?, first)),
+                None => None,
+            };
+            let began = switching.cut_began_ms.map(crate::history::utc);
             let body = text::handover_body(&text::Handover {
                 is_chief: member.role == MemberRole::Chief,
                 name: &member.name,
                 from: switching.from_words,
                 to: switching.to_words,
-                cut: switching.cut,
-                read_again: switching.read_in_cut_turn.map(message_label).as_deref(),
+                cut: switching.cut.then(|| text::CutTurn {
+                    began: began.as_deref(),
+                    by_the_host: switching.cut_by_the_host,
+                    brief: brief.as_ref().map(|(label, from, first)| (label.as_str(), from.as_str(), first.as_str())),
+                }),
                 last_words: self.last_words_to(&member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),
                 open: &self.open_work_of(&member)?,
             });
@@ -646,20 +668,24 @@ impl Board {
     fn open_work_of(&self, member: &Member) -> Result<Vec<String>, BoardError> {
         let messages = self.ledger.messages_of(member.project_id)?;
         let mut open = Vec::new();
-        for question in messages
-            .iter()
-            .filter(|message| message.kind == MessageKind::Question && message.to == Party::Member(member.id))
-        {
+        for question in messages.iter().filter(|message| {
+            message.kind == MessageKind::Question
+                && message.to == Party::Member(member.id)
+                // Declined by the person: it was never brought, and is not to be.
+                && message.approval != Some(Approval::Declined)
+        }) {
             if messages.iter().any(|answer| answer.kind == MessageKind::Answer && answer.reply_to == Some(question.id)) {
                 continue;
             }
             let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
+            let who = self.party_name(question.from)?;
+            if question.approval == Some(Approval::Waiting) {
+                // What it asks is not brought until the person approves it: not told here either.
+                open.push(format!("@{who} asked something{on} that waits for the person's approval: it is brought to you once approved"));
+                continue;
+            }
             let first: String = question.body.lines().next().unwrap_or_default().chars().take(200).collect();
-            open.push(format!(
-                "@{} asks{on}: \"{first}\" (cf4 answer {} \"<your answer>\")",
-                self.party_name(question.from)?,
-                message_label(question.id)
-            ));
+            open.push(format!("@{who} asks{on}: \"{first}\" (cf4 answer {} \"<your answer>\")", message_label(question.id)));
         }
         let tasks = self.ledger.tasks(member.project_id)?;
         for task in tasks.iter().filter(|task| task.given_by == Some(member.id)) {
@@ -668,13 +694,28 @@ impl Board {
                 None => "nobody yet".to_owned(),
             };
             let label = task_label(task.id);
+            // What waits for the person's approval, or was declined, between it and the task's
+            // member: said as such, so that nothing is taken as brought that was not.
+            let held = messages
+                .iter()
+                .rev()
+                .filter(|message| message.task_id == Some(task.id) && (message.from == Party::Member(member.id) || message.to == Party::Member(member.id)))
+                .find_map(|message| match (message.approval, message.kind, message.from == Party::Member(member.id)) {
+                    (Some(Approval::Waiting), MessageKind::Task, true) => Some("; the task waits for the person's approval, and is not brought yet"),
+                    (Some(Approval::Declined), MessageKind::Task, true) => Some("; the person declined the task: it was never brought"),
+                    (Some(Approval::Waiting), MessageKind::Result, false) => Some("; its result waits for the person's approval"),
+                    (Some(Approval::Waiting), _, true) => Some("; what you last wrote about it waits for the person's approval"),
+                    (Some(Approval::Declined), _, true) => Some("; the person declined what you last wrote about it"),
+                    _ => None,
+                })
+                .unwrap_or_default();
             match task.state {
                 TaskState::Done => open.push(format!(
-                    "{label} \"{}\": {with}'s result waits for your decision (cf4 task show {label})",
+                    "{label} \"{}\": {with}'s result waits for your decision{held} (cf4 task show {label})",
                     task.title
                 )),
                 TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Backlog | TaskState::Reopened => {
-                    open.push(format!("{label} \"{}\" is with {with}, {} (cf4 task show {label})", task.title, state_word(task.state)));
+                    open.push(format!("{label} \"{}\" is with {with}, {}{held} (cf4 task show {label})", task.title, state_word(task.state)));
                 }
                 TaskState::Finished | TaskState::Checked => {}
             }
