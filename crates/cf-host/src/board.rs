@@ -220,6 +220,9 @@ const NEW_CONVERSATION: &str = "its conversation could not be taken up; it was s
 /// How long a harness's own error stands before whoever decides is told of it: one that
 /// the harness gets over by itself (it tries again) is over well within this.
 const ERROR_STANDS: Duration = Duration::from_secs(2);
+/// How long a harness may wait to be signed in before its member is taken not to be able to
+/// run its task: agy asks to sign in for a moment as it starts, and gets over it by itself.
+const SIGN_IN_STANDS: Duration = Duration::from_secs(4);
 
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {
@@ -2515,9 +2518,45 @@ impl BoardRuntime {
                 // Counted like a harness that ended at start: not tried over and over.
                 slot.failed_starts += 1;
                 // On one line, whatever the system wrote: a member is shown on one.
-                slot.start_error = Some(why.split_whitespace().collect::<Vec<_>>().join(" "));
+                let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+                slot.start_error = Some(why.clone());
+                // Given up on: its member cannot run the task, which goes to its backup.
+                if slot.failed_starts >= START_TRIES {
+                    drop(slots);
+                    self.moved_to_backup(key, &format!("its terminal could not be started: {why}"));
+                }
             }
         }
+    }
+
+    /// A task's terminal whose member cannot run the task, as the board sees it (its terminal
+    /// was not started, or its harness ended, START_TRIES times; an error of the harness's own
+    /// stands; a sign-in stands): the task goes to the member's backup, where the board's
+    /// rule has it moved ([`Board::moved_to_backup`]), and what is left of this terminal goes
+    /// with it. Not as the host ends, and not for a member the person stopped. True when it
+    /// was moved.
+    fn moved_to_backup(&self, key: PaneKey, why: &str) -> bool {
+        let Some(task) = key.task else {
+            return false;
+        };
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        if !matches!(self.board.ledger().member(key.member), Ok(Some(member)) if !member.stopped) {
+            return false;
+        }
+        let Ok(Some(backup)) = self.board.moved_to_backup(key.member, task, why) else {
+            return false;
+        };
+        self.end_pane(key);
+        if let Some(gone) = self.slots().remove(&key).and_then(|slot| slot.ended_pane) {
+            self.panes.kill(&gone);
+        }
+        self.announce(key.member);
+        self.announce(backup.id);
+        // Its backup's terminal is started for it.
+        self.wake.notify_one();
+        true
     }
 
     fn try_start(&self, member: &Member, key: PaneKey) -> Result<(LivePane, Arc<PaneHandle>), String> {
@@ -2723,6 +2762,7 @@ impl BoardRuntime {
         // What was reported before this began to listen.
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
+            self.signs_in(key, &pane_id, &pane, &root);
             self.reported(key, &pane_id, Some((root.state, root.msg)));
         }
         let mut alive = now.alive;
@@ -2730,6 +2770,9 @@ impl BoardRuntime {
             match events.recv().await {
                 // With no root report, the harness has taken its report back.
                 Ok(PaneEvent::StatusChanged { root, .. }) => {
+                    if let Some(root) = &root {
+                        self.signs_in(key, &pane_id, &pane, root);
+                    }
                     self.reported(key, &pane_id, root.map(|root| (root.state, root.msg)));
                 }
                 Ok(PaneEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
@@ -2748,6 +2791,27 @@ impl BoardRuntime {
         // too, so that nothing of a terminal that is gone works on in the project's folder.
         let me = Arc::clone(&self);
         let _ = tokio::task::spawn_blocking(move || me.end_leftovers(&pane)).await;
+    }
+
+    /// A harness that waits to be signed in: one that still does after a while cannot run its
+    /// task, which goes to its member's backup. Not at once: agy asks to sign in for a moment
+    /// as it starts.
+    fn signs_in(self: &Arc<Self>, key: PaneKey, pane_id: &str, pane: &Arc<PaneHandle>, root: &cf_proto::Osc7501Record) {
+        if key.task.is_none() || root.state != ProgramState::Blocked || root.kind != Some(cf_proto::BlockedKind::Auth) {
+            return;
+        }
+        let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
+        self.rt.spawn(async move {
+            tokio::time::sleep(SIGN_IN_STANDS).await;
+            let still = pane
+                .snapshot()
+                .root_status
+                .is_some_and(|root| root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth));
+            let its = me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.pane_id == pane_id);
+            if still && its {
+                me.moved_to_backup(key, "its harness waits to be signed in");
+            }
+        });
     }
 
     /// What a terminal's harness reports now: its state, and the line of text it sent with it.
@@ -2881,6 +2945,15 @@ impl BoardRuntime {
         if !stands {
             return;
         }
+        // Its member cannot run the task: it goes to the member's backup, and whoever owns
+        // it is told of that instead.
+        let why = match said.as_deref() {
+            Some(said) => format!("its harness reported an error: {said}"),
+            None => "its harness reported an error".to_owned(),
+        };
+        if self.moved_to_backup(key, &why) {
+            return;
+        }
         let told = self.board.tell_of(
             key.member,
             key.task,
@@ -2931,6 +3004,8 @@ impl BoardRuntime {
 
     fn pane_ended(&self, key: PaneKey, pane_id: &str) {
         let member_id = key.member;
+        // Given up on: the board starts it no more.
+        let gave_up: Option<String>;
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
@@ -2982,7 +3057,14 @@ impl BoardRuntime {
                 // there with no terminal and no reason.
                 slot.start_error = Some(ENDED_AS_IT_STARTED.to_owned());
             }
+            gave_up = slot.start_error.clone().filter(|_| slot.failed_starts >= START_TRIES);
             slot.ended_pane = Some(live.pane_id);
+        }
+        // Its member cannot run its task: the task goes to the member's backup, if it has one.
+        if let Some(why) = gave_up {
+            if self.moved_to_backup(key, &why) {
+                return;
+            }
         }
         // It ended by itself (a terminal the person stopped, or one whose task was accepted,
         // was no longer the member's above). In the middle of its task with nothing to read,

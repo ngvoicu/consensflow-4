@@ -78,8 +78,9 @@ echo "$STANDIN_MODEL $STANDIN_EFFORT" >> "$steps.models"
 # The conversation it was started on, as a harness that keeps its conversations has it: a
 # new one under a name, or an earlier one taken up by its name.
 if [ -n "$STANDIN_CONVERSATION" ]; then echo "$STANDIN_CONVERSATION" >> "$steps.conversations"; fi
-if [ -n "$STANDIN_DIES" ]; then
+if [ -n "$STANDIN_DIES" ] || [ "$(sed -n 1p "$steps")" = '#dies' ]; then
   # A harness that ends as soon as it starts: not installed properly, or not signed in.
+  # (One member's alone, where its steps begin so.)
   echo 'standin: cannot start'
   exit 1
 fi
@@ -8083,6 +8084,81 @@ fn a_slot_holds_one_team_member_and_a_task_for_an_empty_slot_waits_for_the_membe
     let names: Vec<String> = scene.board().members.iter().map(|m| m.name.clone()).collect();
     assert!(!names.iter().any(|name| name.starts_with("w1")), "{names:?}");
     scene.member_tiered("w2", "worker", "standard", &[]);
+}
+
+/// A worker whose harness ends as it starts, each time, cannot run its task: the task is
+/// moved to its backup, starts over there and finishes there, and the person, who gave it,
+/// is told once.
+#[test]
+fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is_told_once() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member_tiered("w1", "worker", "standard", &["#dies"]);
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(&steps, format!("cf4 inbox > {} && cf4 task finish 'built by the backup' > /dev/null\n", scene.o("backup-read.txt"))).unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "scripted", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(), Some("w1-backup"));
+    assert!(scene.out("backup-read.txt").contains("T-1: Build"), "{}", scene.out("backup-read.txt"));
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.starts")).unwrap().lines().count(), 2, "w1 was tried twice");
+    let told = scene.cf4(&["inbox"]);
+    assert!(
+        told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended at start 2 times in a row). It finishes there."),
+        "{told}"
+    );
+    assert!(!told.contains("has not reached"), "told once: {told}");
+    assert!(member_shown(&scene, "w1").held.is_none(), "w1 holds nothing now");
+}
+
+/// An error of the harness's own that stands, or a sign-in it asks for that stands past a
+/// harness's start (agy asks to sign in for a moment as it starts), is a member that cannot
+/// run its task: the task goes to its backup. A moment's sign-in is not.
+#[test]
+fn a_task_whose_harness_errs_or_asks_to_sign_in_and_stays_so_goes_to_the_backup() {
+    let scene = Scene::new(Door::TypedLine);
+    let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
+    scene.member_tiered("w1", "worker", "standard", &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("error"))]);
+    scene.member_tiered("w2", "worker", "complex", &[&format!("cf4 inbox > /dev/null; {}; sleep 600", report("blocked:kind=auth"))]);
+    // w3 asks to sign in for a moment, and goes on.
+    let w3_then = format!("{}; sleep 0.5; {}; cf4 task finish 'did it' > /dev/null", report("blocked:kind=auth"), report("working"));
+    scene.member_tiered("w3", "worker", "light", &[&format!("cf4 inbox > /dev/null; {w3_then}")]);
+    for of in ["w1", "w2", "w3"] {
+        let steps = scene.root.join(format!("{of}-backup.steps"));
+        std::fs::write(&steps, "cf4 inbox > /dev/null && cf4 task finish 'done by the backup' > /dev/null\n").unwrap();
+        scene.cf4(&["team", "backup", of, "--harness", "scripted", "--", &steps.to_string_lossy()]);
+    }
+    scene.cf4(&["task", "new", "One", "--brief", "One.", "--tier", "standard", "--role", "worker"]);
+    scene.cf4(&["task", "new", "Two", "--brief", "Two.", "--tier", "complex", "--role", "worker"]);
+    scene.cf4(&["task", "new", "Three", "--brief", "Three.", "--tier", "light", "--role", "worker"]);
+    let holder = |id: &str| scene.board().tasks.iter().find(|t| t.id == id).and_then(|t| t.assignee.clone());
+    scene.wait_task("T-1", TaskState::Done);
+    scene.wait_task("T-2", TaskState::Done);
+    scene.wait_task("T-3", TaskState::Done);
+    assert_eq!(
+        [holder("T-1"), holder("T-2"), holder("T-3")],
+        [Some("w1-backup".to_owned()), Some("w2-backup".to_owned()), Some("w3".to_owned())]
+    );
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness reported an error"), "{told}");
+    assert!(told.contains("T-2 is moved to @w2-backup, w2's backup: w2 could not run it (its harness waits to be signed in"), "{told}");
+    assert!(!told.contains("T-3 is moved") && !told.contains("has not reached"), "{told}");
+}
+
+/// A task given by name is its member's: it is never moved to the backup, whatever becomes of
+/// the member.
+#[test]
+fn a_task_given_by_name_stays_with_its_member_though_it_cannot_start() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member_tiered("w1", "worker", "standard", &["#dies"]);
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null && cf4 task finish done > /dev/null\n").unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "scripted", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Mine", "--brief", "Do it.", "--to", "w1"]);
+    wait(20, "the person to be told the task did not reach w1", || scene.board().unread_for_you >= 1);
+    assert!(scene.cf4(&["inbox"]).contains("T-1 has not reached worker w1"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(), Some("w1"));
+    assert!(!scene.root.join("w1-backup.steps.starts").exists(), "the backup was never started");
 }
 
 /// A member of two roles works each task in the role it was given by: its terminal for a

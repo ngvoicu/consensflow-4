@@ -2452,6 +2452,80 @@ impl Board {
         })
     }
 
+    /// A task its member cannot run, as the host sees it (`why`: its terminal could not be
+    /// started, its harness ended as it started, an error of its own stands, or a sign-in
+    /// does), moved to the member's backup. It starts over there, given afresh in a terminal
+    /// of the backup's own, told to look for changes the member made when it had begun; and
+    /// it finishes there. Whoever owns it is told, in one line. Never a task given by name,
+    /// one a backup holds, or one whose member has no backup, or one the person stopped: None.
+    pub fn moved_to_backup(&self, member_id: i64, task_id: i64, why: &str) -> Result<Option<Member>, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(task) = self.ledger.task(task_id)? else {
+                return Ok(None);
+            };
+            let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
+            if task.route.is_none() || task.assignee != Some(member_id) || !under_way {
+                return Ok(None);
+            }
+            let Some(member) = self.ledger.member(member_id)?.filter(|member| member.backup_of.is_none() && !member.left) else {
+                return Ok(None);
+            };
+            let Some(backup) = self.ledger.backup_of(member.id)?.filter(|backup| !backup.stopped) else {
+                return Ok(None);
+            };
+            let now = self.now();
+            // Nothing of it is the member's any more: what it had not read, and its conversation.
+            let unread: Vec<i64> = self
+                .ledger
+                .unread_for_member(member.id)?
+                .iter()
+                .filter(|message| message.task_id == Some(task.id))
+                .map(|message| message.id)
+                .collect();
+            self.ledger.mark_read(&unread, now)?;
+            self.ledger.conversation_forget(member.id, Some(task.id))?;
+            self.ledger.task_set_assignee(task.id, Some(backup.id), now)?;
+            self.new_round(task.id)?;
+            self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
+            let label = task_label(task.id);
+            let mut body = text::task_body(&label, &task.title, &task.brief);
+            if task.state != TaskState::Queued {
+                body.push_str(&format!(
+                    "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
+                    member.name
+                ));
+            }
+            self.send(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: Party::Member(backup.id),
+                    from: task.given_by.map_or(Party::Person, Party::Member),
+                    task_id: Some(task.id),
+                    kind: MessageKind::Task,
+                    body: &body,
+                    reply_to: None,
+                },
+                now,
+            )?;
+            self.send(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: self.owner_of(&task)?,
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &format!(
+                        "{label} is moved to @{}, {}'s backup: {} could not run it ({why}). It finishes there.",
+                        backup.name, member.name, member.name
+                    ),
+                    reply_to: None,
+                },
+                now,
+            )?;
+            Ok(Some(backup))
+        })
+    }
+
     /// Whether a member holds work under way in the terminal of `task`: a worker whose task
     /// there is given, being worked on or waiting for an answer. Such a member is told of by
     /// its task, once for each round.
@@ -3647,6 +3721,66 @@ mod tests {
         // A backup takes its member's tasks only when the board moves one to it.
         let refused = board.task_new_given(&lead, &project, "Two", "", "w1-backup").unwrap_err();
         assert!(refused.to_string().contains("w1-backup is a backup"), "{refused}");
+    }
+
+    #[test]
+    fn a_task_its_member_cannot_run_starts_over_with_its_backup_finishes_there_and_its_giver_is_told_once() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let you = Caller::Person;
+        let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let task = board.task_new_routed(&lead, &project, "Build it", "As said.", MemberRole::Worker, Tier::Standard).unwrap();
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        // w1 read it and began: then its harness could not go on.
+        let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        assert_eq!(board.reread(task.id).unwrap().state, TaskState::Working);
+        let moved = board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap();
+        assert_eq!(moved.map(|m| m.name).as_deref(), Some("w1-backup"));
+        // The backup holds it, given afresh, in a terminal of its own; it was first w1's.
+        let now = board.reread(task.id).unwrap();
+        assert_eq!((now.assignee, now.state, now.first_given_to), (Some(backup.id), TaskState::Queued, Some(w1.id)));
+        let given = board.ledger().unread_for_member(backup.id).unwrap();
+        assert_eq!((given.len(), given[0].task_id, given[0].from), (1, Some(task.id), Party::Member(member_of(&lead).id)));
+        assert!(given[0].body.starts_with(&format!("{}: Build it\n\nAs said.", task_label(task.id))), "{}", given[0].body);
+        assert!(given[0].body.contains("@w1 began this task and could not go on: look in the project's folder for changes it made"), "{}", given[0].body);
+        // Its giver is told, in one line.
+        let told = board.ledger().unread_for_member(member_of(&lead).id).unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].body,
+            format!("{} is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended as it started). It finishes there.", task_label(task.id))
+        );
+        // Once moved, it finishes there: never moved again, nor back.
+        assert!(board.moved_to_backup(backup.id, task.id, "again").unwrap().is_none());
+        assert!(board.moved_to_backup(w1.id, task.id, "again").unwrap().is_none());
+        assert_eq!(board.ledger().unread_for_member(member_of(&lead).id).unwrap().len(), 1, "told once");
+        // A task not yet read starts with the backup with no word of changes.
+        let second = board.task_new_routed(&lead, &project, "Another", "", MemberRole::Worker, Tier::Standard).unwrap();
+        board.moved_to_backup(w1.id, second.id, "its terminal could not be started").unwrap().unwrap();
+        let given = board.ledger().unread_for_member(backup.id).unwrap();
+        assert!(!given[1].body.contains("could not go on"), "{}", given[1].body);
+        assert!(board.next_unread(w1.id, Some(second.id)).unwrap().is_none(), "nothing of it is w1's to read");
+    }
+
+    #[test]
+    fn a_task_given_by_name_or_whose_member_has_no_backup_free_is_not_moved() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi"), ("w2", MemberRole::Worker, Tier::Complex, "pi")]);
+        let you = Caller::Person;
+        let backup = board.member_backup(&you, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        // By name: w1's, whatever becomes of it.
+        let named = board.task_new_given(&lead, &project, "Mine", "", "w1").unwrap();
+        assert!(board.moved_to_backup(w1.id, named.id, "its harness ended as it started").unwrap().is_none());
+        assert_eq!(board.reread(named.id).unwrap().assignee, Some(w1.id));
+        // No backup: nothing to move it to.
+        let w2 = board.ledger().member_by_name(project.id, "w2").unwrap().unwrap();
+        let complex = board.task_new_routed(&lead, &project, "Hard", "", MemberRole::Worker, Tier::Complex).unwrap();
+        assert!(board.moved_to_backup(w2.id, complex.id, "its harness ended as it started").unwrap().is_none());
+        // A backup the person stopped is not given it.
+        board.ledger().member_set_stopped(backup.id, true).unwrap();
+        let routed = board.task_new_routed(&lead, &project, "By tier", "", MemberRole::Worker, Tier::Standard).unwrap();
+        assert!(board.moved_to_backup(w1.id, routed.id, "its harness ended as it started").unwrap().is_none());
+        assert!(board.ledger().unread_for_member(member_of(&lead).id).unwrap().is_empty(), "nobody is told of a move");
     }
 
     #[test]
