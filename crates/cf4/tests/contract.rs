@@ -1942,6 +1942,56 @@ fn a_switch_that_waits_for_the_turn_is_done_by_a_host_started_again_after_it_was
     a_switch_waiting_for_a_cut_turn_is_done_by_a_host_started_again(false);
 }
 
+/// The host ended in the middle of a lead's turn with no Switch asked; opened again (paused),
+/// the lead is switched once or twice, then resumed.
+fn switched_after_the_host_ended_in_its_turn(times: usize) {
+    let mut scene = Scene::apart();
+    a_lead_with_steps(
+        &scene,
+        &[
+            &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
+            &format!("cf4 inbox > {}", scene.o("handover.txt")),
+            &format!("cf4 inbox > {}", scene.o("again.txt")),
+            &format!("cf4 inbox > {}", scene.o("more.txt")),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.kill_host();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    if times == 2 {
+        scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-3"]);
+    }
+    scene.cf4(&["project", "resume"]);
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    let handover = scene.out("handover.txt");
+    for words in [
+        "was in the middle of a turn (the turn that began 20",
+        "when ConsensFlow's host ended, and that turn was cut off",
+        "The brief it was working on still needs your attention: m-1 from the person, \"Think about it.\".",
+    ] {
+        assert!(handover.contains(words), "{words:?} in {handover}");
+    }
+    if times == 2 {
+        assert!(handover.contains("to you, scripted (m-3)"), "the current hand-over: {handover}");
+    }
+    wait(30, "the brief to be brought again", || scene.out("again.txt").contains("Think about it."));
+    // Brought once: nothing more waits.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(member_shown(&scene, "lead1").unread, 0);
+}
+
+#[test]
+fn a_lead_switched_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_and_its_brief() {
+    switched_after_the_host_ended_in_its_turn(1);
+}
+
+#[test]
+fn a_lead_switched_twice_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_in_the_current_handover() {
+    switched_after_the_host_ended_in_its_turn(2);
+}
+
 #[test]
 fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_is_kept_in_history() {
     let scene = Scene::new(Door::TypedLine);
@@ -1970,6 +2020,41 @@ fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_i
     ] {
         assert!(history.contains(words), "{words:?} in {history}");
     }
+}
+
+#[test]
+fn what_the_person_declined_is_said_so_in_the_handover_and_in_history() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    a_lead_with_steps(
+        &scene,
+        &[
+            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt, the secret word.' --to w1",
+            // Whatever the board brings next, in whatever order: the note that the person
+            // declined it, a nudge, then the hand-over.
+            &format!("cf4 inbox >> {}", scene.o("reads.txt")),
+            &format!("cf4 inbox >> {}", scene.o("reads.txt")),
+            &format!("cf4 inbox >> {}", scene.o("reads.txt")),
+            &format!("cf4 inbox >> {}", scene.o("reads.txt")),
+        ],
+    );
+    scene.cf4(&["project", "approvals", "on"]);
+    scene.cf4(&["task", "new", "Feature A", "--brief", "Greet.", "--to", "lead1"]);
+    wait(20, "the lead's task to wait for approval", || scene.cf4(&["approvals"]).contains("task from lead1 to w1"));
+    let id = scene.cf4(&["approvals"]).split_whitespace().next().unwrap().to_owned();
+    scene.cf4(&["decline", &id]);
+    wait(20, "lead1 to have read that it was declined, and be at rest", || {
+        let lead1 = member_shown(&scene, "lead1");
+        lead1.unread == 0 && lead1.status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    wait(30, "the hand-over to be read", || scene.out("reads.txt").contains("You are lead lead1 now"));
+    let reads = scene.out("reads.txt");
+    let handover = &reads[reads.find("You are lead lead1 now").unwrap()..];
+    // Declined, the task is as it was before it was written: with nobody, and the hand-over says why.
+    assert!(handover.contains("- T-2 \"Say hi\" is with nobody yet, not given to anyone yet; the person declined the task: it was never brought"), "{handover}");
+    let history = scene.cf4(&["history", "--of", "lead1"]);
+    assert!(history.contains(&format!("On the board, {id} to @w1 on T-2 (the person declined it: never brought): ")), "{history}");
 }
 
 #[test]
@@ -2101,11 +2186,23 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
 /// A lead whose step writes into its record the model the person picked in its terminal (its
 /// harness's own /model) as the turn ends; then it is stopped and started again: a reopen.
 fn a_lead_reopened_after_its_own_model(picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
+    a_lead_on_reopened_after_its_own_model(&["--effort", "low"], picked, before_the_reopen)
+}
+
+fn a_lead_on_reopened_after_its_own_model(effort: &[&str], picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
     let scene = Scene::new(Door::TypedLine);
-    let steps = a_lead_with_steps(
-        &scene,
-        &[&format!("cf4 inbox > /dev/null && printf 'model\\t%s\\t{picked}\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"")],
-    );
+    let file = scene.root.join("lead1.steps");
+    std::fs::write(
+        &file,
+        format!("cf4 inbox > /dev/null && printf 'model\\t%s\\t{picked}\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"\n"),
+    )
+    .unwrap();
+    let steps = file.to_string_lossy().into_owned();
+    let mut add = vec!["team", "add", "lead1", "--role", "lead", "--harness", "scripted", "--model", "m-1"];
+    add.extend(effort);
+    add.extend(["--", &steps]);
+    scene.cf4(&add);
+
     scene.cf4(&["say", "lead1", "Hello."]);
     wait(20, "lead1's turn to end", || {
         std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
@@ -2147,6 +2244,20 @@ fn a_model_changed_on_the_board_after_the_persons_own_wins_at_the_reopen() {
         wait(20, "the change to be taken at rest", || std::fs::read_to_string(format!("{steps}.starts")).is_ok_and(|starts| starts.lines().count() == 2));
     });
     assert_eq!((lead1.model.as_deref(), launched.as_str()), (Some("m-3"), "m-3 "));
+}
+
+#[test]
+fn a_lead_on_its_harnesss_own_effort_stays_on_it_at_the_reopen_though_the_record_names_one() {
+    // Launched with no effort, the harness's own; its record names the effort it ran at.
+    let (lead1, launched) = a_lead_on_reopened_after_its_own_model(&[], "m-1 medium", |_, _| {});
+    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), None, "m-1 "));
+    assert_eq!(lead1.note, None);
+}
+
+#[test]
+fn an_effort_the_person_picked_in_its_terminal_is_kept_at_the_reopen_where_the_launch_passed_one() {
+    let (lead1, launched) = a_lead_reopened_after_its_own_model("m-1 high", |_, _| {});
+    assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), Some("high"), "m-1 high"));
 }
 
 #[test]

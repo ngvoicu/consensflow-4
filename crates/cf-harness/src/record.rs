@@ -367,3 +367,24 @@ mod screened {
         }
     }
 }
+
+#[cfg(test)]
+mod last_used_times {
+    use crate::Harness;
+
+    /// A reopen keeps the person's own /model only from what the record says since the last
+    /// launch, by the time on its line: each reader gives that time from its harness's record.
+    #[test]
+    fn each_harnesss_last_used_model_carries_its_lines_time() {
+        for (harness, fixture) in [
+            (&crate::claude::Claude as &dyn Harness, "claude.jsonl"),
+            (&crate::codex::Codex, "codex-cut.jsonl"),
+            (&crate::pi::Pi, "pi.jsonl"),
+            (&crate::muse::Muse, "muse-launch-model-restored.jsonl"),
+        ] {
+            let text = std::fs::read_to_string(format!("{}/tests/fixtures/records/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let used = harness.record_last_used(&text);
+            assert!(used.as_ref().is_some_and(|used| used.at_ms.is_some()), "{}: {used:?}", harness.id());
+        }
+    }
+}

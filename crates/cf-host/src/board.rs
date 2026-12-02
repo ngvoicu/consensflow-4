@@ -425,8 +425,8 @@ impl BoardRuntime {
                     Some(format!("its Switch could not be done: {why}"));
             }
         }
-        // What the host that ended had under way is over: no terminal runs now.
-        runtime.board.ledger().turns_forget()?;
+        // What the host that ended had under way is kept: a Switch asked before the member is
+        // started again tells of the turn that was cut. A start uses it up.
         Ok(runtime)
     }
 
@@ -547,16 +547,25 @@ impl BoardRuntime {
         let project = ledger.project(member.project_id).ok().flatten()?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
         let (text, _) = crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name).ok()?;
+        // Launched on the harness's own model, any model its record names is the harness's own
+        // as well as the person's: they cannot be told apart, and nothing is kept.
+        let launched_as = launched_model.as_deref()?;
         let used = harness.record_last_used(&text)?;
         // Only what the record says since that terminal started: before, its launch's own model
         // won over the conversation's.
         if !used.at_ms.is_some_and(|at| at > launched.at_ms) {
             return None;
         }
-        let effort = used.effort.clone().or(launched_effort.clone());
-        if Some(&used.model) == launched_model.as_ref() && effort == launched_effort {
-            return None;
-        }
+        let effort = if used.model == launched_as {
+            // The same model: its effort is the person's only where the launch passed one (a
+            // launch on the harness's own effort runs at whatever the record names).
+            match (&launched_effort, &used.effort) {
+                (Some(was), Some(now)) if was != now => Some(now.clone()),
+                _ => return None,
+            }
+        } else {
+            used.effort.clone().or(launched_effort.clone())
+        };
         // A model its harness moved to by itself is never the person's; one the launch asked
         // for is no change either way.
         if used.by_harness {
@@ -1830,7 +1839,7 @@ impl BoardRuntime {
             // No terminal: one the host's ending ended in the middle of its turn, as the store
             // kept that turn.
             None => match ledger.turn_under_way(member_id)? {
-                Some((began, read)) => (true, Some(began), read, true),
+                Some((began, read, by_switch)) => (true, Some(began), read, !by_switch),
                 None => (false, None, None, false),
             },
         };
@@ -2279,6 +2288,8 @@ impl BoardRuntime {
                 slot.told_unread = false;
                 // Started on what the member runs on now: a change waiting for rest is in it.
                 slot.change_at_rest = false;
+                // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
+                let _ = self.board.ledger().turn_ended(member.id);
                 let mut live = live;
                 let mut ended = std::mem::take(&mut slot.ended_before);
                 if !ended.is_empty() {

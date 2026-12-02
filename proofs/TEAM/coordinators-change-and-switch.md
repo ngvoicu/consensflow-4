@@ -130,6 +130,7 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
   - which brief still needs attention: "m-1 from the person, "Think about it."";
   - that this brief is brought again after the hand-over.
 - This holds after a crash and after `cf4 host stop`, and with `--now` too.
+- **A Switch asked after the restart works too.** The cut turn is kept until a start of the member, or a Switch, uses it. A Switch made while the project is paused after a restart tells of it as well. Switched twice before the member starts, the current hand-over still tells of the cut turn and its brief, and the brief is brought once.
 
 **Switched twice while paused: only the last hand-over is brought.**
 - The earlier one is marked as replaced, never brought, and kept on the board.
@@ -140,6 +141,7 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
 - A task the coordinator gave that still waits for your approval, or that you declined, is shown as such.
 - History hides the words of anything written to the coordinator that waits for your approval or was declined.
 - The hand-over itself comes from the board, not from a team member, so it is not held for approval.
+- A declined task: the hand-over says the task is with nobody, and that the person declined it, so it was never brought. History tells the coordinator's own declined message as such (`what_the_person_declined_is_said_so_in_the_handover_and_in_history`). A question can't be declined, only approved and answered (the board's rule).
 
 **Your own /model, kept at a reopen** (`f495cdb`, `fb174dc`).
 - ConsensFlow 3's last-used readers for Claude Code, Codex, Pi and Muse Code were ported by a subagent, from ConsensFlow 3's fixtures.
@@ -147,11 +149,15 @@ The owner: "fix the two Switch recovery cases … Make handovers and history res
 - **Not kept:**
   - a model the harness moved to by itself;
   - an entry from before the last launch;
-  - anything, where the board's own model was changed since (the later act stands).
+  - anything, where the board's own model was changed since (the later act stands);
+  - an effort, where the launch passed none: the harness's own effort is not your pick;
+  - anything, where the launch passed no model: the harness's own can't be told from yours.
+- **Found by the Claude Code run.** Its Lead started on Claude Code's own effort, and its first reopen wrote "medium" as your pick. Fixed, with a test on the harness's own effort.
+- **Every reader gives the time** that rule needs, on ConsensFlow 3's recorded fixtures: Claude Code, Codex, Pi and Muse Code.
 - **Proof:** contract tests on the stand-in's own record.
 - **Not run live:** a harness's `/model` may save itself into your settings files.
 
-**Windows, the native app, with Switch** ([record](../CF4-W6/runs/app-pi-windows-switch-passed/)): 14 of 14.
+**Windows, the native app, with Switch** ([record](../CF4-W6/runs/app-pi-windows-switch-passed/)): 14 of 14, built from the tree at `b0d1e1e` (before the new roles).
 - Step 14: a Switch was opened from Project settings and closed there alone, then sent from lead1's card (`openai/gpt-5.6-luna` from `low` to `off`).
 - The new conversation took the hand-over.
 - `cf4 history` read Pi's own record on Windows, including the brief typed into the terminal.

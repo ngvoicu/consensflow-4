@@ -606,7 +606,19 @@ impl Board {
                 .member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
             self.ledger.conversations_forget_for_member(member.id)?;
             self.ledger.switch_clear(member.id)?;
-            self.ledger.turn_ended(member.id)?;
+            // A cut turn stays known until the member starts on its new conversation: a later
+            // Switch made before then (the project paused) tells it again, in the hand-over that
+            // replaces this one.
+            if switching.cut {
+                self.ledger.turn_cut(
+                    member.id,
+                    switching.cut_began_ms.unwrap_or(now),
+                    switching.read_in_cut_turn,
+                    !switching.cut_by_the_host,
+                )?;
+            } else {
+                self.ledger.turn_ended(member.id)?;
+            }
             // A hand-over an earlier Switch wrote and nobody read (switched twice while the
             // project was paused): this one is brought in its place; that one stays on the board.
             self.ledger.handovers_supersede(member.id)?;
