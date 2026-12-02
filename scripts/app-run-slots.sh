@@ -53,23 +53,36 @@ until_model() {
   done
 }
 
+# What the form said of the suggestion and how many cards its grid holds: a press's answer
+# changes one of them, or is the same as the press before.
+SUGGEST_STATE="JSON.stringify([window.__t.text('dialog[open] .slot-suggest .dialog-note'), document.querySelectorAll('dialog[open] .slot-card').length])"
+
 # S1, in the form: Suggest a team, before Start project. A harness whose models are still being
-# read is said as "not read fresh": pressed again, as a person would, until none is (60 s).
+# read is said as "not read fresh": pressed again, as a person would, until none is (30 presses).
+# Each press waits for its answer first, so that no answer lands after the next press.
 slots_suggested_in_the_form() {
   [ "$ROLE" != designer ] || fail "SCENARIO=slots needs w1 in a slot with a tier: ROLE=designer has none"
-  n=0
+  presses=0
   while :; do
-    door "window.__t.btn('Suggest a team', 'dialog[open]'); return 1" > /dev/null || fail "no Suggest a team in New project"
-    sleep 1
+    door "window.__said = $SUGGEST_STATE; window.__t.btn('Suggest a team', 'dialog[open]'); return 1" > /dev/null || fail "no Suggest a team in New project"
+    presses=$((presses + 1))
+    n=0
+    until [ "$(door "return document.querySelector('dialog[open] .slot-suggest .dialog-help') !== null && $SUGGEST_STATE !== window.__said")" = true ]; do
+      n=$((n + 1))
+      if [ "$n" -ge 5 ]; then
+        [ "$presses" -gt 1 ] || fail "Suggest a team said nothing within 5 s"
+        break # the same answer as the press before: nothing more is read fresh yet
+      fi
+      sleep 1
+    done
     door "return window.__t.text('dialog[open] .slot-suggest .dialog-note')" > "$OUT/suggest-said.json"
     grep -q 'not read fresh' "$OUT/suggest-said.json" || break
-    n=$((n + 1))
-    [ "$n" -lt 30 ] || break
-    sleep 1
+    [ "$presses" -lt 30 ] || break
+    sleep 2
   done
   door "return window.__t.text('dialog[open] .slot-suggest .dialog-help')" > "$OUT/suggest-about.json"
   door "$GRID_JS" > "$OUT/suggest-grid.json" || fail "the New project grid could not be read"
-  log "Suggest a team pressed $((n + 1)) time(s); said: $(cat "$OUT/suggest-said.json")"
+  log "Suggest a team pressed $presses time(s); said: $(cat "$OUT/suggest-said.json")"
 }
 
 # S1, on the board, then S2 to S4.
@@ -133,6 +146,8 @@ if taking != sorted([own] + list(filled)):
     problems.append(f"the team that takes tasks is {taking}, not {own} and those filled ({sorted(filled)})")
 if board["tasks"]:
     problems.append(f"a task is on the board: {[t['id'] for t in board['tasks']]}")
+if not filled:
+    problems.append(f"Suggest a team filled no slot: the run shows nothing of it (said: {said})")
 for line in problems:
     print(line)
 print(f"filled {len(filled)}: " + ", ".join(f"{n} ({' '.join(r)})" for n, (_, r, _) in sorted(filled.items())))
