@@ -206,3 +206,17 @@ The app run now checks after the two reopens that the Lead still runs on what it
 - **Also fixed and tested since:**
   - a Lead closed mid-turn (Close or Stop), then switched while paused, is told of the cut turn and its brief, which is brought again;
   - a model from old arguments, such as an alias, is not taken for yours at a reopen.
+
+## Human approval removed (2026-12-02)
+
+The owner: "we should not have human approval option at all, we need to clean the code and remove the feature" (`d5a7554`).
+- **Gone:** the "Human approval required" setting in Project settings, For you's approvals strip and its Review dialog, `cf4 project approvals`, `cf4 approvals`, `cf4 approve`, `cf4 decline`, the board's calls for them, and the hand-over's and history's words about them. A harness's own permission question in its terminal is apart, and stays.
+- **Store layout 27.** A store of layout 26 is first made whole, whichever of its two builds made it. Then:
+  - what waited for approval is brought;
+  - what you declined is kept and never brought, told as such in history;
+  - a hand-over a later Switch replaced is kept and never brought, as before.
+- **Both layout-26 builds reopen intact** (`scripts/layout-26-reopen.sh`, with each old build's own `cf-host` and `cf4`):
+  - each board was made with a message approved, one declined, one left waiting and a Lead switched twice;
+  - opened by this build, all 7 messages read the same byte for byte; a copy of the store as it was is kept beside it ([e1ead30](runs/layout-26-e1ead30/), [e930be0](runs/layout-26-e930be0/)).
+  - Of `e1ead30`'s two hand-overs both still wait, as they did there: that build had no rule that one replaces the other.
+- **The window on Pi, 12 of 12** ([record](runs/app-pi-no-approval/)). The app run's pending work across a restart is now the Lead's question to you: the app quit and the host stopped while it waited; opened again, it still waited in For you, and was answered.
