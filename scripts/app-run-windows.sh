@@ -20,6 +20,9 @@
 #
 # Each window is asked of it by a file (scripts/windows-app/ask-open.ps1), and every press goes
 # through the window's door, a named pipe (scripts/windows-app/door.ps1), from this Mac over ssh.
+# The window is started as from Explorer, in its run's home rather than its own folder, and is
+# not told where cf-host.exe is: it finds it beside itself. What differs from a double-click:
+# the build has the test door, and the window is given its run's home and its door's name.
 # Nothing is set on the machine beyond that folder: no scheduled task, no setting.
 #
 # The harnesses' settings files there: names and times only, before and after the run
@@ -72,6 +75,8 @@ make_project() {
   win "Set-Content -NoNewline -Path '$PROJECT\\README.md' -Value 'demo'"
   settings_times > "$OUT/settings-before.txt"
   win "(Get-Process -Id \$PID).SessionId" | sed 's/^/ssh session: /' >> "$OUT/where.txt"
+  # Nothing names the host's program for the window: not the agent, nor the account's settings.
+  win "'CF4_HOST_BIN for the account: ' + [string][Environment]::GetEnvironmentVariable('CF4_HOST_BIN', 'User') + '; for the machine: ' + [string][Environment]::GetEnvironmentVariable('CF4_HOST_BIN', 'Machine')" >> "$OUT/where.txt"
 }
 remove_project() {
   # The run's folder is kept there; the settings' times are taken once.
@@ -106,6 +111,10 @@ open_window() {
   log "window opened on the desktop: $(printf '%s' "$said" | tr '\n' ' ')"
   printf '%s\n' "$said" | sed -n 's/^session /window session: /p' >> "$OUT/where.txt"
   [ -n "$APP" ] || fail "the window opened no door: $said"
+  # The host the window started, found by the window beside itself: its program's path.
+  started=$(win "foreach (\$i in 1..40) { \$h = @(Get-CimInstance Win32_Process -Filter \"Name = 'cf-host.exe'\" | Where-Object { \$_.ParentProcessId -eq $APP }); if (\$h) { \$h | ForEach-Object { 'host ' + \$_.ProcessId + ' ' + \$_.ExecutablePath }; break }; Start-Sleep -Milliseconds 500 }")
+  log "the window's host: ${started:-none seen}"
+  printf 'window %s %s\n' "$APP" "${started:-started no host of its own (one was running)}" >> "$OUT/where.txt"
 }
 quit_window() {
   if [ -n "$APP" ]; then

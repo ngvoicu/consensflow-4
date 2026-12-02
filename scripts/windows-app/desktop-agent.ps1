@@ -36,8 +36,10 @@ while ($true) {
             "refused an ask: $($ask.Name)"
             continue
         }
+        # As a window started from Explorer: it finds cf-host.exe beside itself (no CF4_HOST_BIN),
+        # and starts in another folder than its own. Only its home and its door are given.
         $env:CONSENSFLOW4_HOME = $homeDir
-        $env:CF4_HOST_BIN = Join-Path $bin "cf-host.exe"
+        Remove-Item Env:CF4_HOST_BIN -ErrorAction SilentlyContinue
         $env:CF4_TEST_DOOR = "\\.\pipe\$pipe"
         $p = Start-Process -FilePath (Join-Path $bin "cf-desktop.exe") -WorkingDirectory $homeDir -PassThru
         Set-Content -Path $answer -Value "$($p.Id) $($p.SessionId)"

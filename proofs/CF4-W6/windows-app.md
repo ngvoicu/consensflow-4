@@ -153,11 +153,34 @@ The owner: "fix the Windows test runner … rerun native Windows Pi through rest
 - The scheduled task was deleted, and the agent stopped.
 - No process of the `bin` folder is running, and the run's folder was removed.
 
-## Started by itself on Windows, the window does not find its host
+## Started by itself on Windows, the window did not find its host (fixed)
 
-**Found while reading the code for this run; not seen live.**
+**Found while reading the code for the run above; not seen live then.**
 - The window starts a host when none answers. It uses the program named by `CF4_HOST_BIN`, or else "the one beside this program": `cf-host` (`apps/desktop/src/main.rs`).
-- On Windows the file is `cf-host.exe`, so nothing is found beside it.
-- Opened by a double-click, the window would say it does not know where the host's program is.
-- The test agent sets `CF4_HOST_BIN`, so the runs never met this. A fix follows.
+- On Windows the file is `cf-host.exe`, so nothing was found beside it. Opened by a double-click, the window would have said it does not know where the host's program is.
+- The test agent set `CF4_HOST_BIN`, so the runs never met this.
+- **The fix:** `host_beside(dir, EXE_SUFFIX)` looks for `cf-host.exe` on Windows, with a test (`b7c321e`). The run below shows it live.
+
+## The Pi scenario with the model picker, the window finding its own host: 13 of 13 (2026-12-02)
+
+The owner: "rerun Pi in the native Windows app with the new picker, starting the app normally so it finds cf-host.exe itself."
+
+**How the window was started.**
+- The desktop agent no longer sets `CF4_HOST_BIN`, and clears it if it was inherited (`scripts/windows-app/desktop-agent.ps1`). It starts the window as Explorer would (`Start-Process`), with its working folder in the run's home, not its own folder. So only the window's own `host_beside` could find the host.
+- Nor is `CF4_HOST_BIN` set for the account or the machine (`where.txt`: both empty).
+- **What still differs from a double-click:** the build has the test door; the window is given its run's home (`CONSENSFLOW4_HOME`) and its door's name (`CF4_TEST_DOOR`), so that the run does not touch a ConsensFlow 4 home of the person's there; and the desktop agent was started by a one-run scheduled task, deleted after the run.
+
+**The run** (`WINDOWS_HOST=zeewin2 scripts/app-run.sh pi`, built from `963ee2b` with the agent change; [records](runs/app-pi-windows-picker-passed/)).
+
+| What | Seen |
+|---|---|
+| Model and effort | picked in the New project form from Pi's own list, read on Windows: `openai/gpt-5.6-luna` at `low` (47 listed); no arguments |
+| Each window's host | started by the window itself, as its child process, from `…\cf4-win-app\bin\cf-host.exe`, beside `cf-desktop.exe`: host 408 (first opening), 60992 (after the first restart), 12196 (after the second) |
+| Restart with an approval pending (step 9) | `m-7 · task from lead1 to w1 · T-3` waited as the app quit. `cf4 host stop` said "The host is ending, with every terminal it ran."; host 408 had ended at the first look after the board went quiet. The reopened window started its own host (60992); `m-7` still waited, shown in For you, and was approved there |
+| Second restart (step 11) | host 60992 ended the same way; the reopened window's host (12196) showed the 9 messages byte for byte the same, and the feature still checked |
+| The Lead's recall (step 12) | "You chose “hi”; you sent back the exclamation mark defect (“hi!” instead of exactly “hi”)." |
+| Harness questions (step 13) | none: each member was started without asking |
+| Settings files there | each kept its time |
+
+**Left behind:** nothing. The agent was asked to stop and did; the scheduled task was deleted; no `cf-host`, `cf-desktop`, `cf4` or `pi` process runs; the run's folder was removed; only the `bin` folder stays, as before.
 
