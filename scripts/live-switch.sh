@@ -50,7 +50,7 @@ sleep 3
 log "told the word: $(line)"
 
 "$CF4" team switch lead1 --harness "$TO" --model "$TO_MODEL" --effort "$EFFORT" | tee -a "$RUN/steps.log"
-until_ 60 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q '$TO ('" || fail "lead1 is not on $TO"
+until_ 60 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q '^  lead1  lead  $TO ('" || fail "lead1 is not on $TO"
 log "switched: $(line)"
 until_ 300 at_rest || fail "the new lead1 did not take the hand-over"
 sleep 3
@@ -66,7 +66,7 @@ log "word.txt: $WORD"
 
 until_ 240 at_rest || fail "the new lead1's turn did not end"
 "$CF4" team switch lead1 --harness "$FROM" --model "$FROM_MODEL" --effort "$EFFORT" --now | tee -a "$RUN/steps.log"
-until_ 60 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q '$FROM ('" || fail "lead1 is not back on $FROM"
+until_ 60 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q '^  lead1  lead  $FROM ('" || fail "lead1 is not back on $FROM"
 until_ 300 at_rest || fail "lead1 back on $FROM did not take the hand-over"
 log "back: $(line)"
 "$CF4" screen lead1 > "$RUN/lead1-screen-back.txt" 2>&1 || true
