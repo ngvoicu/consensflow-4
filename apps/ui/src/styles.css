@@ -1064,6 +1064,11 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 /* A project's folder: the field, and the button that asks the system for one. */
 .folder-pick { display: flex; gap: 8px; }
 .folder-pick input { flex: 1; min-width: 0; }
+/* A model picked from its harness's own list, with Refresh beside it; what the read said under it. */
+.model-pick { display: flex; gap: 8px; }
+.model-pick select { flex: 1; min-width: 0; max-width: 32em; }
+.dialog-note.model-read[role="status"] { color: var(--muted); flex-basis: 100%; overflow-wrap: anywhere; }
+.staff-add .dialog-note, .chief-pick .dialog-note { flex-basis: 100%; }
 .dialog-form input[name="directory"] { font: 12px var(--mono); }
 /* A section of a project's settings, and of a new project: each a group of its own. */
 .chief-pick, .project-section { display: grid; gap: 12px; min-width: 0; margin: 0; border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px 12px; }

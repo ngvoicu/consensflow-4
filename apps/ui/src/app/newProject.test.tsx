@@ -20,6 +20,7 @@ HTMLDialogElement.prototype.close ??= function (this: HTMLDialogElement) {
 };
 
 const calls: BoardCall[] = [];
+let reads = 0;
 const bridge: Bridge = {
   onEvent: () => () => undefined,
   request: async (request): Promise<HostResponse> => {
@@ -28,7 +29,31 @@ const bridge: Bridge = {
     }
     calls.push(request.call);
     if (request.call.call === "harnesses") {
-      return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", installed: true }] } };
+      return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", installed: true }, { id: "agy", installed: true }, { id: "devin", installed: false }] } };
+    }
+    if (request.call.call === "models") {
+      reads += 1;
+      if (request.call.harness === "agy") {
+        return { kind: "board", reply: { reply: "models", harness: "agy", listing: { models: [], readAt: null, freshness: { state: "stale", why: "agy models: Please sign in to view available models." }, how: "" }, read: null } };
+      }
+      return {
+        kind: "board",
+        reply: {
+          reply: "models",
+          harness: "pi",
+          listing: {
+            models: [
+              { id: "gpt-5.6-luna", provider: "openai", label: "GPT-5.6 Luna", efforts: ["off", "low", "high"], defaultEffort: "low", markedDefault: true },
+              { id: "spark-contributor", provider: "meta", label: "Spark", efforts: [], contributor: true },
+              { id: "fable", provider: "anthropic", label: "Fable", efforts: ["low", "high"] },
+            ],
+            readAt: 1,
+            freshness: { state: "fresh" },
+            how: "pi --mode rpc",
+          },
+          read: `r.${reads}`,
+        },
+      };
     }
     return { kind: "error", code: "refused", message: "not here" };
   },
@@ -39,6 +64,7 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   calls.length = 0;
+  reads = 0;
   document.body.replaceChildren();
 });
 
@@ -85,6 +111,69 @@ describe("the New project form and a worker's tier", () => {
     expect(started && started.call === "projectStart" ? started.members.map((one) => [one.name, one.role, one.tier]) : null).toEqual([
       ["chief", "chief", null],
       ["w1", "tester", "complex"],
+    ]);
+  });
+});
+
+const options = (page: HTMLElement, label: string) => [...field(page, label).querySelectorAll("option")].map((one) => one.textContent);
+const said = (page: HTMLElement) => [...page.querySelectorAll("[role=status]")].map((one) => one.textContent);
+
+describe("the New project form and each harness's models", () => {
+  it("reads every installed harness as it opens, and sends a model picked from the list with its effort and its read", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+    // Each installed harness, read side by side; one not found is not read.
+    expect(calls.filter((call) => call.call === "models").map((call) => call.call === "models" && [call.harness, call.refresh])).toEqual([
+      ["pi", false],
+      ["agy", false],
+    ]);
+    set(field(page, "directory"), "/work/p");
+    // No field for the harness's own arguments.
+    expect(page.querySelector("textarea")).toBeNull();
+    set(field(page, "Harness for the Chief"), "pi");
+    // The harness's own default, at its own default effort; contributor models said so.
+    expect((field(page, "Model for the Chief") as HTMLSelectElement).value).toBe("openai/gpt-5.6-luna");
+    expect(options(page, "Model for the Chief")).toEqual([
+      "gpt-5.6-luna (GPT-5.6 Luna) [openai] · default",
+      "spark-contributor (Spark) [meta] · contributor",
+      "fable (Fable) [anthropic]",
+    ]);
+    expect((field(page, "Effort for the Chief") as HTMLSelectElement).value).toBe("low");
+    expect(options(page, "Effort for the Chief")).toEqual(["the harness's own", "off", "low · its default", "high"]);
+    // Another model: its own default effort, none here.
+    set(field(page, "Model for the Chief"), "anthropic/fable");
+    expect((field(page, "Effort for the Chief") as HTMLSelectElement).value).toBe("");
+    set(field(page, "Effort for the Chief"), "high");
+    // A contributor model is warned of.
+    set(field(page, "Model for the Chief"), "meta/spark-contributor");
+    expect(page.textContent).toContain("Contributor model: Meta may train on what it sees");
+    expect((field(page, "Effort for the Chief") as HTMLSelectElement).disabled).toBe(true);
+    set(field(page, "Model for the Chief"), "anthropic/fable");
+    set(field(page, "Effort for the Chief"), "high");
+    press(page, "Start project");
+    await act(async () => undefined);
+    const started = calls.find((call) => call.call === "projectStart");
+    expect(started && started.call === "projectStart" ? started.members[0] : null).toMatchObject({ harness: "pi", model: "anthropic/fable", effort: "high", read: "r.1", args: [] });
+  });
+
+  it("says why a harness's models could not be read, and reads one again on Refresh", async () => {
+    const page = document.createElement("div");
+    document.body.append(page);
+    root = createRoot(page);
+    await act(async () => root?.render(<NewProjectDialog bridge={bridge} onStarted={() => undefined} onClose={() => undefined} />));
+    set(field(page, "Harness for the Chief"), "agy");
+    expect(said(page)).toContain("agy's models could not be read: agy models: Please sign in to view available models.");
+    // No model can be picked, so the form is not sent.
+    expect((field(page, "Model for the Chief") as HTMLSelectElement).validity.valueMissing).toBe(true);
+    set(field(page, "Harness for the Chief"), "pi");
+    await act(async () => press(page, "Refresh"));
+    await act(async () => undefined);
+    expect(calls.filter((call) => call.call === "models").map((call) => call.call === "models" && [call.harness, call.refresh])).toEqual([
+      ["pi", false],
+      ["agy", false],
+      ["pi", true],
     ]);
   });
 });

@@ -27,21 +27,6 @@ export function takesTasks(role: MemberRole): boolean {
 export const NAME_MOST = 100;
 export const DESCRIPTION_MOST = 200;
 
-/**
- * The person's own arguments for a harness, one on each line: a line is one argument as it
- * is written, spaces and quotes and all. Empty lines are no arguments.
- */
-export function argsFromLines(text: string): string[] {
-  return text
-    .split("\n")
-    .map((line) => line.replace(/\r$/, ""))
-    .filter((line) => line.trim() !== "");
-}
-
-export function linesFromArgs(args: string[]): string {
-  return args.join("\n");
-}
-
 /** The name a project gets when none is given: its folder's own. */
 export function nameFromFolder(dir: string): string {
   const parts = dir.replace(/[\\/]+$/, "").split(/[\\/]/);
@@ -60,9 +45,17 @@ export function placedWithin(at: number, size: number, room: number): number {
 export interface MemberDraft {
   name: string;
   harness: string;
+  /** The model as its harness lists it (what `--model` takes, Pi's `provider/id`); empty: none picked. */
   model: string;
-  /** Arguments, one on each line. */
-  args: string;
+  /** An effort its model lists; empty: the harness's own. */
+  effort: string;
+  /** The read of the harness's models the model was picked from, for the host to check it against. */
+  read: string | null;
+  /**
+   * The person's own arguments a member was given before models were picked from lists: kept
+   * as they are, shown, and cleared on asking. A new member has none; none are typed.
+   */
+  args: string[];
   /** A Chief's or a lead's "do with your own hands". */
   ownHands: boolean;
   /** For a member that takes tasks: its role, and its tier, which the person chooses. */
@@ -74,8 +67,10 @@ export function draftOf(member: MemberView): MemberDraft {
   return {
     name: member.name,
     harness: member.harness,
-    model: member.model ?? "",
-    args: linesFromArgs(member.args),
+    model: member.modelName ?? member.model ?? "",
+    effort: member.effort ?? "",
+    read: null,
+    args: member.args,
     ownHands: member.ownHands,
     role: takesTasks(member.role) ? (member.role as TakingRole) : "worker",
     tier: member.tier ?? "",
@@ -89,10 +84,10 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
     name: draft.name.trim(),
     role,
     harness: draft.harness,
-    model: draft.model.trim() === "" ? null : draft.model.trim(),
-    effort: null,
-    read: null,
-    args: argsFromLines(draft.args),
+    model: draft.model === "" ? null : draft.model,
+    effort: draft.model === "" || draft.effort === "" ? null : draft.effort,
+    read: draft.read,
+    args: draft.args,
     ownHands: !takesTasks(role) && draft.ownHands,
     tier: kind === "taking" && draft.tier !== "" ? draft.tier : null,
   };

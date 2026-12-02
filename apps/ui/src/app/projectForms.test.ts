@@ -1,36 +1,25 @@
 import { describe, expect, it } from "vitest";
 import type { MemberView } from "../bindings/MemberView";
-import { argsFromLines, draftOf, isMenuKey, linesFromArgs, menuItemAfter, nameFromFolder, placedWithin, specOf, projectToShow } from "./projectForms";
-
-describe("a harness's arguments in a dialog", () => {
-  it("are one on each line, each as it is written", () => {
-    // A value with spaces and quotes is one argument: split on spaces it would be three.
-    expect(argsFromLines('-a\nnever\n-c\nmodel_reasoning_effort="low and slow"')).toEqual(["-a", "never", "-c", 'model_reasoning_effort="low and slow"']);
-  });
-
-  it("leave out empty lines, and a line end of another system", () => {
-    expect(argsFromLines("--one\r\n\n   \n--two\n")).toEqual(["--one", "--two"]);
-    expect(argsFromLines("")).toEqual([]);
-  });
-
-  it("come back as they were written", () => {
-    const args = ["-c", 'projects={"/a b"={trust_level="trusted"}}'];
-    expect(argsFromLines(linesFromArgs(args))).toEqual(args);
-  });
-});
+import { draftOf, isMenuKey, menuItemAfter, nameFromFolder, placedWithin, specOf, projectToShow } from "./projectForms";
 
 describe("a member in a dialog", () => {
   const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, modelName: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "complex" };
 
-  it("is shown with what it runs on, and no model as an empty field", () => {
-    expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever", ownHands: false, role: "worker", tier: "complex" });
+  it("is shown with what it runs on: its model as its list names it, its effort, and the arguments it was given before", () => {
+    expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", effort: "", read: null, args: ["-a", "never"], ownHands: false, role: "worker", tier: "complex" });
+    // Devin's launch id holds the effort; the picker shows the model as Devin lists it.
+    expect(draftOf({ ...member, harness: "devin", model: "swe-2-low", modelName: "swe-2", effort: "low" })).toMatchObject({ model: "swe-2", effort: "low" });
   });
 
-  it("is sent with an empty model as none", () => {
-    expect(specOf({ name: " w2 ", harness: "pi", model: "  ", args: "--x\n", ownHands: true, role: "reviewer", tier: "light" }, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: null, effort: null, read: null, args: ["--x"], ownHands: false, tier: "light" });
-    expect(specOf({ name: "chief", harness: "claude", model: " opus ", args: "", ownHands: false, role: "worker", tier: "complex" }, "chief")).toEqual({ name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, read: null, args: [], ownHands: false, tier: null });
+  it("is sent with its model, its effort, and the read the model was picked from", () => {
+    const draft = { name: " w2 ", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], ownHands: true, role: "reviewer" as const, tier: "light" as const };
+    expect(specOf(draft, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", read: "abc.1", args: [], ownHands: false, tier: "light" });
+    // No model picked: the harness's own, and so no effort.
+    expect(specOf({ ...draft, model: "" }, "chief")).toMatchObject({ role: "chief", model: null, effort: null, tier: null });
+    // The harness's own effort.
+    expect(specOf({ ...draft, effort: "" }, "taking")).toMatchObject({ effort: null });
     // Own hands is a Chief's or a lead's: a worker's is never sent as on. A tier is never a lead's.
-    expect(specOf({ name: "lead1", harness: "pi", model: "", args: "", ownHands: true, role: "worker", tier: "" }, "lead")).toMatchObject({ ownHands: true, tier: null });
+    expect(specOf({ ...draft, tier: "" }, "lead")).toMatchObject({ ownHands: true, tier: null });
   });
 });
 

@@ -7,7 +7,8 @@ import type { MemberView } from "../bindings/MemberView";
 import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Dialog } from "./parts";
-import { argsFromLines, DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, roleWords, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
+import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, readWords, useModels } from "./models";
+import { DESCRIPTION_MOST, draftOf, LEADS_MOST, NAME_MOST, nameFromFolder, type MemberDraft, roleWords, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
 import type { Tier } from "../bindings/Tier";
 import { harnessName } from "./words";
 
@@ -166,16 +167,41 @@ export function DescribeDialog({ bridge, project, onSaid, onClose }: { bridge: B
   );
 }
 
-/** What a member runs on: its harness, its model, and the person's own arguments. */
-export function MemberFields({ draft, harnesses, onChange, about }: { draft: MemberDraft; harnesses: HarnessView[] | null; onChange: (draft: MemberDraft) => void; about: string }) {
+/** Each harness's models as the dialog read them, and a Refresh of one. */
+type Models = ReturnType<typeof useModels>;
+
+/**
+ * What a member runs on: its harness, then a model from the list that harness itself gives
+ * (read as the dialog opens; Refresh reads it again), then an effort the model lists. No
+ * arguments are typed: trust and "don't ask" are each harness's adapter's. Arguments a member
+ * was given before are shown as they are, and can be cleared.
+ */
+export function MemberFields({ draft, harnesses, models, onChange, about }: { draft: MemberDraft; harnesses: HarnessView[] | null; models: Models; onChange: (draft: MemberDraft) => void; about: string }) {
   const known = harnesses ?? [];
   // A member on a harness this host does not list is still shown as it is.
   const listed = known.some((one) => one.id === draft.harness) || draft.harness === "" ? known : [...known, { id: draft.harness, installed: false }];
+  const read = draft.harness === "" ? undefined : models.reads[draft.harness];
+  const reading = draft.harness !== "" && (!read || read.state === "reading");
+  const listing = read?.state === "read" ? read.listing : null;
+  const token = read?.state === "read" ? read.read : null;
+  const fallback = listing ? defaultModel(listing) : null;
+  const fallbackModel = fallback ? modelOf(fallback) : null;
+  // A member with no model picked is given the harness's own default once its list is read.
+  useEffect(() => {
+    if (draft.harness !== "" && draft.model === "" && fallback && fallbackModel) {
+      onChange({ ...draft, model: fallbackModel, effort: fallback.defaultEffort ?? "", read: token });
+    }
+    // Only a new list or a model taken away gives a default.
+  }, [draft.harness, draft.model, fallbackModel, token]); // eslint-disable-line react-hooks/exhaustive-deps
+  const chosen = listing?.models.find((one) => modelOf(one) === draft.model) ?? null;
+  // Its own model, not in the list now (or the list could not be read): kept as it is.
+  const unlisted = draft.model !== "" && !chosen;
+  const said = draft.harness === "" ? null : readWords(draft.harness, read);
   return (
     <>
       <label>
         Harness
-        <select aria-label={`Harness for ${about}`} value={draft.harness} onChange={(event) => onChange({ ...draft, harness: event.target.value })} required>
+        <select aria-label={`Harness for ${about}`} value={draft.harness} onChange={(event) => onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null })} required>
           {draft.harness === "" ? <option value="">choose one</option> : null}
           {listed.map((one) => (
             <option key={one.id} value={one.id}>
@@ -187,17 +213,61 @@ export function MemberFields({ draft, harnesses, onChange, about }: { draft: Mem
       </label>
       <label>
         Model
-        <input aria-label={`Model for ${about}`} value={draft.model} onChange={(event) => onChange({ ...draft, model: event.target.value })} placeholder="the harness's own, when left empty" autoComplete="off" spellCheck={false} />
+        <span className="model-pick">
+          <select
+            aria-label={`Model for ${about}`}
+            value={draft.model}
+            disabled={draft.harness === "" || (reading && !unlisted)}
+            onChange={(event) => {
+              const picked = listing?.models.find((one) => modelOf(one) === event.target.value);
+              onChange({ ...draft, model: event.target.value, effort: picked?.defaultEffort ?? "", read: token });
+            }}
+            required
+          >
+            {draft.model === "" ? <option value="">{draft.harness === "" ? "choose a harness first" : reading ? "reading…" : "choose one"}</option> : null}
+            {unlisted ? <option value={draft.model}>{draft.model} (its own; not in the list now)</option> : null}
+            {(listing?.models ?? []).map((one) => (
+              <option key={modelOf(one)} value={modelOf(one)} disabled={one.disabled === true}>
+                {optionText(one, one === fallback)}
+              </option>
+            ))}
+          </select>
+          <button type="button" className="quiet-button" aria-label={`Refresh the models for ${about}`} disabled={draft.harness === "" || reading} onClick={() => models.refresh(draft.harness)}>
+            Refresh
+          </button>
+        </span>
       </label>
-      <label className="member-args">
-        Your own arguments for the harness, one on each line
-        <textarea aria-label={`Arguments for ${about}`} value={draft.args} onChange={(event) => onChange({ ...draft, args: event.target.value })} rows={3} spellCheck={false} placeholder={"--permission-mode\nacceptEdits"} />
+      {said ? (
+        <p className="dialog-note model-read" role="status">
+          {said}
+        </p>
+      ) : null}
+      {chosen?.contributor ? <p className="dialog-note">{CONTRIBUTOR_WARNING}</p> : null}
+      <label>
+        Effort
+        <select aria-label={`Effort for ${about}`} value={draft.effort} disabled={!chosen || chosen.efforts.length === 0} onChange={(event) => onChange({ ...draft, effort: event.target.value })}>
+          <option value="">{!chosen ? (unlisted && draft.effort ? draft.effort : "pick a model first") : chosen.efforts.length === 0 ? "no effort to pick" : "the harness's own"}</option>
+          {(chosen?.efforts ?? []).map((effort) => (
+            <option key={effort} value={effort}>
+              {effort}
+              {effort === chosen?.defaultEffort ? " · its default" : ""}
+            </option>
+          ))}
+        </select>
       </label>
+      {draft.args.length > 0 ? (
+        <p className="member-args">
+          Its own arguments, given before: <code>{draft.args.join(" ")}</code>{" "}
+          <button type="button" className="quiet-button" aria-label={`Clear the arguments of ${about}`} onClick={() => onChange({ ...draft, args: [] })}>
+            Clear
+          </button>
+        </p>
+      ) : null}
     </>
   );
 }
 
-const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", args: "", ownHands: false, role: "worker", tier: "" });
+const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" });
 
 /**
  * A member that takes tasks: its role (what it does) and its work tier (which tasks it takes).
@@ -271,6 +341,7 @@ export function NewProjectDialog({
   onClose: () => void;
 }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
+  const models = useModels(bridge, harnesses);
   const [dir, setDir] = useState("");
   const [name, setName] = useState("");
   const [hasChief, setHasChief] = useState(true);
@@ -349,7 +420,7 @@ export function NewProjectDialog({
           <p className="dialog-help">The Chief runs the whole project: you talk to it, it gives work to workers and to leads, and it checks what the leads finish. Its terminal is started with the project.</p>
           {hasChief ? (
             <>
-              <MemberFields draft={chief} harnesses={harnesses} onChange={setChief} about="the Chief" />
+              <MemberFields draft={chief} harnesses={harnesses} models={models} onChange={setChief} about="the Chief" />
               <OwnHands draft={chief} onChange={setChief} about="the Chief" />
             </>
           ) : null}
@@ -366,7 +437,7 @@ export function NewProjectDialog({
                 Name
                 <input aria-label={`Name of lead ${at + 1}`} value={lead.name} onChange={(event) => setLeads((was) => was.map((one, i) => (i === at ? { ...one, name: event.target.value } : one)))} required autoComplete="off" spellCheck={false} />
               </label>
-              <MemberFields draft={lead} harnesses={harnesses} onChange={(now) => setLeads((was) => was.map((one, i) => (i === at ? now : one)))} about={`lead ${at + 1}`} />
+              <MemberFields draft={lead} harnesses={harnesses} models={models} onChange={(now) => setLeads((was) => was.map((one, i) => (i === at ? now : one)))} about={`lead ${at + 1}`} />
               <OwnHands draft={lead} onChange={(now) => setLeads((was) => was.map((one, i) => (i === at ? now : one)))} about={`lead ${at + 1}`} />
               <button type="button" className="quiet-button" onClick={() => setLeads((was) => was.filter((_, i) => i !== at))}>
                 Take out
@@ -397,7 +468,7 @@ export function NewProjectDialog({
                 <input aria-label={`Name of worker ${at + 1}`} value={worker.name} onChange={(event) => setWorkers((was) => was.map((one, i) => (i === at ? { ...one, name: event.target.value } : one)))} required autoComplete="off" spellCheck={false} />
               </label>
               <RoleAndTier draft={worker} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
-              <MemberFields draft={worker} harnesses={harnesses} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
+              <MemberFields draft={worker} harnesses={harnesses} models={models} onChange={(now) => setWorkers((was) => was.map((one, i) => (i === at ? now : one)))} about={`worker ${at + 1}`} />
               <button type="button" className="quiet-button" onClick={() => setWorkers((was) => was.filter((_, i) => i !== at))}>
                 Take out
               </button>
@@ -440,6 +511,7 @@ export function NewProjectDialog({
 /** A project's settings: its staff. Its name and description are in its menu. */
 export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { bridge: Bridge; board: BoardView; onChanged: () => void; onClose: () => void }) {
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
+  const models = useModels(bridge, harnesses);
   const project = board.project;
   // The Chief, the leads, then by role and tier, the most critical first, as ConsensFlow 3 lists them.
   const order = (member: MemberView) =>
@@ -518,7 +590,6 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 <tr>
                   <th scope="col">Team member</th>
                   <th scope="col">Runs on</th>
-                  <th scope="col">Arguments</th>
                   <th scope="col">
                     <span className="visually-hidden">Change</span>
                   </th>
@@ -547,7 +618,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 </label>
               ) : null}
               {takesTasks(open.role) ? <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} tierOnly={open.member !== null} /> : null}
-              <MemberFields draft={open.draft} harnesses={harnesses} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />
+              <MemberFields draft={open.draft} harnesses={harnesses} models={models} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />
               {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
               <button type="submit" className="primary-button" disabled={busy}>
                 {open.member === null ? "Add" : "Save"}
@@ -627,7 +698,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
 }
 
 function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void }) {
-  const args = argsFromLines(member.args.join("\n"));
+  const model = member.modelName ?? member.model;
   return (
     <tr>
       <td>
@@ -639,9 +710,10 @@ function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void
       </td>
       <td className="member-meta">
         {harnessName(member.harness)}
-        {member.model ? ` · ${member.model}` : ""}
+        {model ? ` · ${model}` : " · its own model"}
+        {member.effort ? ` · ${member.effort}` : ""}
+        {member.args.length > 0 ? ` · its own arguments: ${member.args.join(" ")}` : ""}
       </td>
-      <td className="member-meta member-args">{args.length === 0 ? "none" : args.join(" ")}</td>
       <td>
         <button type="button" className="quiet-button" onClick={onEdit} aria-label={`Change ${member.name}`}>
           Change
