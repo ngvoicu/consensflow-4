@@ -39,19 +39,20 @@
 # Code, which has no way to trust a folder for one launch: for it the scratch project is a
 # git worktree of this repository, which you have trusted, on a branch of its own, removed at
 # the end. Everything happens in a scratch folder this script makes and names at the end.
-# None of your harness settings are read or changed. In the scratch folder only, the four
-# are started so that they do not ask before each step.
+# None of your harness settings are read or changed. Each harness's adapter trusts the scratch
+# folder for the launch and starts it without asking before it acts, as for every team member;
+# only Pi's and Codex's effort is given here.
 set -eu
 
 HARNESS="${1:-}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 case "$HARNESS" in
     pi)     MODEL="${MODEL:-openai/gpt-5.6-luna}"; set -- --thinking low ;;
-    codex)  MODEL="${MODEL:-gpt-5.6-luna}"; set -- -a never -s workspace-write -c 'model_reasoning_effort="low"' ;;
-    claude) MODEL="${MODEL:-haiku}"; set -- --permission-mode acceptEdits ;;
-    devin)  MODEL="${MODEL:-swe-2-1-low}"; set -- --permission-mode dangerous ;;
-    muse)   MODEL="${MODEL:-}"; set -- --approval-mode never ;;
-    agy)    MODEL="${MODEL:-gemini-4-hydrogen-low}"; set -- --dangerously-skip-permissions ;;
+    codex)  MODEL="${MODEL:-gpt-5.6-luna}"; set -- -c 'model_reasoning_effort="low"' ;;
+    claude) MODEL="${MODEL:-haiku}"; set -- ;;
+    devin)  MODEL="${MODEL:-swe-2-1-low}"; set -- ;;
+    muse)   MODEL="${MODEL:-}"; set -- ;;
+    agy)    MODEL="${MODEL:-gemini-4-hydrogen-low}"; set -- ;;
     *)      echo "usage: [WINDOW=0] $0 pi|codex|claude|devin|muse|agy" >&2; exit 2 ;;
 esac
 
@@ -103,12 +104,6 @@ trap finish EXIT
 while [ ! -S "$CF4_SOCKET" ]; do sleep 0.2; done
 
 "$CF4" project add >/dev/null
-case "$HARNESS" in
-    codex) set -- "$@" -c "projects={\"$PROJECT\"={trust_level=\"trusted\"}}" ;;
-    devin) set -- "$@" --respect-workspace-trust false ;;
-    muse)  set -- "$@" --trust-workspace ;;
-    agy)   set -- "$@" --settings "{\"trustedWorkspaces\":[\"$PROJECT\"]}" ;;
-esac
 # A team member, with the harness's own arguments: this script's own "$@".
 add_member() { name="$1"; role="$2"; shift 2; "$CF4" team add "$name" --role "$role" --harness "$HARNESS" ${MODEL:+--model "$MODEL"} -- "$@" >/dev/null; }
 add_member chief chief "$@"

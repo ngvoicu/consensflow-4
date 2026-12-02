@@ -4,9 +4,10 @@
 # question answered in the inbox; each handoff between team members approved in Review; a wrong
 # file sent back from the feature's card; the app quit and the host stopped with an approval still
 # waiting, and opened again; the correction checked; then closed, quit, stopped and opened once
-# more with the history the same byte for byte, and the Lead asked what it remembers. A harness's
-# own permission prompt on the way is seen apart from the board's approvals and answered in its
-# terminal, once ("Yes"); a question to trust a folder is never answered: it would be saved.
+# more with the history the same byte for byte, and the Lead asked what it remembers. Every team
+# member acts without asking first, as its harness's adapter starts it: a harness's question in a
+# terminal fails the run, but for Claude Code's own dialogs, closed with Esc, choosing nothing. A
+# question to trust a folder is never answered: it would be saved.
 #
 # The window is a build with the test door (apps/desktop/src/test_door.rs), which no build the
 # person runs has; each press is refused where a person could not make it
@@ -21,9 +22,10 @@
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
 #
-# Codex is told to trust the project's folder for this launch only (-c projects=...). Claude Code
-# has no such flag: its project is a worktree of this repository, whose trust it takes, and the
-# worktree is removed at the end.
+# Each harness's adapter trusts the project's folder for the launch itself. Claude Code has no
+# such flag: its project is a worktree of this repository, whose trust it takes, and the worktree
+# is removed at the end. The harnesses' settings files: names and times only, before and after the
+# run (settings-before.txt, settings-after.txt), and whether they changed, in the verdict.
 #
 # What it saw is kept in the run's folder (its path is printed first): verdict.txt, steps.log,
 # messages and boards at each reopen, the Lead's last screen. It ends 0 only when every step passed.
@@ -46,6 +48,13 @@ echo "run: $RUN"
 # PROJECT is the project's folder as the window and the host see it. scripts/app-run-windows.sh
 # defines each of these again for a Windows machine.
 
+# The harnesses' own settings files: names and change times only, nothing read.
+settings_times() {
+  for f in .claude/settings.json .claude.json .codex/config.toml .pi/agent/settings.json .config/muse/settings.json \
+    .config/devin/config.json .gemini/antigravity-cli/settings.json; do
+    if [ -f "$HOME/$f" ]; then printf '~/%s  %s\n' "$f" "$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$HOME/$f")"; else printf '~/%s  (none)\n' "$f"; fi
+  done
+}
 # Makes the project's folder, with a README, and sets PROJECT.
 make_project() {
   PROJECT=$RUN/project
@@ -55,9 +64,11 @@ make_project() {
     mkdir -p "$PROJECT"
   fi
   echo demo > "$PROJECT/README.md"
+  settings_times > "$OUT/settings-before.txt"
 }
 remove_project() {
   if [ "$HARNESS" = claude ]; then git -C "$ROOT" worktree remove --force "$PROJECT" 2> /dev/null || true; fi
+  [ -f "$OUT/settings-after.txt" ] || settings_times > "$OUT/settings-after.txt" 2> /dev/null || true
 }
 build_all() {
   (cd "$ROOT" && cargo build -q)
@@ -130,9 +141,17 @@ finish() {
   FINISHED=1
   stop_all
   remove_project
+  settings_said
   if [ "$code" = 0 ]; then echo "VERDICT: passed" | tee -a "$OUT/verdict.txt"; else echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"; fi
   echo "kept: $OUT"
   exit "$code"
+}
+# Whether the harnesses' settings files kept their times, said in the verdict.
+settings_said() {
+  if [ -f "$OUT/settings-before.txt" ] && [ -f "$OUT/settings-after.txt" ]; then
+    changed=$(diff "$OUT/settings-before.txt" "$OUT/settings-after.txt" | sed -n 's/^> //p' | tr '\n' ';')
+    printf 'NOTE  harness settings files: %s\n' "${changed:-each kept its time}" | tee -a "$OUT/verdict.txt"
+  fi
 }
 pass() { printf 'PASS  %s\n' "$*" | tee -a "$OUT/verdict.txt"; }
 fail() { printf 'FAIL  %s\n' "$*" | tee -a "$OUT/verdict.txt"; finish 1; }
@@ -143,6 +162,7 @@ on_exit() {
   if [ -z "$FINISHED" ]; then
     stop_all
     remove_project
+    settings_said
     echo "FAIL  the run stopped at a step that did not finish (exit $code); see $OUT/steps.log and $RUN/app.log" | tee -a "$OUT/verdict.txt"
     echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"
   fi
@@ -150,14 +170,12 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
-# A harness's own permission prompt, seen apart from the board's approvals: each member that waits
-# for the person in its terminal has its strip in For you (with the approvals' strip beside it
-# when one waits), and is answered there as a person would: its terminal shown, a worker's opened
-# for typing (it is read only until then), "1" ("Yes", this once), and closed for typing again.
-# Only a permission question is answered: a question to trust a folder fails the run (answered,
-# it would be saved); Claude Code's other dialog ("dialog open": news of a setting it changed) is
-# closed with Esc, choosing nothing; anything else this run does not know fails it. The same
-# question back three times, answered, fails the run.
+# A team member that waits for the person in its terminal: none should, as every one is started
+# without asking. Its strip in For you is checked, and it fails the run, but for Claude Code's
+# own dialog ("dialog open": news of a setting it changed), closed with Esc, choosing nothing: its
+# terminal shown, a worker's opened for typing (it is read only until then) and closed again. A
+# question to trust a folder fails the run (answered, it would be saved). The same dialog back
+# three times fails the run.
 PROMPTS=0
 LAST_PROMPT=
 SAME_PROMPT=0
@@ -183,17 +201,10 @@ answer_prompts() {
     door "window.__t.btnWhere('Show terminal', '.foryou .strip[data-kind=terminal]', '@$name'); return 1" > /dev/null || fail "no Show terminal for $name"
     sleep 1
     opened=$(door "const card = document.querySelector('article[data-member=\"$name\"]'); const sw = card && [...card.querySelectorAll('button[role=switch]')].find((b) => b.textContent.trim() === 'Read only'); if (sw) { window.__t.btnWhere('Read only', 'article[data-member=\"$name\"]', '@$name'); return 'opened'; } return 'open'")
-    # How each harness's own permission question is answered "yes, this once", by the kind of
-    # wait it reports: Claude Code's "1. Yes"; Devin's "Allow", its scope already "Once", confirmed;
-    # agy's "1. Yes, run command".
     case "$HARNESS:$kind:$msg" in
-      claude:*:approve*) key=1; what="1 (Yes, this once)" ;;
-      devin:permission:*) key=$(printf '\r'); what="Enter (Allow, Once: its own choice as shown)" ;;
-      # agy's "1. Yes, run command" (its 3 would persist to its settings).
-      agy:permission:*) key=1; what="1 (Yes, run command: this once)" ;;
       # Claude Code's own news of a setting it changed: closed, nothing chosen.
       "claude:"*":dialog open") key=$(printf '\033'); what="Esc (closed, nothing chosen)" ;;
-      *) fail "$name waits in its terminal for something this run does not answer ($kind): $msg" ;;
+      *) fail "$name waits in its terminal ($kind): $msg; started without asking, no team member should (prompt-$PROMPTS-$name.txt)" ;;
     esac
     door "return window.__t.type('$name', $(printf '%s' "$key" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'))" > /dev/null || fail "$name's terminal could not be typed in"
     log "answered it in $name's terminal: $what"
@@ -289,19 +300,9 @@ until_finished() {
 
 if [ "${BUILD:-1}" != 0 ]; then build_all; fi
 make_project
-# The harness's own arguments for both members, one on each line, as the form takes them.
-# Claude Code asks before it writes a file only in its default mode: given here for this launch
-# (it saves nothing), whatever mode the person's own settings start it in.
-case "$HARNESS" in
-  codex) ARGS=$(printf '%s\n%s' "-c" "projects={\"$PROJECT\"={trust_level=\"trusted\"}}") ;;
-  claude) ARGS=$(printf '%s\n%s' "--permission-mode" "default") ;;
-  # Each told to trust the project's folder for this launch only, as scripts/demo-lead.sh does.
-  devin) ARGS=$(printf '%s\n%s' "--respect-workspace-trust" "false") ;;
-  muse) ARGS="--trust-workspace" ;;
-  # agy trusts a folder by its real path (/tmp is /private/tmp on a Mac), as the board names it.
-  agy) ARGS=$(printf '%s\n%s' "--settings" "{\"trustedWorkspaces\":[\"$(cd "$PROJECT" && pwd -P)\"]}") ;;
-  *) ARGS=${HARNESS_ARGS:-} ;;
-esac
+# The harness's own arguments for both members, one on each line, as the form takes them: none,
+# but HARNESS_ARGS (the Windows layer's effort for Pi). Trust and "don't ask" are each adapter's.
+ARGS=${HARNESS_ARGS:-}
 ARGS_JS=$(printf '%s' "$ARGS" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
 
 # 1. The team, from the New project form.
@@ -447,7 +448,9 @@ grep -q -w 'hi' "$OUT/lead1-answer.txt" && grep -q -i 'hi!\|exclamation' "$OUT/l
 pass "12 lead1 remembers the word and the defect after the reopen: $(cut -c1-120 "$OUT/lead1-answer.txt")"
 
 if [ "$PROMPTS" -gt 0 ]; then
-  pass "13 $PROMPTS harness prompt(s), each with its own strip in For you beside the board's approvals, answered in the terminal (steps.log)"
+  pass "13 no team member waited on its harness's question; $PROMPTS dialog(s) of Claude Code's own closed with Esc, nothing chosen (steps.log)"
+else
+  pass "13 no team member waited on its harness's question: each was started without asking"
 fi
 cf messages --all > "$OUT/messages.txt"
 finish 0
