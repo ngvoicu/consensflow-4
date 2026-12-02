@@ -73,7 +73,7 @@ log "terminals after the restart: $(terminals)"
 pass "T4 restarted mid-work ($HOST_ENDED): both terminals back ($(terminals)); both tasks still wait; the messages the same byte for byte"
 
 # T5. Each question answered in the inbox.
-door "window.__t.btn('Read it'); return 1" > /dev/null || fail "no Read it"
+door "const t = window.__t; try { t.btn('Read them'); } catch (e) { t.btn('Read it'); } return 1" > /dev/null || fail "no Read them, nor Read it"
 sleep 1.5
 door "window.__t.set('input[aria-label=\"Your answer to $Q1\"]', 'green'); window.__t.btn('Answer', 'dialog'); return 1" > /dev/null || fail "$Q1 could not be answered"
 sleep 1
