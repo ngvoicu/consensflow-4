@@ -178,7 +178,7 @@ pub struct Switching<'a> {
     /// the host's ending ended it, and the message it had read in it.
     pub cut: bool,
     pub cut_began_ms: Option<u64>,
-    pub cut_by_the_host: bool,
+    pub cut_by: text::CutBy,
     pub read_in_cut_turn: Option<i64>,
 }
 
@@ -610,12 +610,7 @@ impl Board {
             // Switch made before then (the project paused) tells it again, in the hand-over that
             // replaces this one.
             if switching.cut {
-                self.ledger.turn_cut(
-                    member.id,
-                    switching.cut_began_ms.unwrap_or(now),
-                    switching.read_in_cut_turn,
-                    !switching.cut_by_the_host,
-                )?;
+                self.ledger.turn_cut(member.id, switching.cut_began_ms.unwrap_or(now), switching.read_in_cut_turn, switching.cut_by.code())?;
             } else {
                 self.ledger.turn_ended(member.id)?;
             }
@@ -644,7 +639,7 @@ impl Board {
                 to: switching.to_words,
                 cut: switching.cut.then(|| text::CutTurn {
                     began: began.as_deref(),
-                    by_the_host: switching.cut_by_the_host,
+                    by: switching.cut_by,
                     brief: brief.as_ref().map(|(label, from, first)| (label.as_str(), from.as_str(), first.as_str())),
                 }),
                 last_words: self.last_words_to(&member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),

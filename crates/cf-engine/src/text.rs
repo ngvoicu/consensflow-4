@@ -634,12 +634,42 @@ pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead:
     }
 }
 
+/// What ended a terminal in the middle of its turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutBy {
+    /// ConsensFlow's host ended (stopped, or killed).
+    Host,
+    /// The Switch itself, done now.
+    Switch,
+    /// The person: Stop, or Close of the project.
+    Person,
+}
+
+impl CutBy {
+    /// As the store keeps it.
+    pub fn code(self) -> i64 {
+        match self {
+            Self::Host => 0,
+            Self::Switch => 1,
+            Self::Person => 2,
+        }
+    }
+
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            1 => Self::Switch,
+            2 => Self::Person,
+            _ => Self::Host,
+        }
+    }
+}
+
 /// A turn that was under way when the conversation was ended.
 pub struct CutTurn<'a> {
     /// When it began ("2026-12-02 11:15 UTC"), where that is known.
     pub began: Option<&'a str>,
-    /// It was ended because ConsensFlow's host ended, not by the Switch.
-    pub by_the_host: bool,
+    /// What ended its terminal in the middle of it.
+    pub by: CutBy,
     /// The brief it was working on, read in that turn: its label, whose it is, its first line.
     /// It is brought again after the hand-over.
     pub brief: Option<(&'a str, &'a str, &'a str)>,
@@ -681,13 +711,19 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     );
     if let Some(cut) = &h.cut {
         let which = cut.began.map(|began| format!(" (the turn that began {began})")).unwrap_or_default();
-        if cut.by_the_host {
-            out.push_str(&format!(
+        match cut.by {
+            CutBy::Host => out.push_str(&format!(
                 "\n{} was in the middle of a turn{which} when ConsensFlow's host ended, and that turn was cut off: check what it left half done.",
                 capitalised(earlier)
-            ));
-        } else {
-            out.push_str(&format!("\n{} was cut off in the middle of a turn{which}: check what it left half done.", capitalised(earlier)));
+            )),
+            CutBy::Person => out.push_str(&format!(
+                "\n{} was in the middle of a turn{which} when the person stopped or closed it, and that turn was cut off: check what it left half done.",
+                capitalised(earlier)
+            )),
+            CutBy::Switch => out.push_str(&format!(
+                "\n{} was cut off in the middle of a turn{which}: check what it left half done.",
+                capitalised(earlier)
+            )),
         }
         match cut.brief {
             Some((label, from, first)) => out.push_str(&format!(

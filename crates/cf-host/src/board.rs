@@ -543,6 +543,12 @@ impl BoardRuntime {
             return None;
         }
         let harness = self.harnesses.get(member.harness.as_str())?;
+        // Only a model picked from the harness's own list, which its record spells the same: one
+        // that reached the launch from the member's old arguments (an alias the list does not
+        // hold) may be spelled otherwise there, and is no change of the person's.
+        if member.model_name.is_none() || harness.own_pick(&member.args).model.is_some() {
+            return None;
+        }
         let folders = crate::history::Folders::of(&self.cfg.env)?;
         let project = ledger.project(member.project_id).ok().flatten()?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
@@ -1641,11 +1647,24 @@ impl BoardRuntime {
     /// for whatever any earlier pane of the member left running. Says whether all of it is
     /// seen to be gone.
     fn end_pane(&self, member_id: i64) -> bool {
-        let live = self
-            .slots()
-            .get_mut(&member_id)
-            .and_then(|slot| slot.live.take())
-            .map(|live| live.pane_id);
+        let live = self.slots().get_mut(&member_id).and_then(|slot| slot.live.take());
+        // A terminal ended in the middle of its turn: that turn is kept as cut, with the brief
+        // it read in it, until a start of the member uses it up (a Switch before then tells of
+        // it). By the person, unless the Switch ending it says otherwise.
+        match live.as_ref().filter(|live| live.telling.in_turn()) {
+            Some(live) => {
+                let _ = self.board.ledger().turn_cut(
+                    member_id,
+                    live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
+                    live.read_this_turn.as_ref().and_then(|brought| brought.message),
+                    text::CutBy::Person.code(),
+                );
+            }
+            None => {
+                let _ = self.board.ledger().turn_ended(member_id);
+            }
+        }
+        let live = live.map(|live| live.pane_id);
         // The terminal the host is about to end, when its own program still runs: one
         // that ended by itself already is not the host's doing, whatever is ended below.
         let ends_now: Option<u64> = live.as_ref().and_then(|pane_id| {
@@ -1694,7 +1713,6 @@ impl BoardRuntime {
             gone = false;
         }
         self.ended_by_the_host(member_id, ends_now);
-        let _ = self.board.ledger().turn_ended(member_id);
         gone
     }
 
@@ -1834,13 +1852,13 @@ impl BoardRuntime {
             )
         });
         let had_terminal = live_cut.is_some();
-        let (cut, cut_began_ms, read_in_cut_turn, cut_by_the_host) = match live_cut {
-            Some((cut, began, read)) => (cut, began, read, false),
-            // No terminal: one the host's ending ended in the middle of its turn, as the store
-            // kept that turn.
+        let (cut, cut_began_ms, read_in_cut_turn, cut_by) = match live_cut {
+            Some((cut, began, read)) => (cut, began, read, text::CutBy::Switch),
+            // No terminal: one ended in the middle of its turn (by the host's ending, the person,
+            // or an earlier Switch), as the store kept that turn.
             None => match ledger.turn_under_way(member_id)? {
-                Some((began, read, by_switch)) => (true, Some(began), read, !by_switch),
-                None => (false, None, None, false),
+                Some((began, read, by)) => (true, Some(began), read, text::CutBy::from_code(by)),
+                None => (false, None, None, text::CutBy::Host),
             },
         };
         if had_terminal {
@@ -1870,7 +1888,7 @@ impl BoardRuntime {
                 from_effort: was.effort.as_deref(),
                 cut,
                 cut_began_ms,
-                cut_by_the_host,
+                cut_by,
                 read_in_cut_turn,
             },
         )?;

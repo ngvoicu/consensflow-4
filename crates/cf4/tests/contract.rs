@@ -1983,6 +1983,34 @@ fn switched_after_the_host_ended_in_its_turn(times: usize) {
 }
 
 #[test]
+fn a_lead_closed_in_its_turn_then_switched_while_paused_is_told_of_the_cut_turn_and_its_brief() {
+    let scene = Scene::new(Door::TypedLine);
+    a_lead_with_steps(
+        &scene,
+        &[
+            &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
+            &format!("cf4 inbox > {}", scene.o("handover.txt")),
+            &format!("cf4 inbox > {}", scene.o("again.txt")),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["project", "close"]);
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.cf4(&["project", "resume"]);
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    let handover = scene.out("handover.txt");
+    for words in [
+        "was in the middle of a turn (the turn that began 20",
+        "when the person stopped or closed it, and that turn was cut off",
+        "The brief it was working on still needs your attention: m-1 from the person, \"Think about it.\".",
+    ] {
+        assert!(handover.contains(words), "{words:?} in {handover}");
+    }
+    wait(30, "the brief to be brought again", || scene.out("again.txt").contains("Think about it."));
+}
+
+#[test]
 fn a_lead_switched_after_the_host_ended_in_its_turn_is_told_of_the_cut_turn_and_its_brief() {
     switched_after_the_host_ended_in_its_turn(1);
 }
@@ -2190,6 +2218,10 @@ fn a_lead_reopened_after_its_own_model(picked: &str, before_the_reopen: impl FnO
 }
 
 fn a_lead_on_reopened_after_its_own_model(effort: &[&str], picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
+    a_lead_added_and_reopened(&["--model", "m-1"], effort, &[], picked, before_the_reopen)
+}
+
+fn a_lead_added_and_reopened(model: &[&str], effort: &[&str], own_args: &[&str], picked: &str, before_the_reopen: impl FnOnce(&Scene, &str)) -> (MemberViewOf, String) {
     let scene = Scene::new(Door::TypedLine);
     let file = scene.root.join("lead1.steps");
     std::fs::write(
@@ -2198,9 +2230,11 @@ fn a_lead_on_reopened_after_its_own_model(effort: &[&str], picked: &str, before_
     )
     .unwrap();
     let steps = file.to_string_lossy().into_owned();
-    let mut add = vec!["team", "add", "lead1", "--role", "lead", "--harness", "scripted", "--model", "m-1"];
+    let mut add = vec!["team", "add", "lead1", "--role", "lead", "--harness", "scripted"];
+    add.extend(model);
     add.extend(effort);
     add.extend(["--", &steps]);
+    add.extend(own_args);
     scene.cf4(&add);
 
     scene.cf4(&["say", "lead1", "Hello."]);
@@ -2258,6 +2292,14 @@ fn a_lead_on_its_harnesss_own_effort_stays_on_it_at_the_reopen_though_the_record
 fn an_effort_the_person_picked_in_its_terminal_is_kept_at_the_reopen_where_the_launch_passed_one() {
     let (lead1, launched) = a_lead_reopened_after_its_own_model("m-1 high", |_, _| {});
     assert_eq!((lead1.model.as_deref(), lead1.effort.as_deref(), launched.as_str()), (Some("m-1"), Some("high"), "m-1 high"));
+}
+
+#[test]
+fn a_model_from_old_arguments_is_not_taken_for_the_persons_own_at_the_reopen() {
+    // An alias the list does not hold, which the harness's record spells otherwise.
+    let (lead1, launched) = a_lead_added_and_reopened(&[], &[], &["--model", "alias"], "m-1", |_, _| {});
+    assert_eq!((lead1.model.as_deref(), launched.as_str()), (Some("alias"), "alias "));
+    assert_eq!(lead1.note, None);
 }
 
 #[test]

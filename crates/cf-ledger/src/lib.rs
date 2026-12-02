@@ -156,13 +156,13 @@ CREATE TABLE earlier_conversations (
 );
 -- A member's turn under way, as its terminal last reported it: when it began, and the message
 -- it read in it. A host started again knows by it that its turn was cut off as the host ended.
--- Kept until a start of the member, or a Switch, uses it; a Switch that cut it (cut_by_switch)
--- keeps it for a later Switch made before the member starts.
+-- Kept until a start of the member uses it up. cut_by: what ended the terminal in the middle of
+-- that turn: 0 the host's own ending (or nothing yet), 1 a Switch, 2 the person (Stop, Close).
 CREATE TABLE turns_under_way (
-    member_id     INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
-    began_at_ms   INTEGER NOT NULL,
-    read_message  INTEGER,
-    cut_by_switch INTEGER NOT NULL DEFAULT 0
+    member_id    INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    began_at_ms  INTEGER NOT NULL,
+    read_message INTEGER,
+    cut_by       INTEGER NOT NULL DEFAULT 0
 );
 -- A Chief's or a lead's Switch, asked for after its turn and not yet done: kept here so that a
 -- host started again does it. model: what its launch passes; model_name: as its list names it.
@@ -1739,8 +1739,8 @@ impl Ledger {
     /// A member's turn began: kept until it ends, so that a host started again knows it was cut.
     pub fn turn_began(&self, member_id: i64, at_ms: u64) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by_switch) VALUES (?1, ?2, NULL, 0)
-             ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = NULL, cut_by_switch = 0",
+            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (?1, ?2, NULL, 0)
+             ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = NULL, cut_by = 0",
             params![member_id, ms(at_ms)],
         )?;
         Ok(())
@@ -1762,22 +1762,23 @@ impl Ledger {
     }
 
     /// The turn a member had under way, as its terminal last reported it: when it began, the
-    /// message it read in it, and whether a Switch cut it (else the host's ending did).
-    pub fn turn_under_way(&self, member_id: i64) -> Result<Option<(u64, Option<i64>, bool)>, LedgerError> {
+    /// message it read in it, and what ended its terminal in the middle of it (`cut_by`).
+    pub fn turn_under_way(&self, member_id: i64) -> Result<Option<(u64, Option<i64>, i64)>, LedgerError> {
         self.one(
-            "SELECT began_at_ms, read_message, cut_by_switch FROM turns_under_way WHERE member_id = ?1",
+            "SELECT began_at_ms, read_message, cut_by FROM turns_under_way WHERE member_id = ?1",
             [member_id],
             |row| Ok(Ok((from_ms(row.get(0)?), row.get(1)?, row.get(2)?))),
         )
     }
 
-    /// A turn a Switch cut off, kept for a later Switch made before the member starts.
-    pub fn turn_cut(&self, member_id: i64, began_at_ms: u64, read: Option<i64>, by_switch: bool) -> Result<(), LedgerError> {
+    /// A turn whose terminal was ended in the middle of it, and by what (`cut_by`: 0 the host,
+    /// 1 a Switch, 2 the person): kept until a start of the member uses it up.
+    pub fn turn_cut(&self, member_id: i64, began_at_ms: u64, read: Option<i64>, cut_by: i64) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by_switch) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = excluded.read_message,
-                 cut_by_switch = excluded.cut_by_switch",
-            params![member_id, ms(began_at_ms), read, by_switch],
+                 cut_by = excluded.cut_by",
+            params![member_id, ms(began_at_ms), read, cut_by],
         )?;
         Ok(())
     }
