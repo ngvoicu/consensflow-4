@@ -8,8 +8,14 @@ use std::path::PathBuf;
 /// Names the folder ConsensFlow 4 keeps its things in, when the person moved it.
 pub const HOME_VAR: &str = "CONSENSFLOW4_HOME";
 
-/// The folder ConsensFlow 4 keeps its things in, inside the person's home folder.
-pub const HOME_FOLDER: &str = ".consensflow4";
+/// The folder ConsensFlow 4 keeps its things in, inside the person's home folder:
+/// `.consensflow4`, or what `CF4_HOME_FOLDER` named as it was built (the Candidate build's
+/// `.consensflow4-candidate`, scripts/package-candidate.sh), so that a build of each keeps a board
+/// of its own.
+pub const HOME_FOLDER: &str = match option_env!("CF4_HOME_FOLDER") {
+    Some(folder) => folder,
+    None => ".consensflow4",
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
