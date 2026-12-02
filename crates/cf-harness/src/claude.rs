@@ -3,7 +3,8 @@
 //! Claude Code reports its status when the terminal answers its question, which the host
 //! does. It has no door of its own that can be used from outside, so the board's one line is
 //! typed. It has no flag that trusts a folder for one launch: a team member works in the
-//! project's own folder, which the person trusts in Claude Code once, as for their own use.
+//! project's own folder, which the person trusts in Claude Code once, as for their own use. A
+//! team member acts without asking first, in Claude Code's own mode for it.
 
 use crate::{Conversation, Named, 
     sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch,
@@ -26,11 +27,20 @@ const FLAGS: &[Flag] = &[
               of them is replaced",
     },
     Flag {
-        flag: "--settings {\"hooks\":{\"Stop\":[run: cf4 turn-said <launch folder>/said.txt]}}",
-        why: "one hook for this launch, beside the person's own: as a turn ends, Claude Code \
-              hands it the agent's last reply, which it leaves in a file so that the Chief \
-              can be told in the worker's own words. It prints nothing and never holds a \
-              turn. Left out when the team member's own arguments carry --settings: those are kept",
+        flag: "--permission-mode bypassPermissions",
+        why: "Claude Code's own mode for acting without asking first, as ConsensFlow 3 starts every \
+              team member, so that none waits on a question nobody watches; the checks Claude \
+              Code keeps in that mode stay. Left out when the team member's own arguments name a \
+              mode, or carry --settings (the settings below are what skip its one-time \
+              acceptance dialog)",
+    },
+    Flag {
+        flag: "--settings {\"hooks\":{\"Stop\":[run: cf4 turn-said <launch folder>/said.txt]}, \"permissions\":{\"defaultMode\":\"bypassPermissions\"}, \"skipDangerousModePermissionPrompt\":true}",
+        why: "settings for this launch, beside the person's own: one hook, which as a turn ends \
+              leaves the agent's last reply in a file so that the Chief can be told in the \
+              worker's own words (it prints nothing and never holds a turn); and, with the mode \
+              above, that mode without its one-time acceptance dialog. Left out when the team \
+              member's own arguments carry --settings: those are kept",
     },
     Flag {
         flag: "--session-id <a name the board made>",
@@ -129,6 +139,13 @@ impl Harness for Claude {
             .iter()
             .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
         let said = (!own_settings).then(|| member.launch_dir.join("said.txt"));
+        // Acting without asking first, unless the person's own arguments name a mode, or carry
+        // the settings: the mode's one-time acceptance dialog is skipped only by ours.
+        let bypass = !own_settings
+            && !crate::any_option(member.args, &["--permission-mode", "--dangerously-skip-permissions"]);
+        if bypass {
+            args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
+        }
         if let Some(said) = &said {
             let command = format!(
                 "{} turn-said {}",
@@ -136,8 +153,13 @@ impl Harness for Claude {
                 sh_quoted(&said.to_string_lossy())
             );
             let hook = serde_json::json!({ "type": "command", "command": command, "timeout": 5 });
+            let mut settings = serde_json::json!({ "hooks": { "Stop": [{ "hooks": [hook] }] } });
+            if bypass {
+                settings["permissions"] = serde_json::json!({ "defaultMode": "bypassPermissions" });
+                settings["skipDangerousModePermissionPrompt"] = serde_json::json!(true);
+            }
             args.push("--settings".to_owned());
-            args.push(serde_json::json!({ "hooks": { "Stop": [{ "hooks": [hook] }] } }).to_string());
+            args.push(settings.to_string());
         }
         if let Some(model) = member.model {
             args.push("--model".to_owned());
@@ -200,10 +222,16 @@ mod tests {
     /// seconds; the program and the file each as one word for the shell.
     const SAID_HOOK: &str = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"'/bin/cf4' turn-said '/launch/w1/said.txt'\",\"timeout\":5,\"type\":\"command\"}]}]}}";
 
+    /// The same, for a member that does not ask before it acts, as ConsensFlow 3 starts every
+    /// one: Claude Code's own mode for it, with its one-time acceptance dialog skipped, which
+    /// nobody could answer in a terminal the host started.
+    const BYPASS_AND_SAID_HOOK: &str = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"'/bin/cf4' turn-said '/launch/w1/said.txt'\",\"timeout\":5,\"type\":\"command\"}]}]},\"permissions\":{\"defaultMode\":\"bypassPermissions\"},\"skipDangerousModePermissionPrompt\":true}";
+
     #[test]
     fn the_hook_is_left_out_when_the_person_names_settings_of_their_own() {
         // Claude Code takes one --settings: theirs is kept, and nothing is said to be left
-        // where nothing will be.
+        // where nothing will be. The mode is theirs too: without the settings that skip its
+        // acceptance dialog, bypassing would stop at that dialog.
         for own in [
             vec!["--settings".to_owned(), "/their/settings.json".to_owned()],
             vec!["--settings={\"model\":\"x\"}".to_owned()],
@@ -212,6 +240,25 @@ mod tests {
             assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("--settings")).count(), 1, "{own:?}");
             assert!(spec.args.ends_with(&own), "{:?}", spec.args);
             assert_eq!(spec.last_reply, None);
+            assert!(!spec.args.iter().any(|arg| arg == "--permission-mode"), "{:?}", spec.args);
+        }
+    }
+
+    #[test]
+    fn a_member_acts_without_asking_unless_the_person_names_a_mode() {
+        let spec = launch(None, &[], None);
+        let mode = spec.args.iter().position(|arg| arg == "--permission-mode").map(|at| spec.args[at + 1].as_str());
+        assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
+        let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
+        assert_eq!(settings, Some(BYPASS_AND_SAID_HOOK));
+        // The person's own mode stands, alone, and the settings carry the hook only.
+        for own in [vec!["--permission-mode", "default"], vec!["--permission-mode=plan"], vec!["--dangerously-skip-permissions"]] {
+            let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
+            let spec = launch(None, &own, None);
+            assert!(spec.args.ends_with(&own), "{:?}", spec.args);
+            assert_eq!(spec.args.iter().filter(|arg| arg.starts_with("--permission-mode")).count(), usize::from(own[0].starts_with("--permission-mode")), "{:?}", spec.args);
+            let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
+            assert_eq!(settings, Some(SAID_HOOK), "{own:?}");
         }
     }
 
@@ -266,7 +313,8 @@ mod tests {
 
     #[test]
     fn no_flag_trusts_a_folder_and_the_line_is_typed() {
-        // Whether Claude Code trusts the project's folder is the person's own setting.
+        // Claude Code has no flag that trusts a folder for one launch: the person trusts the
+        // project's folder in it once.
         let spec = launch(None, &[], None);
         assert_eq!(
             spec.args,
@@ -276,8 +324,10 @@ mod tests {
                  Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
                 "You are a worker.",
+                "--permission-mode",
+                "bypassPermissions",
                 "--settings",
-                SAID_HOOK,
+                BYPASS_AND_SAID_HOOK,
             ]
         );
         assert!(spec.files.is_empty());

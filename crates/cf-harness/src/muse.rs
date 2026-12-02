@@ -18,10 +18,14 @@ const FLAGS: &[Flag] = &[
               reaches the board. The team member's pass is handed to it by name, not written out",
     },
     Flag {
-        flag: "--trust-workspace",
-        why: "Muse Code trusts the project's folder for this run, and its own record of trusted \
-              folders is left as it was. Left out when the team member's own arguments trust it \
-              already (--trust-workspace, or --yolo, which does)",
+        flag: "--yolo",
+        why: "Muse Code's own \"disable approval and sandbox, trust this workspace\", for this run, \
+              as ConsensFlow 3 starts every team member, so that none waits on a question nobody \
+              watches; nothing is saved (a throwaway home, 2026-12-02). When the team member's own \
+              arguments say how it asks (--yolo, --approval-mode, --disable-approval, \
+              --permission-profile), theirs stand, and --trust-workspace is added in its place \
+              unless theirs trust the folder already: the folder trusted for this run, and Muse \
+              Code's own record of trusted folders left as it was",
     },
     Flag {
         flag: "--model <model>",
@@ -154,7 +158,13 @@ impl Harness for Muse {
             args.push("-c".to_owned());
             args.push(format!("mcpServers.{}={server}", mcp.name));
         }
-        if !crate::any_option(member.args, &["--trust-workspace", "--yolo"]) {
+        let asks = crate::any_option(
+            member.args,
+            &["--yolo", "--approval-mode", "--disable-approval", "--permission-profile"],
+        );
+        if !asks {
+            args.push("--yolo".to_owned());
+        } else if !crate::any_option(member.args, &["--trust-workspace", "--yolo"]) {
             args.push("--trust-workspace".to_owned());
         }
         if let Some(model) = member.model {
@@ -280,11 +290,13 @@ mod tests {
     /// option of the person's stays, with its value.
     #[test]
     fn a_conversation_taken_up_keeps_the_persons_options_and_leaves_out_their_startup_prompt() {
-        // The folder trusted for the launch, unless the person's own options trust it already.
+        // Not asking, which trusts the folder too (--yolo), unless the person's own options say
+        // how it asks; then the folder trusted for the launch, unless they trust it already.
         let with = |rest: &[&str]| -> Vec<String> {
+            let asks = rest.iter().any(|arg| ["--yolo", "--approval-mode", "--disable-approval", "--permission-profile"].contains(arg));
             let trusted = rest.iter().any(|arg| ["--trust-workspace", "--yolo"].contains(arg));
-            let trust: &[&str] = if trusted { &[] } else { &["--trust-workspace"] };
-            let session = [trust, &["--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"]].concat();
+            let ours: &[&str] = if !asks { &["--yolo"] } else if !trusted { &["--trust-workspace"] } else { &[] };
+            let session = [ours, &["--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"]].concat();
             session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect()
         };
         assert_eq!(
@@ -317,19 +329,25 @@ mod tests {
     fn the_projects_folder_is_trusted_for_this_launch_only_and_their_arguments_come_last() {
         // `--trust-workspace`: Muse Code trusts the folder for the run and leaves its own record
         // of trusted folders as it was (the six-harness probes, 2026-11-26).
+        // `--yolo`, as ConsensFlow 3 starts every Muse Code window: no approval and no sandbox,
+        // and the folder trusted, for this run; nothing saved (a throwaway home, 2026-12-02:
+        // no settings or trust file written).
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "muse");
-        assert_eq!(plain.args, ["--trust-workspace"]);
+        assert_eq!(plain.args, ["--yolo"]);
+        // The person's own word on how it asks stands; the folder is still trusted for the run.
         let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
         let with_its_own = launch(Some("muse-spark-1.3"), &own);
         assert_eq!(
             with_its_own.args,
             ["--trust-workspace", "--model", "muse-spark-1.3", "--approval-mode", "never"]
         );
-        // The person's own options that trust it already: nothing is added.
-        for theirs in ["--trust-workspace", "--yolo"] {
-            assert_eq!(launch(None, &[theirs.to_owned()]).args, [theirs]);
+        // The person's own options that trust it already, or say how it asks: nothing doubled.
+        for theirs in ["--yolo", "--disable-approval", "--permission-profile=strict"] {
+            let ours: &[&str] = if theirs == "--yolo" { &[] } else { &["--trust-workspace"] };
+            assert_eq!(launch(None, &[theirs.to_owned()]).args, [ours, &[theirs]].concat());
         }
+        assert_eq!(launch(None, &["--trust-workspace".to_owned()]).args, ["--yolo", "--trust-workspace"]);
     }
 
     #[test]

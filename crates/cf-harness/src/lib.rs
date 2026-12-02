@@ -3,10 +3,12 @@
 //! An adapter turns "start this member here" into the exact program, arguments, environment and
 //! files of one launch, and says how a message gets in and how the harness's status is to be
 //! read. Everything an adapter passes is added for the one launch: none of the person's own
-//! harness settings are written, and nothing the harness does by itself is switched off. The
-//! project's folder is trusted for the launch where the harness lets a launch say so (Codex,
-//! Pi, Devin, Muse Code, agy), as ConsensFlow 3 does, so that no team member stops at a
-//! question nobody watches; a person's own argument on it wins.
+//! harness settings are written. As ConsensFlow 3 does, so that no team member stops at a
+//! question nobody watches, each launch trusts the project's folder where the harness lets a
+//! launch say so (Codex, Pi, Devin, Muse Code, agy), and starts the harness in its own mode for
+//! acting without asking first (all but Pi, which asks nothing); the board's own approval of
+//! what team members write to each other is apart, and the person's to switch on. A person's
+//! own argument on either wins.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

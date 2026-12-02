@@ -1,8 +1,10 @@
 //! Codex.
 //!
-//! Codex reports its status itself. It runs the agent's commands in a sandbox that keeps
-//! them from the host's socket, so the board reaches the agent as an MCP server: its tools
-//! are approved for the launch, and its own instructions carry the member's role text. A
+//! Codex reports its status itself. A team member acts without asking first and outside
+//! Codex's sandbox, as ConsensFlow 3 starts every one. A sandbox (the person's own choice) keeps
+//! the agent's commands from the host's socket, so the board reaches the agent as an MCP server
+//! too: its tools are approved for the launch, and its own instructions carry the member's role
+//! text. A
 //! message goes in by `codex queue` once the board knows the thread, which every tool call
 //! names; until then the board's one line is typed.
 
@@ -13,6 +15,13 @@ const FLAGS: &[Flag] = &[
         flag: "--no-daemon",
         why: "the agent runs inside this pane and not in Codex's shared background server, so \
               closing the pane ends it",
+    },
+    Flag {
+        flag: "--dangerously-bypass-approvals-and-sandbox",
+        why: "Codex's own mode for acting without asking first and outside its sandbox, as \
+              ConsensFlow 3 starts every team member, fresh and taken up, so that none waits on a \
+              question nobody watches. Left out when the team member's own arguments say how \
+              Codex asks or sandboxes (-a, --ask-for-approval, -s, --sandbox, --full-auto)",
     },
     Flag {
         flag: "resume <the session's name>",
@@ -109,11 +118,19 @@ impl Harness for Codex {
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
-        let mut args = vec![
-            "--no-daemon".to_owned(),
-            "-c".to_owned(),
-            "check_for_update_on_startup=false".to_owned(),
+        let mut args = vec!["--no-daemon".to_owned()];
+        const ASKING: &[&str] = &[
+            "-a",
+            "--ask-for-approval",
+            "-s",
+            "--sandbox",
+            "--full-auto",
+            "--dangerously-bypass-approvals-and-sandbox",
         ];
+        if !crate::any_option(member.args, ASKING) {
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_owned());
+        }
+        args.extend(["-c".to_owned(), "check_for_update_on_startup=false".to_owned()]);
         let mut set = |key: String, value: String| {
             args.push("-c".to_owned());
             args.push(format!("{key}={value}"));
@@ -250,6 +267,34 @@ mod tests {
         assert_eq!(config(&spec, "check_for_update_on_startup"), Some("false"));
         // Nothing is written for a Codex launch: everything is on the command line.
         assert!(spec.files.is_empty());
+    }
+
+    #[test]
+    fn a_member_acts_without_asking_and_outside_codexs_sandbox_unless_the_person_says_otherwise() {
+        // As ConsensFlow 3 starts every Codex window, fresh and taken up.
+        let bypass = "--dangerously-bypass-approvals-and-sandbox";
+        let spec = launch(None, &[], None);
+        assert_eq!(spec.args.iter().filter(|arg| *arg == bypass).count(), 1, "{:?}", spec.args);
+        let taken_up = Codex.launch(&MemberLaunch {
+            conversation: Some(Conversation::TakeUp { name: "t-1" }),
+            model: None,
+            args: &[],
+            cwd: Path::new("/work/demo"),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "",
+        });
+        let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
+        assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
+        // The person's own word on approvals or the sandbox stands, and none is added.
+        for own in [&["-a", "never"][..], &["--ask-for-approval=on-request"], &["-s", "workspace-write"], &["--sandbox", "read-only"], &["--full-auto"], &[bypass]] {
+            let own: Vec<String> = own.iter().map(|arg| (*arg).to_owned()).collect();
+            let spec = launch(None, &own, None);
+            assert_eq!(spec.args.iter().filter(|arg| *arg == bypass).count(), usize::from(own[0] == bypass), "{own:?}: {:?}", spec.args);
+            assert!(spec.args.ends_with(&own));
+        }
     }
 
     fn launch_in(cwd: &str, own: &[String]) -> LaunchSpec {

@@ -20,6 +20,12 @@ const FLAGS: &[Flag] = &[
               its own: by the id agy gave it, which the board heard from the agent's first call",
     },
     Flag {
+        flag: "--dangerously-skip-permissions",
+        why: "agy's own mode that approves every tool request, as ConsensFlow 3 starts every team \
+              member, so that none waits on a question nobody watches. Left out when the team \
+              member's own arguments name it or a --mode",
+    },
+    Flag {
         flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\"]}",
         why: "trusts the project's folder for this launch, named as agy resolves it: agy asks \
               about a folder not in its trustedWorkspaces whatever its permission flag says. \
@@ -75,6 +81,9 @@ impl Harness for Agy {
                 crate::Named::FromTheAgent
             }
         };
+        if !crate::any_option(member.args, &["--dangerously-skip-permissions", "--mode"]) {
+            args.push("--dangerously-skip-permissions".to_owned());
+        }
         if !crate::any_option(member.args, &["--settings"]) {
             let trusted = serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy()] });
             args.extend(["--settings".to_owned(), trusted.to_string()]);
@@ -149,9 +158,15 @@ mod tests {
         // says"; settings given on its command line add to the person's for the launch, and
         // nothing is saved (the six-harness probes, 2026-11-26). It compares the folder as it
         // resolves it.
+        // And no question before acting: `--dangerously-skip-permissions`, as ConsensFlow 3
+        // starts every agy window.
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "agy");
-        assert_eq!(plain.args, ["--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]);
+        assert_eq!(
+            plain.args,
+            ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]
+        );
+        // The person's own mode stands, alone.
         let own = vec!["--mode".to_owned(), "plan".to_owned()];
         let with_its_own = launch(Some("gemini-4-hydrogen-low"), &own);
         assert_eq!(
@@ -168,12 +183,14 @@ mod tests {
         // A folder on Windows, as JSON reads it.
         assert_eq!(
             launch_in(r"C:\Users\Me\demo", &[]).args,
-            ["--settings", r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo"]}"#]
+            ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo"]}"#]
         );
+        let theirs = vec!["--dangerously-skip-permissions".to_owned()];
+        assert_eq!(launch(None, &theirs).args[..2], ["--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]);
         // agy takes one --settings: the person's own is kept, and none is added.
         for theirs in [vec!["--settings", "/their/settings.json"], vec!["--settings={}"]] {
             let theirs: Vec<String> = theirs.into_iter().map(str::to_owned).collect();
-            assert_eq!(launch(None, &theirs).args, theirs);
+            assert_eq!(launch(None, &theirs).args, [&["--dangerously-skip-permissions".to_owned()][..], &theirs[..]].concat());
         }
     }
 

@@ -14,6 +14,13 @@ const FLAGS: &[Flag] = &[
               closing the pane ends it and the team member's pass reaches its commands",
     },
     Flag {
+        flag: "--permission-mode dangerous",
+        why: "Devin's own mode that approves every tool, as ConsensFlow 3 starts every team \
+              member, so that none waits on a question nobody watches (in its default mode Devin \
+              asks before each of the board's own commands). Left out when the team member's own \
+              arguments name a mode",
+    },
+    Flag {
         flag: "--respect-workspace-trust false",
         why: "Devin does not stop to ask whether to trust the project's folder, for this launch; \
               nothing is saved. Left out when the team member's own arguments say either way",
@@ -37,6 +44,9 @@ impl Harness for Devin {
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--process-model".to_owned(), "in-process".to_owned()];
+        if !crate::any_option(member.args, &["--permission-mode"]) {
+            args.extend(["--permission-mode".to_owned(), "dangerous".to_owned()]);
+        }
         if !crate::any_option(member.args, &["--respect-workspace-trust"]) {
             args.extend(["--respect-workspace-trust".to_owned(), "false".to_owned()]);
         }
@@ -87,7 +97,11 @@ mod tests {
         // launch, and saves nothing (the six-harness probes, 2026-11-26).
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "devin");
-        assert_eq!(plain.args, ["--process-model", "in-process", "--respect-workspace-trust", "false"]);
+        assert_eq!(
+            plain.args,
+            ["--process-model", "in-process", "--permission-mode", "dangerous", "--respect-workspace-trust", "false"]
+        );
+        // The person's own mode stands, alone.
         let own = vec!["--permission-mode".to_owned(), "smart".to_owned()];
         let with_its_own = launch(Some("swe-2-1"), &own);
         assert_eq!(
@@ -107,7 +121,8 @@ mod tests {
         for theirs in [vec!["--respect-workspace-trust", "true"], vec!["--respect-workspace-trust=false"]] {
             let theirs: Vec<String> = theirs.into_iter().map(str::to_owned).collect();
             let spec = launch(None, &theirs);
-            assert_eq!(spec.args, [&["--process-model".to_owned(), "in-process".to_owned()][..], &theirs[..]].concat());
+            let ours: Vec<String> = ["--process-model", "in-process", "--permission-mode", "dangerous"].map(str::to_owned).to_vec();
+            assert_eq!(spec.args, [&ours[..], &theirs[..]].concat());
         }
     }
 
