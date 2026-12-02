@@ -25,8 +25,11 @@
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
 M1=w1
 WORDS="colour animal"
+# Each task picks from a range of its own, so that the two numbers differ and each tells its
+# own conversation from the other's: left to themselves, two conversations of one model often
+# pick the same number.
 brief_of() {
-  printf 'Pick a whole number from 100 to 999 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which %s?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.' "$1"
+  printf 'Pick a whole number from %s now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which %s?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.' "$2" "$1"
 }
 give() {
   door "window.__t.btn('New task'); return 1" > /dev/null || fail "no New task"
@@ -75,10 +78,10 @@ browser_brief() {
 terminals() { q "print(' '.join(t['task'] + ':' + ('running' if t['running'] else 'not') for t in (M('$M1')['terminals'] or [])))"; }
 
 # T2. Two tasks at once.
-BRIEF1=$(brief_of colour)
+BRIEF1=$(brief_of colour "100 to 499")
 if [ "${BROWSER:-}" = 1 ]; then serve_page; BRIEF1="$BRIEF1$(browser_brief)"; fi
 give "Which colour" "$BRIEF1" "route:$ROLE:standard"
-give "Which animal" "$(brief_of animal)" "$M1"
+give "Which animal" "$(brief_of animal "500 to 999")" "$M1"
 wait_for 30 "both tasks to be $M1's" "len([t for t in b['tasks'] if t['assignee']=='$M1' and t['state'] not in ('lined', 'backlog')])==2"
 T1=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which colour'][0])")
 T2=$(q "print([t['id'] for t in b['tasks'] if t['title']=='Which animal'][0])")
@@ -138,6 +141,9 @@ check_result() {
   NUM=$(printf '%s' "$RESULT" | grep -o '\b[1-9][0-9][0-9]\b' | head -1)
   printf '%s' "$RESULT" | grep -qi "$WORD" || fail "$T's result does not say $WORD: $RESULT"
   [ -n "$NUM" ] || fail "$T's result names no number: $RESULT"
+  OTHER=$([ "$T" = "$T1" ] && echo "$T2" || echo "$T1")
+  ! number_in "$OUT/screen-$OTHER-before.txt" | grep -qx "$NUM" \
+    || fail "$T's number $NUM is on $OTHER's screen from before the restart too: the two conversations cannot be told apart"
   number_in "$OUT/screen-$T-before.txt" | grep -qx "$NUM" || fail "$T's number $NUM is not on its own screen from before the restart (screen-$T-before.txt): it did not come back on its own conversation"
   log "$T: result \"$RESULT\"; its number $NUM was on its own screen before the restart"
 }
