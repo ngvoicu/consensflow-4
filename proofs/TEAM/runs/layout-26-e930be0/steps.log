@@ -1,0 +1,7 @@
+old build e930be0: approved m-2, declined m-3, waiting m-5; lead1 switched twice while closed
+layout 26 -> 27; a copy kept: board.sqlite3.layout-26
+7 messages, the same byte for byte
+m-5 brought now; m-3 kept, never brought; hand-overs kept as replaced: 1
+unread after: lead1:3 w1:2 w2:0
+PASS: the board of e930be0 reopened with its messages intact
+kept: /tmp/cf4-layout-26-e930be0.FEyN2O

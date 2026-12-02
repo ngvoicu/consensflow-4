@@ -1,0 +1,47 @@
+m-1 · note from you to lead1
+From the person: hello.
+---
+m-2 · task from lead1 to w1 · T-1
+T-1: Approved task
+
+Approved, and brought.
+---
+m-3 · task from lead1 to w2 · T-2
+T-2: Declined task
+
+Declined, never brought.
+---
+m-4 · note from board to lead1 · T-2
+The person declined what you wrote to w2 about T-2 (m-3): it was not brought to w2. T-2 is as it was before you wrote it.
+---
+m-5 · note from lead1 to w1
+A note that waits for approval.
+---
+m-6 · hand-over from board to lead1
+You are lead lead1 now. The person switched lead lead1 from pi to you, codex. You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+The person's last message to the earlier lead on the board, not answered on the board: "From the person: hello."
+
+What is open on the board now:
+- T-1 "Approved task" is with @w1, not read yet (cf4 task show T-1)
+- T-2 "Declined task" is with nobody yet, not given to anyone yet (cf4 task show T-2)
+- 2 messages wait for you: cf4 inbox brings them, one at a time
+
+Then tell the person, in one line, that you have taken over and what you see as next.
+---
+m-7 · hand-over from board to lead1
+You are lead lead1 now. The person switched lead lead1 from codex to you, pi. You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+The person's last message to the earlier lead on the board, not answered on the board: "From the person: hello."
+
+What is open on the board now:
+- T-1 "Approved task" is with @w1, not read yet (cf4 task show T-1)
+- T-2 "Declined task" is with nobody yet, not given to anyone yet (cf4 task show T-2)
+- 3 messages wait for you: cf4 inbox brings them, one at a time
+
+Then tell the person, in one line, that you have taken over and what you see as next.
+---
