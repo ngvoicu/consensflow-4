@@ -258,5 +258,19 @@ describe("Switch: the Chief or a lead, to another harness or model", () => {
     await act(async () => button(at, "Switch").click());
     expect(at.querySelector("#switch-title")?.textContent).toBe("Switch lead1");
   });
+
+  it("closes only itself when it is closed (Esc) inside Project settings", async () => {
+    const pi = host([[luna, fable]]);
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members: [lead], tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 };
+    let closed = 0;
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => (closed += 1)} />);
+    await act(async () => button(at, "Change lead1").click());
+    await act(async () => button(at, "Switch").click());
+    const inner = at.querySelector("#switch-title")?.closest("dialog");
+    // What the browser does on Esc: the topmost dialog is closed, and says so.
+    await act(async () => inner?.dispatchEvent(new Event("close")));
+    expect(at.querySelector("#switch-title")).toBeNull();
+    expect(closed).toBe(0);
+  });
 });
 

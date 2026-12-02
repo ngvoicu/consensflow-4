@@ -66,7 +66,12 @@ export function Dialog({ kind, labelledBy, onClose, children }: { kind?: "settin
       ref={ref}
       className={kind}
       aria-labelledby={labelledBy}
-      onClose={onClose}
+      // React hands a dialog's close on to the dialogs around it: only its own closes it.
+      onClose={(event) => {
+        if (event.target === ref.current) {
+          onClose();
+        }
+      }}
       onMouseDown={(event) => {
         if (event.target === ref.current) {
           onClose();
