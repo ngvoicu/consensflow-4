@@ -8,6 +8,7 @@ use crate::{Conversation, Named,
 };
 
 mod models;
+mod record;
 pub(crate) mod words;
 
 const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
@@ -105,6 +106,16 @@ impl Harness for Pi {
     /// ([`models`]); on a Refresh, after `pi update --models`.
     fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(models::read(place))
+    }
+
+    /// The session file of the session it was started on (`--session-id`), as ConsensFlow 3
+    /// finds and reads it ([`record`]).
+    fn record_at(&self, place: &crate::record::RecordPlace<'_>, name: &str) -> Result<crate::record::RecordAt, String> {
+        record::at(place, name)
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
+        record::entries(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {

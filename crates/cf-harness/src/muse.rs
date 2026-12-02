@@ -10,6 +10,8 @@
 
 use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
 
+mod record;
+
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "-c mcpServers.cf-board={\"command\",\"args\",\"env\":{\"<NAME>\":\"${<NAME>}\"}}",
@@ -325,6 +327,16 @@ impl Harness for Muse {
                 result: None,
             }),
         })
+    }
+
+    /// The log of the session it named to the board's server, as ConsensFlow 3 finds and
+    /// reads it ([`record`]).
+    fn record_at(&self, place: &crate::record::RecordPlace<'_>, name: &str) -> Result<crate::record::RecordAt, String> {
+        record::at(place, name)
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
+        record::entries(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {

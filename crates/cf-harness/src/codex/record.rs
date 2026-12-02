@@ -1,0 +1,365 @@
+//! Codex's record of a thread: its rollout, `rollout-<time>-<thread>.jsonl` in a folder of a
+//! day under its `sessions` folder, read as ConsensFlow 3 reads it (`codex/paths.rs`,
+//! `codex/record.rs`, `codex/record/inputs.rs`). A rollout Codex compressed
+//! (`….jsonl.zst`) is not read here.
+//!
+//! - Each input of the person's is written twice: as the model's message (`response_item`, a
+//!   `message` of the `user`) and as the item Codex completed (`event_msg`, a `UserMessage`),
+//!   under ids that do not name each other. They are one entry: an input is the twin of the
+//!   first input of the other telling in the same turn with the same words, so the same words
+//!   said twice are two entries. The first telling is the entry, with its time.
+//! - The agent's words are its messages, both tellings under one id: the latest words at the
+//!   latest time, unless Codex marked them its final answer (`phase: final_answer`), which no
+//!   later telling changes.
+//! - The summary of a compaction is a `compacted` line's `message`.
+//!
+//! Left out: reasoning, tool calls and their output, commands, edits; and the user's messages
+//! that are no words of the person's for the model, as ConsensFlow 3 tells them: those Codex
+//! writes of its own (the thread's environment, the project's `AGENTS.md`, a subagent's
+//! notification), and its records of a shell command the person ran or of a turn they cut.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::record::{field, iso_ms, lines, plain_name, text_of, Draft, Entry, RecordAt, RecordPlace, Who, DEPTH};
+
+/// Where Codex keeps the rollout of the thread `name`: the file named
+/// `rollout-<time>-<name>.jsonl` in a folder of a day (`YYYY/MM/DD`) under the `sessions`
+/// folder of its home. Compressed, the same name ends in `.zst`.
+pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
+    plain_name("Codex", name)?;
+    let home = place
+        .codex_home
+        .map_or_else(|| place.home.join(".codex"), std::path::Path::to_path_buf);
+    Ok(RecordAt::Under {
+        dir: home.join("sessions"),
+        depth: DEPTH,
+        path_ends_with: format!("-{name}.jsonl"),
+    })
+}
+
+/// How the user's messages that Codex writes itself begin, and those that record what the
+/// person did rather than say it (ConsensFlow 3's `WRITTEN_BY_CODEX` and `is_a_prompt`).
+const NOT_THE_PERSONS_WORDS: [&str; 5] = [
+    "<environment_context>",
+    "# AGENTS.md instructions",
+    "<subagent_notification>",
+    "<user_shell_command>",
+    "<turn_aborted>",
+];
+
+/// Which line told an input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Telling {
+    /// The model's own message: a `response_item`.
+    Model,
+    /// The item Codex completed: an `item_completed` `UserMessage`.
+    Codex,
+}
+
+/// An input told once, in a turn, that the other telling has not repeated yet.
+struct Told {
+    telling: Telling,
+    words: String,
+    entry: usize,
+}
+
+/// A rollout, while it is read.
+#[derive(Default)]
+struct Rollout {
+    drafts: Vec<Draft>,
+    /// Where each entry is among the drafts, by the ids its lines gave it.
+    ids: HashMap<String, usize>,
+    /// The entries whose words Codex marked its final answer.
+    final_answers: Vec<usize>,
+    /// The turn the last `task_started` began.
+    current_turn: Option<String>,
+    /// The inputs of each turn told once so far.
+    inputs: HashMap<String, Vec<Told>>,
+}
+
+/// What a rollout says.
+pub(super) fn entries(text: &str) -> Vec<Entry> {
+    let mut rollout = Rollout::default();
+    for line in lines(text) {
+        let at_ms = text_of(Some(&line), "timestamp").and_then(iso_ms);
+        let payload = field(Some(&line), "payload");
+        match text_of(Some(&line), "type") {
+            Some("response_item") => rollout.response_item(payload, at_ms),
+            Some("event_msg") => rollout.event(payload, at_ms),
+            Some("compacted") => {
+                let summary = text_of(payload, "message").unwrap_or_default().to_owned();
+                rollout.drafts.push(Draft { who: Some(Who::Summary), text: summary, at_ms });
+            }
+            _ => {}
+        }
+    }
+    crate::record::said(rollout.drafts)
+}
+
+impl Rollout {
+    /// The turn a line is in: the one it names, else the one that began last. One it names that
+    /// is no text is none, and none has no twin.
+    fn turn(&self, named: Option<&Value>) -> Option<String> {
+        match named {
+            None | Some(Value::Null) => self.current_turn.clone(),
+            Some(Value::String(turn)) if !turn.is_empty() => Some(turn.clone()),
+            Some(_) => None,
+        }
+    }
+
+    /// A `response_item`: a message of the user's or the assistant's.
+    fn response_item(&mut self, payload: Option<&Value>, at_ms: Option<u64>) {
+        if text_of(payload, "type") != Some("message") {
+            return;
+        }
+        let text = content_text(field(payload, "content"));
+        if text.trim().is_empty() {
+            return;
+        }
+        let turn = self.turn(field(field(payload, "internal_chat_message_metadata_passthrough"), "turn_id"));
+        let id = text_of(payload, "id");
+        match text_of(payload, "role") {
+            Some("user") => self.input(id, Telling::Model, turn, text, at_ms),
+            Some("assistant") => {
+                self.add(id, Some(Who::Agent), text, at_ms);
+            }
+            _ => {}
+        }
+    }
+
+    /// An `event_msg`: a turn's start, or an item Codex completed.
+    fn event(&mut self, payload: Option<&Value>, at_ms: Option<u64>) {
+        let named = field(payload, "turn_id");
+        match text_of(payload, "type") {
+            Some("task_started") => {
+                self.current_turn = named.and_then(Value::as_str).map(str::to_owned);
+            }
+            Some("item_completed") => {
+                let item = field(payload, "item");
+                let text = content_text(field(item, "content"));
+                if text.trim().is_empty() {
+                    return;
+                }
+                let id = text_of(item, "id");
+                match text_of(item, "type") {
+                    Some("UserMessage") => {
+                        let turn = self.turn(named);
+                        self.input(id, Telling::Codex, turn, text, at_ms);
+                    }
+                    Some("AgentMessage") => {
+                        let entry = self.add(id, Some(Who::Agent), text.clone(), at_ms);
+                        if text_of(item, "phase") == Some("final_answer") {
+                            self.drafts[entry].text = text;
+                            self.final_answers.push(entry);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A user's input as `telling` told it: an entry, unless it is the twin of one the other
+    /// telling made, which the twin's id then names too.
+    fn input(&mut self, id: Option<&str>, telling: Telling, turn: Option<String>, text: String, at_ms: Option<u64>) {
+        let told = turn.as_ref().and_then(|turn| self.inputs.get_mut(turn));
+        if let Some(told) = told {
+            if let Some(twin) = told.iter().position(|one| one.telling != telling && one.words == text) {
+                let entry = told.remove(twin).entry;
+                if let Some(id) = id {
+                    self.ids.entry(id.to_owned()).or_insert(entry);
+                }
+                return;
+            }
+        }
+        let theirs = !NOT_THE_PERSONS_WORDS.iter().any(|opening| text.trim_start().starts_with(opening));
+        let entry = self.add(id, theirs.then_some(Who::Person), text.clone(), at_ms);
+        if let Some(turn) = turn {
+            self.inputs.entry(turn).or_default().push(Told { telling, words: text, entry });
+        }
+    }
+
+    /// The entry `id` names, added, or brought up to date: the latest words, unless they are
+    /// a final answer's, and the latest time. Its `who` is the one it was first given.
+    fn add(&mut self, id: Option<&str>, who: Option<Who>, text: String, at_ms: Option<u64>) -> usize {
+        if let Some(&entry) = id.and_then(|id| self.ids.get(id)) {
+            if !text.is_empty() && !self.final_answers.contains(&entry) {
+                self.drafts[entry].text = text;
+            }
+            self.drafts[entry].at_ms = at_ms;
+            return entry;
+        }
+        self.drafts.push(Draft { who, text, at_ms });
+        let entry = self.drafts.len() - 1;
+        if let Some(id) = id {
+            self.ids.insert(id.to_owned(), entry);
+        }
+        entry
+    }
+}
+
+/// A message's text: text, or the `text` of each part that has one, a line each.
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| text_of(Some(part), "text"))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::record::Who;
+
+    const FIXTURE: &str = include_str!("../../tests/fixtures/records/codex.jsonl");
+    const PROMPT: &str = "Ultrathink: think hard about the order first. Then do these three things with your tools, one tool call each, in this order: 1) read the file notes.txt; 2) run the shell command `ls no-such-folder` (it fails, which is expected); 3) edit notes.txt so that the word red reads blue. Then reply with exactly one line: DONE.";
+
+    fn said(entries: &[Entry]) -> Vec<(Who, &str, Option<u64>)> {
+        entries.iter().map(|entry| (entry.who, entry.text.as_str(), entry.at_ms)).collect()
+    }
+
+    fn text(lines: &[Value]) -> String {
+        lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_live_chiefs_rollout_says_the_prompt_once_and_the_answer_once() {
+        // Each is written twice, as the model's message and as the item Codex completed. The
+        // compaction wrote no summary, and is none.
+        assert_eq!(
+            said(&entries(FIXTURE)),
+            [
+                (Who::Person, PROMPT, Some(1_793_609_949_122)),
+                (Who::Agent, "DONE", Some(1_793_609_956_213)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rollout_cut_in_the_prompts_first_telling_keeps_its_second() {
+        let first = FIXTURE.find("\"type\":\"response_item\"").unwrap();
+        let cut = &FIXTURE[first + 20..];
+        assert_eq!(
+            said(&entries(cut)),
+            [
+                (Who::Person, PROMPT, Some(1_793_609_949_123)),
+                (Who::Agent, "DONE", Some(1_793_609_956_213)),
+            ]
+        );
+    }
+
+    fn told(turn: &str, id: &str, role: &str, words: &str, at: &str) -> Value {
+        json!({"timestamp": at, "type": "response_item", "payload": {"type": "message", "id": id, "role": role, "content": [{"type": "input_text", "text": words}], "internal_chat_message_metadata_passthrough": {"turn_id": turn}}})
+    }
+
+    fn completed(turn: &str, item: Value, at: &str) -> Value {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "item_completed", "turn_id": turn, "item": item}})
+    }
+
+    #[test]
+    fn the_same_words_twice_in_a_turn_are_two_entries_and_a_twin_is_one() {
+        let lines = [
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            told("t1", "m1", "user", "continue", "2026-11-02T08:00:00.000Z"),
+            told("t1", "m2", "user", "continue", "2026-11-02T08:00:01.000Z"),
+            completed("t1", json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "continue"}]}), "2026-11-02T08:00:02.000Z"),
+            completed("t1", json!({"type": "UserMessage", "id": "u2", "content": [{"type": "text", "text": "continue"}]}), "2026-11-02T08:00:03.000Z"),
+            // In another turn, the same words are another input.
+            completed("t2", json!({"type": "UserMessage", "id": "u3", "content": [{"type": "text", "text": "continue"}]}), "2026-11-02T08:00:04.000Z"),
+            // A turn named by none of its lines is the one that began last.
+            json!({"timestamp": "2026-11-02T08:00:05.000Z", "type": "response_item", "payload": {"type": "message", "id": "m3", "role": "user", "content": [{"type": "input_text", "text": "and now"}]}}),
+            completed("t1", json!({"type": "UserMessage", "id": "u4", "content": [{"type": "text", "text": "and now"}]}), "2026-11-02T08:00:06.000Z"),
+        ];
+        assert_eq!(
+            said(&entries(&text(&lines))),
+            [
+                (Who::Person, "continue", Some(1_793_606_400_000)),
+                (Who::Person, "continue", Some(1_793_606_401_000)),
+                (Who::Person, "continue", Some(1_793_606_404_000)),
+                (Who::Person, "and now", Some(1_793_606_405_000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_marked_final_keeps_its_words_and_takes_the_latest_time() {
+        let lines = [
+            completed("t1", json!({"type": "AgentMessage", "id": "a1", "phase": "commentary", "content": [{"type": "Text", "text": "Reading the diff."}]}), "2026-11-02T08:00:00.000Z"),
+            completed("t1", json!({"type": "AgentMessage", "id": "a2", "phase": "final_answer", "content": [{"type": "Text", "text": "Done."}]}), "2026-11-02T08:00:01.000Z"),
+            json!({"timestamp": "2026-11-02T08:00:02.000Z", "type": "response_item", "payload": {"type": "message", "id": "a2", "role": "assistant", "content": [{"type": "output_text", "text": "Done, said again."}]}}),
+            // No time.
+            json!({"type": "response_item", "payload": {"type": "message", "id": "a3", "role": "assistant", "content": [{"type": "output_text", "text": "Later."}]}}),
+        ];
+        assert_eq!(
+            said(&entries(&text(&lines))),
+            [
+                (Who::Agent, "Reading the diff.", Some(1_793_606_400_000)),
+                (Who::Agent, "Done.", Some(1_793_606_402_000)),
+                (Who::Agent, "Later.", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_codex_writes_of_its_own_and_its_tools_are_left_out_and_a_summary_is_kept() {
+        let lines = [
+            json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
+            told("t1", "m1", "user", "<environment_context>\n  <cwd>/work</cwd>\n</environment_context>", "2026-11-02T08:00:00.000Z"),
+            completed("t1", json!({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": "<environment_context>\n  <cwd>/work</cwd>\n</environment_context>"}]}), "2026-11-02T08:00:00.000Z"),
+            told("t1", "m2", "user", "# AGENTS.md instructions for /work", "2026-11-02T08:00:00.000Z"),
+            told("t1", "m3", "user", "<subagent_notification>done</subagent_notification>", "2026-11-02T08:00:00.000Z"),
+            told("t1", "m4", "user", "<user_shell_command>ls</user_shell_command>", "2026-11-02T08:00:00.000Z"),
+            told("t1", "m5", "user", "<turn_aborted>The user interrupted.</turn_aborted>", "2026-11-02T08:00:00.000Z"),
+            told("t1", "m6", "developer", "the role text", "2026-11-02T08:00:00.000Z"),
+            json!({"type": "response_item", "payload": {"type": "reasoning", "id": "r1", "summary": [{"type": "summary_text", "text": "thinking"}]}}),
+            json!({"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"}}),
+            json!({"type": "response_item", "payload": {"type": "function_call_output", "id": "o1", "call_id": "c1", "output": "out"}}),
+            completed("t1", json!({"type": "CommandExecution", "id": "x1", "aggregated_output": "out"}), "2026-11-02T08:00:00.000Z"),
+            completed("t1", json!({"type": "Reasoning", "id": "r1", "summary_text": ["thinking"]}), "2026-11-02T08:00:00.000Z"),
+            json!({"timestamp": "2026-11-02T08:00:09.000Z", "type": "compacted", "payload": {"message": "What was done so far."}}),
+        ];
+        assert_eq!(
+            said(&entries(&text(&lines))),
+            [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]
+        );
+    }
+
+    fn place<'a>(home: &'a Path, codex: Option<&'a Path>) -> RecordPlace<'a> {
+        RecordPlace {
+            home,
+            claude_config: None,
+            codex_home: codex,
+            pi_sessions: None,
+            data_home: None,
+            cwd: Path::new("/made/up/project"),
+        }
+    }
+
+    #[test]
+    fn the_rollout_is_the_file_named_for_its_thread_under_sessions() {
+        let name = "01a19b7b-d0b3-7072-bcfc-176c99f2a577";
+        let under = |dir: PathBuf| RecordAt::Under {
+            dir,
+            depth: crate::record::DEPTH,
+            path_ends_with: format!("-{name}.jsonl"),
+        };
+        let home = Path::new("/made/up/home");
+        assert_eq!(at(&place(home, None), name), Ok(under(home.join(".codex").join("sessions"))));
+        let codex = Path::new("/made/up/codex");
+        assert_eq!(at(&place(home, Some(codex)), name), Ok(under(codex.join("sessions"))));
+        assert!(at(&place(home, None), "").is_err());
+    }
+}
