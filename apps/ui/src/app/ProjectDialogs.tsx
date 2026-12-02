@@ -184,6 +184,7 @@ export function MemberFields({
   onChange,
   about,
   fresh = true,
+  harnessLocked = false,
 }: {
   draft: MemberDraft;
   harnesses: HarnessView[] | null;
@@ -192,6 +193,8 @@ export function MemberFields({
   about: string;
   /** A member being added: given its harness's default model as the list comes. One being changed keeps what it has. */
   fresh?: boolean;
+  /** A Chief or a lead being changed: another harness is a Switch, not a change. */
+  harnessLocked?: boolean;
 }) {
   // What a member already on the board runs on, as the form was opened on it: kept as it is
   // until another is picked, its harness's own model too.
@@ -237,9 +240,11 @@ export function MemberFields({
         <select
           aria-label={`Harness for ${about}`}
           value={draft.harness}
+          disabled={harnessLocked}
           onChange={(event) => {
             setChanged(null);
-            onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null });
+            // A harness's arguments are its own: none goes to another.
+            onChange({ ...draft, harness: event.target.value, model: "", effort: "", read: null, args: [] });
           }}
           required
         >
@@ -327,6 +332,100 @@ export function MemberFields({
 }
 
 const emptyDraft = (name: string): MemberDraft => ({ name, harness: "", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" });
+
+/** What a member runs on, as one line: "Pi · openai/gpt-5.6-luna · low". */
+const runsOnWords = (member: MemberView) => [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
+
+/**
+ * Switch: the Chief or a lead, to another harness or another model, on a new conversation the
+ * board hands what is open (ConsensFlow 3's, for a lead too). Its terminal is closed after its
+ * turn, or now, cutting the turn off. The earlier conversations stay readable: cf4 history.
+ */
+export function SwitchDialog({ bridge, project, member, onSaid, onClose }: { bridge: Bridge; project: string; member: MemberView; onSaid: (words: string) => void; onClose: () => void }) {
+  const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
+  const models = useModels(bridge, harnesses);
+  const [draft, setDraft] = useState<MemberDraft>(emptyDraft(member.name));
+  const [now, setNow] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [refusal, setRefusal] = useState<string | null>(null);
+  const who = member.role === "chief" ? "the Chief" : member.name;
+  const same = draft.harness === member.harness && draft.model === (member.modelName ?? member.model ?? "") && draft.effort === (member.effort ?? "");
+  const waits = same && draft.harness !== "" ? "It runs on that now: pick another harness or model." : pickWaits(draft, models.reads[draft.harness], null);
+  const send = async () => {
+    if (waits) {
+      return;
+    }
+    setBusy(true);
+    setRefusal(null);
+    const answer = await ask(bridge, project, { call: "memberSwitch", name: member.name, harness: draft.harness, model: draft.model === "" ? null : draft.model, effort: draft.model === "" || draft.effort === "" ? null : draft.effort, read: draft.read, now });
+    setBusy(false);
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply === "memberSwitched") {
+      const switched = answer.reply.member;
+      onSaid(
+        switched.switchingTo
+          ? `${switched.name} is switched to ${switched.switchingTo} once its turn ends: a new conversation, handed what is open.`
+          : `${switched.name} is switched to ${runsOnWords(switched)}: a new conversation, handed what is open.`,
+      );
+    }
+    onClose();
+  };
+  return (
+    <Dialog labelledBy="switch-title" onClose={onClose}>
+      <form
+        className="dialog-form"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void send();
+        }}
+      >
+        <h2 id="switch-title">Switch {who}</h2>
+        <p className="dialog-help">
+          {member.name} runs on {runsOnWords(member)}. Switched, it starts on a new conversation on what you pick here, and the board hands it what is open: its work, what waits for it, your last words on the board. It reads its earlier conversations with cf4 history. Switching back is the same.
+        </p>
+        <MemberFields draft={draft} harnesses={harnesses} models={models} onChange={setDraft} about={`the switch of ${member.name}`} />
+        <fieldset className="switch-when">
+          <legend>If it is in the middle of a turn</legend>
+          <label className="own-hands">
+            <input type="radio" name="switch-when" checked={!now} onChange={() => setNow(false)} />
+            Let it finish its turn, then switch
+          </label>
+          <label className="own-hands">
+            <input type="radio" name="switch-when" checked={now} onChange={() => setNow(true)} />
+            Switch now, cutting its turn off
+          </label>
+        </fieldset>
+        {waits ? (
+          <p className="dialog-note model-wait" role="status">
+            {waits[0]?.toUpperCase()}
+            {waits.slice(1)}
+          </p>
+        ) : null}
+        {harnessProblem ? (
+          <p className="dialog-refusal" role="alert">
+            {harnessProblem}
+          </p>
+        ) : null}
+        {refusal ? (
+          <p className="dialog-refusal" role="alert">
+            {refusal}
+          </p>
+        ) : null}
+        <div className="dialog-actions">
+          <button type="button" className="quiet-button" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="primary-button" disabled={busy || waits !== null}>
+            Switch
+          </button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
 
 /**
  * A member that takes tasks: its role (what it does) and its work tier (which tasks it takes).
@@ -609,6 +708,9 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     return member ? { harness: member.harness, model: member.modelName ?? member.model ?? "", effort: member.effort ?? "", read: null } : null;
   };
   const waits = open ? pickWaits(open.draft, models.reads[open.draft.harness], ownOf(open.member)) : null;
+  // The Chief or a lead whose Switch is being asked for.
+  const [switching, setSwitching] = useState<string | null>(null);
+  const switchingMember = board.members.find((member) => member.name === switching);
 
   const save = async () => {
     if (!open || waits) {
@@ -708,7 +810,24 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
                 </label>
               ) : null}
               {takesTasks(open.role) ? <RoleAndTier draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} tierOnly={open.member !== null} /> : null}
-              <MemberFields draft={open.draft} harnesses={harnesses} models={models} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} fresh={open.member === null} key={open.member ?? "new"} />
+              <MemberFields
+                draft={open.draft}
+                harnesses={harnesses}
+                models={models}
+                onChange={(draft) => setOpen({ ...open, draft })}
+                about={open.member ?? "the new team member"}
+                fresh={open.member === null}
+                harnessLocked={open.member !== null && !takesTasks(open.role)}
+                key={open.member ?? "new"}
+              />
+              {open.member !== null && !takesTasks(open.role) ? (
+                <p className="dialog-note">
+                  Another model of its harness: picked here, and its terminal is started again on its conversation once it is at rest. Another harness is a{" "}
+                  <button type="button" className="quiet-button" onClick={() => setSwitching(open.member)}>
+                    Switch
+                  </button>
+                </p>
+              ) : null}
               {takesTasks(open.role) ? null : <OwnHands draft={open.draft} onChange={(draft) => setOpen({ ...open, draft })} about={open.member ?? "the new team member"} />}
               {waits ? (
                 <p className="dialog-note model-wait" role="status">
@@ -789,6 +908,19 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
           </button>
         </div>
       </div>
+      {switchingMember ? (
+        <SwitchDialog
+          bridge={bridge}
+          project={project.slug}
+          member={switchingMember}
+          onSaid={(words) => {
+            setSaid(words);
+            setOpen(null);
+            onChanged();
+          }}
+          onClose={() => setSwitching(null)}
+        />
+      ) : null}
     </Dialog>
   );
 }
@@ -809,6 +941,7 @@ function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void
         {model ? ` · ${model}` : " · its own model"}
         {member.effort ? ` · ${member.effort}` : ""}
         {member.args.length > 0 ? ` · its own arguments: ${member.args.join(" ")}` : ""}
+        {member.switchingTo ? ` · switched to ${member.switchingTo} once its turn ends` : ""}
       </td>
       <td>
         <button type="button" className="quiet-button" onClick={onEdit} aria-label={`Change ${member.name}`}>

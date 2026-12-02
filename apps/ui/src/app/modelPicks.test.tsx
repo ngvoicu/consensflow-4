@@ -12,7 +12,7 @@ import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { ModelChoice } from "../bindings/ModelChoice";
 import type { Bridge } from "../host/bridge";
-import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
+import { NewProjectDialog, ProjectSettingsDialog, SwitchDialog } from "./ProjectDialogs";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -229,3 +229,34 @@ describe("a Refresh checks every pick on that harness against the new list", () 
     expect(sent(pi.calls, "projectStart")).toMatchObject([{ members: [{ name: "chief", model: "anthropic/fable", effort: "high", read: "r.2" }] }]);
   });
 });
+
+describe("Switch: the Chief or a lead, to another harness or model", () => {
+  const lead: MemberView = { name: "lead1", role: "lead", harness: "pi", model: "openai/gpt-5.6-luna", effort: "low", modelName: "openai/gpt-5.6-luna", args: [], paneId: null, running: true, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: null };
+
+  it("sends the pick, after its turn unless asked now, and is not sent for what it runs on now", async () => {
+    const pi = host([[luna, fable]]);
+    const at = await page(() => <SwitchDialog bridge={pi.bridge} project="p" member={lead} onSaid={() => undefined} onClose={() => undefined} />);
+    set(field(at, "Harness for the switch of lead1"), "pi");
+    // The list's default at its default effort: what it runs on now.
+    expect(said(at)).toContain("It runs on that now: pick another harness or model.");
+    await send(at);
+    expect(sent(pi.calls, "memberSwitch")).toEqual([]);
+    set(field(at, "Model for the switch of lead1"), "anthropic/fable");
+    await send(at);
+    expect(sent(pi.calls, "memberSwitch")).toMatchObject([{ name: "lead1", harness: "pi", model: "anthropic/fable", read: "r.1", now: false }]);
+    act(() => [...at.querySelectorAll<HTMLInputElement>("input[name=switch-when]")][1]?.click());
+    await send(at);
+    expect(sent(pi.calls, "memberSwitch").at(-1)).toMatchObject({ now: true });
+  });
+
+  it("is where a lead's harness would be changed in Project settings, which keeps its harness", async () => {
+    const pi = host([[luna, fable]]);
+    const board: BoardView = { project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members: [lead], tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 };
+    const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board} onChanged={() => undefined} onClose={() => undefined} />);
+    await act(async () => button(at, "Change lead1").click());
+    expect((field(at, "Harness for lead1") as HTMLSelectElement).disabled).toBe(true);
+    await act(async () => button(at, "Switch").click());
+    expect(at.querySelector("#switch-title")?.textContent).toBe("Switch lead1");
+  });
+});
+

@@ -10,6 +10,7 @@ import { holdsTask } from "./lanes";
 import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
 import { notRunningWords, runsNow, memberLine, memberNow, unsaid } from "./words";
 import { takesTasks } from "./projectForms";
+import { SwitchDialog } from "./ProjectDialogs";
 
 /** Gives a card's terminal the keyboard, without the browser moving the row to it. */
 function giveKeyboard(card: HTMLElement): void {
@@ -161,6 +162,9 @@ export function TerminalCard({
   const isChief = member.role === "chief";
   const coordinates = !takesTasks(member.role);
   const [handsProblem, setHandsProblem] = useState<string | null>(null);
+  // Switch: the Chief or a lead, to another harness or model.
+  const [switching, setSwitching] = useState(false);
+  const [switchSaid, setSwitchSaid] = useState<string | null>(null);
   // Its own hands, turned by the person: it is told, once.
   const turnHands = async () => {
     setHandsProblem(null);
@@ -215,6 +219,11 @@ export function TerminalCard({
               {member.ownHands ? "Own hands: on" : "Own hands: off"}
             </button>
           ) : null}
+          {coordinates ? (
+            <button type="button" className="quiet-button" title={`Switch ${title} to another harness or model, on a new conversation handed what is open`} onClick={() => setSwitching(true)}>
+              Switch
+            </button>
+          ) : null}
           {talkedTo ? null : (
             <button
               type="button"
@@ -263,9 +272,22 @@ export function TerminalCard({
           {member.held && member.running ? <span className="terminal-note">Held: {member.held}</span> : null}
           {notSent ? <span className="terminal-note" data-tone="bad">{notSent}</span> : null}
           {handsProblem ? <span className="terminal-note" data-tone="bad">{handsProblem}</span> : null}
+          {member.switchingTo ? <span className="terminal-note">Switched to {member.switchingTo} once its turn ends</span> : switchSaid ? <span className="terminal-note">{switchSaid}</span> : null}
           {unsaid(problem, member) ? <span className="terminal-note" data-tone="bad">{unsaid(problem, member)}</span> : null}
         </div>
       </header>
+      {switching ? (
+        <SwitchDialog
+          bridge={bridge}
+          project={project}
+          member={member}
+          onSaid={(words) => {
+            setSwitchSaid(words);
+            onChanged();
+          }}
+          onClose={() => setSwitching(false)}
+        />
+      ) : null}
       {member.paneId ? (
         <TerminalPane bridge={bridge} paneId={member.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
       ) : (
