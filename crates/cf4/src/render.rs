@@ -140,7 +140,12 @@ pub fn board(view: &BoardView) -> String {
             None => runs_on(member),
             Some(started_on) => {
                 let next = runs_on(member);
-                format!("{next}, from its next start; its terminal runs {started_on}")
+                let when = if member.restarts_at_rest {
+                    "as soon as its terminal is at rest, on its own conversation"
+                } else {
+                    "from its next start"
+                };
+                format!("{next}, {when}; its terminal runs {started_on}")
             }
         };
         let hands = if member.own_hands { " (own hands)" } else { "" };
@@ -401,16 +406,21 @@ pub fn reply(reply: &BoardReply) -> String {
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
         BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
         BoardReply::MemberChanged { member } => {
-            let on = match &member.model {
-                Some(model) => format!("{} ({model})", member.harness),
-                None => member.harness.clone(),
-            };
-            let still = if member.running {
-                " The terminal it has now goes on as it was started."
+            let on = runs_on(member);
+            if member.restarts_at_rest {
+                format!(
+                    "{} runs on {on}: its terminal is started again on its own conversation as soon as it is at \
+                     rest (between turns, nothing being told to it, nobody typing in it).\n",
+                    member.name
+                )
             } else {
-                ""
-            };
-            format!("{} runs on {on} from its next start.{still}\n", member.name)
+                let still = if member.running {
+                    " The terminal it has now goes on as it was started."
+                } else {
+                    ""
+                };
+                format!("{} runs on {on} from its next start.{still}\n", member.name)
+            }
         }
         BoardReply::MemberStopped {
             member,
@@ -626,6 +636,7 @@ mod tests {
             stopped: false,
             note: None,
             started_on: None,
+            restarts_at_rest: false,
             name: "w1".to_owned(),
             role: MemberRole::Worker,
             harness: "pi".to_owned(),
@@ -665,6 +676,7 @@ mod tests {
             stopped: false,
             note: None,
             started_on: None,
+            restarts_at_rest: false,
             name: name.to_owned(),
             role,
             harness: "pi".to_owned(),
@@ -723,6 +735,7 @@ mod tests {
             stopped: false,
             note: None,
             started_on: None,
+            restarts_at_rest: false,
             name: "lead1".to_owned(),
             role: MemberRole::Lead,
             harness: "devin".to_owned(),

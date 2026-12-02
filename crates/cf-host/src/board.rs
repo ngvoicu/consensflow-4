@@ -240,6 +240,11 @@ fn way_of(door: &DeliveryDoor) -> Way {
 #[derive(Default)]
 struct MemberSlot {
     live: Option<LivePane>,
+    /// A Chief or a lead was changed within its harness while this terminal runs: it is
+    /// started again on its own conversation, on what the member runs on now, as soon as it
+    /// is at rest (`Telling::at_rest`): between turns, nothing being told to it, the person
+    /// away from it. A start of any other kind takes the change with it.
+    change_at_rest: bool,
     /// The member's last pane, kept so its last screen can still be read.
     ended_pane: Option<String>,
     failed_starts: u32,
@@ -909,6 +914,7 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let member = board.member_change_runs(caller, project, &name, &runs)?;
+                self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged {
                     member: self.member_view(&member, true)?,
                 })
@@ -1568,6 +1574,16 @@ impl BoardRuntime {
         for member_id in again {
             self.start_as_new(member_id);
         }
+        // A Chief or a lead changed within its harness, once its terminal is at rest.
+        let changed: Vec<i64> = self
+            .slots()
+            .iter()
+            .filter(|(_, slot)| slot.change_at_rest)
+            .map(|(member_id, _)| *member_id)
+            .collect();
+        for member_id in changed {
+            self.change_at_rest(member_id);
+        }
         let Ok(members) = self.board.ledger().members_with_unread() else {
             return;
         };
@@ -1584,6 +1600,83 @@ impl BoardRuntime {
             }
             self.tell_of_what_did_not_arrive(member_id);
         }
+    }
+
+    /// A Chief or a lead changed within its harness while its terminal runs (its model, its
+    /// effort, or the arguments it runs with): that terminal is to be started again on its own
+    /// conversation, which goes on with what the harness is given now (a flag wins over the
+    /// conversation's own model: ConsensFlow 3's probe), as soon as it is at rest. Not where
+    /// its conversation is not kept (a new terminal would begin a new one), nor for another
+    /// harness (that is a Switch), nor for a member that takes tasks (each task's terminal is
+    /// started on what its member runs on then).
+    fn change_when_at_rest(&self, member: &Member) {
+        let runs = self.runs_on(member);
+        // Its conversation is written down once its harness has reported idle; until then the
+        // terminal holds its name.
+        let written = self
+            .board
+            .ledger()
+            .conversation_of(member.id, None)
+            .ok()
+            .flatten()
+            .is_some_and(|(on, _)| on == member.harness);
+        let mut slots = self.slots();
+        let Some(slot) = slots.get_mut(&member.id) else {
+            return;
+        };
+        slot.change_at_rest = member.role.coordinates()
+            && slot.live.as_ref().is_some_and(|live| {
+                let (harness, was) = &live.started_on;
+                *harness == member.harness
+                    && *was != runs
+                    && (written || live.to_keep.is_some() || live.named_by_the_agent.is_some())
+            });
+        drop(slots);
+        self.wake.notify_one();
+    }
+
+    /// Starts a changed Chief's or lead's terminal again on its own conversation, if it is at
+    /// rest now; one that is not is looked at again on the next pass. A conversation that is
+    /// not written down by now (its harness never named it) is not taken up: the terminal goes
+    /// on as it was started, and the member's line says so.
+    fn change_at_rest(self: &Arc<Self>, member_id: i64) {
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let now = self.now_ms();
+        let Ok(Some(member)) = self.board.ledger().member(member_id) else {
+            return;
+        };
+        let kept = self
+            .board
+            .ledger()
+            .conversation_of(member_id, None)
+            .ok()
+            .flatten()
+            .is_some_and(|(on, _)| on == member.harness);
+        {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&member_id) else {
+                return;
+            };
+            let Some(live) = slot.live.as_ref() else {
+                slot.change_at_rest = false;
+                return;
+            };
+            if live.command_running || !live.telling.at_rest(now) {
+                return;
+            }
+            slot.change_at_rest = false;
+            if !kept || member.stopped {
+                drop(slots);
+                self.announce(member_id);
+                return;
+            }
+        }
+        self.end_pane(member_id);
+        self.start_pane(&member);
     }
 
     fn start_as_new(self: &Arc<Self>, member_id: i64) {
@@ -1885,6 +1978,8 @@ impl BoardRuntime {
                 }
                 slot.start_error = None;
                 slot.told_unread = false;
+                // Started on what the member runs on now: a change waiting for rest is in it.
+                slot.change_at_rest = false;
                 let mut live = live;
                 let mut ended = std::mem::take(&mut slot.ended_before);
                 if !ended.is_empty() {
@@ -2376,6 +2471,10 @@ impl BoardRuntime {
         // What it is to be brought next: the telling is of that one.
         let newest = self.board.next_unread(member.id)?;
         let runs = self.runs_on(member);
+        let restarts_at_rest = self
+            .slots()
+            .get(&member.id)
+            .is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
         let (pane_id, start_error, started_on) = {
             let slots = self.slots();
             let slot = slots.get(&member.id);
@@ -2515,6 +2614,7 @@ impl BoardRuntime {
             held,
             stopped: member.stopped,
             started_on: started_on.filter(|_| running),
+            restarts_at_rest: restarts_at_rest && running,
             // Of the terminal that runs now: how it came to be on the conversation it is
             // on, and what was done about what the terminals before it left running.
             note: self

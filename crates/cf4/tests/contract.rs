@@ -63,6 +63,8 @@ typed_lines() {
 }
 stty -echo 2>/dev/null
 echo started >> "$steps.starts"
+# What it was started on: its model and its effort.
+echo "$STANDIN_MODEL $STANDIN_EFFORT" >> "$steps.models"
 # The conversation it was started on, as a harness that keeps its conversations has it: a
 # new one under a name, or an earlier one taken up by its name.
 if [ -n "$STANDIN_CONVERSATION" ]; then echo "$STANDIN_CONVERSATION" >> "$steps.conversations"; fi
@@ -1661,6 +1663,35 @@ fn a_members_own_arguments_naming_its_model_and_effort_are_what_the_board_shows_
     // Another model picked: that is what it runs on, and its other arguments stay.
     scene.cf4(&["team", "change", "w1", "--harness", "scripted", "--model", "m-2", "--effort", "low", "--", &file, "--keep"]);
     assert_eq!(shown(w1()), (Some("m-2".to_owned()), Some("m-2".to_owned()), Some("low".to_owned()), vec![file.clone(), "--keep".to_owned()]));
+}
+
+#[test]
+fn a_coordinators_model_changed_in_its_harness_starts_its_terminal_again_on_its_conversation_once_at_rest() {
+    let scene = Scene::new(Door::TypedLine);
+    let file = scene.root.join("chief.steps");
+    // Its first turn takes a while: it is changed in the middle of it.
+    std::fs::write(&file, format!("cf4 inbox > /dev/null && touch {} && sleep 3\n", scene.o("busy"))).unwrap();
+    let steps = file.to_string_lossy().into_owned();
+    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
+    scene.cf4(&["team", "add", "chief", "--role", "chief", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &steps]);
+    scene.cf4(&["say", "chief", "Think about it."]);
+    wait(20, "the Chief to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "change", "chief", "--harness", "scripted", "--model", "m-2", "--effort", "high", "--", &steps]);
+    // In its turn, it goes on: the change waits for the turn to end.
+    let chief = member_shown(&scene, "chief");
+    assert!(chief.restarts_at_rest, "{chief:?}");
+    assert_eq!(chief.started_on.as_deref(), Some("scripted (m-1 · low)"));
+    assert_eq!(read("starts").lines().count(), 1);
+    // Then it is started again on its own conversation, with the new model and effort.
+    wait(30, "the Chief to be started again", || read("starts").lines().count() == 2);
+    assert_eq!(read("models").lines().collect::<Vec<_>>(), ["m-1 low", "m-2 high"]);
+    let conversations: Vec<String> = read("conversations").lines().map(str::to_owned).collect();
+    let name = conversations[0].strip_prefix("new ").unwrap();
+    assert_eq!(conversations, [format!("new {name}"), format!("taken up {name}")]);
+    let chief = member_shown(&scene, "chief");
+    assert!(!chief.restarts_at_rest && chief.started_on.is_none() && chief.running, "{chief:?}");
+    // Its turn was not cut: it ended before the new terminal began.
+    assert_eq!(read("turn").trim(), "1");
 }
 
 #[test]

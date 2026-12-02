@@ -498,9 +498,13 @@ impl Board {
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
         self.ledger
             .member_change(member.id, runs.harness, runs.model, runs.effort, runs.model_name, runs.args)?;
-        // Changed, it starts afresh: a conversation of what it ran before is not taken up
-        // on what it runs next.
-        self.ledger.conversations_forget_for_member(member.id)?;
+        // On another harness it starts afresh: a conversation of the harness it ran before is
+        // not taken up on the one it runs next. Within its harness, its conversations go on
+        // with the model and effort it is given now (a flag wins over the conversation's own
+        // model: ConsensFlow 3's probe), and a Save that changed nothing loses none.
+        if member.harness != runs.harness {
+            self.ledger.conversations_forget_for_member(member.id)?;
+        }
         self.ledger
             .member(member.id)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))

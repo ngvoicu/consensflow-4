@@ -133,7 +133,10 @@ export function harnessName(harness: string): string {
  */
 export function memberLine(member: MemberView): string {
   const runsOn = [harnessName(member.harness), member.modelName ?? member.model, member.effort].filter(Boolean).join(" · ");
-  return member.startedOn === null ? runsOn : `${runsOn}, from its next start`;
+  if (member.startedOn === null) {
+    return runsOn;
+  }
+  return member.restartsAtRest ? `${runsOn}, as soon as its terminal is at rest` : `${runsOn}, from its next start`;
 }
 
 /**
@@ -144,7 +147,7 @@ export function runsNow(member: MemberView): string | null {
   if (member.startedOn === null) {
     return null;
   }
-  // The board says it as `harness` or `harness (model)`.
+  // The board says it as `harness`, `harness (model)` or `harness (model · effort)`.
   const [, harness = member.startedOn, model] = /^(\S+)(?: \((.*)\))?$/.exec(member.startedOn) ?? [];
   return `Its terminal runs ${[harnessName(harness), model].filter(Boolean).join(" · ")}`;
 }

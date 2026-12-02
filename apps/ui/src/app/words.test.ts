@@ -14,7 +14,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   status: null,
   unread: 0,
   held: null,
-  stopped: false, startedOn: null, note: null, ownHands: false,
+  stopped: false, startedOn: null, restartsAtRest: false, note: null, ownHands: false,
   tier: "standard",
   ...over,
 });
@@ -111,6 +111,10 @@ describe("the window's words", () => {
     expect(runsNow(member({ harness: "pi", startedOn: "claude" }))).toBe("Its terminal runs Claude Code");
     // A member that runs what it is set to says nothing of it.
     expect(runsNow(member({}))).toBeNull();
+    // A Chief or a lead changed within its harness: its terminal is started again once at rest.
+    const atRest = member({ harness: "pi", model: "big", effort: "high", startedOn: "pi (small · low)", restartsAtRest: true });
+    expect(memberLine(atRest)).toBe("Pi · big · high, as soon as its terminal is at rest");
+    expect(runsNow(atRest)).toBe("Its terminal runs Pi · small · low");
     expect(memberLine(member({ harness: "pi", model: "big" }))).toBe("Pi · big");
   });
 

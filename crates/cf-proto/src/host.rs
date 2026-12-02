@@ -20,7 +20,9 @@ use crate::osc7501::Osc7501Record;
 // and those that could not be are said.
 // 8: a task given to a worker that is busy waits in line for it.
 // 9: human approval required: what one team member writes to another waits for the person.
-pub const PROTOCOL_VERSION: u32 = 11;
+// 12: a Chief's or a lead's model changed within its harness starts its terminal again on its
+// conversation once it is at rest (`MemberView::restarts_at_rest`).
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

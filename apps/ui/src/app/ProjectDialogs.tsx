@@ -650,7 +650,12 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     setBusy(false);
     if (answer.reply.reply === "memberChanged") {
       const now = answer.reply.member;
-      setSaid(`${now.name} runs on ${harnessName(now.harness)} from its next start.${now.running ? " The terminal it has now goes on as it was started: Stop it and Start it to change it now." : ""}`);
+      const on = [harnessName(now.harness), now.modelName ?? now.model, now.effort].filter(Boolean).join(" · ");
+      setSaid(
+        now.restartsAtRest
+          ? `${now.name} runs on ${on}: its terminal is started again on its own conversation as soon as it is at rest (between turns, nothing being told to it, nobody typing in it).`
+          : `${now.name} runs on ${on} from its next start.${now.running ? " The terminal it has now goes on as it was started: Stop it and Start it to change it now." : ""}`,
+      );
     } else if (answer.reply.reply === "member") {
       setSaid(`${answer.reply.member.name} is on the board.`);
     }

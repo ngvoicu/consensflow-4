@@ -188,6 +188,15 @@ impl Telling {
         self.in_turn
     }
 
+    /// Whether the pane may be ended and started again now with nothing cut: its harness has
+    /// reported idle and stayed so for its settle time, no turn is under way, nothing of the
+    /// board's is being told to it, the person has nothing in its prompt and has left it
+    /// alone, and no screen of the harness's own is open. A coordinator whose model was
+    /// changed within its harness is started again on its conversation then.
+    pub fn at_rest(&self, now_ms: u64) -> bool {
+        self.idle_seen && !self.in_turn && self.told.is_none() && self.may_write(now_ms).is_ok()
+    }
+
     /// Keys the person typed into the pane.
     pub fn keys(&mut self, now_ms: u64, bytes: &[u8]) {
         self.keys_at_ms = Some(now_ms);
@@ -523,6 +532,33 @@ mod tests {
             telling.status(1, Some(state));
             assert_eq!(telling.in_turn(), in_turn, "{state:?}");
         }
+    }
+
+    #[test]
+    fn a_pane_is_at_rest_only_between_turns_with_nothing_being_told_and_the_person_away() {
+        let mut t = Telling::new(TYPED, SETTLE, 0);
+        // Not before its harness has reported idle, and stayed so for its settle time.
+        assert!(!t.at_rest(1000));
+        t.status(0, Some(Idle));
+        assert!(!t.at_rest(300));
+        assert!(t.at_rest(1000));
+        // A line of the board's in its prompt, then sent: being told.
+        t.line_typed(1000, 1);
+        assert!(!t.at_rest(1200));
+        t.enter_pressed(1300);
+        assert!(!t.at_rest(1400));
+        // A turn under way, through a question in the middle of it.
+        t.status(1500, Some(Working));
+        t.read();
+        assert!(!t.at_rest(5000));
+        t.status(5000, Some(Blocked));
+        assert!(!t.at_rest(9000));
+        t.status(9000, Some(Done));
+        assert!(t.at_rest(10_000));
+        // The person typing in its prompt, and a draft they left there.
+        t.keys(10_000, b"half a thought");
+        assert!(!t.at_rest(11_000));
+        assert!(!t.at_rest(600_000));
     }
 
     #[test]

@@ -24,7 +24,7 @@ const worker = (blocked: boolean): MemberView => ({
   unread: 0,
   held: null,
   stopped: false,
-  startedOn: null,
+  startedOn: null, restartsAtRest: false,
   note: null,
   ownHands: false,
   tier: "standard",

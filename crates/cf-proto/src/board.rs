@@ -267,6 +267,13 @@ pub struct MemberView {
     /// next terminal is started on, and `status` is this one's.
     #[serde(default)]
     pub started_on: Option<String>,
+    /// A Chief or a lead changed within its harness while its terminal runs: that terminal is
+    /// started again on its own conversation, on what the member runs on now, as soon as it
+    /// is between turns with nothing being told to it and the person away from it. False
+    /// where it goes on as it was started until it is stopped (its conversation is not kept,
+    /// or another harness: Switch).
+    #[serde(default)]
+    pub restarts_at_rest: bool,
     /// Something its reader should know of the terminal that runs now, and that holds
     /// nothing back: its conversation could not be taken up, and it was started on a new
     /// one.
@@ -575,7 +582,8 @@ pub enum BoardReply {
         project: ProjectView,
     },
     /// What a member runs on was changed. It runs on it from its next start: `member.running`
-    /// says whether a terminal started before is still up.
+    /// says whether a terminal started before is still up, and `member.restarts_at_rest`
+    /// whether that terminal is started again on its conversation as soon as it is at rest.
     MemberChanged {
         member: MemberView,
     },

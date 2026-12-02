@@ -423,6 +423,7 @@ mod tests {
             held: None,
             stopped: false,
             started_on: None,
+            restarts_at_rest: false,
             note: None,
         }
     }

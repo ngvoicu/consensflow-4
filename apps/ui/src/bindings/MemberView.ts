@@ -55,6 +55,14 @@ stopped: boolean,
  */
 startedOn: string | null, 
 /**
+ * A Chief or a lead changed within its harness while its terminal runs: that terminal is
+ * started again on its own conversation, on what the member runs on now, as soon as it
+ * is between turns with nothing being told to it and the person away from it. False
+ * where it goes on as it was started until it is stopped (its conversation is not kept,
+ * or another harness: Switch).
+ */
+restartsAtRest: boolean, 
+/**
  * Something its reader should know of the terminal that runs now, and that holds
  * nothing back: its conversation could not be taken up, and it was started on a new
  * one.
