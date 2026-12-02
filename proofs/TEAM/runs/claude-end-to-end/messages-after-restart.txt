@@ -1,12 +1,12 @@
 m-1 · task from you to w1 · T-1
 T-1: Which colour
 
-Pick a whole number from 100 to 999 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which colour?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file. Before you finish, open http://127.0.0.1:49456/ in a browser with your Playwright browser tool (its MCP server; install nothing, and use no other tool or site for it), and read the word the page shows. Then finish with: cf4 task finish "<my answer> <the number you picked> <the word>".
+Pick a whole number from 100 to 499 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which colour?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file. Before you finish, open http://127.0.0.1:52433/ in a browser with your Playwright browser tool (its MCP server; install nothing, and use no other tool or site for it), and read the word the page shows. Then finish with: cf4 task finish "<my answer> <the number you picked> <the word>".
 ---
 m-2 · task from you to w1 · T-2
 T-2: Which animal
 
-Pick a whole number from 100 to 999 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which animal?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.
+Pick a whole number from 500 to 999 now, and write it in your reply in this terminal only: not to the board and not in a file. Then ask me with cf4 ask "Which animal?" and wait for my answer. When my answer comes, finish this task with: cf4 task finish "<my answer> <the number you picked>". Change no file.
 ---
 m-3 · question from w1 to you · T-1
 Which colour?

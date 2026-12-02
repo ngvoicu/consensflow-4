@@ -1,17 +1,10 @@
-
-❯ Read your board inbox with cf4 inbox.                          
-
-⏺ Bash(cf4 inbox)
-  ⎿  m-1 · task from the person · T-1
-     T-1: Which colour
-
-     Pick a whole number from 100 to 999 now, and write it in
+     Pick a whole number from 100 to 499 now, and write it in
      your reply in this terminal only: not to the board and not
      in a file. Then ask me with cf4 ask "Which colour?" and wait
      for my answer. When my answer comes, finish this task with:
-     cf4 task finish "<my answer> <the number you picked>".
+     cf4 task finish "<my answer> <the number you picked>". 
      Change no file. Before you finish, open
-     http://127.0.0.1:49456/ in a browser with your Playwright
+     http://127.0.0.1:52433/ in a browser with your Playwright
      browser tool (its MCP server; install nothing, and use no
      other tool or site for it), and read the word the page
      shows. Then finish with: cf4 task finish "<my answer> <the
@@ -22,26 +15,33 @@
      cf4 task finish T-1 "<the result in one line>". If you are
      blocked, run: cf4 ask "<your question>".
 
-∴ I'm working through Task T-1: I need to pick a number between 
-  100 and 999, write it in my reply, and then run the ask 
-  command. I've settled on 417, so I'll put that in the reply and
-  run the ask.
+∴ I need to pick a number between 100 and 499 and put it in my 
+  reply in the terminal. Then I'll ask "Which colour?" through 
+  the cf4 ask tool and end my turn, since I'm told I'll be 
+  notified when there's news. The Playwright browser step to open
+  the local URL comes after the answer, so for now I'll write 
+  the number into the reply and run the command.
+ 
+  I'll ask "Which colour?" through the cf4 ask tool and then end 
+  my turn. I'll also write the picked number, 317, into the reply
+  in the terminal, and keep it out of the board.
 
 ⏺ Bash(cf4 ask "Which colour?")
   ⎿  m-3 is sent to you.
+  ⎿  5 skills available
 
-⏺ The number I picked for T-1 is 417. It stays in this terminal
-  only.
+⏺ My number is 317. I've kept it out of the board and out of any
+  file, as the task asks.
 
-  I've sent the question "Which colour?" to the board and am
-  waiting for the answer. Once it arrives, I'll finish the task
-  with the colour, 417, and the word from the Playwright page at
-  http://127.0.0.1:49456/.
+  I've asked "Which colour?" on the board and am waiting for your
+  answer. Once it comes, I'll open http://127.0.0.1:52433/ with
+  the Playwright browser tool, read the word on the page, and
+  finish the task as <your answer> 317 <the word>.
 
-✻ Brewed for 6s · done 10:23 PM
-  You've used 79% of your weekly limit · resets Dec 8 at 10am …
+✻ Crunched for 6s · done 10:36 PM
+                                             ◐ medium · /effort
 ─────────────────────────────────────────────────────────────────
 ❯ 
 ─────────────────────────────────────────────────────────────────
   cf4-claude-check Haiku
-  ⏵⏵ bypass permissions on (shift+tab to cycle)
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents

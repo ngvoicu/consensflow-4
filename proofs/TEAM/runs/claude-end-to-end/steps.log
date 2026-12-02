@@ -1,10 +1,11 @@
 picked from claude's list: "claude-haiku-5-5 at its own effort (4 listed)"
-the page for the browser: http://127.0.0.1:49456/, its word harbour
-stop 1: the host's process before it: 80645
+the page for the browser: http://127.0.0.1:52433/, its word falcon
+stop 1: the host's process before it: 10930
 stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
-stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.epZYEJ/home/host.sock)
-stop 1: the host's process 80645 has ended (looked 0 more s after the board went quiet)
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.6lQxzo/home/host.sock)
+stop 1: the host's process 10930 has ended (looked 0 more s after the board went quiet)
 terminals after the restart: T-1:running T-2:running
-T-1: result "green 417 harbour"; its number 417 was on its own screen before the restart
-T-1 read green from the page; the page's visits: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36;
-T-2: result "fox 427"; its number 427 was on its own screen before the restart
+T-1: result "green 317 falcon"; its number 317 was on its own screen before the restart
+T-1's terminal as the page was visited: ⏺ plugin:playwright:playwright - Navigate to a URL (MCP)(url: "http://127.0.0.1:52433/");⏺ plugin:playwright:playwright - Page snapshot (MCP);
+T-1 read falcon from the page; the page's visits: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36;
+T-2: result "fox 734"; its number 734 was on its own screen before the restart
