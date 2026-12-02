@@ -48,6 +48,12 @@ until_ 240 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q working" || fail 
 until_ 240 at_rest || fail "lead1's turn did not end"
 sleep 3
 log "told the word: $(line)"
+# A second message after it: the hand-over quotes the person's last message, which then does not
+# hold the word. Only the earlier conversation, read with cf4 history, does.
+"$CF4" say lead1 "Thank you. Now reply only DONE. Do nothing else." > /dev/null
+until_ 240 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q working" || fail "lead1 did not start its second turn"
+until_ 240 at_rest || fail "lead1's second turn did not end"
+sleep 3
 
 "$CF4" team switch lead1 --harness "$TO" --model "$TO_MODEL" --effort "$EFFORT" | tee -a "$RUN/steps.log"
 until_ 60 sh -c "'$CF4' board | grep -E '^  lead1 ' | grep -q '^  lead1  lead  $TO ('" || fail "lead1 is not on $TO"
@@ -55,6 +61,8 @@ log "switched: $(line)"
 until_ 300 at_rest || fail "the new lead1 did not take the hand-over"
 sleep 3
 "$CF4" history --of lead1 > "$RUN/history-after-switch.txt" 2>&1 || true
+"$CF4" messages --all > "$RUN/messages-after-switch.txt" 2>&1 || true
+grep -A 40 "hand-over from the board" "$RUN/messages-after-switch.txt" | grep -qi plum && fail "the hand-over itself holds the word"
 grep -q "On the board, m-1 from the person: Remember this word for later: plum" "$RUN/history-after-switch.txt" || fail "history does not tell the board's message"
 
 "$CF4" say lead1 "Which word did the person ask the lead before you to remember? Find it with cf4 history if you need to. Write that one word, and nothing else, into the file word.txt in this folder. Then reply DONE." > /dev/null

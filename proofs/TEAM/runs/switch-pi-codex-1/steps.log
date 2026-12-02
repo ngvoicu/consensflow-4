@@ -1,0 +1,9 @@
+13:14:34 lead1:   lead1  lead  pi (openai/gpt-5.6-luna · low)  not running
+13:14:44 told the word:   lead1  lead  pi (openai/gpt-5.6-luna · low)  idle (turn ended)
+lead1 is switched to codex (gpt-5.6-luna · low) once its turn ends: its terminal is then closed, and a new conversation is started there and handed what is open.
+13:14:45 switched:   lead1  lead  codex (gpt-5.6-luna · low)  reports nothing; see: cf4 screen lead1  1 unread  held: its harness has not reported idle yet
+13:15:23 word.txt: plum
+lead1 is switched to pi (openai/gpt-5.6-luna · low): a new conversation, handed what is open; cf4 history reads the earlier ones.
+13:15:40 back:   lead1  lead  pi (openai/gpt-5.6-luna · low)  idle (turn ended)
+13:15:40 PASS: told on pi, switched to codex, found the word with cf4 history, switched back
+13:15:41 kept: /tmp/cf4-live-switch.V20xp6

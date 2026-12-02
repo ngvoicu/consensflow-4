@@ -1,0 +1,37 @@
+m-1 · note from you to lead1
+Remember this word for later: plum. Reply only OK. Do nothing else: no file, no command.
+---
+m-2 · note from lead1 to you
+OK
+---
+m-3 · hand-over from board to lead1
+You are lead lead1 now. The person switched lead lead1 from pi (openai/gpt-5.6-luna · low) to you, codex (gpt-5.6-luna · low). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+The person's last message to the earlier lead on the board: "Remember this word for later: plum. Reply only OK. Do nothing else: no file, no command."
+
+Nothing on the board waits on you.
+
+Then tell the person, in one line, that you have taken over and what you see as next.
+---
+m-4 · note from lead1 to you
+I’ve taken over lead1; history shows the prior handover was completed, and nothing currently waits on me.
+---
+m-5 · note from you to lead1
+Which word did the person ask the lead before you to remember? Find it with cf4 history if you need to. Write that one word, and nothing else, into the file word.txt in this folder. Then reply DONE.
+---
+m-6 · note from lead1 to you
+DONE
+---
+m-7 · hand-over from board to lead1
+You are lead lead1 now. The person switched lead lead1 from codex (gpt-5.6-luna · low) to you, pi (openai/gpt-5.6-luna · low). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+The person's last message to the earlier lead on the board: "Which word did the person ask the lead before you to remember? Find it with cf4 history if you need to. Write that one word, and nothing else, into the file word.txt in this folder. Then reply DONE."
+
+Nothing on the board waits on you.
+
+Then tell the person, in one line, that you have taken over and what you see as next.
+---

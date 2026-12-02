@@ -1,0 +1,11 @@
+The history of lead1, page 1 of 1: the most recent.
+
+── lead1 on pi (openai/gpt-5.6-luna · low), 2026-12-02 11:15 UTC to 2026-12-02 11:16 UTC ──
+
+On the board, m-1 from the person: Remember this word for later: plum. Reply only OK. Do nothing else: no file, no command.
+
+On the board, m-2 to the person: OK
+
+On the board, m-3 from the person: Thank you. Now reply only DONE. Do nothing else.
+
+On the board, m-4 to the person: DONE

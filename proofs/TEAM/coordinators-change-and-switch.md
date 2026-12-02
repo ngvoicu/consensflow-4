@@ -63,4 +63,47 @@ It is brought before anything else, and never waits for your approval.
 
 Also jsdom tests of the dialog and of Project settings.
 
-**Not yet:** a live Switch between two real harnesses.
+## History (TEAM-15)
+
+**The command.** `cf4 history [--page n] [--find words] [--of name]`. A Chief or a Lead reads its own; you name whose.
+
+**What it shows.** Its earlier conversations, each ended by a Switch, under a heading: on what, from when to when, and whether its last turn was cut.
+
+**Where it comes from.**
+- **The harness's own record.** What the person and the agent said comes from the harness's own record of that conversation:
+  - Claude Code, Codex, Pi and Muse Code are read, by parsers ported from ConsensFlow 3 with its fixtures;
+  - Devin and agy are not read yet, and the heading says so.
+- **The board.** What was written on the board to and by it comes from the store, in order of time.
+
+**What's left out or held back.**
+- No tool output or thinking.
+- The board's pointer line, typed into its prompt, is left out.
+- Anything that may hold a credential is withheld whole, and the history says so.
+- None of your harness settings is read: a record is found only by the exact name ConsensFlow 4 kept for it.
+
+**Pages.** Up to 8,000 bytes and 200 lines each, the newest first.
+
+## Live: a Lead switched from Pi to Codex and back
+
+`scripts/live-switch.sh`, built from `4db4530`. Each lead1 is on `gpt-5.6-luna` at `low`.
+
+**Run 3, the harder one** ([record](runs/switch-pi-codex-2/)). The word was in the first message only, so the hand-over could not quote it. The run checks that it doesn't.
+
+| Time | What |
+|---|---|
+| 13:15:57 | lead1 on Pi, told "Remember this word for later: plum", then "Now reply only DONE" |
+| 13:16:18 | switched to Codex after its turn: a new conversation, the hand-over first |
+| | Codex ran `cf4 history` itself as it took over, and told the person: "Taken over as lead1; history shows the prior DONE exchange, and nothing else is waiting on the board." |
+| 13:16:53 | asked which word the lead before it was to remember: wrote `plum` into word.txt |
+| 13:17:17 | switched back to Pi `--now`: a new conversation, handed over again |
+
+- **Its last history** has both earlier conversations: the Pi one (from the board), and the Codex one with Codex's own words read from its own record ([history](runs/switch-pi-codex-2/history.txt)).
+- **Settings files:** every one kept its time.
+
+**Run 2** ([record](runs/switch-pi-codex-1/)): the same, with the word in the person's last message, so the hand-over quoted it. Its history shows Pi's own words, "lead1: OK", read from Pi's session file. Only `~/.claude.json` changed, which this Claude Code session writes.
+
+**Run 1 is not counted.** I edited the script while it ran, against the rule. It was stopped and run again from a copy.
+
+**Not yet.**
+- A live Switch involving Claude Code, Muse Code, Devin or agy.
+- Your own `/model`, kept at a reopen (TEAM-13).

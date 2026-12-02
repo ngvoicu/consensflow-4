@@ -1,0 +1,40 @@
+› Read your board inbox with cf4 inbox.
+• Ran cf4 history
+  └ On the board, m-3 from the person: Thank you. Now reply only DONE. Do nothing else.
+ 
+    On the board, m-4 to the person: DONE
+    + 8 lines (⌃t to expand)                                                                                            
+ 
+• Called cf-board.say
+  └ m-6 is sent to you.
+    + Show details                                                                                                      
+ 
+• Taken over as lead1; history shows the prior DONE exchange, and nothing else is waiting.
+ 
+  Worked for 17s • 13:16                                                                                                
+ 
+ 
+› Read your board inbox with cf4 inbox.
+ 
+ 
+• I’m checking the cf4 board inbox for the next instruction.
+ 
+• Called cf-board.inbox_read
+  └ Which word did the person ask the lead before you to remember? Find it with cf4 history if you need to. Write that …
+ 
+    The person you work for wrote this to you. Do what it asks of you now. To tell the person something, run: cf4 say y…
+    + Show details                                                                                                      
+ 
+• The inbox asks me to recover the remembered word and write it to word.txt; I’m doing that now.
+ 
+• Added word.txt (+1 -0)
+    1 +plum
+    + Show details                                                                                                      
+ 
+• Working (5s • esc to interrupt)
+ 
+ 
+› Ask Codex to do anything
+ 
+  GPT-5.6-Luna low · /private/tmp/cf4-live-switch.4mm2ij/project · Read your board inbox with cf4 inbox.
+  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view

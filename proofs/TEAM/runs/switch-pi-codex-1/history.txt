@@ -1,0 +1,33 @@
+The history of lead1, page 1 of 1: the most recent.
+
+── lead1 on pi (openai/gpt-5.6-luna · low), 2026-12-02 11:14 UTC to 2026-12-02 11:14 UTC ──
+
+On the board, m-1 from the person: Remember this word for later: plum. Reply only OK. Do nothing else: no file, no command.
+
+On the board, m-2 to the person: OK
+
+lead1: OK
+
+── lead1 on codex (gpt-5.6-luna · low), 2026-12-02 11:14 UTC to 2026-12-02 11:15 UTC ──
+
+On the board, m-3 from the board: You are lead lead1 now. The person switched lead lead1 from pi (openai/gpt-5.6-luna · low) to you, codex (gpt-5.6-luna · low). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+The person's last message to the earlier lead on the board: "Remember this word for later …
+
+lead1: I’m checking the cf4 board inbox now and will follow its current instruction.
+
+lead1: The inbox handed over lead1 and asks me to inspect the prior board history before proceeding; I’m doing that now.
+
+On the board, m-4 to the person: I’ve taken over lead1; history shows the prior handover was completed, and nothing currently waits on me.
+
+lead1: Read the cf4 inbox and history. I took over lead1; nothing currently waits on me.
+
+On the board, m-5 from the person: Which word did the person ask the lead before you to remember? Find it with cf4 history if you need to. Write that one word, and nothing else, into the file word.txt in this folder. Then reply DONE.
+
+lead1: I’m checking the cf4 board inbox for the next message.
+
+On the board, m-6 to the person: DONE
+
+lead1: Done. `word.txt` contains `plum`.
