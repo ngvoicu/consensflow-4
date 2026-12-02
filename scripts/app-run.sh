@@ -359,6 +359,9 @@ wait_for 60 "lead1 to start with the project" "M('lead1') and M('lead1')['runnin
 holds "M('w1')['role']=='worker' and M('w1')['tier']=='standard'" || fail "w1 is not a standard worker"
 holds "M('lead1')['args']==[] and M('w1')['args']==[]" || fail "a member was given arguments"
 pass "1 team: one Lead ($HARNESS) and one standard worker from the New project form, no Chief; model picked from $HARNESS's list: $PICKED; no arguments"
+# What lead1 runs on, as the board has it: a reopen leaves it so, with no "picked in its
+# terminal" (nobody typed a /model here).
+RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
 
 # 2. Human approval, from Project settings.
 door "window.__t.btn('Project settings'); return 1" > /dev/null
@@ -466,7 +469,10 @@ cf board > "$OUT/board-after.txt"
 cf messages --all > "$OUT/messages-after.txt"
 cmp -s "$OUT/messages-before.txt" "$OUT/messages-after.txt" || fail "the messages changed across the reopen"
 holds "F()['state']=='checked'" || fail "$FEATURE is not checked after the reopen"
-pass "11 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked"
+RUNS11=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+[ "$RUNS11" = "$RUNS1" ] || fail "lead1 runs on $RUNS11 after the reopens, not $RUNS1 as it was given"
+holds "'picked in its terminal' not in (M('lead1')['note'] or '')" || fail "lead1 is said to run on a model picked in its terminal: $(q "print(M('lead1')['note'])")"
+pass "11 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked; lead1 still on $RUNS1"
 
 # 11. What the Lead remembers.
 door "return window.__t.type('lead1', 'Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.')" > /dev/null
