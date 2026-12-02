@@ -51,6 +51,7 @@ From a scratch host on this Mac with `cf4 models <harness>`, reading only, with 
 | agy | 4 | 3 s |
 
 - **Claude Code** is read in a config folder of ConsensFlow's own (`<home>/model-lists/claude`), never `~/.claude`.
+- **Each dialog's opening starts each installed harness's program** for its list (no model turn). Codex's `app-server` may refresh and save its own login as it starts, as it does when you run it.
 - **Settings.** The settings files kept their times, `~/.claude.json` aside as above.
 
 ## How each harness is started without asking, and its model and effort
@@ -73,5 +74,20 @@ From a scratch host on this Mac with `cf4 models <harness>`, reading only, with 
 ## Not yet
 
 - **Claude Code's run without asking is not shown live.** It needs a folder Claude Code already trusts, and the app run's is a worktree of this repository. In bypass mode its commands would run unasked in a folder that shares this repository's git. That waits on you.
-- **agy was not run,** to spare its sign-in. Its list reads.
+- **agy's scenario was not run,** to spare its sign-in. But every New project and Project settings opening reads all installed harnesses' lists, `agy models` among them: about eight reads in these runs. agy still answered afterwards, signed in.
 - **A member is not yet named from its model,** as ConsensFlow 3 names one (`@claude-opus-5-5-high`). The names are still yours, prefilled `lead1` and `w1`. That moves to phase 6, the slots.
+
+## On Windows, at this code
+
+`scripts/e2e-windows.sh pi`, the command-line scenario: 7 of 7 in 56 s ([run](../CF4-W6/runs/e2e-pi-model-checked-passed.log)).
+- **The model was checked on Windows.** The host refused nothing: `openai/gpt-5.6-luna` was checked against Pi's own list, read on Windows, and the team members run at `low` effort (`pi (openai/gpt-5.6-luna · low)` on the board).
+- **Nothing was left behind.** No process was left running, and the settings files kept their times.
+- **The window on Windows was not rerun with the pickers.** Its last run (12 of 12) was before them.
+
+## A host of another ConsensFlow 4
+
+A host on your own home has run since 01:11 (on `~/.consensflow4`, with no project), on the protocol before this one.
+- **Before:** `cf4` and the window spoke to such a host as to their own. An old host drops a field it does not know, an effort, without a word.
+- **Now both refuse it,** and say what to do: `cf4 host stop`, then open the window again. `cf4 host stop` reaches a host of any version.
+- **Your store comes up to layout 25** as the new host opens it, with a copy of the old one kept beside it.
+
