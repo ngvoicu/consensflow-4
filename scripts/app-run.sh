@@ -84,11 +84,21 @@ quit_window() {
   if [ -n "$APP" ]; then kill "$APP" 2> /dev/null || true; wait "$APP" 2> /dev/null || true; fi
   APP=
 }
-stop_host() { CONSENSFLOW4_HOME="$RUN/home" "$ROOT/target/debug/cf4" host stop > /dev/null 2>&1 || true; }
+# Asks the host to stop: what cf4 said, and its exit code.
+stop_host() { CONSENSFLOW4_HOME="$RUN/home" "$ROOT/target/debug/cf4" host stop; }
+# The host processes run from this build, by name and the program's path (no command line read).
+host_pids() {
+  for pid in $(pgrep -x cf-host 2> /dev/null); do
+    [ "$(ps -o comm= -p "$pid" 2> /dev/null)" = "$ROOT/target/debug/cf-host" ] && echo "$pid"
+  done
+  return 0
+}
+host_alive() { kill -0 "$1" 2> /dev/null; }
 # A file of the project: written with printf's escapes, and read.
 put_file() { printf "$2" > "$PROJECT/$1"; }
 get_file() { cat "$PROJECT/$1"; }
 APP=
+HOST_ENDED=
 
 if [ -n "${WINDOWS_HOST:-}" ]; then
   . "$ROOT/scripts/app-run-windows.sh"
@@ -113,7 +123,7 @@ holds() { q "sys.exit(0 if ($1) else 1)" 2> /dev/null; }
 
 stop_all() {
   quit_window
-  stop_host
+  stop_host > "$OUT/host-stop-at-end.txt" 2>&1 || true
 }
 finish() {
   code=$1
@@ -213,16 +223,38 @@ window_up() {
   sleep 3
   door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
 }
-# The host stopped, and seen to be: it ends every terminal first, which takes longer on Windows.
+# The host stopped, and seen to be: the board no longer answers (cf4 says no host runs), and the
+# host's own process has ended. It ends every terminal first, which takes longer on Windows. What
+# cf4 host stop said is kept (host-stop-<n>.txt); HOST_ENDED says what was seen, for the verdict.
+STOPS=0
 host_down() {
-  stop_host
+  STOPS=$((STOPS + 1))
+  pids=$(host_pids | tr '\n' ' ' | sed 's/ *$//')
+  log "stop $STOPS: the host's process before it: ${pids:-none found}"
+  if stop_host > "$OUT/host-stop-$STOPS.txt" 2>&1; then code=0; else code=$?; fi
+  log "stop $STOPS: cf4 host stop exited $code: $(tr '\n' ' ' < "$OUT/host-stop-$STOPS.txt")"
   n=0
-  while cf project list > /dev/null 2>&1; do
+  while :; do
+    if cf project list > "$OUT/after-stop-$STOPS.txt" 2>&1; then said=0; else said=$?; fi
+    [ "$said" = 0 ] || break
     n=$((n + 1))
-    [ "$n" -le 30 ] || fail "the host still answers 30 s after it was stopped"
+    [ "$n" -le 30 ] || fail "the board still answers 30 s after the host was asked to stop (host-stop-$STOPS.txt)"
     sleep 1
   done
-  [ "$n" -eq 0 ] || log "the host stopped answering $n s after it was asked to stop"
+  grep -q "no ConsensFlow host is running" "$OUT/after-stop-$STOPS.txt" \
+    || fail "after the stop, cf4 project list exited $said, not for want of a host: $(head -3 "$OUT/after-stop-$STOPS.txt")"
+  log "stop $STOPS: the board stopped answering within $n s (cf4 project list exited $said: $(head -1 "$OUT/after-stop-$STOPS.txt"))"
+  HOST_ENDED="host process ${pids:-not found}"
+  for pid in $pids; do
+    m=0
+    while host_alive "$pid"; do
+      m=$((m + 1))
+      [ "$m" -le 30 ] || fail "the host's process $pid still runs 30 s after the board stopped answering"
+      sleep 1
+    done
+    log "stop $STOPS: the host's process $pid has ended (looked $m more s after the board went quiet)"
+  done
+  [ -z "$pids" ] || HOST_ENDED="host process $pids ended"
 }
 # Approves, in Review, the first message waiting for approval, and logs which.
 approve_one() {
@@ -352,8 +384,10 @@ cf approvals > "$OUT/approvals-pending-after.txt"
 cmp -s "$OUT/messages-pending.txt" "$OUT/messages-pending-after.txt" || fail "the messages changed across the host's restart"
 cmp -s "$OUT/approvals-pending.txt" "$OUT/approvals-pending-after.txt" || fail "what waits for approval changed across the host's restart"
 holds "F()['state']=='reopened'" || fail "$FEATURE is not reopened after the restart"
+STRIP=$(door "return window.__t.text('.foryou .strip[data-kind=approval] .strip-title')")
 [ "$(door "return window.__t.text('.foryou .strip[data-kind=approval]').length")" = 1 ] || fail "the reopened window does not show the waiting approval"
-pass "9 pending work intact: app quit and host stopped with an approval waiting; opened again, it still waits"
+log "the reopened window's approval strip: $STRIP"
+pass "9 pending work intact: app quit and host stopped with an approval waiting ($HOST_ENDED); opened again, it still waits, shown in For you: $STRIP"
 if [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ]; then
   door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
   log "pressed Resume after the restart"
@@ -388,7 +422,7 @@ cf board > "$OUT/board-after.txt"
 cf messages --all > "$OUT/messages-after.txt"
 cmp -s "$OUT/messages-before.txt" "$OUT/messages-after.txt" || fail "the messages changed across the reopen"
 holds "F()['state']=='checked'" || fail "$FEATURE is not checked after the reopen"
-pass "11 reopened with history intact: $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked"
+pass "11 reopened with history intact ($HOST_ENDED): $(grep -c '^m-' "$OUT/messages-after.txt") messages the same byte for byte; $FEATURE still checked"
 
 # 11. What the Lead remembers.
 door "return window.__t.type('lead1', 'Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.')" > /dev/null

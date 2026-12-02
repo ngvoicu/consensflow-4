@@ -27,10 +27,13 @@
 
 WIN=$WINDOWS_HOST
 WTARGET=x86_64-pc-windows-gnu
-# A PowerShell command on the Windows machine; its output with Windows' line ends taken out.
-win() { ssh -o BatchMode=yes "$WIN" "$1" | tr -d '\r'; }
+# A PowerShell command on the Windows machine; its output with Windows' line ends taken out, and
+# its exit code kept: without pipefail a pipeline ends with its last command's code (tr's 0), and
+# a host that was gone seemed to answer (scripts/tests/app-run-windows.sh). In a subshell, so
+# pipefail holds for this pipeline only.
+win() ( set -o pipefail; ssh -o BatchMode=yes "$WIN" "$1" | tr -d '\r' )
 
-WBASE=$(win '(Join-Path $env:LOCALAPPDATA "Temp\cf4-win-app")')
+WBASE=$(win '(Join-Path $env:LOCALAPPDATA "Temp\cf4-win-app")') || true
 [ -n "$WBASE" ] || { echo "$WIN does not answer over ssh" >&2; exit 2; }
 WBIN=$WBASE\\bin
 WRUN=$WBASE\\$(basename "$RUN")
@@ -111,8 +114,14 @@ quit_window() {
   APP=
 }
 stop_host() {
-  win "\$env:CONSENSFLOW4_HOME = '$WRUN\\home'; & '$WBIN\\cf4.exe' host stop" > /dev/null 2>&1 || true
+  win "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \$env:CONSENSFLOW4_HOME = '$WRUN\\home'; & '$WBIN\\cf4.exe' host stop; exit \$LASTEXITCODE"
 }
+# The host processes of this machine's bin folder, by the program's path (no command line read):
+# a run's hosts, one at a time.
+host_pids() {
+  win "Get-CimInstance Win32_Process -Filter \"Name = 'cf-host.exe'\" | Where-Object { \$_.ExecutablePath -eq '$WBIN\\cf-host.exe' } | ForEach-Object { \$_.ProcessId }"
+}
+host_alive() { [ -n "$(win "if (Get-Process -Id $1 -ErrorAction SilentlyContinue) { 'yes' }")" ]; }
 put_file() {
   b64=$(printf "$2" | base64)
   win "[IO.File]::WriteAllBytes('$PROJECT\\$1', [Convert]::FromBase64String('$b64'))"
