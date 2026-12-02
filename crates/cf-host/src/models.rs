@@ -178,6 +178,11 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
     let with = |args: &[String]| {
         let mut started = cf_process::Program::new(&path).args(args);
+        // A harness session's own variables, where the host was started inside one, are not
+        // handed to a read, as they are not to a terminal.
+        for (name, _) in env.iter().filter(|(name, _)| cf_panes::session_variables::is_session_variable(name)) {
+            started = started.without(name);
+        }
         if let Some(dir) = &cwd {
             started = started.cwd(dir);
         }

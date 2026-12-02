@@ -31,6 +31,8 @@ pub struct Program {
     args: Vec<OsString>,
     cwd: Option<PathBuf>,
     env: Vec<(OsString, OsString)>,
+    /// Variables of this program's own environment the started one is not given.
+    without: Vec<OsString>,
 }
 
 /// How a program ended and what it wrote.
@@ -55,7 +57,14 @@ impl Program {
             args: Vec::new(),
             cwd: None,
             env: Vec::new(),
+            without: Vec::new(),
         }
+    }
+
+    /// Leaves one variable of this program's own environment out of the started one's.
+    pub fn without(mut self, name: impl Into<OsString>) -> Self {
+        self.without.push(name.into());
+        self
     }
 
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
@@ -104,6 +113,9 @@ impl Program {
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
+        for name in &self.without {
+            command.env_remove(name);
+        }
         for (name, value) in &self.env {
             command.env(name, value);
         }
@@ -137,6 +149,9 @@ impl Program {
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
         }
+        for name in &self.without {
+            command.env_remove(name);
+        }
         for (name, value) in &self.env {
             command.env(name, value);
         }
@@ -158,6 +173,9 @@ impl Program {
             .stderr(Stdio::null());
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
+        }
+        for name in &self.without {
+            command.env_remove(name);
         }
         for (name, value) in &self.env {
             command.env(name, value);
@@ -246,6 +264,9 @@ impl Program {
             .stderr(Stdio::piped());
         if let Some(dir) = &self.cwd {
             command.current_dir(dir);
+        }
+        for name in &self.without {
+            command.env_remove(name);
         }
         for (name, value) in &self.env {
             command.env(name, value);
@@ -463,6 +484,17 @@ mod tests {
         let text = String::from_utf8(done.stdout).unwrap();
         let here = std::fs::canonicalize(tmp.path()).unwrap();
         assert_eq!(text, format!("{}\nhanded down", here.display()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_left_out_is_not_handed_down() {
+        let done = Program::new("/bin/sh")
+            .args(["-c", "printf '%s' \"${HOME:+home}${PATH:+ path}\""])
+            .without("HOME")
+            .output()
+            .unwrap();
+        assert_eq!(done.stdout, b" path");
     }
 
     #[test]
