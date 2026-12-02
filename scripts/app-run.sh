@@ -23,6 +23,8 @@
 #   EFFORT=<effort> the effort for both, one the model lists; else the model's own default
 #   LIMIT=<s>       how long each wait may take (default 600)
 #   BUILD=0         use what is already built
+#   PROJECT_DIR=<d> the project's folder: one you made for this, empty, and trusted once in the
+#                   harness (Claude Code: ~/cf4-claude-check); emptied again at the end
 #
 # Each harness's adapter trusts the project's folder for the launch itself. Claude Code has no
 # such flag: its project is a worktree of this repository, whose trust it takes, and the worktree
@@ -60,7 +62,11 @@ settings_times() {
 # Makes the project's folder, with a README, and sets PROJECT.
 make_project() {
   PROJECT=$RUN/project
-  if [ "$HARNESS" = claude ]; then
+  if [ -n "${PROJECT_DIR:-}" ]; then
+    # A folder of the person's, for this alone: used only when it is empty, and left so.
+    [ -d "$PROJECT_DIR" ] && [ -z "$(ls -A "$PROJECT_DIR")" ] || { echo "PROJECT_DIR must be an empty folder: $PROJECT_DIR" >&2; exit 2; }
+    PROJECT=$(cd "$PROJECT_DIR" && pwd -P)
+  elif [ "$HARNESS" = claude ]; then
     git -C "$ROOT" worktree add -q --detach "$PROJECT" HEAD
   else
     mkdir -p "$PROJECT"
@@ -69,7 +75,10 @@ make_project() {
   settings_times > "$OUT/settings-before.txt"
 }
 remove_project() {
-  if [ "$HARNESS" = claude ]; then git -C "$ROOT" worktree remove --force "$PROJECT" 2> /dev/null || true; fi
+  if [ -n "${PROJECT_DIR:-}" ]; then
+    # What the run made in it, and nothing of the folder itself.
+    find "$PROJECT" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2> /dev/null || true
+  elif [ "$HARNESS" = claude ]; then git -C "$ROOT" worktree remove --force "$PROJECT" 2> /dev/null || true; fi
   [ -f "$OUT/settings-after.txt" ] || settings_times > "$OUT/settings-after.txt" 2> /dev/null || true
 }
 build_all() {
@@ -183,6 +192,17 @@ PROMPTS=0
 LAST_PROMPT=
 SAME_PROMPT=0
 answer_prompts() {
+  # A harness that wants the person's sign-in: the run stops there, with nothing typed to it.
+  signing=$(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and 'sign in' in (((m['status'] or {}).get('msg') or '') + ' ' + (m['held'] or '')).lower().replace('-', ' ')))")
+  if [ "$HARNESS" = agy ]; then
+    for name in $(q "print(' '.join(m['name'] for m in b['members'] if m['running']))"); do
+      cf screen "$name" 2> /dev/null | grep -qi 'sign in\|sign-in\|signin' && signing="$signing $name"
+    done
+  fi
+  if [ -n "$(printf '%s' "$signing" | tr -d ' ')" ]; then
+    for name in $signing; do cf screen "$name" > "$OUT/sign-in-$name.txt" 2>&1 || true; done
+    fail "$signing needs your sign-in: stopped, nothing typed (sign-in-*.txt)"
+  fi
   blocked=$(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and (m['status'] or {}).get('state')=='blocked'))")
   for name in $blocked; do
     msg=$(q "print((M('$name')['status'] or {}).get('msg') or '')")
