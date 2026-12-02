@@ -16,12 +16,15 @@
 //! Left out: a message Muse accepted of another kind or surface, the model's thinking, tool
 //! calls and their results, and what Muse or a hook put in the conversation itself (a context
 //! block, a hook's run, a delivery to the agent).
+//!
+//! What the conversation last ran on is its newest turn's model, and whether Muse moved to it
+//! by itself ([`last_used`]).
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::record::{field, lines, plain_name, text_of, Draft, Entry, RecordAt, RecordPlace, Who};
+use crate::record::{field, lines, plain_name, text_of, Draft, Entry, LastUsed, RecordAt, RecordPlace, Who};
 
 /// Where Muse Code keeps the log of the session `name`: `session.jsonl` in the folder named
 /// for the session, in a folder of the day it began (`YYYY/MM/DD`) under `muse/sessions` in
@@ -139,6 +142,92 @@ fn messages_text(messages: Option<&Value>) -> String {
         .join("\n")
 }
 
+/// What a line of a session's log says of the model.
+enum Said {
+    /// The model a turn runs on (`run.model.configured`), where its line names one.
+    Turn { model: Option<String>, at_ms: Option<u64> },
+    /// A switch Muse applied (`runtime.model_reconfigure.completed`): whether it completed, the
+    /// model it put the session on, and whether it put a resumed session back on its launch's
+    /// model (`previous.source` is `replay`).
+    Moved { completed: bool, to: Option<String>, replay: bool },
+    /// A command typed at Muse's prompt (`command.invoked`): whether it is a `/model`.
+    Command { asks_for_a_model: bool },
+}
+
+/// What a session's log says its conversation last ran on, as ConsensFlow 3 reads it
+/// (`muse/last_used.rs`): the model of the newest `run.model.configured`, which Muse writes for
+/// each turn it runs, and whether Muse moved to it by itself. A move is a completed
+/// `runtime.model_reconfigure.completed` to that model since the turn before; it is Muse's own
+/// unless the person typed a `/model` just before it (`command.invoked`, never seen live), or
+/// Muse put a resumed session back on its launch's model. A `/model` writes its switch at once,
+/// and the next turn's line names the model: until that turn, the one before it. The log keeps
+/// no effort for a turn, and the session index's `model_id`, the session's first model whatever
+/// came after, is not read.
+pub(super) fn last_used(text: &str) -> Option<LastUsed> {
+    let said: Vec<Said> = lines(text).filter_map(|line| said_of(&line)).collect();
+    let mut used: Option<LastUsed> = None;
+    // The move to the model used is found, and the walk back looks for who asked for it.
+    let mut moved = false;
+    for line in said.iter().rev() {
+        match (&mut used, line) {
+            (None, Said::Turn { model: Some(model), at_ms }) => {
+                used = Some(LastUsed { model: model.clone(), effort: None, at_ms: *at_ms, by_harness: false });
+            }
+            (None, _) => {}
+            (Some(used), Said::Moved { completed, to, replay }) if !moved => {
+                if !completed || to.as_deref() != Some(used.model.as_str()) {
+                    continue;
+                }
+                if *replay {
+                    break;
+                }
+                // Muse's own, unless the person's `/model` came just before it.
+                used.by_harness = true;
+                moved = true;
+            }
+            (Some(_), Said::Command { .. }) if !moved => {}
+            (Some(used), Said::Command { asks_for_a_model }) => {
+                if *asks_for_a_model {
+                    used.by_harness = false;
+                }
+                break;
+            }
+            // An earlier turn, or an earlier move: nothing before it says how this one came.
+            (Some(_), Said::Turn { .. } | Said::Moved { .. }) => break,
+        }
+    }
+    used
+}
+
+/// What a line says of the model, where it says anything.
+fn said_of(line: &Value) -> Option<Said> {
+    let record = field(field(Some(line), "payload"), "record");
+    let said = match text_of(Some(line), "payload_type")? {
+        "run.model.configured" => Said::Turn {
+            model: model_id(record).map(str::to_owned),
+            at_ms: recorded_ms(line),
+        },
+        "runtime.model_reconfigure.completed" => Said::Moved {
+            completed: text_of(record, "apply_outcome") == Some("completed"),
+            to: model_id(field(record, "effective")).map(str::to_owned),
+            replay: text_of(field(record, "previous"), "source") == Some("replay"),
+        },
+        "command.invoked" => Said::Command {
+            asks_for_a_model: text_of(record, "command").is_some_and(|command| {
+                let command = command.trim_start();
+                command == "/model" || command.starts_with("/model ")
+            }),
+        },
+        _ => return None,
+    };
+    Some(said)
+}
+
+/// The model a record names, where it names one.
+fn model_id(record: Option<&Value>) -> Option<&str> {
+    text_of(record, "model_id").filter(|model| !model.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -244,6 +333,160 @@ mod tests {
         assert_eq!(said(&entries(&text(&lines))), [(Who::Agent, "final", Some(2_000))]);
         let lines = [message("no time", None)];
         assert_eq!(said(&entries(&text(&lines))), [(Who::Agent, "no time", None)]);
+    }
+
+    fn envelope(payload_type: &str, payload: Value) -> Value {
+        json!({"schema_version": 1, "record_type": "event", "payload_type": payload_type, "payload": payload})
+    }
+
+    /// The model a turn runs on, as Muse 1.4.14 writes it for each turn.
+    fn configured(model: &str) -> Value {
+        envelope("run.model.configured", json!({"kind": "run_model", "record": {"model_id": model, "source": "startup"}}))
+    }
+
+    fn reconfigured(from: &str, to: &str, previous_source: &str) -> Value {
+        envelope(
+            "runtime.model_reconfigure.completed",
+            json!({"record": {
+                "apply_outcome": "completed",
+                "previous": {"model_id": from, "source": previous_source},
+                "effective": {"model_id": to, "source": "model_reconfigure"},
+            }}),
+        )
+    }
+
+    fn command(typed: &str) -> Value {
+        envelope("command.invoked", json!({"record": {"command": typed}}))
+    }
+
+    fn ran_on(model: &str, by_harness: bool) -> Option<LastUsed> {
+        Some(LastUsed { model: model.to_owned(), effort: None, at_ms: None, by_harness })
+    }
+
+    #[test]
+    fn the_newest_turns_model_is_the_one_last_run_on_when_its_line_was_written() {
+        let mut newest = configured("muse-wonder-1.0");
+        newest["recorded_at"] = json!(2_000_999_u64);
+        let lines = [configured("muse-spark-1.3"), newest];
+        let read = last_used(&text(&lines));
+        assert_eq!(read, Some(LastUsed { model: "muse-wonder-1.0".to_owned(), effort: None, at_ms: Some(2_000), by_harness: false }));
+        // The log read for its words names no turn's model.
+        assert_eq!(last_used(FIXTURE), None);
+    }
+
+    #[test]
+    fn recorded_logs_say_the_model_their_last_turn_ran_on() {
+        // T-705: a turn refused for billing, then Muse moved to the contributor model by itself,
+        // and no turn followed: the turn's model.
+        let billing = include_str!("../../tests/fixtures/records/muse-billing-spark.jsonl");
+        assert_eq!(
+            last_used(billing),
+            Some(LastUsed { model: "muse-spark-1.3".to_owned(), effort: None, at_ms: Some(1_793_033_177_428), by_harness: false })
+        );
+        // T-705's control: a resume whose launch named the contributor model. Muse put the
+        // session on it from the model the stored session held (`replay`): the launch's own.
+        let restored = include_str!("../../tests/fixtures/records/muse-launch-model-restored.jsonl");
+        assert_eq!(
+            last_used(restored),
+            Some(LastUsed { model: "muse-spark-1.3-contributor".to_owned(), effort: None, at_ms: Some(1_793_035_375_754), by_harness: false })
+        );
+    }
+
+    #[test]
+    fn a_move_muse_made_by_itself_is_the_harnesss_and_never_the_persons() {
+        // As after T-705's refused turn, with a turn since.
+        let lines = [
+            configured("muse-spark-1.3"),
+            reconfigured("muse-spark-1.3", "muse-spark-1.3-contributor", "startup"),
+            configured("muse-spark-1.3-contributor"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3-contributor", true));
+        // A command that asks for no model, before the move, leaves it Muse's.
+        let lines = [configured("muse-spark-1.3"), command("/compact"), lines[1].clone(), lines[2].clone()];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3-contributor", true));
+    }
+
+    #[test]
+    fn a_move_the_person_typed_model_for_is_theirs() {
+        let lines = [
+            configured("muse-spark-1.3"),
+            command("/model"),
+            reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup"),
+            configured("muse-wonder-1.0"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", false));
+        let mut named = lines.clone();
+        named[1] = command("  /model muse-wonder-1.0");
+        assert_eq!(last_used(&text(&named)), ran_on("muse-wonder-1.0", false));
+        // `/models` is another command.
+        named[1] = command("/models");
+        assert_eq!(last_used(&text(&named)), ran_on("muse-wonder-1.0", true));
+    }
+
+    #[test]
+    fn a_resumed_session_put_back_on_its_launchs_model_is_no_move() {
+        let lines = [reconfigured("muse-spark-1.3-contributor", "muse-spark-1.3", "replay"), configured("muse-spark-1.3")];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3", false));
+    }
+
+    #[test]
+    fn a_switch_with_no_turn_since_shows_at_the_next_turn() {
+        let lines = [configured("muse-spark-1.3"), command("/model"), reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup")];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3", false));
+    }
+
+    #[test]
+    fn only_the_newest_move_to_the_turns_model_since_the_turn_before_says_how_it_came() {
+        let mut unfinished = reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup");
+        unfinished["payload"]["record"]["apply_outcome"] = json!("rejected");
+        // A move to another model, and one not completed, are passed over for the move before.
+        let lines = [
+            configured("muse-spark-1.3"),
+            reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup"),
+            reconfigured("muse-wonder-1.0", "muse-spark-1.2", "model_reconfigure"),
+            unfinished,
+            configured("muse-wonder-1.0"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", true));
+        // A turn before the move ends the walk: a move before that turn is that turn's.
+        let lines = [
+            reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup"),
+            configured("muse-wonder-1.0"),
+            configured("muse-wonder-1.0"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", false));
+        // A turn's line that names no model is none to read, and still a turn before.
+        let mut nameless = configured("");
+        nameless["payload"]["record"]["model_id"] = json!(null);
+        let lines = [
+            reconfigured("muse-spark-1.3", "muse-wonder-1.0", "startup"),
+            nameless.clone(),
+            configured("muse-wonder-1.0"),
+            nameless,
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-wonder-1.0", false));
+    }
+
+    /// ConsensFlow 3 stopped where the model was the one the last launch asked for. Not told the
+    /// launch, the reader says Muse's own move: the host, which knows what it asked for, compares.
+    #[test]
+    fn a_launch_that_asks_for_the_model_muse_moved_to_still_reads_its_move() {
+        let lines = [
+            configured("muse-spark-1.3"),
+            reconfigured("muse-spark-1.3", "muse-spark-1.3-contributor", "startup"),
+            // A launch with `--model muse-spark-1.3-contributor`, on the model it was on.
+            configured("muse-spark-1.3-contributor"),
+        ];
+        assert_eq!(last_used(&text(&lines)), ran_on("muse-spark-1.3-contributor", true));
+    }
+
+    #[test]
+    fn a_log_cut_at_its_front_is_read_from_the_next_line() {
+        let billing = include_str!("../../tests/fixtures/records/muse-billing-spark.jsonl");
+        let turn = billing.find("\"payload_type\":\"run.model.configured\"").unwrap();
+        assert_eq!(last_used(&billing[turn..]), None);
+        let line = billing[..turn].rfind('\n').unwrap();
+        assert_eq!(last_used(&billing[line - 3..]).unwrap().model, "muse-spark-1.3");
     }
 
     fn place<'a>(home: &'a Path, data: Option<&'a Path>) -> RecordPlace<'a> {

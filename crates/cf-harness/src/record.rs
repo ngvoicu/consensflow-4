@@ -7,6 +7,12 @@
 //! the harness wrote when it compacted the conversation, in their order, each with its time
 //! where its line says one. Thinking, tool calls and their output, and the lines a harness or
 //! ConsensFlow wrote of its own are left out.
+//!
+//! [`crate::Harness::record_last_used`] reads the same text for the model the conversation last
+//! ran on, as ConsensFlow 3's `last_used` readers read it, so that a reopen goes on with a model
+//! the person switched to in the harness's own window. A model the harness moved to by itself
+//! is said to be the harness's. The host compares what it reads with the model its last launch
+//! asked for: a reader here is not told it, and ConsensFlow 3's were.
 
 use serde_json::Value;
 
@@ -27,6 +33,19 @@ pub struct Entry {
     pub text: String,
     /// When its line says it was written, in milliseconds since the epoch.
     pub at_ms: Option<u64>,
+}
+
+/// The model a conversation last ran on, as its harness's record says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastUsed {
+    /// As the harness's `--model` takes it (Pi's `provider/id`).
+    pub model: String,
+    /// Its effort, where the record says one (Claude's `effort`, Codex's `effort`, Pi's `thinkingLevel`), in the words the adapter's launch passes.
+    pub effort: Option<String>,
+    /// When its line was written, where it says.
+    pub at_ms: Option<u64>,
+    /// The harness moved to it by itself (a fallback after an overload or an error), not the person: never to be adopted.
+    pub by_harness: bool,
 }
 
 /// Where the host looks for records: each folder as the environment names it, else its default

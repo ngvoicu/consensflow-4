@@ -118,6 +118,10 @@ impl Harness for Pi {
         record::entries(text)
     }
 
+    fn record_last_used(&self, text: &str) -> Option<crate::record::LastUsed> {
+        record::last_used(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let extension = member.launch_dir.join("cf4-door.mjs");
         let door = member.launch_dir.join("door.txt");
