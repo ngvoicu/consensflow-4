@@ -20,6 +20,14 @@ const FLAGS: &[Flag] = &[
               its own: by the id agy gave it, which the board heard from the agent's first call",
     },
     Flag {
+        flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\"]}",
+        why: "trusts the project's folder for this launch, named as agy resolves it: agy asks \
+              about a folder not in its trustedWorkspaces whatever its permission flag says. \
+              Settings given here add to the person's own for the launch, and nothing is saved. \
+              Left out when the team member's own arguments carry --settings: agy takes one, \
+              and theirs is kept",
+    },
+    Flag {
         flag: "CF4_SESSION_FROM=ANTIGRAVITY_CONVERSATION_ID",
         why: "in the pane's environment, which agy hands to the agent's commands: tells the \
               cf4 command which variable names agy's conversation, so the board hears it; \
@@ -67,6 +75,10 @@ impl Harness for Agy {
                 crate::Named::FromTheAgent
             }
         };
+        if !crate::any_option(member.args, &["--settings"]) {
+            let trusted = serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy()] });
+            args.extend(["--settings".to_owned(), trusted.to_string()]);
+        }
         args.extend(member.args.iter().cloned());
 
         LaunchSpec {
@@ -117,11 +129,29 @@ mod tests {
         assert!(!spec.args.iter().any(|arg| arg.contains("hook")), "{:?}", spec.args);
     }
 
+    fn launch_in(cwd: &str, own: &[String]) -> LaunchSpec {
+        Agy.launch(&MemberLaunch {
+            conversation: None,
+            model: None,
+            args: own,
+            cwd: Path::new(cwd),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "You are a worker.",
+        })
+    }
+
     #[test]
-    fn no_folder_is_trusted_for_the_person_and_their_arguments_come_last() {
+    fn the_projects_folder_is_trusted_for_this_launch_only_and_their_arguments_come_last() {
+        // agy asks to trust a folder not in its trustedWorkspaces "whatever the permission flag
+        // says"; settings given on its command line add to the person's for the launch, and
+        // nothing is saved (the six-harness probes, 2026-11-26). It compares the folder as it
+        // resolves it.
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "agy");
-        assert!(plain.args.is_empty());
+        assert_eq!(plain.args, ["--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]);
         let own = vec!["--mode".to_owned(), "plan".to_owned()];
         let with_its_own = launch(Some("gemini-4-hydrogen-low"), &own);
         assert_eq!(
@@ -129,10 +159,22 @@ mod tests {
             [
                 "--model",
                 "gemini-4-hydrogen-low",
+                "--settings",
+                r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#,
                 "--mode",
                 "plan"
             ]
         );
+        // A folder on Windows, as JSON reads it.
+        assert_eq!(
+            launch_in(r"C:\Users\Me\demo", &[]).args,
+            ["--settings", r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo"]}"#]
+        );
+        // agy takes one --settings: the person's own is kept, and none is added.
+        for theirs in [vec!["--settings", "/their/settings.json"], vec!["--settings={}"]] {
+            let theirs: Vec<String> = theirs.into_iter().map(str::to_owned).collect();
+            assert_eq!(launch(None, &theirs).args, theirs);
+        }
     }
 
     fn launched(conversation: Option<crate::Conversation<'_>>, own: &[String]) -> LaunchSpec {
@@ -163,7 +205,7 @@ mod tests {
         let own = vec!["--mode".to_owned(), "plan".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "c-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
-        assert_eq!(again.args, ["--conversation", "c-1", "--mode", "plan"]);
+        assert_eq!(again.args, ["--conversation", "c-1", "--settings", r#"{"trustedWorkspaces":["/demo"]}"#, "--mode", "plan"]);
         assert!(again.env.contains(&from));
         // Asked for none, none is kept and nothing is added.
         let none = launched(None, &[]);

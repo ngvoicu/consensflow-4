@@ -18,6 +18,12 @@ const FLAGS: &[Flag] = &[
               reaches the board. The team member's pass is handed to it by name, not written out",
     },
     Flag {
+        flag: "--trust-workspace",
+        why: "Muse Code trusts the project's folder for this run, and its own record of trusted \
+              folders is left as it was. Left out when the team member's own arguments trust it \
+              already (--trust-workspace, or --yolo, which does)",
+    },
+    Flag {
         flag: "--model <model>",
         why: "only when the team member names a model",
     },
@@ -148,6 +154,9 @@ impl Harness for Muse {
             args.push("-c".to_owned());
             args.push(format!("mcpServers.{}={server}", mcp.name));
         }
+        if !crate::any_option(member.args, &["--trust-workspace", "--yolo"]) {
+            args.push("--trust-workspace".to_owned());
+        }
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -271,8 +280,13 @@ mod tests {
     /// option of the person's stays, with its value.
     #[test]
     fn a_conversation_taken_up_keeps_the_persons_options_and_leaves_out_their_startup_prompt() {
-        let session = ["--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"];
-        let with = |rest: &[&str]| -> Vec<String> { session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect() };
+        // The folder trusted for the launch, unless the person's own options trust it already.
+        let with = |rest: &[&str]| -> Vec<String> {
+            let trusted = rest.iter().any(|arg| ["--trust-workspace", "--yolo"].contains(arg));
+            let trust: &[&str] = if trusted { &[] } else { &["--trust-workspace"] };
+            let session = [trust, &["--model", "small", "resume", "4f1c2d3e-0000-4000-8000-000000000001"]].concat();
+            session.iter().chain(rest).map(|arg| (*arg).to_owned()).collect()
+        };
         assert_eq!(
             taken_up(&["--approval-mode", "never", "--trust-workspace", "Start by reading README.md"]),
             with(&["--approval-mode", "never", "--trust-workspace"])
@@ -300,16 +314,22 @@ mod tests {
     }
 
     #[test]
-    fn no_folder_is_trusted_for_the_person_and_their_arguments_come_last() {
+    fn the_projects_folder_is_trusted_for_this_launch_only_and_their_arguments_come_last() {
+        // `--trust-workspace`: Muse Code trusts the folder for the run and leaves its own record
+        // of trusted folders as it was (the six-harness probes, 2026-11-26).
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "muse");
-        assert!(plain.args.is_empty());
+        assert_eq!(plain.args, ["--trust-workspace"]);
         let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
         let with_its_own = launch(Some("muse-spark-1.3"), &own);
         assert_eq!(
             with_its_own.args,
-            ["--model", "muse-spark-1.3", "--approval-mode", "never"]
+            ["--trust-workspace", "--model", "muse-spark-1.3", "--approval-mode", "never"]
         );
+        // The person's own options that trust it already: nothing is added.
+        for theirs in ["--trust-workspace", "--yolo"] {
+            assert_eq!(launch(None, &[theirs.to_owned()]).args, [theirs]);
+        }
     }
 
     #[test]
@@ -350,7 +370,7 @@ mod tests {
         let own = vec!["--approval-mode".to_owned(), "never".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "s-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
-        assert_eq!(again.args[2..], ["resume", "s-1", "--approval-mode", "never"]);
+        assert_eq!(again.args[2..], ["--trust-workspace", "resume", "s-1", "--approval-mode", "never"]);
         // Asked for none, none is kept and nothing is added.
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);

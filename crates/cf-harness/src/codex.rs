@@ -26,6 +26,12 @@ const FLAGS: &[Flag] = &[
               available\" chooser reports no status, and its default answer updates Codex",
     },
     Flag {
+        flag: "-c projects={\"<the project's folder>\"={trust_level=\"trusted\"}}",
+        why: "trusts the project's folder for this launch, named as Codex resolves it, so Codex \
+              does not stop to ask; nothing is saved in the person's config. Before the person's \
+              own arguments: a setting of theirs for it is read later, and wins",
+    },
+    Flag {
         flag: "-c mcp_servers.cf-board={command, args, env, default_tools_approval_mode=\"approve\"}",
         why: "the board's MCP server, beside the person's own. Its tools are approved for this \
               launch: Codex's sandbox keeps the cf4 command from the host, so the tools are \
@@ -112,6 +118,12 @@ impl Harness for Codex {
             args.push("-c".to_owned());
             args.push(format!("{key}={value}"));
         };
+        // The project's folder, trusted for this launch (an inline table: a dotted key with
+        // the folder in it does not take).
+        set(
+            "projects".to_owned(),
+            format!("{{{}={{trust_level=\"trusted\"}}}}", toml_string(&member.cwd.to_string_lossy())),
+        );
         if let Some(mcp) = member.mcp {
             let mut env = mcp.env.clone();
             env.push(("CF4_BRIEF".to_owned(), "1".to_owned()));
@@ -240,10 +252,41 @@ mod tests {
         assert!(spec.files.is_empty());
     }
 
+    fn launch_in(cwd: &str, own: &[String]) -> LaunchSpec {
+        Codex.launch(&MemberLaunch {
+            conversation: None,
+            model: None,
+            args: own,
+            cwd: Path::new(cwd),
+            launch_dir: Path::new("/launch/w1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &[],
+            mcp: None,
+            role_brief: "You are a worker.",
+        })
+    }
+
     #[test]
-    fn no_folder_is_trusted_for_the_person() {
-        // Whether Codex trusts the project's folder is the person's own setting.
-        assert_eq!(config(&launch(None, &[], None), "projects"), None);
+    fn the_projects_folder_is_trusted_for_this_launch_only() {
+        // Codex asks to trust a folder it does not know. Told on the command line, by the
+        // folder as it resolves it, it trusts it for the launch and saves nothing (the
+        // six-harness probes, 2026-11-26); a dotted key does not take.
+        let spec = launch(None, &[], None);
+        assert_eq!(
+            config(&spec, "projects"),
+            Some(r#"{"/Users/me/.consensflow4/copies/demo/T-1"={trust_level="trusted"}}"#)
+        );
+        // A folder on Windows, as TOML reads it.
+        assert_eq!(
+            config(&launch_in(r"C:\Users\Me\demo", &[]), "projects"),
+            Some(r#"{"C:\\Users\\Me\\demo"={trust_level="trusted"}}"#)
+        );
+        // Before the person's own arguments, which Codex reads later: theirs win.
+        let own = vec!["-c".to_owned(), "projects={}".to_owned()];
+        let spec = launch_in("/work/demo", &own);
+        let at = spec.args.iter().position(|arg| arg.starts_with("projects={\"")).unwrap();
+        assert!(at < spec.args.len() - 2, "{:?}", spec.args);
+        assert_eq!(spec.args[spec.args.len() - 2..], own);
     }
 
     #[test]

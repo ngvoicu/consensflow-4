@@ -21,6 +21,12 @@ const FLAGS: &[Flag] = &[
               replaced",
     },
     Flag {
+        flag: "--approve",
+        why: "Pi's own \"trust project-local files for this run\": the project's files are \
+              trusted for this launch, and nothing is saved. Left out when the team member's own \
+              arguments say either way (--approve, -a, --no-approve, -na)",
+    },
+    Flag {
         flag: "--session-id <a name the board made>",
         why: "the session's name, given as it starts and again when the team member comes back to \
               it; left out when the team member's own arguments say which session it is to be in",
@@ -88,6 +94,9 @@ impl Harness for Pi {
             "--append-system-prompt".to_owned(),
             role.to_string_lossy().into_owned(),
         ];
+        if !crate::any_option(member.args, &["--approve", "-a", "--no-approve", "-na"]) {
+            args.push("--approve".to_owned());
+        }
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -183,7 +192,8 @@ mod tests {
                 "--extension",
                 "/launch/w1/cf4-door.mjs",
                 "--append-system-prompt",
-                "/launch/w1/role.md"
+                "/launch/w1/role.md",
+                "--approve"
             ]
         );
         // The member's place on the board is added to Pi's instructions from a file.
@@ -216,10 +226,9 @@ mod tests {
     }
 
     #[test]
-    fn no_folder_is_trusted_for_the_person_and_their_arguments_come_last() {
+    fn the_projects_own_files_are_trusted_for_this_run_and_their_arguments_come_last() {
+        // Pi's `--approve`: "Trust project-local files for this run" (`pi --help`, 1.7.0).
         let own = vec!["--no-session".to_owned()];
-        let plain = launch(Some("openai/small"), &own, None);
-        assert!(!plain.args.contains(&"--approve".to_owned()));
         let with_its_own = launch(Some("openai/small"), &own, None);
         assert_eq!(
             with_its_own.args,
@@ -228,11 +237,18 @@ mod tests {
                 "/launch/w1/cf4-door.mjs",
                 "--append-system-prompt",
                 "/launch/w1/role.md",
+                "--approve",
                 "--model",
                 "openai/small",
                 "--no-session"
             ]
         );
+        // The person's own word on it stands, alone.
+        for theirs in ["--approve", "-a", "--no-approve", "-na"] {
+            let spec = launch(None, &[theirs.to_owned()], None);
+            let approving = spec.args.iter().filter(|arg| ["--approve", "-a", "--no-approve", "-na"].contains(&arg.as_str()));
+            assert_eq!(approving.collect::<Vec<_>>(), [theirs], "{:?}", spec.args);
+        }
     }
 
     /// The extension itself, run by Node with a stand-in for Pi: what it leaves of a run

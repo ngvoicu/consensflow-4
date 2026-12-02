@@ -14,6 +14,11 @@ const FLAGS: &[Flag] = &[
               closing the pane ends it and the team member's pass reaches its commands",
     },
     Flag {
+        flag: "--respect-workspace-trust false",
+        why: "Devin does not stop to ask whether to trust the project's folder, for this launch; \
+              nothing is saved. Left out when the team member's own arguments say either way",
+    },
+    Flag {
         flag: "--model <model>",
         why: "only when the team member names a model",
     },
@@ -32,6 +37,9 @@ impl Harness for Devin {
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--process-model".to_owned(), "in-process".to_owned()];
+        if !crate::any_option(member.args, &["--respect-workspace-trust"]) {
+            args.extend(["--respect-workspace-trust".to_owned(), "false".to_owned()]);
+        }
         if let Some(model) = member.model {
             args.push("--model".to_owned());
             args.push(model.to_owned());
@@ -74,10 +82,12 @@ mod tests {
     }
 
     #[test]
-    fn the_agent_runs_in_the_pane_and_no_folder_is_trusted_for_the_person() {
+    fn the_agent_runs_in_the_pane_and_the_projects_folder_is_trusted_for_this_launch_only() {
+        // `--respect-workspace-trust false`: Devin does not ask to trust the folder, for this
+        // launch, and saves nothing (the six-harness probes, 2026-11-26).
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "devin");
-        assert_eq!(plain.args, ["--process-model", "in-process"]);
+        assert_eq!(plain.args, ["--process-model", "in-process", "--respect-workspace-trust", "false"]);
         let own = vec!["--permission-mode".to_owned(), "smart".to_owned()];
         let with_its_own = launch(Some("swe-2-1"), &own);
         assert_eq!(
@@ -85,12 +95,20 @@ mod tests {
             [
                 "--process-model",
                 "in-process",
+                "--respect-workspace-trust",
+                "false",
                 "--model",
                 "swe-2-1",
                 "--permission-mode",
                 "smart"
             ]
         );
+        // The person's own word on it stands, alone.
+        for theirs in [vec!["--respect-workspace-trust", "true"], vec!["--respect-workspace-trust=false"]] {
+            let theirs: Vec<String> = theirs.into_iter().map(str::to_owned).collect();
+            let spec = launch(None, &theirs);
+            assert_eq!(spec.args, [&["--process-model".to_owned(), "in-process".to_owned()][..], &theirs[..]].concat());
+        }
     }
 
     #[test]
