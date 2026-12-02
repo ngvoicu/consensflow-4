@@ -107,7 +107,9 @@ wait_for "$LIMIT" "$T1 to be finished by $M1" "[t for t in b['tasks'] if t['id']
 check_result "$T1" green
 PANE2=$(pane_of "$T2")
 [ -n "$PANE2" ] || fail "$T2 has no running terminal before $T1 is accepted"
-holds "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='waiting' and b['unreadForYou']==1" || fail "$T2 does not wait for its answer as $T1 is accepted"
+holds "[t for t in b['tasks'] if t['id']=='$T2'][0]['state']=='waiting'" || fail "$T2 does not wait for its answer as $T1 is accepted"
+cf messages --all | grep -q "^$Q2 · question from $M1 to you" || fail "$Q2 is not on the board"
+[ "$(cf messages --all | grep -c "^m-[0-9]* · answer from you to $M1 · $T2")" = 0 ] || fail "$Q2 was answered already"
 accept "$T1"
 wait_for 30 "only $T1's terminal to end" "[t['task'] for t in (M('$M1')['terminals'] or []) if t['running']]==['$T2']"
 [ "$(pane_of "$T2")" = "$PANE2" ] || fail "$T2's terminal changed as $T1 was accepted: $PANE2, now $(pane_of "$T2")"
