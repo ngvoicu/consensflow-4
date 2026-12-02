@@ -1,6 +1,6 @@
 
       ▄▀▀▄        Antigravity CLI 1.5.22
-     ▀▀▀▀▀▀       gabrielvoicujpi@gmail.com
+     ▀▀▀▀▀▀       [your email]
     ▀▀▀▀▀▀▀▀      /private/tmp/cf4-app-run.5Tdq4m/project
    ▄▀▀    ▀▀▄
   ▄▀▀      ▀▀▄
