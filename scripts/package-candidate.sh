@@ -20,12 +20,14 @@
 # host_beside) and cf4. Signed ad hoc (no Apple identity: Gatekeeper asks once, on the first
 # open). The builds go to target/candidate-build, apart from every other build.
 #
-# To install it over the one you have: quit ConsensFlow4 Candidate, then
-#   ditto "target/candidate/ConsensFlow4 Candidate.app" "/Applications/ConsensFlow4 Candidate.app"
-# The host it left running goes on until you stop it; the new window refuses a host of another
-# protocol and says so: stop it with "/Applications/ConsensFlow4 Candidate.app/Contents/MacOS/cf4"
-# host stop. Your board is brought up to the new store layout, with a copy of the old one kept
-# beside it.
+# To install it over the one you have (the script prints these at its end):
+#   1. quit ConsensFlow4 Candidate;
+#   2. stop the host it left running, which goes on without its window (a new window would use
+#      it, old as it is, where it speaks the same protocol):
+#        "/Applications/ConsensFlow4 Candidate.app/Contents/MacOS/cf4" host stop
+#   3. ditto "target/candidate/ConsensFlow4 Candidate.app" "/Applications/ConsensFlow4 Candidate.app"
+#   4. open it: it starts the new host, which brings your board up to the new store layout, with a
+#      copy of the old one kept beside it. Your projects stay paused until you resume them.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -115,3 +117,8 @@ done
 strings "$APP/Contents/MacOS/cf-desktop" | grep -q "$ID" || { echo "the window does not carry $ID" >&2; exit 1; }
 echo "Built: $APP"
 echo "  $ID $VERSION ($COUNT), from $REVISION; board at ~/$HOME_FOLDER"
+INSTALLED="/Applications/$NAME.app"
+echo "To install it over $INSTALLED: quit it, then"
+echo "  \"$INSTALLED/Contents/MacOS/cf4\" host stop"
+echo "  ditto \"$APP\" \"$INSTALLED\""
+echo "  open \"$INSTALLED\""
