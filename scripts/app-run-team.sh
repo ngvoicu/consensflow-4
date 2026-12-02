@@ -162,6 +162,7 @@ pass "W1 team from the New project form: the Chief on Claude Code, lead1 on Code
 
 # W2. The brief, typed into the Chief's terminal as a person would; the Chief asks the name first.
 BRIEF="Please have a small Python package built in this folder, with the standard library only. Before anything else, ask me its name with cf4 ask, and wait for my answer. It has two features, one for each lead. Feature 1, for lead1: <name>/slug.py with slugify(text): lowercase it; each run of characters that are not a to z or 0 to 9 becomes one hyphen; no hyphen at either end. Feature 2, for lead2: <name>/roman.py with to_roman(n): the Roman numeral of n for 1 to 3999, raising ValueError for any other number. Each feature has its own unittest tests, in tests/test_slug.py and tests/test_roman.py, that pass with python3 -m unittest discover -s tests -t . run in this folder; <name>/__init__.py may be empty, and only one of the leads writes it. In each lead's brief, ask it to ask you one question about its feature with cf4 ask before it gives out any task, to give the code to a standard worker and the run of its tests to a standard tester, by role and tier, and to tell its worker to ask it one question with cf4 ask before writing. Answer the leads' questions yourself. Use only this folder and the board: no other tool, connector or site. When both features are finished and you have run their tests yourself, tell me so with cf4 say you."
+printf '%s\n' "$BRIEF" > "$OUT/brief.txt"
 wait_for 120 "the Chief to be idle before it is typed to" "ready('chief')"
 door "return window.__t.type('chief', $(json "$BRIEF"))" > /dev/null || fail "the Chief's terminal could not be typed in"
 sleep 1
@@ -201,7 +202,7 @@ window_up
 cf messages --all > "$OUT/messages-after-restart.txt"
 cmp -s "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" || fail "the messages changed across the restart"
 [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ] || fail "the project is not paused after the restart"
-holds "not any(m['running'] for m in b['members'])" || fail "a terminal runs before Resume"
+holds "not any(m['running'] or any(t['running'] for t in (m['terminals'] or [])) for m in b['members'])" || fail "a terminal runs before Resume (a member's, or one of its tasks')"
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
 wait_for 180 "the Chief and both leads back" "all(M(n)['running'] for n in ('chief', 'lead1', 'lead2'))"
 pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running, the messages the same byte for byte; resumed"
