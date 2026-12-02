@@ -1168,6 +1168,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
             onRemove={removeFromSlot}
             onEdit={editFromSlot}
             onBackup={backupFromSlot}
+            onGive={(role, tier, name) => void actOn({ call: "memberRole", name, role, add: true }, `${name} holds the ${tier} ${roleName(role)} slot too now.`)}
           />
           <SuggestLine suggestion={suggestion} onSuggest={() => void suggest()}>
             {suggestion && suggestion.fills.length > 0 ? (

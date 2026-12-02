@@ -13,7 +13,7 @@ import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
 import { NewTaskDialog } from "./Dialogs";
 import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
-import { roleWords } from "./projectForms";
+import { roleWords, rolesOf, takesTasks } from "./projectForms";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -199,6 +199,41 @@ describe("Project settings: the team's slots", () => {
     expect(page.querySelector("tr[data-role='worker'] + tr.slot-form form")).not.toBeNull();
     await press(page, "Save");
     expect(calls.filter((call) => call.call === "memberChange")).toMatchObject([{ name: "w1" }]);
+  });
+});
+
+describe("Project settings: an empty slot given to a member of its tier", () => {
+  const team = [
+    member("w1", { roles: ["worker", "reviewer"], running: true }),
+    member("w1-backup", { backupOf: "w1", roles: [] }),
+    member("w2", { stopped: true, tier: "light" }),
+    member("r2", { role: "reviewer", roles: ["reviewer"], tier: "complex" }),
+    member("d1", { role: "designer", roles: ["designer"], tier: null, harness: "codex", model: null, effort: null }),
+  ];
+
+  it("offers each member of the slot's tier, no backup and no image designer, and gives it as a second role", async () => {
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(team)} onChanged={() => undefined} onClose={() => undefined} />);
+    // Each card says whose it is.
+    expect([...page.querySelectorAll(".slot-card")].map((card) => card.getAttribute("data-member"))).toEqual(["w1", "w2", "r2", "w1", "d1"]);
+    const offered = (slot: string) => [...cell(page, slot).querySelectorAll(`select[aria-label='Give the ${slot} slot to'] option`)].map(words);
+    expect(offered("standard tester")).toEqual(["or give it to…", "@w1"]);
+    expect(offered("complex tester")).toEqual(["or give it to…", "@r2"]);
+    expect(offered("critical tester")).toEqual([]);
+    expect(button(cell(page, "standard tester"), "Give the standard tester slot").disabled).toBe(true);
+    set(field(page, "Give the standard tester slot to"), "w1");
+    await press(page, "Give the standard tester slot");
+    expect(calls.filter((call) => call.call === "memberRole")).toEqual([{ call: "memberRole", name: "w1", role: "tester", add: true }]);
+    // Said by its slot: "a integrator" is not how anyone says it.
+    expect(words(page.querySelector("[role=status]"))).toBe("w1 holds the standard tester slot too now.");
+  });
+});
+
+describe("the dev window's made-up board", () => {
+  it("holds each slot once", async () => {
+    const { FIXTURE_BOARD } = await import("../host/fixture");
+    const slots = FIXTURE_BOARD.members.filter((one) => one.backupOf === null && takesTasks(one.role)).flatMap((one) => rolesOf(one).map((role) => `${role} ${role === "designer" ? "" : one.tier}`));
+    expect(slots.length).toBeGreaterThan(1);
+    expect(new Set(slots).size).toBe(slots.length);
   });
 });
 
