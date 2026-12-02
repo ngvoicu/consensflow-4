@@ -1,0 +1,1 @@
+◆ You chose "hi"; you sent it back because hello.txt held "hi!" and must hold exactly "hi". ── Voice input (⌥ + v to start) ───────────────────────────────── ❯ ───────────────────────────────────────────────────────────────── muse-wonder-1.0 · xhigh · /…/cf4-app-run.H9xbwU/project · YOLO

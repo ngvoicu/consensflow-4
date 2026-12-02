@@ -1,0 +1,8 @@
+project (/private/tmp/cf4-app-run.H9xbwU/project)
+Team
+  lead1  lead  muse  working  1 unread  held: it is working
+  w1  standard worker  muse  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Write hello.txt
+  T-3  finished  w1  Fix hello.txt to exactly hi

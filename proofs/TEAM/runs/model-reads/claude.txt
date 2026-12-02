@@ -1,0 +1,4 @@
+claude-opus-5-5 (Opus) · default · effort low, medium, high, xhigh, max
+claude-fable-5-2 (Fable) · effort low, medium, high, xhigh, max
+claude-sonnet-5-5 (Sonnet) · effort low, medium, high, xhigh, max
+claude-haiku-5-5 (Haiku) · effort low, medium, high, xhigh, max

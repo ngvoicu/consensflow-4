@@ -1,0 +1,15 @@
+picked from muse's list: "muse-wonder-1.0 at high (4 listed)"
+approved in the window: ["task from @lead1 to @w1 · T-2"]
+approved in the window: ["result from @w1 to @lead1 · T-2"]
+stop 1: the host's process before it: 35754
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.H9xbwU/home/host.sock)
+stop 1: the host's process 35754 has ended (looked 0 more s after the board went quiet)
+the reopened window's approval strip: ["One message waits for your approval: what one team member wrote to another."]
+pressed Resume after the restart
+approved in the window: ["task from @lead1 to @w1 · T-3"]
+approved in the window: ["result from @w1 to @lead1 · T-3"]
+stop 2: the host's process before it: 54651
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.H9xbwU/home/host.sock)
+stop 2: the host's process 54651 has ended (looked 1 more s after the board went quiet)

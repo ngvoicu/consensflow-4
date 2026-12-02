@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Correct hello.txt to exactly hi
+
+Feature T-1 was returned because hello.txt now contains hi! but must contain exactly hi. In the project root, change hello.txt to exactly the two characters hi, without punctuation or newline. Change no other files. Report completion so I can personally read and verify it.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

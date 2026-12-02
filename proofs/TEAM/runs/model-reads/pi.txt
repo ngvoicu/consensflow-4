@@ -1,0 +1,127 @@
+anthropic/claude-fable-5 (Claude Fable 5) · default · effort minimal, low, medium, high, xhigh, max
+anthropic/claude-fable-5-1 (Claude Fable 5.1) · effort minimal, low, medium, high, xhigh, max
+anthropic/claude-fable-5-2 (Claude Fable 5.2) · effort minimal, low, medium, high, xhigh, max
+anthropic/claude-haiku-4-5 (Claude Haiku 4.5 (latest)) · effort off, minimal, low, medium, high
+anthropic/claude-haiku-4-5-20251001 (Claude Haiku 4.5) · effort off, minimal, low, medium, high
+anthropic/claude-haiku-5-5 (Claude Haiku 5.5) · effort off, low, medium, high, xhigh, max
+anthropic/claude-opus-4-5 (Claude Opus 4.5 (latest)) · effort off, minimal, low, medium, high
+anthropic/claude-opus-4-5-20251101 (Claude Opus 4.5) · effort off, minimal, low, medium, high
+anthropic/claude-opus-4-6 (Claude Opus 4.6) · effort off, minimal, low, medium, high, max
+anthropic/claude-opus-4-7 (Claude Opus 4.7) · effort off, minimal, low, medium, high, xhigh, max
+anthropic/claude-opus-4-8 (Claude Opus 4.8) · effort off, minimal, low, medium, high, xhigh, max
+anthropic/claude-opus-5 (Claude Opus 5) · effort off, minimal, low, medium, high, xhigh, max
+anthropic/claude-opus-5-5 (Claude Opus 5.5) · effort low, medium, high, xhigh, max
+anthropic/claude-sonnet-4-5 (Claude Sonnet 4.5 (latest)) · effort off, minimal, low, medium, high
+anthropic/claude-sonnet-4-5-20250929 (Claude Sonnet 4.5) · effort off, minimal, low, medium, high
+anthropic/claude-sonnet-4-6 (Claude Sonnet 4.6) · effort off, minimal, low, medium, high, max
+anthropic/claude-sonnet-5 (Claude Sonnet 5) · effort off, minimal, low, medium, high, xhigh, max
+anthropic/claude-sonnet-5-5 (Claude Sonnet 5.5) · effort low, medium, high, xhigh, max
+meta/muse-ember-1.0 (Muse Ember) · effort minimal, low, medium, high, xhigh, max
+meta/muse-spark-1.1 (Muse Spark 1.1) · effort minimal, low, medium, high, xhigh
+meta/muse-spark-1.2 (Muse Spark 1.2) · effort minimal, low, medium, high, xhigh
+meta/muse-spark-1.2-contributor (Muse Spark 1.2 Contributor) · effort minimal, low, medium, high, xhigh · contributor: Meta may train on what it sees
+meta/muse-spark-1.3 (Muse Spark 1.3) · effort minimal, low, medium, high, xhigh, max
+meta/muse-spark-1.3-contributor (Muse Spark 1.3 Contributor) · effort minimal, low, medium, high, xhigh · contributor: Meta may train on what it sees
+meta/muse-wonder-1.0 (Muse Wonder) · effort minimal, low, medium, high, xhigh, max
+openai/chat-latest (Chat Latest) · effort off, minimal, low, medium, high
+openai/gpt-4.1 (GPT-4.1) · effort off
+openai/gpt-4.1-mini (GPT-4.1 mini) · effort off
+openai/gpt-4o (GPT-4o) · effort off
+openai/gpt-4o-2024-08-06 (GPT-4o (2024-08-06)) · effort off
+openai/gpt-4o-2024-11-20 (GPT-4o (2024-11-20)) · effort off
+openai/gpt-4o-mini (GPT-4o mini) · effort off
+openai/gpt-5 (GPT-5) · effort minimal, low, medium, high
+openai/gpt-5-mini (GPT-5 Mini) · effort minimal, low, medium, high
+openai/gpt-5-nano (GPT-5 Nano) · effort minimal, low, medium, high
+openai/gpt-5-pro (GPT-5 Pro) · effort high
+openai/gpt-5.1 (GPT-5.1) · effort off, low, medium, high
+openai/gpt-5.2 (GPT-5.2) · effort off, low, medium, high, xhigh
+openai/gpt-5.2-pro (GPT-5.2 Pro) · effort medium, high, xhigh
+openai/gpt-5.3-codex (GPT-5.3 Codex) · effort off, low, medium, high, xhigh
+openai/gpt-5.4 (GPT-5.4) · effort off, low, medium, high, xhigh
+openai/gpt-5.4-mini (GPT-5.4 mini) · effort off, low, medium, high, xhigh
+openai/gpt-5.4-nano (GPT-5.4 nano) · effort off, low, medium, high, xhigh
+openai/gpt-5.4-pro (GPT-5.4 Pro) · effort medium, high, xhigh
+openai/gpt-5.5 (GPT-5.5) · effort off, low, medium, high, xhigh
+openai/gpt-5.5-pro (GPT-5.5 Pro) · effort medium, high, xhigh
+openai/gpt-5.6-cyber (GPT-5.6 Cyber) · effort low, medium, high, xhigh, max
+openai/gpt-5.6-luna (GPT-5.6 Luna) · effort off, low, medium, high, xhigh, max
+openai/gpt-5.6-sol (GPT-5.6 Sol) · effort off, low, medium, high, xhigh, max
+openai/gpt-5.6-terra (GPT-5.6 Terra) · effort off, low, medium, high, xhigh, max
+openai/gpt-6-astra (GPT-6 Astra) · effort low, medium, high, xhigh, max
+openai/gpt-6-astra-healthcare (GPT-6 Astra Healthcare) · effort low, medium, high, xhigh, max
+openai/gpt-6-cyber (GPT-6 Cyber) · effort low, medium, high, xhigh, max
+openai/gpt-6-luna (GPT-6 Luna) · effort off, low, medium, high, xhigh, max
+openai/gpt-6-sol (GPT-6 Sol) · effort off, low, medium, high, xhigh, max
+openai/gpt-6.1-sol (GPT-6.1 Sol) · effort low, medium, high, xhigh, max
+openai/gpt-6.1-sol-healthcare (GPT-6.1 Sol Healthcare) · effort low, medium, high, xhigh, max
+openai/gpt-6.1-terra (GPT-6.1 Terra) · effort off, low, medium, high, xhigh, max
+openai/gpt-6.2-astra (GPT-6.2 Astra) · effort low, medium, high, xhigh, max
+openai/gpt-6.2-astra-healthcare (GPT-6.2 Astra Healthcare) · effort low, medium, high, xhigh, max
+openai/gpt-6.2-sol (GPT-6.2 Sol) · effort low, medium, high, xhigh, max
+openai/gpt-6.2-sol-healthcare (GPT-6.2 Sol Healthcare) · effort low, medium, high, xhigh, max
+openai/gpt-daybreak-blue-latest (Daybreak Blue) · effort off, low, medium, high, xhigh, max
+openai/gpt-daybreak-red-latest (Daybreak Red) · effort off, low, medium, high, xhigh, max
+openai/o3 · effort low, medium, high
+openai/o3-pro · effort low, medium, high
+openai-codex/gpt-5.6-luna (GPT-5.6 Luna) · effort off, minimal, low, medium, high, xhigh, max
+openai-codex/gpt-5.6-sol (GPT-5.6 Sol) · effort off, minimal, low, medium, high, xhigh, max
+openai-codex/gpt-5.6-terra (GPT-5.6 Terra) · effort off, minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6-astra (GPT-6 Astra) · effort minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6-luna (GPT-6 Luna) · effort off, minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6-sol (GPT-6 Sol) · effort off, minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6.1-sol (GPT-6.1 Sol) · effort minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6.1-terra (GPT-6.1 Terra) · effort off, minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6.2-astra (GPT-6.2 Astra) · effort minimal, low, medium, high, xhigh, max
+openai-codex/gpt-6.2-sol (GPT-6.2 Sol) · effort minimal, low, medium, high, xhigh, max
+provimux/gpt-6.2-sol (gpt-6.2-sol · OpenAI sub, fallback api) · effort low, medium, high, xhigh, max
+provimux/gpt-6.2-astra (gpt-6.2-astra · OpenAI sub, fallback api) · effort low, medium, high, xhigh, max
+provimux/gpt-6.1-terra (gpt-6.1-terra · OpenAI sub, fallback api) · effort low, medium, high, xhigh, max
+provimux/gpt-6.1-sol (gpt-6.1-sol · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-6-astra (gpt-6-astra · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-6-luna (gpt-6-luna · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/chat-latest (chat-latest · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/chatgpt-image-latest (chatgpt-image-latest · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/claude-haiku-4-5-20251001 (Claude 4.5 Haiku · Anthropic sub, fallback api) · effort off, minimal, low, medium, high
+provimux/claude-opus-4-5-20251101 (Claude 4.5 Opus · Anthropic sub, fallback api) · effort off, minimal, low, medium, high
+provimux/claude-opus-4-6 (Claude 4.6 Opus · Anthropic sub, fallback api) · effort off, minimal, low, medium, high, max
+provimux/claude-sonnet-4-6 (Claude 4.6 Sonnet · Anthropic sub, fallback api) · effort off, minimal, low, medium, high, max
+provimux/claude-fable-5 (Claude Fable 5 · Anthropic sub, fallback api) · effort minimal, low, medium, high, xhigh, max
+provimux/claude-fable-5-1 (Claude Fable 5.1 · Anthropic sub, fallback api) · effort minimal, low, medium, high, xhigh, max
+provimux/claude-fable-5-2 (Claude Fable 5.2 · Anthropic sub, fallback api) · effort minimal, low, medium, high, xhigh, max
+provimux/claude-haiku-5-5 (Claude Haiku 5.5 · Anthropic sub, fallback api) · effort off, low, medium, high, xhigh, max
+provimux/claude-opus-4-7 (Claude Opus 4.7 · Anthropic sub, fallback api) · effort off, minimal, low, medium, high, xhigh, max
+provimux/claude-opus-4-8 (Claude Opus 4.8 · Anthropic sub, fallback api) · effort off, minimal, low, medium, high, xhigh, max
+provimux/claude-opus-5 (Claude Opus 5 · Anthropic sub, fallback api) · effort off, minimal, low, medium, high, xhigh, max
+provimux/claude-opus-5-5 (Claude Opus 5.5 · Anthropic sub, fallback api) · effort low, medium, high, xhigh, max
+provimux/claude-opus-5-5-disabled (Claude Opus 5.5 · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/claude-sonnet-5 (Claude Sonnet 5 · Anthropic sub, fallback api) · effort off, minimal, low, medium, high, xhigh, max
+provimux/claude-sonnet-5-5 (Claude Sonnet 5.5 · Anthropic sub, fallback api) · effort low, medium, high, xhigh, max
+provimux/claude-sonnet-5-5-disabled (Claude Sonnet 5.5 · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/claude-sonnet-4-5-20250929 (claude-sonnet-4-5-20250929 · Anthropic api) · effort off, minimal, low, medium, high
+provimux/gemini-3.1-flash-image (Gemini 3.1 Flash Image · Antigravity sub) · effort minimal, high
+provimux/gemini-2.5-flash (Gemini 3.5 Flash Lite · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-2.5-flash-lite (Gemini 3.5 Flash Lite · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-carbon-disabled (Gemini 4 Carbon · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-hydrogen-xhigh (Gemini 4 Hydrogen · Antigravity sub) · effort low, medium, high, xhigh
+provimux/gemini-4-hydrogen-high (Gemini 4 Hydrogen (High) · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-hydrogen-tiered-high (Gemini 4 Hydrogen (High) · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-hydrogen-low (Gemini 4 Hydrogen (Low) · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-hydrogen-medium (Gemini 4 Hydrogen (Medium) · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-hydrogen-tiered-xhigh (Gemini 4 Hydrogen (XHigh) · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-neon-disabled (Gemini 4 Neon · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gemini-4-hydrogen-sonar (gemini-4-hydrogen-sonar · Antigravity sub) · effort low, medium, high, xhigh, max
+provimux/gpt-6-astra-healthcare (gpt-6-astra-healthcare · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-6.1-sol-healthcare (gpt-6.1-sol-healthcare · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-6.2-astra-healthcare (gpt-6.2-astra-healthcare · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-6.2-sol-healthcare (gpt-6.2-sol-healthcare · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-audio-1.5 (gpt-audio-1.5 · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/gpt-live-1.1 (gpt-live-1.1 · OpenAI api) · effort low, medium, high, xhigh, max
+provimux/muse-ember-1.0 (Muse Ember 1.0 · Meta sub) · effort minimal, low, medium, high, xhigh, max
+provimux/muse-spark-1.1 (Muse Spark 1.1 · Meta sub) · effort low, medium, high, xhigh
+provimux/muse-spark-1.2 (Muse Spark 1.2 · Meta sub) · effort minimal, low, medium, high, xhigh
+provimux/muse-spark-1.2-contributor (Muse Spark 1.2 Contributor · Meta sub) · effort minimal, low, medium, high, xhigh · contributor: Meta may train on what it sees
+provimux/muse-spark-1.3 (Muse Spark 1.3 · Meta sub) · effort minimal, low, medium, high, xhigh, max
+provimux/muse-spark-1.3-contributor (Muse Spark 1.3 Contributor · Meta sub) · effort minimal, low, medium, high, xhigh, max · contributor: Meta may train on what it sees
+provimux/muse-wonder-1.0 (Muse Wonder 1.0 · Meta sub) · effort minimal, low, medium, high, xhigh, max
+provimux/muse-wonder-1.0-contributor (Muse Wonder 1.0 Contributor · Meta sub) · effort minimal, low, medium, high, xhigh, max · contributor: Meta may train on what it sees

@@ -1,0 +1,8 @@
+project (/private/tmp/cf4-app-run.Gjd0c8/project)
+Team
+  lead1  lead  muse  idle
+  w1  standard worker  muse  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt with single word
+  T-2  finished  w1  Create hello.txt containing hi
+  T-3  finished  w1  Fix hello.txt to exactly hi

@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Correct hello.txt to exactly hi
+
+For returned feature T-1, correct the project-root hello.txt so its complete contents are the two bytes hi, with no punctuation or trailing newline. Report when ready for the lead to verify.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---

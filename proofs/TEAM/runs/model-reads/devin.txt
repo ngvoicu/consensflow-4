@@ -1,0 +1,80 @@
+adaptive (Adaptive) · default
+swe-2-1 (SWE-2.1) · effort low, medium, high, xhigh, max
+swe-2-1-lightning (SWE-2.1 Ultrafast) · effort low, medium, high, xhigh, max
+swe-2 (SWE-2) · effort medium, high, max
+swe-2-lightning (SWE-2 Ultrafast) · effort medium, high, max
+swe-2-flash (SWE-2 Flash) · effort medium, high, max
+swe-2-flash-lightning (SWE-2 Flash Ultrafast) · effort medium, high, max
+claude-fable-5-2 (Claude Fable 5.2) · effort low, medium, high, xhigh, max
+claude-fable-5-2-fast (Claude Fable 5.2 Fast) · effort low, medium, high, xhigh, max
+claude-opus-5-5 (Claude Opus 5.5) · effort low, medium, high, xhigh, max
+claude-opus-5-5-fast (Claude Opus 5.5 Fast) · effort low, medium, high, xhigh, max
+gpt-6-2-astra (GPT-6.2 Astra) · effort low, medium, high, xhigh, max
+gpt-6-2-astra-priority (GPT-6.2 Astra Fast) · effort low, medium, high, xhigh, max
+gpt-6-astra (GPT-6 Astra) · effort low, medium, high, xhigh, max
+gpt-6-astra-priority (GPT-6 Astra Fast) · effort low, medium, high, xhigh, max
+gpt-6-sol (GPT-6 Sol) · effort none, low, medium, high, xhigh, max
+gpt-6-sol-priority (GPT-6 Sol Fast) · effort none, low, medium, high, xhigh, max
+gpt-6-luna (GPT-6 Luna) · effort none, low, medium, high, xhigh, max
+gpt-6-luna-priority (GPT-6 Luna Fast) · effort none, low, medium, high, xhigh, max
+gemini-4-carbon (Gemini 4 Carbon) · effort low, medium, high
+kimi-k3-1-pro (Kimi K3.1 Pro) · effort low, medium, high, max
+glm-5-3 (GLM-5.3) · effort low, high, max
+claude-sonnet-5-5 (Claude Sonnet 5.5) · effort low, medium, high, xhigh, max
+gemini-3-8-flash (Gemini 3.8 Flash) · effort low, medium, high
+claude-opus-4-7 (Claude Opus 4.7) · effort low, medium, high, xhigh, max
+claude-opus-4-8 (Claude Opus 4.8) · effort low, medium, high, xhigh, max
+claude-opus-5 (Claude Opus 5) · effort low, medium, high, xhigh, max
+claude-opus-5-fast (Claude Opus 5 Fast) · effort low, medium, high, xhigh, max
+claude-5-fable (Claude Fable 5) · effort low, medium, high, xhigh, max
+claude-fable-5-1 (Claude Fable 5.1) · effort low, medium, high, xhigh, max
+claude-sonnet-5 (Claude Sonnet 5) · effort low, medium, high, xhigh, max
+claude-haiku-5-5 (Claude Haiku 5.5) · effort low, medium, high, xhigh, max
+gemini-3-5-flash (Gemini 3.5 Flash) · effort minimal, low, medium, high
+gemini-3-6-flash (Gemini 3.6 Flash) · effort minimal, low, medium, high
+gemini-3-7-flash (Gemini 3.7 Flash) · effort low, medium, high
+gemini-4-argon (Gemini 4 Argon) · effort low, medium, high
+gemini-4-hydrogen (Gemini 4 Hydrogen) · effort low, medium, high, xhigh
+gemini-4-neon (Gemini 4 Neon) · effort low, medium, high, xhigh
+gpt-5-6-sol (GPT-5.6 Sol) · effort none, low, medium, high, xhigh, max
+gpt-5-6-sol-priority (GPT-5.6 Sol Fast) · effort none, low, medium, high, xhigh, max
+gpt-5-6-terra (GPT-5.6 Terra) · effort none, low, medium, high, xhigh, max
+gpt-5-6-terra-priority (GPT-5.6 Terra Fast) · effort none, low, medium, high, xhigh, max
+gpt-5-6-luna (GPT-5.6 Luna) · effort none, low, medium, high, xhigh, max
+gpt-5-6-luna-priority (GPT-5.6 Luna Fast) · effort none, low, medium, high, xhigh, max
+gpt-6-2-sol (GPT-6.2 Sol) · effort low, medium, high, xhigh, max
+gpt-6-2-sol-priority (GPT-6.2 Sol Fast) · effort low, medium, high, xhigh, max
+gpt-6-1-sol (GPT-6.1 Sol) · effort low, medium, high, xhigh, max
+gpt-6-1-sol-priority (GPT-6.1 Sol Fast) · effort low, medium, high, xhigh, max
+gpt-6-1-terra (GPT-6.1 Terra) · effort low, medium, high, xhigh, max
+gpt-6-1-terra-priority (GPT-6.1 Terra Fast) · effort low, medium, high, xhigh, max
+glm-5-2 (GLM-5.2 High) · effort none, max
+glm-5-2-1m (GLM-5.2 High 1M) · effort none, max
+grok-4-6 (Grok 4.6) · effort low, medium, high, xhigh
+grok-4-7 (Grok 4.7) · effort low, medium, high, xhigh
+muse-wonder-1-0 (Muse Wonder) · effort minimal, low, medium, high, xhigh, max
+nemotron-3-5-super (Nemotron 3.5 Super None) · effort none, medium, high
+nemotron-3-5-lightning (Nemotron 3.5 Lightning None) · effort none, high
+kimi-k3 (Kimi K3) · effort low, high, max
+glm-5-3-flash (GLM-5.3 Flash) · effort low, high, max
+deepseek-v4-flash (DeepSeek V4 Flash) · effort high, max
+deepseek-v4-1-flash-1017 (DeepSeek V4.1 Flash None) · effort none, low, high, max
+swe-1-7 (SWE-1.7 Max) · effort medium
+claude-opus-4-6 (Claude Opus 4.6)
+claude-opus-4-6-thinking (Claude Opus 4.6 Thinking)
+claude-opus-4-6-1m (Claude Opus 4.6 1M)
+claude-opus-4-6-thinking-1m (Claude Opus 4.6 Thinking 1M)
+gpt-5-4 (GPT-5.4) · effort none, low, medium, high, xhigh
+gpt-5-4-priority (GPT-5.4 Fast) · effort none, low, medium, high, xhigh
+gpt-5-5 (GPT-5.5) · effort none, low, medium, high, xhigh
+gpt-5-5-priority (GPT-5.5 Fast) · effort none, low, medium, high, xhigh
+gpt-5-4-mini (GPT-5.4 Mini) · effort low, medium, high, xhigh
+claude-sonnet-4-6 (Claude Sonnet 4.6)
+claude-sonnet-4-6-thinking (Claude Sonnet 4.6 Thinking)
+claude-sonnet-4-6-1m (Claude Sonnet 4.6 1M)
+claude-sonnet-4-6-thinking-1m (Claude Sonnet 4.6 Thinking 1M)
+kimi-k2-6 (Kimi K2.6)
+kimi-k2-7 (Kimi K2.7)
+nemotron-3-ultra (Nemotron 3 Ultra None) · effort none, medium, high
+swe-1-6 (SWE-1.6)
+deepseek-v4-pro (DeepSeek V4 Pro) · effort high, max

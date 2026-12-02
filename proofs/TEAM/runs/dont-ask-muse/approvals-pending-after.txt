@@ -1,0 +1,6 @@
+m-7 · task from lead1 to w1 · T-3
+T-3: Fix hello.txt to exactly hi
+
+Fix hello.txt in the project root: it currently holds "hi!" (with an exclamation mark). Change it so it holds exactly the single word hi, with no exclamation mark and no other content. A trailing newline after hi is acceptable. Verify the file contains only hi before reporting done.
+Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
+---
