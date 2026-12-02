@@ -204,8 +204,23 @@ answer_prompts() {
     done
   fi
   if [ -n "$(printf '%s' "$signing" | tr -d ' ')" ]; then
-    for name in $signing; do cf screen "$name" > "$OUT/sign-in-$name.txt" 2>&1 || true; done
-    fail "$signing needs your sign-in: stopped, nothing typed (sign-in-*.txt)"
+    # agy asks to sign in for a moment as it starts, before it reports idle: only a sign-in that
+    # still stands 20 s later is one that needs you.
+    for name in $signing; do cf screen "$name" > "$OUT/sign-in-seen-$name.txt" 2>&1 || true; done
+    log "a sign-in seen on $signing: looked at again in 20 s"
+    sleep 20
+    still=""
+    for name in $signing; do
+      if q "sys.exit(0 if 'sign in' in (((M('$name')['status'] or {}).get('msg') or '') + ' ' + (M('$name')['held'] or '')).lower().replace('-', ' ') else 1)" 2> /dev/null \
+        || { [ "$HARNESS" = agy ] && cf screen "$name" 2> /dev/null | grep -qi 'sign in\|sign-in\|signin'; }; then
+        still="$still $name"
+      fi
+    done
+    if [ -n "$(printf '%s' "$still" | tr -d ' ')" ]; then
+      for name in $still; do cf screen "$name" > "$OUT/sign-in-$name.txt" 2>&1 || true; done
+      fail "$still needs your sign-in: stopped, nothing typed (sign-in-*.txt)"
+    fi
+    log "the sign-in on $signing was gone 20 s later: it was the harness starting"
   fi
   blocked=$(q "print(' '.join(m['name'] for m in b['members'] if m['running'] and (m['status'] or {}).get('state')=='blocked'))")
   for name in $blocked; do

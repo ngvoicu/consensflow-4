@@ -1,0 +1,6 @@
+PASS  1 team: one Lead (agy) and one standard worker from the New project form, no Chief; model picked from agy's list: "gemini-4-hydrogen-high at its own effort (4 listed)"; no arguments
+PASS  2 brief typed; lead1 asked you first: Which single word should hello.txt contain?
+PASS  3 pending work intact: app quit and host stopped with lead1's question waiting (host process 49990 ended); opened again, it still waits, shown in For you: ["One message was written to you on the board."]
+FAIL   lead1 needs your sign-in: stopped, nothing typed (sign-in-*.txt)
+NOTE  harness settings files: each kept its time
+VERDICT: failed
