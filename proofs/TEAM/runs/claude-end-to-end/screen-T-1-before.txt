@@ -1,0 +1,47 @@
+
+❯ Read your board inbox with cf4 inbox.                          
+
+⏺ Bash(cf4 inbox)
+  ⎿  m-1 · task from the person · T-1
+     T-1: Which colour
+
+     Pick a whole number from 100 to 999 now, and write it in
+     your reply in this terminal only: not to the board and not
+     in a file. Then ask me with cf4 ask "Which colour?" and wait
+     for my answer. When my answer comes, finish this task with:
+     cf4 task finish "<my answer> <the number you picked>".
+     Change no file. Before you finish, open
+     http://127.0.0.1:49456/ in a browser with your Playwright
+     browser tool (its MCP server; install nothing, and use no
+     other tool or site for it), and read the word the page
+     shows. Then finish with: cf4 task finish "<my answer> <the
+     number you picked> <the word>".
+
+     This is yours to do now: reading it is not the work. Work in
+     this folder, the project's own. When the work is done, run:
+     cf4 task finish T-1 "<the result in one line>". If you are
+     blocked, run: cf4 ask "<your question>".
+
+∴ I'm working through Task T-1: I need to pick a number between 
+  100 and 999, write it in my reply, and then run the ask 
+  command. I've settled on 417, so I'll put that in the reply and
+  run the ask.
+
+⏺ Bash(cf4 ask "Which colour?")
+  ⎿  m-3 is sent to you.
+
+⏺ The number I picked for T-1 is 417. It stays in this terminal
+  only.
+
+  I've sent the question "Which colour?" to the board and am
+  waiting for the answer. Once it arrives, I'll finish the task
+  with the colour, 417, and the word from the Playwright page at
+  http://127.0.0.1:49456/.
+
+✻ Brewed for 6s · done 10:23 PM
+  You've used 79% of your weekly limit · resets Dec 8 at 10am …
+─────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────
+  cf4-claude-check Haiku
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

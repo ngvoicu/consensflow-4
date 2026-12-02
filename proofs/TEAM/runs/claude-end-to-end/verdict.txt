@@ -1,0 +1,10 @@
+PASS  1 team: one Lead (claude) and one standard researcher from the New project form, no Chief; model picked from claude's list: "claude-haiku-5-5 at its own effort (4 listed)"; no arguments
+PASS  T2 two tasks to w1 (researcher) at once: T-1 by role and tier (routed: yes), T-2 by name; a terminal each (b4038900-2851-4bb9-87b8-16ef4c51d7af c7238413-251c-407b-a797-f77271775a54), opened from each card
+PASS  T3 both mid-work: T-1 asked (m-3), T-2 asked (m-4); each waits for you
+PASS  T4 restarted mid-work (host process 80645 ended): the project paused, no terminal running; the messages the same byte for byte
+PASS  T5 m-3 answered green while the project was paused, before its terminal was back; resumed: both terminals back (T-1:running T-2:running); m-4 left waiting
+PASS  T6 T-1 finished with green and its own number, accepted from its card while T-2 waited for its answer; only T-1's terminal ended, T-2's (a1ab00e0-3122-4cc7-aa84-a205184f62e6) went on
+PASS  T7 m-4 answered fox after T-1 was accepted; T-2 finished with fox and its own number in its own terminal (a1ab00e0-3122-4cc7-aa84-a205184f62e6), accepted from its card; no terminal of w1's left
+PASS  T8 nothing brought twice: each task's brief, question, answer and result once, eight messages in all
+NOTE  harness settings files: ~/.claude.json  2026-12-02 22:23:50;
+VERDICT: passed
