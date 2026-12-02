@@ -1,0 +1,306 @@
+//! Each harness's own record of a conversation: where it is, and what it says.
+//!
+//! The adapters stay pure here too. [`crate::Harness::record_at`] says where a harness keeps
+//! its record of the conversation it calls by a name, and the host looks there.
+//! [`crate::Harness::record_entries`] reads the record's text, which the host hands over, as
+//! ConsensFlow 3's readers read it: the person's words, the agent's words and the summaries
+//! the harness wrote when it compacted the conversation, in their order, each with its time
+//! where its line says one. Thinking, tool calls and their output, and the lines a harness or
+//! ConsensFlow wrote of its own are left out.
+
+use serde_json::Value;
+
+/// Who said an entry of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Person,
+    Agent,
+    /// A summary the harness wrote when it compacted the conversation.
+    Summary,
+}
+
+/// One entry of a harness's record of a conversation: text only. No thinking, no tool call,
+/// no tool output, no system or meta lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub who: Who,
+    pub text: String,
+    /// When its line says it was written, in milliseconds since the epoch.
+    pub at_ms: Option<u64>,
+}
+
+/// Where the host looks for records: each folder as the environment names it, else its default
+/// (the host works these out; cf-harness never reads the environment).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPlace<'a> {
+    pub home: &'a std::path::Path,
+    /// `CLAUDE_CONFIG_DIR`, else `<home>/.claude`.
+    pub claude_config: Option<&'a std::path::Path>,
+    /// `CODEX_HOME`, else `<home>/.codex`.
+    pub codex_home: Option<&'a std::path::Path>,
+    /// `PI_CODING_AGENT_SESSION_DIR`, else `<home>/.pi/agent/sessions`.
+    pub pi_sessions: Option<&'a std::path::Path>,
+    /// `XDG_DATA_HOME`, else `<home>/.local/share`.
+    pub data_home: Option<&'a std::path::Path>,
+    /// The project's folder, canonical.
+    pub cwd: &'a std::path::Path,
+}
+
+/// Where one conversation's record is, by the harness's exact name for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordAt {
+    /// This file.
+    File(std::path::PathBuf),
+    /// The one file under `dir`, at most `depth` folders down, whose path ends with
+    /// `path_ends_with` (a harness that files its records by day, or by folder of its own).
+    /// It is written with `/` between folders, whatever the system.
+    Under {
+        dir: std::path::PathBuf,
+        depth: usize,
+        path_ends_with: String,
+    },
+}
+
+/// How deep under its folder ConsensFlow 3 looks for a record of Claude Code's, Codex's or Pi's
+/// (its `find::DEPTH`).
+pub(crate) const DEPTH: usize = 6;
+
+/// Why `name` cannot be the name of a conversation of `harness`'s, where it cannot: it is to
+/// be the end of a path, so it is not empty, not `.` or `..`, and has no folder in it.
+pub(crate) fn plain_name(harness: &str, name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        return Err(format!("{name:?} is not a name {harness} gives a conversation"));
+    }
+    Ok(())
+}
+
+/// Each line of `text` that is a JSON object, in order. A line that does not parse is left
+/// out: the first may have lost its front (a read of the record's end), the last may still
+/// be being written.
+pub(crate) fn lines(text: &str) -> impl Iterator<Item = Value> + '_ {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(Value::is_object)
+}
+
+/// An entry while its record is read. `who` is none where it is left out: it is kept so that a
+/// later line that names it again finds it.
+pub(crate) struct Draft {
+    pub who: Option<Who>,
+    pub text: String,
+    pub at_ms: Option<u64>,
+}
+
+/// The entries of `drafts` that are said, in their order: none that is left out, and none
+/// whose words are blank.
+pub(crate) fn said(drafts: Vec<Draft>) -> Vec<Entry> {
+    drafts
+        .into_iter()
+        .filter(|draft| !draft.text.trim().is_empty())
+        .filter_map(|draft| {
+            Some(Entry {
+                who: draft.who?,
+                text: draft.text,
+                at_ms: draft.at_ms,
+            })
+        })
+        .collect()
+}
+
+/// A day's milliseconds.
+const DAY_MS: i64 = 86_400_000;
+
+/// What a record's time says, in milliseconds since the epoch, as ConsensFlow 3 reads one
+/// (`cf-base`'s `time::parse`): a date (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`, the day's start in
+/// UTC), then a time of day (`THH:mm`, `:ss`, `.sss`) with `Z` or an offset (`+02:00`). A
+/// fraction past the milliseconds is cut. None for anything else: a time of day with no offset,
+/// a year written with more than four digits, a time before the epoch.
+pub(crate) fn iso_ms(text: &str) -> Option<u64> {
+    let mut rest = text;
+    let year = digits(&mut rest, 4)?;
+    let month = part(&mut rest, '-', 2);
+    let day = match month {
+        Some(_) => part(&mut rest, '-', 2),
+        None => None,
+    };
+    let (month, day) = (month.unwrap_or(1), day.unwrap_or(1));
+    if !(1..=12).contains(&month) || day < 1 || day > days_in(year, month) {
+        return None;
+    }
+    let mut of_day = 0;
+    if let Some(time) = rest.strip_prefix('T') {
+        rest = time;
+        let hours = digits(&mut rest, 2)?;
+        let minutes = part(&mut rest, ':', 2)?;
+        let seconds = part(&mut rest, ':', 2);
+        let (millis, whole) = match rest.strip_prefix('.').filter(|_| seconds.is_some()) {
+            Some(fraction) => {
+                let count = fraction.bytes().take_while(u8::is_ascii_digit).count();
+                if count == 0 {
+                    return None;
+                }
+                let (said, after) = fraction.split_at(count);
+                rest = after;
+                // The first three digits are the milliseconds; more are read and cut.
+                let first: String = said.chars().chain("00".chars()).take(3).collect();
+                (first.parse::<i64>().ok()?, said.bytes().all(|digit| digit == b'0'))
+            }
+            None => (0, true),
+        };
+        let seconds = seconds.unwrap_or(0);
+        // The day's end is 24:00, and nothing past it.
+        let day_ends = hours == 24 && minutes == 0 && seconds == 0 && whole;
+        if (hours > 23 && !day_ends) || minutes > 59 || seconds > 59 {
+            return None;
+        }
+        of_day = ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+        let offset = match rest.as_bytes().first() {
+            Some(b'Z') => {
+                rest = &rest[1..];
+                0
+            }
+            Some(sign @ (b'+' | b'-')) => {
+                let sign = if *sign == b'-' { -1 } else { 1 };
+                rest = &rest[1..];
+                let hours = digits(&mut rest, 2)?;
+                let minutes = part(&mut rest, ':', 2)?;
+                if hours > 23 || minutes > 59 {
+                    return None;
+                }
+                sign * (hours * 60 + minutes) * 60_000
+            }
+            _ => return None,
+        };
+        of_day -= offset;
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    u64::try_from(days_from_civil(year, month, day) * DAY_MS + of_day).ok()
+}
+
+/// `count` digits at the start of `rest`, read, and `rest` moved past them.
+fn digits(rest: &mut &str, count: usize) -> Option<i64> {
+    let said = rest.get(..count)?;
+    if !said.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    *rest = &rest[count..];
+    said.parse().ok()
+}
+
+/// `mark` and then `count` digits at the start of `rest`, read: `rest` is left as it was where
+/// they are not there.
+fn part(rest: &mut &str, mark: char, count: usize) -> Option<i64> {
+    let mut after = rest.strip_prefix(mark)?;
+    let read = digits(&mut after, count)?;
+    *rest = after;
+    Some(read)
+}
+
+/// How many days `month` (from 1) of `year` has.
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The days from the epoch to a day of the calendar (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let of_era_days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
+    era * 146_097 + of_era_days - 719_468
+}
+
+/// A field of a value that may be none (`value?.name`).
+pub(crate) fn field<'a>(value: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    value.and_then(|value| value.get(name))
+}
+
+/// A field's text, where it is text.
+pub(crate) fn text_of<'a>(value: Option<&'a Value>, name: &str) -> Option<&'a str> {
+    field(value, name).and_then(Value::as_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_is_read_as_the_harnesses_write_it() {
+        // Codex's line and its own count of the same instant, side by side in its rollout.
+        assert_eq!(iso_ms("2026-11-02T08:59:09.122Z"), Some(1_793_609_949_122));
+        assert_eq!(iso_ms("2026-11-02T08:05:54.992Z"), Some(1_793_606_754_992));
+        // An offset, seconds with no fraction, a fraction past the milliseconds.
+        assert_eq!(iso_ms("2026-11-02T10:59:09.122+02:00"), Some(1_793_609_949_122));
+        assert_eq!(iso_ms("2026-11-02T08:59:09Z"), Some(1_793_609_949_000));
+        assert_eq!(iso_ms("2026-11-02T08:59:09.1229999Z"), Some(1_793_609_949_122));
+        assert_eq!(iso_ms("2026-11-02T08:59Z"), Some(1_793_609_940_000));
+        // A date alone is the day's start in UTC.
+        assert_eq!(iso_ms("1970-01-02"), Some(86_400_000));
+        assert_eq!(iso_ms("2024-02-29T00:00:00.000Z"), Some(1_709_164_800_000));
+        // The day's end is 24:00.
+        assert_eq!(iso_ms("1970-01-01T24:00:00Z"), Some(86_400_000));
+    }
+
+    #[test]
+    fn what_is_no_time_reads_as_none() {
+        for text in [
+            "",
+            "yesterday",
+            "2026-11-02 08:59:09Z",
+            "2026-11-02T08:59:09",
+            "2026-11-02T08:59:09.Z",
+            "2026-13-01T00:00:00Z",
+            "2026-02-29T00:00:00Z",
+            "2026-11-02T24:00:01Z",
+            "2026-11-02T08:60:00Z",
+            "2026-11-02T08:59:09Zx",
+            "2026-11-02T08:59:09+0200",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(iso_ms(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_does_not_parse_is_left_out_the_first_and_the_last_among_them() {
+        let text = "e\":\"cut\"}\n{\"a\":1}\n\n[1]\n{\"b\":2}\r\n{\"c\":";
+        let read: Vec<Value> = lines(text).collect();
+        assert_eq!(read, [serde_json::json!({"a": 1}), serde_json::json!({"b": 2})]);
+    }
+
+    #[test]
+    fn only_entries_that_are_said_and_say_something_are_kept_in_their_order() {
+        let draft = |who, text: &str, at_ms| Draft { who, text: text.to_owned(), at_ms };
+        let kept = said(vec![
+            draft(Some(Who::Person), "go", Some(1)),
+            draft(None, "the harness's own", Some(2)),
+            draft(Some(Who::Agent), " \n\t", Some(3)),
+            draft(Some(Who::Agent), "done", None),
+            draft(Some(Who::Summary), "so far", Some(5)),
+        ]);
+        assert_eq!(
+            kept,
+            [
+                Entry { who: Who::Person, text: "go".to_owned(), at_ms: Some(1) },
+                Entry { who: Who::Agent, text: "done".to_owned(), at_ms: None },
+                Entry { who: Who::Summary, text: "so far".to_owned(), at_ms: Some(5) },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_with_a_folder_in_it_or_none_at_all_is_no_conversations_name() {
+        assert_eq!(plain_name("Pi", "0d6f4f3e-1111-4222-8333-444455556666"), Ok(()));
+        for name in ["", ".", "..", "a/b", "a\\b", "../x"] {
+            assert!(plain_name("Pi", name).unwrap_err().contains("Pi"), "{name:?}");
+        }
+    }
+}

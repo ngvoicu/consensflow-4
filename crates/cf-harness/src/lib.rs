@@ -21,6 +21,7 @@ pub mod models;
 pub mod muse;
 pub mod pi;
 pub mod pick;
+pub mod record;
 
 pub use agy::Agy;
 pub use claude::Claude;
@@ -227,6 +228,16 @@ pub trait Harness: Send + Sync {
     /// What a member's own arguments say of its model and its effort, and the rest of them.
     fn own_pick(&self, own_args: &[String]) -> pick::OwnPick {
         pick::own_pick(&self.pick_flags(), own_args)
+    }
+    /// Where the harness keeps its record of the conversation it calls `name`; why not where
+    /// this adapter reads none.
+    fn record_at(&self, _place: &record::RecordPlace<'_>, _name: &str) -> Result<record::RecordAt, String> {
+        Err(format!("{}'s records are not read yet", self.id()))
+    }
+    /// What its record says, entry by entry, from the record's text. The text may have lost its
+    /// front (a read of the record's end): a first line that does not parse is left out.
+    fn record_entries(&self, _text: &str) -> Vec<record::Entry> {
+        Vec::new()
     }
 }
 
@@ -514,6 +525,31 @@ mod tests {
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
             assert!(!spec.args.iter().any(|arg| arg == "--reasoning-effort") || harness.id() != "muse", "{:?}", spec.args);
+        }
+    }
+
+    #[test]
+    fn claude_code_codex_pi_and_muse_code_say_where_their_records_are_and_devin_and_agy_do_not() {
+        let place = record::RecordPlace {
+            home: Path::new("/made/up/home"),
+            claude_config: None,
+            codex_home: None,
+            pi_sessions: None,
+            data_home: None,
+            cwd: Path::new("/made/up/project"),
+        };
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        for harness in all() {
+            let at = harness.record_at(&place, name);
+            match harness.id() {
+                "claude" | "codex" | "pi" | "muse" => {
+                    assert!(matches!(at, Ok(record::RecordAt::Under { .. })), "{}: {at:?}", harness.id());
+                }
+                id => {
+                    assert_eq!(at, Err(format!("{id}'s records are not read yet")));
+                    assert_eq!(harness.record_entries("{\"type\":\"user\"}"), []);
+                }
+            }
         }
     }
 

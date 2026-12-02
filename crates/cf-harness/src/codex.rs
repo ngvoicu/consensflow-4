@@ -10,6 +10,8 @@
 
 use crate::{Conversation, Named, DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
 
+mod record;
+
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "--no-daemon",
@@ -373,6 +375,16 @@ impl Harness for Codex {
             how: MODELS_HOW,
             exchange: Box::<ModelsAsked>::default(),
         })
+    }
+
+    /// The rollout of the thread the agent's calls named, as ConsensFlow 3 finds and reads it
+    /// ([`record`]).
+    fn record_at(&self, place: &crate::record::RecordPlace<'_>, name: &str) -> Result<crate::record::RecordAt, String> {
+        record::at(place, name)
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
+        record::entries(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {

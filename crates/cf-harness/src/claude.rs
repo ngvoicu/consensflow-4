@@ -6,6 +6,8 @@
 //! project's own folder, which the person trusts in Claude Code once, as for their own use. A
 //! team member acts without asking first, in Claude Code's own mode for it.
 
+mod record;
+
 use crate::{Conversation, Named, 
     sh_quoted, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch,
     StatusSource,
@@ -234,6 +236,16 @@ impl Harness for Claude {
             how: MODELS_HOW,
             exchange: Box::<ModelsAsked>::default(),
         })
+    }
+
+    /// The transcript of the session it was started on (`--session-id`), as ConsensFlow 3
+    /// finds and reads it ([`record`]).
+    fn record_at(&self, place: &crate::record::RecordPlace<'_>, name: &str) -> Result<crate::record::RecordAt, String> {
+        record::at(place, name)
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
+        record::entries(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
