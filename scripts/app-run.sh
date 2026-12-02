@@ -466,5 +466,35 @@ if [ "$PROMPTS" -gt 0 ]; then
 else
   pass "13 no team member waited on its harness's question: each was started without asking"
 fi
+# 14. Switch: opened from Project settings and closed there, alone (as Esc closes it); then
+# from the Lead's card, to its own model at another effort: a new conversation, handed over.
+door "window.__t.btn('Project settings'); return 1" > /dev/null || fail "no Project settings"
+door "window.__t.btnWhere('Change', 'table.staff tr', '@lead1'); return 1" > /dev/null || fail "no Change for lead1"
+door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "no Switch in lead1's form"
+sleep 0.5
+[ "$(door "return document.querySelector('#switch-title') !== null && document.querySelector('select[aria-label=\"Harness for lead1\"]').disabled")" = true ] \
+  || fail "the Switch did not open over lead1's form, or its harness can be changed there"
+door "document.querySelector('#switch-title').closest('dialog').close(); return 1" > /dev/null
+sleep 0.5
+[ "$(door "return document.querySelector('#switch-title') === null && document.querySelector('#project-settings-title') !== null")" = true ] \
+  || fail "closing the Switch did not leave Project settings open"
+door "window.__t.btn('Close', 'dialog'); return 1" > /dev/null
+WAS=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+door "window.__t.btnWhere('Switch', 'article.terminal-card[data-member=\"lead1\"]', ''); return 1" > /dev/null || fail "no Switch on lead1's card"
+sleep 0.5
+door "window.__t.set('select[aria-label=\"Harness for the switch of lead1\"]', '$HARNESS'); return 1" > /dev/null
+n=0
+until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for the switch of lead1\"]'); return s !== null && s.value !== ''")" = true ]; do
+  n=$((n + 1)); [ "$n" -le 90 ] || fail "no model to switch lead1 to within 90 s"; sleep 1
+done
+TO=$(door "const t = window.__t; const [model, effort] = '$WAS'.split(' '); t.set('select[aria-label=\"Model for the switch of lead1\"]', model); const e = document.querySelector('select[aria-label=\"Effort for the switch of lead1\"]'); const other = [...e.options].map((o) => o.value).find((v) => v !== '' && v !== effort); if (!other) throw new Error(model + ' lists no other effort'); t.set('select[aria-label=\"Effort for the switch of lead1\"]', other); return model + ' ' + other") \
+  || fail "no other effort to switch lead1 to: $TO"
+door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "the Switch was not sent"
+log "switched lead1 from $WAS to $TO"
+wait_for 120 "lead1 to be switched to $TO" "(M('lead1')['modelName'] or M('lead1')['model']) + ' ' + (M('lead1')['effort'] or '') == '$TO' and not M('lead1')['switchingTo']"
+wait_for 240 "lead1 to take the hand-over" "M('lead1')['running'] and M('lead1')['unread']==0 and ready('lead1')"
+cf history --of lead1 > "$OUT/history.txt" 2>&1 || fail "no history: $(head -2 "$OUT/history.txt")"
+grep -q "^── lead1 on $HARNESS" "$OUT/history.txt" || fail "the history has no earlier conversation: $(head -5 "$OUT/history.txt")"
+pass "14 Switch: closed alone inside Project settings; sent from lead1's card, $WAS to $TO; the new conversation took the hand-over; cf4 history tells the earlier one"
 cf messages --all > "$OUT/messages.txt"
 finish 0
