@@ -266,6 +266,11 @@ struct TerminalSlot {
     ended_pane: Option<String>,
     failed_starts: u32,
     start_error: Option<String>,
+    /// Its member was given up on, and its task is being moved to the member's backup
+    /// ([`BoardRuntime::moved_to_backup`]): set before the lock that saw it is let go, so that
+    /// nobody is told meanwhile that the task has not reached the member. Cleared where it was
+    /// not moved.
+    moving: bool,
     /// Somebody was told that what is unread did not get to this member: told once for each
     /// such spell, until the member reads, is being told again, or is started.
     told_unread: bool,
@@ -2101,6 +2106,8 @@ impl BoardRuntime {
                     .held(self.now_ms(), newest)
                     .and_then(|hold| Some((hold.reason().to_owned(), hold.gave_up()?))),
                 None if stopped => Some((String::new(), GaveUp::Stopped)),
+                // Its task is on its way to the backup, whose giver is told of that instead.
+                None if slot.moving => None,
                 None if slot.failed_starts >= START_TRIES => {
                     slot.start_error.clone().map(|why| (why, GaveUp::NotStarted))
                 }
@@ -2368,6 +2375,7 @@ impl BoardRuntime {
                 slot.start_error = Some(why.clone());
                 // Given up on: its member cannot run the task, which goes to its backup.
                 if slot.failed_starts >= START_TRIES {
+                    slot.moving = key.task.is_some();
                     drop(slots);
                     self.moved_to_backup(key, &format!("its terminal could not be started: {why}"));
                 }
@@ -2380,8 +2388,19 @@ impl BoardRuntime {
     /// stands; a sign-in stands): the task goes to the member's backup, where the board's
     /// rule has it moved ([`Board::moved_to_backup`]), and what is left of this terminal goes
     /// with it. Not as the host ends, and not for a member the person stopped. True when it
-    /// was moved.
+    /// was moved; where it was not, what did not reach its member is said as of any other.
     fn moved_to_backup(&self, key: PaneKey, why: &str) -> bool {
+        let moved = self.move_to_backup(key, why);
+        if !moved {
+            let was_moving = self.slots().get_mut(&key).is_some_and(|slot| std::mem::take(&mut slot.moving));
+            if was_moving {
+                self.announce(key.member);
+            }
+        }
+        moved
+    }
+
+    fn move_to_backup(&self, key: PaneKey, why: &str) -> bool {
         let Some(task) = key.task else {
             return false;
         };
@@ -2882,6 +2901,7 @@ impl BoardRuntime {
                 slot.start_error = Some(ENDED_AS_IT_STARTED.to_owned());
             }
             gave_up = slot.start_error.clone().filter(|_| slot.failed_starts >= START_TRIES);
+            slot.moving = gave_up.is_some() && key.task.is_some();
             slot.ended_pane = Some(live.pane_id);
         }
         // Its member cannot run its task: the task goes to the member's backup, if it has one.
