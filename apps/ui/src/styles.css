@@ -1114,6 +1114,8 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 .slot-card .member-meta { color: var(--muted); font: 11px/1.5 var(--mono); overflow-wrap: anywhere; }
 .slot-tools { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
 .slot-tools .quiet-button, .slots td > .quiet-button { padding: 2px 7px; font-size: 11px; }
+.slot-give { display: flex; gap: 4px; margin-top: 4px; }
+.slot-give select { min-width: 0; flex: 1; font-size: 11px; }
 .slot-card.suggested { border-style: dashed; border-color: rgba(167, 139, 250, .55); background: rgba(124, 58, 237, .04); }
 .slot-suggest { display: grid; gap: 4px; margin-top: 8px; }
 .slot-suggest-tools { display: flex; gap: 8px; margin: 0; }

@@ -41,8 +41,9 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
     case "reopened":
       return "Reopened";
     case "lined":
-      // One given by role and tier while its slot has no member free waits in its line, nobody's yet.
-      return holder ? `In line for @${holder.name}` : task.routed ? `In line for the ${task.routed.tier} ${task.routed.role}s` : "In line";
+      // One given by role and tier while its slot has no member free waits in its line, nobody's
+      // yet: for the one member the slot holds.
+      return holder ? `In line for @${holder.name}` : task.routed ? `In line for the ${task.routed.tier} ${task.routed.role}` : "In line";
     case "finished":
       return holder?.role === "lead" ? "Finished by Lead" : "Finished";
     default:

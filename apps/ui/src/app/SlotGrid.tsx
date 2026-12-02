@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 import type { Tier } from "../bindings/Tier";
 import { roleName, TAKING_ROLES, type TakingRole, TIERS } from "./projectForms";
 
@@ -34,6 +34,7 @@ export function SlotGrid({
   onRemove,
   onEdit,
   onBackup,
+  onGive,
 }: {
   cards: SlotCard[];
   /** What is open in a role's row: a member's form, or a backup's. */
@@ -44,14 +45,21 @@ export function SlotGrid({
   /** None where every form is drawn open (New project): no Edit, nor Change backup. */
   onEdit?: (name: string) => void;
   onBackup: (name: string, act: "add" | "change" | "remove") => void;
+  /** An empty slot given to a member of its tier, as another role of its: Project settings'. */
+  onGive?: (role: TakingRole, tier: Tier, name: string) => void;
 }) {
+  // The member chosen in each empty slot's "give it to", by the slot's words.
+  const [giving, setGiving] = useState<Record<string, string>>({});
   const cell = (role: TakingRole, tier: Tier | null) => {
     const here = cards.filter((card) => card.role === role && (role === "designer" || card.tier === tier));
     const slot = slotWords(role, tier);
+    // Who an empty slot may be given to: a member of its tier (the image designer's is its own).
+    const takers = role === "designer" || tier === null ? [] : [...new Set(cards.filter((card) => !card.suggested && card.tier === tier && card.role !== "designer").map((card) => card.name))];
+    const chosen = giving[slot] ?? "";
     return (
       <td key={tier ?? "one"} aria-label={`the ${slot} slot`} colSpan={role === "designer" ? TIERS.length : undefined}>
         {here.map((card) => (
-          <div key={card.name} className={card.suggested ? "slot-card suggested" : "slot-card"}>
+          <div key={card.name} className={card.suggested ? "slot-card suggested" : "slot-card"} data-member={card.name}>
             <span className="member-name">@{card.name}</span>
             <span className="member-meta">{card.runsOn}</span>
             <span className="member-meta">{card.state}</span>
@@ -90,6 +98,30 @@ export function SlotGrid({
           <button type="button" className="quiet-button" aria-label={`Add a ${slot}`} onClick={() => onAdd(role, role === "designer" ? null : tier)}>
             Add one
           </button>
+        ) : null}
+        {here.length === 0 && onGive && tier !== null && takers.length > 0 ? (
+          <span className="slot-give">
+            <select aria-label={`Give the ${slot} slot to`} value={chosen} onChange={(event) => setGiving((was) => ({ ...was, [slot]: event.target.value }))}>
+              <option value="">or give it to…</option>
+              {takers.map((name) => (
+                <option key={name} value={name}>
+                  @{name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="quiet-button"
+              aria-label={`Give the ${slot} slot`}
+              disabled={chosen === ""}
+              onClick={() => {
+                onGive(role, tier, chosen);
+                setGiving((was) => ({ ...was, [slot]: "" }));
+              }}
+            >
+              Give
+            </button>
+          </span>
         ) : null}
       </td>
     );

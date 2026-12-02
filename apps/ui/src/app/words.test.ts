@@ -126,8 +126,8 @@ describe("the window's words", () => {
 describe("a task given by role and tier", () => {
   const task = (over: Partial<TaskView>): TaskView => ({ id: "T-2", title: "Review B", brief: "", state: "lined", assignee: null, result: null, changedAtMs: 0, checked: null, routed: null, ...over });
 
-  it("waits, while each of them is busy, in their line, and says whose", () => {
-    expect(stateWords(task({ routed: { role: "reviewer", tier: "complex", asked: "critical" } }))).toBe("In line for the complex reviewers");
+  it("waits, while its slot's member is busy, in the slot's line, and says whose: the one member of the slot", () => {
+    expect(stateWords(task({ routed: { role: "reviewer", tier: "complex", asked: "critical" } }))).toBe("In line for the complex reviewer");
     expect(stateWords(task({ assignee: "w1" }), member({ name: "w1" }))).toBe("In line for @w1");
     expect(stateWords(task({}))).toBe("In line");
   });
