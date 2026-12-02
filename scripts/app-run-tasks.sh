@@ -38,7 +38,7 @@ give() {
 # The page for BROWSER=1: its word is put on the page by its script, and each visit is written
 # down with whoever asked.
 serve_page() {
-  WORD=$(python3 -c 'import random; print(random.choice(["lantern", "harbour", "meadow", "copper", "falcon", "thistle"]))')
+  PAGE_WORD=$(python3 -c 'import random; print(random.choice(["lantern", "harbour", "meadow", "copper", "falcon", "thistle"]))')
   cat > "$OUT/page-server.py" <<'PY'
 import http.server, json, sys
 word, visits, port_file = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -62,12 +62,12 @@ with open(port_file, "w") as f:
 server.serve_forever()
 PY
   : > "$OUT/page-visits.txt"
-  python3 -I "$OUT/page-server.py" "$WORD" "$OUT/page-visits.txt" "$OUT/page-port.txt" > /dev/null 2>&1 &
+  python3 -I "$OUT/page-server.py" "$PAGE_WORD" "$OUT/page-visits.txt" "$OUT/page-port.txt" > /dev/null 2>&1 &
   PAGE_PID=$!
   n=0
   until [ -s "$OUT/page-port.txt" ]; do n=$((n + 1)); [ "$n" -le 50 ] || fail "the page's server did not start"; sleep 0.1; done
   PAGE_URL="http://127.0.0.1:$(cat "$OUT/page-port.txt")/"
-  log "the page for the browser: $PAGE_URL, its word $WORD"
+  log "the page for the browser: $PAGE_URL, its word $PAGE_WORD"
 }
 browser_brief() {
   printf ' Before you finish, open %s in a browser with your Playwright browser tool (its MCP server; install nothing, and use no other tool or site for it), and read the word the page shows. Then finish with: cf4 task finish "<my answer> <the number you picked> <the word>".' "$PAGE_URL"
@@ -153,9 +153,9 @@ pane_of() { q "print(''.join(t['paneId'] for t in (M('$M1')['terminals'] or []) 
 wait_for "$LIMIT" "$T1 to be finished by $M1" "[t for t in b['tasks'] if t['id']=='$T1'][0]['state']=='done'"
 check_result "$T1" green
 if [ "${BROWSER:-}" = 1 ]; then
-  printf '%s' "$RESULT" | grep -qi "$WORD" || fail "$T1's result does not carry the page's word $WORD: $RESULT"
+  printf '%s' "$RESULT" | grep -qi "$PAGE_WORD" || fail "$T1's result does not carry the page's word $PAGE_WORD: $RESULT"
   grep -qi "chrome" "$OUT/page-visits.txt" || fail "no browser asked for the page (page-visits.txt: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';'))"
-  log "$T1 read $WORD from the page; the page's visits: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';')"
+  log "$T1 read $PAGE_WORD from the page; the page's visits: $(cut -f2 "$OUT/page-visits.txt" | sort -u | tr '\n' ';')"
 fi
 PANE2=$(pane_of "$T2")
 [ -n "$PANE2" ] || fail "$T2 has no running terminal before $T1 is accepted"
