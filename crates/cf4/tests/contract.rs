@@ -1703,6 +1703,24 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
     );
 }
 
+/// Through the host and cf4: the suggested team, as it is shipped, whatever harnesses this
+/// host runs (the window skips, and says, a member on one not found here). It only looks.
+#[test]
+fn the_suggested_team_is_served_as_it_is_shipped_and_only_looks() {
+    let scene = Scene::new(Door::TypedLine);
+    let board = scene.cf4(&["board"]);
+    let said = scene.cf4(&["team", "suggested"]);
+    assert!(said.starts_with("The team ConsensFlow itself is built with"), "{said}");
+    assert!(said.contains("\n  critical worker on claude · claude-opus-5-5 · medium\n"), "{said}");
+    assert!(said.contains("\n  critical architect, advisor, reviewer on claude · claude-fable-5-2 · high\n"), "{said}");
+    assert!(said.ends_with("\n  designer on codex\n"), "{said}");
+    let served = asked(&scene, cf_proto::BoardCall::SuggestedTeam);
+    let HostResponse::Board { reply } = served else { panic!("{served:?}") };
+    let BoardReply::SuggestedTeam { team } = *reply else { panic!("{reply:?}") };
+    assert_eq!(team.members.len(), 7);
+    assert_eq!(scene.cf4(&["board"]), board, "it added nobody");
+}
+
 #[test]
 fn a_harness_lists_its_models_and_a_pick_it_does_not_list_is_refused() {
     let scene = Scene::new(Door::TypedLine);
@@ -7937,9 +7955,9 @@ fn a_host_killed_while_a_worker_holds_two_tasks_brings_each_back_on_its_own_conv
     scene.accept("T-2");
     assert!(member_shown(&scene, "w1").terminals.is_empty());
 }
-/// Through the host and cf4: work given by role and tier goes to the member of them that holds
-/// the fewest tasks, and the answer says to whom; a tier nobody of the role holds goes to the
-/// nearest one held, and says so; with each of them stopped it waits in their line, nobody's,
+/// Through the host and cf4: work given by role and tier goes to the member of its slot, and
+/// the answer says to whom; a tier nobody of the role holds goes to the nearest one held, and
+/// says so; with the slot's member stopped it waits in the slot's line, nobody's,
 /// and the first of them started takes it and reads it. The board shows each member's tier and
 /// whose line a task waits in.
 #[test]

@@ -11,7 +11,9 @@ import type { BoardView } from "../bindings/BoardView";
 import type { HostResponse } from "../bindings/HostResponse";
 import type { MemberView } from "../bindings/MemberView";
 import type { Bridge } from "../host/bridge";
+import { NewTaskDialog } from "./Dialogs";
 import { NewProjectDialog, ProjectSettingsDialog } from "./ProjectDialogs";
+import { roleWords } from "./projectForms";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 HTMLDialogElement.prototype.showModal ??= function (this: HTMLDialogElement) {
@@ -221,5 +223,27 @@ describe("New project: the team's slots", () => {
       ["r1", "reviewer", "complex", null],
       ["r1-backup", "reviewer", null, "r1"],
     ]);
+  });
+});
+
+describe("a backup and a member's other roles, beyond the team's slots", () => {
+  const team = [
+    member("w1", { roles: ["worker", "tester"] }),
+    member("w1-backup", { backupOf: "w1", roles: [] }),
+    member("r2", { role: "reviewer", roles: ["reviewer"], tier: "complex" }),
+  ];
+
+  it("say a backup is one, and every role a member holds", () => {
+    expect(roleWords(team[0]!)).toBe("standard worker and tester");
+    expect(roleWords(team[1]!)).toBe("backup of w1 (standard worker)");
+    expect(roleWords(team[2]!)).toBe("complex reviewer");
+  });
+
+  it("give a new task by each role and tier held, and by name to no backup", async () => {
+    const page = await drawn(<NewTaskDialog bridge={bridge} board={board(team)} onClose={() => undefined} onChanged={() => undefined} />);
+    const group = (label: string) => [...page.querySelectorAll(`optgroup[label^='${label}'] option`)].map(words);
+    expect(group("By role and tier")).toEqual(["a standard worker", "a complex reviewer", "a standard tester"]);
+    expect(group("By name").map((one) => one.split(" · ")[0])).toEqual(["@w1", "@r2"]);
+    expect(page.querySelector("optgroup[label^='By role and tier']")?.getAttribute("label")).not.toContain("free");
   });
 });

@@ -2,7 +2,8 @@
 
 /**
  * A work tier: which members of a role a task is for, the most critical first. The person
- * gives each member that takes tasks its tier; a coordinator names the role and tier of a
- * task, and the board gives it to a free member of them. An allocation, not a rank of models.
+ * gives each member that takes tasks its tier; a role and tier holds one team member. A
+ * coordinator names the role and tier of a task, and the board gives it to that slot's member,
+ * or it waits for one. An allocation, not a rank of models.
  */
 export type Tier = "critical" | "complex" | "standard" | "light";

@@ -116,7 +116,7 @@ fn tools(role: MemberRole) -> Value {
         json!({ "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing }),
         json!({
             "name": "task_new",
-            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), and the board gives it to the member of them that holds the fewest tasks, or with each of them stopped it waits in their line; or with `to`, to one member by name. A member is given each task at once, beside what it holds, in a terminal of its own. Members work in the project's folder.",
+            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a role and tier holds one team member and the task goes to it (to the nearest tier of the role held where that one is not, never into critical unless asked), or waits for it while there is none or it is stopped; or with `to`, to one member by name. A task its member cannot run goes to that member's backup. A member is given each task at once, beside what it holds, in a terminal of its own. Members work in the project's folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -449,6 +449,18 @@ mod tests {
             Ok(String::new())
         });
         assert_eq!(seen, vec![None, None]);
+    }
+
+    #[test]
+    fn a_coordinator_is_told_a_task_by_role_and_tier_goes_to_its_slots_member_or_waits_for_it() {
+        let tools = tools(MemberRole::Chief);
+        let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap();
+        let told = task_new["description"].as_str().unwrap();
+        for said in [told, crate::args::USAGE] {
+            assert!(!said.contains("fewest"), "the old rule: {said}");
+            assert!(said.contains("holds one team member"), "the slot rule is not said: {said}");
+        }
+        assert!(told.contains("waits for it"), "{told}");
     }
 
     #[test]

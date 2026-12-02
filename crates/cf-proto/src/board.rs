@@ -121,8 +121,9 @@ impl MemberRole {
 }
 
 /// A work tier: which members of a role a task is for, the most critical first. The person
-/// gives each member that takes tasks its tier; a coordinator names the role and tier of a
-/// task, and the board gives it to a free member of them. An allocation, not a rank of models.
+/// gives each member that takes tasks its tier; a role and tier holds one team member. A
+/// coordinator names the role and tier of a task, and the board gives it to that slot's member,
+/// or it waits for one. An allocation, not a rank of models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
@@ -667,8 +668,8 @@ pub enum BoardCall {
         to: String,
         body: String,
     },
-    /// A task written, and given: to the member named (`assignee`), or to a free member of
-    /// the role (a worker when none is named) and tier named, whom the board picks.
+    /// A task written, and given: to the member named (`assignee`), or to the member of the
+    /// slot named, a role (a worker when none is named) and tier, or it waits for one there.
     TaskNew {
         title: String,
         brief: String,

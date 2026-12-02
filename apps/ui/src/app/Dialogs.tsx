@@ -9,7 +9,7 @@ import type { Bridge } from "../host/bridge";
 import type { InboxShown } from "../state/inboxRead";
 import { TaskCard } from "./Board";
 import { Dialog } from "./parts";
-import { roleWords, TAKING_ROLES, takesTasks, TIERS } from "./projectForms";
+import { roleWords, rolesOf, TAKING_ROLES, takesTasks, TIERS } from "./projectForms";
 import { harnessName } from "./words";
 
 /**
@@ -113,12 +113,18 @@ export function Messages({
   );
 }
 
-/** The roles and tiers the team has, of members that take tasks: the most critical first, by role. */
+/**
+ * The roles and tiers the team holds, each role of each member that takes tasks (a backup
+ * holds none of its own): the most critical first, by role.
+ */
 export function routesOf(board: BoardView): Array<{ role: MemberRole; tier: Tier }> {
   const seen = new Map<string, { role: MemberRole; tier: Tier }>();
   for (const one of board.members) {
-    if (one.tier && takesTasks(one.role)) {
-      seen.set(`${one.role}:${one.tier}`, { role: one.role, tier: one.tier });
+    const tier = one.tier;
+    if (tier) {
+      for (const role of rolesOf(one).filter(takesTasks)) {
+        seen.set(`${role}:${tier}`, { role, tier });
+      }
     }
   }
   const at = (route: { role: MemberRole; tier: Tier }) => TAKING_ROLES.findIndex((one) => one.role === route.role) * 4 + TIERS.indexOf(route.tier);
@@ -132,9 +138,10 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
   const [member, setMember] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  // Who a task may be given to: a member by name (a lead for a feature of its own), or the role
-  // and tier of those the team has, of whom the board gives it to a free one.
-  const workers = board.members.filter((one) => one.role !== "chief");
+  // Who a task may be given to: a member by name (a lead for a feature of its own; never a
+  // backup, which takes a task only when its member cannot run it), or a role and tier the
+  // team holds, whose member the board gives it to.
+  const workers = board.members.filter((one) => one.role !== "chief" && one.backupOf === null);
   const routes = routesOf(board);
 
   const add = async () => {
@@ -167,7 +174,7 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
         }}
       >
         <h2 id="new-task-title">New task</h2>
-        <p className="dialog-help">It is on the board at once, and its member works in the project's own folder. Given by role and tier, the board gives it to a free member of them, or it waits in their line; given to nobody, it waits in the backlog.</p>
+        <p className="dialog-help">It is on the board at once, and its member works in the project's own folder. Given by role and tier, it goes to the team member that holds that slot, or it waits for one there; given to nobody, it waits in the backlog.</p>
         <label>
           Title
           <input autoFocus required value={title} onChange={(event) => setTitle(event.target.value)} autoComplete="off" />
@@ -181,7 +188,7 @@ export function NewTaskDialog({ bridge, board, onClose, onChanged }: { bridge: B
           <select value={member} onChange={(event) => setMember(event.target.value)}>
             <option value="">nobody yet (it waits in the backlog)</option>
             {routes.length > 0 ? (
-              <optgroup label="By role and tier: the board picks a free one">
+              <optgroup label="By role and tier: the slot's team member takes it">
                 {routes.map(({ role, tier }) => (
                   <option key={`${role}:${tier}`} value={`route:${role}:${tier}`}>
                     a {tier} {role}

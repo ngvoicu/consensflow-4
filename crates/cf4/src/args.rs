@@ -29,10 +29,10 @@ For the Chief, a lead, and for you
   cf4 task new \"<title>\" [--brief \"<text>\"] [--to <name> | --tier <tier> [--role <role>]]
                                       give it to a member by name, or by tier (critical,
                                       complex, standard, light) and role (worker, reviewer,
-                                      advisor, tester; a worker with none): the board gives
-                                      it to the one of them that holds the fewest tasks, or
-                                      with each of them stopped it waits in their line. Each
-                                      task a member holds has a terminal of its own
+                                      advisor, tester; a worker with none): a role and tier
+                                      holds one team member, and the task goes to it, or
+                                      waits for it while there is none or it is stopped.
+                                      Each task a member holds has a terminal of its own
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
@@ -79,6 +79,8 @@ You only, from a terminal of your own
                                       it takes the member's tasks only when the member cannot
                                       run them (named <name>-backup unless --name says);
                                       changed with team change, taken off with team remove
+  cf4 team suggested                  the team ConsensFlow suggests, as it is shipped; the
+                                      window fills a team's empty slots from it
   cf4 team remove <name>              take a member that takes tasks off the team, its backup
                                       with it, or a backup alone, once what it holds is accepted
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
@@ -728,6 +730,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 read: None,
                 args: after,
             })
+        }
+        ["team", "suggested"] => {
+            no_more(&all, 2, &written)?;
+            Command::Call(BoardCall::SuggestedTeam)
         }
         ["team", "remove"] => {
             no_more(&all, 3, &written)?;

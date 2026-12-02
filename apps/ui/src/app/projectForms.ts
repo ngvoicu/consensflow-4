@@ -122,9 +122,16 @@ export function rolesOf(member: Pick<MemberView, "role" | "roles" | "backupOf">)
 /** How a new member of a role is named first: its letters, and the next free number. */
 export const NAME_PREFIX: Record<TakingRole, string> = { worker: "w", frontend: "fe", architect: "ar", researcher: "rs", advisor: "ad", reviewer: "r", tester: "t", integrator: "i", designer: "d" };
 
-/** "standard reviewer": a member's role, with its tier when it takes tasks. */
-export function roleWords(member: { role: MemberRole; tier: Tier | null }): string {
-  return member.tier ? `${member.tier} ${roleName(member.role)}` : roleName(member.role);
+/**
+ * "standard reviewer": a member's role, with its tier when it takes tasks; "standard worker
+ * and tester" where it holds more; "backup of w1 (standard worker)" for a backup.
+ */
+export function roleWords(member: { role: MemberRole; tier: Tier | null; roles?: MemberRole[]; backupOf?: string | null }): string {
+  const roles = member.roles && member.roles.length > 1 ? member.roles : [member.role];
+  const names = roles.map(roleName);
+  const said = names.length < 2 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  const words = member.tier ? `${member.tier} ${said}` : said;
+  return member.backupOf ? `backup of ${member.backupOf} (${words})` : words;
 }
 
 /**

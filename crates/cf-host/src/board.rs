@@ -975,7 +975,9 @@ impl BoardRuntime {
                 Ok(BoardReply::Harnesses { harnesses })
             }
             BoardCall::SuggestedTeam => {
-                let known: Vec<&str> = self.harnesses.keys().copied().collect();
+                // Checked against every harness ConsensFlow has an adapter for, as it is
+                // shipped with them; one this host does not run is the window's to skip.
+                let known: Vec<&str> = cf_harness::all().iter().map(|harness| harness.id()).collect();
                 let team = crate::suggested::suggested_team(&known).map_err(refused)?;
                 Ok(BoardReply::SuggestedTeam { team })
             }
