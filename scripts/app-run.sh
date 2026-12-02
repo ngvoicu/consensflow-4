@@ -35,6 +35,10 @@
 #                   Project settings a second role from the grid, a held slot refused, a backup
 #                   added, changed and removed, a role removed and a member edited. No task is
 #                   given: no model turn is spent
+#   SCENARIO=team   a whole team instead (scripts/app-run-team.sh): a Chief on Claude Code, leads
+#                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
+#                   package from one brief to the Chief, with a restart mid-work; run it with
+#                   PROJECT_DIR=~/cf4-claude-check and the harness claude
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
@@ -361,6 +365,11 @@ if [ "${BUILD:-1}" != 0 ]; then build_all; fi
 make_project
 EFFORT=${EFFORT:-}
 ROLE=${ROLE:-worker}
+
+# The whole team instead: a scenario of its own from its own team, which ends the run.
+if [ "${SCENARIO:-}" = team ]; then
+  . "$ROOT/scripts/app-run-team.sh"
+fi
 
 # 1. The team, from the New project form.
 window_up
