@@ -63,6 +63,11 @@ startedOn: string | null,
  */
 restartsAtRest: boolean, 
 /**
+ * A Switch asked for after its turn and not yet done: what it is to run on then
+ * ("pi (openai/gpt-5.6-luna · low)").
+ */
+switchingTo: string | null, 
+/**
  * Something its reader should know of the terminal that runs now, and that holds
  * nothing back: its conversation could not be taken up, and it was started on a new
  * one.

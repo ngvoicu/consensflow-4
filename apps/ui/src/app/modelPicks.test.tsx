@@ -155,7 +155,7 @@ describe("a new member waits for a usable list of its harness's models", () => {
 
   it("is not added in Project settings while its list is read, and a member's own model is saved meanwhile", async () => {
     const board = (members: MemberView[]): BoardView => ({ project: { slug: "p", name: "P", dir: "/work/p", description: null, paused: false, approvals: false }, members, tasks: [], unreadForYou: 0, approvalsForYou: 0, change: 0 });
-    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, note: null, ownHands: false, tier: "standard" };
+    const w1: MemberView = { name: "w1", role: "worker", harness: "pi", model: null, effort: null, modelName: null, args: [], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, restartsAtRest: false, switchingTo: null, note: null, ownHands: false, tier: "standard" };
     const pi = host([[luna]], { held: true });
     const at = await page(() => <ProjectSettingsDialog bridge={pi.bridge} board={board([w1])} onChanged={() => undefined} onClose={() => undefined} />);
     await act(async () => button(at, "Add a worker").click());

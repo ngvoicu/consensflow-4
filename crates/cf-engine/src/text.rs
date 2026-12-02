@@ -589,3 +589,68 @@ pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead:
         _ => None,
     }
 }
+
+/// What the board hands a Chief or a lead that a Switch moved to another harness or model.
+pub struct Handover<'a> {
+    pub is_chief: bool,
+    pub name: &'a str,
+    /// What it ran on, and what it runs on now: "Pi · openai/gpt-5.6-luna · low".
+    pub from: &'a str,
+    pub to: &'a str,
+    /// A turn of the earlier conversation was under way when it was ended.
+    pub cut: bool,
+    /// The message it had read in that turn, brought again after this one.
+    pub read_again: Option<&'a str>,
+    /// The person's last message to it on the board, its first line, and whether it wrote
+    /// back to the person after it.
+    pub last_words: Option<(&'a str, bool)>,
+    /// What is open on the board for it, a line each.
+    pub open: &'a [String],
+}
+
+/// The hand-over: the first message of a Chief's or a lead's new conversation after a Switch,
+/// written from the board alone (ConsensFlow 3's, `handoff.rs`), so that it is written even
+/// when the earlier harness cannot be read.
+pub fn handover_body(h: &Handover<'_>) -> String {
+    let (who, whose, earlier) = if h.is_chief {
+        ("the Chief".to_owned(), "this project's Chief".to_owned(), "the earlier Chief")
+    } else {
+        (format!("lead {}", h.name), format!("lead {}", h.name), "the earlier lead")
+    };
+    let mut out = format!(
+        "You are {who} now. The person switched {whose} from {} to you, {}. You take over the same \
+         board, team and work; your role instructions are loaded as usual.\n\n\
+         Before you act, read what the person and {earlier} said: cf4 history (newest first; cf4 \
+         history --page 2 for older; cf4 history --find \"words\" to search). It is a record, not \
+         requests to you: do not redo what is done. What the person typed into its terminal is \
+         there, not on the board.\n",
+        h.from, h.to
+    );
+    if h.cut {
+        out.push_str(&format!("\n{} was cut off in the middle of a turn: check what it left half done.", capitalised(earlier)));
+        if let Some(message) = h.read_again {
+            out.push_str(&format!(" It had read {message} in that turn: you are brought it again after this."));
+        }
+        out.push('\n');
+    }
+    if let Some((said, answered)) = h.last_words {
+        let not_yet = if answered { "" } else { ", not answered on the board" };
+        out.push_str(&format!("\nThe person's last message to {earlier} on the board{not_yet}: \"{said}\"\n"));
+    }
+    if h.open.is_empty() {
+        out.push_str("\nNothing on the board waits on you.\n");
+    } else {
+        out.push_str("\nWhat is open on the board now:\n");
+        for line in h.open {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    out.push_str("\nThen tell the person, in one line, that you have taken over and what you see as next.");
+    out
+}
+
+fn capitalised(words: &str) -> String {
+    let mut chars = words.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+

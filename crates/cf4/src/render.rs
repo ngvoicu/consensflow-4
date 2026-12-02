@@ -31,6 +31,7 @@ fn kind_word(kind: MessageKind) -> &'static str {
         MessageKind::Answer => "answer",
         MessageKind::Note => "note",
         MessageKind::Nudge => "nudge",
+        MessageKind::Handover => "hand-over",
     }
 }
 
@@ -147,6 +148,10 @@ pub fn board(view: &BoardView) -> String {
                 };
                 format!("{next}, {when}; its terminal runs {started_on}")
             }
+        };
+        let runs_on = match &member.switching_to {
+            Some(to) => format!("{runs_on}; switched to {to} once its turn ends"),
+            None => runs_on,
         };
         let hands = if member.own_hands { " (own hands)" } else { "" };
         let _ = write!(
@@ -405,6 +410,19 @@ pub fn reply(reply: &BoardReply) -> String {
         }),
         BoardReply::Models { harness, listing, .. } => models(harness, listing),
         BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
+        BoardReply::MemberSwitched { member } => match &member.switching_to {
+            Some(to) => format!(
+                "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \
+                 conversation is started there and handed what is open.\n",
+                member.name
+            ),
+            None => format!(
+                "{} is switched to {}: a new conversation, handed what is open; cf4 history reads the \
+                 earlier ones.\n",
+                member.name,
+                runs_on(member)
+            ),
+        },
         BoardReply::MemberChanged { member } => {
             let on = runs_on(member);
             if member.restarts_at_rest {
@@ -637,6 +655,7 @@ mod tests {
             note: None,
             started_on: None,
             restarts_at_rest: false,
+            switching_to: None,
             name: "w1".to_owned(),
             role: MemberRole::Worker,
             harness: "pi".to_owned(),
@@ -677,6 +696,7 @@ mod tests {
             note: None,
             started_on: None,
             restarts_at_rest: false,
+            switching_to: None,
             name: name.to_owned(),
             role,
             harness: "pi".to_owned(),
@@ -736,6 +756,7 @@ mod tests {
             note: None,
             started_on: None,
             restarts_at_rest: false,
+            switching_to: None,
             name: "lead1".to_owned(),
             role: MemberRole::Lead,
             harness: "devin".to_owned(),

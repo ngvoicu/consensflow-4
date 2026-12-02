@@ -26,4 +26,12 @@ effort: string | null,
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, args: Array<string>, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "projectApprovals", on: boolean, } | { "call": "approvals" } | { "call": "approve", message_id: string, } | { "call": "decline", message_id: string, } | { "call": "show" } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, };
+read: string | null, args: Array<string>, } | { "call": "memberSwitch", name: string, harness: string, model: string | null, effort: string | null, 
+/**
+ * The read of the harness's models the model was picked from.
+ */
+read: string | null, 
+/**
+ * At once, cutting off a turn under way; else after its turn.
+ */
+now: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "projectApprovals", on: boolean, } | { "call": "approvals" } | { "call": "approve", message_id: string, } | { "call": "decline", message_id: string, } | { "call": "show" } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, };

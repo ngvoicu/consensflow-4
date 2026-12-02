@@ -424,6 +424,7 @@ mod tests {
             stopped: false,
             started_on: None,
             restarts_at_rest: false,
+            switching_to: None,
             note: None,
         }
     }

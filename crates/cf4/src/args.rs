@@ -72,7 +72,14 @@ You only, from a terminal of your own
   cf4 team tier <name> <tier>         a member's work tier, from now
   cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
                [-- <your own arguments>]
-                                      what it runs on from its next start, said whole
+                                      what it runs on from its next start, said whole; a Chief's
+                                      or a lead's terminal is started again on its conversation,
+                                      on the new model, once it is at rest. Another harness for
+                                      either is a Switch
+  cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now]
+                                      the Chief or a lead, to another harness or model, on a new
+                                      conversation handed what is open (cf4 history reads the
+                                      earlier ones): after its turn, or --now, cutting it off
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
   cf4 team start <name>               let it be started again, and start it now if it has work
   cf4 team hands <name> on|off        a Chief's or a lead's \"do with your own hands\": on, it does
@@ -154,6 +161,11 @@ fn shape_of(verb: &[&str]) -> Shape {
         },
         ["team", "change"] => Shape {
             values: &["--harness", "--model", "--effort"],
+            ..Shape::default()
+        },
+        ["team", "switch"] => Shape {
+            values: &["--harness", "--model", "--effort"],
+            switches: &["--now"],
             ..Shape::default()
         },
         ["task", "new"] => Shape {
@@ -629,6 +641,23 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 args: after,
             })
         }
+        ["team", "switch"] => {
+            let harness = line
+                .option("--harness")
+                .ok_or("say which harness it is switched to: --harness <harness>")?;
+            let model = line.option("--model");
+            let effort = line.option("--effort");
+            let now = line.switch("--now");
+            no_more(&all, 3, &written)?;
+            Command::Call(BoardCall::MemberSwitch {
+                name: one(&all, 2, "the Chief's or the lead's name")?.to_owned(),
+                harness,
+                model,
+                effort,
+                read: None,
+                now,
+            })
+        }
         ["team", "stop"] => {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::MemberStop {
@@ -1076,6 +1105,19 @@ mod tests {
             call(&["team", "change", "w1", "--harness", "pi", "--model", "openai/gpt-5.6-luna", "--effort", "high"]),
             BoardCall::MemberChange { effort: Some(e), read: None, .. } if e == "high"
         ));
+        assert_eq!(
+            call(&["team", "switch", "lead1", "--harness", "codex", "--model", "gpt-6.2-sol", "--now"]),
+            BoardCall::MemberSwitch {
+                name: "lead1".to_owned(),
+                harness: "codex".to_owned(),
+                model: Some("gpt-6.2-sol".to_owned()),
+                effort: None,
+                read: None,
+                now: true,
+            }
+        );
+        assert!(matches!(call(&["team", "switch", "chief", "--harness", "pi"]), BoardCall::MemberSwitch { now: false, model: None, .. }));
+        assert!(parsed(&["team", "switch", "chief"]).is_err());
         assert_eq!(call(&["models", "pi"]), BoardCall::Models { harness: "pi".to_owned(), refresh: false });
         assert_eq!(call(&["models", "pi", "--refresh"]), BoardCall::Models { harness: "pi".to_owned(), refresh: true });
         assert!(parsed(&["models"]).is_err());

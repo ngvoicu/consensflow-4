@@ -414,7 +414,13 @@ impl BoardRuntime {
             changes: std::sync::atomic::AtomicU64::new(0),
             rt,
         };
-        Ok(Arc::new(runtime))
+        let runtime = Arc::new(runtime);
+        // A Switch that waited for a turn to end, kept across the host that ended: no terminal
+        // runs now, so it is done before anything else.
+        for (member_id, _) in runtime.board.ledger().switches()? {
+            runtime.switch_member(member_id)?;
+        }
+        Ok(runtime)
     }
 
     /// A project as it is shown to `caller`, with whether it is paused.
@@ -731,7 +737,7 @@ impl BoardRuntime {
                 let _ = self
                     .board
                     .ledger()
-                    .conversation_set(member.id, of_task, &harness, session);
+                    .conversation_set(member.id, of_task, &harness, session, self.now_ms());
             }
         }
         if caller == Caller::Person && !looks {
@@ -904,6 +910,15 @@ impl BoardRuntime {
             } => {
                 self.known_harness(&harness)?;
                 let was = board.ledger().member_by_name(project.id, &name)?;
+                // A Chief or a lead goes to another harness by a Switch alone, which hands its
+                // work over to the new conversation; a change would leave it with none.
+                if let Some(was) = was.as_ref().filter(|was| was.role.coordinates() && was.harness != harness) {
+                    return Err(refused(format!(
+                        "{} runs on {}: another harness is a Switch, which hands its work over to the new \
+                         conversation (cf4 team switch {} --harness {harness} --model …; in the window, Switch)",
+                        was.name, was.harness, was.name
+                    )));
+                }
                 let (model, effort, model_name) =
                     self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), was.as_ref())?;
                 let runs = cf_engine::Runs {
@@ -914,8 +929,44 @@ impl BoardRuntime {
                     args: &args,
                 };
                 let member = board.member_change_runs(caller, project, &name, &runs)?;
+                // The later of the two acts stands: a Switch that waited is not done.
+                board.ledger().switch_clear(member.id)?;
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged {
+                    member: self.member_view(&member, true)?,
+                })
+            }
+            BoardCall::MemberSwitch { name, harness, model, effort, read, now } => {
+                self.known_harness(&harness)?;
+                let member = board.member_to_switch(caller, project, &name)?;
+                let (model, effort, model_name) =
+                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
+                let was = self.runs_on(&member);
+                let named = |model: &Option<String>, model_name: &Option<String>| model_name.clone().or_else(|| model.clone());
+                if harness == member.harness && named(&model, &model_name) == named(&was.model, &was.model_name) && effort == was.effort {
+                    return Err(refused(format!("{name} runs on {} now", was.words(&member.harness))));
+                }
+                board.ledger().switch_set(
+                    member.id,
+                    &cf_ledger::Switch { harness, model, effort, model_name, asked_at_ms: self.now_ms() },
+                )?;
+                // The later of the two acts stands: a change that waited for rest is not made.
+                let has_terminal = {
+                    let mut slots = self.slots();
+                    let slot = slots.entry(member.id).or_default();
+                    slot.change_at_rest = false;
+                    slot.live.is_some()
+                };
+                if now || !has_terminal {
+                    self.switch_member(member.id)?;
+                } else {
+                    self.wake.notify_one();
+                }
+                let member = board
+                    .ledger()
+                    .member(member.id)?
+                    .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+                Ok(BoardReply::MemberSwitched {
                     member: self.member_view(&member, true)?,
                 })
             }
@@ -1574,6 +1625,10 @@ impl BoardRuntime {
         for member_id in again {
             self.start_as_new(member_id);
         }
+        // A Switch that waits for its Chief's or lead's turn to end.
+        for (member_id, _) in self.board.ledger().switches().unwrap_or_default() {
+            self.switch_when_at_rest(member_id);
+        }
         // A Chief or a lead changed within its harness, once its terminal is at rest.
         let changed: Vec<i64> = self
             .slots()
@@ -1599,6 +1654,90 @@ impl BoardRuntime {
                 self.start_for(member_id);
             }
             self.tell_of_what_did_not_arrive(member_id);
+        }
+    }
+
+    /// Does the Switch that waits in the store for a Chief or a lead: its terminal, if it has
+    /// one, is ended as a Close ends one (whether a turn was under way, and what it had read in
+    /// it, are noted first); then the board's change is made in one go
+    /// (`Board::member_switch`): the conversation it leaves kept for its history, what it runs
+    /// on changed, and the hand-over written to it. The board then starts it on a new
+    /// conversation for the hand-over, as for anything it is to read, unless the person stopped
+    /// it or its project is paused. Called with the board's turn held.
+    fn switch_member(self: &Arc<Self>, member_id: i64) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let Some(switch) = ledger.switch_of(member_id)? else {
+            return Ok(());
+        };
+        let Some(member) = ledger.member(member_id)? else {
+            ledger.switch_clear(member_id)?;
+            return Ok(());
+        };
+        let was = self.runs_on(&member);
+        let (had_terminal, cut, read_in_cut_turn) = self
+            .slots()
+            .get(&member_id)
+            .and_then(|slot| slot.live.as_ref())
+            .map_or((false, false, None), |live| {
+                let cut = live.telling.in_turn();
+                (true, cut, live.read_this_turn.as_ref().and_then(|brought| brought.message).filter(|_| cut))
+            });
+        if had_terminal {
+            self.end_pane(member_id);
+        }
+        let next = RunsOn {
+            model: switch.model.clone(),
+            model_name: switch.model_name.clone(),
+            effort: switch.effort.clone(),
+            args: Vec::new(),
+        };
+        self.board.member_switch(
+            member_id,
+            &cf_engine::Switching {
+                to: cf_engine::Runs {
+                    harness: &switch.harness,
+                    model: switch.model.as_deref(),
+                    effort: switch.effort.as_deref(),
+                    model_name: switch.model_name.as_deref(),
+                    args: &member.args,
+                },
+                from_words: &was.words(&member.harness),
+                to_words: &next.words(&switch.harness),
+                from_model: was.model_name.as_deref().or(was.model.as_deref()),
+                from_effort: was.effort.as_deref(),
+                cut,
+                read_in_cut_turn,
+            },
+        )?;
+        if let Some(slot) = self.slots().get_mut(&member_id) {
+            // A new harness, and a new start: what was said of the last ones is over.
+            slot.failed_starts = 0;
+            slot.start_error = None;
+            slot.note = None;
+            slot.change_at_rest = false;
+            slot.told_unread = false;
+        }
+        self.wake.notify_one();
+        self.announce(member_id);
+        Ok(())
+    }
+
+    /// A Switch asked for after the turn: done once the Chief's or lead's terminal is at rest,
+    /// or at once where it has none (a host started again has none).
+    fn switch_when_at_rest(self: &Arc<Self>, member_id: i64) {
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let now = self.now_ms();
+        let waits = self
+            .slots()
+            .get(&member_id)
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| live.command_running || !live.telling.at_rest(now));
+        if !waits {
+            let _ = self.switch_member(member_id);
         }
     }
 
@@ -2261,7 +2400,7 @@ impl BoardRuntime {
                     let _ = self
                         .board
                         .ledger()
-                        .conversation_set(member_id, of_task, &harness, &name);
+                        .conversation_set(member_id, of_task, &harness, &name, self.now_ms());
                 }
             }
             if live.telling.in_turn() && !was_in_turn {
@@ -2475,6 +2614,10 @@ impl BoardRuntime {
             .slots()
             .get(&member.id)
             .is_some_and(|slot| slot.change_at_rest && slot.live.is_some());
+        let switching_to = self.board.ledger().switch_of(member.id)?.map(|switch| {
+            RunsOn { model: switch.model, model_name: switch.model_name, effort: switch.effort, args: Vec::new() }
+                .words(&switch.harness)
+        });
         let (pane_id, start_error, started_on) = {
             let slots = self.slots();
             let slot = slots.get(&member.id);
@@ -2615,6 +2758,7 @@ impl BoardRuntime {
             stopped: member.stopped,
             started_on: started_on.filter(|_| running),
             restarts_at_rest: restarts_at_rest && running,
+            switching_to,
             // Of the terminal that runs now: how it came to be on the conversation it is
             // on, and what was done about what the terminals before it left running.
             note: self

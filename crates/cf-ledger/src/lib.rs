@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -26,6 +26,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/23.sql"),
     include_str!("../upgrades/24.sql"),
     include_str!("../upgrades/25.sql"),
+    include_str!("../upgrades/26.sql"),
 ];
 
 const SCHEMA: &str = "
@@ -121,13 +122,40 @@ CREATE TABLE messages (
 -- What a harness calls the conversation a member is in, so that it comes back to it after
 -- its terminal, or the host, is gone: a member that outlives its tasks (the Chief) has one
 -- of its own, under task 0; a worker one for each task it holds. With the harness it was
--- started on: a name means nothing to another harness.
+-- started on: a name means nothing to another harness. began_at_ms: when it was written down
+-- under that name (none for one written before layout 26).
 CREATE TABLE conversations (
-    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
-    task_id   INTEGER NOT NULL DEFAULT 0,
-    harness   TEXT NOT NULL,
-    name      TEXT NOT NULL,
+    member_id   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    task_id     INTEGER NOT NULL DEFAULT 0,
+    harness     TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    began_at_ms INTEGER,
     PRIMARY KEY (member_id, task_id)
+);
+-- A Chief's or a lead's earlier conversations, each ended by a Switch: on which harness, by
+-- the harness's own name for it (none where the harness had not named it), what it ran on, when
+-- it began and ended, and whether a turn of it was cut off. Read by cf4 history, from the
+-- harness's own record.
+CREATE TABLE earlier_conversations (
+    id          INTEGER PRIMARY KEY,
+    member_id   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    harness     TEXT NOT NULL,
+    name        TEXT,
+    model       TEXT,
+    effort      TEXT,
+    began_at_ms INTEGER,
+    ended_at_ms INTEGER NOT NULL,
+    cut         INTEGER NOT NULL DEFAULT 0
+);
+-- A Chief's or a lead's Switch, asked for after its turn and not yet done: kept here so that a
+-- host started again does it. model: what its launch passes; model_name: as its list names it.
+CREATE TABLE switches (
+    member_id   INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    harness     TEXT NOT NULL,
+    model       TEXT,
+    effort      TEXT,
+    model_name  TEXT,
+    asked_at_ms INTEGER NOT NULL
 );
 -- The processes of a member's terminal, as the system itself tells them apart, written down
 -- while the terminal lives. A host that comes after one that was killed knows by these what
@@ -352,6 +380,32 @@ pub struct Message {
     pub approval: Option<Approval>,
 }
 
+/// A Chief's or a lead's conversation that a Switch ended: kept for its history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierConversation {
+    pub harness: String,
+    /// The harness's own name for it; none where the harness had not named it.
+    pub name: Option<String>,
+    /// What it ran on: the model as its list names it, and the effort.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub began_at_ms: Option<u64>,
+    pub ended_at_ms: u64,
+    /// A turn of it was under way when it was ended.
+    pub cut: bool,
+}
+
+/// A Switch asked for after the coordinator's turn, not yet done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    pub harness: String,
+    /// What its launch passes, and the model as its harness's list names it.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub model_name: Option<String>,
+    pub asked_at_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMessage<'a> {
     pub project_id: i64,
@@ -453,6 +507,7 @@ fn kind_text(kind: MessageKind) -> &'static str {
         MessageKind::Answer => "answer",
         MessageKind::Note => "note",
         MessageKind::Nudge => "nudge",
+        MessageKind::Handover => "handover",
     }
 }
 
@@ -464,6 +519,7 @@ fn kind_from(text: &str) -> Result<MessageKind, LedgerError> {
         "answer" => Ok(MessageKind::Answer),
         "note" => Ok(MessageKind::Note),
         "nudge" => Ok(MessageKind::Nudge),
+        "handover" => Ok(MessageKind::Handover),
         other => Err(LedgerError::Unknown(format!("message kind {other:?}"))),
     }
 }
@@ -1248,20 +1304,123 @@ impl Ledger {
     }
 
     /// Writes down what a harness calls the conversation a member is in: the member's own
-    /// (`task` is `None`) or the one it has for a task it holds.
+    /// (`task` is `None`) or the one it has for a task it holds. `now_ms`: when it began, kept
+    /// while it goes on under the same name.
     pub fn conversation_set(
         &self,
         member_id: i64,
         task: Option<i64>,
         harness: &str,
         name: &str,
+        now_ms: u64,
     ) -> Result<(), LedgerError> {
         self.conn()?.execute(
-            "INSERT INTO conversations (member_id, task_id, harness, name) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (member_id, task_id) DO UPDATE SET harness = excluded.harness,
-                 name = excluded.name",
-            params![member_id, task.unwrap_or(NO_TASK), harness, name],
+                 name = excluded.name,
+                 began_at_ms = CASE WHEN conversations.harness = excluded.harness AND conversations.name = excluded.name
+                     THEN conversations.began_at_ms ELSE excluded.began_at_ms END",
+            params![member_id, task.unwrap_or(NO_TASK), harness, name, ms(now_ms)],
         )?;
+        Ok(())
+    }
+
+    /// When the conversation a member is in was written down under its name: none for one
+    /// written before layout 26.
+    pub fn conversation_began(&self, member_id: i64, task: Option<i64>) -> Result<Option<u64>, LedgerError> {
+        Ok(self
+            .one(
+                "SELECT began_at_ms FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+                params![member_id, task.unwrap_or(NO_TASK)],
+                |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
+            )?
+            .flatten()
+            .map(from_ms))
+    }
+
+    /// Keeps a Chief's or a lead's conversation that a Switch ended, for its history.
+    pub fn earlier_conversation_add(&self, member_id: i64, earlier: &EarlierConversation) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                member_id,
+                earlier.harness,
+                earlier.name,
+                earlier.model,
+                earlier.effort,
+                earlier.began_at_ms.map(ms),
+                ms(earlier.ended_at_ms),
+                earlier.cut
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A Chief's or a lead's earlier conversations, the most recently ended first.
+    pub fn earlier_conversations(&self, member_id: i64) -> Result<Vec<EarlierConversation>, LedgerError> {
+        self.many(
+            "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut FROM earlier_conversations
+             WHERE member_id = ?1 ORDER BY ended_at_ms DESC, id DESC",
+            [member_id],
+            |row| {
+                Ok(Ok(EarlierConversation {
+                    harness: row.get(0)?,
+                    name: row.get(1)?,
+                    model: row.get(2)?,
+                    effort: row.get(3)?,
+                    began_at_ms: row.get::<_, Option<i64>>(4)?.map(from_ms),
+                    ended_at_ms: from_ms(row.get(5)?),
+                    cut: row.get(6)?,
+                }))
+            },
+        )
+    }
+
+    /// A Switch asked for after the coordinator's turn: kept until it is done, or another is
+    /// asked for in its place.
+    pub fn switch_set(&self, member_id: i64, switch: &Switch) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO switches (member_id, harness, model, effort, model_name, asked_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (member_id) DO UPDATE SET harness = excluded.harness, model = excluded.model,
+                 effort = excluded.effort, model_name = excluded.model_name, asked_at_ms = excluded.asked_at_ms",
+            params![member_id, switch.harness, switch.model, switch.effort, switch.model_name, ms(switch.asked_at_ms)],
+        )?;
+        Ok(())
+    }
+
+    /// The Switch that waits for a member's turn to end, if one does.
+    pub fn switch_of(&self, member_id: i64) -> Result<Option<Switch>, LedgerError> {
+        Ok(self.switches_where("WHERE member_id = ?1", [member_id])?.into_iter().next().map(|(_, switch)| switch))
+    }
+
+    /// Every Switch that waits, with its member.
+    pub fn switches(&self) -> Result<Vec<(i64, Switch)>, LedgerError> {
+        self.switches_where("", [])
+    }
+
+    fn switches_where(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<(i64, Switch)>, LedgerError> {
+        self.many(
+            &format!("SELECT member_id, harness, model, effort, model_name, asked_at_ms FROM switches {filter} ORDER BY asked_at_ms"),
+            args,
+            |row| {
+                Ok(Ok((
+                    row.get(0)?,
+                    Switch {
+                        harness: row.get(1)?,
+                        model: row.get(2)?,
+                        effort: row.get(3)?,
+                        model_name: row.get(4)?,
+                        asked_at_ms: from_ms(row.get(5)?),
+                    },
+                )))
+            },
+        )
+    }
+
+    /// Forgets the Switch that waited for a member: done, or not wanted now.
+    pub fn switch_clear(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute("DELETE FROM switches WHERE member_id = ?1", [member_id])?;
         Ok(())
     }
 
@@ -1507,6 +1666,12 @@ impl Ledger {
             [project_id],
             message_row,
         )
+    }
+
+    /// A message read in a turn that was cut off, brought again to whoever comes after.
+    pub fn mark_unread(&self, id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute("UPDATE messages SET read_at_ms = NULL WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {

@@ -63,6 +63,8 @@ typed_lines() {
 }
 stty -echo 2>/dev/null
 echo started >> "$steps.starts"
+# Which of the two stand-ins it was started as.
+echo "${STANDIN_HARNESS:-scripted}" >> "$steps.harnesses"
 # What it was started on: its model and its effort.
 echo "$STANDIN_MODEL $STANDIN_EFFORT" >> "$steps.models"
 # The conversation it was started on, as a harness that keeps its conversations has it: a
@@ -259,13 +261,20 @@ impl Harness for Scripted {
                 wait(20, "the held launch to be let go", || root.join("release-launch").exists());
             }
         }
+        // With no arguments of its own (a Switch to another harness takes none of the old
+        // one's), it finds its steps by the member's name, beside the others.
+        let by_name: Vec<String> = match (member.args.is_empty(), member.launch_dir.ancestors().nth(3), member.launch_dir.file_name()) {
+            (true, Some(root), Some(name)) => vec![root.join(format!("{}.steps", name.to_string_lossy())).to_string_lossy().into_owned()],
+            _ => Vec::new(),
+        };
+        let own_args: &[String] = if by_name.is_empty() { member.args } else { &by_name };
         let program = member.launch_dir.join("standin.sh");
         let door_file = member.launch_dir.join("door.txt");
         let mut env = member.agent_env.to_vec();
         // What it was launched with, for a test to read back: its model and its effort.
         env.push(("STANDIN_MODEL".to_owned(), member.model.unwrap_or_default().to_owned()));
         env.push(("STANDIN_EFFORT".to_owned(), member.effort.unwrap_or_default().to_owned()));
-        env.push(("STANDIN_ARGS".to_owned(), member.args.join(" ")));
+        env.push(("STANDIN_ARGS".to_owned(), own_args.join(" ")));
         match self.start {
             Start::Normal => {}
             Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
@@ -344,7 +353,7 @@ impl Harness for Scripted {
         };
         let mut args = vec![program.to_string_lossy().into_owned()];
         // The person's own arguments for the member: here, the member's steps file.
-        args.extend(member.args.iter().cloned());
+        args.extend(own_args.iter().cloned());
         LaunchSpec {
             conversation: named,
             program: "/bin/sh".to_owned(),
@@ -359,6 +368,37 @@ impl Harness for Scripted {
             briefed: self.briefed,
             last_reply,
         }
+    }
+}
+
+/// The stand-in as a second harness, "other": what a Switch moves a Chief or a lead to.
+struct Other(Scripted);
+
+impl Harness for Other {
+    fn id(&self) -> &'static str {
+        "other"
+    }
+
+    fn program(&self) -> &'static str {
+        self.0.program()
+    }
+
+    fn model_read(&self, place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
+        self.0.model_read(place)
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        self.0.flags()
+    }
+
+    fn pick_flags(&self) -> cf_harness::pick::PickFlags {
+        self.0.pick_flags()
+    }
+
+    fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
+        let mut spec = self.0.launch(member);
+        spec.env.push(("STANDIN_HARNESS".to_owned(), "other".to_owned()));
+        spec
     }
 }
 
@@ -422,7 +462,12 @@ fn the_host_as_a_process_of_its_own() {
         ),
         None => (Arc::new(Scripted::from_words(&words)), scene_env(&root)),
     };
-    let mut config = board_config(&root, vec![harness], members_env);
+    // The stand-in comes with its second, another harness to switch a Chief or a lead to.
+    let harnesses: Vec<Arc<dyn Harness>> = match words.strip_prefix("real ") {
+        Some(_) => vec![harness],
+        None => vec![harness, Arc::new(Other(Scripted::from_words(&words)))],
+    };
+    let mut config = board_config(&root, harnesses, members_env);
     // A test can have a host that only lists what a killed host's terminals left.
     if env.text("CF4_TEST_LEFTOVERS") == Some("list") {
         config.leftovers = cf_host::Leftovers::ListOnly;
@@ -441,7 +486,8 @@ fn the_host_as_a_process_of_its_own() {
 
 impl Host {
     fn start(root: &Path, harness: Scripted) -> Self {
-        Self::start_with(root, Arc::new(harness), scene_env(root))
+        let other = Other(Scripted::from_words(&harness.words()));
+        Self::start_all(root, vec![Arc::new(harness), Arc::new(other)], scene_env(root))
     }
 
     /// A host that is a process of its own, as the app's is. It is this test program
@@ -1577,13 +1623,16 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
 #[test]
 fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
     let scene = Scene::new(Door::TypedLine);
-    assert_eq!(scene.cf4(&["harnesses"]), "scripted  installed\n");
+    assert_eq!(scene.cf4(&["harnesses"]), "other  installed\nscripted  installed\n");
     let listed = asked(&scene, cf_proto::BoardCall::Harnesses);
     let HostResponse::Board { reply } = listed else { panic!("{listed:?}") };
     assert_eq!(
         *reply,
         BoardReply::Harnesses {
-            harnesses: vec![cf_proto::board::HarnessView { id: "scripted".to_owned(), installed: true }]
+            harnesses: vec![
+                cf_proto::board::HarnessView { id: "other".to_owned(), installed: true },
+                cf_proto::board::HarnessView { id: "scripted".to_owned(), installed: true },
+            ]
         }
     );
 }
@@ -1692,6 +1741,167 @@ fn a_coordinators_model_changed_in_its_harness_starts_its_terminal_again_on_its_
     assert!(!chief.restarts_at_rest && chief.started_on.is_none() && chief.running, "{chief:?}");
     // Its turn was not cut: it ended before the new terminal began.
     assert_eq!(read("turn").trim(), "1");
+}
+
+/// A lead on the stand-in at m-1 and low effort, with its steps.
+fn a_lead_with_steps(scene: &Scene, steps: &[&str]) -> String {
+    let file = scene.root.join("lead1.steps");
+    std::fs::write(&file, steps.join("\n") + "\n").unwrap();
+    let file = file.to_string_lossy().into_owned();
+    scene.cf4(&["team", "add", "lead1", "--role", "lead", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--", &file]);
+    file
+}
+
+#[test]
+fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_and_is_switched_back() {
+    let scene = Scene::new(Door::TypedLine);
+    let steps = a_lead_with_steps(
+        &scene,
+        &[
+            &format!("cf4 inbox > /dev/null && touch {} && sleep 2", scene.o("busy")),
+            &format!("cf4 inbox > {}", scene.o("handover-1.txt")),
+            &format!("cf4 inbox > {}", scene.o("handover-2.txt")),
+        ],
+    );
+    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
+    // Human approval is on: the board's hand-over does not wait for it.
+    scene.cf4(&["project", "approvals", "on"]);
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    let said = scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--effort", "high"]);
+    assert!(said.contains("once its turn ends"), "{said}");
+    let lead1 = member_shown(&scene, "lead1");
+    assert_eq!((lead1.harness.as_str(), lead1.switching_to.as_deref()), ("scripted", Some("other (m-2 · high)")));
+    // Its turn goes on to its end; then it is on the other harness, a new conversation.
+    wait(30, "lead1 to be switched", || !scene.out("handover-1.txt").is_empty());
+    assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other"]);
+    assert_eq!(read("models").lines().collect::<Vec<_>>(), ["m-1 low", "m-2 high"]);
+    let conversations: Vec<String> = read("conversations").lines().map(str::to_owned).collect();
+    assert!(conversations.len() == 2 && conversations.iter().all(|one| one.starts_with("new ")) && conversations[0] != conversations[1], "{conversations:?}");
+    assert_eq!(read("turn").trim(), "2", "its turn was not cut off");
+    let handover = scene.out("handover-1.txt");
+    for words in [
+        "You are lead lead1 now. The person switched lead lead1 from scripted (m-1 · low) to you, other (m-2 · high).",
+        "cf4 history",
+        "The person's last message to the earlier lead on the board, not answered on the board: \"Think about it.\"",
+        "Then tell the person, in one line",
+    ] {
+        assert!(handover.contains(words), "{words:?} in {handover}");
+    }
+    assert!(!handover.contains("cut off"), "{handover}");
+    let lead1 = member_shown(&scene, "lead1");
+    assert_eq!((lead1.harness.as_str(), lead1.model.as_deref(), lead1.effort.as_deref(), lead1.switching_to.as_deref()), ("other", Some("m-2"), Some("high"), None));
+    assert!(scene.cf4(&["approvals"]).contains("Nothing waits for your approval"));
+    // Back, at once: the same, the other way.
+    scene.cf4(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low", "--now"]);
+    wait(30, "lead1 to be switched back", || !scene.out("handover-2.txt").is_empty());
+    assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other", "scripted"]);
+    assert!(scene.out("handover-2.txt").contains("from other (m-2 · high) to you, scripted (m-1 · low)"));
+    // Switched to what it runs on now, it is refused.
+    assert!(scene.cf4_fails(&["team", "switch", "lead1", "--harness", "scripted", "--model", "m-1", "--effort", "low"]).contains("runs on scripted (m-1 · low) now"));
+}
+
+#[test]
+fn a_switch_now_cuts_the_turn_off_and_the_message_read_in_it_is_brought_again_after_the_handover() {
+    let scene = Scene::new(Door::TypedLine);
+    let steps = a_lead_with_steps(
+        &scene,
+        &[
+            &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
+            &format!("cf4 inbox > {}", scene.o("handover.txt")),
+            &format!("cf4 inbox > {}", scene.o("again.txt")),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    let said = scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    assert!(said.contains("is switched to other (m-2)"), "{said}");
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    let handover = scene.out("handover.txt");
+    assert!(handover.contains("The earlier lead was cut off in the middle of a turn: check what it left half done."), "{handover}");
+    assert!(handover.contains("in that turn: you are brought it again after this."), "{handover}");
+    wait(30, "the message to be brought again", || !scene.out("again.txt").is_empty());
+    assert!(scene.out("again.txt").contains("Think about it."), "{}", scene.out("again.txt"));
+    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
+    assert_eq!(read("harnesses").lines().collect::<Vec<_>>(), ["scripted", "other"]);
+}
+
+#[test]
+fn a_switch_that_waits_for_the_turn_is_done_by_a_host_started_again() {
+    let mut scene = Scene::apart();
+    let steps = a_lead_with_steps(
+        &scene,
+        &[
+            &format!("cf4 inbox > /dev/null && touch {} && sleep 60", scene.o("busy")),
+            &format!("cf4 inbox > {}", scene.o("handover.txt")),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    scene.kill_host();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    // The switch was kept, and done: the terminal it waited for is gone with the host.
+    let lead1 = member_shown(&scene, "lead1");
+    assert_eq!((lead1.harness.as_str(), lead1.model.as_deref(), lead1.switching_to.as_deref()), ("other", Some("m-2"), None));
+    scene.cf4(&["project", "resume"]);
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    assert!(scene.out("handover.txt").contains("from scripted (m-1 · low) to you, other (m-2)"), "{}", scene.out("handover.txt"));
+    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
+    assert_eq!(read("harnesses").lines().last(), Some("other"));
+}
+
+#[test]
+fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_not_switched() {
+    let scene = Scene::new(Door::TypedLine);
+    let steps = a_lead_with_steps(&scene, &[&format!("cf4 inbox > /dev/null && touch {} && sleep 3", scene.o("busy"))]);
+    let refused = scene.cf4_fails(&["team", "change", "lead1", "--harness", "other", "--model", "m-2"]);
+    assert!(refused.contains("another harness is a Switch") && refused.contains("cf4 team switch lead1"), "{refused}");
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    let refused = scene.cf4_fails(&["team", "switch", "w1", "--harness", "other"]);
+    assert!(refused.contains("only the Chief or a lead is switched"), "{refused}");
+    // A change within its harness while a Switch waits for the turn: the later act stands.
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    assert!(member_shown(&scene, "lead1").switching_to.is_some());
+    scene.cf4(&["team", "change", "lead1", "--harness", "scripted", "--model", "m-2", "--", &steps]);
+    let lead1 = member_shown(&scene, "lead1");
+    assert!(lead1.switching_to.is_none() && lead1.restarts_at_rest, "{lead1:?}");
+    // And the other way: a Switch asked for while a change waits for rest.
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    let lead1 = member_shown(&scene, "lead1");
+    assert!(lead1.switching_to.is_some() && !lead1.restarts_at_rest, "{lead1:?}");
+    wait(30, "lead1 to be switched", || std::fs::read_to_string(format!("{steps}.harnesses")).is_ok_and(|on| on.lines().last() == Some("other")));
+}
+
+#[test]
+fn the_handover_says_what_is_open_for_the_lead_on_the_board() {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null && cf4 ask 'Which single word?'"]);
+    a_lead_with_steps(
+        &scene,
+        &[
+            "cf4 inbox > /dev/null && cf4 task new 'Say hi' --brief 'Write hi into hello.txt.' --to w1",
+            // The worker's question is brought; it is not answered.
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > {}", scene.o("handover.txt")),
+        ],
+    );
+    scene.cf4(&["task", "new", "Feature A", "--brief", "Greet.", "--to", "lead1"]);
+    scene.wait_task("T-2", TaskState::Waiting);
+    wait(20, "lead1 to have read the question", || member_shown(&scene, "lead1").unread == 0 && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working));
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
+    wait(30, "the hand-over to be read", || !scene.out("handover.txt").is_empty());
+    let handover = scene.out("handover.txt");
+    for words in [
+        "What is open on the board now:",
+        "- @w1 asks on T-2: \"Which single word?\" (cf4 answer m-",
+        "- T-2 \"Say hi\" is with @w1, waiting for an answer (cf4 task show T-2)",
+        "- T-1 \"Feature A\" is yours, working (cf4 task show T-1)",
+    ] {
+        assert!(handover.contains(words), "{words:?} in {handover}");
+    }
 }
 
 #[test]

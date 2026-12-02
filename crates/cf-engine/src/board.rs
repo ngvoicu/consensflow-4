@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cf_base::time::Clock;
 use cf_ledger::{
-    Check, Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Route, Task,
+    Check, EarlierConversation, Ledger, LedgerError, Message, NewMessage, NewMember, Party, Project, Member, Route, Task,
 };
 use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::board::MemberSpec;
@@ -133,6 +133,38 @@ fn member_name_is_plain(name: &str) -> bool {
         && !name.starts_with('-')
         && name != PERSON
         && name != BOARD
+}
+
+/// A task's state as a hand-over says it.
+fn state_word(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Backlog => "not given to anyone yet",
+        TaskState::Queued => "not read yet",
+        TaskState::Working => "working",
+        TaskState::Waiting => "waiting for an answer",
+        TaskState::Lined => "waiting in line",
+        TaskState::Done => "done, its result waiting",
+        TaskState::Finished => "finished",
+        TaskState::Checked => "checked",
+        TaskState::Reopened => "sent back, to be fixed",
+    }
+}
+
+/// A Switch of a Chief or a lead, as it is done: what it runs on next, and what is known of the
+/// conversation it leaves.
+#[derive(Debug, Clone, Copy)]
+pub struct Switching<'a> {
+    /// What it runs on next. A Switch to another harness takes no arguments of the old one.
+    pub to: Runs<'a>,
+    /// What it ran on, and what it runs on next, as the hand-over says them ("Pi · m · low").
+    pub from_words: &'a str,
+    pub to_words: &'a str,
+    /// What the conversation it leaves ran on: the model as its list names it, and the effort.
+    pub from_model: Option<&'a str>,
+    pub from_effort: Option<&'a str>,
+    /// A turn was under way when its terminal was ended; and the message it had read in it.
+    pub cut: bool,
+    pub read_in_cut_turn: Option<i64>,
 }
 
 /// What a team member runs on: its harness, the model its launch passes, the effort and the
@@ -508,6 +540,161 @@ impl Board {
         self.ledger
             .member(member.id)?
             .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+    }
+
+    /// The Chief or a lead the person asks to switch: by its name. A member that takes tasks
+    /// is not switched: what it runs on is changed in Project settings.
+    pub fn member_to_switch(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
+        Self::person_only(caller, "switch a Chief or a lead")?;
+        let member = self
+            .ledger
+            .member_by_name(project.id, name)?
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
+        if !member.role.coordinates() {
+            return Err(BoardError::Refused(format!(
+                "only the Chief or a lead is switched; {name} takes tasks: change what it runs on in Project settings \
+                 (cf4 team change {name} …)"
+            )));
+        }
+        Ok(member)
+    }
+
+    /// A Switch of a Chief or a lead, done in one change once its terminal is ended: the
+    /// conversation it leaves is kept for its history (by the harness's name for it, where it
+    /// had one), it runs on what it is switched to from its next start, on a new conversation,
+    /// and the first thing that conversation is brought is the board's hand-over. A message
+    /// it had read in a turn that was cut off is brought again, after the hand-over.
+    pub fn member_switch(&self, member_id: i64, switching: &Switching<'_>) -> Result<Member, BoardError> {
+        let now = self.now();
+        self.ledger.atomic(|| {
+            let member = self
+                .ledger
+                .member(member_id)?
+                .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))?;
+            let kept = self.ledger.conversation_of(member.id, None)?;
+            let began_at_ms = self.ledger.conversation_began(member.id, None)?;
+            self.ledger.earlier_conversation_add(
+                member.id,
+                &EarlierConversation {
+                    harness: kept.as_ref().map_or_else(|| member.harness.clone(), |(harness, _)| harness.clone()),
+                    name: kept.map(|(_, name)| name),
+                    model: switching.from_model.map(str::to_owned),
+                    effort: switching.from_effort.map(str::to_owned),
+                    began_at_ms,
+                    ended_at_ms: now,
+                    cut: switching.cut,
+                },
+            )?;
+            let to = switching.to;
+            let args: &[String] = if to.harness == member.harness { to.args } else { &[] };
+            self.ledger
+                .member_change(member.id, to.harness, to.model, to.effort, to.model_name, args)?;
+            self.ledger.conversations_forget_for_member(member.id)?;
+            self.ledger.switch_clear(member.id)?;
+            if let Some(read) = switching.read_in_cut_turn {
+                self.ledger.mark_unread(read)?;
+            }
+            let body = text::handover_body(&text::Handover {
+                is_chief: member.role == MemberRole::Chief,
+                name: &member.name,
+                from: switching.from_words,
+                to: switching.to_words,
+                cut: switching.cut,
+                read_again: switching.read_in_cut_turn.map(message_label).as_deref(),
+                last_words: self.last_words_to(&member)?.as_ref().map(|(said, answered)| (said.as_str(), *answered)),
+                open: &self.open_work_of(&member)?,
+            });
+            self.send(
+                &NewMessage {
+                    project_id: member.project_id,
+                    to: Party::Member(member.id),
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Handover,
+                    body: &body,
+                    reply_to: None,
+                },
+                now,
+            )?;
+            self.ledger
+                .member(member.id)?
+                .ok_or_else(|| BoardError::NotFound(format!("no team member {member_id}")))
+        })
+    }
+
+    /// The last thing the person wrote to a member on the board, its first line, and whether
+    /// the member wrote to the person after it. What was typed into its terminal is not here.
+    fn last_words_to(&self, member: &Member) -> Result<Option<(String, bool)>, BoardError> {
+        let messages = self.ledger.messages_of(member.project_id)?;
+        let Some(last) = messages
+            .iter()
+            .rev()
+            .find(|message| message.from == Party::Person && message.to == Party::Member(member.id))
+        else {
+            return Ok(None);
+        };
+        let answered = messages
+            .iter()
+            .any(|message| message.id > last.id && message.from == Party::Member(member.id) && message.to == Party::Person);
+        let first: String = last.body.lines().next().unwrap_or_default().chars().take(300).collect();
+        Ok(Some((first, answered)))
+    }
+
+    /// What is open on the board for a Chief or a lead, a line each: questions asked of it
+    /// and not answered, results waiting for its decision, the tasks it gave that are not
+    /// done, its own features, and how many messages wait for it.
+    fn open_work_of(&self, member: &Member) -> Result<Vec<String>, BoardError> {
+        let messages = self.ledger.messages_of(member.project_id)?;
+        let mut open = Vec::new();
+        for question in messages
+            .iter()
+            .filter(|message| message.kind == MessageKind::Question && message.to == Party::Member(member.id))
+        {
+            if messages.iter().any(|answer| answer.kind == MessageKind::Answer && answer.reply_to == Some(question.id)) {
+                continue;
+            }
+            let on = question.task_id.map(|task| format!(" on {}", task_label(task))).unwrap_or_default();
+            let first: String = question.body.lines().next().unwrap_or_default().chars().take(200).collect();
+            open.push(format!(
+                "@{} asks{on}: \"{first}\" (cf4 answer {} \"<your answer>\")",
+                self.party_name(question.from)?,
+                message_label(question.id)
+            ));
+        }
+        let tasks = self.ledger.tasks(member.project_id)?;
+        for task in tasks.iter().filter(|task| task.given_by == Some(member.id)) {
+            let with = match task.assignee {
+                Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
+                None => "nobody yet".to_owned(),
+            };
+            let label = task_label(task.id);
+            match task.state {
+                TaskState::Done => open.push(format!(
+                    "{label} \"{}\": {with}'s result waits for your decision (cf4 task show {label})",
+                    task.title
+                )),
+                TaskState::Queued | TaskState::Working | TaskState::Waiting | TaskState::Lined | TaskState::Backlog | TaskState::Reopened => {
+                    open.push(format!("{label} \"{}\" is with {with}, {} (cf4 task show {label})", task.title, state_word(task.state)));
+                }
+                TaskState::Finished | TaskState::Checked => {}
+            }
+        }
+        for task in tasks.iter().filter(|task| {
+            task.assignee == Some(member.id)
+                && !matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Done)
+        }) {
+            let label = task_label(task.id);
+            open.push(format!("{label} \"{}\" is yours, {} (cf4 task show {label})", task.title, state_word(task.state)));
+        }
+        let waiting = self.ledger.unread_for_member(member.id)?.len();
+        if waiting > 0 {
+            open.push(format!(
+                "{waiting} message{} wait{} for you: cf4 inbox brings them, one at a time",
+                if waiting == 1 { "" } else { "s" },
+                if waiting == 1 { "s" } else { "" }
+            ));
+        }
+        Ok(open)
     }
 
     /// A member the person started again: free, it is given the first task in line for it, in
@@ -906,10 +1093,12 @@ impl Board {
     fn queue_of(&self, member_id: i64) -> Result<Vec<Message>, BoardError> {
         let mut waiting = self.ledger.unread_for_member(member_id)?;
         // Kept in the order they came within each kind: the sort is a stable one.
+        // A Switch's hand-over goes ahead of all: it says what the rest is.
         waiting.sort_by_key(|message| match (message.kind, message.from) {
-            (MessageKind::Task, _) => 0,
-            (_, Party::Person) => 1,
-            _ => 2,
+            (MessageKind::Handover, _) => 0,
+            (MessageKind::Task, _) => 1,
+            (_, Party::Person) => 2,
+            _ => 3,
         });
         Ok(waiting)
     }

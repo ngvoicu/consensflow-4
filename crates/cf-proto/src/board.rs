@@ -162,6 +162,9 @@ pub enum MessageKind {
     Answer,
     Note,
     Nudge,
+    /// The board's hand-over to a Chief or a lead that a Switch moved to another harness or
+    /// model: the first thing its new conversation is brought.
+    Handover,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -274,6 +277,10 @@ pub struct MemberView {
     /// or another harness: Switch).
     #[serde(default)]
     pub restarts_at_rest: bool,
+    /// A Switch asked for after its turn and not yet done: what it is to run on then
+    /// ("pi (openai/gpt-5.6-luna · low)").
+    #[serde(default)]
+    pub switching_to: Option<String>,
     /// Something its reader should know of the terminal that runs now, and that holds
     /// nothing back: its conversation could not be taken up, and it was started on a new
     /// one.
@@ -454,6 +461,23 @@ pub enum BoardCall {
         read: Option<String>,
         args: Vec<String>,
     },
+    /// Moves the Chief or a lead to another harness, or another model, on a new conversation
+    /// that the board hands what is open, and that reads the earlier ones with `cf4 history`.
+    /// Its terminal is ended as a Close ends one: after its turn (kept until then, across a
+    /// host started again), or `now`, cutting its turn off. The person's alone.
+    MemberSwitch {
+        name: String,
+        harness: String,
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        /// The read of the harness's models the model was picked from.
+        #[serde(default)]
+        read: Option<String>,
+        /// At once, cutting off a turn under way; else after its turn.
+        #[serde(default)]
+        now: bool,
+    },
     /// A member's work tier, changed at once: what it is given from now. The person's alone.
     MemberTier {
         name: String,
@@ -580,6 +604,11 @@ pub enum BoardReply {
     /// What the person wrote of a project is saved, or taken away.
     ProjectDescribed {
         project: ProjectView,
+    },
+    /// A Chief or a lead switched: done (`member` runs on what it was switched to), or waiting
+    /// for its turn to end (`member.switching_to` says to what).
+    MemberSwitched {
+        member: MemberView,
     },
     /// What a member runs on was changed. It runs on it from its next start: `member.running`
     /// says whether a terminal started before is still up, and `member.restarts_at_rest`
