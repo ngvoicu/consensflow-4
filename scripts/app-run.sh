@@ -489,6 +489,8 @@ until [ "$(door "const s = document.querySelector('select[aria-label=\"Model for
 done
 TO=$(door "const t = window.__t; const [model, effort] = '$WAS'.split(' '); t.set('select[aria-label=\"Model for the switch of lead1\"]', model); const e = document.querySelector('select[aria-label=\"Effort for the switch of lead1\"]'); const other = [...e.options].map((o) => o.value).find((v) => v !== '' && v !== effort); if (!other) throw new Error(model + ' lists no other effort'); t.set('select[aria-label=\"Effort for the switch of lead1\"]', other); return model + ' ' + other") \
   || fail "no other effort to switch lead1 to: $TO"
+# The door answers with JSON: a string comes quoted.
+TO=$(printf '%s' "$TO" | tr -d '"')
 door "window.__t.btn('Switch', 'dialog'); return 1" > /dev/null || fail "the Switch was not sent"
 log "switched lead1 from $WAS to $TO"
 wait_for 120 "lead1 to be switched to $TO" "(M('lead1')['modelName'] or M('lead1')['model']) + ' ' + (M('lead1')['effort'] or '') == '$TO' and not M('lead1')['switchingTo']"
