@@ -1,0 +1,14 @@
+PASS  1 team: one Lead (claude) and one standard worker from the New project form, no Chief; model picked from claude's list: "claude-haiku-5-5 at its own effort (4 listed)"; no arguments
+PASS  2 brief typed; lead1 asked you first: Which single word should hello.txt hold?
+PASS  3 pending work intact: app quit and host stopped with lead1's question waiting (host process 59009 ended); opened again, it still waits, shown in For you: ["One message was written to you on the board."]
+PASS  4 question answered in the inbox after the restart
+PASS  5 assign: lead1 gave the writing to w1, by role and tier: yes; w1 started
+PASS  6 T-1 finished by lead1 with hello.txt holding hi; its one result read in the inbox
+PASS  7 wrong file sent back from T-1's card; T-1 reopened
+PASS  8 correction finished by lead1 and checked by you from its card
+PASS  9 reopened with history intact (host process 61636 ended): 9 messages the same byte for byte; T-1 still checked; lead1 still on claude-haiku-5-5 
+PASS  10 lead1 remembers the word and the defect after the reopen: ∴ The user picked "hi," since that's the word m-2 gave. The defect they're asking about is the exclamation mark and trai
+PASS  11 no team member waited on its harness's question: each was started without asking
+PASS  12 Switch: closed alone inside Project settings; sent from lead1's card, claude-haiku-5-5  to claude-haiku-5-5 low; the new conversation took the hand-over; cf4 history tells the earlier one
+NOTE  harness settings files: ~/.claude.json  2026-12-02 22:22:00;
+VERDICT: passed

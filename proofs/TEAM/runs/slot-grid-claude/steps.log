@@ -1,0 +1,12 @@
+picked from claude's list: "claude-haiku-5-5 at its own effort (4 listed)"
+stop 1: the host's process before it: 59009
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.AZv2zD/home/host.sock)
+stop 1: the host's process 59009 has ended (looked 0 more s after the board went quiet)
+the reopened window's For you: ["One message was written to you on the board."]
+pressed Resume after the restart
+stop 2: the host's process before it: 61636
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.AZv2zD/home/host.sock)
+stop 2: the host's process 61636 has ended (looked 1 more s after the board went quiet)
+switched lead1 from claude-haiku-5-5  to claude-haiku-5-5 low

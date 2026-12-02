@@ -1,0 +1,14 @@
+PASS  1 team: one Lead (codex) and one standard worker from the New project form, no Chief; model picked from codex's list: "gpt-6.2-sol at low (8 listed)"; no arguments
+PASS  2 brief typed; lead1 asked you first: Which single word should hello.txt contain?
+PASS  3 pending work intact: app quit and host stopped with lead1's question waiting (host process 36512 ended); opened again, it still waits, shown in For you: ["One message was written to you on the board."]
+PASS  4 question answered in the inbox after the restart
+PASS  5 assign: lead1 gave the writing to w1, by role and tier: yes; w1 started
+PASS  6 T-1 finished by lead1 with hello.txt holding hi; its one result read in the inbox
+PASS  7 wrong file sent back from T-1's card; T-1 reopened
+PASS  8 correction finished by lead1 and checked by you from its card
+PASS  9 reopened with history intact (host process 39207 ended): 9 messages the same byte for byte; T-1 still checked; lead1 still on gpt-6.2-sol low
+PASS  10 lead1 remembers the word and the defect after the reopen: • You chose hi and sent it back because the file contained hi!. Worked for 5s • 22:15 › Ask Codex to do anything GPT-6.2
+PASS  11 no team member waited on its harness's question: each was started without asking
+PASS  12 Switch: closed alone inside Project settings; sent from lead1's card, gpt-6.2-sol low to gpt-6.2-sol medium; the new conversation took the hand-over; cf4 history tells the earlier one
+NOTE  harness settings files: each kept its time
+VERDICT: passed
