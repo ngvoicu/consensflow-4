@@ -3,9 +3,12 @@
 //! Pi reports its status itself, takes a message through its own extension API with no key
 //! typed, and adds an MCP server for one session from the same extension.
 
-use crate::{Conversation, Named, 
+use crate::{Conversation, Named,
     DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, StatusSource,
 };
+
+mod models;
+mod words;
 
 const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
 
@@ -80,6 +83,12 @@ impl Harness for Pi {
             "--no-session",
         ];
         crate::any_option(own_args, NAMING)
+    }
+
+    /// `pi --mode rpc`'s `get_available_models`, asked until the list stands still
+    /// ([`models`]); on a Refresh, after `pi update --models`.
+    fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
+        Some(models::read(place))
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
