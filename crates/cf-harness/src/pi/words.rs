@@ -101,6 +101,12 @@ fn ends_in_place(text: &str) -> bool {
     after_digits(text, ':').and_then(|text| after_digits(text, ':')).is_some()
 }
 
+/// Whether a text, as a whole, may hold a credential.
+pub(crate) fn text_may_hold_a_credential(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    may_hold_a_credential(&lines)
+}
+
 /// Whether `lines`, taken as one text, may hold a credential.
 fn may_hold_a_credential(lines: &[&str]) -> bool {
     screen::withheld(lines).is_some() || screen::names_a_value(lines)

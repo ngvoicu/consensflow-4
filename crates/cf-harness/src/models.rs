@@ -63,6 +63,12 @@ pub fn told(reason: &str) -> String {
     crate::pi::words::quotable(reason)
 }
 
+/// Whether a text, taken whole, may hold a credential, by the screen a harness's failure words
+/// go through: an entry of a conversation's history that may is withheld whole.
+pub fn may_hold_a_credential(text: &str) -> bool {
+    crate::pi::words::text_may_hold_a_credential(text)
+}
+
 /// One conversation with a harness about its models.
 pub trait Exchange: Send {
     /// The lines written as the program starts.

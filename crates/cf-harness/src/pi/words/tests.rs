@@ -453,3 +453,9 @@ fn the_failures_of_the_recorded_setups_are_never_quoted_beside_a_credential() {
     }
     assert!(quoted > 0 && left_out > 0, "{quoted} quoted, {left_out} withheld");
 }
+
+#[test]
+fn a_text_taken_whole_may_hold_a_credential_or_not() {
+    assert!(super::text_may_hold_a_credential("Here it is.\npassword: hunter2hunter2\nThat is all."));
+    assert!(!super::text_may_hold_a_credential("Use the word hi.\nThen write it into hello.txt."));
+}
