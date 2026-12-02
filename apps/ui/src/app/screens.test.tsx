@@ -25,7 +25,7 @@ const member = (name: string, over: Partial<MemberView> = {}): MemberView => ({
   name,
   role: "worker",
   harness: "codex",
-  model: "small",
+  model: "small", effort: null,
   args: [],
   paneId: null,
   running: false,

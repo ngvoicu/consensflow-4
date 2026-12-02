@@ -59,16 +59,19 @@ You only, from a terminal of your own
   cf4 approve <m-n>                   bring it to its team member
   cf4 decline <m-n>                   a task or an answer: never brought; its writer is told
   cf4 harnesses                       the harnesses this host runs, and which are installed
+  cf4 models <harness> [--refresh]    the models and efforts the harness lists, read from it
+                                      now; --refresh reads anew (Pi's updates its catalog)
   cf4 messages                        everything written to you in this project, read or not;
                                       nothing is marked read
   cf4 messages --all                  every message in this project, to anyone
   cf4 team add <name> --harness <harness> [--role <role>] [--tier <tier>] [--model <model>]
-               [-- <your own arguments for the harness>]
+               [--effort <effort>] [-- <your own arguments for the harness>]
                                       role: chief, lead, worker (the default), reviewer,
                                       advisor, tester; a worker, reviewer, advisor or tester
                                       has a tier (standard unless named)
   cf4 team tier <name> <tier>         a member's work tier, from now
-  cf4 team change <name> --harness <harness> [--model <model>] [-- <your own arguments>]
+  cf4 team change <name> --harness <harness> [--model <model>] [--effort <effort>]
+               [-- <your own arguments>]
                                       what it runs on from its next start, said whole
   cf4 team stop <name>                end a team member's terminal; it is not started again by itself
   cf4 team start <name>               let it be started again, and start it now if it has work
@@ -137,16 +140,20 @@ fn shape_of(verb: &[&str]) -> Shape {
             switches: &["--all"],
             ..Shape::default()
         },
+        ["models", ..] => Shape {
+            switches: &["--refresh"],
+            ..Shape::default()
+        },
         ["project", "add"] => Shape {
             values: &["--name"],
             ..Shape::default()
         },
         ["team", "add"] => Shape {
-            values: &["--role", "--tier", "--harness", "--model"],
+            values: &["--role", "--tier", "--harness", "--model", "--effort"],
             ..Shape::default()
         },
         ["team", "change"] => Shape {
-            values: &["--harness", "--model"],
+            values: &["--harness", "--model", "--effort"],
             ..Shape::default()
         },
         ["task", "new"] => Shape {
@@ -548,6 +555,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 .option("--harness")
                 .ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
+            let effort = line.option("--effort");
             // What comes after `--` is the harness's own arguments for this member.
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::MemberAdd {
@@ -556,6 +564,9 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 tier,
                 harness,
                 model,
+                effort,
+                // Checked against a read of the harness's models the host makes for it.
+                read: None,
                 args: after,
             })
         }
@@ -595,16 +606,26 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 1, "harnesses")?;
             Command::Call(BoardCall::Harnesses)
         }
+        ["models", ..] => {
+            no_more(&all, 2, "models")?;
+            Command::Call(BoardCall::Models {
+                harness: one(&all, 1, "which harness")?.to_owned(),
+                refresh: line.switch("--refresh"),
+            })
+        }
         ["team", "change"] => {
             let harness = line
                 .option("--harness")
                 .ok_or("say which harness the team member runs: --harness <harness>")?;
             let model = line.option("--model");
+            let effort = line.option("--effort");
             no_more(&words, 3, &written)?;
             Command::Call(BoardCall::MemberChange {
                 name: one(&words, 2, "the team member's name")?.to_owned(),
                 harness,
                 model,
+                effort,
+                read: None,
                 args: after,
             })
         }
@@ -1032,6 +1053,8 @@ mod tests {
                 tier: None,
                 harness: "pi".to_owned(),
                 model: Some("openai/small".to_owned()),
+                effort: None,
+                read: None,
                 args: vec!["--no-session".to_owned(), "--thinking".to_owned(), "off".to_owned()],
             }
         );
@@ -1041,6 +1064,22 @@ mod tests {
         ));
         assert!(parsed(&["team", "add", "w1"]).is_err());
         assert!(parsed(&["team", "add", "w1", "--harness", "pi", "--role", "boss"]).is_err());
+    }
+
+    #[test]
+    fn a_model_and_its_effort_are_named_by_their_own_options_and_a_harness_lists_its_models() {
+        assert!(matches!(
+            call(&["team", "add", "w1", "--harness", "codex", "--model", "gpt-5.6-luna", "--effort", "low"]),
+            BoardCall::MemberAdd { model: Some(m), effort: Some(e), read: None, .. } if m == "gpt-5.6-luna" && e == "low"
+        ));
+        assert!(matches!(
+            call(&["team", "change", "w1", "--harness", "pi", "--model", "openai/gpt-5.6-luna", "--effort", "high"]),
+            BoardCall::MemberChange { effort: Some(e), read: None, .. } if e == "high"
+        ));
+        assert_eq!(call(&["models", "pi"]), BoardCall::Models { harness: "pi".to_owned(), refresh: false });
+        assert_eq!(call(&["models", "pi", "--refresh"]), BoardCall::Models { harness: "pi".to_owned(), refresh: true });
+        assert!(parsed(&["models"]).is_err());
+        assert!(parsed(&["models", "pi", "codex"]).is_err());
     }
 
     #[test]

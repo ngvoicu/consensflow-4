@@ -16,7 +16,7 @@ const worker = (blocked: boolean): MemberView => ({
   name: "w1",
   role: "worker",
   harness: "claude",
-  model: null,
+  model: null, effort: null,
   args: [],
   paneId: "p1",
   running: true,

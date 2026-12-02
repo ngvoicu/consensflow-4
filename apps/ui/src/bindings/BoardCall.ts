@@ -6,8 +6,24 @@ import type { Tier } from "./Tier";
 /**
  * One call on the board. Who may make it is the board's rule, not the caller's claim.
  */
-export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "harnesses" } | { "call": "memberAdd", name: string, role: MemberRole, 
+export type BoardCall = { "call": "projectAdd", dir: string, name: string | null, } | { "call": "projectList" } | { "call": "projectResume" } | { "call": "projectClose" } | { "call": "projectStart", dir: string, name: string | null, members: Array<MemberSpec>, } | { "call": "projectRename", name: string, } | { "call": "projectDescribe", description: string, } | { "call": "harnesses" } | { "call": "models", harness: string, refresh: boolean, } | { "call": "memberAdd", name: string, role: MemberRole, 
 /**
  * For a member that takes tasks: its work tier; standard when none is named.
  */
-tier: Tier | null, harness: string, model: string | null, args: Array<string>, } | { "call": "memberChange", name: string, harness: string, model: string | null, args: Array<string>, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "projectApprovals", on: boolean, } | { "call": "approvals" } | { "call": "approve", message_id: string, } | { "call": "decline", message_id: string, } | { "call": "show" } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, };
+tier: Tier | null, harness: string, model: string | null, 
+/**
+ * The effort it runs at, one its model lists.
+ */
+effort: string | null, 
+/**
+ * The read of the harness's models the model was picked from.
+ */
+read: string | null, args: Array<string>, } | { "call": "memberChange", name: string, harness: string, model: string | null, 
+/**
+ * The effort it runs at, one its model lists.
+ */
+effort: string | null, 
+/**
+ * The read of the harness's models the model was picked from.
+ */
+read: string | null, args: Array<string>, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "projectApprovals", on: boolean, } | { "call": "approvals" } | { "call": "approve", message_id: string, } | { "call": "decline", message_id: string, } | { "call": "show" } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, };

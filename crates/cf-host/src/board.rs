@@ -49,12 +49,21 @@ const ENDED_AS_IT_STARTED: &str = "its harness ended as it started";
 const ACCEPT_WAIT: Duration = Duration::from_secs(30);
 
 /// Whether a call only looks. A call that only looks changes nothing and announces nothing.
+/// An effort, until the store keeps one: refused, never dropped.
+fn not_kept_yet(effort: Option<&str>) -> Result<(), BoardError> {
+    match effort {
+        Some(effort) => Err(refused(format!("an effort ({effort}) is not kept by this host yet"))),
+        None => Ok(()),
+    }
+}
+
 fn only_looks(call: &BoardCall) -> bool {
     matches!(
         call,
         BoardCall::Show
             | BoardCall::ProjectList
             | BoardCall::Harnesses
+            | BoardCall::Models { .. }
             | BoardCall::TaskShow { .. }
             | BoardCall::ForYou
             | BoardCall::Log
@@ -695,6 +704,14 @@ impl BoardRuntime {
                 harnesses.sort_by(|a, b| a.id.cmp(&b.id));
                 Ok(BoardReply::Harnesses { harnesses })
             }
+            BoardCall::Models { harness, .. } => {
+                self.known_harness(&harness)?;
+                Ok(BoardReply::Models {
+                    harness,
+                    listing: cf_proto::ModelListing::failed("this host reads no model list yet"),
+                    read: None,
+                })
+            }
             other => {
                 let named = project.map(str::to_owned);
                 let project = self.board.project_for(&caller, named.as_deref())?;
@@ -739,7 +756,8 @@ impl BoardRuntime {
             BoardCall::ProjectAdd { .. }
             | BoardCall::ProjectStart { .. }
             | BoardCall::ProjectList
-            | BoardCall::Harnesses => Err(refused("this call is not about one project")),
+            | BoardCall::Harnesses
+            | BoardCall::Models { .. } => Err(refused("this call is not about one project")),
             BoardCall::ProjectRename { name } => Ok(BoardReply::ProjectRenamed {
                 project: self.project_shown(
                     &board.project_rename(caller, project, &name)?,
@@ -757,9 +775,12 @@ impl BoardRuntime {
                 name,
                 harness,
                 model,
+                effort,
+                read: _,
                 args,
             } => {
                 self.known_harness(&harness)?;
+                not_kept_yet(effort.as_deref())?;
                 let member =
                     board.member_change(caller, project, &name, &harness, model.as_deref(), &args)?;
                 Ok(BoardReply::MemberChanged {
@@ -775,9 +796,12 @@ impl BoardRuntime {
                 tier,
                 harness,
                 model,
+                effort,
+                read: _,
                 args,
             } => {
                 self.known_harness(&harness)?;
+                not_kept_yet(effort.as_deref())?;
                 let pass = format!("s-{}", Uuid::new_v4());
                 let member = board.member_add_tiered(
                     caller,
@@ -2359,6 +2383,7 @@ impl BoardRuntime {
             tier: member.tier,
             harness: member.harness.clone(),
             model: member.model.clone(),
+            effort: None,
             args: member.args.clone(),
             pane_id,
             running,

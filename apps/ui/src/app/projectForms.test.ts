@@ -20,15 +20,15 @@ describe("a harness's arguments in a dialog", () => {
 });
 
 describe("a member in a dialog", () => {
-  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "complex" };
+  const member: MemberView = { name: "w1", role: "worker", harness: "codex", model: null, effort: null, args: ["-a", "never"], paneId: null, running: false, status: null, unread: 0, held: null, stopped: false, startedOn: null, note: null, ownHands: false, tier: "complex" };
 
   it("is shown with what it runs on, and no model as an empty field", () => {
     expect(draftOf(member)).toEqual({ name: "w1", harness: "codex", model: "", args: "-a\nnever", ownHands: false, role: "worker", tier: "complex" });
   });
 
   it("is sent with an empty model as none", () => {
-    expect(specOf({ name: " w2 ", harness: "pi", model: "  ", args: "--x\n", ownHands: true, role: "reviewer", tier: "light" }, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: null, args: ["--x"], ownHands: false, tier: "light" });
-    expect(specOf({ name: "chief", harness: "claude", model: " opus ", args: "", ownHands: false, role: "worker", tier: "complex" }, "chief")).toEqual({ name: "chief", role: "chief", harness: "claude", model: "opus", args: [], ownHands: false, tier: null });
+    expect(specOf({ name: " w2 ", harness: "pi", model: "  ", args: "--x\n", ownHands: true, role: "reviewer", tier: "light" }, "taking")).toEqual({ name: "w2", role: "reviewer", harness: "pi", model: null, effort: null, read: null, args: ["--x"], ownHands: false, tier: "light" });
+    expect(specOf({ name: "chief", harness: "claude", model: " opus ", args: "", ownHands: false, role: "worker", tier: "complex" }, "chief")).toEqual({ name: "chief", role: "chief", harness: "claude", model: "opus", effort: null, read: null, args: [], ownHands: false, tier: null });
     // Own hands is a Chief's or a lead's: a worker's is never sent as on. A tier is never a lead's.
     expect(specOf({ name: "lead1", harness: "pi", model: "", args: "", ownHands: true, role: "worker", tier: "" }, "lead")).toMatchObject({ ownHands: true, tier: null });
   });

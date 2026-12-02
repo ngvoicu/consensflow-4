@@ -7,6 +7,15 @@ import type { Tier } from "./Tier";
  */
 export type MemberSpec = { name: string, role: MemberRole, harness: string, model: string | null, 
 /**
+ * The effort it runs at, one its model lists; the harness's own when none is named.
+ */
+effort: string | null, 
+/**
+ * The read of the harness's models the model was picked from (`BoardReply::Models`): the
+ * pick is checked against it, or against a new read, and refused when neither lists it.
+ */
+read: string | null, 
+/**
  * The person's own arguments for the harness, each as one argument.
  */
 args: Array<string>, 

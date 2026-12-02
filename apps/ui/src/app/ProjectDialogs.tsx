@@ -463,8 +463,8 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
     const spec = specOf(open.draft, takesTasks(open.role) ? "taking" : open.role === "chief" ? "chief" : "lead");
     const answer =
       open.member === null
-        ? await ask(bridge, project.slug, { call: "memberAdd", name: spec.name, role: spec.role, tier: spec.tier, harness: spec.harness, model: spec.model, args: spec.args })
-        : await ask(bridge, project.slug, { call: "memberChange", name: open.member, harness: spec.harness, model: spec.model, args: spec.args });
+        ? await ask(bridge, project.slug, { call: "memberAdd", name: spec.name, role: spec.role, tier: spec.tier, harness: spec.harness, model: spec.model, effort: spec.effort, read: spec.read, args: spec.args })
+        : await ask(bridge, project.slug, { call: "memberChange", name: open.member, harness: spec.harness, model: spec.model, effort: spec.effort, read: spec.read, args: spec.args });
     if (!answer.ok) {
       setBusy(false);
       setRefusal(answer.why);

@@ -1460,6 +1460,8 @@ fn a_project_is_started_with_its_staff_and_its_chief_at_once_or_not_at_all() {
         role,
         harness: harness.to_owned(),
         model: None,
+        effort: None,
+        read: None,
         args: vec![steps.to_string_lossy().into_owned()],
     };
     let start = |members: Vec<cf_proto::board::MemberSpec>, dir: &Path| {
@@ -3719,6 +3721,8 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
                     role: cf_proto::MemberRole::Chief,
                     harness: "scripted".to_owned(),
                     model: None,
+                    effort: None,
+                    read: None,
                     args: vec![steps.to_string_lossy().into_owned()],
                 }],
             },
@@ -3784,6 +3788,8 @@ fn a_chief_whose_harness_ends_as_it_starts_says_so_with_nothing_to_read() {
                 role: cf_proto::MemberRole::Chief,
                 harness: "scripted".to_owned(),
                 model: None,
+                effort: None,
+                read: None,
                 args: vec![steps.to_string_lossy().into_owned()],
             }],
         },
@@ -6945,6 +6951,8 @@ fn a_project_with_one_lead_and_no_chief_starts_its_lead_and_brings_you_its_resul
         role,
         harness: "scripted".to_owned(),
         model: None,
+        effort: None,
+        read: None,
         args: vec![steps.to_string_lossy().into_owned()],
         own_hands,
     };

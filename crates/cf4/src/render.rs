@@ -228,6 +228,51 @@ pub fn screen(rows: u16, cols: u16, written: &[u8]) -> String {
     shown
 }
 
+/// A harness's models as a read listed them: one line each, as `--model` takes it, with its
+/// efforts; or why none is listed.
+fn models(harness: &str, listing: &cf_proto::ModelListing) -> String {
+    let why = match &listing.freshness {
+        cf_proto::Freshness::Stale { why } => Some(why.as_str()),
+        cf_proto::Freshness::Fresh => None,
+    };
+    if listing.models.is_empty() {
+        return match why {
+            Some(why) if listing.read_at.is_none() => format!("{harness}'s models could not be read: {why}\n"),
+            Some(why) => format!("{harness} lists no model: {why}\n"),
+            None => format!("{harness} lists no model.\n"),
+        };
+    }
+    let mut out = String::new();
+    if let Some(why) = why {
+        let _ = writeln!(out, "This list may be out of date: {why}");
+    }
+    let default = listing.default_model().map(cf_proto::ModelChoice::model);
+    for model in &listing.models {
+        let name = model.model();
+        let _ = write!(out, "{name}");
+        if model.label != model.id {
+            let _ = write!(out, " ({})", model.label);
+        }
+        if default.as_deref() == Some(name.as_str()) {
+            out.push_str(" · default");
+        }
+        if !model.efforts.is_empty() {
+            let _ = write!(out, " · effort {}", model.efforts.join(", "));
+            if let Some(effort) = &model.default_effort {
+                let _ = write!(out, " (its own: {effort})");
+            }
+        }
+        if model.contributor {
+            out.push_str(" · contributor: Meta may train on what it sees");
+        }
+        if model.disabled {
+            out.push_str(" · listed, and not run");
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn reply(reply: &BoardReply) -> String {
     match reply {
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
@@ -346,6 +391,7 @@ pub fn reply(reply: &BoardReply) -> String {
             let _ = writeln!(out, "{}  {}", h.id, if h.installed { "installed" } else { "not found" });
             out
         }),
+        BoardReply::Models { harness, listing, .. } => models(harness, listing),
         BoardReply::Member { member } => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
         BoardReply::MemberChanged { member } => {
             let on = match &member.model {
@@ -577,6 +623,7 @@ mod tests {
             role: MemberRole::Worker,
             harness: "pi".to_owned(),
             model: None,
+            effort: None,
             args: Vec::new(),
             pane_id: None,
             running,
@@ -614,6 +661,7 @@ mod tests {
             role,
             harness: "pi".to_owned(),
             model: None,
+            effort: None,
             args: Vec::new(),
             pane_id: None,
             running: false,

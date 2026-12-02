@@ -90,6 +90,8 @@ export function specOf(draft: MemberDraft, kind: "chief" | "lead" | "taking"): M
     role,
     harness: draft.harness,
     model: draft.model.trim() === "" ? null : draft.model.trim(),
+    effort: null,
+    read: null,
     args: argsFromLines(draft.args),
     ownHands: !takesTasks(role) && draft.ownHands,
     tier: kind === "taking" && draft.tier !== "" ? draft.tier : null,

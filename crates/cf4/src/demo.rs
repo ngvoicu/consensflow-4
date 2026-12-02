@@ -413,6 +413,7 @@ mod tests {
             role,
             harness: "scripted".to_owned(),
             model: None,
+            effort: None,
             args: Vec::new(),
             pane_id: None,
             running: false,

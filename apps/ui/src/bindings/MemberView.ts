@@ -13,6 +13,10 @@ ownHands: boolean,
  */
 tier: Tier | null, harness: string, model: string | null, 
 /**
+ * The effort it runs at; the harness's own when none.
+ */
+effort: string | null, 
+/**
  * The person's own launch arguments for this member, passed to the harness as they are.
  */
 args: Array<string>, paneId: string | null, 

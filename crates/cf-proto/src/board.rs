@@ -196,6 +196,13 @@ pub struct MemberSpec {
     pub role: MemberRole,
     pub harness: String,
     pub model: Option<String>,
+    /// The effort it runs at, one its model lists; the harness's own when none is named.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// The read of the harness's models the model was picked from (`BoardReply::Models`): the
+    /// pick is checked against it, or against a new read, and refused when neither lists it.
+    #[serde(default)]
+    pub read: Option<String>,
     /// The person's own arguments for the harness, each as one argument.
     pub args: Vec<String>,
     /// For a Chief or a lead: it does the work itself, and gives tasks to workers only when
@@ -232,6 +239,9 @@ pub struct MemberView {
     pub tier: Option<Tier>,
     pub harness: String,
     pub model: Option<String>,
+    /// The effort it runs at; the harness's own when none.
+    #[serde(default)]
+    pub effort: Option<String>,
     /// The person's own launch arguments for this member, passed to the harness as they are.
     pub args: Vec<String>,
     pub pane_id: Option<String>,
@@ -394,6 +404,14 @@ pub enum BoardCall {
     },
     /// The harnesses this host can run a member on.
     Harnesses,
+    /// The models a harness lists, read from it now: one read per harness at a time, which an
+    /// ask made before it began shares; `refresh` reads anew whatever is reading (Pi's first
+    /// updates its own catalog).
+    Models {
+        harness: String,
+        #[serde(default)]
+        refresh: bool,
+    },
     MemberAdd {
         name: String,
         role: MemberRole,
@@ -402,15 +420,27 @@ pub enum BoardCall {
         tier: Option<Tier>,
         harness: String,
         model: Option<String>,
+        /// The effort it runs at, one its model lists.
+        #[serde(default)]
+        effort: Option<String>,
+        /// The read of the harness's models the model was picked from.
+        #[serde(default)]
+        read: Option<String>,
         args: Vec<String>,
     },
-    /// What a member runs on from its next start: its harness, its model and the person's own
-    /// arguments. A terminal that is running keeps what it was started with. The person's
-    /// alone.
+    /// What a member runs on from its next start: its harness, its model and effort, and the
+    /// person's own arguments. A terminal that is running keeps what it was started with. The
+    /// person's alone.
     MemberChange {
         name: String,
         harness: String,
         model: Option<String>,
+        /// The effort it runs at, one its model lists.
+        #[serde(default)]
+        effort: Option<String>,
+        /// The read of the harness's models the model was picked from.
+        #[serde(default)]
+        read: Option<String>,
         args: Vec<String>,
     },
     /// A member's work tier, changed at once: what it is given from now. The person's alone.
@@ -574,6 +604,13 @@ pub enum BoardReply {
     },
     Harnesses {
         harnesses: Vec<HarnessView>,
+    },
+    /// A harness's models as one read listed them, or no model and why. `read` names that read,
+    /// for a pick to be checked against; none where nothing was listed.
+    Models {
+        harness: String,
+        listing: crate::models::ModelListing,
+        read: Option<String>,
     },
     Member {
         member: MemberView,

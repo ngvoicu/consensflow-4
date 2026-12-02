@@ -7,7 +7,7 @@ const member = (over: Partial<MemberView>): MemberView => ({
   name: "w1",
   role: "worker",
   harness: "codex",
-  model: null,
+  model: null, effort: null,
   args: [],
   paneId: "p1",
   running: true,
