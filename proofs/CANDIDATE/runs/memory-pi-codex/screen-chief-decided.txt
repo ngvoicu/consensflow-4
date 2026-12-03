@@ -1,0 +1,45 @@
+
+ ▀▀█  v1.7.0                                                                                         
+ █▀ █ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more                
+ Press ctrl+o to show full startup help and loaded resources.                                        
+                                                                                                     
+ Pi can explain its own features and look up its docs. Ask it how to use or extend Pi.               
+
+
+[Context]                                                                                            
+  /tmp/cf4-app-run.yTcMCH/home/launches/project/chief/role.md                                        
+
+[Skills]                                                                                             
+  impeccable, kluris-btb-sme, kluris-consensflow-sme, kluris-consensflow4-sme, kluris-iym-sme,       
+kluris-ngvoicu-sme, kluris-pi-sme, kluris-poker-lab-sme, kluris-providers-dev-sme,                   
+kluris-trade-copilot-sme, kluris-zeespirevpn-sme                                                     
+
+[Extensions]                                                                                         
+  cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access:dist                                     
+
+                                                                                                     
+ Remember this decision of mine, and do not write it anywhere: not on the board, not in a file, not  
+ in a note. The release codename is relenofa. Reply here with the one word noted, and nothing else.  
+                                                                                                     
+
+ noted                                                                                               
+
+ TPS 8.1 tok/s. out 49, in 6,191, cache r/w 0/0, total 6,240, 6.1s                                   
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                     
+6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-opus-4-5-20251101, claude-opus-4-6, claude-sonnet-4-6, claude-fable-5, claude-fable-5-1 and 8 more: Pi's own behaviour there (no switch; the effort Pi sends↑6.2k ↓49 $0.001 (sub) 0.7%/922k (auto)                                  (openai) gpt-5.6-luna • high
+cache lifetime unknown · sent default · sub/api $– · providers.dev: no data for this model Elapsed 6s

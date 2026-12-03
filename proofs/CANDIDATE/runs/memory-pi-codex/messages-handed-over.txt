@@ -1,0 +1,18 @@
+m-1 · hand-over from board to chief
+You are the Chief now. The person switched this project's Chief from pi (openai/gpt-5.6-luna) to you, codex (gpt-6.2-sol · low). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier Chief said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+Nothing on the board waits on you.
+
+Then tell the person, in one line, that you have taken over and what you see as next.
+---
+m-2 · hand-over from board to lead1
+You are lead lead1 now. The person switched lead lead1 from pi (openai/gpt-5.6-luna) to you, codex (gpt-6.2-sol · low). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+Nothing on the board waits on you.
+
+Then tell the person, in one line, that you have taken over and what you see as next.
+---

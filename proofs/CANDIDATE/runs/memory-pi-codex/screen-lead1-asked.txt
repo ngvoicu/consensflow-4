@@ -1,0 +1,47 @@
+› Read your board inbox with cf4 inbox.
+    + 6 lines (⌃t to expand)                                     
+ 
+• Explored
+  └ Search cf4 inbox|board inbox in MEMORY.md
+    + Show details                                               
+ 
+• Ran cf4 history
+  └ Then tell the person, in one line, that you have taken over …
+ 
+    lead1: I’ll read the board inbox with `cf4 inbox`.
+    + 18 lines (⌃t to expand)                                    
+ 
+• I’ve taken over as lead1. The board has no pending work for me,
+  so I’ll wait for your next instruction.
+ 
+  Worked for 10s • 11:05                                         
+ 
+ 
+› What codename did I decide for your feature with the earlier
+  lead, in its terminal? Look it up with cf4 history, then tell
+  me it on the board with cf4 say you, in one line. Reply here
+  with the one word told when you have.
+ 
+ 
+• I’ll check the earlier lead’s terminal history and relay the
+  codename on the board.
+ 
+• Ran cf4 history
+  └ The person: What codename did I decide for your feature with…
+ 
+    lead1: I’ll check the earlier lead’s terminal history and re…
+    + 25 lines (⌃t to expand)                                    
+ 
+• Ran cf4 say you 'The feature codename is sapenuli.'
+  └ m-4 is sent to you.
+ 
+• told
+ 
+  Worked for 9s • 11:05                                          
+ 
+ 
+› Ask Codex to do anything
+ 
+  GPT-6.2-Sol low · /private/tmp/cf4-app-run.yTcMCH/project ·
+  Read your board inbox with cf4 inbox.
+  ← for agents · ? for shortcuts        ⚠ 1 warning · f2 to view

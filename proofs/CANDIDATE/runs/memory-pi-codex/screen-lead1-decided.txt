@@ -1,0 +1,45 @@
+  impeccable, kluris-btb-sme, kluris-consensflow-sme,            
+kluris-consensflow4-sme, kluris-iym-sme, kluris-ngvoicu-sme,     
+kluris-pi-sme, kluris-poker-lab-sme, kluris-providers-dev-sme,   
+kluris-trade-copilot-sme, kluris-zeespirevpn-sme                 
+
+[Extensions]                                                     
+  cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access:dist 
+
+                                                                 
+ Remember this decision of mine, and do not write it anywhere:   
+ not on the board, not in a file, not in a note. The codename of 
+ your feature is sapenuli. Reply here with the one word noted,   
+ and nothing else.                                               
+                                                                 
+
+ Reading skill instructions                                      
+
+                                                                 
+ [skill] kluris-consensflow4-sme:1-200 (ctrl+o to expand)        
+                                                                 
+
+ Running initial bash wake-up                                    
+
+                                                                 
+ $ kluris wake-up --brain consensflow4-sme --json (timeout 30s)  
+                                                                 
+ ... (101 earlier lines, ctrl+o to expand)                       
+ and finishes it there."}, {"term": "`Six Harnesses`",           
+ "definition": "The six unmodified interactive AI coding CLIs    
+ ConsensFlow 4 supports: Claude Code, Codex, Pi, Devin, Muse     
+ Code, and `agy` (Antigravity CLI)."}], "deprecation_count": 0,  
+ "deprecation": [], "parse_errors": 0}                           
+                                                                 
+ Took 0.2s                                                       
+                                                                 
+
+ noted                                                           
+
+ TPS 23.7 tok/s. out 314, in 11,579, cache r/w 15,616/0, total   
+ 27,509, 13.3s                                                   
+
+─────────────────────────────────────────────────────────────────
+                                                                 
+.1-terra, claude-opus-4-5-20251101, claude-opus-4-6, claude-sonnet-4-6, claude-fable-5, claude-fable-5-1 and 8 more: Pi's own beha↑12k ↓314 R16k CH82.0% $0.003 (sub) 1.2%/922k (auto)  gpt-5.6-lun
+cache lifetime unknown · sent default · sub or api, price unkn...

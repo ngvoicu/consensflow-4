@@ -113,16 +113,20 @@ pub(crate) fn record_text(
     name: &str,
     most: u64,
 ) -> Result<(String, bool), String> {
+    // Where it was looked for, the home folder as `~`: what a history says goes to whoever reads
+    // it, an agent's model too.
+    let home = place.home.display().to_string();
+    let tilde = |why: String| if home.len() > 1 { why.replace(&home, "~") } else { why };
     let path = match harness.record_at(place, name)? {
         RecordAt::File(path) => {
             if !path.is_file() {
-                return Err(format!("its record was not found: {}", path.display()));
+                return Err(tilde(format!("its record was not found: {}", path.display())));
             }
             path
         }
-        RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with)?,
+        RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with).map_err(tilde)?,
     };
-    read_end(&path, most)
+    read_end(&path, most).map_err(tilde)
 }
 
 /// One line, as a history tells it (masked when it was kept, and again here for a line kept by
@@ -333,6 +337,29 @@ mod tests {
         assert_eq!(find_under(tmp.path(), 3, "-abc.jsonl").unwrap(), day.join("rollout-1-abc.jsonl"));
         assert_eq!(find_under(tmp.path(), 3, "-old.jsonl").unwrap_err(), "its record is compressed: not read");
         assert!(find_under(tmp.path(), 2, "-abc.jsonl").unwrap_err().starts_with("its record was not found under"));
+    }
+
+    /// Why a record was not read names where it was looked for, the home folder as `~`: what a
+    /// history says goes to whoever reads it, an agent's model too.
+    #[test]
+    fn a_record_not_found_is_said_with_the_home_folder_as_a_tilde() {
+        let tmp = tempfile::tempdir().unwrap();
+        let place = RecordPlace {
+            home: tmp.path(),
+            claude_config: None,
+            codex_home: None,
+            pi_sessions: None,
+            data_home: None,
+            profile: None,
+            cwd: tmp.path(),
+        };
+        let pi = cf_harness::all().into_iter().find(|harness| harness.id() == "pi").unwrap();
+        let why = record_text(pi.as_ref(), &place, "abc", 100).unwrap_err();
+        let looked = tmp.path().join(".pi").join("agent").join("sessions").display().to_string();
+        assert_eq!(
+            why,
+            format!("its record was not found under ~{}", &looked[tmp.path().display().to_string().len()..])
+        );
     }
 
     #[test]

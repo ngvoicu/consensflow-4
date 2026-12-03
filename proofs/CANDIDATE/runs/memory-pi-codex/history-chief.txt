@@ -1,0 +1,30 @@
+The history of the Chief, page 1 of 1: the most recent.
+
+── the Chief on pi (openai/gpt-5.6-luna), 2026-12-03 09:04 UTC to 2026-12-03 09:05 UTC ──
+(when it was last copied, its record was not found under ~/.pi/agent/sessions: what is told is what was copied of it before)
+
+The person: Remember this decision of mine, and do not write it anywhere: not on the board, not in a file, not in a note. The release codename is relenofa. Reply here with the one word noted, and nothing else.
+
+The Chief: noted
+
+── the Chief on codex (gpt-6.2-sol · low), now, since 2026-12-03 09:05 UTC ──
+
+On the board, m-1 from the board: You are the Chief now. The person switched this project's Chief from pi (openai/gpt-5.6-luna) to you, codex (gpt-6.2-sol · low). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier Chief said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+Nothing on the board waits on you.
+
+Then tell the person, in one line, that you have t …
+
+The Chief: I’ll run `cf4 inbox` from the project directory.
+
+The Chief: I’ve taken over as Chief and reviewed the handover history. The board has no pending work for me, so I’ll wait for your next instruction.
+
+The person: What release codename did I decide with the earlier Chief, in its terminal? Look it up with cf4 history, then tell me it on the board with cf4 say you, in one line. Reply here with the one word told when you have.
+
+The Chief: I’ll verify the codename in `cf4 history` and send it to you on the board.
+
+On the board, m-3 to the person: relenofa
+
+The Chief: told

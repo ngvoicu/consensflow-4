@@ -42,6 +42,10 @@
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
 #                   PROJECT_DIR=~/cf4-claude-check and the harness claude
+#   SCENARIO=memory a Chief and a lead instead (scripts/app-run-memory.sh): a decision typed into
+#                   each one's terminal, both switched to another harness (TO=codex), a restart,
+#                   their old records moved aside (and put back); each new one finds its decision
+#                   with cf4 history and tells you, and both histories say what is missing
 #   SLASH=1         also type "/" alone in the Lead's terminal: the harness's own menu of slash
 #                   commands must open; Esc closes it (SLASH_ONLY=1: only the team and that)
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
@@ -182,9 +186,13 @@ stop_all() {
   quit_window
   stop_host > "$OUT/host-stop-at-end.txt" 2>&1 || true
 }
+# What a scenario changed outside the run's own folders, put back however the run ends: nothing
+# here; a scenario that changes something says so in its own.
+put_back() { :; }
 finish() {
   code=$1
   FINISHED=1
+  put_back
   stop_all
   remove_project
   settings_said
@@ -222,6 +230,7 @@ FINISHED=
 on_exit() {
   code=$?
   if [ -z "$FINISHED" ]; then
+    put_back
     stop_all
     remove_project
     settings_said
@@ -398,6 +407,10 @@ ROLE=${ROLE:-worker}
 # The whole team instead: a scenario of its own from its own team, which ends the run.
 if [ "${SCENARIO:-}" = team ]; then
   . "$ROOT/scripts/app-run-team.sh"
+fi
+# What you said to a Chief and a lead, kept by the board: its own team too, and it ends the run.
+if [ "${SCENARIO:-}" = memory ]; then
+  . "$ROOT/scripts/app-run-memory.sh"
 fi
 
 # 1. The team, from the New project form.

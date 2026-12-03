@@ -1,0 +1,1 @@
+chief is switched to codex (gpt-6.2-sol · low): a new conversation, handed what is open; cf4 history reads the earlier ones.
