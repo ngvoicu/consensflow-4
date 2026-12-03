@@ -599,7 +599,8 @@ pub enum BoardCall {
     /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
     /// it is in: what the person and it said, from the board's copy of each harness's own record,
     /// with what was written on the board meanwhile: a page of them, the newest first, or what of
-    /// them holds `find`. A member reads its own; the person names whose (`of`). It only looks.
+    /// them holds `find`, its tool calls too where `tools` asks for them. A member reads its own;
+    /// the person names whose (`of`). It only looks.
     History {
         #[serde(default)]
         of: Option<String>,
@@ -608,6 +609,9 @@ pub enum BoardCall {
         page: Option<u32>,
         #[serde(default)]
         find: Option<String>,
+        /// Its tool calls told too (each its name and what was asked of it).
+        #[serde(default)]
+        tools: bool,
     },
     /// A member's work tier, changed at once: what it is given from now. Refused where another
     /// member holds one of its roles at that tier (`slot-taken`). The person's alone.

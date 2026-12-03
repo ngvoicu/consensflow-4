@@ -3,8 +3,9 @@
 //! and what the agent said, kept when the harness's own record is gone), with what was written to
 //! and by it on the board in the same while (which a record holds only as the board's pointer
 //! line and the output of `cf4 inbox`). Only the record of a conversation the board kept, by the
-//! harness's own name for it, is looked for; none of the person's harness settings is read. No
-//! tool output, no thinking. What looks like a credential's value is masked.
+//! harness's own name for it, is looked for; none of the person's harness settings is read. Its
+//! reasoning is told where its harness wrote it readably, and its tool calls when they are asked
+//! for (`--tools`); what a tool gave back, never. What looks like a credential's value is masked.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ const LOOK_MOST: usize = 50_000;
 pub(crate) const LAST_USED_MOST: u64 = 4 * 1024 * 1024;
 /// The most of a board message told in a history.
 const MESSAGE_MOST: usize = 600;
+/// The most of a coordinator's reasoning told in a history (it is kept whole).
+const REASONING_MOST: usize = 600;
 
 /// The folders records are looked for in: each as the environment names it, else its default.
 pub struct Folders {
@@ -130,14 +133,26 @@ pub(crate) fn record_text(
 }
 
 /// One line, as a history tells it (masked when it was kept, and again here for a line kept by
-/// an earlier build).
-fn told_line(who: &str, line: &SaidLine) -> String {
-    let label = match line.who {
-        Sayer::Person => "The person".to_owned(),
-        Sayer::Agent => who.strip_prefix("the ").map_or_else(|| who.to_owned(), |rest| format!("The {rest}")),
-        Sayer::Summary => "A summary its harness wrote".to_owned(),
+/// an earlier build); none for a tool call not asked for, or reasoning its harness kept
+/// unreadable.
+fn told_line(who: &str, line: &SaidLine, tools: bool) -> Option<String> {
+    let agent = who.strip_prefix("the ").map_or_else(|| who.to_owned(), |rest| format!("The {rest}"));
+    let text = cf_harness::models::masked(line.text.trim());
+    let (label, text) = match line.who {
+        Sayer::Person => ("The person".to_owned(), text),
+        Sayer::Agent => (agent, text),
+        Sayer::Summary => ("A summary its harness wrote".to_owned(), text),
+        Sayer::Tool if tools => (format!("{agent}'s tool call"), text),
+        Sayer::Reasoning if !text.is_empty() => {
+            let mut held: String = text.chars().take(REASONING_MOST).collect();
+            if text.chars().count() > REASONING_MOST {
+                held.push_str(" …");
+            }
+            (format!("{agent}'s reasoning"), held)
+        }
+        Sayer::Tool | Sayer::Reasoning => return None,
     };
-    format!("{label}: {}", cf_harness::models::masked(line.text.trim()))
+    Some(format!("{label}: {text}"))
 }
 
 /// The conversation a coordinator is in now, as its history heads it.
@@ -176,9 +191,11 @@ fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> St
 }
 
 /// A coordinator's conversations, oldest first, the one it is in last, as `cf4 history` tells
-/// them: a heading each (on what, from when to when, whether its turn was cut off, and what of it
-/// could not be kept, and why), then what was said in it, from the board's copy, and what was
-/// written on the board, in order of time where the copy has times, else the board's after.
+/// them: a heading each (on what, from when to when, whether its turn was cut off, what of it
+/// could not be kept, and why, and what of it is not told), then what was said in it, from the
+/// board's copy, in the copy's order, and what was written on the board, by time among it where
+/// the copy has times, else after it. Its tool calls are told where `tools` asks for them.
+#[allow(clippy::too_many_arguments, reason = "what a history is told from, each from its own place")]
 pub fn told(
     who: &str,
     member_id: i64,
@@ -187,6 +204,7 @@ pub fn told(
     said: &[SaidConversation],
     messages: &[Message],
     name_of: &dyn Fn(Party) -> String,
+    tools: bool,
 ) -> Vec<Told> {
     let mut oldest_first: Vec<&EarlierConversation> = earlier.iter().collect();
     oldest_first.sort_by_key(|one| one.ended_at_ms);
@@ -195,7 +213,7 @@ pub fn told(
     let mut tell = |heading: String, harness: &str, name: Option<&str>, until: u64, since: u64| {
         // Every message to or from it is told in one conversation: the one that ended next after
         // it was written (the hand-over that began a conversation is its first).
-        let board: Vec<(u64, String)> = messages
+        let mut board: Vec<(u64, String)> = messages
             .iter()
             .filter(|message| {
                 (message.to == Party::Member(member_id) || message.from == Party::Member(member_id))
@@ -219,16 +237,39 @@ pub fn told(
                     )),
                     (None, _) => {}
                 }
-                entries = copied.lines.iter().map(|line| (line.at_ms, told_line(who, line))).collect();
+                let not_told = if tools { 0 } else { copied.lines.iter().filter(|line| line.who == Sayer::Tool).count() };
+                match not_told {
+                    0 => {}
+                    1 => heading.push_str("\n(1 tool call of its is not told here: cf4 history --tools tells them)"),
+                    n => heading
+                        .push_str(&format!("\n({n} tool calls of its are not told here: cf4 history --tools tells them)")),
+                }
+                if copied.lines.iter().any(|line| line.who == Sayer::Reasoning && line.text.trim().is_empty()) {
+                    heading.push_str("\n(its reasoning is not told where its harness kept it unreadable)");
+                }
+                entries = copied
+                    .lines
+                    .iter()
+                    .filter_map(|line| told_line(who, line, tools).map(|told| (line.at_ms, told)))
+                    .collect();
             }
         }
-        if !entries.is_empty() && entries.iter().all(|(at, _)| at.is_some()) {
-            entries.extend(board.into_iter().map(|(at, line)| (Some(at), line)));
-            entries.sort_by_key(|(at, _)| *at);
+        board.sort_by_key(|(at, _)| *at);
+        let mut board = board.into_iter().peekable();
+        let mut lines = Vec::new();
+        if entries.iter().all(|(at, _)| at.is_some()) {
+            // Each message goes in before the first line of the copy's that is later.
+            for (at, line) in entries {
+                while let Some((_, message)) = board.next_if(|(written, _)| Some(*written) < at) {
+                    lines.push(message);
+                }
+                lines.push(line);
+            }
         } else {
-            entries.extend(board.into_iter().map(|(at, line)| (Some(at), line)));
+            lines.extend(entries.into_iter().map(|(_, line)| line));
         }
-        told.push(Told { heading, entries: entries.into_iter().map(|(_, line)| line).collect() });
+        lines.extend(board.map(|(_, message)| message));
+        told.push(Told { heading, entries: lines });
     };
     for one in oldest_first {
         let on = runs_on(&one.harness, one.model.as_deref(), one.effort.as_deref());
@@ -308,7 +349,7 @@ mod tests {
             copied("pi", "p-2", &[(Sayer::Person, "Ship it."), (Sayer::Agent, "Shipping.")], None),
         ];
         let now = Current { harness: "pi", name: Some("p-2"), model: Some("m"), effort: None, began_at_ms: Some(40) };
-        let told = told("lead1", 7, &earlier, Some(&now), &said, &[], &|_| String::new());
+        let told = told("lead1", 7, &earlier, Some(&now), &said, &[], &|_| String::new(), false);
         let headings: Vec<&str> =
             told.iter().map(|one| one.heading.split_once('\n').map_or("", |(_, why)| why)).collect();
         assert_eq!(
@@ -324,6 +365,115 @@ mod tests {
         assert_eq!(told[2].entries, ["The person: Call it quill."]);
         assert!(told[4].heading.starts_with("── lead1 on pi (m), now, since "), "{}", told[4].heading);
         assert_eq!(told[4].entries, ["The person: Ship it.", "lead1: Shipping."]);
+    }
+
+    fn line(who: Sayer, text: &str, at_ms: u64) -> SaidLine {
+        SaidLine { who, text: text.to_owned(), at_ms: Some(at_ms) }
+    }
+
+    fn now_on_pi() -> Current<'static> {
+        Current { harness: "pi", name: Some("p-2"), model: None, effort: None, began_at_ms: None }
+    }
+
+    /// Its tool calls are told only when they are asked for, and otherwise how many were not;
+    /// its reasoning is told where its harness wrote it readably, held short, and once in the
+    /// heading where it did not.
+    #[test]
+    fn tool_calls_are_told_when_asked_for_and_unreadable_reasoning_is_said_once() {
+        let thought = format!("Read them first. {}", "Then think on. ".repeat(60));
+        let said = [copied(
+            "pi",
+            "p-2",
+            &[
+                (Sayer::Person, "Read the notes."),
+                (Sayer::Reasoning, ""),
+                (Sayer::Reasoning, &thought),
+                (Sayer::Tool, "read path: notes.txt"),
+                (Sayer::Tool, "bash command: ls"),
+                (Sayer::Agent, "Read."),
+            ],
+            None,
+        )];
+        let tell = |tools: bool| told("the Chief", 7, &[], Some(&now_on_pi()), &said, &[], &|_| String::new(), tools);
+        let quiet = tell(false);
+        let notes: Vec<&str> = quiet[0].heading.lines().skip(1).collect();
+        assert_eq!(
+            notes,
+            [
+                "(2 tool calls of its are not told here: cf4 history --tools tells them)",
+                "(its reasoning is not told where its harness kept it unreadable)",
+            ]
+        );
+        assert_eq!(quiet[0].entries.len(), 3);
+        assert_eq!(quiet[0].entries[0], "The person: Read the notes.");
+        let reasoning = &quiet[0].entries[1];
+        assert!(reasoning.starts_with("The Chief's reasoning: Read them first. Then think on."), "{reasoning}");
+        assert_eq!(reasoning.chars().count(), "The Chief's reasoning: ".len() + REASONING_MOST + " …".chars().count());
+        assert_eq!(quiet[0].entries[2], "The Chief: Read.");
+        let all = tell(true);
+        assert_eq!(all[0].heading.lines().skip(1).collect::<Vec<_>>(), [notes[1]]);
+        assert_eq!(
+            all[0].entries[2..],
+            [
+                "The Chief's tool call: read path: notes.txt",
+                "The Chief's tool call: bash command: ls",
+                "The Chief: Read."
+            ]
+        );
+        // One tool call is said as one.
+        let one = [copied("pi", "p-2", &[(Sayer::Tool, "ls"), (Sayer::Agent, "Done.")], None)];
+        let told = told("lead1", 7, &[], Some(&now_on_pi()), &one, &[], &|_| String::new(), false);
+        assert_eq!(
+            told[0].heading.lines().nth(1),
+            Some("(1 tool call of its is not told here: cf4 history --tools tells them)")
+        );
+    }
+
+    /// What was copied is told in the order its record has it, whatever its lines' times (a
+    /// message's words are timed by their latest line); what was written on the board goes in
+    /// by time among them.
+    #[test]
+    fn what_was_copied_keeps_its_order_and_the_boards_messages_go_in_among_it_by_time() {
+        let said = [SaidConversation {
+            harness: "pi".to_owned(),
+            conversation: "p-2".to_owned(),
+            lines: vec![
+                line(Sayer::Agent, "Reading.", 3_000),
+                line(Sayer::Tool, "read path: a", 2_000),
+                line(Sayer::Tool, "read path: b", 3_000),
+            ],
+            copied_at_ms: Some(1),
+            missing: None,
+        }];
+        let message = |id: i64, at: u64| Message {
+            id,
+            project_id: 1,
+            to: Party::Member(7),
+            from: Party::Person,
+            task_id: None,
+            kind: cf_proto::MessageKind::Note,
+            body: format!("note {id}"),
+            reply_to: None,
+            created_at_ms: at,
+            read_at_ms: None,
+            said_unreached: false,
+            withheld: None,
+        };
+        let messages = [message(1, 500), message(2, 4_000)];
+        let told = told("lead1", 7, &[], Some(&now_on_pi()), &said, &messages, &|_| "the person".to_owned(), true);
+        let firsts: Vec<&str> =
+            told[0].entries.iter().map(|entry| entry.split(':').next().unwrap_or_default()).collect();
+        assert_eq!(
+            told[0]
+                .entries
+                .iter()
+                .map(String::as_str)
+                .filter(|entry| !entry.starts_with("On the board"))
+                .collect::<Vec<_>>(),
+            ["lead1: Reading.", "lead1's tool call: read path: a", "lead1's tool call: read path: b"]
+        );
+        assert_eq!(firsts.first().copied(), Some("On the board, m-1 from the person"));
+        assert_eq!(firsts.last().copied(), Some("On the board, m-2 from the person"));
     }
 
     #[test]

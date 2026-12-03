@@ -38,7 +38,11 @@ now: boolean, } | { "call": "history", of: string | null,
 /**
  * 1 for the most recent.
  */
-page: number | null, find: string | null, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberRole", name: string, role: MemberRole, add: boolean, } | { "call": "memberBackup", of: string, name: string | null, harness: string, model: string | null, effort: string | null, 
+page: number | null, find: string | null, 
+/**
+ * Its tool calls told too (each its name and what was asked of it).
+ */
+tools: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "call": "memberRole", name: string, role: MemberRole, add: boolean, } | { "call": "memberBackup", of: string, name: string | null, harness: string, model: string | null, effort: string | null, 
 /**
  * The read of the harness's models the model was picked from.
  */

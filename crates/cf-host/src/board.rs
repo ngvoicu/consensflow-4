@@ -1129,7 +1129,7 @@ impl BoardRuntime {
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged { member: self.member_view(&member, true)? })
             }
-            BoardCall::History { of, page, find } => {
+            BoardCall::History { of, page, find, tools } => {
                 let member = match (caller, of) {
                     (Caller::Member(member), None) => member.clone(),
                     (Caller::Member(_), Some(_)) => {
@@ -1171,6 +1171,7 @@ impl BoardRuntime {
                         Party::Board => "the board".to_owned(),
                         party => board.party_name(party).map(|name| format!("@{name}")).unwrap_or_default(),
                     },
+                    tools,
                 );
                 let pages = match find.as_deref() {
                     Some(words) => cf_engine::history::found(&who, &told, words),

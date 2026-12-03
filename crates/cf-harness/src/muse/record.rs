@@ -84,6 +84,20 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                             add(text_of(event, "message_id"), Who::Agent, text, at_ms);
                         }
                     }
+                    // Its reasoning: no words where Muse Code kept it encrypted.
+                    Some("reasoning_committed") => {
+                        let text = text_of(event, "text").unwrap_or_default().to_owned();
+                        add(text_of(event, "message_id"), Who::Reasoning, text, at_ms);
+                    }
+                    Some("assistant_tool_calls_committed") => {
+                        let calls = field(event, "tool_calls").and_then(Value::as_array).into_iter().flatten();
+                        for (n, call) in calls.enumerate() {
+                            let name = text_of(Some(call), "name").unwrap_or("a tool");
+                            let id = text_of(event, "message_id").map(|id| format!("{id}#{n}"));
+                            let text = crate::record::tool_call(name, field(Some(call), "args"));
+                            add(id.as_deref(), Who::Tool, text, at_ms);
+                        }
+                    }
                     Some("context_compaction_installed") => {
                         let replacement = field(event, "replacement");
                         if text_of(replacement, "kind") == Some("summary_text") {
@@ -255,8 +269,14 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/fixtures/records/muse.jsonl");
     const PROMPT: &str = "Ultrathink: think hard about the order first. Then do these three things with your tools, one tool call each, in this order: 1) read the file notes.txt; 2) run the shell command `ls no-such-folder` (it fails, which is expected); 3) edit notes.txt so that the word red reads blue. Then reply with exactly one line: DONE.";
 
+    /// The words entries: the person's, the agent's, and the summaries (each reader's
+    /// tool calls and reasoning are their own tests').
     fn said(entries: &[Entry]) -> Vec<(Who, &str, Option<u64>)> {
-        entries.iter().map(|entry| (entry.who, entry.text.as_str(), entry.at_ms)).collect()
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.who, Who::Person | Who::Agent | Who::Summary))
+            .map(|entry| (entry.who, entry.text.as_str(), entry.at_ms))
+            .collect()
     }
 
     fn text(lines: &[Value]) -> String {
@@ -287,8 +307,9 @@ mod tests {
     fn a_log_cut_in_the_prompts_line_is_read_from_the_next_line() {
         let cut = &FIXTURE[FIXTURE.find("runtime.user_intent.accepted").unwrap()..];
         let read = entries(cut);
-        assert_eq!(read.len(), 5);
-        assert_eq!(read[0].who, Who::Agent);
+        let words = said(&read);
+        assert_eq!(words.len(), 5);
+        assert_eq!(words[0].0, Who::Agent);
     }
 
     fn run(event: Value) -> Value {
@@ -320,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn what_muse_or_a_hook_put_in_and_the_tools_are_left_out() {
+    fn what_muse_or_a_hook_put_in_and_the_tools_output_are_left_out() {
         let lines = [
             run(json!({"kind": "started", "prompt": "go"})),
             run(json!({"kind": "reasoning_committed", "message_id": "t1", "text": "thinking"})),
@@ -339,7 +360,8 @@ mod tests {
             ),
             run(json!({"kind": "terminal", "terminal": "completed"})),
         ];
-        assert_eq!(said(&entries(&text(&lines))), []);
+        // Of all of them, only the agent's own reasoning and tool call are read.
+        assert_eq!(told(&entries(&text(&lines))), [(Who::Reasoning, "thinking"), (Who::Tool, "bash")]);
     }
 
     #[test]
@@ -590,5 +612,44 @@ mod tests {
         // An answer of the agent's after it: none.
         let later = run(json!({"kind": "assistant_message_committed", "message_id": "m9", "text": "Done."}));
         assert_eq!(refusal(&format!("{recorded}\n{later}")), None);
+    }
+
+    /// Each entry's who, and its words.
+    fn told(entries: &[Entry]) -> Vec<(Who, &str)> {
+        entries.iter().map(|entry| (entry.who, entry.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_run_gives_the_agents_tool_calls_and_its_reasoning_in_their_place() {
+        let read = entries(FIXTURE);
+        use Who::{Agent, Person, Reasoning, Summary, Tool};
+        let whos: Vec<Who> = read.iter().map(|entry| entry.who).collect();
+        assert_eq!(
+            whos,
+            [Person, Reasoning, Agent, Tool, Reasoning, Agent, Tool, Reasoning, Agent, Tool, Reasoning, Agent, Summary]
+        );
+        // Muse Code kept each reasoning encrypted here.
+        assert!(read.iter().filter(|entry| entry.who == Reasoning).all(|entry| entry.text.is_empty()));
+        // What a tool gave back is never read (the agent's own summary may tell of it).
+        let mut not_summaries = read.iter().filter(|entry| entry.who != Who::Summary);
+        assert!(not_summaries.all(|entry| !entry.text.contains("No such file or directory")), "{read:?}");
+        let tools: Vec<&str> = read.iter().filter(|entry| entry.who == Tool).map(|entry| entry.text.as_str()).collect();
+        assert_eq!(tools[0], "read_file path: notes.txt");
+        assert!(tools[1].starts_with("bash command: ls no-such-folder"), "{}", tools[1]);
+        assert!(tools[2].starts_with("edit_file "), "{}", tools[2]);
+        // Reasoning it wrote words of.
+        let event = |event: Value| {
+            json!({"payload_type": "runtime.session", "recorded_at": "2026-12-03T10:00:00.000Z",
+            "payload": {"kind": "run", "event": event}})
+        };
+        let lines = [
+            event(json!({"kind": "reasoning_committed", "message_id": "r1", "text": "Read it first."})),
+            event(json!({"kind": "assistant_tool_calls_committed", "message_id": "t1", "tool_calls": [
+                {"name": "read_file", "args": "{\"path\":\"a\"}"}, {"name": "read_file", "args": "{\"path\":\"b\"}"}]})),
+        ];
+        assert_eq!(
+            told(&entries(&text(&lines))),
+            [(Reasoning, "Read it first."), (Tool, "read_file path: a"), (Tool, "read_file path: b")]
+        );
     }
 }

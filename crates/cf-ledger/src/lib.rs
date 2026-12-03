@@ -498,6 +498,11 @@ pub enum Sayer {
     Agent,
     /// A summary its harness wrote when it compacted the conversation.
     Summary,
+    /// A tool call of the coordinator's: its name and what was asked of it, on one line.
+    Tool,
+    /// The coordinator's reasoning, in the words its harness wrote of it; none where its
+    /// harness kept it unreadable.
+    Reasoning,
 }
 
 impl Sayer {
@@ -506,14 +511,19 @@ impl Sayer {
             Self::Person => "person",
             Self::Agent => "agent",
             Self::Summary => "summary",
+            Self::Tool => "tool",
+            Self::Reasoning => "reasoning",
         }
     }
 
+    /// A kind a later build added is none here: its lines are read past.
     fn of_code(code: &str) -> Option<Self> {
         match code {
             "person" => Some(Self::Person),
             "agent" => Some(Self::Agent),
             "summary" => Some(Self::Summary),
+            "tool" => Some(Self::Tool),
+            "reasoning" => Some(Self::Reasoning),
             _ => None,
         }
     }
@@ -2794,6 +2804,33 @@ mod tests {
         let after = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Again.", Some(4))];
         assert_eq!(ledger.said_copy(&copy(lead, Some(&after), true, None), 13).unwrap(), 1);
         assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres.", "Again."]);
+    }
+
+    /// The agent's tool calls and its reasoning are kept as such, an unreadable reasoning with
+    /// no words; a line whose kind a later build added is read past by this one.
+    #[test]
+    fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_past() {
+        let (ledger, lead) = a_lead();
+        let lines = [
+            said(Sayer::Person, "Read the notes.", Some(1)),
+            said(Sayer::Reasoning, "", Some(2)),
+            said(Sayer::Reasoning, "Read them first.", Some(3)),
+            said(Sayer::Tool, "Read file_path: notes.txt", Some(4)),
+            said(Sayer::Agent, "Read.", Some(5)),
+        ];
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap(), 5);
+        assert_eq!(ledger.said_of(lead).unwrap()[0].lines, lines);
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 11).unwrap(), 0);
+        ledger
+            .conn()
+            .unwrap()
+            .execute(
+                "INSERT INTO said (member_id, harness, conversation, place, who, text, at_ms, copied_at_ms)
+                 VALUES (?1, 'pi', 'c1', 5, 'a-later-kind', 'x', 6, 12)",
+                [lead],
+            )
+            .unwrap();
+        assert_eq!(ledger.said_of(lead).unwrap()[0].lines, lines);
     }
 
     /// A harness that rewrites one reply in place (Muse Code keeps a message's latest words at

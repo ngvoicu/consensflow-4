@@ -3,8 +3,10 @@
 //! own record, kept in the store so that the next Chief or lead, and the person, read it when the
 //! record is gone. Copied at each turn's end, after a Switch, when the host starts, and before a
 //! history is told. The readers are each harness's own (`cf_harness::record`): the person's
-//! words, the agent's, and the summaries the harness wrote; they leave out tool output and
-//! thinking, and the board's pointer line is left out here. What looks like a credential's value
+//! words, the agent's, the summaries the harness wrote, the agent's tool calls (never what a
+//! tool gave back) and its reasoning where its harness wrote it readably. The board's pointer
+//! line is left out here, and of the reasoning a harness kept unreadable only the first is kept,
+//! so that the history can say it once. What looks like a credential's value
 //! is masked before it is kept, so it is never stored (`cf_harness::models::masked`, which keeps a
 //! long name of word and number pieces). Where nothing, or not all, of a record can be copied,
 //! why is kept with it.
@@ -66,16 +68,24 @@ pub(crate) fn copy(
 }
 
 /// A record's entries as they are kept: the board's pointer, typed into the prompt, left out (it
-/// is not the person's words), and what looks like a credential's value masked.
+/// is not the person's words), of the reasoning its harness kept unreadable only the first, and
+/// what looks like a credential's value masked.
 fn kept_lines(entries: &[Entry]) -> Vec<SaidLine> {
+    let mut unreadable_kept = false;
     entries
         .iter()
         .filter(|entry| !(entry.who == Who::Person && entry.text.trim() == cf_engine::text::POINTER))
+        .filter(|entry| {
+            let unreadable = entry.who == Who::Reasoning && entry.text.trim().is_empty();
+            !(unreadable && std::mem::replace(&mut unreadable_kept, true))
+        })
         .map(|entry| SaidLine {
             who: match entry.who {
                 Who::Person => Sayer::Person,
                 Who::Agent => Sayer::Agent,
                 Who::Summary => Sayer::Summary,
+                Who::Tool => Sayer::Tool,
+                Who::Reasoning => Sayer::Reasoning,
             },
             text: cf_harness::models::masked(entry.text.trim()),
             at_ms: entry.at_ms,
@@ -158,6 +168,33 @@ mod tests {
                 (Sayer::Person, "Decide the name."),
                 (Sayer::Agent, "quill"),
                 (Sayer::Summary, "The person asked for a name.")
+            ]
+        );
+    }
+    /// The agent's tool calls and reasoning are kept as such; of the reasoning its harness kept
+    /// unreadable (no words), only the first, which the history says once.
+    #[test]
+    fn tool_calls_and_reasoning_are_kept_and_unreadable_reasoning_once() {
+        let lines = kept_lines(&[
+            entry(Who::Person, "Read the notes."),
+            entry(Who::Reasoning, ""),
+            entry(Who::Tool, "Read file_path: notes.txt"),
+            entry(Who::Reasoning, "  "),
+            entry(Who::Reasoning, "Then edit them."),
+            entry(Who::Tool, "Bash command: export TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"),
+            entry(Who::Reasoning, ""),
+            entry(Who::Agent, "Done."),
+        ]);
+        let kept: Vec<(Sayer, &str)> = lines.iter().map(|line| (line.who, line.text.as_str())).collect();
+        assert_eq!(
+            kept,
+            [
+                (Sayer::Person, "Read the notes."),
+                (Sayer::Reasoning, ""),
+                (Sayer::Tool, "Read file_path: notes.txt"),
+                (Sayer::Reasoning, "Then edit them."),
+                (Sayer::Tool, "Bash command: export TOKEN=[masked]"),
+                (Sayer::Agent, "Done."),
             ]
         );
     }

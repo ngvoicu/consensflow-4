@@ -321,6 +321,8 @@ impl Harness for Scripted {
                 let who = match parts.next()? {
                     "person" => cf_harness::record::Who::Person,
                     "agent" => cf_harness::record::Who::Agent,
+                    "tool" => cf_harness::record::Who::Tool,
+                    "reasoning" => cf_harness::record::Who::Reasoning,
                     _ => return None,
                 };
                 let at_ms = parts.next()?.parse().ok();
@@ -2401,6 +2403,49 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
     }
     let decided = read.find("We decided").unwrap();
     assert!(decided < read.find("Agreed: quill.").unwrap(), "in the order it was said: {read}");
+}
+
+/// A lead's tool calls and reasoning are kept with what was said: its history tells its
+/// reasoning where its harness wrote it, says once where it did not, and tells its tool calls
+/// when they are asked for (masked, as all of it), after its record is gone.
+#[test]
+fn a_leads_tool_calls_and_reasoning_are_kept_and_its_tool_calls_told_when_asked_for() {
+    let scene = Scene::new(Door::TypedLine);
+    let lines = [
+        "person\t1\tName the package.",
+        "reasoning\t2\t",
+        "reasoning\t3\tA short word is best.",
+        "tool\t4\twrite path: name.txt; content: GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8",
+        "reasoning\t5\t",
+        "agent\t6\tquill",
+    ];
+    let step = format!("cf4 inbox > /dev/null && printf '{}\\n' >> \"$STANDIN_RECORD\"", lines.join("\\n"));
+    let steps = a_lead_with_steps(&scene, &[&step]);
+    scene.cf4(&["say", "lead1", "Name it."]);
+    wait(20, "lead1's turn to end", || {
+        std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
+            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    // Copied, then read from the board's copy alone.
+    scene.cf4(&["history", "--of", "lead1"]);
+    std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
+    let told = scene.cf4(&["history", "--of", "lead1"]);
+    for words in [
+        "(1 tool call of its is not told here: cf4 history --tools tells them)",
+        "(its reasoning is not told where its harness kept it unreadable)",
+        "The person: Name the package.",
+        "lead1's reasoning: A short word is best.",
+        "lead1: quill",
+    ] {
+        assert!(told.contains(words), "{words:?} in {told}");
+    }
+    assert!(!told.contains("tool call: write"), "{told}");
+    let all = scene.cf4(&["history", "--of", "lead1", "--tools"]);
+    assert!(all.contains("lead1's tool call: write path: name.txt; content: GH_TOKEN=[masked]"), "{all}");
+    assert!(!all.contains("tool calls of its are not told") && !all.contains("ghp_"), "{all}");
+    let (thought, call, said) =
+        (all.find("A short word").unwrap(), all.find("tool call: write").unwrap(), all.find("lead1: quill").unwrap());
+    assert!(thought < call && call < said, "in the order it was said: {all}");
 }
 
 /// A turn cut off by a Switch now never ends: what was said in it is copied at the Switch.

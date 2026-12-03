@@ -117,11 +117,11 @@ describe("a coordinator's history, from its card", () => {
     const { bridge, calls } = host();
     const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={lead} onClose={() => undefined} />);
     expect(at.querySelector("#history-title")?.textContent).toBe("History of lead1");
-    expect(histories(calls)).toEqual([{ call: "history", of: "lead1", page: 1, find: null }]);
+    expect(histories(calls)).toEqual([{ call: "history", of: "lead1", page: 1, find: null, tools: false }]);
     expect(shown(at)).toContain("page 1 of 2: the most recent");
     expect(button(at, "Newer").disabled).toBe(true);
     await act(async () => button(at, "Older").click());
-    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 2, find: null });
+    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 2, find: null, tools: false });
     expect(shown(at)).toContain("lead1: page 2 words");
     expect(button(at, "Older").disabled).toBe(true);
     await act(async () => button(at, "Newer").click());
@@ -133,8 +133,22 @@ describe("a coordinator's history, from its card", () => {
       words.dispatchEvent(new Event("input", { bubbles: true }));
     });
     await act(async () => at.querySelector<HTMLFormElement>("form.history-find")?.requestSubmit());
-    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: "quill" });
+    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: "quill", tools: false });
     expect(shown(at)).toContain("The person: call it quill.");
+  });
+
+  it("tells its tool calls when you ask for them, from the newest page", async () => {
+    const { bridge, calls } = host();
+    const at = await page(() => <HistoryDialog bridge={bridge} project="p" member={lead} onClose={() => undefined} />);
+    await act(async () => button(at, "Older").click());
+    const tools = at.querySelector<HTMLInputElement>("input[type=checkbox][aria-label='Tool calls too']");
+    if (!tools) throw new Error("no tool calls box");
+    expect(tools.checked).toBe(false);
+    await act(async () => tools.click());
+    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: null, tools: true });
+    expect(tools.checked).toBe(true);
+    await act(async () => tools.click());
+    expect(histories(calls).at(-1)).toEqual({ call: "history", of: "lead1", page: 1, find: null, tools: false });
   });
 
   it("says why when the board does not tell it", async () => {

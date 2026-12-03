@@ -91,11 +91,13 @@ You only, from a terminal of your own
                                       or a lead's terminal is started again on its conversation,
                                       on the new model, once it is at rest. Another harness for
                                       either is a Switch
-  cf4 history [--page <n>] [--find <words>] [--of <name>]
+  cf4 history [--page <n>] [--find <words>] [--of <name>] [--tools]
                                       a Chief's or a lead's conversations, the one it is in and the
                                       earlier ones: what you and it said, kept by the board from its
-                                      harness's record, and what was written on the board, the
-                                      newest page first; a member reads its own, you name whose
+                                      harness's record, its reasoning where its harness wrote it,
+                                      and what was written on the board, the newest page first;
+                                      --tools tells its tool calls too; a member reads its own,
+                                      you name whose
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now]
                                       the Chief or a lead, to another harness or model, on a new
                                       conversation handed what is open (cf4 history reads the
@@ -177,7 +179,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
-        ["history", ..] => Shape { values: &["--page", "--find", "--of"], ..Shape::default() },
+        ["history", ..] => Shape { values: &["--page", "--find", "--of"], switches: &["--tools"], ..Shape::default() },
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
         }
@@ -605,7 +607,8 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 ),
                 None => None,
             };
-            Command::Call(BoardCall::History { of: line.option("--of"), page, find: line.option("--find") })
+            let tools = line.switch("--tools");
+            Command::Call(BoardCall::History { of: line.option("--of"), page, find: line.option("--find"), tools })
         }
         ["team", "switch"] => {
             let harness = line.option("--harness").ok_or("say which harness it is switched to: --harness <harness>")?;
@@ -1114,10 +1117,16 @@ mod tests {
             BoardCall::MemberSwitch { now: false, model: None, .. }
         ));
         assert!(parsed(&["team", "switch", "chief"]).is_err());
-        assert_eq!(call(&["history"]), BoardCall::History { of: None, page: None, find: None });
+        assert_eq!(call(&["history"]), BoardCall::History { of: None, page: None, find: None, tools: false });
+        assert_eq!(call(&["history", "--tools"]), BoardCall::History { of: None, page: None, find: None, tools: true });
         assert_eq!(
             call(&["history", "--page", "2", "--find", "hi there", "--of", "lead1"]),
-            BoardCall::History { of: Some("lead1".to_owned()), page: Some(2), find: Some("hi there".to_owned()) }
+            BoardCall::History {
+                of: Some("lead1".to_owned()),
+                page: Some(2),
+                find: Some("hi there".to_owned()),
+                tools: false
+            }
         );
         assert!(parsed(&["history", "--page", "0"]).is_err());
         assert_eq!(call(&["models", "pi"]), BoardCall::Models { harness: "pi".to_owned(), refresh: false });

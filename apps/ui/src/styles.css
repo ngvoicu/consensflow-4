@@ -1077,6 +1077,8 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
 .history { min-width: min(760px, 86vw); }
 .history-find { display: flex; gap: 8px; }
 .history-find input { flex: 1; }
+.history-find .history-tools { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.history-find .history-tools input { flex: none; }
 .history-text { margin: 0; max-height: 60vh; overflow: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* A project's folder: the field, and the button that asks the system for one. */
 .folder-pick { display: flex; gap: 8px; }

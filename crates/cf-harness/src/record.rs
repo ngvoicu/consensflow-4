@@ -5,8 +5,11 @@
 //! [`crate::Harness::record_entries`] reads the record's text, which the host hands over, as
 //! ConsensFlow 3's readers read it: the person's words, the agent's words and the summaries
 //! the harness wrote when it compacted the conversation, in their order, each with its time
-//! where its line says one. Thinking, tool calls and their output, and the lines a harness or
-//! ConsensFlow wrote of its own are left out.
+//! where its line says one; and among them the agent's tool calls (each its name and what was
+//! asked of it, on one line, masked and held short: never what the tool gave back) and its
+//! reasoning, in the words its harness wrote of it (an entry with no words where the harness
+//! kept it unreadable: encrypted, or signed and empty). The lines a harness or ConsensFlow wrote
+//! of its own are left out.
 //!
 //! [`crate::Harness::record_last_used`] reads the same text for the model the conversation last
 //! ran on, as ConsensFlow 3's `last_used` readers read it, so that a reopen goes on with a model
@@ -23,6 +26,73 @@ pub enum Who {
     Agent,
     /// A summary the harness wrote when it compacted the conversation.
     Summary,
+    /// A tool call of the agent's: its name and what was asked of it ([`tool_call`]).
+    Tool,
+    /// The agent's reasoning, in the words its harness wrote of it; none where the harness
+    /// kept it unreadable.
+    Reasoning,
+}
+
+/// The most characters of a tool call a history keeps.
+pub const TOOL_MOST: usize = 200;
+
+/// The most characters of one field of a tool call's.
+const FIELD_MOST: usize = 80;
+
+/// A tool call as a history tells it: its name, and what was asked of it on one line (an
+/// object's fields as `name: value`, `; ` between them, the short ones first so that a file's
+/// body does not hide its path, each held to [`FIELD_MOST`] characters; JSON a harness hands in
+/// a string read as what it holds), masked, then held to [`TOOL_MOST`] characters: masked first,
+/// so a key is never shown in part.
+pub(crate) fn tool_call(name: &str, asked: Option<&Value>) -> String {
+    let inner = asked.and_then(|asked| match asked {
+        Value::String(text) => serde_json::from_str::<Value>(text).ok().filter(Value::is_object),
+        _ => None,
+    });
+    let asked = match (inner.as_ref(), asked) {
+        (Some(inner), _) => asked_line(inner),
+        (None, Some(asked)) => asked_line(asked),
+        (None, None) => String::new(),
+    };
+    held(&crate::models::masked(&one_spaced(&format!("{name} {asked}"))), TOOL_MOST)
+}
+
+/// A text on one line, one space between its words.
+fn one_spaced(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A text held to `most` characters, `…` after it where it was cut.
+fn held(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// What was asked of a tool, on one line: a text as it is; an object's fields as `name: value`,
+/// the short ones first, each masked and held short.
+fn asked_line(asked: &Value) -> String {
+    match asked {
+        Value::String(text) => text.clone(),
+        Value::Object(fields) => {
+            let mut said: Vec<(bool, String)> = fields
+                .iter()
+                .map(|(name, value)| {
+                    let field = match value {
+                        Value::String(text) => format!("{name}: {text}"),
+                        other => format!("{name}: {other}"),
+                    };
+                    let field = crate::models::masked(&one_spaced(&field));
+                    (field.chars().count() > FIELD_MOST, held(&field, FIELD_MOST))
+                })
+                .collect();
+            said.sort_by_key(|(long, _)| *long);
+            said.into_iter().map(|(_, field)| field).collect::<Vec<_>>().join("; ")
+        }
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
 }
 
 /// One entry of a harness's record of a conversation: text only. No thinking, no tool call,
@@ -112,7 +182,8 @@ pub(crate) struct Draft {
 pub(crate) fn said(drafts: Vec<Draft>) -> Vec<Entry> {
     drafts
         .into_iter()
-        .filter(|draft| !draft.text.trim().is_empty())
+        // Reasoning with no words is kept: its harness kept it unreadable, and that is said.
+        .filter(|draft| !draft.text.trim().is_empty() || draft.who == Some(Who::Reasoning))
         .filter_map(|draft| Some(Entry { who: draft.who?, text: draft.text, at_ms: draft.at_ms }))
         .collect()
 }
@@ -324,6 +395,79 @@ pub fn status_in(words: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_call_is_its_name_and_what_was_asked_on_one_line_masked_then_held_short() {
+        use serde_json::json;
+        let told = |name: &str, asked: Value| tool_call(name, Some(&asked));
+        assert_eq!(told("Read", json!({"file_path": "/work/app/notes.txt"})), "Read file_path: /work/app/notes.txt");
+        assert_eq!(
+            told("Bash", json!({"command": "ls no-such-folder", "description": "List it"})),
+            "Bash command: ls no-such-folder; description: List it"
+        );
+        // JSON a harness hands in a string is read as what it holds (Muse Code's, Codex's).
+        assert_eq!(told("read_file", json!("{\"path\":\"notes.txt\"}")), "read_file path: notes.txt");
+        assert_eq!(told("exec", json!("const r = await\n   tools.exec();")), "exec const r = await tools.exec();");
+        assert_eq!(
+            told("edit", json!({"edits": [{"oldText": "a"}], "path": "n"})),
+            "edit edits: [{\"oldText\":\"a\"}]; path: n"
+        );
+        assert_eq!(tool_call("ls", None), "ls");
+        assert_eq!(told("ls", json!({})), "ls");
+        // A key in what was asked is masked.
+        assert_eq!(
+            told("Bash", json!({"command": "export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"})),
+            "Bash command: export GITHUB_TOKEN=[masked]"
+        );
+        // Held short, masked first: a key at the cut is not shown in part; a text (Codex's
+        // code) as a whole, a field of an object's on its own.
+        let long = format!("echo {} api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "x".repeat(175));
+        let held = told("exec", json!(long));
+        assert_eq!(held.chars().count(), TOOL_MOST + 1, "{held}");
+        assert!(held.ends_with('…') && !held.contains("sk-") && !held.contains("51Hf"), "{held}");
+        let long = format!("echo {} api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "x".repeat(55));
+        let held = told("Bash", json!({ "command": long }));
+        assert_eq!(held.chars().count(), "Bash ".len() + FIELD_MOST + 1, "{held}");
+        assert!(held.ends_with('…') && !held.contains("sk-") && !held.contains("51Hf"), "{held}");
+    }
+
+    #[test]
+    fn a_tool_call_with_a_long_field_still_says_its_short_ones_and_each_field_is_held_short() {
+        use serde_json::json;
+        // A file's body comes before its path by name: the path is still said, first.
+        let body = "line of the file\n".repeat(40);
+        let told = tool_call("Write", Some(&json!({"content": body, "file_path": "/work/app/notes.txt"})));
+        assert!(told.starts_with("Write file_path: /work/app/notes.txt; content: line of the file"), "{told}");
+        assert!(told.chars().count() <= TOOL_MOST + 1, "{told}");
+        // Pi's edit: its path, then its edits, held short.
+        let edits = json!([{"oldText": "x".repeat(300), "newText": "y"}]);
+        let told = tool_call("edit", Some(&json!({"edits": edits, "path": "notes.txt"})));
+        assert!(told.starts_with("edit path: notes.txt; edits: [{"), "{told}");
+        assert!(told.chars().count() <= TOOL_MOST + 1, "{told}");
+    }
+
+    #[test]
+    fn a_key_in_a_tool_calls_arguments_is_masked_in_each_shape_a_harness_writes() {
+        use serde_json::json;
+        for (name, asked, key) in [
+            // A header in a command.
+            ("Bash", json!({"command": "curl -H 'Authorization: Bearer abcdEFGH1234ijklMNOP5678qrst' https://x"}), "abcdEFGH1234"),
+            // A key in a nested value, as JSON.
+            ("write_config", json!({"config": {"apiKey": "AIzaSyD-abc123DEF456ghi789JKL012mno"}}), "AIzaSyD"),
+            // Codex's code, its quotes escaped.
+            (
+                "exec",
+                json!("const r = await tools.exec_command({cmd:\"export OPENAI_API_KEY=sk-proj-Ab12Cd34Ef56Gh78Ij90Kl12\"});"),
+                "sk-proj-Ab12",
+            ),
+            // Muse Code's arguments, a JSON text.
+            ("bash", json!("{\"command\":\"GH_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 gh pr list\"}"), "ghp_A1b2"),
+        ] {
+            let told = tool_call(name, Some(&asked));
+            assert!(!told.contains(key), "{told}");
+            assert!(told.contains("[masked]"), "{told}");
+        }
+    }
 
     #[test]
     fn a_refusal_is_credits_or_a_quota_by_its_status_its_code_or_its_words_and_nothing_else_is() {

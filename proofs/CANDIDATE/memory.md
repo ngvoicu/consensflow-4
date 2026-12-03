@@ -8,9 +8,10 @@ At each turn's end of the Chief or a lead (and once more 3 s later), after a Swi
 
 - what you typed;
 - what the agent said;
-- the summaries the harness wrote.
+- the summaries the harness wrote;
+- the agent's tool calls and its reasoning, since CAND-17 ([history-tools.md](history-tools.md)).
 
-It copies no tool output and no thinking, and not the board's own pointer line. What looks like a credential is masked before it is stored. A record rewritten or shortened keeps what was copied of it, with no line twice.
+It copies no tool output, and not the board's own pointer line. What looks like a credential is masked before it is stored. A record rewritten or shortened keeps what was copied of it, with no line twice.
 
 `cf4 history` and the History button on the Chief's and each lead's card read that copy. They show the conversation it is in now and each one a Switch ended. Where something could not be kept, each conversation's heading says what and why:
 

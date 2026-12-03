@@ -49,9 +49,10 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                     drafts.push(Draft { who: Some(Who::Person), text: pi_text(field(message, "content")), at_ms })
                 }
                 Some("assistant") => {
-                    drafts.push(Draft { who: Some(Who::Agent), text: pi_text(field(message, "content")), at_ms });
+                    let first = drafts.len();
+                    agent_blocks(field(message, "content"), at_ms, &mut drafts);
                     if let Some(id) = text_of(Some(&line), "id") {
-                        steps.push((id.to_owned(), drafts.len() - 1));
+                        steps.extend((first..drafts.len()).map(|entry| (id.to_owned(), entry)));
                     }
                 }
                 _ => {}
@@ -91,6 +92,40 @@ fn millis(at: &Value) -> Option<u64> {
 }
 
 /// The text blocks of a message's content, a line each; none for content that is no list.
+/// An assistant message's blocks, in their order: its thinking (no words where Pi kept it signed
+/// and empty), its words (the text blocks that come together, a line each) and its tool calls.
+fn agent_blocks(content: Option<&Value>, at_ms: Option<u64>, drafts: &mut Vec<Draft>) {
+    let mut words: Option<Draft> = None;
+    for block in content.and_then(Value::as_array).into_iter().flatten() {
+        let draft = match text_of(Some(block), "type") {
+            Some("text") => {
+                let text = text_of(Some(block), "text").unwrap_or_default();
+                match words.as_mut() {
+                    Some(words) => words.text = format!("{}\n{text}", words.text),
+                    None => words = Some(Draft { who: Some(Who::Agent), text: text.to_owned(), at_ms }),
+                }
+                continue;
+            }
+            Some("thinking") => {
+                let text = text_of(Some(block), "thinking").unwrap_or_default().to_owned();
+                Draft { who: Some(Who::Reasoning), text, at_ms }
+            }
+            Some("toolCall") => {
+                let name = text_of(Some(block), "name").unwrap_or("a tool");
+                Draft {
+                    who: Some(Who::Tool),
+                    text: crate::record::tool_call(name, field(Some(block), "arguments")),
+                    at_ms,
+                }
+            }
+            _ => continue,
+        };
+        drafts.extend(words.take());
+        drafts.push(draft);
+    }
+    drafts.extend(words);
+}
+
 fn pi_text(content: Option<&Value>) -> String {
     content
         .and_then(Value::as_array)
@@ -169,8 +204,14 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/fixtures/records/pi.jsonl");
     const PROMPT: &str = "Ultrathink: think hard about the order first. Then do these three things with your tools, one tool call each, in this order: 1) read the file notes.txt; 2) run the shell command `ls no-such-folder` (it fails, which is expected); 3) edit notes.txt so that the word red reads blue. Then reply with exactly one line: DONE.";
 
+    /// The words entries: the person's, the agent's, and the summaries (each reader's
+    /// tool calls and reasoning are their own tests').
     fn said(entries: &[Entry]) -> Vec<(Who, &str, Option<u64>)> {
-        entries.iter().map(|entry| (entry.who, entry.text.as_str(), entry.at_ms)).collect()
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.who, Who::Person | Who::Agent | Who::Summary))
+            .map(|entry| (entry.who, entry.text.as_str(), entry.at_ms))
+            .collect()
     }
 
     fn text(lines: &[Value]) -> String {
@@ -204,8 +245,9 @@ mod tests {
     fn a_session_cut_in_the_prompts_line_is_read_from_the_next_line() {
         let cut = &FIXTURE[FIXTURE.find(PROMPT).unwrap() + 3..];
         let read = entries(cut);
-        assert_eq!(read.len(), 4);
-        assert!(read.iter().all(|entry| entry.who == Who::Agent));
+        let words = said(&read);
+        assert_eq!(words.len(), 4);
+        assert!(words.iter().all(|(who, _, _)| *who == Who::Agent));
     }
 
     #[test]
@@ -410,5 +452,40 @@ mod tests {
         // Overloaded, and an ending the person made: none.
         assert_eq!(refusal(&text(&[errored("503 overloaded_error: Overloaded", at)])), None);
         assert_eq!(refusal(&text(&[answer("openai", "gpt-5", "low", "aborted")])), None);
+    }
+
+    /// Each entry's who, and its words.
+    fn told(entries: &[Entry]) -> Vec<(Who, &str)> {
+        entries.iter().map(|entry| (entry.who, entry.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_session_gives_the_agents_tool_calls_and_its_thinking_in_their_place() {
+        let read = entries(FIXTURE);
+        use Who::{Agent, Person, Reasoning, Tool};
+        let whos: Vec<Who> = read.iter().map(|entry| entry.who).collect();
+        assert_eq!(
+            whos,
+            [Person, Reasoning, Agent, Tool, Reasoning, Agent, Tool, Reasoning, Agent, Tool, Reasoning, Agent]
+        );
+        // Pi kept each thinking signed and empty here.
+        assert!(read.iter().filter(|entry| entry.who == Reasoning).all(|entry| entry.text.is_empty()));
+        // What a tool gave back is never read (the agent's own summary may tell of it).
+        let mut not_summaries = read.iter().filter(|entry| entry.who != Who::Summary);
+        assert!(not_summaries.all(|entry| !entry.text.contains("No such file or directory")), "{read:?}");
+        let tools: Vec<&str> = read.iter().filter(|entry| entry.who == Tool).map(|entry| entry.text.as_str()).collect();
+        assert_eq!(tools[..2], ["read limit: 50; offset: 1; path: notes.txt", "bash command: ls no-such-folder"]);
+        assert!(tools[2].starts_with("edit edits: [{\"newText\":\"The light is blue.\""), "{}", tools[2]);
+        // Thinking it wrote words of, in its place among the message's blocks.
+        let message = json!({"type": "message", "id": "a1", "timestamp": "2026-12-03T10:00:00.000Z", "message": {
+            "role": "assistant", "content": [
+                {"type": "thinking", "thinking": "The script must loop."},
+                {"type": "text", "text": "Looping."},
+                {"type": "toolCall", "id": "t1", "name": "bash", "arguments": {"command": "make"}},
+                {"type": "text", "text": "Made."}]}});
+        assert_eq!(
+            told(&entries(&text(&[message]))),
+            [(Reasoning, "The script must loop."), (Agent, "Looping."), (Tool, "bash command: make"), (Agent, "Made.")]
+        );
     }
 }

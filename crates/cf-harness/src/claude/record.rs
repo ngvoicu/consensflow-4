@@ -92,6 +92,22 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
             Some("assistant") => {
                 let message = field(Some(&line), "message");
                 let content = field(message, "content");
+                // Its thinking comes before its words, and its tool calls after them.
+                for block in blocks(content) {
+                    if let Some(thought) = thought(block) {
+                        drafts.push(Draft { who: Some(Who::Reasoning), text: thought, at_ms });
+                    }
+                }
+                let calls: Vec<String> = blocks(content)
+                    .iter()
+                    .filter(|block| matches!(text_of(Some(block), "type"), Some("tool_use" | "server_tool_use")))
+                    .map(|block| {
+                        crate::record::tool_call(
+                            text_of(Some(block), "name").unwrap_or("a tool"),
+                            field(Some(block), "input"),
+                        )
+                    })
+                    .collect();
                 let text = claude_text(content);
                 let id = text_of(message, "id")
                     .filter(|id| !id.is_empty())
@@ -100,6 +116,13 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                 let holds_a_result = blocks(content)
                     .iter()
                     .any(|block| matches!(text_of(Some(block), "type"), Some("tool_result" | "advisor_tool_result")));
+                // A line of thinking or of tool calls alone is no place of the message's words,
+                // nor its time: its entry is made where its words are, after its thinking, at
+                // its latest words' time, and the tool calls after them are told after them.
+                if text.is_empty() && !holds_a_result {
+                    drafts.extend(calls.into_iter().map(|text| Draft { who: Some(Who::Tool), text, at_ms }));
+                    continue;
+                }
                 // A line that holds a tool's result and says nothing is no place of the
                 // message's words: it leaves the message's entry as it was.
                 let placed = !holds_a_result || !text.is_empty();
@@ -139,6 +162,7 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                 if holds_a_result {
                     after_a_tool.insert(id);
                 }
+                drafts.extend(calls.into_iter().map(|text| Draft { who: Some(Who::Tool), text, at_ms }));
             }
             _ => {}
         }
@@ -209,6 +233,15 @@ fn is_a_command(text: &str) -> bool {
 }
 
 /// A message's text: text, or the text blocks of a list, a line each.
+/// A thinking block's words: none where Claude Code kept only its signature, or redacted it.
+fn thought(block: &Value) -> Option<String> {
+    match text_of(Some(block), "type")? {
+        "thinking" => Some(text_of(Some(block), "thinking").unwrap_or_default().to_owned()),
+        "redacted_thinking" => Some(String::new()),
+        _ => None,
+    }
+}
+
 fn claude_text(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(text)) => text.clone(),
@@ -338,8 +371,14 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/fixtures/records/claude.jsonl");
     const PROMPT: &str = "Think it through first. Then do these three things with your tools, one tool call each, in this order: 1) read the file notes.txt; 2) run the shell command `ls no-such-folder` (it fails, which is expected); 3) edit notes.txt so that the word red reads blue. Then reply with exactly one line: DONE.";
 
+    /// The words entries: the person's, the agent's, and the summaries (each reader's
+    /// tool calls and reasoning are their own tests').
     fn said(entries: &[Entry]) -> Vec<(Who, &str, Option<u64>)> {
-        entries.iter().map(|entry| (entry.who, entry.text.as_str(), entry.at_ms)).collect()
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.who, Who::Person | Who::Agent | Who::Summary))
+            .map(|entry| (entry.who, entry.text.as_str(), entry.at_ms))
+            .collect()
     }
 
     fn text(lines: &[Value]) -> String {
@@ -349,16 +388,17 @@ mod tests {
     #[test]
     fn a_live_chiefs_transcript_says_the_prompt_the_answer_and_the_summary() {
         let read = entries(FIXTURE);
+        let words = said(&read);
         assert_eq!(
-            said(&read[..2]),
+            words[..2],
             [(Who::Person, PROMPT, Some(1_793_606_754_992)), (Who::Agent, "DONE.", Some(1_793_606_767_567)),]
         );
         // The compaction's summary, in the user's place: the harness's own words.
-        assert_eq!(read.len(), 3);
-        assert_eq!((read[2].who, read[2].at_ms), (Who::Summary, Some(1_793_606_778_739)));
-        assert!(read[2].text.starts_with("This session is being continued from a previous conversation"));
-        // Its thinking, its three calls and their results, the command typed (`/compact`), the
-        // words Claude Code writes before it, its echo and its output are none of them.
+        assert_eq!(words.len(), 3);
+        assert_eq!((words[2].0, words[2].2), (Who::Summary, Some(1_793_606_778_739)));
+        assert!(words[2].1.starts_with("This session is being continued from a previous conversation"));
+        // Its calls' results, the command typed (`/compact`), the words Claude Code writes
+        // before it, its echo and its output are none of them.
         for left_out in ["/compact", "<local-command", "<command-name>", "The light is red", "Exit code 1"] {
             assert!(!read.iter().any(|entry| entry.text.starts_with(left_out)), "{left_out}");
         }
@@ -369,7 +409,7 @@ mod tests {
         let prompt_line = FIXTURE.find(PROMPT).unwrap();
         let cut = &FIXTURE[prompt_line + 10..];
         assert_eq!(said(&entries(cut))[..1], [(Who::Agent, "DONE.", Some(1_793_606_767_567))]);
-        assert_eq!(entries(cut).len(), 2);
+        assert_eq!(said(&entries(cut)).len(), 2);
         let answer_line = FIXTURE.find("\"text\":\"DONE.\"").unwrap();
         let cut = &FIXTURE[answer_line..];
         assert_eq!(entries(cut).iter().map(|entry| entry.who).collect::<Vec<_>>(), [Who::Summary]);
@@ -448,7 +488,8 @@ mod tests {
             json!({"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted"}),
             json!({"type": "last-prompt", "lastPrompt": "typed"}),
         ];
-        assert_eq!(said(&entries(&text(&lines))), []);
+        // Of all of them, only the agent's own thinking and tool call are read.
+        assert_eq!(told(&entries(&text(&lines))), [(Who::Reasoning, "hmm"), (Who::Tool, "Read")]);
     }
 
     #[test]
@@ -474,7 +515,8 @@ mod tests {
         assert_eq!(
             said(&entries(&text(&lines))),
             [
-                (Who::Agent, "Reading.\nThen asking.", Some(1_793_606_403_000)),
+                // At its latest words' time: a tool call after them is told after them.
+                (Who::Agent, "Reading.\nThen asking.", Some(1_793_606_402_000)),
                 (Who::Agent, "Advised.", Some(1_793_606_405_000)),
             ]
         );
@@ -743,5 +785,59 @@ mod tests {
         // A refusal for a moment is not one.
         let busy = refused(529, "server_error", "API Error: 529 Overloaded", "2026-12-03T10:00:07.000Z");
         assert_eq!(refusal(&text(&[busy])), None);
+    }
+
+    /// Each entry's who, and its words.
+    fn told(entries: &[Entry]) -> Vec<(Who, &str)> {
+        entries.iter().map(|entry| (entry.who, entry.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_transcript_gives_the_agents_tool_calls_and_its_thinking_in_their_place() {
+        let read = entries(FIXTURE);
+        assert_eq!(
+            told(&read)[..5],
+            [
+                (Who::Person, PROMPT),
+                (Who::Tool, "Read file_path: /work/app/notes.txt"),
+                (
+                    Who::Tool,
+                    "Bash command: ls no-such-folder; description: List a nonexistent folder (expected to fail)"
+                ),
+                (
+                    Who::Tool,
+                    "Edit file_path: /work/app/notes.txt; new_string: blue; old_string: red; replace_all: false"
+                ),
+                (Who::Agent, "DONE."),
+            ]
+        );
+        // What a tool gave back is never read (the agent's own summary may tell of it).
+        let mut not_summaries = read.iter().filter(|entry| entry.who != Who::Summary);
+        assert!(not_summaries.all(|entry| !entry.text.contains("No such file or directory")), "{read:?}");
+        // Its thinking: in the words Claude Code wrote, each block of a message a line of its
+        // own; none where it kept a signature alone, or the block redacted.
+        let line = |id: &str, uuid: &str, block: Value| {
+            json!({"type": "assistant", "uuid": uuid, "timestamp": "2026-12-03T10:00:00.000Z",
+                "message": {"id": id, "role": "assistant", "content": [block]}})
+        };
+        let lines = [
+            line("m1", "u1", json!({"type": "thinking", "thinking": "Read the notes first.", "signature": "s"})),
+            line("m1", "u2", json!({"type": "text", "text": "Reading."})),
+            line("m1", "u3", json!({"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "n"}})),
+            line("m2", "u4", json!({"type": "thinking", "thinking": "", "signature": "s"})),
+            line("m2", "u5", json!({"type": "redacted_thinking", "data": "x"})),
+            line("m2", "u6", json!({"type": "text", "text": "Done."})),
+        ];
+        assert_eq!(
+            told(&entries(&text(&lines))),
+            [
+                (Who::Reasoning, "Read the notes first."),
+                (Who::Agent, "Reading."),
+                (Who::Tool, "Read file_path: n"),
+                (Who::Reasoning, ""),
+                (Who::Reasoning, ""),
+                (Who::Agent, "Done."),
+            ]
+        );
     }
 }

@@ -108,9 +108,37 @@ impl Rollout {
         }
     }
 
-    /// A `response_item`: a message of the user's or the assistant's.
+    /// A `response_item`: a message of the user's or the assistant's, the agent's reasoning (the
+    /// summary Codex wrote of it; no words where it wrote none), or a tool call of its.
     fn response_item(&mut self, payload: Option<&Value>, at_ms: Option<u64>) {
-        if text_of(payload, "type") != Some("message") {
+        let id = text_of(payload, "id");
+        let call = |name: &str, asked: Option<&Value>| Some(crate::record::tool_call(name, asked));
+        let tool = match text_of(payload, "type") {
+            Some("message") => None,
+            Some("reasoning") => {
+                let summary: Vec<&str> = field(payload, "summary")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| text_of(Some(part), "text"))
+                    .collect();
+                self.add(id, Some(Who::Reasoning), summary.join("\n"), at_ms);
+                return;
+            }
+            Some("function_call") => call(text_of(payload, "name").unwrap_or("a tool"), field(payload, "arguments")),
+            Some("custom_tool_call") => call(text_of(payload, "name").unwrap_or("a tool"), field(payload, "input")),
+            Some("local_shell_call") => {
+                let command = field(field(payload, "action"), "command").cloned().unwrap_or(Value::Null);
+                call("shell", Some(&serde_json::json!({ "command": command })))
+            }
+            Some("web_search_call") => {
+                let query = field(field(payload, "action"), "query").cloned().unwrap_or(Value::Null);
+                call("web_search", Some(&serde_json::json!({ "query": query })))
+            }
+            _ => return,
+        };
+        if let Some(tool) = tool {
+            self.drafts.push(Draft { who: Some(Who::Tool), text: tool, at_ms });
             return;
         }
         let text = content_text(field(payload, "content"));
@@ -306,8 +334,14 @@ mod tests {
     const FIXTURE: &str = include_str!("../../tests/fixtures/records/codex.jsonl");
     const PROMPT: &str = "Ultrathink: think hard about the order first. Then do these three things with your tools, one tool call each, in this order: 1) read the file notes.txt; 2) run the shell command `ls no-such-folder` (it fails, which is expected); 3) edit notes.txt so that the word red reads blue. Then reply with exactly one line: DONE.";
 
+    /// The words entries: the person's, the agent's, and the summaries (each reader's
+    /// tool calls and reasoning are their own tests').
     fn said(entries: &[Entry]) -> Vec<(Who, &str, Option<u64>)> {
-        entries.iter().map(|entry| (entry.who, entry.text.as_str(), entry.at_ms)).collect()
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.who, Who::Person | Who::Agent | Who::Summary))
+            .map(|entry| (entry.who, entry.text.as_str(), entry.at_ms))
+            .collect()
     }
 
     fn text(lines: &[Value]) -> String {
@@ -411,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn what_codex_writes_of_its_own_and_its_tools_are_left_out_and_a_summary_is_kept() {
+    fn what_codex_writes_of_its_own_and_its_tools_output_are_left_out_and_its_calls_and_a_summary_are_kept() {
         let lines = [
             json!({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}),
             told(
@@ -447,6 +481,10 @@ mod tests {
             json!({"timestamp": "2026-11-02T08:00:09.000Z", "type": "compacted", "payload": {"message": "What was done so far."}}),
         ];
         assert_eq!(said(&entries(&text(&lines))), [(Who::Summary, "What was done so far.", Some(1_793_606_409_000))]);
+        assert_eq!(
+            whose(&entries(&text(&lines))),
+            [(Who::Reasoning, "thinking"), (Who::Tool, "shell"), (Who::Summary, "What was done so far.")]
+        );
     }
 
     /// A turn's context, as Codex 0.165.0 writes it as the turn begins.
@@ -582,5 +620,51 @@ mod tests {
         // Its server at capacity is not one.
         let busy = ended(Some(("server_overloaded", "Selected model is at capacity.")), at);
         assert_eq!(refusal(&text(&[full, busy])), None);
+    }
+
+    /// Each entry's who, and its words.
+    fn whose(entries: &[Entry]) -> Vec<(Who, &str)> {
+        entries.iter().map(|entry| (entry.who, entry.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_rollout_gives_the_agents_tool_calls_and_its_reasoning_summaries_in_their_place() {
+        let read = entries(FIXTURE);
+        let whos: Vec<Who> = read.iter().map(|entry| entry.who).collect();
+        use Who::{Agent, Person, Reasoning, Tool};
+        // (Its compaction wrote an empty summary: none is an entry.)
+        assert_eq!(whos, [Person, Reasoning, Tool, Reasoning, Tool, Reasoning, Tool, Agent]);
+        // Codex wrote no summary of its reasoning here: each is an entry with no words.
+        assert!(read.iter().filter(|entry| entry.who == Reasoning).all(|entry| entry.text.is_empty()));
+        // What a tool gave back is never read (the agent's own summary may tell of it).
+        let mut not_summaries = read.iter().filter(|entry| entry.who != Who::Summary);
+        assert!(not_summaries.all(|entry| !entry.text.contains("No such file or directory")), "{read:?}");
+        assert_eq!(
+            read[2].text,
+            "exec const r = await tools.exec_command({cmd:\"sed -n '1,200p' notes.txt\",workdir:\"/work/app\",yield_time_ms:10000,max_output_tokens:2000}); text(r.output);"
+        );
+        assert!(read[6].text.starts_with("exec text(await tools.apply_patch("), "{}", read[6].text);
+        // A summary it did write, and a call of each other kind.
+        let item = |payload: Value| json!({"type": "response_item", "timestamp": "2026-12-03T10:00:00.000Z", "payload": payload});
+        let lines = [
+            item(json!({"type": "reasoning", "id": "rs_1", "summary": [
+                {"type": "summary_text", "text": "**Plan**"}, {"type": "summary_text", "text": "Read, then edit."}]})),
+            item(
+                json!({"type": "function_call", "name": "shell", "arguments": "{\"command\":[\"ls\",\"-a\"]}", "call_id": "c1"}),
+            ),
+            item(
+                json!({"type": "local_shell_call", "call_id": "c2", "action": {"type": "exec", "command": ["git", "status"]}}),
+            ),
+            item(json!({"type": "web_search_call", "action": {"type": "search", "query": "serde preserve_order"}})),
+        ];
+        assert_eq!(
+            whose(&entries(&text(&lines))),
+            [
+                (Reasoning, "**Plan**\nRead, then edit."),
+                (Tool, "shell command: [\"ls\",\"-a\"]"),
+                (Tool, "shell command: [\"git\",\"status\"]"),
+                (Tool, "web_search query: serde preserve_order"),
+            ]
+        );
     }
 }
