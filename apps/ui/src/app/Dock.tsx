@@ -11,7 +11,7 @@ import { holdsTask } from "./lanes";
 import { FoldButton, ICONS, IconButton, Lamp } from "./parts";
 import { asTerminal, notRunningWords, runsNow, memberLine, memberNow, taskTerminals, terminalTitle, unsaid } from "./words";
 import { takesTasks } from "./projectForms";
-import { SwitchDialog } from "./ProjectDialogs";
+import { HistoryDialog, SwitchDialog } from "./ProjectDialogs";
 
 /** Gives a card's terminal the keyboard, without the browser moving the row to it. */
 function giveKeyboard(card: HTMLElement): void {
@@ -216,6 +216,8 @@ export function TerminalCard({
   // Switch: the Chief or a lead, to another harness or model.
   const [switching, setSwitching] = useState(false);
   const [switchSaid, setSwitchSaid] = useState<string | null>(null);
+  // Its history: what you and it said, kept by the board.
+  const [reading, setReading] = useState(false);
   // Its own hands, turned by the person: it is told, once.
   const turnHands = async () => {
     setHandsProblem(null);
@@ -276,6 +278,11 @@ export function TerminalCard({
           {coordinates ? (
             <button type="button" className="quiet-button" title={`Switch ${title} to another harness or model, on a new conversation handed what is open`} onClick={() => setSwitching(true)}>
               Switch
+            </button>
+          ) : null}
+          {coordinates ? (
+            <button type="button" className="quiet-button" title={`What you and ${title} said in each of its conversations, kept by the board, with what was written on the board`} onClick={() => setReading(true)}>
+              History
             </button>
           ) : null}
           {talkedTo ? null : (
@@ -351,6 +358,7 @@ export function TerminalCard({
           onClose={() => setSwitching(false)}
         />
       ) : null}
+      {reading ? <HistoryDialog bridge={bridge} project={project} member={member} onClose={() => setReading(false)} /> : null}
       {member.paneId ? (
         <TerminalPane bridge={bridge} paneId={member.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
       ) : (
