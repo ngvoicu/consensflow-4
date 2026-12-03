@@ -1,0 +1,1 @@
+w1 is stopped: its terminal is ended, and it is not started again until you run: cf4 team start w1

@@ -1,0 +1,32 @@
+m-1 · task from you to w1 · T-1
+T-1: Write moved.txt
+
+Write a file named moved.txt in this project's folder holding the single word draft, then finish with: cf4 task finish "moved.txt holds draft".
+---
+m-2 · result from w1 to you · T-1
+T-1 is done: moved.txt holds draft
+---
+m-3 · task from you to w1 · T-1
+T-1 needs more work: Not draft: moved.txt must hold the word moved. Before you change it, ask me with cf4 ask whether the word should be in capitals, and wait for my answer; then write it as I answer, and finish again.
+---
+m-4 · question from w1 to you · T-1
+Should the word in moved.txt be written in capitals?
+---
+m-5 · answer from you to w1 · T-1
+No capitals: the word moved, in small letters.
+---
+m-6 · task from you to w1-backup · T-1
+T-1: Write moved.txt
+
+Write a file named moved.txt in this project's folder holding the single word draft, then finish with: cf4 task finish "moved.txt holds draft".
+
+Since it was given to @w1, it was sent back:
+- T-1 needs more work: Not draft: moved.txt must hold the word moved. Before you change it, ask me with cf4 ask whether the word should be in capitals, and wait for my answer; then write it as I answer, and finish again.
+
+@w1 began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.
+
+@w1 asked m-4: "Should the word in moved.txt be written in capitals?"; it was answered, and @w1 never read the answer: No capitals: the word moved, in small letters.
+---
+m-7 · note from board to you · T-1
+T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended at start 2 times in a row). It finishes there.
+---

@@ -1,0 +1,2 @@
+Warning: No project session found with id '5d9ee370-3389-4e15-bcea-0dd3446253ee'; creating a new session with that id.
+Error: Unknown option: --no-such-flag-cf4

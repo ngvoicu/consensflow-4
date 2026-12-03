@@ -1,0 +1,9 @@
+PASS  1 team: one Lead (pi) and one standard worker from the New project form, no Chief; model picked from pi's list: "openai/gpt-5.6-luna at its own effort (116 listed)"; no arguments
+PASS  B1 w1 given the backup w1-backup (pi, openai/gpt-5.6-luna)
+PASS  B2 T-1 given to the standard worker slot by role and tier, w1's
+PASS  B3 w1 wrote moved.txt (draft) and reported T-1 done
+PASS  B4 T-1 sent back from its card; w1 asked you m-4, which waits
+PASS  B5 w1 given --no-such-flag-cf4, which pi does not know, and started; T-1 stays w1's, waiting for your answer
+PASS  B6 you answered m-4 (sent to w1); w1 could not read it, and T-1 moved to w1-backup with the note that sent it back and your answer, and was finished as you answered (moved.txt holds moved); you were told once: T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended at start 2 times in a row). It finishes there.
+NOTE  harness settings files: ~/.pi/agent/settings.json  2026-12-03 11:35:32;
+VERDICT: passed
