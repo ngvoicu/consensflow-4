@@ -39,6 +39,8 @@
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
 #                   PROJECT_DIR=~/cf4-claude-check and the harness claude
+#   SLASH=1         also type "/" alone in the Lead's terminal: the harness's own menu of slash
+#                   commands must open; Esc closes it (SLASH_ONLY=1: only the team and that)
 #   OWN_MODEL=<m>   also type the harness's own "/model <m>" into the Lead's terminal, take one turn
 #                   on it, and check that a reopen keeps it (the harness may save it in its own
 #                   settings: their times are noted)
@@ -427,6 +429,30 @@ pass "1 team: one Lead ($HARNESS) and one standard $ROLE from the New project fo
 # What lead1 runs on, as the board has it: a reopen leaves it so, with no "picked in its
 # terminal" (nobody typed a /model here).
 RUNS1=$(q "print((M('lead1')['modelName'] or M('lead1')['model'] or '') + ' ' + (M('lead1')['effort'] or ''))")
+
+# The harness's own slash commands, in the Lead's terminal: "/" alone opens its menu of them;
+# Esc closes it. No turn is taken, and nothing is chosen.
+if [ -n "${SLASH:-}" ]; then
+  wait_for 120 "lead1 to be at rest before /" "ready('lead1')"
+  cf screen lead1 > "$OUT/lead1-screen-before-slash.txt" 2>&1 || true
+  door "return window.__t.type('lead1', '/')" > /dev/null || fail "/ could not be typed in lead1's terminal"
+  sleep 3
+  cf screen lead1 > "$OUT/lead1-screen-slash.txt" 2>&1 || true
+  door "return window.__t.type('lead1', '\u001b')" > /dev/null || fail "Esc could not be typed"
+  sleep 1
+  # Where Esc closed the menu and left the "/", it is taken back.
+  cf screen lead1 2> /dev/null | grep -qE '^[^/]*[>›❯│|] */ *$' && door "return window.__t.type('lead1', '\u007f')" > /dev/null
+  sleep 1
+  cf screen lead1 > "$OUT/lead1-screen-after-slash.txt" 2>&1 || true
+  # Only what "/" brought: a word of the screen from before (the folder's path) is no command.
+  words_of() { grep -oE '(^|[[:space:]])/[a-z][a-z-]+' "$1" | tr -d ' \t' | sort -u; }
+  SEEN=$(words_of "$OUT/lead1-screen-slash.txt" | comm -23 - "$(words_of "$OUT/lead1-screen-before-slash.txt" > "$OUT/.before-words"; echo "$OUT/.before-words")" | head -8 | tr '\n' ' ')
+  rm -f "$OUT/.before-words"
+  [ "$(printf '%s' "$SEEN" | wc -w)" -ge 3 ] || fail "typing / showed no menu of $HARNESS's own commands (lead1-screen-slash.txt)"
+  holds "ready('lead1')" || fail "lead1 is not at rest after the menu was closed: a turn began (lead1-screen-after-slash.txt)"
+  pass "slash: / in lead1's terminal opened $HARNESS's own menu of commands ($SEEN); Esc closed it, no turn taken"
+  [ -z "${SLASH_ONLY:-}" ] || finish 0
+fi
 
 if [ "${SCENARIO:-}" = tasks ]; then
   . "$ROOT/scripts/app-run-tasks.sh"
