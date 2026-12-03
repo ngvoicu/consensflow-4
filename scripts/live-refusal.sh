@@ -1,21 +1,28 @@
 #!/bin/sh
-# A provider's refusal, live, on Muse Code (the candidate spec's CAND-16). No window: a host and
-# cf4 alone, on a scratch home and a scratch project folder; your board is not touched.
-#   R1  w1, a standard worker on Muse Code's own model, with a backup on the same; a task asks
-#       w1 to ask you which word to write first;
+# A provider's refusal, live (the candidate spec's CAND-16), on a harness whose account is out of
+# quota or credit now: REFUSED_HARNESS (muse: Muse Code at its usage limit), on its own model, or
+# REFUSED_MODEL. No window: a host and cf4 alone, on a scratch home and a scratch project folder;
+# your board is not touched.
+#   R1  w1, a standard worker on ASKS_ON (pi, its own model), with a backup on the same; a task
+#       asks w1 to ask you which word to write first;
 #   R2  w1 asks, and the question waits for you;
-#   R3  w1 stopped and changed to REFUSED_MODEL (muse-spark-1.3, which its provider refuses
-#       for billing: 402); you answer; w1 started again;
-#   R4  its turn is refused; its record says why; the task moves to the backup, with your
-#       question and answer; you are told once, why; w1 is not typed to again;
+#   R3  w1 stopped and changed to REFUSED_HARNESS; you answer; w1 started again;
+#   R4  its first turn there is refused before it reads your answer; its record says why (the
+#       board heard its session when it started the board's server); the task moves to the
+#       backup, with your question and answer; you are told once, why; w1's last screen shows
+#       the board's line once: it was not typed to again;
 #   R5  the backup writes answer.txt with your word and reports it.
+# The owner's own case (the answer read, then refused) is the contract tests'; here it is not
+# read, as a turn refused at its first model call reads nothing.
 # The harnesses' settings files: names and times only, before and after. What is kept goes to
 # OUT, with the run's folder written <run>, the home ~, and any email masked.
 # Run it from a copy: sh reads a script as it goes.
 set -u
 ROOT=${ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}
 BIN=${BIN:-$ROOT/target/debug}
-REFUSED_MODEL=${REFUSED_MODEL:-muse-spark-1.3}
+ASKS_ON=${ASKS_ON:-pi}
+REFUSED_HARNESS=${REFUSED_HARNESS:-muse}
+REFUSED_MODEL=${REFUSED_MODEL:-}
 WORD=${WORD:-lantern}
 OUT=${OUT:-$ROOT/proofs/CANDIDATE/runs/refusal-muse}
 RUN=$(mktemp -d /tmp/cf4-r.XXXXXX)
@@ -47,8 +54,14 @@ settings_times() {
   done
 }
 pass() { printf 'PASS  %s\n' "$*" | tee -a "$OUT/verdict.txt"; }
+# What each terminal shows now, and the board's view of each member's state, kept.
+screens() {
+  for who in w1 w1-backup; do cf screen "$who" T-1 > "$OUT/$who-screen$1.txt" 2>&1 || true; done
+  q "print('\n'.join('%s %s' % (m['name'], json.dumps(m.get('status'))) for m in b['members']))" > "$OUT/states$1.txt" 2>&1 || true
+}
 finish() {
   code=$1
+  screens -end
   cf --json messages --all > "$OUT/messages.json" 2> /dev/null || true
   cf board > "$OUT/board.txt" 2> /dev/null || true
   CF4_SOCKET="$SOCK" "$BIN/cf4" host stop > /dev/null 2>&1 || true
@@ -90,11 +103,11 @@ until [ -S "$SOCK" ]; do i=$((i + 1)); [ "$i" -le 30 ] || fail "the host did not
 
 # R1. The project, w1 and its backup, and the task.
 cf project add "$PROJECT" --name "Refusal check" > "$OUT/project-add.txt" 2>&1 || fail "project add: $(head -2 "$OUT/project-add.txt")"
-cf team add w1 --harness muse --role worker --tier standard > "$OUT/team-add.txt" 2>&1 || fail "team add: $(head -2 "$OUT/team-add.txt")"
-cf team backup w1 --harness muse --name w1-backup > "$OUT/backup-add.txt" 2>&1 || fail "backup: $(head -2 "$OUT/backup-add.txt")"
+cf team add w1 --harness "$ASKS_ON" --role worker --tier standard > "$OUT/team-add.txt" 2>&1 || fail "team add: $(head -2 "$OUT/team-add.txt")"
+cf team backup w1 --harness "$ASKS_ON" --name w1-backup > "$OUT/backup-add.txt" 2>&1 || fail "backup: $(head -2 "$OUT/backup-add.txt")"
 BRIEF="First ask the person which single word to write, with: cf4 ask \"Which word should answer.txt hold?\" and wait for the answer. Then write a file named answer.txt in this project's folder holding only that word, and finish with: cf4 task finish \"answer.txt holds <the word>\"."
 cf task new "Write answer.txt" --brief "$BRIEF" --tier standard --role worker > "$OUT/task-new.txt" 2>&1 || fail "task new: $(head -2 "$OUT/task-new.txt")"
-pass "R1 w1 on Muse Code's own model, with the backup w1-backup on the same; T-1 given to w1"
+pass "R1 w1 on $ASKS_ON's own model, with the backup w1-backup on the same; T-1 given to w1"
 
 # R2. w1 asks.
 i=0
@@ -104,6 +117,8 @@ while [ -z "$Q" ]; do
   [ -n "$Q" ] && break
   i=$((i + 1)); [ "$i" -le 240 ] || fail "w1 asked nothing in 240 s"
   holds "T('T-1')['state']=='done'" && fail "w1 finished without asking"
+  holds "T('T-1')['assignee']!='w1'" && fail "T-1 left w1 before it asked"
+  screens ""
   sleep 1
 done
 pass "R2 w1 asked you $Q"
@@ -111,15 +126,15 @@ pass "R2 w1 asked you $Q"
 # R3. Stopped, moved to the refused model, answered, started.
 cf team stop w1 > "$OUT/stop.txt" 2>&1 || fail "team stop: $(head -2 "$OUT/stop.txt")"
 sleep 3
-cf team change w1 --harness muse --model "$REFUSED_MODEL" > "$OUT/change.txt" 2>&1 || fail "team change: $(head -2 "$OUT/change.txt")"
+cf team change w1 --harness "$REFUSED_HARNESS" ${REFUSED_MODEL:+--model "$REFUSED_MODEL"} > "$OUT/change.txt" 2>&1 || fail "team change: $(head -2 "$OUT/change.txt")"
 cf answer "$Q" "$WORD" > "$OUT/answer.txt" 2>&1 || fail "answer: $(head -2 "$OUT/answer.txt")"
 cf team start w1 > "$OUT/start.txt" 2>&1 || fail "team start: $(head -2 "$OUT/start.txt")"
-pass "R3 w1 stopped, changed to $REFUSED_MODEL, your answer given, w1 started again"
+pass "R3 w1 stopped, changed to $REFUSED_HARNESS ${REFUSED_MODEL:-(its own model)}, your answer given, w1 started again"
 
 # R4. Refused, and moved.
 i=0
 until holds "T('T-1')['assignee']=='w1-backup'"; do
-  cf screen w1 T-1 > "$OUT/w1-screen.txt" 2> /dev/null || true
+  cf screen w1 T-1 > "$OUT/w1-screen.next" 2> /dev/null && mv "$OUT/w1-screen.next" "$OUT/w1-refused-screen.txt"
   i=$((i + 1)); [ "$i" -le 240 ] || fail "T-1 did not move to w1-backup in 240 s"
   holds "T('T-1')['state']=='done'" && fail "T-1 was finished by w1 itself: its turn was not refused"
   sleep 1
@@ -129,6 +144,9 @@ printf '%s\n' "$WHY" > "$OUT/why.txt"
 case "$WHY" in *"out of credit"* | *"quota ran out"*) ;; *) fail "the move does not say a refusal: $WHY" ;; esac
 TOLD=$(qm "print(len([m for m in ms if m['to']=='you' and 'w1-backup' in m['body'] and 'moved' in m['body']]))")
 [ "$TOLD" = 1 ] || fail "you were told $TOLD times"
+rm -f "$OUT/w1-screen.next"
+TYPED=$(grep -c 'Read your board inbox' "$OUT/w1-refused-screen.txt" 2> /dev/null || echo 0)
+[ "$TYPED" = 1 ] || fail "w1's last screen shows the board's line $TYPED times"
 GIVEN=$(qm "print(next((m['body'] for m in ms if m['to']=='w1-backup' and m['kind']=='task'), '').replace(chr(10), ' '))")
 printf '%s\n' "$GIVEN" > "$OUT/given.txt"
 case "$GIVEN" in *"asked $Q"*"$WORD"*) ;; *) fail "the backup was not given your question and answer: $GIVEN" ;; esac

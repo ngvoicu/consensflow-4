@@ -58,6 +58,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::Models { .. }
             | BoardCall::TaskShow { .. }
             | BoardCall::ForYou
+            | BoardCall::Started
             | BoardCall::Log
             | BoardCall::History { .. }
     )
@@ -1365,6 +1366,8 @@ impl BoardRuntime {
                 Ok(BoardReply::MemberHands { member: self.member_view(&member, true)? })
             }
             BoardCall::Show => Ok(BoardReply::Board { board: self.view(project, caller)? }),
+            // The session it names was heard above, with the call.
+            BoardCall::Started => Ok(BoardReply::Heard),
             BoardCall::Say { to, body } => message(board.say(caller, project, &to, &body)?),
             BoardCall::TaskNew { title, brief, assignee, tier, role } => match (assignee, tier) {
                 (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
@@ -2998,7 +3001,14 @@ impl BoardRuntime {
         // Its harness writes the refusal into its record as the turn ends.
         tokio::time::sleep(REFUSAL_LOOK).await;
         let me = Arc::clone(&self);
-        let refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        let mut refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        // A refusal stands as long as an error must: a harness that tries again by itself a
+        // moment later (Pi retries) has got over it, and its turn goes on. Read again then.
+        if refusal.is_some() {
+            tokio::time::sleep(ERROR_STANDS.saturating_sub(REFUSAL_LOOK)).await;
+            let me = Arc::clone(&self);
+            refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        }
         let awaited = self.turn_ended_as_known(key, &pane_id, refusal, last_reply, line.as_deref(), began);
         // Known, and done: what waits for it may be typed to it again (nothing is, once its
         // task moved).

@@ -718,6 +718,10 @@ pub enum BoardCall {
     /// Every message written to the person in the project, read or not, oldest first. Marks
     /// nothing read. The person's alone.
     ForYou,
+    /// A member's harness started the board's server, in the session the harness names: the
+    /// board hears the session before the agent calls it at all (Muse Code starts its servers
+    /// as it starts). Nothing else is done. Only looks.
+    Started,
     /// Every message in the project, to anyone and from anyone, read or not, oldest first.
     /// Marks nothing read. The person's alone.
     Log,
@@ -841,6 +845,8 @@ pub enum BoardReply {
     ForYou {
         messages: Vec<MessageView>,
     },
+    /// What [`BoardCall::Started`] says: the board heard the session. Nothing else is done.
+    Heard,
     /// What [`BoardCall::Log`] lists.
     Log {
         messages: Vec<MessageView>,

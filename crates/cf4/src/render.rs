@@ -327,6 +327,7 @@ fn runs_on(member: &cf_proto::MemberView) -> String {
 
 pub fn reply(reply: &BoardReply) -> String {
     match reply {
+        BoardReply::Heard => String::new(),
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
         BoardReply::ForYou { messages } => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
         BoardReply::Log { messages } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),

@@ -90,6 +90,8 @@ if [ -n "$STANDIN_SILENT" ]; then
   sleep 600
   exit 0
 fi
+# Muse Code starts the board's server as it starts, before any turn, in its session.
+if [ -n "$STANDIN_SERVES_THE_BOARD" ]; then cf4 mcp < /dev/null > /dev/null 2>&1; fi
 report idle
 if [ "$(sed -n 1p "$steps")" = '#deaf' ]; then
   # A terminal that is idle and takes nothing typed to it: no turn begins.
@@ -150,6 +152,9 @@ enum Start {
     /// Ends at once when it is started to take a conversation up, as Claude Code does for
     /// a name it has no conversation for; started on a new one, it starts.
     CannotTakeUp,
+    /// Names its own session, as Muse Code does, in a variable it starts the board's server
+    /// with as it starts, before any turn; the board's line is typed to it.
+    ServesTheBoard,
 }
 
 struct Scripted {
@@ -187,6 +192,7 @@ impl Scripted {
                 "Blips" => Start::Blips,
                 "LosesEnter" => Start::LosesEnter,
                 "CannotTakeUp" => Start::CannotTakeUp,
+                "ServesTheBoard" => Start::ServesTheBoard,
                 other => panic!("no such start: {other}"),
             },
             briefed: briefed == "true",
@@ -360,6 +366,15 @@ impl Harness for Scripted {
                     env.push(("STANDIN_DIES".to_owned(), "1".to_owned()));
                 }
             }
+            Start::ServesTheBoard => {
+                if let Some(cf_harness::Conversation::New { name } | cf_harness::Conversation::TakeUp { name }) =
+                    member.conversation
+                {
+                    env.push(("STANDIN_SESSION".to_owned(), format!("sess-{name}")));
+                    env.push(("CF4_SESSION_FROM".to_owned(), "STANDIN_SESSION".to_owned()));
+                    env.push(("STANDIN_SERVES_THE_BOARD".to_owned(), "1".to_owned()));
+                }
+            }
         }
         let door = match self.door {
             Door::TypedLine => DeliveryDoor::TypedLine { enter_after_ms: 50 },
@@ -404,17 +419,19 @@ impl Harness for Scripted {
         // and Pi do with a name they are given.
         // With a door that is a command of its own it names its own session, as Codex does,
         // and the board hears the name from the agent's first call.
-        let kept_as = match self.door {
-            Door::Command => cf_harness::Named::FromTheAgent,
-            Door::TypedLine | Door::File => cf_harness::Named::AsAsked,
+        let kept_as = match (self.door, self.start) {
+            (Door::Command, _) | (_, Start::ServesTheBoard) => cf_harness::Named::FromTheAgent,
+            (Door::TypedLine | Door::File, _) => cf_harness::Named::AsAsked,
         };
         // Its record of the conversation, by the conversation's name, in the scene's home.
         if let (Some(cf_harness::Conversation::New { name } | cf_harness::Conversation::TakeUp { name }), Some(root)) =
             (member.conversation, member.launch_dir.ancestors().nth(3))
         {
+            // One that names its own session keeps its record by that name.
+            let record = if self.start == Start::ServesTheBoard { format!("sess-{name}") } else { name.to_owned() };
             env.push((
                 "STANDIN_RECORD".to_owned(),
-                root.join("home/records").join(format!("{name}.txt")).to_string_lossy().into_owned(),
+                root.join("home/records").join(format!("{record}.txt")).to_string_lossy().into_owned(),
             ));
         }
         let named = match member.conversation {
@@ -8754,6 +8771,60 @@ fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to
     let told = scene.cf4(&["inbox"]);
     assert!(told.contains("w1 could not run it (its quota ran out, and its harness gives no time it resets: You have hit your usage limit)"), "{told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "not typed to again");
+}
+
+/// A refusal its harness gets over by itself (it reports the turn's end, then tries again a
+/// moment later, as Pi retries): it stands no more, and nothing moves. A refusal stands as long
+/// as an error must.
+#[test]
+fn a_refusal_its_harness_gets_over_by_itself_moves_nothing() {
+    let scene = Scene::new(Door::TypedLine);
+    let report = |state: &str| format!("printf '\\033]7501;state={state}:app=standin\\007' > /dev/tty");
+    let refused = "printf 'refused\\t%s\\t429 Rate limit reached\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &[&format!(
+            "cf4 inbox > /dev/null; {refused}; {}; sleep 1; {}; cf4 task finish 'did it' > /dev/null",
+            report("done"),
+            report("working")
+        )],
+    );
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null && cf4 task finish 'by the backup' > /dev/null\n").unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
+    scene.wait_task("T-1", TaskState::Done);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let task = scene.board().tasks.into_iter().find(|t| t.id == "T-1").unwrap();
+    assert_eq!((task.assignee.as_deref(), task.state), (Some("w1"), TaskState::Done));
+    let yours = scene.cf4(&["messages"]);
+    assert!(!yours.contains("moved") && !yours.contains("refused"), "{yours}");
+}
+
+/// A harness that names its own session, as Muse Code does, and whose provider refuses its
+/// first turn before the agent calls the board at all: the board heard the session when the
+/// harness started the board's server, so the refusal is read, and said.
+#[test]
+fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_boards_server() {
+    let harness = Scripted { door: Door::TypedLine, start: Start::ServesTheBoard, briefed: true, says: Says::Nothing };
+    let scene = Scene::on(|root| Host::apart(root, &harness));
+    let refused = "printf 'refused\\t%s\\tUsage limit reached\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
+    let error = "printf '\\033]7501;state=error:app=standin\\007' > /dev/tty";
+    scene.member_tiered("w1", "worker", "standard", &[&format!("{refused}; {error}; sleep 600")]);
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null && cf4 task finish 'by the backup' > /dev/null\n").unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
+    scene.wait_task("T-1", TaskState::Done);
+    let told = scene.cf4(&["inbox"]);
+    assert!(
+        told.contains(
+            "w1 could not run it (its quota ran out, and its harness gives no time it resets: Usage limit reached)"
+        ),
+        "{told}"
+    );
 }
 
 /// A worker whose harness reports an error that stands, after its provider refused its turn

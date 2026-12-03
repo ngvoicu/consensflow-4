@@ -319,6 +319,12 @@ pub fn run(
                 cf_engine::text::role_brief(role, env.text("CF4_OWN_HANDS") == Some("1"), &held)
             });
             let served = mcp::Served { role, session_key: env.text("CF4_SESSION_META"), brief: brief.as_deref() };
+            // A harness that names its session in a variable started this server in it, maybe
+            // before any turn: the board hears it now, so that a first turn its provider
+            // refuses before the agent calls the board is still read.
+            if line.session.is_some() && line.member.is_some() {
+                let _ = runtime.block_on(line.call_from(BoardCall::Started, None));
+            }
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;
                 let text = render::reply(&reply);
