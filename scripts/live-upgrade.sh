@@ -9,7 +9,8 @@
 #   U2  its host stopped, as the packaging script's install steps say, the team's terminals with it;
 #   U3  this repository's HEAD packaged (scripts/package-candidate.sh) and put over the copy with
 #       ditto, as those steps say; codesign --verify;
-#   U4  the new host opened on the old board: the store brought up, the old one kept beside it;
+#   U4  the new host opened on the old board: the store brought up, the old one kept beside it
+#       (where the new build's layout is another; none where it is the same);
 #       the messages and the project list the same byte for byte, every field the old board had
 #       the same; the project paused; each history tells the turn from before the upgrade;
 #   U5  resumed: each back in its own conversation, asked for its word without being told it,
@@ -149,6 +150,9 @@ cf messages --all > "$OUT/before/messages.txt" 2>&1
 cf --json messages --all > "$OUT/before/messages.json" 2>&1
 "$BIN/cf4" project list > "$OUT/before/project-list.txt" 2>&1
 host_down
+# The store's layout number (SQLite's user_version) of the old board: a new build with another
+# brings it up and keeps a copy beside it; one with the same has nothing to bring up.
+LAYOUT_OLD=$(sqlite3 "$CONSENSFLOW4_HOME/board.sqlite3" 'PRAGMA user_version' 2> /dev/null)
 pass "U2 the old host stopped with its team running: $(grep -c '^m-' "$OUT/before/messages.txt") messages"
 
 # U3. This HEAD packaged and put over the copy.
@@ -163,7 +167,15 @@ pass "U3 this Candidate ($NEW_BUILD) packaged and put over the copy with ditto; 
 # U4. Opened on the old board.
 host_up new
 KEPT_BESIDE=$(cd "$CONSENSFLOW4_HOME" && ls -d board.sqlite3.layout-* 2> /dev/null | tr '\n' ' ')
-[ -n "$KEPT_BESIDE" ] || fail "no copy of the old store was kept beside the new one"
+LAYOUT_NEW=$(sqlite3 "$CONSENSFLOW4_HOME/board.sqlite3" 'PRAGMA user_version' 2> /dev/null)
+[ -n "$LAYOUT_OLD" ] && [ -n "$LAYOUT_NEW" ] || fail "the store's layout could not be read (old: $LAYOUT_OLD, new: $LAYOUT_NEW)"
+if [ "$LAYOUT_OLD" != "$LAYOUT_NEW" ]; then
+  [ -n "$KEPT_BESIDE" ] || fail "the store brought from layout $LAYOUT_OLD to $LAYOUT_NEW, and no copy of the old one was kept beside it"
+  KEPT_BESIDE="layout $LAYOUT_OLD to $LAYOUT_NEW, $KEPT_BESIDE kept beside it"
+else
+  [ -z "$KEPT_BESIDE" ] || fail "the same layout $LAYOUT_NEW, and yet a copy was kept: $KEPT_BESIDE"
+  KEPT_BESIDE="the same layout $LAYOUT_NEW: nothing to bring up, no copy"
+fi
 cf --json board > "$OUT/after/board.json" 2>&1
 cf messages --all > "$OUT/after/messages.txt" 2>&1
 cf --json messages --all > "$OUT/after/messages.json" 2>&1
@@ -200,7 +212,7 @@ for name in chief lead1; do
   cf history --of "$name" > "$OUT/after/history-$name-before-resume.txt" 2>&1 || fail "history of $name: $(head -2 "$OUT/after/history-$name-before-resume.txt")"
   grep -q "^$(said_by "$name"): .*KEPT" "$OUT/after/history-$name-before-resume.txt" || fail "$name's history does not tell its KEPT from before the upgrade"
 done
-pass "U4 opened on the old board ($KEPT_BESIDE kept beside it): the messages and the project list the same byte for byte; every field the old board had the same, but what a running host says of its terminals; paused; each history tells its turn from before the upgrade"
+pass "U4 opened on the old board ($KEPT_BESIDE): the messages and the project list the same byte for byte; every field the old board had the same, but what a running host says of its terminals; paused; each history tells its turn from before the upgrade"
 
 # U5. Resumed: each in its own conversation.
 cf project resume > /dev/null 2>&1 || fail "the project could not be resumed"
