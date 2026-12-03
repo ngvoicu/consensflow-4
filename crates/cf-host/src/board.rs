@@ -2806,6 +2806,10 @@ impl BoardRuntime {
         let _ = std::fs::remove_dir_all(&launch_dir);
         std::fs::create_dir_all(&launch_dir).map_err(|e| format!("its launch folder could not be made: {e}"))?;
         for file in &spec.files {
+            // A file may be in a folder of the launch folder's (agy's role rule is).
+            if let Some(folder) = file.path.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| format!("{} could not be made: {e}", folder.display()))?;
+            }
             std::fs::write(&file.path, &file.contents)
                 .map_err(|e| format!("{} could not be written: {e}", file.path.display()))?;
         }

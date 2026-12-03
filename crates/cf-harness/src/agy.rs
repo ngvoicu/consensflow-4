@@ -2,8 +2,10 @@
 //!
 //! `agy` reports its status when the terminal answers its question, which the host does, and
 //! hands its own environment to the commands the agent runs. It has no door of its own, so
-//! the board's one line is typed. The agent reads the member's role text with its first inbox,
-//! and reaches the board by the `cf4` command. It names its own conversation and hands the
+//! the board's one line is typed. The member's role text is an always-on rule of a folder of
+//! the launch's own, which agy is handed as one more workspace folder (`--add-dir`), so it is
+//! in agy's own instructions for this terminal alone; the agent reaches the board by the `cf4`
+//! command. It names its own conversation and hands the
 //! agent's commands its id, so the board hears the name with the agent's first call, as it
 //! does Codex's, and takes the conversation up with `--conversation`.
 
@@ -24,14 +26,22 @@ const FLAGS: &[Flag] = &[
               its own: by the id agy gave it, which the board heard from the agent's first call",
     },
     Flag {
+        flag: "--add-dir <the project's folder> --add-dir <launch folder>/role",
+        why: "the member's role text, as an always-on rule (`.agents/rules/consensflow-role.md`) \
+              of a folder of the launch's own that agy reads as one more workspace folder: in \
+              agy's own instructions for this terminal, and nothing written in the project or in \
+              agy's own folder. The project's folder is handed first, so that it stays the \
+              terminal's own (ConsensFlow 3, T-2495)",
+    },
+    Flag {
         flag: "--dangerously-skip-permissions",
         why: "agy's own mode that approves every tool request, as ConsensFlow 3 starts every team \
               member, so that none waits on a question nobody watches. Always: a --mode among the \
               team member's own arguments is dropped",
     },
     Flag {
-        flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\"]}",
-        why: "trusts the project's folder for this launch, named as agy resolves it: agy asks \
+        flag: "--settings {\"trustedWorkspaces\":[\"<the project's folder>\",\"<launch folder>/role\"]}",
+        why: "trusts the project's folder and the role's for this launch, named as agy resolves them: agy asks \
               about a folder not in its trustedWorkspaces whatever its permission flag says. \
               Settings given here add to the person's own for the launch, and nothing is saved. \
               agy takes one --settings: the team member's own is dropped",
@@ -154,10 +164,21 @@ impl Harness for Agy {
                 crate::Named::FromTheAgent
             }
         };
+        // The role's rule, in a folder of the launch's own handed as a workspace folder, after
+        // the project's.
+        let role = member.launch_dir.join("role");
+        let rule = role.join(".agents").join("rules").join("consensflow-role.md");
+        args.extend([
+            "--add-dir".to_owned(),
+            member.cwd.to_string_lossy().into_owned(),
+            "--add-dir".to_owned(),
+            role.to_string_lossy().into_owned(),
+        ]);
         // Without asking first, in the project's folder trusted for this launch, always: a
         // member's own mode or settings are dropped before the launch (`pick_flags`).
         args.push("--dangerously-skip-permissions".to_owned());
-        let trusted = serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy()] });
+        let trusted =
+            serde_json::json!({ "trustedWorkspaces": [member.cwd.to_string_lossy(), role.to_string_lossy()] });
         args.extend(["--settings".to_owned(), trusted.to_string()]);
         args.extend(member.args.iter().cloned());
 
@@ -166,17 +187,24 @@ impl Harness for Agy {
             program: "agy".to_owned(),
             args,
             env,
-            files: Vec::new(),
+            files: vec![crate::LaunchFile { path: rule, contents: rule_text(member.role_brief) }],
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             // Starting, `agy` asks to sign in for a moment before it reports idle.
             status: StatusSource { settle_ms: 500 },
-            briefed: false,
+            briefed: true,
             // `agy` sends the first line of the agent's last reply with its own report that
             // the turn ended (seen: a reply of five lines, and its first in the report).
             // (Its hook for the end of a turn is handed a transcript's path and no reply.)
             last_reply: Some(LastReply::WithReport),
         }
     }
+}
+
+/// The role's rule: always on, as agy reads a rule's front matter.
+fn rule_text(role_brief: &str) -> String {
+    format!(
+        "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\n{role_brief}\n"
+    )
 }
 
 #[cfg(test)]
@@ -285,7 +313,12 @@ mod tests {
         // No hook, no file, no flag: the reply is in the report that the turn ended.
         let spec = launch(None, &[]);
         assert_eq!(spec.last_reply, Some(LastReply::WithReport));
-        assert!(spec.files.is_empty());
+        // Its one file is the role's rule.
+        assert!(
+            spec.files.iter().all(|file| file.path.ends_with(".agents/rules/consensflow-role.md")),
+            "{:?}",
+            spec.files
+        );
         assert!(!spec.args.iter().any(|arg| arg.contains("hook")), "{:?}", spec.args);
     }
 
@@ -312,11 +345,21 @@ mod tests {
         // resolves it.
         // And no question before acting: `--dangerously-skip-permissions`, as ConsensFlow 3
         // starts every agy window.
+        // The folder of the launch's own that holds the role's rule is a workspace of the launch
+        // too, trusted with the project's, which is handed first.
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "agy");
         assert_eq!(
             plain.args,
-            ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#]
+            [
+                "--add-dir",
+                "/copies/demo/T-1",
+                "--add-dir",
+                "/launch/w1/role",
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"trustedWorkspaces":["/copies/demo/T-1","/launch/w1/role"]}"#
+            ]
         );
         // A member's own mode or settings are dropped before the launch: it never asks.
         let own: Vec<String> = ["--mode", "plan", "--settings", "{}", "--dangerously-skip-permissions", "--verbose"]
@@ -329,16 +372,28 @@ mod tests {
             [
                 "--model",
                 "gemini-4-hydrogen-low",
+                "--add-dir",
+                "/copies/demo/T-1",
+                "--add-dir",
+                "/launch/w1/role",
                 "--dangerously-skip-permissions",
                 "--settings",
-                r#"{"trustedWorkspaces":["/copies/demo/T-1"]}"#,
+                r#"{"trustedWorkspaces":["/copies/demo/T-1","/launch/w1/role"]}"#,
                 "--verbose"
             ]
         );
         // A folder on Windows, as JSON reads it.
         assert_eq!(
             launch_in(r"C:\Users\Me\demo", &[]).args,
-            ["--dangerously-skip-permissions", "--settings", r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo"]}"#]
+            [
+                "--add-dir",
+                r"C:\Users\Me\demo",
+                "--add-dir",
+                "/launch/w1/role",
+                "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo","/launch/w1/role"]}"#
+            ]
         );
     }
 
@@ -376,9 +431,13 @@ mod tests {
             [
                 "--conversation",
                 "c-1",
+                "--add-dir",
+                "/demo",
+                "--add-dir",
+                "/launch/w1/role",
                 "--dangerously-skip-permissions",
                 "--settings",
-                r#"{"trustedWorkspaces":["/demo"]}"#,
+                r#"{"trustedWorkspaces":["/demo","/launch/w1/role"]}"#,
                 "--verbose"
             ]
         );
@@ -439,11 +498,22 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
     }
 
     #[test]
-    fn the_line_is_typed_and_the_role_text_is_read_with_the_first_inbox() {
+    fn the_line_is_typed_and_the_role_text_is_an_always_on_rule_of_a_folder_of_the_launchs_own() {
+        // agy reads the always-on rules of each workspace folder's `.agents/rules`: the role's
+        // rule, in a folder of the launch's own added as one, reaches this terminal alone, and
+        // nothing is written in the project or in agy's own folder (agy 1.5, asked for a word
+        // that only such a rule held: it answered it; without the folder, none).
         let spec = launch(None, &[]);
         assert_eq!(spec.door, DeliveryDoor::TypedLine { enter_after_ms: 300 });
-        assert!(!spec.briefed);
-        assert!(spec.files.is_empty());
+        assert!(spec.briefed);
+        assert_eq!(
+            spec.files,
+            [crate::LaunchFile {
+                path: Path::new("/launch/w1/role/.agents/rules/consensflow-role.md").to_path_buf(),
+                contents: "---\ntrigger: always_on\ndescription: \"This team member's role on the ConsensFlow board\"\n---\n\nYou are a worker.\n"
+                    .to_owned(),
+            }]
+        );
         assert_eq!(spec.env, [("CF4_MEMBER".to_owned(), "pass".to_owned())]);
     }
 }

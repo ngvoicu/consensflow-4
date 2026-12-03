@@ -396,7 +396,9 @@ impl Harness for Scripted {
                 _ => Vec::new(),
             };
         let own_args: &[String] = if by_name.is_empty() { member.args } else { &by_name };
-        let program = member.launch_dir.join("standin.sh");
+        // In a folder of the launch folder's, as agy's role rule is (`role/.agents/rules`): the
+        // host makes the folders a launch's files are in.
+        let program = member.launch_dir.join("bin").join("standin.sh");
         let door_file = member.launch_dir.join("door.txt");
         let mut env = member.agent_env.to_vec();
         // What it was launched with, for a test to read back: its model and its effort.

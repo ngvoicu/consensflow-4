@@ -1,0 +1,8 @@
+project (<run>/project)
+Team
+  lead1  lead  agy (gemini-4-hydrogen-high)  idle (turn ended): Verified [hello.txt](file://<run>/project/hello.txt) now holds `hi`, accepted task `T-3`, and finished feature `T-1`.
+  w1  standard worker  agy (gemini-4-hydrogen-high)  not running
+Tasks
+  T-1  checked by you  lead1  Add hello.txt
+  T-2  finished  w1  Create hello.txt
+  T-3  finished  w1  Fix hello.txt content
