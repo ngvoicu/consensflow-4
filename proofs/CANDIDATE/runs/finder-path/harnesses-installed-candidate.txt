@@ -1,0 +1,6 @@
+agy  not found
+claude  not found
+codex  not found
+devin  not found
+muse  not found
+pi  not found
