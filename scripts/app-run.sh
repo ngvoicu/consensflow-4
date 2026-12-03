@@ -143,6 +143,10 @@ host_alive() { kill -0 "$1" 2> /dev/null; }
 # A file of the project: written with printf's escapes, and read.
 put_file() { printf "$2" > "$PROJECT/$1"; }
 get_file() { cat "$PROJECT/$1"; }
+# The machine's Python, run in the project's folder: with its arguments, or on a script of this run's.
+PY=python3
+py_in_project() { (cd "$PROJECT" && "$PY" "$@"); }
+py_file_in_project() { (cd "$PROJECT" && "$PY" -I "$1"); }
 APP=
 HOST_ENDED=
 

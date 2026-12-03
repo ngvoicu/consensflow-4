@@ -82,7 +82,12 @@ make_project() {
   win "'CF4_HOST_BIN for the account: ' + [string][Environment]::GetEnvironmentVariable('CF4_HOST_BIN', 'User') + '; for the machine: ' + [string][Environment]::GetEnvironmentVariable('CF4_HOST_BIN', 'Machine')" >> "$OUT/where.txt"
 }
 remove_project() {
-  # The run's folder is kept there; the settings' times are taken once.
+  # The run's folder is kept there; what the team made in the project is brought here too (not a
+  # dot folder, nor Python's caches); the settings' times are taken once.
+  if [ ! -d "$OUT/project-at-end" ]; then
+    scp -r -q "$WIN:$(printf '%s' "$PROJECT" | tr '\\' '/')" "$OUT/project-at-end" 2> /dev/null || true
+    find "$OUT/project-at-end" -mindepth 1 \( -name '.*' -o -name __pycache__ \) -prune -exec rm -rf {} + 2> /dev/null || true
+  fi
   [ -f "$OUT/settings-after.txt" ] || settings_times > "$OUT/settings-after.txt" 2> /dev/null || true
 }
 
@@ -137,6 +142,14 @@ host_alive() { [ -n "$(win "if (Get-Process -Id $1 -ErrorAction SilentlyContinue
 put_file() {
   b64=$(printf "$2" | base64)
   win "[IO.File]::WriteAllBytes('$PROJECT\\$1', [Convert]::FromBase64String('$b64'))"
+}
+# Python there is python: python3 is the Store's stand-in, which only says to install it.
+PY=python
+py_in_project() { win "Set-Location -LiteralPath '$PROJECT'; & $PY $*; exit \$LASTEXITCODE"; }
+py_file_in_project() {
+  b64=$(base64 < "$1" | tr -d '\n')
+  win "[IO.File]::WriteAllBytes('$WRUN\\$(basename "$1")', [Convert]::FromBase64String('$b64'))" || return 1
+  win "Set-Location -LiteralPath '$PROJECT'; & $PY -I '$WRUN\\$(basename "$1")'; exit \$LASTEXITCODE"
 }
 get_file() {
   win "[Convert]::ToBase64String([IO.File]::ReadAllBytes('$PROJECT\\$1'))" | tr -d '\n' | base64 -d
