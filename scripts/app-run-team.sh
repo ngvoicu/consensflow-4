@@ -218,12 +218,18 @@ quit_window
 host_down
 window_up
 cf messages --all > "$OUT/messages-after-restart.txt"
-cmp -s "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" || fail "the messages changed across the restart"
+# The team works on until the host stops: what it wrote after the last look before the restart
+# comes after it, and nothing can be written after the restart before Resume (the project is
+# paused). So every message from before is there unchanged, in order, at the front.
+python3 -c 'import sys; a, b = (open(p, "rb").read() for p in sys.argv[1:]); sys.exit(0 if b.startswith(a) else 1)' \
+  "$OUT/messages-before-restart.txt" "$OUT/messages-after-restart.txt" \
+  || fail "a message from before the restart is gone or changed (messages-before-restart.txt, messages-after-restart.txt)"
+WHILE_STOPPING=$(( $(grep -c "^m-[0-9]* · " "$OUT/messages-after-restart.txt") - $(grep -c "^m-[0-9]* · " "$OUT/messages-before-restart.txt") ))
 [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ] || fail "the project is not paused after the restart"
 holds "not any(m['running'] or any(t['running'] for t in (m['terminals'] or [])) for m in b['members'])" || fail "a terminal runs before Resume (a member's, or one of its tasks')"
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
 wait_for 180 "the Chief and both leads back" "all(M(n)['running'] for n in ('chief', 'lead1', 'lead2'))"
-pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running, the messages the same byte for byte; resumed"
+pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running; each message from before the restart the same byte for byte, and $WHILE_STOPPING written as the host was stopping; resumed"
 
 # W5. Both features finished and checked by the Chief.
 team_wait "$TEAM_LIMIT" "both features finished and checked by the Chief" \
