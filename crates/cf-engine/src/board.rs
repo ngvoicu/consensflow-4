@@ -1578,24 +1578,49 @@ impl Board {
                 message_label(message_id)
             )));
         }
-        // A worker that no longer holds the task it asked about (it was accepted since) has no
-        // terminal of that task's to read the answer in. Said to whoever answers, at once; the
-        // answer is not kept where it would be read at the head of other work.
+        // A worker that no longer holds the task it asked about has no terminal of that task's to
+        // read the answer in. Where the task moved to the worker's backup, the answer goes there,
+        // as the answer to the worker's question. Otherwise (it was accepted since) it is said to
+        // whoever answers, at once; the answer is not kept where it would be read at the head of
+        // other work.
+        let mut to = question.from;
+        let mut said = body.to_owned();
         if let Party::Member(asker) = question.from {
             let worker = self.ledger.member(asker)?.filter(|member| member.role.takes_tasks());
             if let Some(worker) = worker {
-                let has_terminal = match question.task_id {
-                    Some(id) => self
-                        .ledger
-                        .task(id)?
-                        .is_some_and(|task| task.assignee == Some(worker.id) && in_hand(task.state)),
-                    None => self.ledger.open_task_of(worker.id)?.is_some(),
+                let task = match question.task_id {
+                    Some(id) => self.ledger.task(id)?,
+                    None => None,
                 };
-                if !has_terminal {
-                    let about = question.task_id.map_or_else(
-                        || "a task that is finished".to_owned(),
-                        |task| format!("{}, which is finished", task_label(task)),
+                let holds = |task: &Task, member_id: i64| task.assignee == Some(member_id) && in_hand(task.state);
+                let has_terminal = match (&task, question.task_id) {
+                    (Some(task), _) => holds(task, worker.id),
+                    (None, Some(_)) => false,
+                    (None, None) => self.ledger.open_task_of(worker.id)?.is_some(),
+                };
+                let moved_to = match &task {
+                    Some(task) if !has_terminal => {
+                        self.ledger.backup_of(worker.id)?.filter(|backup| holds(task, backup.id))
+                    }
+                    _ => None,
+                };
+                if let (Some(backup), Some(task)) = (&moved_to, &task) {
+                    to = Party::Member(backup.id);
+                    said = text::moved_question_answer(
+                        &message_label(question.id),
+                        &worker.name,
+                        &task_label(task.id),
+                        question.body.trim(),
+                        body,
                     );
+                } else if !has_terminal {
+                    let about = match &task {
+                        Some(task) if in_hand(task.state) => {
+                            format!("{}, which it no longer holds", task_label(task.id))
+                        }
+                        Some(task) => format!("{}, which is finished", task_label(task.id)),
+                        None => "a task that is finished".to_owned(),
+                    };
                     return refused(format!(
                         "{name} asked this about {about}, and that task's terminal is gone: it \
                          would read an answer at the head of other work, or nowhere. Nothing was \
@@ -1614,11 +1639,11 @@ impl Board {
         self.send(
             &NewMessage {
                 project_id: project.id,
-                to: question.from,
+                to,
                 from: caller.party(),
                 task_id: question.task_id,
                 kind: MessageKind::Answer,
-                body,
+                body: &said,
                 reply_to: Some(question.id),
             },
             now,
@@ -2432,6 +2457,17 @@ impl Board {
                     "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
                     member.name
                 ));
+            }
+            // A question the member asked of it that waits: answered, the answer comes here.
+            for asked in self.ledger.unanswered_questions_from(member.id)? {
+                if asked.task_id == Some(task.id) {
+                    body.push_str(&format!(
+                        "\n\n@{} asked {}, which waits for its answer: \"{}\". Its answer comes to you.",
+                        member.name,
+                        message_label(asked.id),
+                        asked.body.trim()
+                    ));
+                }
             }
             self.send(
                 &NewMessage {
@@ -4034,6 +4070,66 @@ mod tests {
         let latest = body.find(&format!("{label} needs more work: No full stop either: just hi.")).expect(body);
         assert!(body.starts_with(&format!("{label}: Write hello.txt\n\nOne word.")) && first < latest, "{body}");
         assert!(body.contains("@w1 began this task and could not go on"), "{body}");
+    }
+
+    /// The owner, 2026-12-03: "make an outstanding question answerable after takeover". w1 asked
+    /// about its task, which then moved to its backup: the backup is told the question waits,
+    /// by its number; answered, the answer goes to the backup, which holds the task now, as the
+    /// answer to w1's question; whoever answers sees it went there.
+    #[test]
+    fn a_question_waiting_when_its_task_moves_is_answered_to_the_backup() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let task = board
+            .task_new_routed(&lead, &project, "Write hello.txt", "One word.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        let asked = board.ask(&w1_in_task, None, "Which word?").unwrap();
+        assert_eq!(board.reread(task.id).unwrap().state, TaskState::Waiting);
+        board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap().unwrap();
+        let label = task_label(task.id);
+        let question = message_label(asked.id);
+        let given = board.ledger().unread_for_member(backup.id).unwrap();
+        assert!(
+            given[0].body.contains(&format!(
+                "@w1 asked {question}, which waits for its answer: \"Which word?\". Its answer comes to you."
+            )),
+            "{}",
+            given[0].body
+        );
+        let answer = board.answer(&lead, &project, asked.id, "hi").unwrap();
+        assert_eq!(
+            (answer.to, answer.task_id, answer.reply_to),
+            (Party::Member(backup.id), Some(task.id), Some(asked.id))
+        );
+        assert_eq!(
+            answer.body,
+            format!(
+                "The answer to {question}, which @w1 asked of {label} before it was moved to you (\"Which word?\"): hi"
+            )
+        );
+        assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
+    }
+
+    /// A worker that asked about a task it no longer holds, and that no backup holds either: the
+    /// answer is refused, and the refusal says why as it is (finished, or held by another).
+    #[test]
+    fn an_answer_to_a_task_no_longer_held_is_refused_saying_why() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let task = board
+            .task_new_routed(&lead, &project, "Write hello.txt", "One word.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        let asked = board.ask(&w1_in_task, None, "Which word?").unwrap();
+        board.task_finish(&w1_in_task, None, "wrote hi").unwrap();
+        board.accepted(board.may_accept(&lead, &project, task.id).unwrap().id).unwrap();
+        let Err(BoardError::Refused(why)) = board.answer(&lead, &project, asked.id, "hi") else {
+            panic!("an answer to a finished task's question was sent");
+        };
+        assert!(why.contains(&format!("{}, which is finished", task_label(task.id))), "{why}");
     }
 
     #[test]

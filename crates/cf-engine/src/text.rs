@@ -212,6 +212,14 @@ pub fn and_list(items: &[String]) -> String {
     }
 }
 
+/// The answer to a question a member asked of a task that was then moved to its backup, as the
+/// backup reads it.
+pub fn moved_question_answer(question: &str, asker: &str, task: &str, asked: &str, answer: &str) -> String {
+    format!(
+        "The answer to {question}, which @{asker} asked of {task} before it was moved to you (\"{asked}\"): {answer}"
+    )
+}
+
 pub fn rework_body(task: &str, note: &str) -> String {
     format!("{task} needs more work: {note}")
 }
