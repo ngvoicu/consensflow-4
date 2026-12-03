@@ -116,7 +116,7 @@ Also jsdom tests of the dialog and of Project settings.
 **Run 1 is not counted.** I edited the script while it ran, against the rule. It was stopped and run again from a copy.
 
 **Not yet.**
-- A live Switch involving Claude Code, Muse Code, Devin or agy.
+- A live Switch on Devin. Claude Code, Muse Code ([slots](slots.md)) and agy (attempt 5, below) are shown.
 - Your own `/model`, kept at a reopen (TEAM-13).
 
 ## Switch recovery, approvals, and your own /model (the owner's next step, 2026-12-02)

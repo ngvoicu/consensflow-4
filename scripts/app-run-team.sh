@@ -227,9 +227,14 @@ python3 -c 'import sys; a, b = (open(p, "rb").read() for p in sys.argv[1:]); sys
 WHILE_STOPPING=$(( $(grep -c "^m-[0-9]* · " "$OUT/messages-after-restart.txt") - $(grep -c "^m-[0-9]* · " "$OUT/messages-before-restart.txt") ))
 [ "$(door "return document.querySelectorAll('.paused').length")" != 0 ] || fail "the project is not paused after the restart"
 holds "not any(m['running'] or any(t['running'] for t in (m['terminals'] or [])) for m in b['members'])" || fail "a terminal runs before Resume (a member's, or one of its tasks')"
+# Nothing is written while the project is paused: read again 10 s later, the same byte for byte.
+sleep 10
+cf messages --all > "$OUT/messages-while-paused.txt"
+cmp -s "$OUT/messages-after-restart.txt" "$OUT/messages-while-paused.txt" \
+  || fail "a message was written while the project was paused (messages-after-restart.txt, messages-while-paused.txt)"
 door "window.__t.btn('Resume'); return 1" > /dev/null || fail "Resume was not pressed"
 wait_for 180 "the Chief and both leads back" "all(M(n)['running'] for n in ('chief', 'lead1', 'lead2'))"
-pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running; each message from before the restart the same byte for byte, and $WHILE_STOPPING written as the host was stopping; resumed"
+pass "W4 restarted with work in flight $UNDER ($IN_WORK; $HOST_ENDED): paused, no terminal running and nothing written for 10 s; each message from before the restart the same byte for byte, and $WHILE_STOPPING written between the run's last look and the host's stop; resumed"
 
 # W5. Both features finished and checked by the Chief.
 team_wait "$TEAM_LIMIT" "both features finished and checked by the Chief" \
