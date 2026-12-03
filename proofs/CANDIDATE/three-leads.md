@@ -66,7 +66,7 @@ From the Chief's first question (14:55:48) to its last note to you (14:58:55): a
 | W7 | Over all 57 messages: each of the 9 questions went to whoever gave its task, and each answer back. There was a question at every hop. lead3 gave out no task. Each of the 6 tasks the leads gave out went by role and tier. **w1 and w2 each took tasks from both lead1 and lead2** |
 | W8 | Closed, quit, stopped and opened again: the 57 messages the same byte for byte, and the tasks and the team the same |
 
-**Results waiting for the Chief.** The Mac run did not show this; this one did. The corrected results came within seconds of each other: lead1's (m-49), lead3's (m-50) and lead2's (m-53). Each waited behind the one before, and the Chief checked all three (m-54 to m-56).
+**Results waiting for the Chief.** The Mac run did not show this; this one did. The corrected results came over 26 s: lead1's (m-49), lead3's 6 s later (m-50), and lead2's 20 s after that (m-53). Each came while the Chief had not yet written after the one before. The Chief checked all three together, 12 s after the last (m-54 to m-56, written within 3 ms of each other).
 
 **Settings files on zeewin2:** each kept its time.
 
