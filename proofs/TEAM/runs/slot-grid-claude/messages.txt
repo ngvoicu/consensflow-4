@@ -7,10 +7,10 @@ hi
 m-3 · task from lead1 to w1 · T-2
 T-2: Write hello.txt
 
-Create the file hello.txt in the project folder /Users/gabrielvoicu/cf4-claude-check. Its entire content must be the single word: hi. Do not add other text. Report the path and the file's exact contents when done.
+Create the file hello.txt in the project folder ~/cf4-claude-check. Its entire content must be the single word: hi. Do not add other text. Report the path and the file's exact contents when done.
 ---
 m-4 · result from w1 to lead1 · T-2
-T-2 is done: Created /Users/gabrielvoicu/cf4-claude-check/hello.txt containing exactly 'hi' (2 bytes, no trailing newline).
+T-2 is done: Created ~/cf4-claude-check/hello.txt containing exactly 'hi' (2 bytes, no trailing newline).
 ---
 m-5 · result from lead1 to you · T-1
 T-1 is finished by its lead, lead1: Added hello.txt holding the single word 'hi', as the Chief answered. Written by standard worker w1 (T-2). I read the file myself: it exists in the project folder, is 2 bytes, and contains exactly 'hi' with no trailing newline. Known gap: none.
@@ -25,10 +25,10 @@ Fix it, yourself or with a worker, and check it yourself. Then finish it again, 
 m-7 · task from lead1 to w1 · T-3
 T-3: Fix hello.txt content
 
-In the project folder /Users/gabrielvoicu/cf4-claude-check, the file hello.txt currently contains 'hi!' followed by a newline (4 bytes). Change it so its entire content is exactly the two characters: h i (2 bytes, no exclamation mark, no newline). Overwrite the file; do not touch any other file. Verify with: od -c hello.txt, which must show exactly 'h i' and nothing else. Report the path and the od output.
+In the project folder ~/cf4-claude-check, the file hello.txt currently contains 'hi!' followed by a newline (4 bytes). Change it so its entire content is exactly the two characters: h i (2 bytes, no exclamation mark, no newline). Overwrite the file; do not touch any other file. Verify with: od -c hello.txt, which must show exactly 'h i' and nothing else. Report the path and the od output.
 ---
 m-8 · result from w1 to lead1 · T-3
-T-3 is done: hello.txt at /Users/gabrielvoicu/cf4-claude-check/hello.txt now holds exactly 2 bytes, 'hi' (no newline). od -c: 0000000 h i / 0000002. Note: I read 'two characters: h i' as 'hi' since the spec says 2 bytes; no space was written.
+T-3 is done: hello.txt at ~/cf4-claude-check/hello.txt now holds exactly 2 bytes, 'hi' (no newline). od -c: 0000000 h i / 0000002. Note: I read 'two characters: h i' as 'hi' since the spec says 2 bytes; no space was written.
 ---
 m-9 · result from lead1 to you · T-1
 T-1 is finished by its lead, lead1: Fixed hello.txt, which held 'hi!' plus a newline; it now holds exactly 'hi'. Done by standard worker w1 (T-3); I read the file myself with od -c and wc -c: 2 bytes, 'h' 'i', no newline. Known gap: none.

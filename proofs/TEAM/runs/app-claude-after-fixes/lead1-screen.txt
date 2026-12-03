@@ -4,7 +4,7 @@
      Result: Fixed hello.txt, which had been sent back for holding 'hi!' plus a newline. A standard worker (T-3)
      overwrote it; I checked it myself: it is exactly 2 bytes, 'h' 'i', with no newline or other text (od -c shows
      0000002). Not checked: git, since the folder is not a git repository.
-     cf4-claude-check (/Users/gabrielvoicu/cf4-claude-check)
+     cf4-claude-check (~/cf4-claude-check)
      Team 
        lead1  lead  claude (claude-haiku-5-5)  working: Reading board inbox
        w1  standard worker  claude (claude-haiku-5-5)  not running 

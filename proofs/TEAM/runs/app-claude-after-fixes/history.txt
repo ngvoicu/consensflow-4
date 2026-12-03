@@ -14,11 +14,11 @@ lead1: The answer to my question is "hi", so the word for hello.txt is `hi`. I'l
 
 On the board, m-3 to @w1 on T-2: T-2: Write hello.txt
 
-In the project root /Users/gabrielvoicu/cf4-claude-check, create a file named hello.txt whose entire content is the single word: hi (with no extra words). Then report the path of the file written.
+In the project root ~/cf4-claude-check, create a file named hello.txt whose entire content is the single word: hi (with no extra words). Then report the path of the file written.
 
 lead1: The writing task T-2 is with a standard worker (w1) and queued. I'll read the file myself when the worker reports back.
 
-On the board, m-4 from @w1 on T-2: T-2 is done: Created /Users/gabrielvoicu/cf4-claude-check/hello.txt containing the single word: hi
+On the board, m-4 from @w1 on T-2: T-2 is done: Created ~/cf4-claude-check/hello.txt containing the single word: hi
 
 lead1: I checked the file: `hello.txt` is 2 bytes, `hi`, with no extra text. Accepting the task and finishing the feature.
 
@@ -42,11 +42,11 @@ lead1: The file holds `hi!` followed by a newline, so the defect is confirmed. I
 
 On the board, m-7 to @w1 on T-3: T-3: Fix hello.txt to hold exactly hi
 
-The file /Users/gabrielvoicu/cf4-claude-check/hello.txt currently holds the 4 bytes 'h' 'i' '!' and a newline. Overwrite it so that its entire content is exactly the 2 characters 'h' 'i': no exclamation mark, no newline, no other text. Then verify with od -c that the file is exactly 2 bytes ('h','i'), and report the path and the od output.
+The file ~/cf4-claude-check/hello.txt currently holds the 4 bytes 'h' 'i' '!' and a newline. Overwrite it so that its entire content is exactly the 2 characters 'h' 'i': no exclamation mark, no newline, no other text. Then verify with od -c that the file is exactly 2 bytes ('h','i'), and report the path and the od output.
 
 lead1: The fix is with a standard worker (w1) as task T-3, and it is queued. I confirmed the defect first: `hello.txt` is 4 bytes, `hi!` followed by a newline. I'll check the file again when the worker reports, then finish T-1 again.
 
-On the board, m-8 from @w1 on T-3: T-3 is done: hello.txt at /Users/gabrielvoicu/cf4-claude-check/hello.txt now holds exactly 'hi' (2 bytes). od -c: 0000000 h i, 0000002 (2 bytes, no newline)
+On the board, m-8 from @w1 on T-3: T-3 is done: hello.txt at ~/cf4-claude-check/hello.txt now holds exactly 'hi' (2 bytes). od -c: 0000000 h i, 0000002 (2 bytes, no newline)
 
 On the board, m-9 to the person on T-1: T-1 is finished by its lead, lead1: Fixed hello.txt, which had been sent back for holding 'hi!' plus a newline. A standard worker (T-3) overwrote it; I checked it myself: it is exactly 2 bytes, 'h' 'i', with no newline or other text (od -c shows 0000002). Not checked: git, since the folder is not a git repository.
 

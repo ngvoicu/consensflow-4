@@ -1,4 +1,4 @@
-cf4-claude-check (/Users/gabrielvoicu/cf4-claude-check)
+cf4-claude-check (~/cf4-claude-check)
 Team
   lead1  lead  claude (claude-haiku-5-5)  idle (turn ended): hello.txt verified as 'hi'; T-1 finished, T-3 accepted
   w1  standard worker  claude (claude-haiku-5-5)  not running

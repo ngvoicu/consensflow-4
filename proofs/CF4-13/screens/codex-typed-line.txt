@@ -7,7 +7,7 @@
 12|   └ (no output)
 14| • DONE
 36| › Ask Codex to do anything
-38|   GPT-6-Astra low · /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-
+38|   GPT-6-Astra low · /private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-
 39|   a78009282685/scratchpad/pane-probe/work-codex · Run inbox.sh
 40|   ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view
 --- end ---

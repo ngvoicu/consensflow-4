@@ -5,7 +5,7 @@
      folder was changed by accepting it.
      T-1  finished  lead1  Add hello.txt
      Add a file named hello.txt to the project at
-     /Users/gabrielvoicu/cf4-claude-check, holding a single word:
+     ~/cf4-claude-check, holding a single word:
      hi. The file should contain only that word.
      Result: Fixed hello.txt, which held 'hi!' plus a newline; it
      now holds exactly 'hi'. Done by standard worker w1 (T-3); I

@@ -87,7 +87,7 @@ m-18 · task from lead2 to w1 · T-4
 T-4 needs more work: I verified textkit/roman.py and tests/test_roman.py. The required command fails because tests/__init__.py is missing (confirmed absent). Add an empty tests/__init__.py solely to make unittest discovery importable; do not touch any other files. Then report completion.
 ---
 m-19 · result from w2 to lead1 · T-5
-T-5 is done: FAILED to run: python3 -m unittest discover -s tests -t . exited 1 with ImportError: Start directory is not importable: '/Users/gabrielvoicu/cf4-claude-check/tests' (tests/ has no __init__.py, so discovery cannot start there; nothing was discovered or run). Slug tests statically counted: 10 test methods in tests/test_slug.py (class SlugifyTests); they import textkit.slug.slugify. No source or test files edited.
+T-5 is done: FAILED to run: python3 -m unittest discover -s tests -t . exited 1 with ImportError: Start directory is not importable: '~/cf4-claude-check/tests' (tests/ has no __init__.py, so discovery cannot start there; nothing was discovered or run). Slug tests statically counted: 10 test methods in tests/test_slug.py (class SlugifyTests); they import textkit.slug.slugify. No source or test files edited.
 ---
 m-20 · task from lead1 to w2 · T-5
 T-5 needs more work: The shared empty tests/__init__.py is now present. Please rerun the exact command and report its complete output, exit status, Python version, and how many slug tests passed.

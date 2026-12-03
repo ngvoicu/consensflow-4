@@ -14,7 +14,7 @@
 27| • DONE
 29|   Worked for 4s • 16:59
 36| › my half typed message
-38|   GPT-6-Astra low · /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-
+38|   GPT-6-Astra low · /private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-
 39|   a78009282685/scratchpad/pane-probe/work-codex · Run sh whoami.sh
 40|                                                                                                ⚠ 1 warning · f2 to view
 --- end ---

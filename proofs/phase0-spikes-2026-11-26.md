@@ -1,6 +1,6 @@
 # Phase 0 Live Spike Evidence (`V0-02`, `V0-03`, `V0-04`) — 2026-11-26
 
-Executed on macOS Apple Silicon (`rustc 1.99.1`, `cargo 1.99.1`) inside `/Users/gabrielvoicu/Projects/ngvoicu/consensflow-4`. Zero user harness configs were modified; zero files in `/Users/gabrielvoicu/Projects/ngvoicu/consensflow` (3.0.7) were touched.
+Executed on macOS Apple Silicon (`rustc 1.99.1`, `cargo 1.99.1`) inside `~/Projects/ngvoicu/consensflow-4`. Zero user harness configs were modified; zero files in `~/Projects/ngvoicu/consensflow` (3.0.7) were touched.
 
 ## 1. `V0-04` — Decoupled Rust `cf-host` Reconnect & Desktop Lease IPC: **PASS (macOS)**
 

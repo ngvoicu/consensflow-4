@@ -10,13 +10,13 @@ On the board, m-2 from the person: hi
 
 On the board, m-3 to @w1 on T-2: T-2: Write hello.txt
 
-Create the file hello.txt in the project folder /Users/gabrielvoicu/cf4-claude-check. Its entire content must be the single word: hi. Do not add other text. Report the path and the file's exact contents when done.
+Create the file hello.txt in the project folder ~/cf4-claude-check. Its entire content must be the single word: hi. Do not add other text. Report the path and the file's exact contents when done.
 
 lead1: The Chief answered "hi", so hello.txt will hold the word `hi`.
 
 I opened the feature "Add hello.txt" on the board (T-1) and gave the file-writing task (T-2) to a standard worker, w1, by tier. It is queued. I'll read the file myself when w1 reports, then finish the feature.
 
-On the board, m-4 from @w1 on T-2: T-2 is done: Created /Users/gabrielvoicu/cf4-claude-check/hello.txt containing exactly 'hi' (2 bytes, no trailing newline).
+On the board, m-4 from @w1 on T-2: T-2 is done: Created ~/cf4-claude-check/hello.txt containing exactly 'hi' (2 bytes, no trailing newline).
 
 lead1: The file checks out: 2 bytes, exactly `hi`. Accepting the task and finishing the feature.
 
@@ -24,7 +24,7 @@ On the board, m-5 to the person on T-1: T-1 is finished by its lead, lead1: Adde
 
 This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside what …
 
-lead1: The inbox held w1's result for T-2: `hello.txt` was created with the word `hi`. I read the file myself at `/Users/gabrielvoicu/cf4-claude-check/hello.txt`. It is 2 bytes and contains exactly `hi`, with no trailing newline.
+lead1: The inbox held w1's result for T-2: `hello.txt` was created with the word `hi`. I read the file myself at `~/cf4-claude-check/hello.txt`. It is 2 bytes and contains exactly `hi`, with no trailing newline.
 
 I accepted T-2 and finished the feature T-1, "Add hello.txt". The result has gone to the Chief. I'm free for the next feature. Any later change to the file goes to a standard worker by tier.
 
@@ -36,13 +36,13 @@ lead1: The file holds `hi!` with a newline, so the Chief's correction is right. 
 
 On the board, m-7 to @w1 on T-3: T-3: Fix hello.txt content
 
-In the project folder /Users/gabrielvoicu/cf4-claude-check, the file hello.txt currently contains 'hi!' followed by a newline (4 bytes). Change it so its entire content is exactly the two characters: h i (2 bytes, no exclamation mark, no newline). Overwrite the file; do not touch any other file. Verify with: od -c hello.txt, which must show exactly 'h i' and nothing else. Report the path and the od output.
+In the project folder ~/cf4-claude-check, the file hello.txt currently contains 'hi!' followed by a newline (4 bytes). Change it so its entire content is exactly the two characters: h i (2 bytes, no exclamation mark, no newline). Overwrite the file; do not touch any other file. Verify with: od -c hello.txt, which must show exactly 'h i' and nothing else. Report the path and the od output.
 
 lead1: The Chief sent T-1 back: `hello.txt` held `hi!` with a trailing newline, and it must hold exactly `hi`. I confirmed that with `od -c`, which showed `h i ! \n`.
 
 I've given the fix to a standard worker, w1, as T-3, "Fix hello.txt content". It is queued. When w1 reports, I'll read the file byte by byte myself and then finish T-1 again.
 
-On the board, m-8 from @w1 on T-3: T-3 is done: hello.txt at /Users/gabrielvoicu/cf4-claude-check/hello.txt now holds exactly 2 bytes, 'hi' (no newline). od -c: 0000000 h i / 0000002. Note: I read 'two characters: h i' as 'hi' since the spec says 2 bytes; no space was written.
+On the board, m-8 from @w1 on T-3: T-3 is done: hello.txt at ~/cf4-claude-check/hello.txt now holds exactly 2 bytes, 'hi' (no newline). od -c: 0000000 h i / 0000002. Note: I read 'two characters: h i' as 'hi' since the spec says 2 bytes; no space was written.
 
 lead1: The file is now exactly `hi`: 2 bytes, no newline. Accepting T-3 and finishing T-1 again.
 

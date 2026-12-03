@@ -2,7 +2,7 @@
 08|   Antigravity CLI 1.5.18
 09|   <login> (Antigravity Starter Quota)
 10|   Gemini 3.8 Flash (High)
-11|   /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scratc
+11|   /private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scratc
 13| ────────────────────────────────────────────────────────────
 14| > Run this shell command exactly, then reply DONE: sh inbox.sh
 16| ○ Thought for 7.3s (Initial plan requires executing the target shell script directly. Safety checks indicate potent...)

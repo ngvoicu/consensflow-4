@@ -4,7 +4,7 @@
     "project": {
       "slug": "cf4-claude-check",
       "name": "cf4-claude-check",
-      "dir": "/Users/gabrielvoicu/cf4-claude-check",
+      "dir": "~/cf4-claude-check",
       "description": null,
       "paused": false
     },

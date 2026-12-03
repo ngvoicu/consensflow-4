@@ -1,6 +1,6 @@
 
 ⏺ Bash(ls -la hello.txt && od -c hello.txt)
-  ⎿  -rw-r--r--  1 gabrielvoicu  staff  3 Dec  2 14:55 hello.txt
+  ⎿  -rw-r--r--  1 <user>  staff  3 Dec  2 14:55 hello.txt
      0000000    h   i  \n
      0000003
      

@@ -22,7 +22,7 @@
 35| ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 36| my half typed message
 37| ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-38| /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scrat...
+38| /private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scrat...
 39| ↑6 ↓218 R7.2k W7.4k CH97.2% $0.043 (sub) 0.7%/1.0M (auto)                             (anthropic) claude-opus-5-5 • high
 40| cache warm · 4m left · short 5m (in use) · long 1h · sent short · sub, counted at $4/$20 per M Elapsed 5s
 --- end ---

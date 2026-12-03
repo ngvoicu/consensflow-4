@@ -14,11 +14,11 @@ lead1: The Chief answered "hi", so the word is `hi`. I'll open the feature on th
 
 On the board, m-3 to @w1 on T-2: T-2: Write hello.txt
 
-Create a file named hello.txt in the project root (/Users/gabrielvoicu/cf4-claude-check) containing a single word: hi. Nothing else in the file except an optional trailing newline. Report the path and the file's exact contents when done.
+Create a file named hello.txt in the project root (~/cf4-claude-check) containing a single word: hi. Nothing else in the file except an optional trailing newline. Report the path and the file's exact contents when done.
 
 lead1: The Chief's answer is `hi`. I've opened the feature "Add hello.txt holding a single word" (T-1) and given the writing to a standard worker (T-2, currently with w1, queued). I'll read the file myself when the worker reports, then finish the feature. Nothing is written yet, so I'm ending my turn until the worker's result comes back.
 
-On the board, m-4 from @w1 on T-2: T-2 is done: Created /Users/gabrielvoicu/cf4-claude-check/hello.txt containing 'hi' plus a trailing newline (3 bytes).
+On the board, m-4 from @w1 on T-2: T-2 is done: Created ~/cf4-claude-check/hello.txt containing 'hi' plus a trailing newline (3 bytes).
 
 lead1: I'll read the file myself before accepting.
 
@@ -40,7 +40,7 @@ lead1: The file now holds `hi!` plus a newline (4 bytes), so it has changed sinc
 
 On the board, m-7 to @w1 on T-3: T-3: Fix hello.txt to hold exactly hi
 
-In /Users/gabrielvoicu/cf4-claude-check, hello.txt currently holds 'hi!' followed by a newline (4 bytes). Overwrite it so it holds exactly 'hi' followed by a single newline (3 bytes total), with no exclamation mark and nothing else. Do not touch any other file. Verify with od -c hello.txt and report the exact bytes.
+In ~/cf4-claude-check, hello.txt currently holds 'hi!' followed by a newline (4 bytes). Overwrite it so it holds exactly 'hi' followed by a single newline (3 bytes total), with no exclamation mark and nothing else. Do not touch any other file. Verify with od -c hello.txt and report the exact bytes.
 
 lead1: The Chief is right: `hello.txt` now holds `hi!` plus a newline (4 bytes). I didn't write the earlier version of the file, so I can't say what changed it. I've given the fix to a standard worker as T-3, queued with w1, asking for exactly `hi` and a newline (3 bytes). When the worker reports, I'll read the file myself and then finish T-1 again.
 

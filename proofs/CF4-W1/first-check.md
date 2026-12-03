@@ -69,5 +69,5 @@ This is the command line, with Pi or Codex for both team members and no window.
 
 ## Raw evidence
 
-- **On the Mac:** `/private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scratchpad/win/` (a scratch folder, and may be cleared). It has the compile logs, every run's `raw.log`, and the settings times.
+- **On the Mac:** `/private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scratchpad/win/` (a scratch folder, and may be cleared). It has the compile logs, every run's `raw.log`, and the settings times.
 - **On zeewin2:** the scratch folder above, with the probe and the scripts.

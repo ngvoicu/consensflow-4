@@ -72,8 +72,8 @@ Each numbered item is one short isolated VM case using the project kit and a tes
 
 ## Evidence index and limits
 
-- **M1 [probe]:** [stable schema](schema-stable/msp.schema.json) and [manifest](schema-stable/manifest.json), from `MUSE_NO_AUTO_UPDATE=1 MUSE_LOGIN=0 muse schema generate-json-schema --out /Users/gabrielvoicu/Projects/ngvoicu/consensflow-4/proofs/CF4-04/schema-stable`. Key lines: `SessionConfig` 5927, `SessionMcpServerConfig` 6431, `SessionResumeParams` 6822, `TurnSteerParams` 9613, `UserInputRequestParams` 10196, methods 11294–11615, requests 11997–12012.
-- **M2 [probe]:** [experimental schema](schema-experimental/msp.schema.json) from `MUSE_NO_AUTO_UPDATE=1 MUSE_LOGIN=0 muse schema generate-json-schema --experimental --out /Users/gabrielvoicu/Projects/ngvoicu/consensflow-4/proofs/CF4-04/schema-experimental`; `session/requestDrive` 19297. `muse --version`: `Muse Code 1.4.18 (1.4.18-R8587.1)`.
+- **M1 [probe]:** [stable schema](schema-stable/msp.schema.json) and [manifest](schema-stable/manifest.json), from `MUSE_NO_AUTO_UPDATE=1 MUSE_LOGIN=0 muse schema generate-json-schema --out ~/Projects/ngvoicu/consensflow-4/proofs/CF4-04/schema-stable`. Key lines: `SessionConfig` 5927, `SessionMcpServerConfig` 6431, `SessionResumeParams` 6822, `TurnSteerParams` 9613, `UserInputRequestParams` 10196, methods 11294–11615, requests 11997–12012.
+- **M2 [probe]:** [experimental schema](schema-experimental/msp.schema.json) from `MUSE_NO_AUTO_UPDATE=1 MUSE_LOGIN=0 muse schema generate-json-schema --experimental --out ~/Projects/ngvoicu/consensflow-4/proofs/CF4-04/schema-experimental`; `session/requestDrive` 19297. `muse --version`: `Muse Code 1.4.18 (1.4.18-R8587.1)`.
 - **M3 [probe]:** `muse --help`, `muse serve --help`, `muse schema --help`, `muse attach --help`, `muse resume --help`, 2026-11-13. No serve process or session was started.
 - **M4 [doc]:** [Muse Rust SDK](https://meta-models.github.io/muse-code-sdk/next/reference/rust/), accessed 2026-11-13; this is `next` documentation.
 - **M5 [doc]:** [MSP concepts](https://meta-models.github.io/muse-code-sdk/next/guides/msp-concepts/), accessed 2026-11-13.

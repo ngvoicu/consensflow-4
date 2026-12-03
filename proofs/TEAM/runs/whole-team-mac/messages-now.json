@@ -224,7 +224,7 @@
       "to": "lead1",
       "taskId": "T-5",
       "kind": "result",
-      "body": "T-5 is done: FAILED to run: python3 -m unittest discover -s tests -t . exited 1 with ImportError: Start directory is not importable: '/Users/gabrielvoicu/cf4-claude-check/tests' (tests/ has no __init__.py, so discovery cannot start there; nothing was discovered or run). Slug tests statically counted: 10 test methods in tests/test_slug.py (class SlugifyTests); they import textkit.slug.slugify. No source or test files edited.",
+      "body": "T-5 is done: FAILED to run: python3 -m unittest discover -s tests -t . exited 1 with ImportError: Start directory is not importable: '~/cf4-claude-check/tests' (tests/ has no __init__.py, so discovery cannot start there; nothing was discovered or run). Slug tests statically counted: 10 test methods in tests/test_slug.py (class SlugifyTests); they import textkit.slug.slugify. No source or test files edited.",
       "replyTo": null,
       "createdAtMs": 1796244455178,
       "withheld": null

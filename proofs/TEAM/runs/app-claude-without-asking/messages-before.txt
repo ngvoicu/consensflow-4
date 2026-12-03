@@ -7,10 +7,10 @@ hi
 m-3 · task from lead1 to w1 · T-2
 T-2: Write hello.txt
 
-Create a file named hello.txt in the project root (/Users/gabrielvoicu/cf4-claude-check) containing a single word: hi. Nothing else in the file except an optional trailing newline. Report the path and the file's exact contents when done.
+Create a file named hello.txt in the project root (~/cf4-claude-check) containing a single word: hi. Nothing else in the file except an optional trailing newline. Report the path and the file's exact contents when done.
 ---
 m-4 · result from w1 to lead1 · T-2
-T-2 is done: Created /Users/gabrielvoicu/cf4-claude-check/hello.txt containing 'hi' plus a trailing newline (3 bytes).
+T-2 is done: Created ~/cf4-claude-check/hello.txt containing 'hi' plus a trailing newline (3 bytes).
 ---
 m-5 · result from lead1 to you · T-1
 T-1 is finished by its lead, lead1: Asked the Chief for the word (answer: hi). Added hello.txt in the project root holding 'hi' with a trailing newline (3 bytes). Checked by reading the file bytes with od and confirming its size and location; the worker's report matched.
@@ -25,7 +25,7 @@ Fix it, yourself or with a worker, and check it yourself. Then finish it again, 
 m-7 · task from lead1 to w1 · T-3
 T-3: Fix hello.txt to hold exactly hi
 
-In /Users/gabrielvoicu/cf4-claude-check, hello.txt currently holds 'hi!' followed by a newline (4 bytes). Overwrite it so it holds exactly 'hi' followed by a single newline (3 bytes total), with no exclamation mark and nothing else. Do not touch any other file. Verify with od -c hello.txt and report the exact bytes.
+In ~/cf4-claude-check, hello.txt currently holds 'hi!' followed by a newline (4 bytes). Overwrite it so it holds exactly 'hi' followed by a single newline (3 bytes total), with no exclamation mark and nothing else. Do not touch any other file. Verify with od -c hello.txt and report the exact bytes.
 ---
 m-8 · result from w1 to lead1 · T-3
 T-3 is done: hello.txt now holds exactly 'hi\n' (3 bytes: 0000000 h i \n); was 'hi!\n' (4 bytes); no other file touched

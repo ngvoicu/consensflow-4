@@ -3,11 +3,11 @@
      folder was changed by accepting it.
      T-1  finished  lead1  Add hello.txt
      Add a file named hello.txt to the project at 
-     /Users/gabrielvoicu/cf4-claude-check, holding a single word:
+     ~/cf4-claude-check, holding a single word:
      hi. The file should contain only the word hi (a trailing
      newline is fine).
      Result: Fixed hello.txt in 
-     /Users/gabrielvoicu/cf4-claude-check: it held 'hi!' plus a
+     ~/cf4-claude-check: it held 'hi!' plus a
      newline (4 bytes) and now holds exactly 'hi' (2 bytes, no
      newline). w1 made the change under T-3; I checked it by
      reading the bytes directly with ls -la, od -c and cat. Known
@@ -15,7 +15,7 @@
      
 ⏺ The fix is done and T-1 is finished again.
      
-  hello.txt in /Users/gabrielvoicu/cf4-claude-check now holds
+  hello.txt in ~/cf4-claude-check now holds
   exactly hi: 2 bytes, no newline. Before the fix it held hi! 
   plus a newline. Standard worker w1 made the change under T-3,
   and I checked the bytes myself with ls -la, od -c and cat. T-3

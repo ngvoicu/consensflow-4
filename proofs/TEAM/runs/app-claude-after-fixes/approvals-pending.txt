@@ -1,6 +1,6 @@
 m-7 · task from lead1 to w1 · T-3
 T-3: Fix hello.txt to hold exactly hi
 
-The file /Users/gabrielvoicu/cf4-claude-check/hello.txt currently holds the 4 bytes 'h' 'i' '!' and a newline. Overwrite it so that its entire content is exactly the 2 characters 'h' 'i': no exclamation mark, no newline, no other text. Then verify with od -c that the file is exactly 2 bytes ('h','i'), and report the path and the od output.
+The file ~/cf4-claude-check/hello.txt currently holds the 4 bytes 'h' 'i' '!' and a newline. Overwrite it so that its entire content is exactly the 2 characters 'h' 'i': no exclamation mark, no newline, no other text. Then verify with od -c that the file is exactly 2 bytes ('h','i'), and report the path and the od output.
 Approve with: cf4 approve m-7, or decline with: cf4 decline m-7
 ---

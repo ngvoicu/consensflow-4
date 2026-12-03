@@ -2,11 +2,11 @@
 02|  ▐▛███▛█   Claude Code v2.1.332
 03| ▝▜██████▀  Haiku 5.5 · Claude Ultra
 04|  ▝▝   ▝▝   ~/Projects/ngvoicu/consensflow-4 · /rc
-07| ❯ Run this shell command exactly, then reply DONE: sh /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-cons
+07| ❯ Run this shell command exactly, then reply DONE: sh /private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-cons
 08|   ensflow-4/85fed61a-9942-467e-a8dd-a78009282685/scratchpad/pane-probe/claude-inbox.sh
 10| ∴ I'm going to run the shell script at the exact path the user gave, since they asked for it specifically. The
 11|   scratchpad in my environment has a different session ID, but I'll use the path as written.
-13| ⏺ Bash(sh /private/tmp/claude-501/-Users-gabrielvoicu-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a7800928268
+13| ⏺ Bash(sh /private/tmp/claude-501/-Users-<user>-Projects-ngvoicu-consensflow-4/85fed61a-9942-467e-a8dd-a7800928268
 14|   5/scratchpad/pane-probe/claude-inbox.sh)
 15|   ⎿  (No output)
 33| · Bloviating… (7s · ↓ 317 tokens · thinking)
