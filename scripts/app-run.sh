@@ -35,6 +35,9 @@
 #                   Project settings a second role from the grid, a held slot refused, a backup
 #                   added, changed and removed, a role removed and a member edited. No task is
 #                   given: no model turn is spent
+#   SCENARIO=backup after the team, a task moved to w1's backup (scripts/app-run-backup.sh): w1
+#                   changed to a model its harness does not have, a task to its slot, the backup
+#                   finishes it, you are told once
 #   SCENARIO=team   a whole team instead (scripts/app-run-team.sh): a Chief on Claude Code, leads
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
@@ -466,6 +469,9 @@ fi
 
 if [ "${SCENARIO:-}" = tasks ]; then
   . "$ROOT/scripts/app-run-tasks.sh"
+fi
+if [ "${SCENARIO:-}" = backup ]; then
+  . "$ROOT/scripts/app-run-backup.sh"
 fi
 if [ "${SCENARIO:-}" = slots ]; then
   slots_on_the_board
