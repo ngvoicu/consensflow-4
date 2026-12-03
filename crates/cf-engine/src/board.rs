@@ -2382,8 +2382,8 @@ impl Board {
     /// A task its member cannot run, as the host sees it (`why`: its terminal could not be
     /// started, its harness ended as it started, an error of its own stands, or a sign-in
     /// does), moved to the member's backup. It starts over there, given afresh in a terminal
-    /// of the backup's own, told to look for changes the member made when it had begun; and
-    /// it finishes there. Whoever owns it is told, in one line. Never a task given by name,
+    /// of the backup's own, with each note that sent it back to the member, and told to look for
+    /// changes the member made when it had begun; and it finishes there. Whoever owns it is told, in one line. Never a task given by name,
     /// one a backup holds, or one whose member has no backup, or one the person stopped: None.
     pub fn moved_to_backup(&self, member_id: i64, task_id: i64, why: &str) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
@@ -2416,7 +2416,18 @@ impl Board {
             self.ledger.task_set_state(task.id, TaskState::Queued, now)?;
             let label = task_label(task.id);
             let mut body = text::task_body(&label, &task.title, &task.brief);
-            if task.state != TaskState::Queued {
+            // Each note that sent it back to the member, the latest last: the backup is to do the
+            // task as it stands, not as it was first given.
+            let told = self.ledger.instructions(member.id, task.id)?;
+            let sent_back: Vec<&str> = told.iter().skip(1).map(|note| note.body.as_str()).collect();
+            if !sent_back.is_empty() {
+                body.push_str(&format!("\n\nSince it was given to @{}, it was sent back:", member.name));
+                for note in &sent_back {
+                    body.push_str("\n- ");
+                    body.push_str(note);
+                }
+            }
+            if task.state != TaskState::Queued || !sent_back.is_empty() {
                 body.push_str(&format!(
                     "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
                     member.name
@@ -3992,6 +4003,37 @@ mod tests {
         let given = board.ledger().unread_for_member(backup.id).unwrap();
         assert!(!given[1].body.contains("could not go on"), "{}", given[1].body);
         assert!(board.next_unread(w1.id, Some(second.id)).unwrap().is_none(), "nothing of it is w1's to read");
+    }
+
+    /// The owner, 2026-12-03: "carry my latest send-back correction to the backup". A task w1
+    /// reported done, sent back with a note, then moved as w1 cannot run it: the backup is given
+    /// the task with each note that sent it back, the latest last, and is told w1 had worked on it.
+    #[test]
+    fn a_task_sent_back_and_then_moved_carries_what_sent_it_back_to_the_backup() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let task = board
+            .task_new_routed(&lead, &project, "Write hello.txt", "One word.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        board.task_finish(&w1_in_task, None, "wrote hi!").unwrap();
+        board.rework(&lead, &project, task.id, "No exclamation mark.").unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        board.task_finish(&w1_in_task, None, "wrote hi.").unwrap();
+        board.rework(&lead, &project, task.id, "No full stop either: just hi.").unwrap();
+        // w1 never reads the second note: its harness cannot run it.
+        assert_eq!(board.reread(task.id).unwrap().state, TaskState::Queued);
+        board.moved_to_backup(w1.id, task.id, "its harness ended as it started").unwrap().unwrap();
+        let given = board.ledger().unread_for_member(backup.id).unwrap();
+        assert_eq!(given.len(), 1, "{given:?}");
+        let body = &given[0].body;
+        let label = task_label(task.id);
+        let first = body.find(&format!("{label} needs more work: No exclamation mark.")).expect(body);
+        let latest = body.find(&format!("{label} needs more work: No full stop either: just hi.")).expect(body);
+        assert!(body.starts_with(&format!("{label}: Write hello.txt\n\nOne word.")) && first < latest, "{body}");
+        assert!(body.contains("@w1 began this task and could not go on"), "{body}");
     }
 
     #[test]
