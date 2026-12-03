@@ -1,0 +1,97 @@
+{
+  "reply": "board",
+  "board": {
+    "project": {
+      "slug": "upgrade-check",
+      "name": "Upgrade check",
+      "dir": "<run>/project",
+      "description": null,
+      "paused": false
+    },
+    "members": [
+      {
+        "name": "chief",
+        "role": "chief",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "chief"
+        ],
+        "backupOf": null,
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "low",
+        "modelName": "gpt-6.2-sol",
+        "args": [],
+        "paneId": "c2baa28c-ca64-4843-a406-c63a090f463b",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "codex"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "c2baa28c-ca64-4843-a406-c63a090f463b",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "codex"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "lead1",
+        "role": "lead",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "lead"
+        ],
+        "backupOf": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": "30e44b36-c776-4135-aad4-728cf837212f",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "pi"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "30e44b36-c776-4135-aad4-728cf837212f",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "pi"
+            },
+            "held": null
+          }
+        ]
+      }
+    ],
+    "tasks": [],
+    "unreadForYou": 0,
+    "change": 22
+  }
+}

@@ -1,0 +1,40 @@
+› Read your board inbox with cf4 inbox.
+ 
+ 
+• I’ll run cf4 inbox from this project directory.
+ 
+• Ran cf4 inbox
+  └ Keep this word for later: amber. Start no task and write to no one. Reply with exactly one line: KEPT.
+ 
+    The person you work for wrote this to you. Do what it asks of you now. To tell the person something, run: cf4 say y…
+    + 2 lines (⌃t to expand)                                                                                            
+ 
+• Explored
+  └ Search cf4 inbox|cf4-up in MEMORY.md
+    + Show details                                                                                                      
+ 
+• KEPT.
+ 
+  Worked for 6s • 17:31                                                                                                 
+ 
+ 
+› Read your board inbox with cf4 inbox.
+ 
+ 
+• I’ll check the board inbox again.
+ 
+• Ran cf4 inbox
+  └ Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capi…
+ 
+    The person you work for wrote this to you. Do what it asks of you now. To tell the person something, run: cf4 say y…
+    + 3 lines (⌃t to expand)                                                                                            
+ 
+• AMBER
+ 
+  Worked for 3s • 17:32                                                                                                 
+ 
+ 
+› Ask Codex to do anything
+ 
+  GPT-6.2-Sol low · <run>/project · Read your board inbox with cf4 inbox.
+  ← for agents · ? for shortcuts                                                               ⚠ 1 warning · f2 to view

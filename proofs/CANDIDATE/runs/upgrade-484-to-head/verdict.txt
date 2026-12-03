@@ -1,0 +1,7 @@
+PASS  U1 the old Candidate (build 484, 94a60f3): "Upgrade check" with a Chief on Codex and lead1 on Pi; each told its word through the board, and took its turn
+PASS  U2 the old host stopped with its team running: 2 messages
+PASS  U3 this Candidate (build 488, 5367193) packaged and put over the copy with ditto; codesign --verify passed
+PASS  U4 opened on the old board (the same layout 30: nothing to bring up, no copy): the messages and the project list the same byte for byte; every field the old board had the same, but what a running host says of its terminals; paused; each history tells its turn from before the upgrade
+PASS  U5 resumed: the Chief answered AMBER and lead1 COBALT, the words from before the upgrade, which the questions did not hold; each history tells KEPT then the word
+NOTE  harness settings files: each kept its time
+VERDICT: passed
