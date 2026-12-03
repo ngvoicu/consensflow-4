@@ -33,6 +33,8 @@ mkdir -p "$OUT/before" "$OUT/after"
 HOST=
 
 cf() { "$BIN/cf4" --project "$PROJECT" "$@"; }
+# How a history names a member: the Chief as "The Chief", a lead by its name.
+said_by() { if [ "$1" = chief ]; then echo "The Chief"; else echo "$1"; fi; }
 settings_times() {
   for f in .claude/settings.json .claude.json .codex/config.toml .pi/agent/settings.json .config/muse/settings.json \
     .config/devin/config.json .gemini/antigravity-cli/settings.json; do
@@ -196,7 +198,7 @@ python3 -I -c 'import json, sys; b = json.load(open(sys.argv[1]))["board"]; sys.
   || fail "the project is not paused, with no terminal running, after the upgrade"
 for name in chief lead1; do
   cf history --of "$name" > "$OUT/after/history-$name-before-resume.txt" 2>&1 || fail "history of $name: $(head -2 "$OUT/after/history-$name-before-resume.txt")"
-  grep -q "^$name: .*KEPT" "$OUT/after/history-$name-before-resume.txt" || fail "$name's history does not tell its KEPT from before the upgrade"
+  grep -q "^$(said_by "$name"): .*KEPT" "$OUT/after/history-$name-before-resume.txt" || fail "$name's history does not tell its KEPT from before the upgrade"
 done
 pass "U4 opened on the old board ($KEPT_BESIDE kept beside it): the messages and the project list the same byte for byte; every field the old board had the same, but what a running host says of its terminals; paused; each history tells its turn from before the upgrade"
 
@@ -210,11 +212,11 @@ sleep 3
 for pair in chief:AMBER lead1:COBALT; do
   name=${pair%%:*}; word=${pair#*:}
   cf history --of "$name" > "$OUT/after/history-$name.txt" 2>&1 || fail "history of $name: $(head -2 "$OUT/after/history-$name.txt")"
-  grep -q "^$name: .*$word" "$OUT/after/history-$name.txt" || fail "$name did not answer $word: $(grep "^$name: " "$OUT/after/history-$name.txt" | tail -2 | tr '\n' ' ')"
+  grep -q "^$(said_by "$name"): .*$word" "$OUT/after/history-$name.txt" || fail "$name did not answer $word: $(grep "^$(said_by "$name"): " "$OUT/after/history-$name.txt" | tail -2 | tr '\n' ' ')"
   python3 -I -c 'import sys
 text = open(sys.argv[1], encoding="utf-8").read()
 kept, word = text.find(sys.argv[2] + ": KEPT"), text.find(sys.argv[2] + ": " + sys.argv[3])
-sys.exit(0 if 0 <= kept < word else 1)' "$OUT/after/history-$name.txt" "$name" "$word" || fail "$name's KEPT is not told before its $word"
+sys.exit(0 if 0 <= kept < word else 1)' "$OUT/after/history-$name.txt" "$(said_by "$name")" "$word" || fail "$name's KEPT is not told before its $word"
 done
 pass "U5 resumed: the Chief answered AMBER and lead1 COBALT, the words from before the upgrade, which the questions did not hold; each history tells KEPT then the word"
 finish 0
