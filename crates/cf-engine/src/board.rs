@@ -1308,15 +1308,13 @@ impl Board {
     }
 
     fn say_as_one(&self, caller: &Caller, project: &Project, to: &str, body: &str) -> Result<Message, BoardError> {
-        let to = self.party_named(project, to)?;
+        // A member that takes tasks writes to whoever gave the task it holds, whatever name it
+        // writes (ConsensFlow 3's rule): cf4 says where it went.
+        let (to, about) = match caller {
+            Caller::Member(member) if member.role.takes_tasks() => self.note_goes_to(member)?,
+            _ => (self.party_named(project, to)?, None),
+        };
         if let Caller::Member(member) = caller {
-            let to_chief = match to {
-                Party::Member(id) => self.ledger.member(id)?.is_some_and(|other| other.role == MemberRole::Chief),
-                Party::Person | Party::Board => true,
-            };
-            if member.role.takes_tasks() && !to_chief {
-                return Err(BoardError::NotAllowed("a worker writes to the Chief or to the person".to_owned()));
-            }
             if to == Party::Member(member.id) {
                 return refused("a team member does not write to itself");
             }
@@ -1346,13 +1344,33 @@ impl Board {
                 project_id: project.id,
                 to,
                 from: caller.party(),
-                task_id: None,
+                task_id: about,
                 kind: MessageKind::Note,
                 body,
                 reply_to: None,
             },
             self.now(),
         )
+    }
+
+    /// Where a note of a member that takes tasks goes, and the task it is about: whoever gave
+    /// the task it holds (the person, when the person gave it); the Chief when it holds none,
+    /// or when whoever gave it is no longer on the team; the person with no Chief.
+    fn note_goes_to(&self, member: &Member) -> Result<(Party, Option<i64>), BoardError> {
+        let chief = || -> Result<Party, BoardError> {
+            Ok(self.ledger.chief(member.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)))
+        };
+        let Some(task) = self.held_task(member)? else {
+            return Ok((chief()?, None));
+        };
+        let to = match task.given_by {
+            None => Party::Person,
+            Some(giver) => match self.ledger.member(giver)? {
+                Some(giver) if giver.project_id == member.project_id && !giver.left => Party::Member(giver.id),
+                _ => chief()?,
+            },
+        };
+        Ok((to, Some(task.id)))
     }
 
     /// What the caller has not read, now read. Reading a task is what starts it.
@@ -2427,14 +2445,20 @@ impl Board {
             };
             let now = self.now();
             // Nothing of it is the member's any more: what it had not read, and its conversation.
-            let unread: Vec<i64> = self
+            // An answer it never read is the backup's, given with the task.
+            let unread: Vec<Message> = self
                 .ledger
                 .unread_for_member(member.id)?
-                .iter()
+                .into_iter()
                 .filter(|message| message.task_id == Some(task.id))
-                .map(|message| message.id)
                 .collect();
-            self.ledger.mark_read(&unread, now)?;
+            let mut answered = Vec::new();
+            for answer in unread.iter().filter(|message| message.kind == MessageKind::Answer) {
+                if let Some(question) = answer.reply_to.map(|id| self.ledger.message(id)).transpose()?.flatten() {
+                    answered.push((question, answer.body.clone()));
+                }
+            }
+            self.ledger.mark_read(&unread.iter().map(|message| message.id).collect::<Vec<_>>(), now)?;
             self.ledger.conversation_forget(member.id, Some(task.id))?;
             self.ledger.task_set_assignee(task.id, Some(backup.id), now)?;
             self.new_round(task.id)?;
@@ -2456,6 +2480,16 @@ impl Board {
                 body.push_str(&format!(
                     "\n\n@{} began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.",
                     member.name
+                ));
+            }
+            for (question, answer) in &answered {
+                body.push_str(&format!(
+                    "\n\n@{} asked {}: \"{}\"; it was answered, and @{} never read the answer: {}",
+                    member.name,
+                    message_label(question.id),
+                    question.body.trim(),
+                    member.name,
+                    answer.trim()
                 ));
             }
             // A question the member asked of it that waits: answered, the answer comes here.
@@ -4113,6 +4147,36 @@ mod tests {
         assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
     }
 
+    /// The order a broken harness has it in: the question is answered, w1's terminal is started
+    /// to read the answer and cannot be, and the task moves. The backup is given the answer w1
+    /// never read, with the question it answers; nothing of it is w1's.
+    #[test]
+    fn an_answer_its_member_never_read_goes_to_the_backup_with_the_task() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let task = board
+            .task_new_routed(&lead, &project, "Write hello.txt", "One word.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        let asked = board.ask(&w1_in_task, None, "Which word?").unwrap();
+        board.answer(&lead, &project, asked.id, "hi").unwrap();
+        board.moved_to_backup(w1.id, task.id, "its terminal could not be started").unwrap().unwrap();
+        let given = board.ledger().unread_for_member(backup.id).unwrap();
+        assert_eq!(given.len(), 1, "{given:?}");
+        assert!(
+            given[0].body.contains(&format!(
+                "@w1 asked {}: \"Which word?\"; it was answered, and @w1 never read the answer: hi",
+                message_label(asked.id)
+            )),
+            "{}",
+            given[0].body
+        );
+        assert!(!given[0].body.contains("waits for its answer"), "{}", given[0].body);
+        assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
+    }
+
     /// A worker that asked about a task it no longer holds, and that no backup holds either: the
     /// answer is refused, and the refusal says why as it is (finished, or held by another).
     #[test]
@@ -4130,6 +4194,38 @@ mod tests {
             panic!("an answer to a finished task's question was sent");
         };
         assert!(why.contains(&format!("{}, which is finished", task_label(task.id))), "{why}");
+    }
+
+    /// The owner, 2026-12-03: "Routine worker notes should go to the Lead who gave the task";
+    /// ConsensFlow 3's rule. A team member that takes tasks writes to whoever gave the task it
+    /// holds, whatever name it writes: a lead, the person, or the Chief; with none, the Chief.
+    #[test]
+    fn a_taking_members_note_goes_to_whoever_gave_its_task() {
+        let (board, project, lead) = tiered(&[
+            ("w1", MemberRole::Worker, Tier::Standard, "pi"),
+            ("w2", MemberRole::Reviewer, Tier::Standard, "pi"),
+            ("w3", MemberRole::Tester, Tier::Standard, "pi"),
+        ]);
+        let you = Caller::Person;
+        board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-chief").unwrap();
+        let named = |name: &str| board.ledger().member_by_name(project.id, name).unwrap().unwrap();
+        let by_lead = board.task_new_routed(&lead, &project, "One", "", MemberRole::Worker, Tier::Standard).unwrap();
+        let by_you = board.task_new_routed(&you, &project, "Two", "", MemberRole::Reviewer, Tier::Standard).unwrap();
+        let in_task = |task: &Task| {
+            let holder = holder(&board, task).unwrap();
+            board.caller(Some(&format!("p-{holder}/{}", task.id))).unwrap()
+        };
+        // Given by lead1: to lead1, whether it names lead1, the Chief or you.
+        for to in ["lead1", "chief", "you"] {
+            let sent = board.say(&in_task(&by_lead), &project, to, "Halfway there.").unwrap();
+            assert_eq!(sent.to, Party::Member(named("lead1").id), "named {to}");
+        }
+        // Given by the person: to the person, though the project has a Chief.
+        let sent = board.say(&in_task(&by_you), &project, "chief", "Halfway there.").unwrap();
+        assert_eq!(sent.to, Party::Person);
+        // Holding none: to the Chief.
+        let idle = board.caller(Some("p-w3")).unwrap();
+        assert_eq!(board.say(&idle, &project, "you", "Anything for me?").unwrap().to, Party::Member(named("chief").id));
     }
 
     #[test]
@@ -6113,15 +6209,29 @@ mod tests {
         demo.board.answer(&Caller::Person, &demo.project, up.id, "Yes.").unwrap();
     }
 
+    /// A worker's note goes where it belongs ([`Board::note_goes_to`]), never to another
+    /// worker it names.
+    /// Each member that takes tasks is told where its notes go, as the board sends them.
     #[test]
-    fn a_worker_writes_to_the_chief_or_the_person_and_to_no_other_worker() {
+    fn each_taking_role_is_told_its_notes_go_to_whoever_gave_its_task() {
+        for role in MemberRole::TAKING {
+            let brief = text::role_brief(role, false, &[]);
+            assert!(brief.contains(text::NOTES_GO), "{role:?}: {brief}");
+        }
+    }
+
+    #[test]
+    fn a_worker_writes_to_no_other_worker() {
         let demo = demo();
-        demo.board
+        let w2 = demo
+            .board
             .member_add(&Caller::Person, &demo.project, "w2", MemberRole::Reviewer, "pi", None, &[], "pass-w2")
             .unwrap();
-        assert!(demo.board.say(&demo.worker, &demo.project, "chief", "hi").is_ok());
-        assert!(demo.board.say(&demo.worker, &demo.project, PERSON, "hi").is_ok());
-        assert!(matches!(demo.board.say(&demo.worker, &demo.project, "w2", "psst"), Err(BoardError::NotAllowed(_))));
+        let chief = Party::Member(member_of(&demo.chief).id);
+        for to in ["chief", PERSON, "w2"] {
+            assert_eq!(demo.board.say(&demo.worker, &demo.project, to, "hi").unwrap().to, chief, "named {to}");
+        }
+        assert!(demo.board.ledger().unread_for_member(w2.id).unwrap().is_empty());
         // The Chief writes to a worker that holds a task (one that holds none has no
         // terminal to read in, and the Chief is told so).
         given(&demo);

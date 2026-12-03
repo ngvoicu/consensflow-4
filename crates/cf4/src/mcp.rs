@@ -41,9 +41,9 @@ fn tools(role: MemberRole) -> Value {
     let say = json!({
         "name": "say",
         "description": if role.coordinates() {
-            "Write to a team member by its name, or to the person as \"you\"."
+            "Write to a team member by its name, or to the person as \"you\".".to_owned()
         } else {
-            "Write to the Chief by its name, or to the person as \"you\"."
+            format!("Write to whoever gave you your task something that needs no answer. {}", cf_engine::text::NOTES_GO)
         },
         "inputSchema": {
             "type": "object",
@@ -368,6 +368,8 @@ mod tests {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["inbox_read", "task_show", "task_finish", "ask", "say"]);
+        let say = &answers[1]["result"]["tools"][4]["description"];
+        assert!(say.as_str().unwrap().contains(cf_engine::text::NOTES_GO), "{say}");
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
         assert_eq!(seen, vec![BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }]);

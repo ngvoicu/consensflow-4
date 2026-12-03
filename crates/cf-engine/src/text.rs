@@ -34,6 +34,7 @@ pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> Str
         },
         include_str!("../roles/one-folder.md"),
     );
+    let text = text.replace("{notes}", NOTES_GO);
     if role.coordinates() {
         let text = text
             .replace("{roles}", &roles_asked(held))
@@ -44,6 +45,11 @@ pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> Str
         format!("{text}{folder}")
     }
 }
+
+/// Where a note of a member that takes tasks goes, as the board sends it
+/// ([`crate::Board::say`]): in its brief, and in its `say` tool.
+pub const NOTES_GO: &str = "Your notes go to whoever gave you your task (the Chief, a lead or the person), whatever \
+                            name you write; to the Chief when you hold none.";
 
 /// How a Chief whose team has leads gives one a feature.
 const LEADS: &str = "\n- Your team has leads. A feature, a part of the project a lead can own from its brief \
