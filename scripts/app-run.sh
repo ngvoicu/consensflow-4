@@ -349,6 +349,15 @@ window_up() {
   open_window
   sleep 3
   door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "the helpers did not load in the page"
+  # The window starts the host: the board answers once the host has opened (after a stop, once it
+  # has looked at what the one before it left).
+  n=0
+  until cf project list > "$OUT/window-up-board.txt" 2>&1; do
+    n=$((n + 1))
+    [ "$n" -le 60 ] || fail "the board did not answer within 60 s of the window opening: $(head -2 "$OUT/window-up-board.txt")"
+    sleep 1
+  done
+  [ "$n" = 0 ] || log "the board answered $n s after the window's door opened"
 }
 # The host stopped, and seen to be: the board no longer answers (cf4 says no host runs), and the
 # host's own process has ended. It ends every terminal first, which takes longer on Windows. What

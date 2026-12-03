@@ -336,7 +336,7 @@ team_wait_quiet 300 "any(T(m['taskId']) and T(m['taskId'])['state'] in $OPEN for
 EARLY=$(q "print(', '.join(t['id'] for t in b['tasks'] if t['assignee']=='lead3'))")
 [ -z "$EARLY" ] || log "a finding: the Chief gave lead3 its feature ($EARLY) before you answered the version"
 save_board "given-out"
-pass "W3 the Chief gave lead1 and lead2 their features ($(q "print(', '.join(t['id'] + ' to ' + t['assignee'] for t in feats))")), and asked you the version: $HELD_ID ($(cf --json messages --all | python3 -c "import json,sys; print(next(m['body'] for m in json.load(sys.stdin)['messages'] if m['id']=='$HELD_ID')[:120])")), held for you${EARLY:+; lead3 was given $EARLY before your answer}"
+pass "W3 the Chief gave lead1 and lead2 their features ($(qm "print(', '.join(t['id'] + ' to ' + t['assignee'] for t in feats))")), and asked you the version: $HELD_ID ($(cf --json messages --all | python3 -c "import json,sys; print(next(m['body'] for m in json.load(sys.stdin)['messages'] if m['id']=='$HELD_ID')[:120])")), held for you${EARLY:+; lead3 was given $EARLY before your answer}"
 
 # W4. A restart while that question waits for you, with what is in flight.
 mholds "not any(m['kind']=='answer' and m['replyTo']=='$HELD_ID' for m in ms)" || fail "$HELD_ID was answered before the restart"
