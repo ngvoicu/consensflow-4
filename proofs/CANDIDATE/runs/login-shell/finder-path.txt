@@ -1,0 +1,1 @@
+finder PATH:      /usr/bin:/bin:/usr/sbin:/sbin

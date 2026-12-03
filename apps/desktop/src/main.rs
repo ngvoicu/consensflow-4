@@ -39,6 +39,8 @@ struct Shell {
     socket: PathBuf,
     /// The host's own program, to start one when none answers; `None` when not known.
     host_program: Option<PathBuf>,
+    /// The window's environment, whose login shell the host is started with.
+    env: Env,
     client: Mutex<Option<Arc<HostClient>>>,
 }
 
@@ -62,10 +64,16 @@ fn host_beside(dir: &Path, exe_suffix: &str) -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
-/// Starts the host as a program of its own, which goes on when the window is closed.
+/// Starts the host as a program of its own, which goes on when the window is closed, with the
+/// environment of the person's login shell over the window's (`cf_host::login`), as a terminal
+/// has it: the Finder gives an app the PATH `/usr/bin:/bin:/usr/sbin:/sbin` and little else.
 #[allow(clippy::disallowed_methods, reason = "the host is started to outlive this program, not run to its end")]
-fn start_host(program: &PathBuf, socket: &PathBuf) -> Result<(), String> {
+fn start_host(program: &PathBuf, socket: &PathBuf, login: &cf_host::login::Login) -> Result<(), String> {
+    if let Some(said) = &login.unanswered {
+        let _ = writeln!(std::io::stderr(), "consensflow4: {said}");
+    }
     let mut command = std::process::Command::new(program);
+    command.envs(login.given.iter().map(|(name, value)| (name, value)));
     command
         .arg("--socket")
         .arg(socket)
@@ -105,7 +113,11 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
                     shell.socket.display()
                 ));
             };
-            start_host(program, &shell.socket)?;
+            let env = shell.env.clone();
+            let login = tokio::task::spawn_blocking(move || cf_host::login::environment(&env, cf_host::login::LIMIT))
+                .await
+                .unwrap_or_default();
+            start_host(program, &shell.socket, &login)?;
             let mut tries = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -181,7 +193,7 @@ fn main() -> ExitCode {
     let host_program = env
         .path("CF4_HOST_BIN")
         .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
-    let shell = Shell { socket, host_program, client: Mutex::new(None) };
+    let shell = Shell { socket, host_program, env: env.clone(), client: Mutex::new(None) };
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(shell);
     // Only in a build for tests, and only when a socket (a named pipe on Windows) is named for it.
     #[cfg(feature = "test-door")]

@@ -7,6 +7,8 @@ Reads `cf4 --json messages --all` and `cf4 --json board`, and prints a PASS line
 invariant that holds, or the first that does not, with a FAIL line and exit 1:
   - every question goes to whoever gave its task (the Chief's own, with no task, to you);
   - every answer goes back to whoever asked, from whoever was asked;
+  - every note of a team member that takes tasks goes to whoever gave its task (the Chief when
+    it holds none);
   - a question at each hop: the Chief to you, each lead to the Chief, a team member to each lead;
   - every task a lead gave was given by role and tier (the board routed it);
   - each lead's feature has its one result to the Chief, and the Chief's check;
@@ -57,6 +59,15 @@ def check(messages, board, leads):
         if (a["from"], a["to"]) != (q["to"], q["from"]):
             raise Failed(f"{a['id']} went from {a['from']} to {a['to']}, but {q['id']} was from {q['from']} to {q['to']}")
     said.append(f"each of the {len(answers)} answers went back to whoever asked, from whoever was asked")
+
+    # A note of a team member that takes tasks (not you, the Chief, a lead, nor the board's own)
+    # goes to whoever gave the task it holds, whatever name it wrote; to the Chief when it holds none.
+    notes = [m for m in messages if m["kind"] == "note" and m["from"] not in ("you", "chief", "board", *leads)]
+    for m in notes:
+        want = given.get(m["taskId"]) if m["taskId"] else "chief"
+        if m["to"] != want:
+            raise Failed(f"{m['id']}, a note from {m['from']} on {m['taskId']}, went to {m['to']}, not to {want}, who gave its task")
+    said.append(f"each of the {len(notes)} notes of the team members that take tasks went to whoever gave its task")
 
     if not any(q["from"] == "chief" and q["to"] == "you" for q in questions):
         raise Failed("the Chief asked you nothing")
@@ -141,6 +152,7 @@ def self_test():
             q = m("w1", lead, "question", work, body=f"w1 asks {lead}")
             ms.append(q)
             ms.append(m(lead, "w1", "answer", work, body=f"w1 told by {lead}", reply=q["id"]))
+            ms.append(m("w1", lead, "note", work, body=f"w1 tells {lead}"))
             ms.append(m("w1", lead, "result", work, body=f"{work} done"))
             ms.append(m(lead, "chief", "result", feature, body=f"{feature} done"))
         board = {
@@ -155,7 +167,7 @@ def self_test():
 
     leads = ["lead1", "lead2"]
     ms, board = good()
-    assert len(check(ms, board, leads)) == 6
+    assert len(check(ms, board, leads)) == 7
 
     def fails(change, words):
         ms, board = good()
@@ -170,6 +182,8 @@ def self_test():
     def find(ms, frm, to, kind):
         return next(x for x in ms if (x["from"], x["to"], x["kind"]) == (frm, to, kind))
 
+    # A worker's note that reached the Chief, not the lead that gave its task.
+    fails(lambda ms, b: find(ms, "w1", "lead2", "note").update(to="chief"), "not to lead2, who gave its task")
     # A worker's question that reached the Chief, not the lead that gave its task.
     fails(lambda ms, b: find(ms, "w1", "lead1", "question").update(to="chief"), "not to lead1, who gave it")
     # A lead's question to you, past its Chief.

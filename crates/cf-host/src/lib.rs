@@ -4,6 +4,7 @@ mod found;
 pub mod history;
 pub mod images;
 pub mod lease;
+pub mod login;
 pub mod models;
 pub mod registry;
 pub mod relay;

@@ -15,7 +15,9 @@ For an agent on the team
                                       person); a lead names the feature it is about when one
                                       was sent back to it
   cf4 answer <m-n> \"<answer>\"         answer a question put to you
-  cf4 say <name|you> \"<text>\"         write to a team member, or to the person (\"you\")
+  cf4 say <name|you> \"<text>\"         write to a team member, or to the person (\"you\"). But for
+                                      the Chief and a lead, it goes to whoever gave you your
+                                      task, whatever name you write
 
 For a lead
   cf4 feature open \"<title>\" [--brief \"<text>\"]
@@ -956,6 +958,13 @@ mod tests {
             let why = parsed(line).unwrap_err();
             assert!(why.contains(says), "{line:?}: {why}");
         }
+    }
+
+    #[test]
+    fn the_help_says_where_a_task_takers_notes_go() {
+        let say = USAGE.lines().skip_while(|line| !line.contains("cf4 say")).take(3).collect::<Vec<_>>().join(" ");
+        let say = say.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(say.contains("whoever gave you your task"), "{say}");
     }
 
     #[test]

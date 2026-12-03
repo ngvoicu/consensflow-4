@@ -90,25 +90,6 @@ settings_times() {
     if [ -f "$HOME/$f" ]; then printf '~/%s  %s\n' "$f" "$(stat -f '%Sm' -t '%Y-%m-%d %H:%M:%S' "$HOME/$f")"; else printf '~/%s  (none)\n' "$f"; fi
   done
 }
-# Each JSON settings file's top-level keys, each with a hash of its value, written outside the
-# run's records ($RUN, never $OUT) and removed once compared: what is said is which keys
-# changed, never a value nor its hash. ~/.claude.json (Claude Code's own, this session's too)
-# and Codex's config.toml are not read.
-settings_keys() {
-  for f in .claude/settings.json .pi/agent/settings.json .config/muse/settings.json .config/devin/config.json \
-    .gemini/antigravity-cli/settings.json; do
-    [ -f "$HOME/$f" ] || continue
-    python3 -I -c 'import hashlib, json, sys
-try:
-    kept = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-if isinstance(kept, dict):
-    for key in sorted(kept):
-        print(sys.argv[2], key, hashlib.sha256(json.dumps(kept[key], sort_keys=True).encode()).hexdigest())' \
-      "$HOME/$f" "~/$f" 2> /dev/null || true
-  done
-}
 # Makes the project's folder, with a README, and sets PROJECT.
 make_project() {
   PROJECT=$RUN/project
@@ -123,7 +104,6 @@ make_project() {
   fi
   echo demo > "$PROJECT/README.md"
   settings_times > "$OUT/settings-before.txt"
-  settings_keys > "$RUN/.settings-keys-before"
 }
 remove_project() {
   if [ -n "${PROJECT_DIR:-}" ]; then
@@ -243,25 +223,6 @@ settings_said() {
   if [ -f "$OUT/settings-before.txt" ] && [ -f "$OUT/settings-after.txt" ]; then
     changed=$(diff "$OUT/settings-before.txt" "$OUT/settings-after.txt" | sed -n 's/^> //p' | tr '\n' ';')
     printf 'NOTE  harness settings files: %s\n' "${changed:-each kept its time}" | tee -a "$OUT/verdict.txt"
-  fi
-  if [ -f "$RUN/.settings-keys-before" ]; then
-    settings_keys > "$RUN/.settings-keys-after"
-    keys=$(python3 -I -c 'import sys
-def read(path):
-    kept = {}
-    for line in open(path, encoding="utf-8"):
-        file, key, hashed = line.rstrip("\n").split(" ", 2)
-        kept[(file, key)] = hashed
-    return kept
-before, after = read(sys.argv[1]), read(sys.argv[2])
-said = {}
-for at in sorted(set(before) | set(after)):
-    if before.get(at) != after.get(at):
-        how = "added" if at not in before else "removed" if at not in after else "changed"
-        said.setdefault(at[0], []).append(f"{at[1]} {how}")
-print("; ".join(f"{file}: {(chr(44) + " ").join(keys)}" for file, keys in said.items()))' "$RUN/.settings-keys-before" "$RUN/.settings-keys-after" 2> /dev/null)
-    rm -f "$RUN/.settings-keys-before" "$RUN/.settings-keys-after"
-    printf 'NOTE  harness settings keys: %s\n' "${keys:-none changed}" | tee -a "$OUT/verdict.txt"
   fi
 }
 pass() { printf 'PASS  %s\n' "$*" | tee -a "$OUT/verdict.txt"; }

@@ -24,4 +24,6 @@ All of it ran in a scratch place, and every process was started with `CONSENSFLO
 - `cf4 history --of chief`, new since `be74253`, works on the upgraded board. It shows your note to the Chief, and says nothing was said in a terminal because none was ever started.
 - No harness settings file changed time.
 
+What it did not show: the old project was paused before any terminal started, so its store held no conversation of any member's, and none was resumed after the upgrade. The upgrade with conversations in it, and a project resumed on them, is not shown here.
+
 The window asks the host exactly what `cf4` asks, so a project that `cf4` reads whole is one the window opens. The packaged window itself was not opened here: it has no test door, and it would open on your screen.

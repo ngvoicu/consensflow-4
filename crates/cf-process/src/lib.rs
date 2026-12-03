@@ -160,6 +160,68 @@ impl Program {
     }
 }
 
+impl Program {
+    /// As [`Program::ended_within`], keeping what it printed: `None` when it did not end within
+    /// `limit` (it is ended: it alone, not what it started). What it printed is read until its
+    /// output closes, or for a second more after it ended when something it started holds the
+    /// output open (a login file's agent), and never past `limit`. Its errors are not kept.
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
+    pub fn printed_within(&self, limit: std::time::Duration) -> std::io::Result<Option<Finished>> {
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for name in &self.without {
+            command.env_remove(name);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let mut child = while_starting(|| command.spawn())?;
+        let (chunks, printed) = std::sync::mpsc::channel::<Vec<u8>>();
+        if let Some(mut output) = child.stdout.take() {
+            // Not joined: something the program started may hold its output open for long.
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                while let Ok(read) = output.read(&mut chunk) {
+                    if read == 0 || chunks.send(chunk[..read].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let give_up = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= give_up {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut stdout = Vec::new();
+        while Instant::now() < give_up {
+            let wait = give_up.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+            match printed.recv_timeout(wait) {
+                Ok(chunk) => stdout.extend(chunk),
+                Err(_) => break,
+            }
+        }
+        Ok(Some(Finished { code: status.code(), stdout, stderr: Vec::new() }))
+    }
+}
+
 /// How much of a conversation's error stream is kept: its last bytes.
 const ERRORS_KEPT: usize = 4096;
 /// The longest line of a conversation's output that is heard whole.
@@ -380,6 +442,28 @@ pub fn raise_open_files() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_program_printed_is_kept_when_it_ends_in_time_and_one_that_does_not_is_ended() {
+        let limit = std::time::Duration::from_secs(5);
+        let done = Program::new("/bin/sh").args(["-c", "printf out; printf err >&2; exit 2"]).printed_within(limit);
+        let done = done.unwrap().unwrap();
+        assert_eq!((done.code, done.stdout.as_slice(), done.stderr.is_empty()), (Some(2), b"out".as_slice(), true));
+        // Something it started holds its output open for long: what it printed is kept, a
+        // second after it ended.
+        let began = std::time::Instant::now();
+        let held = Program::new("/bin/sh").args(["-c", "printf kept; sleep 30 & exit 0"]).printed_within(limit);
+        assert_eq!(held.unwrap().unwrap().stdout, b"kept");
+        assert!(began.elapsed() < std::time::Duration::from_secs(4), "{:?}", began.elapsed());
+        // One that does not end in time is ended, and nothing is kept.
+        let began = std::time::Instant::now();
+        let slow = Program::new("/bin/sh")
+            .args(["-c", "printf never; exec sleep 30"])
+            .printed_within(std::time::Duration::from_millis(300));
+        assert!(slow.unwrap().is_none());
+        assert!(began.elapsed() < std::time::Duration::from_secs(3), "{:?}", began.elapsed());
+    }
 
     #[cfg(unix)]
     #[test]

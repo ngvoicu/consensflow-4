@@ -1,0 +1,6 @@
+agy  installed
+claude  installed
+codex  installed
+devin  installed
+muse  installed
+pi  installed
