@@ -135,6 +135,17 @@ const FLAGS: &[Flag] = &[
 pub struct Devin;
 
 impl Harness for Devin {
+    /// None read: Devin keeps what was said in a database of its own.
+    fn record_at(
+        &self,
+        _place: &crate::record::RecordPlace<'_>,
+        _name: &str,
+    ) -> Result<crate::record::RecordAt, String> {
+        Err("Devin keeps what was said in a database of its own (cli/sessions.db), which ConsensFlow 4 does not read: \
+             nothing of it is kept"
+            .to_owned())
+    }
+
     fn id(&self) -> &'static str {
         "devin"
     }
@@ -199,6 +210,25 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    /// Devin keeps what was said in a database of its own, which ConsensFlow 4 does not read:
+    /// a history says so, for each of its conversations.
+    #[test]
+    fn its_record_is_said_not_to_be_read_and_why() {
+        let place = crate::record::RecordPlace {
+            home: std::path::Path::new("/made/up/home"),
+            claude_config: None,
+            codex_home: None,
+            pi_sessions: None,
+            data_home: None,
+            profile: None,
+            cwd: std::path::Path::new("/made/up/project"),
+        };
+        assert_eq!(
+            Devin.record_at(&place, "c-1"),
+            Err("Devin keeps what was said in a database of its own (cli/sessions.db), which ConsensFlow 4 does not read: nothing of it is kept".to_owned())
+        );
+    }
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];

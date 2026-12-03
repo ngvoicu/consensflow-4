@@ -7,6 +7,8 @@
 //! agent's commands its id, so the board hears the name with the agent's first call, as it
 //! does Codex's, and takes the conversation up with `--conversation`.
 
+mod record;
+
 use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, MemberLaunch, StatusSource};
 
 const FLAGS: &[Flag] = &[
@@ -119,6 +121,15 @@ impl Harness for Agy {
         })
     }
 
+    /// Its transcript, as ConsensFlow 3 finds and reads it ([`record`]).
+    fn record_at(&self, place: &crate::record::RecordPlace<'_>, name: &str) -> Result<crate::record::RecordAt, String> {
+        record::at(place, name)
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
+        record::entries(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         if let Some(model) = member.model {
@@ -173,6 +184,84 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    fn record_place<'a>(home: &'a Path, profile: Option<&'a Path>) -> crate::record::RecordPlace<'a> {
+        crate::record::RecordPlace {
+            home,
+            claude_config: None,
+            codex_home: None,
+            pi_sessions: None,
+            data_home: None,
+            profile,
+            cwd: Path::new("/made/up/project"),
+        }
+    }
+
+    /// `transcript_full.jsonl` in the conversation's brain folder: under the home, and on
+    /// Windows under the profile folder, which agy keeps its folders in there.
+    #[test]
+    fn its_record_is_the_transcript_in_the_conversations_brain_folder() {
+        let name = "0d6f4f3e-1111-4222-8333-444455556666";
+        let file = |home: &str| {
+            crate::record::RecordAt::File(
+                Path::new(home)
+                    .join(".gemini/antigravity-cli/brain")
+                    .join(name)
+                    .join(".system_generated/logs/transcript_full.jsonl"),
+            )
+        };
+        let home = Path::new("/made/up/home");
+        assert_eq!(Agy.record_at(&record_place(home, None), name), Ok(file("/made/up/home")));
+        let profile = Path::new("/made/up/profile");
+        assert_eq!(Agy.record_at(&record_place(home, Some(profile)), name), Ok(file("/made/up/profile")));
+        assert!(Agy.record_at(&record_place(home, None), "../x").is_err());
+    }
+
+    /// What agy 1.5.13 wrote (ConsensFlow 3's `live/interrupted`): the person's words inside
+    /// `<USER_REQUEST>`, with no metadata after them; the model's words; no error of agy's, no
+    /// step with no words.
+    #[test]
+    fn its_record_tells_the_persons_words_and_the_models() {
+        let text = include_str!("../tests/fixtures/records/agy.jsonl");
+        let said: Vec<(crate::record::Who, String)> =
+            Agy.record_entries(text).into_iter().map(|entry| (entry.who, entry.text)).collect();
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert_eq!(said[0].0, crate::record::Who::Person);
+        assert!(said[0].1.starts_with("Write the numbers from 1 to 300"), "{said:?}");
+        assert!(!said[0].1.contains("USER_REQUEST") && !said[0].1.contains("METADATA"), "{said:?}");
+        assert_eq!(
+            said[1..],
+            [
+                (crate::record::Who::Person, "Reply with exactly the word: after".to_owned()),
+                (crate::record::Who::Agent, "after".to_owned())
+            ]
+        );
+        assert!(Agy.record_entries(text).iter().all(|entry| entry.at_ms.is_some()));
+    }
+
+    /// A step said again as it goes on is the one step, as said last; the words beside a call
+    /// are the model's words too; its thinking is not.
+    #[test]
+    fn a_step_said_again_is_one_and_the_words_beside_a_call_are_told() {
+        let line = |step: u64, status: &str, content: &str, calls: bool| {
+            let mut value = serde_json::json!({
+                "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
+                "created_at": "2026-12-03T10:00:00Z", "content": content, "thinking": "secret plans",
+            });
+            if calls {
+                value["tool_calls"] = serde_json::json!([{ "name": "run_command", "args": { "CommandLine": "ls" } }]);
+            }
+            value.to_string()
+        };
+        let text = [
+            line(1, "RUNNING", "Looking", true),
+            line(1, "DONE", "Looking at the folder.", true),
+            line(2, "DONE", "Done.", false),
+        ]
+        .join("\n");
+        let said: Vec<String> = Agy.record_entries(&text).into_iter().map(|entry| entry.text).collect();
+        assert_eq!(said, ["Looking at the folder.", "Done."]);
+    }
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
         let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];

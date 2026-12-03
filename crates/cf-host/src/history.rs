@@ -31,6 +31,8 @@ pub struct Folders {
     pub codex_home: PathBuf,
     pub pi_sessions: PathBuf,
     pub data_home: PathBuf,
+    /// On Windows, `USERPROFILE` (agy's home there).
+    pub profile: Option<PathBuf>,
 }
 
 impl Folders {
@@ -41,6 +43,7 @@ impl Folders {
             codex_home: env.path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             pi_sessions: env.path("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| home.join(".pi/agent/sessions")),
             data_home: env.path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share")),
+            profile: if cfg!(windows) { env.path("USERPROFILE") } else { None },
             home,
         })
     }
@@ -52,6 +55,7 @@ impl Folders {
             codex_home: Some(&self.codex_home),
             pi_sessions: Some(&self.pi_sessions),
             data_home: Some(&self.data_home),
+            profile: self.profile.as_deref(),
             cwd,
         }
     }
@@ -290,7 +294,7 @@ mod tests {
             earlier("codex", Some("x-1"), 40),
         ];
         let said = [
-            copied("devin", "d-1", &[], Some("devin's records are not read yet")),
+            copied("devin", "d-1", &[], Some("Devin keeps what was said in a database of its own")),
             copied(
                 "claude",
                 "c-1",
@@ -307,7 +311,7 @@ mod tests {
             headings,
             [
                 "(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)",
-                "(nothing of what was said in it is told: devin's records are not read yet)",
+                "(nothing of what was said in it is told: Devin keeps what was said in a database of its own)",
                 "(when it was last copied, its record was not found under /h/.claude/projects: what is told is what was copied of it before)",
                 "(nothing of what was said in it was copied from its record)",
                 "",

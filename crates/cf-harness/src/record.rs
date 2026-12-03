@@ -61,6 +61,9 @@ pub struct RecordPlace<'a> {
     pub pi_sessions: Option<&'a std::path::Path>,
     /// `XDG_DATA_HOME`, else `<home>/.local/share`.
     pub data_home: Option<&'a std::path::Path>,
+    /// On Windows, `USERPROFILE`: agy keeps its folders there and does not read `HOME` (seen by
+    /// ConsensFlow 3 on zeewin2); none elsewhere.
+    pub profile: Option<&'a std::path::Path>,
     /// The project's folder, canonical.
     pub cwd: &'a std::path::Path,
 }
@@ -321,7 +324,8 @@ mod screened {
     /// harness's failure words) took every brief below, so a history masks instead.
     #[test]
     fn a_history_masks_a_credentials_value_and_leaves_talk_of_secrets_and_the_ported_records_as_they_are() {
-        let fixtures: [(&dyn Harness, &str); 4] = [
+        let fixtures: [(&dyn Harness, &str); 5] = [
+            (&crate::agy::Agy, "agy"),
             (&crate::claude::Claude, "claude"),
             (&crate::codex::Codex, "codex"),
             (&crate::pi::Pi, "pi"),

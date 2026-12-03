@@ -480,6 +480,7 @@ mod tests {
             codex_home: codex,
             pi_sessions: None,
             data_home: None,
+            profile: None,
             cwd: Path::new("/made/up/project"),
         }
     }

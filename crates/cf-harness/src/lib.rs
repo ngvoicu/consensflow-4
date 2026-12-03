@@ -569,13 +569,14 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_codex_pi_and_muse_code_say_where_their_records_are_and_devin_and_agy_do_not() {
+    fn each_harness_says_where_its_record_is_and_devin_why_none_is_read() {
         let place = record::RecordPlace {
             home: Path::new("/made/up/home"),
             claude_config: None,
             codex_home: None,
             pi_sessions: None,
             data_home: None,
+            profile: None,
             cwd: Path::new("/made/up/project"),
         };
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
@@ -593,8 +594,11 @@ mod tests {
                     assert!(matches!(at, Ok(record::RecordAt::Under { .. })), "{id}: {at:?}");
                     assert!(harness.record_last_used(ran_on(id)).is_some(), "{id}");
                 }
+                // Its transcript, in the conversation's own folder; what model it ran on is not read.
+                "agy" => assert!(matches!(at, Ok(record::RecordAt::File(_))), "agy: {at:?}"),
                 id => {
-                    assert_eq!(at, Err(format!("{id}'s records are not read yet")));
+                    assert_eq!(id, "devin");
+                    assert!(at.as_ref().is_err_and(|why| why.contains("which ConsensFlow 4 does not read")), "{at:?}");
                     assert_eq!(harness.record_entries("{\"type\":\"user\"}"), []);
                     for text in ["claude", "codex", "pi", "muse"].map(ran_on) {
                         assert_eq!(harness.record_last_used(text), None, "{id}");

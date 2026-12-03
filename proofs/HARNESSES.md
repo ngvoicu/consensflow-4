@@ -32,14 +32,14 @@ Mac runs unless the column says otherwise.
 
 ## 2. What the board needs from each
 
-| | A task gets in | The agent's own words handed over | Its model list read | `cf4 history` from its own record | Windows |
+| | A task gets in | The agent's own words handed over | Its model list read | `cf4 history`: what you and it said, kept by the board from its own record | Windows |
 |---|---|---|---|---|---|
 | **Claude Code** | typed line | ✅ a hook for the launch writes its last reply ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✅ ([run](TEAM/coordinators-change-and-switch.md#claude-code-without-asking-in-the-folder-you-trusted-once-team-03)) | ◐ the command line, up to its folder-trust question ([W5 run 2](CF4-W5/runs/2-claude-through-the-host.txt)) |
 | **Codex** | `codex queue` into its own thread (typed until the thread is known) | ✗ its hooks run only once you trust them, which is not the board's to give ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✅ ([run](TEAM/runs/switch-pi-codex-2/history.txt)) | ◐ the command line: a task and a file change ([W3 run 6](CF4-W3/runs/6-codex-desktop-passed.txt)) |
 | **Pi** | the board's extension hands it in; nothing typed | ✅ the extension writes its last reply ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✅ ([run](TEAM/coordinators-change-and-switch.md)) | ✅ the window and the command line ([run](CF4-W6/runs/app-tasks-windows/)) |
-| **Devin** | typed line | ✗ its config would be replaced, not added to ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✗ not read yet | ✗ not tried |
+| **Devin** | typed line | ✗ its config would be replaced, not added to ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✗ it keeps what was said in a database of its own, not read: its history says so | ✗ not tried |
 | **Muse Code** | typed line | ✗ not known to add to your hooks ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ◐ read by the adapter, not shown live | ✗ it never asks the status question there |
-| **agy** | typed line | ✅ the first line, with its report that the turn ended ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ✗ not read yet | ✗ a sign-in on the desktop |
+| **agy** | typed line | ✅ the first line, with its report that the turn ended ([CF4-17](CF4-17/answer.md)) | ✅ ([reads](TEAM/models-and-dont-ask.md#each-harnesss-list-read-live)) | ◐ its transcript read by the adapter (agy 1.5.13's, kept by ConsensFlow 3), not shown live | ✗ a sign-in on the desktop |
 
 **Working or waiting:** all six report it themselves in their terminal, and the board reads only that, never the screen.
 
