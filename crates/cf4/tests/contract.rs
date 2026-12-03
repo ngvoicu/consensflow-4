@@ -1387,6 +1387,39 @@ fn asked_of(scene: &Scene, project: Option<String>, call: cf_proto::BoardCall) -
     })
 }
 
+/// Opened from the Finder, an app is given `/usr/bin:/bin:/usr/sbin:/sbin`. A member's PATH
+/// has cf4's folder first, then the host's, then each of the system's folders of programs that
+/// is there (Homebrew's on a Mac; a test names its own with `CF4_MACHINE_FOLDERS`, and an
+/// environment a test makes has none otherwise). The owner, 2026-12-03: "Fix Mac harness
+/// discovery with the standard GUI path".
+#[test]
+fn a_members_path_has_the_systems_folders_of_programs_after_the_finders() {
+    let scene = Scene::on(|root| {
+        std::fs::create_dir_all(root.join("brew")).unwrap();
+        let folders = std::env::join_paths([root.join("brew"), root.join("gone")]).unwrap();
+        let env = Env::from_pairs(
+            scene_env(root)
+                .iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .chain([("CF4_MACHINE_FOLDERS".into(), folders)]),
+        );
+        let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+        Host::start_with(root, Arc::new(harness), env)
+    });
+    let seen = scene.o("member-path.txt");
+    scene.member("chief", "chief", &[&format!("printf '%s' \"$PATH\" > {seen}; cf4 inbox > /dev/null")]);
+    scene.cf4(&["say", "chief", "Look."]);
+    wait(10, "the Chief to have written its PATH", || {
+        std::fs::read_to_string(&seen).is_ok_and(|text| !text.is_empty())
+    });
+    let path = std::fs::read_to_string(&seen).unwrap();
+    let cf4_dir = Path::new(env!("CARGO_BIN_EXE_cf4")).parent().unwrap().to_path_buf();
+    let mut expected = vec![cf4_dir];
+    expected.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+    expected.push(scene.root.join("brew"));
+    assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), expected, "{path}");
+}
+
 #[test]
 fn a_project_is_renamed_and_described_and_is_still_found_by_its_short_name() {
     let scene = Scene::new(Door::TypedLine);

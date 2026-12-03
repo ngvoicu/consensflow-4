@@ -3,7 +3,7 @@
 //! the home its own installer puts it in, which an app the Finder opened is not given (its PATH
 //! is `/usr/bin:/bin:/usr/sbin:/sbin`); then the ones any of them may land in; on Windows npm's
 //! folder and the one its own installer puts it in; then the system's folders of programs
-//! (Homebrew's on a Mac, [`cf_base::paths::MACHINE_FOLDERS`]); last Pi's managed install. One on
+//! (Homebrew's on a Mac, [`Env::machine_folders`]); last Pi's managed install. One on
 //! the PATH comes first, and one the person keeps in the home before an older one of
 //! Homebrew's. No login shell is asked: ConsensFlow 3 asked one, and one too slow to answer
 //! left a Homebrew `codex` not found (2026-10-15).
@@ -14,8 +14,7 @@ use cf_base::env::Env;
 
 /// The absolute path of the program `name` here, or none.
 pub fn program(env: &Env, name: &str) -> Option<PathBuf> {
-    let machine: Vec<PathBuf> = cf_base::paths::MACHINE_FOLDERS.iter().map(PathBuf::from).collect();
-    found(env, name, &machine)
+    found(env, name, env.machine_folders())
 }
 
 /// The PATH a program the host starts is given: the host's own, then each of the system's
@@ -23,8 +22,7 @@ pub fn program(env: &Env, name: &str) -> Option<PathBuf> {
 /// (`#!/usr/bin/env node`), and what an agent runs, are found when the host was started from
 /// the Finder.
 pub(crate) fn programs_path(env: &Env) -> std::ffi::OsString {
-    let machine: Vec<PathBuf> = cf_base::paths::MACHINE_FOLDERS.iter().map(PathBuf::from).collect();
-    cf_base::paths::with_after(env.os("PATH"), &machine)
+    cf_base::paths::with_after(env.os("PATH"), env.machine_folders())
 }
 
 fn found(env: &Env, name: &str, machine: &[PathBuf]) -> Option<PathBuf> {
