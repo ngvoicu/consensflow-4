@@ -1,0 +1,4 @@
+PASS  1 team: one Lead (codex) and one standard worker from the New project form, no Chief; model picked from codex's list: "gpt-6.2-sol at low (8 listed)"; no arguments
+PASS  slash: / in lead1's terminal opened codex's own menu of commands (/daybreak /fast /ide /keymap /model /permissions /presets /ultrafast ); Esc closed it, no turn taken
+NOTE  harness settings files: each kept its time
+VERDICT: passed

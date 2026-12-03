@@ -1,0 +1,4 @@
+PASS  1 team: one Lead (muse) and one standard worker from the New project form, no Chief; model picked from muse's list: "muse-wonder-1.0 at high (4 listed)"; no arguments
+PASS  slash: / in lead1's terminal opened muse's own menu of commands (/bug /clear /compact /copy /cron /deep-research /effort ); Esc closed it, no turn taken
+NOTE  harness settings files: each kept its time
+VERDICT: passed
