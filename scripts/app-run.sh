@@ -18,6 +18,9 @@
 #   WINDOWS_HOST=<ssh host> scripts/app-run.sh [harness]
 #                                         the same, in the Windows window on that machine
 #                                         (scripts/app-run-windows.sh)
+#   REMOTE_HOST=<ssh host> scripts/app-run.sh [harness]
+#                                         this Mac's window on a host on that Windows machine,
+#                                         through cf4 remote (scripts/app-run-remote.sh)
 #
 #   MODEL=<words>   the model for both: the first in its harness's list whose name holds these
 #                   words (pi: openai/gpt-5.6-luna; claude: haiku); else the list's default
@@ -164,8 +167,13 @@ py_file_in_project() { (cd "$PROJECT" && "$PY" -I "$1"); }
 APP=
 HOST_ENDED=
 
+# Remote: this Mac's window on a host on that machine. Its host side is the Windows layer's.
+if [ -n "${REMOTE_HOST:-}" ]; then WINDOWS_HOST=$REMOTE_HOST; fi
 if [ -n "${WINDOWS_HOST:-}" ]; then
   . "$ROOT/scripts/app-run-windows.sh"
+fi
+if [ -n "${REMOTE_HOST:-}" ]; then
+  . "$ROOT/scripts/app-run-remote.sh"
 fi
 # ---------------------------------------------------------------------------------------------
 
