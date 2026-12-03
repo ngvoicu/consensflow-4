@@ -171,7 +171,7 @@ cmp -s "$OUT/before/project-list.txt" "$OUT/after/project-list.txt" || fail "the
 python3 -I -c 'import json, sys
 old, new = (json.load(open(p))["board"] for p in sys.argv[1:3])
 # What a running host says of its terminals now is not kept: the old was read running, the new
-# paused. The board's change counter is the host's own.
+# paused. The change counter of the board is the own count of each host.
 live = {"running", "status", "paneId", "held", "startedOn", "terminals", "unread"}
 def same(a, b, at):
     if isinstance(a, dict):
