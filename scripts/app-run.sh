@@ -36,7 +36,7 @@
 #                   added, changed and removed, a role removed and a member edited. No task is
 #                   given: no model turn is spent
 #   SCENARIO=backup after the team, a task moved to w1's backup (scripts/app-run-backup.sh): w1
-#                   changed to a model its harness does not have, a task to its slot, the backup
+#                   given an argument of its own its harness does not know, a task to its slot,
 #                   finishes it, you are told once
 #   SCENARIO=team   a whole team instead (scripts/app-run-team.sh): a Chief on Claude Code, leads
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small

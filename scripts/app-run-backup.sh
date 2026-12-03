@@ -1,8 +1,9 @@
 # The backup scenario of scripts/app-run.sh (SCENARIO=backup), sourced by it after step 1 (the
 # team: one Lead and one standard team member of ROLE, w1). A task moves to a member's backup
 # only when the member cannot run it (the team spec's TEAM-29); here, with real harnesses:
-#   B1  w1 given a backup on the same harness and a model from its list; then w1 changed to a
-#       model its harness does not have, so that it cannot start;
+#   B1  w1 given a backup on the same harness and a model from its list; then w1 given an
+#       argument of its own its harness does not know, so that it ends as it starts (a model
+#       its harness does not list is refused, by cf4 and by the forms);
 #   B2  a task given to w1's slot by role and tier, from New task;
 #   B3  w1's terminal fails as it starts; the task moves to the backup, which finishes it in a
 #       terminal of its own; you get one line that it moved; w1 holds nothing.
@@ -10,7 +11,7 @@
 
 json() { printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
 BACKUP=w1-backup
-NO_MODEL=no-such-model-cf4-check
+WRONG_ARG=--no-such-flag-cf4
 
 # B1. The backup, and a w1 that cannot start.
 LISTED=$(q "print((M('w1')['model'] or ''))")
@@ -18,10 +19,10 @@ LISTED=$(q "print((M('w1')['model'] or ''))")
 cf team backup w1 --harness "$HARNESS" --model "$LISTED" --name "$BACKUP" > "$OUT/backup-add.txt" 2>&1 \
   || fail "the backup could not be added: $(head -2 "$OUT/backup-add.txt")"
 wait_for 30 "w1's backup on the board" "M('$BACKUP') and M('$BACKUP')['backupOf']=='w1'"
-cf team change w1 --harness "$HARNESS" --model "$NO_MODEL" > "$OUT/w1-change.txt" 2>&1 \
-  || fail "w1 could not be changed to a model its harness does not have: $(head -2 "$OUT/w1-change.txt")"
-wait_for 30 "w1 to be on $NO_MODEL" "M('w1')['model']=='$NO_MODEL'"
-pass "B1 w1 given the backup $BACKUP ($HARNESS, $LISTED), then changed to $NO_MODEL, a model $HARNESS does not have"
+cf team change w1 --harness "$HARNESS" --model "$LISTED" -- "$WRONG_ARG" > "$OUT/w1-change.txt" 2>&1 \
+  || fail "w1 could not be given its own argument: $(head -2 "$OUT/w1-change.txt")"
+wait_for 30 "w1 to hold $WRONG_ARG" "M('w1')['args']==['$WRONG_ARG']"
+pass "B1 w1 given the backup $BACKUP ($HARNESS, $LISTED), then its own argument $WRONG_ARG, which $HARNESS does not know"
 
 # B2. A task to w1's slot, by role and tier.
 door "window.__t.btn('New task'); return 1" > /dev/null || fail "no New task"
@@ -52,5 +53,5 @@ WHY=$(cf --json messages --all | python3 -c "import json,sys
 ms=json.load(sys.stdin)['messages']
 print(next(m['body'] for m in ms if m['to']=='you' and '$BACKUP' in m['body'])[:200].replace(chr(10), ' '))")
 door "window.__t.card('$TB'); return 1" > /dev/null 2>&1 || true
-pass "B3 w1 could not start $TB; it moved to $BACKUP, which finished it (moved.txt holds moved); you were told once: $WHY"
+pass "B3 w1's harness ended as it started, for $TB; it moved to $BACKUP, which finished it (moved.txt holds moved); you were told once: $WHY"
 finish 0
