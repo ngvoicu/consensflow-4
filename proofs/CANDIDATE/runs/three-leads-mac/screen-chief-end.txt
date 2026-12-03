@@ -1,0 +1,47 @@
+     punctuation-only input. Standard tester T-7 ran python3 -m unittest discover -s tests -t .: 22
+     tests, OK, exit 0. 
+     Checked by chief: Read textkit/slug.py (str.lower() then re [^a-z0-9]+ -> '-', strip '-') and
+     tests/test_slug.py (6 tests; the Kelvin test uses the real U+212A sign, confirmed with od). Ran
+     `python3 -m unittest discover -s tests -t .` in the project folder: Ran 22 tests, OK (6 slug +
+     roman + caesar). Spot-checked: 'Hello, World!'->'hello-world', '  --A__b--  '->'a-b', ''->'',
+     'Café 2024'->'caf-2024', 'Kelvin'->'kelvin', '!!!'->'', 'a---b'->'a-b'.
+
+  
+⏺ cf-board - say (MCP)(to: "you", body: "All three features of textkit are finished and checked:
+  textkit/slug.py slugify (lead1, T-1), textkit/roman.py to_roman (lead2, T-2), textkit/caesar.py
+  caesar plus textkit/__init__.py with __version__ = \"4.7.2\" (lead3, T-4). I ran `python3 -m
+  unittest discover -s tests -t .` in this folder myself: Ran 22 tests, OK — tests/test_slug.py,
+  tests/test_roman.py and tests/test_caesar.py all pass. I also read each file and spot-checked the
+  functions by hand.")
+  ⎿  m-32 is sent to you.
+
+  
+⏺ All three features of textkit are finished, and I've told you so on the board (m-32). I ran python3
+  -m unittest discover -s tests -t . in this folder myself: 22 tests ran and all passed.
+  
+  ┌──────────────────┬────────────────────────────────────────────────────────────┬───────┬──────┐
+  │     Feature      │                           Files                            │ Lead  │ Task │
+  ├──────────────────┼────────────────────────────────────────────────────────────┼───────┼──────┤
+  │ slugify          │ textkit/slug.py, tests/test_slug.py                        │ lead1 │ T-1  │
+  ├──────────────────┼────────────────────────────────────────────────────────────┼───────┼──────┤
+  │ to_roman         │ textkit/roman.py, tests/test_roman.py                      │ lead2 │ T-2  │
+  ├──────────────────┼────────────────────────────────────────────────────────────┼───────┼──────┤
+  │ caesar and the   │ textkit/caesar.py, textkit/__init__.py (__version__ =      │ lead3 │ T-4  │
+  │ version          │ "4.7.2"), tests/test_caesar.py                             │       │      │
+  └──────────────────┴────────────────────────────────────────────────────────────┴───────┴──────┘
+  
+  I read each file, tried each function on a few inputs by hand, and marked every feature checked on
+  the board.
+
+  I set two behaviours when answering the leads' questions:
+  - slugify: a character that lowercases to a–z is kept. So "Kelvin" spelled with the Kelvin sign (K)
+    becomes kelvin, and the test for this uses the real Kelvin sign.
+  - caesar: it does no type check on shift. It assumes a whole number and wraps it with shift % 26.
+
+✻ Churned for 14s · done 2:58 PM
+                                                                                       75625 tokens
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────────────────────────────────────────
+  cf4-claude-check Sonnet
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

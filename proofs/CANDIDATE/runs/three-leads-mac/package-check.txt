@@ -1,0 +1,2 @@
+slugify and to_roman do what was asked
+caesar does what was asked, and __version__ is the one you gave

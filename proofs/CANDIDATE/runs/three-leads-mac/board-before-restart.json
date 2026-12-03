@@ -1,0 +1,281 @@
+{
+  "reply": "board",
+  "board": {
+    "project": {
+      "slug": "cf4-claude-check",
+      "name": "cf4-claude-check",
+      "dir": "~/cf4-claude-check",
+      "description": null,
+      "paused": false
+    },
+    "members": [
+      {
+        "name": "chief",
+        "role": "chief",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "chief"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": null,
+        "modelName": "claude-sonnet-5-5",
+        "args": [],
+        "paneId": "7e6e7a5c-17cc-45cd-85a8-6906d52cca29",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "claude-code"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "7e6e7a5c-17cc-45cd-85a8-6906d52cca29",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "claude-code"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "lead1",
+        "role": "lead",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "lead"
+        ],
+        "backupOf": null,
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "low",
+        "modelName": "gpt-6.2-sol",
+        "args": [],
+        "paneId": "60015eee-588c-4118-b0c6-a4f2b022011f",
+        "running": true,
+        "status": {
+          "state": "working",
+          "app": "codex"
+        },
+        "unread": 1,
+        "held": "it is working",
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "60015eee-588c-4118-b0c6-a4f2b022011f",
+            "running": true,
+            "status": {
+              "state": "working",
+              "app": "codex"
+            },
+            "held": "it is working"
+          }
+        ]
+      },
+      {
+        "name": "lead2",
+        "role": "lead",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "lead"
+        ],
+        "backupOf": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": "0d550028-db78-4163-8c53-3b9f95e4cf97",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "pi"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "0d550028-db78-4163-8c53-3b9f95e4cf97",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "pi"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "lead3",
+        "role": "lead",
+        "ownHands": true,
+        "tier": null,
+        "roles": [
+          "lead"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-sonnet-5-5",
+        "effort": null,
+        "modelName": "claude-sonnet-5-5",
+        "args": [],
+        "paneId": "961c4c50-d164-4c70-bad7-dd1f87d52b4b",
+        "running": true,
+        "status": {
+          "state": "idle",
+          "app": "claude-code"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "961c4c50-d164-4c70-bad7-dd1f87d52b4b",
+            "running": true,
+            "status": {
+              "state": "idle",
+              "app": "claude-code"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "w1",
+        "role": "worker",
+        "ownHands": false,
+        "tier": "standard",
+        "roles": [
+          "worker"
+        ],
+        "backupOf": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": "f16b0186-7f37-48c2-948b-2ea438f79ae0",
+        "running": true,
+        "status": {
+          "state": "working",
+          "app": "pi"
+        },
+        "unread": 1,
+        "held": "it is working",
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": "T-3",
+            "paneId": "f16b0186-7f37-48c2-948b-2ea438f79ae0",
+            "running": true,
+            "status": {
+              "state": "working",
+              "app": "pi"
+            },
+            "held": "it is working"
+          }
+        ]
+      },
+      {
+        "name": "w2",
+        "role": "tester",
+        "ownHands": false,
+        "tier": "standard",
+        "roles": [
+          "tester"
+        ],
+        "backupOf": null,
+        "harness": "claude",
+        "model": "claude-haiku-5-5",
+        "effort": null,
+        "modelName": "claude-haiku-5-5",
+        "args": [],
+        "paneId": null,
+        "running": false,
+        "status": null,
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": []
+      }
+    ],
+    "tasks": [
+      {
+        "id": "T-1",
+        "title": "Feature 1: textkit/slug.py slugify",
+        "brief": "Build feature 1 of the Python package \"textkit\" in this project's folder, standard library only.\n\nWhat: textkit/slug.py with slugify(text) -> str: lowercase the text; each run of characters that are not a-z or 0-9 becomes one hyphen; no hyphen at either end. Examples: \"Hello, World!\" -> \"hello-world\"; \"  --A__b--  \" -> \"a-b\"; \"\" -> \"\"; \"Café 2024\" -> \"caf-2024\".\nTests: tests/test_slug.py, unittest, must pass with `python3 -m unittest discover -s tests -t .` run in the project folder. Do NOT create or edit textkit/__init__.py (lead3 alone writes it); textkit is used as a namespace package until then, so tests must import `from textkit.slug import slugify`. If tests/ needs an __init__.py for discovery with -t ., create tests/__init__.py only if it doesn't already exist (an empty file), and do not touch other features' files.\n\nHow you must work:\n1. Before you give out any task, ask me (the chief) one question about this feature with cf4 ask, and wait for my answer.\n2. Give the code (slug.py and tests/test_slug.py) to a standard worker, by role and tier (cf4 task new ... --role worker --tier standard), not by name. Tell that worker in its brief to ask you one question with cf4 ask before writing anything.\n3. Give the run of its tests to a standard tester, by role and tier (--role tester --tier standard); the tester reports the command and what it printed.\n4. When the tests pass, finish the feature with its evidence.",
+        "state": "waiting",
+        "assignee": "lead1",
+        "result": null,
+        "changedAtMs": 1796302572369,
+        "checked": null,
+        "routed": null
+      },
+      {
+        "id": "T-2",
+        "title": "Feature 2: textkit/roman.py to_roman",
+        "brief": "Build feature 2 of the Python package \"textkit\" in this project's folder, standard library only.\n\nWhat: textkit/roman.py with to_roman(n) -> str: the Roman numeral of n for 1 to 3999 (standard subtractive form: 4 -> \"IV\", 9 -> \"IX\", 40 -> \"XL\", 1994 -> \"MCMXCIV\", 3999 -> \"MMMCMXCIX\"), raising ValueError for any other number (0, negatives, 4000 and above).\nTests: tests/test_roman.py, unittest, must pass with `python3 -m unittest discover -s tests -t .` run in the project folder. Do NOT create or edit textkit/__init__.py (lead3 alone writes it); tests import `from textkit.roman import to_roman`. If tests/ needs an __init__.py for discovery with -t ., create tests/__init__.py only if it doesn't already exist (an empty file), and do not touch other features' files.\n\nHow you must work:\n1. Before you give out any task, ask me (the chief) one question about this feature with cf4 ask, and wait for my answer.\n2. Give the code (roman.py and tests/test_roman.py) to a standard worker, by role and tier (cf4 task new ... --role worker --tier standard), not by name. Tell that worker in its brief to ask you one question with cf4 ask before writing anything.\n3. Give the run of its tests to a standard tester, by role and tier (--role tester --tier standard); the tester reports the command and what it printed.\n4. When the tests pass, finish the feature with its evidence.",
+        "state": "working",
+        "assignee": "lead2",
+        "result": null,
+        "changedAtMs": 1796302575878,
+        "checked": null,
+        "routed": null
+      },
+      {
+        "id": "T-3",
+        "title": "Implement to_roman and unit tests",
+        "brief": "Implement Feature 2 in the project folder. Create textkit/roman.py with standard-library-only to_roman(n) -> str converting integers 1 through 3999 to standard subtractive Roman numerals and raising ValueError for all other numbers. Create tests/test_roman.py using unittest. Cover the listed examples, every single-symbol and subtractive value (1, 4, 5, 9, 10, 40, 50, 90, 100, 400, 500, 900, 1000), mixed values (such as 3, 14, 49, 444, 1994, 2024, 3888), bounds 1 and 3999, and invalid values 0, -1, 4000; optionally include a cheap round-trip/property-style check over 1..3999 if compatible with the package. Do not create or edit textkit/__init__.py; create tests/__init__.py only if needed and absent. Before writing anything, ask me (the lead) one question using cf4 ask, then proceed after the answer. Report changed files and test evidence when done.",
+        "state": "queued",
+        "assignee": "w1",
+        "result": null,
+        "changedAtMs": 1796302582840,
+        "checked": null,
+        "routed": {
+          "role": "worker",
+          "tier": "standard",
+          "asked": null
+        }
+      }
+    ],
+    "unreadForYou": 1,
+    "change": 52
+  }
+}

@@ -1,0 +1,47 @@
+     hands. Give out no task to anyone.
+     3. Run the test command yourself and finish the feature with
+     the command and what it printed.
+     Result: Asked chief (m-15→m-16: no shift validation, just %
+     26). Wrote textkit/caesar.py (caesar(text, shift), ASCII
+     letters only, case kept, others unchanged),
+     textkit/__init__.py (__version__ = "4.7.2" only, no imports,
+     so textkit.slug/roman unaffected), tests/__init__.py
+     (empty, was absent), tests/test_caesar.py (11 tests:
+     examples, wrap, negative, >26, case, non-letters incl. é,
+     empty, round trip, version). Ran 'python3 -m unittest
+     discover -s tests -t .' → 'Ran 11 tests in 0.000s / OK'.
+     Gap: slug/roman files not present yet, so not run together
+     with their tests.
+
+⏺ I've finished T-4 (the Caesar cipher feature for textkit) and
+  sent the result to the Chief. All 11 tests pass when I run
+  python3 -m unittest discover -s tests -t ..
+
+  One gap: lead1 and lead2 haven't added their textkit.slug and
+  textkit.roman files yet. So I haven't run all the tests
+  together; I only ran mine.
+
+  - The Chief's answer: I asked whether caesar should reject a
+    shift that isn't a whole number. The answer was no: just use
+    shift % 26 and don't add checks or tests for it.
+  - textkit/caesar.py: caesar(text, shift) moves a–z and A–Z
+    along the alphabet, wrapping round and keeping upper or lower
+    case. Everything else stays as it is: digits, spaces,
+    punctuation and accented letters like "é".
+  - textkit/__init__.py: contains only the docstring and
+    __version__ = "4.7.2", and imports nothing, so it shouldn't
+    get in the way of the slug and roman modules.
+  - tests/__init__.py: it didn't exist, so I created it empty.
+  - tests/test_caesar.py: covers all the examples from the brief
+    and wrapping at the end of the alphabet. It also tests
+    negative shifts, shifts over 26, keeping case, other
+    characters left alone, empty text, encoding then decoding
+    back to the original, and the version number.
+
+✻ Baked for 16s · done 2:57 PM
+                                                   60250 tokens
+─────────────────────────────────────────────────────────────────
+❯ 
+─────────────────────────────────────────────────────────────────
+  cf4-claude-check Sonnet
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

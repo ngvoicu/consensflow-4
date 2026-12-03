@@ -1,0 +1,144 @@
+m-1 · question from chief to you
+What should the Python package be named? (It will be the folder <name>/ holding slug.py, roman.py and caesar.py.)
+---
+m-2 · answer from you to chief
+textkit
+---
+m-3 · task from chief to lead1 · T-1
+T-1: Feature 1: textkit/slug.py slugify
+
+Build feature 1 of the Python package "textkit" in this project's folder, standard library only.
+
+What: textkit/slug.py with slugify(text) -> str: lowercase the text; each run of characters that are not a-z or 0-9 becomes one hyphen; no hyphen at either end. Examples: "Hello, World!" -> "hello-world"; "  --A__b--  " -> "a-b"; "" -> ""; "Café 2024" -> "caf-2024".
+Tests: tests/test_slug.py, unittest, must pass with `python3 -m unittest discover -s tests -t .` run in the project folder. Do NOT create or edit textkit/__init__.py (lead3 alone writes it); textkit is used as a namespace package until then, so tests must import `from textkit.slug import slugify`. If tests/ needs an __init__.py for discovery with -t ., create tests/__init__.py only if it doesn't already exist (an empty file), and do not touch other features' files.
+
+How you must work:
+1. Before you give out any task, ask me (the chief) one question about this feature with cf4 ask, and wait for my answer.
+2. Give the code (slug.py and tests/test_slug.py) to a standard worker, by role and tier (cf4 task new ... --role worker --tier standard), not by name. Tell that worker in its brief to ask you one question with cf4 ask before writing anything.
+3. Give the run of its tests to a standard tester, by role and tier (--role tester --tier standard); the tester reports the command and what it printed.
+4. When the tests pass, finish the feature with its evidence.
+---
+m-4 · task from chief to lead2 · T-2
+T-2: Feature 2: textkit/roman.py to_roman
+
+Build feature 2 of the Python package "textkit" in this project's folder, standard library only.
+
+What: textkit/roman.py with to_roman(n) -> str: the Roman numeral of n for 1 to 3999 (standard subtractive form: 4 -> "IV", 9 -> "IX", 40 -> "XL", 1994 -> "MCMXCIV", 3999 -> "MMMCMXCIX"), raising ValueError for any other number (0, negatives, 4000 and above).
+Tests: tests/test_roman.py, unittest, must pass with `python3 -m unittest discover -s tests -t .` run in the project folder. Do NOT create or edit textkit/__init__.py (lead3 alone writes it); tests import `from textkit.roman import to_roman`. If tests/ needs an __init__.py for discovery with -t ., create tests/__init__.py only if it doesn't already exist (an empty file), and do not touch other features' files.
+
+How you must work:
+1. Before you give out any task, ask me (the chief) one question about this feature with cf4 ask, and wait for my answer.
+2. Give the code (roman.py and tests/test_roman.py) to a standard worker, by role and tier (cf4 task new ... --role worker --tier standard), not by name. Tell that worker in its brief to ask you one question with cf4 ask before writing anything.
+3. Give the run of its tests to a standard tester, by role and tier (--role tester --tier standard); the tester reports the command and what it printed.
+4. When the tests pass, finish the feature with its evidence.
+---
+m-5 · question from chief to you
+Which version is the textkit package? (It goes into textkit/__init__.py as __version__.)
+---
+m-6 · question from lead2 to chief · T-2
+For Feature 2, should the worker’s tests cover only the explicitly listed boundary/examples and invalid values, or should they also include exhaustive/representative conversions across the full 1–3999 range?
+---
+m-7 · question from lead1 to chief · T-1
+Should slugify follow Python str.lower() before ASCII filtering even for Unicode characters that lowercase to ASCII, such as K becoming k?
+---
+m-8 · answer from chief to lead2 · T-2
+Representative, not exhaustive: cover the listed examples, every single-symbol and subtractive value (1,4,5,9,10,40,50,90,100,400,500,900,1000), a handful of mixed values (e.g. 3, 14, 49, 444, 1994, 2024, 3888), both bounds 1 and 3999, and invalid values 0, -1, 4000. Optionally add one round-trip check over 1..3999 (each result non-empty, only IVXLCDM, all distinct) — that is cheap and catches gaps.
+---
+m-9 · answer from chief to lead1 · T-1
+Yes. Apply plain str.lower() to the whole text first, then replace each run of characters outside a-z0-9 with one hyphen, then strip hyphens at both ends. So the Kelvin sign "K" lowercases to "k" and is kept ("Kelvin" -> "kelvin"); "É" lowercases to "é", which is not a-z and becomes a hyphen. No Unicode normalization or transliteration. A test for the Kelvin case is welcome.
+---
+m-10 · task from lead2 to w1 · T-3
+T-3: Implement to_roman and unit tests
+
+Implement Feature 2 in the project folder. Create textkit/roman.py with standard-library-only to_roman(n) -> str converting integers 1 through 3999 to standard subtractive Roman numerals and raising ValueError for all other numbers. Create tests/test_roman.py using unittest. Cover the listed examples, every single-symbol and subtractive value (1, 4, 5, 9, 10, 40, 50, 90, 100, 400, 500, 900, 1000), mixed values (such as 3, 14, 49, 444, 1994, 2024, 3888), bounds 1 and 3999, and invalid values 0, -1, 4000; optionally include a cheap round-trip/property-style check over 1..3999 if compatible with the package. Do not create or edit textkit/__init__.py; create tests/__init__.py only if needed and absent. Before writing anything, ask me (the lead) one question using cf4 ask, then proceed after the answer. Report changed files and test evidence when done.
+---
+m-11 · answer from you to chief
+4.7.2
+---
+m-12 · question from w1 to lead2 · T-3
+Should I include the optional full 1..3999 round-trip/property-style test, or keep the suite to the explicitly requested examples and invalid cases?
+---
+m-13 · answer from lead2 to w1 · T-3
+Include the optional full 1..3999 round-trip/property-style test if it remains cheap and standard-library-only; otherwise prioritize the explicitly requested examples, boundaries, and invalid cases.
+---
+m-14 · task from chief to lead3 · T-4
+T-4: Feature 3: textkit/caesar.py + __init__.py (4.7.2)
+
+Build feature 3 of the Python package "textkit" in this project's folder, standard library only.
+
+What:
+1. textkit/caesar.py with caesar(text, shift) -> str: each letter a-z and A-Z is moved `shift` places along the alphabet, wrapping round and keeping its case; any other character (digits, spaces, punctuation, non-ASCII letters like "é") is unchanged; shift may be negative or larger than 26 (use modulo 26). Examples: caesar("abc", 1) -> "bcd"; caesar("xyz", 3) -> "abc"; caesar("Hello, World!", 13) -> "Uryyb, Jbeyq!"; caesar("abc", -1) -> "zab"; caesar("abc", 27) -> "bcd"; caesar(caesar(t, k), -k) == t.
+2. textkit/__init__.py — you alone write this file — holding __version__ = "4.7.2" (exactly this version, given by the person). Keep it minimal; it must not break imports of textkit.slug and textkit.roman, which lead1 and lead2 are building in parallel (do not touch their files).
+3. tests/test_caesar.py, unittest, covering the above (including negative, >26, case preservation, non-letters unchanged, round trip) and that textkit.__version__ == "4.7.2". All tests must pass with `python3 -m unittest discover -s tests -t .` run in the project folder. If tests/__init__.py is needed and does not already exist, create it empty; never overwrite it.
+
+How you must work:
+1. First ask me (the chief) one question about this feature with cf4 ask, and wait for my answer.
+2. Then write the code and the tests yourself, with your own hands. Give out no task to anyone.
+3. Run the test command yourself and finish the feature with the command and what it printed.
+---
+m-15 · question from lead3 to chief · T-4
+For caesar(text, shift): should shift be required to be an int (raise TypeError for e.g. a float or bool), or should I accept anything usable with % 26 and not validate?
+---
+m-16 · answer from chief to lead3 · T-4
+Don't validate. Treat shift as an int and just use shift % 26; no TypeError checks, and no tests for non-int shifts. Keep the function simple.
+---
+m-17 · task from lead1 to w1 · T-5
+T-5: Implement and unit-test textkit.slug.slugify
+
+Before writing anything, ask me one question with cf4 ask and wait for my answer. In this project implement textkit/slug.py with slugify(text) -> str using the standard library only. Apply plain str.lower() to the whole string first, replace each run outside ASCII a-z0-9 with one hyphen, then strip end hyphens. No Unicode normalization or transliteration. Add unittest coverage in tests/test_slug.py importing from textkit.slug import slugify. Cover "Hello, World!" -> "hello-world", "  --A__b--  " -> "a-b", "" -> "", "Café 2024" -> "caf-2024", and "Kelvin" -> "kelvin". Discovery command is python3 -m unittest discover -s tests -t . in the project folder. Create an empty tests/__init__.py only if absent and needed for discovery. Do not edit or create textkit/__init__.py or touch other features’ files. Report changed files when done so I can hand off to the tester.
+---
+m-18 · question from w1 to lead1 · T-5
+Should slugify preserve a leading/trailing hyphen when the input contains only punctuation, or should stripping end hyphens yield an empty string as implied by the stated rules?
+---
+m-19 · result from lead3 to chief · T-4
+T-4 is finished by its lead, lead3: Asked chief (m-15→m-16: no shift validation, just % 26). Wrote textkit/caesar.py (caesar(text, shift), ASCII letters only, case kept, others unchanged), textkit/__init__.py (__version__ = "4.7.2" only, no imports, so textkit.slug/roman unaffected), tests/__init__.py (empty, was absent), tests/test_caesar.py (11 tests: examples, wrap, negative, >26, case, non-letters incl. é, empty, round trip, version). Ran 'python3 -m unittest discover -s tests -t .' → 'Ran 11 tests in 0.000s / OK'. Gap: slug/roman files not present yet, so not run together with their tests.
+
+This is the feature's one result; lead3 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-4 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-4 "<the defect, and how to see it>". It goes to lead3, beside whatever it is doing now.
+---
+m-20 · note from chief to you · T-4
+T-4, finished by lead3, is checked. What I verified myself: Read textkit/caesar.py and textkit/__init__.py (__version__ = "4.7.2", nothing else). Ran `python3 -m unittest discover -s tests -t .` in the project folder: Ran 11 tests, OK. Spot-checked by hand: caesar('Hello, World!',13) -> 'Uryyb, Jbeyq!', caesar('xyz',-55) -> 'uvw', caesar('ÉaZ',1) -> 'ÉbA'. Full-suite run with slug/roman still pending their features.
+---
+m-21 · answer from lead1 to w1 · T-5
+Return an empty string. A run of punctuation becomes one hyphen, and stripping end hyphens removes it. Please cover punctuation-only input in tests.
+---
+m-22 · result from w1 to lead2 · T-3
+T-3 is done: Implemented textkit/roman.py and tests/test_roman.py with standard subtractive conversion, validation, requested examples/bounds/invalid cases, and a 1..3999 round-trip test; python3 -m unittest discover -s tests -v passes all 16 tests.
+---
+m-23 · task from lead2 to w2 · T-6
+T-6: Run Feature 2 test suite
+
+Run the Feature 2 tests from the project folder as an independent verification. Execute exactly `python3 -m unittest discover -s tests -t .` and report the command and its complete relevant output, including the number of tests run and whether it passed. Do not modify project files.
+---
+m-24 · result from w1 to lead1 · T-5
+T-5 is done: Implemented textkit/slug.py and added tests/test_slug.py (including punctuation-only coverage); python3 -m unittest discover -s tests -t . passes all 22 tests.
+---
+m-25 · result from w2 to lead2 · T-6
+T-6 is done: PASS: python3 -m unittest discover -s tests -t . ran 22 tests in 0.013s, result OK, exit code 0. No project files modified.
+---
+m-26 · task from lead1 to w2 · T-7
+T-7: Verify Feature 1 slugify tests
+
+From the project folder run exactly python3 -m unittest discover -s tests -t . against the implementation and tests from T-5. Confirm that the six slugify cases are included, and report the command, what it printed, and its exit status. Report any failure without editing project files.
+---
+m-27 · result from lead2 to chief · T-2
+T-2 is finished by its lead, lead2: Implemented textkit/roman.py with validated standard subtractive to_roman for 1–3999 and tests/test_roman.py covering required cases plus full-range round-trip; reviewed files and ran `python3 -m unittest discover -s tests -t .` independently (22 tests, OK, exit code 0), with tester T-6 confirming the same.
+
+This is the feature's one result; lead2 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-2 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-2 "<the defect, and how to see it>". It goes to lead2, beside whatever it is doing now.
+---
+m-28 · result from w2 to lead1 · T-7
+T-7 is done: PASS: python3 -m unittest discover -s tests -t . ran 22 tests, all OK, exit status 0. The six slugify cases are present and passed: test_basic, test_collapses_non_alphanumeric_runs, test_empty, test_lowercase_unicode_before_filtering, test_non_ascii_characters_are_replaced, test_punctuation_only. No project files edited.
+---
+m-29 · note from chief to you · T-2
+T-2, finished by lead2, is checked. What I verified myself: Read textkit/roman.py (greedy subtractive table, ValueError outside 1..3999 and for non-ints/bools). Ran `python3 -m unittest discover -s tests -t .` in the project folder: Ran 22 tests, OK (roman + caesar). Spot-checked by hand: 1,4,9,14,40,90,400,900,1994,2024,3888,3999 -> I, IV, IX, XIV, XL, XC, CD, CM, MCMXCIV, MMXXIV, MMMDCCCLXXXVIII, MMMCMXCIX; 0, -1, 4000 each raise ValueError.
+---
+m-30 · result from lead1 to chief · T-1
+T-1 is finished by its lead, lead1: Implemented slugify and six unit cases including Unicode lowercasing and punctuation-only input. Standard tester T-7 ran python3 -m unittest discover -s tests -t .: 22 tests, OK, exit 0.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it, and when, is yours to decide. When you have verified it yourself, record what you verified: cf4 task check T-1 "<what you verified yourself, and how>". The board shows it checked, and tells the person. If you find a defect, send it back: cf4 task rework T-1 "<the defect, and how to see it>". It goes to lead1, beside whatever it is doing now.
+---
+m-31 · note from chief to you · T-1
+T-1, finished by lead1, is checked. What I verified myself: Read textkit/slug.py (str.lower() then re [^a-z0-9]+ -> '-', strip '-') and tests/test_slug.py (6 tests; the Kelvin test uses the real U+212A sign, confirmed with od). Ran `python3 -m unittest discover -s tests -t .` in the project folder: Ran 22 tests, OK (6 slug + roman + caesar). Spot-checked: 'Hello, World!'->'hello-world', '  --A__b--  '->'a-b', ''->'', 'Café 2024'->'caf-2024', 'Kelvin'->'kelvin', '!!!'->'', 'a---b'->'a-b'.
+---
+m-32 · note from chief to you
+All three features of textkit are finished and checked: textkit/slug.py slugify (lead1, T-1), textkit/roman.py to_roman (lead2, T-2), textkit/caesar.py caesar plus textkit/__init__.py with __version__ = "4.7.2" (lead3, T-4). I ran `python3 -m unittest discover -s tests -t .` in this folder myself: Ran 22 tests, OK — tests/test_slug.py, tests/test_roman.py and tests/test_caesar.py all pass. I also read each file and spot-checked the functions by hand.
+---

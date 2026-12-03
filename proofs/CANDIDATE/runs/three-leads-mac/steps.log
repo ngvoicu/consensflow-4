@@ -1,0 +1,13 @@
+picked: "the Chief: claude claude-sonnet-5-5 at its own effort";"lead 1: codex gpt-6.2-sol at low";"lead 2: pi openai/gpt-5.6-luna at its own effort";"lead 3: claude claude-sonnet-5-5 at its own effort";"worker 1: pi openai/gpt-5.6-luna at its own effort";"worker 2: claude claude-haiku-5-5 at its own effort";
+answered m-1 in the inbox: textkit
+held for the restart: m-5 from chief: Which version is the textkit package? (It goes into textkit/__init__.py as __version__.)
+stop 1: the host's process before it: 29234
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on <run>/home/host.sock)
+stop 1: the host's process 29234 has ended (looked 0 more s after the board went quiet)
+the reopened window's question strips: "1One message was written to you on the board.in the inboxRead it"
+answered m-5 in the inbox: 4.7.2
+stop 2: the host's process before it: 43096
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on <run>/home/host.sock)
+stop 2: the host's process 43096 has ended (looked 1 more s after the board went quiet)
