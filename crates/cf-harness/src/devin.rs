@@ -4,6 +4,17 @@
 //! runs. It has no door of its own, so the board's one line is typed. It has no flag that
 //! adds to its instructions or adds an MCP server for one launch: the agent reads the member's
 //! role text with its first inbox, and reaches the board by the `cf4` command.
+//!
+//! Its conversation is kept by its export. Devin names each session itself and hands the name
+//! to no command; with `--export <file>` it writes the conversation it is in to that file,
+//! under the session's id, at each turn's end, whichever conversation that is (a `/new` typed
+//! in its terminal writes the new one there). The board reads the id there and takes the
+//! conversation up with `--resume <id>`, and reads what was said there for the history: Devin's
+//! own store (`cli/sessions.db`) is never opened. Seen on Devin 3000.16.11, 2026-12-03: the
+//! export is written by the time Devin reports the turn ended; a resumed launch exports the
+//! earlier turns too, and comes back in the mode it was started with.
+
+use std::path::{Path, PathBuf};
 
 use cf_proto::models::{ModelChoice, ModelListing};
 use serde_json::Value;
@@ -111,6 +122,61 @@ fn models_listed(text: &str, at: i64) -> Result<ModelListing, String> {
     parse(&listed, at)
 }
 
+/// Where Devin is told to export the conversation of the terminal whose launch folder is
+/// `launch_dir`: beside the folder, which is made fresh at each start, so that what was said
+/// is there to read until the next turn writes it again.
+fn export_beside(launch_dir: &Path) -> Option<PathBuf> {
+    let name = launch_dir.file_name()?.to_string_lossy();
+    Some(launch_dir.parent()?.join(format!("{name}{EXPORT_AFTER}")))
+}
+
+/// What follows the launch folder's name in its export's.
+const EXPORT_AFTER: &str = ".devin-conversation.json";
+
+/// Devin's export, read whole: what it calls the conversation, and its steps.
+fn exported(text: &str) -> Result<(String, Vec<Value>), String> {
+    let not_whole =
+        |why: &str| format!("Devin's export could not be read whole ({why}): it is written again at each turn's end");
+    let mut read: Value = serde_json::from_str(text).map_err(|error| not_whole(&error.to_string()))?;
+    let name = read.get("session_id").and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned);
+    match (name, read.get_mut("steps").map(Value::take)) {
+        (Some(name), Some(Value::Array(steps))) => Ok((name, steps)),
+        _ => Err(not_whole("it names no session, or has no steps")),
+    }
+}
+
+/// What a step of Devin's export says, in its order: the person's words; or the agent's
+/// reasoning, its words, then each tool it called (its name and what was asked of it, never
+/// what the tool gave back). Devin's own text (its instructions, its rules, its skills, the
+/// session's details: the `system` steps) is left out.
+fn step_entries(step: &Value, entries: &mut Vec<crate::record::Entry>) {
+    use crate::record::{Entry, Who};
+    let at_ms = step.get("timestamp").and_then(Value::as_str).and_then(crate::record::iso_ms);
+    let text = |name: &str| step.get(name).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
+    let mut add = |who, text: &str| entries.push(Entry { who, text: text.to_owned(), at_ms });
+    match step.get("source").and_then(Value::as_str) {
+        Some("user") => {
+            if let Some(said) = text("message") {
+                add(Who::Person, said);
+            }
+        }
+        Some("agent") => {
+            if let Some(reasoning) = text("reasoning_content") {
+                add(Who::Reasoning, reasoning);
+            }
+            if let Some(said) = text("message") {
+                add(Who::Agent, said);
+            }
+            for call in step.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(name) = call.get("function_name").and_then(Value::as_str) {
+                    add(Who::Tool, &crate::record::tool_call(name, call.get("arguments")));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "--process-model in-process",
@@ -130,20 +196,51 @@ const FLAGS: &[Flag] = &[
               nothing is saved. Always: the team member's own word on it is dropped",
     },
     Flag { flag: "--model <model>", why: "only when the team member names a model" },
+    Flag {
+        flag: "--export <its launch folder>.devin-conversation.json",
+        why: "Devin writes the conversation it is in there, under the session's id, at each turn's \
+              end: the board reads the id to come back to it, and what was said for the history, \
+              and never opens Devin's own store. Beside the launch folder, which is made fresh at \
+              each start. Only where the board keeps the conversation: the team member's own \
+              --export is dropped",
+    },
+    Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
 ];
 
 pub struct Devin;
 
 impl Harness for Devin {
-    /// None read: Devin keeps what was said in a database of its own.
+    /// Its export, beside the terminal's launch folder: one file, whichever conversation it is
+    /// of ([`Harness::record_names`] says which).
     fn record_at(
         &self,
-        _place: &crate::record::RecordPlace<'_>,
+        place: &crate::record::RecordPlace<'_>,
         _name: &str,
     ) -> Result<crate::record::RecordAt, String> {
-        Err("Devin keeps what was said in a database of its own (cli/sessions.db), which ConsensFlow 4 does not read: \
-             nothing of it is kept"
-            .to_owned())
+        place.launch_dir.and_then(export_beside).map(crate::record::RecordAt::File).ok_or_else(|| {
+            "Devin's record is the export it writes beside its terminal's launch folder, and no launch folder was \
+             named"
+                .to_owned()
+        })
+    }
+
+    fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
+        let mut entries = Vec::new();
+        if let Ok((_, steps)) = exported(text) {
+            for step in &steps {
+                step_entries(step, &mut entries);
+            }
+        }
+        entries
+    }
+
+    fn record_names(&self, text: &str) -> Result<Option<String>, String> {
+        exported(text).map(|(name, _)| Some(name))
+    }
+
+    /// By `devin --help` (3000.16.11): the options that say which conversation it is to be in.
+    fn names_a_conversation(&self, own_args: &[String]) -> bool {
+        crate::any_option(own_args, &["-r", "--resume", "-c", "--continue"])
     }
 
     fn id(&self) -> &'static str {
@@ -158,7 +255,7 @@ impl Harness for Devin {
     fn pick_flags(&self) -> crate::pick::PickFlags {
         crate::pick::PickFlags {
             model: &["--model"],
-            fixed: &["--permission-mode", "--respect-workspace-trust"],
+            fixed: &["--permission-mode", "--respect-workspace-trust", "--export"],
             ..Default::default()
         }
     }
@@ -189,10 +286,22 @@ impl Harness for Devin {
             args.push("--model".to_owned());
             args.push(model.to_owned());
         }
+        // The conversation: exported beside the launch folder, where the board reads Devin's
+        // own name for it; taken up by that name.
+        let conversation = match (member.conversation, export_beside(member.launch_dir)) {
+            (Some(conversation), Some(export)) => {
+                if let crate::Conversation::TakeUp { name } = conversation {
+                    args.extend(["--resume".to_owned(), name.to_owned()]);
+                }
+                args.extend(["--export".to_owned(), export.to_string_lossy().into_owned()]);
+                crate::Named::FromItsRecord
+            }
+            _ => crate::Named::NotKept,
+        };
         args.extend(member.args.iter().cloned());
 
         LaunchSpec {
-            conversation: crate::Named::NotKept,
+            conversation,
             program: "devin".to_owned(),
             args,
             env: member.agent_env.to_vec(),
@@ -207,27 +316,158 @@ impl Harness for Devin {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
-    /// Devin keeps what was said in a database of its own, which ConsensFlow 4 does not read:
-    /// a history says so, for each of its conversations.
-    #[test]
-    fn its_record_is_said_not_to_be_read_and_why() {
-        let place = crate::record::RecordPlace {
-            home: std::path::Path::new("/made/up/home"),
+    fn place(launch_dir: Option<&Path>) -> crate::record::RecordPlace<'_> {
+        crate::record::RecordPlace {
+            home: Path::new("/made/up/home"),
             claude_config: None,
             codex_home: None,
             pi_sessions: None,
             data_home: None,
             profile: None,
-            cwd: std::path::Path::new("/made/up/project"),
-        };
+            cwd: Path::new("/made/up/project"),
+            launch_dir,
+        }
+    }
+
+    /// Devin writes the conversation it is in to the file `--export` names, whichever it is:
+    /// its record is that file, beside the terminal's launch folder (which is made fresh at
+    /// each start), and is found by the launch, not by the conversation's name.
+    #[test]
+    fn its_record_is_its_export_beside_the_launch_folder() {
         assert_eq!(
-            Devin.record_at(&place, "c-1"),
-            Err("Devin keeps what was said in a database of its own (cli/sessions.db), which ConsensFlow 4 does not read: nothing of it is kept".to_owned())
+            Devin.record_at(&place(Some(Path::new("/launch/demo/lead1"))), "four-fall"),
+            Ok(crate::record::RecordAt::File(PathBuf::from("/launch/demo/lead1.devin-conversation.json")))
         );
+        assert_eq!(
+            Devin.record_at(&place(Some(Path::new("/launch/demo/w1.T-7"))), "four-fall"),
+            Ok(crate::record::RecordAt::File(PathBuf::from("/launch/demo/w1.T-7.devin-conversation.json")))
+        );
+        let why = Devin.record_at(&place(None), "four-fall").unwrap_err();
+        assert!(why.contains("beside its terminal's launch folder"), "{why}");
+    }
+
+    /// What Devin 3000.16.11 exported of a conversation taken up once (the probe of 2026-12-03,
+    /// in a scratch folder; Devin's own instructions left out, the home folder masked).
+    const EXPORTED: &str = include_str!("../tests/fixtures/records/devin-export.json");
+
+    #[test]
+    fn its_export_tells_what_was_said_its_reasoning_and_its_tool_calls_and_none_of_devins_own_text() {
+        use crate::record::{Entry, Who};
+        let at = |time: &str| crate::record::iso_ms(time);
+        let command = "env | cut -d= -f1 | grep -i -E 'devin|session|chisel|conv|thread|agent' | sort";
+        let listed = "```\nAI_AGENT\nCHISEL_SESSION_DB\nCLAUDE_CODE_CHILD_SESSION\nCLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS\n\
+                      CLAUDE_CODE_SESSION_ATTENDED\nCLAUDE_CODE_SESSION_ID\nCLAUDE_CODE_SUBAGENT_MODEL\nDEVIN_TRACEPARENT\n```";
+        let entry = |who, text: &str, time: &str| Entry { who, text: text.to_owned(), at_ms: at(time) };
+        assert_eq!(
+            Devin.record_entries(EXPORTED),
+            [
+                entry(
+                    Who::Person,
+                    &format!("Run exactly this shell command once: {command}. Then reply with its output exactly, nothing else."),
+                    "2026-12-03T13:59:09.500386+00:00"
+                ),
+                entry(
+                    Who::Reasoning,
+                    "I need to execute a shell command precisely as given and return only its output.",
+                    "2026-12-03T13:59:09.509632334+00:00"
+                ),
+                entry(
+                    Who::Tool,
+                    &crate::record::tool_call("exec", Some(&serde_json::json!({ "command": command }))),
+                    "2026-12-03T13:59:09.509632334+00:00"
+                ),
+                entry(
+                    Who::Reasoning,
+                    "The user wants the output to be exact, with no extraneous information. This means I need to ensure my \
+                     response is precisely what they're asking for and nothing more.",
+                    "2026-12-03T13:59:12.901880209+00:00"
+                ),
+                entry(Who::Agent, listed, "2026-12-03T13:59:12.901880209+00:00"),
+                entry(Who::Person, "Reply with exactly: SECOND", "2026-12-03T13:59:37.221256+00:00"),
+                entry(
+                    Who::Reasoning,
+                    "The user's request is straightforward: reply with the exact string \"SECOND.\" This seems like a simple, \
+                     harmless instruction.",
+                    "2026-12-03T13:59:37.226066833+00:00"
+                ),
+                entry(Who::Agent, "SECOND", "2026-12-03T13:59:37.226066833+00:00"),
+            ]
+        );
+        assert!(at("2026-12-03T13:59:09.500386+00:00").is_some());
+    }
+
+    /// The export names the conversation it is of. Read whole or not at all: it is one document,
+    /// written again at each turn's end, so its end alone, or it half written, is not read.
+    #[test]
+    fn its_export_names_its_conversation_and_one_not_read_whole_is_not_read() {
+        assert_eq!(Devin.record_names(EXPORTED), Ok(Some("busy-crayfish".to_owned())));
+        let half = &EXPORTED[..EXPORTED.len() / 2];
+        let back_half = &EXPORTED[EXPORTED.len() / 2..];
+        for text in [half, back_half, "", "[]", "{\"steps\": []}"] {
+            let why = Devin.record_names(text).unwrap_err();
+            assert!(why.contains("Devin's export"), "{why}");
+            assert_eq!(Devin.record_entries(text), [], "{text:?}");
+        }
+    }
+
+    fn launched(conversation: Option<crate::Conversation<'_>>, own: &[String]) -> LaunchSpec {
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "pass".to_owned())];
+        Devin.launch(&MemberLaunch {
+            conversation,
+            model: None,
+            effort: None,
+            args: own,
+            cwd: Path::new("/work/demo"),
+            launch_dir: Path::new("/launch/demo/lead1"),
+            cf4: Path::new("/bin/cf4"),
+            agent_env: &agent_env,
+            mcp: None,
+            role_brief: "You are a lead.",
+        })
+    }
+
+    /// A conversation the board keeps: Devin is told where to export it, beside the launch
+    /// folder; a new one is named by Devin, and the board reads the name there; one to come
+    /// back to is taken up by it with `--resume`. Asked for none, it adds neither.
+    #[test]
+    fn a_kept_conversation_is_exported_beside_the_launch_folder_and_taken_up_by_its_id() {
+        let export = ["--export".to_owned(), "/launch/demo/lead1.devin-conversation.json".to_owned()];
+        let new = launched(Some(crate::Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" }), &[]);
+        assert_eq!(new.conversation, crate::Named::FromItsRecord);
+        assert!(new.args.windows(2).any(|pair| pair == export), "{:?}", new.args);
+        assert!(!new.args.iter().any(|arg| arg == "--resume" || arg.contains("0d6f4f3e")), "{:?}", new.args);
+        let again = launched(Some(crate::Conversation::TakeUp { name: "four-fall" }), &["--verbose".to_owned()]);
+        assert_eq!(again.conversation, crate::Named::FromItsRecord);
+        assert!(again.args.windows(2).any(|pair| pair == export), "{:?}", again.args);
+        assert!(again.args.windows(2).any(|pair| pair == ["--resume", "four-fall"]), "{:?}", again.args);
+        // The person's own arguments stay last.
+        assert_eq!(again.args.last().map(String::as_str), Some("--verbose"));
+        let none = launched(None, &[]);
+        assert_eq!(none.conversation, crate::Named::NotKept);
+        assert!(!none.args.iter().any(|arg| arg == "--export" || arg == "--resume"), "{:?}", none.args);
+    }
+
+    /// A member's own `--export` would take the board's record away from it: it is dropped. Its
+    /// own `--resume`, `-r`, `--continue` or `-c` says which conversation Devin is to be in: the
+    /// board then adds none of its own, and keeps none.
+    #[test]
+    fn a_members_own_export_is_dropped_and_its_own_resume_names_the_conversation() {
+        let own = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect::<Vec<String>>();
+        for words in [&["--export", "/tmp/mine.json", "--verbose"][..], &["--export=/tmp/mine.json", "--verbose"]] {
+            assert_eq!(Devin.own_pick(&own(words)).rest, ["--verbose"], "{words:?}");
+        }
+        for words in
+            [&["--resume", "four-fall"][..], &["--resume=four-fall"], &["-r", "four-fall"], &["-c"], &["--continue"]]
+        {
+            assert!(Devin.names_a_conversation(&own(words)), "{words:?}");
+        }
+        for words in [&["--verbose"][..], &[], &["--", "--resume"], &["--resumed"]] {
+            assert!(!Devin.names_a_conversation(&own(words)), "{words:?}");
+        }
     }
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {

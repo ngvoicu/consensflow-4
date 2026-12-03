@@ -51,7 +51,9 @@ impl Folders {
         })
     }
 
-    pub fn place<'a>(&'a self, cwd: &'a Path) -> RecordPlace<'a> {
+    /// Where records are looked for, for the terminal whose launch folder is `launch_dir`
+    /// where one is meant (a harness told where to write its record writes it beside it).
+    pub fn place<'a>(&'a self, cwd: &'a Path, launch_dir: Option<&'a Path>) -> RecordPlace<'a> {
         RecordPlace {
             home: &self.home,
             claude_config: Some(&self.claude_config),
@@ -60,6 +62,7 @@ impl Folders {
             data_home: Some(&self.data_home),
             profile: self.profile.as_deref(),
             cwd,
+            launch_dir,
         }
     }
 }
@@ -129,7 +132,29 @@ pub(crate) fn record_text(
         }
         RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with).map_err(tilde)?,
     };
-    read_end(&path, most).map_err(tilde)
+    let (text, cut) = read_end(&path, most).map_err(tilde)?;
+    // A record that says which conversation it is of (one file, whichever it is: Devin's
+    // export) is read for that one only, and only whole.
+    match harness.record_names(&text) {
+        Err(why) => Err(why),
+        Ok(Some(of)) if of != name => {
+            Err(format!("its record there is now of another conversation ({of}): not read for this one"))
+        }
+        Ok(_) => Ok((text, cut)),
+    }
+}
+
+/// What a terminal's harness calls the conversation it is in, where its record says it and
+/// is found by the terminal's launch alone (Devin's export, whichever conversation it is of:
+/// [`Named::FromItsRecord`](cf_harness::Named::FromItsRecord)); none where it does not, or
+/// cannot be read whole now.
+pub(crate) fn name_in_record(harness: &dyn Harness, place: &RecordPlace<'_>) -> Option<String> {
+    let path = match harness.record_at(place, "").ok()? {
+        RecordAt::File(path) => path,
+        RecordAt::Under { .. } => return None,
+    };
+    let (text, _) = read_end(&path, crate::said::COPY_MOST).ok()?;
+    harness.record_names(&text).ok().flatten()
 }
 
 /// One line, as a history tells it (masked when it was kept, and again here for a line kept by
@@ -502,6 +527,7 @@ mod tests {
             data_home: None,
             profile: None,
             cwd: tmp.path(),
+            launch_dir: None,
         };
         let pi = cf_harness::all().into_iter().find(|harness| harness.id() == "pi").unwrap();
         let why = record_text(pi.as_ref(), &place, "abc", 100).unwrap_err();
@@ -510,6 +536,46 @@ mod tests {
             why,
             format!("its record was not found under ~{}", &looked[tmp.path().display().to_string().len()..])
         );
+    }
+
+    /// Devin's record is one file beside the terminal's launch folder, whichever conversation it
+    /// is of: one of another conversation is not read for this one, and one that cannot be read
+    /// whole (half written, or its end only) is not read at all. Its own conversation's is; and
+    /// its name is read from it, by the launch alone.
+    #[test]
+    fn a_record_that_names_its_conversation_is_read_only_for_that_one_and_only_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = tmp.path().join("launches/demo/lead1");
+        let place = RecordPlace {
+            home: tmp.path(),
+            claude_config: None,
+            codex_home: None,
+            pi_sessions: None,
+            data_home: None,
+            profile: None,
+            cwd: tmp.path(),
+            launch_dir: Some(&launch),
+        };
+        let devin = cf_harness::all().into_iter().find(|harness| harness.id() == "devin").unwrap();
+        let export = tmp.path().join("launches/demo/lead1.devin-conversation.json");
+        std::fs::create_dir_all(export.parent().unwrap()).unwrap();
+        assert_eq!(name_in_record(devin.as_ref(), &place), None, "none yet");
+        let of = |name: &str| {
+            format!(
+                r#"{{"session_id": "{name}", "steps": [{{"source": "user", "message": "Hello.", "timestamp": "2026-12-03T13:59:09Z"}}]}}"#
+            )
+        };
+        std::fs::write(&export, of("four-fall")).unwrap();
+        assert_eq!(name_in_record(devin.as_ref(), &place).as_deref(), Some("four-fall"));
+        assert_eq!(record_text(devin.as_ref(), &place, "four-fall", 1 << 20).unwrap(), (of("four-fall"), false));
+        let why = record_text(devin.as_ref(), &place, "busy-crayfish", 1 << 20).unwrap_err();
+        assert_eq!(why, "its record there is now of another conversation (four-fall): not read for this one");
+        // Its end alone is not it.
+        let why = record_text(devin.as_ref(), &place, "four-fall", 40).unwrap_err();
+        assert!(why.starts_with("Devin's export could not be read whole"), "{why}");
+        std::fs::write(&export, &of("four-fall")[..30]).unwrap();
+        assert!(record_text(devin.as_ref(), &place, "four-fall", 1 << 20).is_err());
+        assert_eq!(name_in_record(devin.as_ref(), &place), None);
     }
 
     #[test]

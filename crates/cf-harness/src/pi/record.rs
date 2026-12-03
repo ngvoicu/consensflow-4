@@ -412,6 +412,7 @@ mod tests {
             data_home: None,
             profile: None,
             cwd: Path::new("/made/up/project"),
+            launch_dir: None,
         }
     }
 

@@ -137,6 +137,10 @@ pub struct RecordPlace<'a> {
     pub profile: Option<&'a std::path::Path>,
     /// The project's folder, canonical.
     pub cwd: &'a std::path::Path,
+    /// The launch folder of the terminal whose record is meant, where the host knows it: a
+    /// harness told where to write its record (Devin's `--export`) writes it beside that
+    /// folder, which is made fresh at each start.
+    pub launch_dir: Option<&'a std::path::Path>,
 }
 
 /// Where one conversation's record is, by the harness's exact name for it.

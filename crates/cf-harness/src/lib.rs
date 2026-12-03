@@ -100,6 +100,11 @@ pub enum Named {
     /// agent's own calls (Codex's thread, handed to the agent's commands and to the
     /// board's tools). Known from the agent's first call on; kept when it is heard.
     FromTheAgent,
+    /// By what the harness's own record of this terminal says ([`Harness::record_names`]):
+    /// Devin writes the conversation it is in, under its id, to the file the launch names, and
+    /// writes it again at each turn's end for whichever conversation it is in then. Read at each
+    /// turn's end, so one begun anew in its terminal (`/new`) is followed; kept when it is read.
+    FromItsRecord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,6 +238,14 @@ pub trait Harness: Send + Sync {
     fn record_entries(&self, _text: &str) -> Vec<record::Entry> {
         Vec::new()
     }
+    /// The conversation a record is of, where the record itself says it: a harness whose launch
+    /// names one file for its record, whichever conversation it is in (Devin's export), says
+    /// there which conversation that is. `Ok(None)` where the record does not say (it is found
+    /// by the conversation's name); `Err` where it cannot be read whole now: it is one document
+    /// written again at each turn, and a read of its end, or of it half written, is not it.
+    fn record_names(&self, _text: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     /// The model the conversation whose record `text` is last ran on, where the record says it.
     fn record_last_used(&self, _text: &str) -> Option<record::LastUsed> {
         None
@@ -359,16 +372,13 @@ mod tests {
         assert_eq!(launched(&muse, Some(Conversation::New { name })).conversation, Named::FromTheAgent);
         let again = launched(&muse, Some(Conversation::TakeUp { name }));
         assert!(again.args.windows(2).any(|pair| pair == ["resume".to_owned(), name.to_owned()]));
-        // Devin, whose session is learnt another way, keeps none yet.
-        for harness in all().iter().filter(|harness| !["claude", "pi", "codex", "agy", "muse"].contains(&harness.id()))
-        {
-            assert_eq!(
-                launched(harness.as_ref(), Some(Conversation::New { name })).conversation,
-                Named::NotKept,
-                "{}",
-                harness.id()
-            );
-        }
+        // Devin names its own session too, and hands it to no command: it writes it in the
+        // record the launch tells it to keep, where it is read; taken up with `--resume <name>`.
+        let devin = crate::devin::Devin;
+        assert_eq!(launched(&devin, Some(Conversation::New { name })).conversation, Named::FromItsRecord);
+        let again = launched(&devin, Some(Conversation::TakeUp { name }));
+        assert!(again.args.windows(2).any(|pair| pair == ["--resume".to_owned(), name.to_owned()]));
+        assert_eq!(launched(&devin, None).conversation, Named::NotKept);
     }
 
     #[test]
@@ -575,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn each_harness_says_where_its_record_is_and_devin_why_none_is_read() {
+    fn each_harness_says_where_its_record_is() {
         let place = record::RecordPlace {
             home: Path::new("/made/up/home"),
             claude_config: None,
@@ -584,6 +594,7 @@ mod tests {
             data_home: None,
             profile: None,
             cwd: Path::new("/made/up/project"),
+            launch_dir: None,
         };
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
         // A recorded conversation of each that names the model it ran on.
@@ -602,9 +613,13 @@ mod tests {
                 }
                 // Its transcript, in the conversation's own folder; what model it ran on is not read.
                 "agy" => assert!(matches!(at, Ok(record::RecordAt::File(_))), "agy: {at:?}"),
+                // Its export, beside the terminal's launch folder: none where no folder is named.
+                // What model it ran on is not read.
                 id => {
                     assert_eq!(id, "devin");
-                    assert!(at.as_ref().is_err_and(|why| why.contains("which ConsensFlow 4 does not read")), "{at:?}");
+                    assert!(at.as_ref().is_err_and(|why| why.contains("no launch folder was named")), "{at:?}");
+                    let launch = record::RecordPlace { launch_dir: Some(Path::new("/launch/demo/lead1")), ..place };
+                    assert!(matches!(harness.record_at(&launch, name), Ok(record::RecordAt::File(_))));
                     assert_eq!(harness.record_entries("{\"type\":\"user\"}"), []);
                     for text in ["claude", "codex", "pi", "muse"].map(ran_on) {
                         assert_eq!(harness.record_last_used(text), None, "{id}");

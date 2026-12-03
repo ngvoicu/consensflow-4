@@ -31,6 +31,14 @@ report() { printf '\033]7501;state=%s:app=standin\007' "$1"; }
 record() {
   [ -n "$STANDIN_RECORD" ] || return 0
   mkdir -p "$(dirname "$STANDIN_RECORD")"
+  # One that names its own session in its record, as Devin's export does: one file, headed by
+  # the session it is in now, begun again for a session that is not the one it holds.
+  if [ -n "$STANDIN_NAMES_IN_RECORD" ]; then
+    own=$(cat "$steps.own-session")
+    if [ "$(sed -n 1p "$STANDIN_RECORD" 2>/dev/null)" != "$(printf 'session\t%s' "$own")" ]; then
+      printf 'session\t%s\n' "$own" > "$STANDIN_RECORD"
+    fi
+  fi
   printf '%s\t%s\t%s\n' "$1" "$(perl -MTime::HiRes=time -e 'printf "%d", time*1000')" "$2" >> "$STANDIN_RECORD"
 }
 # $1 says how the turn was started. The count of turns is kept beside the steps, so that a
@@ -78,6 +86,11 @@ echo "$STANDIN_MODEL $STANDIN_EFFORT" >> "$steps.models"
 # The conversation it was started on, as a harness that keeps its conversations has it: a
 # new one under a name, or an earlier one taken up by its name.
 if [ -n "$STANDIN_CONVERSATION" ]; then echo "$STANDIN_CONVERSATION" >> "$steps.conversations"; fi
+# One that names its own session: the one it takes up, or one it names now, by its starts.
+if [ -n "$STANDIN_NAMES_IN_RECORD" ]; then
+  if [ -n "$STANDIN_TAKES_UP" ]; then echo "$STANDIN_TAKES_UP" > "$steps.own-session"
+  else echo "rec-$(wc -l < "$steps.starts" | tr -d ' ')" > "$steps.own-session"; fi
+fi
 if [ -n "$STANDIN_DIES" ] || [ "$(sed -n 1p "$steps")" = '#dies' ]; then
   # A harness that ends as soon as it starts: not installed properly, or not signed in.
   # (One member's alone, where its steps begin so.)
@@ -155,6 +168,11 @@ enum Start {
     /// Names its own session, as Muse Code does, in a variable it starts the board's server
     /// with as it starts, before any turn; the board's line is typed to it.
     ServesTheBoard,
+    /// Names its own session and hands it to no command, as Devin does: it heads the one record
+    /// the launch tells it to keep, beside the launch folder, whichever session it is in. A
+    /// step can begin another, as `/new` typed in Devin's terminal does, by writing its name
+    /// to `<steps>.own-session`.
+    NamesInItsRecord,
 }
 
 struct Scripted {
@@ -193,6 +211,7 @@ impl Scripted {
                 "LosesEnter" => Start::LosesEnter,
                 "CannotTakeUp" => Start::CannotTakeUp,
                 "ServesTheBoard" => Start::ServesTheBoard,
+                "NamesInItsRecord" => Start::NamesInItsRecord,
                 other => panic!("no such start: {other}"),
             },
             briefed: briefed == "true",
@@ -268,13 +287,27 @@ impl Harness for Scripted {
         cf_harness::pick::PickFlags { model: &["--model"], effort: &["--effort"], ..Default::default() }
     }
 
-    /// Its record of a conversation: `<home>/records/<name>.txt`.
+    /// Its record of a conversation: `<home>/records/<name>.txt`; or, where it names its own
+    /// session in its record, the one record beside the terminal's launch folder.
     fn record_at(
         &self,
         place: &cf_harness::record::RecordPlace<'_>,
         name: &str,
     ) -> Result<cf_harness::record::RecordAt, String> {
+        if self.start == Start::NamesInItsRecord {
+            let launch_dir = place.launch_dir.ok_or("no launch folder")?;
+            return Ok(cf_harness::record::RecordAt::File(record_beside(launch_dir)));
+        }
         Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
+    }
+
+    /// Where it names its own session in its record: its first line, `session<TAB><name>`.
+    fn record_names(&self, text: &str) -> Result<Option<String>, String> {
+        if self.start != Start::NamesInItsRecord {
+            return Ok(None);
+        }
+        let first = text.lines().next().unwrap_or_default();
+        first.strip_prefix("session\t").map(|name| Some(name.to_owned())).ok_or_else(|| "not whole".to_owned())
     }
 
     /// The refusal its record's last turn ended in: a `refused<TAB>when<TAB><words>` line a step
@@ -358,7 +391,8 @@ impl Harness for Scripted {
         env.push(("STANDIN_EFFORT".to_owned(), member.effort.unwrap_or_default().to_owned()));
         env.push(("STANDIN_ARGS".to_owned(), own_args.join(" ")));
         match self.start {
-            Start::Normal => {}
+            // Its record is set below, with the conversation.
+            Start::Normal | Start::NamesInItsRecord => {}
             Start::Silent => env.push(("STANDIN_SILENT".to_owned(), "1".to_owned())),
             Start::Dies => env.push(("STANDIN_DIES".to_owned(), "1".to_owned())),
             Start::Blips => env.push(("STANDIN_BLIPS".to_owned(), "1".to_owned())),
@@ -422,6 +456,7 @@ impl Harness for Scripted {
         // With a door that is a command of its own it names its own session, as Codex does,
         // and the board hears the name from the agent's first call.
         let kept_as = match (self.door, self.start) {
+            (_, Start::NamesInItsRecord) => cf_harness::Named::FromItsRecord,
             (Door::Command, _) | (_, Start::ServesTheBoard) => cf_harness::Named::FromTheAgent,
             (Door::TypedLine | Door::File, _) => cf_harness::Named::AsAsked,
         };
@@ -429,12 +464,20 @@ impl Harness for Scripted {
         if let (Some(cf_harness::Conversation::New { name } | cf_harness::Conversation::TakeUp { name }), Some(root)) =
             (member.conversation, member.launch_dir.ancestors().nth(3))
         {
-            // One that names its own session keeps its record by that name.
+            // One that names its own session keeps its record by that name; one that names it in
+            // its record keeps the one record beside the launch folder.
             let record = if self.start == Start::ServesTheBoard { format!("sess-{name}") } else { name.to_owned() };
-            env.push((
-                "STANDIN_RECORD".to_owned(),
-                root.join("home/records").join(format!("{record}.txt")).to_string_lossy().into_owned(),
-            ));
+            let record = match self.start {
+                Start::NamesInItsRecord => {
+                    env.push(("STANDIN_NAMES_IN_RECORD".to_owned(), "1".to_owned()));
+                    if let Some(cf_harness::Conversation::TakeUp { name }) = member.conversation {
+                        env.push(("STANDIN_TAKES_UP".to_owned(), name.to_owned()));
+                    }
+                    record_beside(member.launch_dir)
+                }
+                _ => root.join("home/records").join(format!("{record}.txt")),
+            };
+            env.push(("STANDIN_RECORD".to_owned(), record.to_string_lossy().into_owned()));
         }
         let named = match member.conversation {
             Some(cf_harness::Conversation::New { name }) => {
@@ -462,6 +505,12 @@ impl Harness for Scripted {
             last_reply,
         }
     }
+}
+
+/// The one record of a stand-in that names its session in its record, beside the terminal's
+/// launch folder, which is made fresh at each start.
+fn record_beside(launch_dir: &Path) -> PathBuf {
+    launch_dir.with_file_name(format!("{}.record.txt", launch_dir.file_name().unwrap().to_string_lossy()))
 }
 
 /// The stand-in as another harness, by another name: "other", what a Switch moves a Chief or a
@@ -7921,6 +7970,60 @@ fn a_harness_that_names_its_own_session_is_taken_up_by_the_name_the_board_heard(
     assert_eq!(lines.len(), 2, "{started}");
     assert!(lines[0].starts_with("new "), "{started}");
     assert_eq!(lines[1], "taken up sess-1");
+}
+
+/// Devin names its own session and hands the name to no command: it writes the conversation it
+/// is in, under its name, to the one record the launch names, whichever conversation that is.
+/// The board reads the name there as each turn ends, and takes the conversation up by it; one
+/// begun anew in its terminal (`/new`) is followed. What was said in it is in its history.
+#[test]
+fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_by_that_name() {
+    let harness =
+        Scripted { door: Door::TypedLine, start: Start::NamesInItsRecord, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let read = scene.o("chief-read.txt");
+    let own = scene.root.join("chief.steps.own-session");
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            "cf4 inbox > /dev/null",
+            &format!("cf4 inbox > {read}"),
+            &format!("echo rec-anew > {}; cf4 inbox > /dev/null", own.display()),
+        ],
+    );
+    let named = |scene: &Scene, name: &str| {
+        store_of(scene).conversation_of(1, None).unwrap() == Some(("scripted".to_owned(), name.to_owned()))
+    };
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "the Chief's conversation named as its record names it", || named(&scene, "rec-1"));
+    let history = scene.cf4(&["history", "--of", "chief"]);
+    assert!(history.contains("turn 1"), "{history}");
+
+    scene.kill_host();
+    scene.open_again(&harness);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
+    let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
+    let lines: Vec<&str> = started.lines().collect();
+    assert_eq!(lines.len(), 2, "{started}");
+    assert!(lines[0].starts_with("new "), "{started}");
+    assert_eq!(lines[1], "taken up rec-1");
+    wait(10, "its second turn in its history", || scene.cf4(&["history", "--of", "chief"]).contains("turn 2"));
+
+    // A conversation begun anew in its terminal is followed as its turn ends.
+    scene.cf4(&["say", "chief", "Once more."]);
+    wait(10, "the Chief's new conversation named as its record names it", || named(&scene, "rec-anew"));
+    wait(10, "its third turn in its history", || scene.cf4(&["history", "--of", "chief"]).contains("turn 3"));
+    // The conversation it left is kept for its history, as one a Switch ends is, with what was
+    // said in it.
+    let history = scene.cf4(&["history", "--of", "chief"]);
+    let (earlier, now) = history.split_once("── the Chief on scripted, now").unwrap_or_else(|| panic!("{history}"));
+    assert!(earlier.contains("── the Chief on scripted, ") && earlier.contains("turn 1"), "{history}");
+    assert!(earlier.contains("turn 2") && !earlier.contains("turn 3"), "{history}");
+    assert!(now.contains("turn 3") && !now.contains("turn 1"), "{history}");
+    assert_eq!(store_of(&scene).earlier_conversations(1).unwrap().len(), 1);
 }
 
 #[test]

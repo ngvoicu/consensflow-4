@@ -144,6 +144,10 @@ struct LivePane {
     /// Its harness names its own session, and the board hears the name with the agent's
     /// calls: whose conversation it is, and the harness, for writing the name down then.
     named_by_the_agent: Option<(Option<i64>, String)>,
+    /// Its harness names its own session in the record its launch tells it to keep (Devin's
+    /// export), and the board reads the name there as each turn ends: whose conversation it
+    /// is, and the harness, for writing the name down then.
+    named_by_its_record: Option<(Option<i64>, String)>,
     /// When the turn it is in, or was last in, began, by the time of day: what the agent
     /// said counts for a turn only when it was left since that turn began. Whether a turn
     /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
@@ -542,7 +546,14 @@ impl BoardRuntime {
             let cwd =
                 cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
             let harness = self.harnesses.get(one.harness.as_str()).cloned();
-            let _ = said::copy(ledger, harness.as_deref(), &folders.place(&cwd), one, SystemClock.now_ms());
+            let launch_dir = self.launch_dir(&project, &member, PaneKey::own(member.id));
+            let _ = said::copy(
+                ledger,
+                harness.as_deref(),
+                &folders.place(&cwd, Some(&launch_dir)),
+                one,
+                SystemClock.now_ms(),
+            );
         }
     }
 
@@ -559,6 +570,87 @@ impl BoardRuntime {
                 let _ = tokio::task::spawn_blocking(move || runtime.copy_said(&conversations)).await;
             }
         });
+    }
+
+    /// A turn of a harness that names its conversation in its record ended
+    /// ([`Named::FromItsRecord`]): the name is read there, off the board's own work, now and once
+    /// more a little later ([`BoardRuntime::name_from_its_record`]).
+    fn name_from_its_record_soon(
+        self: &Arc<Self>,
+        key: PaneKey,
+        of_task: Option<i64>,
+        harness: String,
+        runs: (Option<String>, Option<String>),
+    ) {
+        let runtime = Arc::clone(self);
+        self.rt.spawn(async move {
+            for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
+                tokio::time::sleep(wait).await;
+                let (runtime, harness, runs) = (Arc::clone(&runtime), harness.clone(), runs.clone());
+                let _ =
+                    tokio::task::spawn_blocking(move || runtime.name_from_its_record(key, of_task, &harness, &runs))
+                        .await;
+            }
+        });
+    }
+
+    /// The name of the conversation the terminal of `key` is in, read from the record its
+    /// launch told its harness to keep, written down where it is not the one written already:
+    /// the first turn of a new conversation, or one begun anew in its terminal. With it, what
+    /// that terminal was started on, as for a name heard from the agent. A Chief's or a lead's
+    /// is then copied. Not where the member has moved to another harness since.
+    fn name_from_its_record(
+        &self,
+        key: PaneKey,
+        of_task: Option<i64>,
+        harness_id: &str,
+        (model, effort): &(Option<String>, Option<String>),
+    ) {
+        let ledger = self.board.ledger();
+        let Ok(Some(member)) = ledger.member(key.member) else { return };
+        if member.harness != harness_id {
+            return;
+        }
+        let Ok(Some(project)) = ledger.project(member.project_id) else { return };
+        let (Some(harness), Some(folders)) =
+            (self.harnesses.get(harness_id), crate::history::Folders::of(&self.cfg.env))
+        else {
+            return;
+        };
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, &member, key);
+        let Some(name) = crate::history::name_in_record(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)))
+        else {
+            return;
+        };
+        let written = ledger.conversation_of(member.id, of_task).ok().flatten();
+        if written.as_ref().is_none_or(|(on, was)| on != harness_id || *was != name) {
+            let now = SystemClock.now_ms();
+            let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
+            let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                // A Chief's or a lead's conversation of this harness that its terminal left for
+                // another one (`/new` typed in it) is kept for its history, as one a Switch ends.
+                if let Some((on, was)) = written.filter(|(on, _)| key.task.is_none() && on == harness_id) {
+                    ledger.earlier_conversation_add(
+                        member.id,
+                        &cf_ledger::EarlierConversation {
+                            harness: on,
+                            name: Some(was),
+                            model: member.model_name.clone().or_else(|| model.clone()),
+                            effort: effort.clone(),
+                            began_at_ms,
+                            ended_at_ms: now,
+                            cut: false,
+                        },
+                    )?;
+                }
+                ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
+                ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
+            });
+        }
+        if key.task.is_none() {
+            self.copy_said(&[said::Conversation { member_id: member.id, harness: harness_id.to_owned(), name }]);
+        }
     }
 
     /// A project as it is shown to `caller`, with whether it is paused.
@@ -665,9 +757,14 @@ impl BoardRuntime {
         let folders = crate::history::Folders::of(&self.cfg.env)?;
         let project = ledger.project(member.project_id).ok().flatten()?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
-        let (text, _) =
-            crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name, crate::history::LAST_USED_MOST)
-                .ok()?;
+        let launch_dir = self.launch_dir(&project, member, PaneKey::own(member.id));
+        let (text, _) = crate::history::record_text(
+            harness.as_ref(),
+            &folders.place(&cwd, Some(&launch_dir)),
+            &name,
+            crate::history::LAST_USED_MOST,
+        )
+        .ok()?;
         // Launched on the harness's own model, any model its record names is the harness's own
         // as well as the person's: they cannot be told apart, and nothing is kept.
         let launched_as = launched_model.as_deref()?;
@@ -2131,7 +2228,10 @@ impl BoardRuntime {
                 let (harness, was) = &live.started_on;
                 *harness == member.harness
                     && *was != runs
-                    && (written || live.to_keep.is_some() || live.named_by_the_agent.is_some())
+                    && (written
+                        || live.to_keep.is_some()
+                        || live.named_by_the_agent.is_some()
+                        || live.named_by_its_record.is_some())
             });
         drop(slots);
         self.wake.notify_one();
@@ -2739,6 +2839,8 @@ impl BoardRuntime {
                 to_keep,
                 named_by_the_agent: (spec.conversation == Named::FromTheAgent && conversation.is_some())
                     .then(|| (of_task, member.harness.clone())),
+                named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
+                    .then(|| (of_task, member.harness.clone())),
                 took_up: (spec.conversation != Named::NotKept
                     && matches!(conversation, Some(Conversation::TakeUp { .. })))
                 .then_some(of_task),
@@ -2825,6 +2927,9 @@ impl BoardRuntime {
         let mut refusal_first = None;
         // Its harness reports an error of its own.
         let errored;
+        // A turn of a harness that names its conversation in its record ended: whose
+        // conversation, its harness, and the model and effort its terminal was started on.
+        let mut named_in_record = None;
         {
             let mut slots = self.slots();
             let Some(live) =
@@ -2858,6 +2963,14 @@ impl BoardRuntime {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
             }
+            // A turn that ended (not as the host itself ends): a harness that names its
+            // conversation in its record has written it there by now.
+            let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
+            if was_in_turn && !live.telling.in_turn() && !closing {
+                named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
+                    (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
+                });
+            }
             // A Chief's or a lead's is kept in the store as well: a host started again knows a
             // turn was cut as it ended, for a Switch.
             match (was_in_turn, live.telling.in_turn()) {
@@ -2870,10 +2983,13 @@ impl BoardRuntime {
                 }
                 // Not as the host itself ends: the turn was cut by that, and the next host is to
                 // know it. What was said in it is copied.
-                (true, false) if !self.closing.load(std::sync::atomic::Ordering::SeqCst) => {
+                (true, false) if !closing => {
                     let _ = self.board.ledger().turn_ended(member_id);
-                    if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
-                        self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+                    // One named in its record is copied once its name is read there.
+                    if named_in_record.is_none() {
+                        if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
+                            self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+                        }
                     }
                 }
                 _ => {}
@@ -2915,6 +3031,9 @@ impl BoardRuntime {
         }
         if let Some((path, began)) = awaited {
             self.rt.spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
+        }
+        if let Some((of_task, harness, model, effort)) = named_in_record {
+            self.name_from_its_record_soon(key, of_task, harness, (model, effort));
         }
         if let Some((last_reply, began)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(
@@ -3087,8 +3206,10 @@ impl BoardRuntime {
         let folders = crate::history::Folders::of(&self.cfg.env)?;
         let project = ledger.project(member.project_id).ok().flatten()?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, &member, key);
         let (text, _) =
-            crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name, REFUSAL_MOST).ok()?;
+            crate::history::record_text(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)), &name, REFUSAL_MOST)
+                .ok()?;
         let refusal = harness.record_refusal(&text)?;
         // An earlier turn's is not this one's.
         let this_turns = match (since_ms, refusal.at_ms) {
