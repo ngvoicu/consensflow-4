@@ -1,0 +1,7 @@
+D1 devin --config with mcpServers: exit 0; word given back: False; NO-TOOL: True; server log: []; last line: 'NO-TOOL'
+D2 devin, .devin/mcp_config.local.json: exit 0; word given back: True; NO-TOOL: False; server log: ['started', 'asked server/discover', 'asked initialize', 'asked notifications/initialized', 'asked tools/list', 'asked tools/call']; last line: 'QUARTZE04D'
+D3 devin list --format json: exit 0; 1 sessions; fields: ['id', 'last_activity_ago', 'last_activity_at', 'short_id', 'state', 'title', 'working_directory', 'working_directory_display']
+D3 the session's id looks like: 'four-fall'
+D3 devin -r <id>: exit 0; word given back: True; NO-TOOL: False; server log: []; last line: 'QUARTZE04D'
+D2 export cf4-probe-xvi3w5pl-export: 93192 chars; holds the word: True; begins: '{\n  "schema_version": "ATIF-v1.7",\n  "session_id": "four-fall",\n  "agent": {\n    "name": "devin",\n    "version": "3000.16.11",\n    "model_name": "SWE-2.1 Medium",\n    "tool_definitions": [\n      {\n        "type": "function",\n        "function": {\n          "name": "add_workspace_directory",\n        '
+config folders' files changed (names only): none
