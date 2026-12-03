@@ -96,17 +96,28 @@ elif m and m["running"] and s in ("idle", "done") and m["unread"] == 0:
 else:
     print("other")' "$1"
 }
-# Waits until a member is at rest for 5 s in a row; with "turn", it must be seen working first.
+# Waits until each member named is at rest for 5 s in a row. After "turn", each must be seen
+# working first: all are watched at once, so a turn that ends while another goes on is seen.
 at_rest() {
-  who=$1; turn=${2:-}
-  i=0; seen=no; still=0
+  turn=no
+  if [ "$1" = turn ]; then turn=yes; shift; fi
+  seen=; i=0
   while :; do
-    s=$(state "$who")
-    [ "$s" = working ] && seen=yes
-    if [ "$s" = rest ] && { [ -z "$turn" ] || [ "$seen" = yes ]; }; then still=$((still + 1)); else still=0; fi
-    [ "$still" -ge 5 ] && return 0
+    all=yes
+    for who in "$@"; do
+      s=$(state "$who")
+      [ "$s" = working ] && case " $seen " in *" $who "*) ;; *) seen="$seen $who" ;; esac
+      ok=no
+      if [ "$s" = rest ]; then
+        if [ "$turn" = no ]; then ok=yes; else case " $seen " in *" $who "*) ok=yes ;; esac; fi
+      fi
+      [ "$ok" = yes ] || all=no
+    done
+    if [ "$all" = yes ]; then still=$((${still:-0} + 1)); else still=0; fi
+    [ "$still" -ge 5 ] && { still=0; return 0; }
     i=$((i + 1))
-    [ "$i" -le "$TURN_LIMIT" ] || fail "$who was not at rest${turn:+ after a turn} within $TURN_LIMIT s (seen working: $seen; now: $s)"
+    after=; [ "$turn" = no ] || after=" after a turn"
+    [ "$i" -le "$TURN_LIMIT" ] || fail "$* not at rest$after within $TURN_LIMIT s (seen working:${seen:- none})"
     sleep 1
   done
 }
@@ -123,12 +134,10 @@ cf team add chief --role chief --harness codex --model gpt-6.2-sol --effort low 
   && cf team add lead1 --role lead --harness pi --model openai/gpt-5.6-luna >> "$OUT/before/team-add.txt" 2>&1 \
   || fail "team add: $(head -3 "$OUT/before/team-add.txt")"
 cf project resume > /dev/null 2>&1 || fail "the project could not be resumed"
-at_rest chief
-at_rest lead1
+at_rest chief lead1
 cf say chief "Keep this word for later: amber. Start no task and write to no one. Reply with exactly one line: KEPT." > /dev/null 2>&1 || fail "say to chief"
 cf say lead1 "Keep this word for later: cobalt. Start no task and write to no one. Reply with exactly one line: KEPT." > /dev/null 2>&1 || fail "say to lead1"
-at_rest chief turn
-at_rest lead1 turn
+at_rest turn chief lead1
 for name in chief lead1; do cf screen "$name" > "$OUT/before/screen-$name.txt" 2>&1 || true; done
 pass "U1 the old Candidate ($OLD_BUILD): \"Upgrade check\" with a Chief on Codex and lead1 on Pi; each told its word through the board, and took its turn"
 
@@ -193,12 +202,10 @@ pass "U4 opened on the old board ($KEPT_BESIDE kept beside it): the messages and
 
 # U5. Resumed: each in its own conversation.
 cf project resume > /dev/null 2>&1 || fail "the project could not be resumed"
-at_rest chief
-at_rest lead1
+at_rest chief lead1
 cf say chief "Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital letters, and nothing else." > /dev/null 2>&1 || fail "say to chief"
 cf say lead1 "Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital letters, and nothing else." > /dev/null 2>&1 || fail "say to lead1"
-at_rest chief turn
-at_rest lead1 turn
+at_rest turn chief lead1
 sleep 3
 for pair in chief:AMBER lead1:COBALT; do
   name=${pair%%:*}; word=${pair#*:}
