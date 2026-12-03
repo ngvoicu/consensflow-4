@@ -21,6 +21,11 @@ HARNESS_MODEL=${HARNESS_MODEL:-}
 OUT=${OUT:-$ROOT/proofs/CANDIDATE/runs/history-$HARNESS}
 RUN=$(mktemp -d /tmp/cf4-h.XXXXXX)
 PROJECT=${PROJECT:-$RUN/project}
+# A folder of the person's is used only when it is empty, as it is left.
+case "$PROJECT" in
+  "$RUN"/*) ;;
+  *) [ -d "$PROJECT" ] && [ -z "$(ls -A "$PROJECT")" ] || { echo "PROJECT must be an empty folder: $PROJECT" >&2; rm -rf "$RUN"; exit 2; } ;;
+esac
 export CONSENSFLOW4_HOME="$RUN/home"
 SOCK=$RUN/h.sock
 mkdir -p "$PROJECT" "$OUT" "$CONSENSFLOW4_HOME"
