@@ -37,7 +37,7 @@
 #                   given: no model turn is spent
 #   SCENARIO=backup after the team, a task moved to w1's backup (scripts/app-run-backup.sh): w1
 #                   given an argument of its own its harness does not know, a task to its slot,
-#                   finishes it, you are told once
+#                   which its backup finishes; you are told once
 #   SCENARIO=team   a whole team instead (scripts/app-run-team.sh): a Chief on Claude Code, leads
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with

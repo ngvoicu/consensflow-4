@@ -1,0 +1,13 @@
+m-1 · task from you to w1 · T-1
+T-1: Write moved.txt
+
+Write a file named moved.txt in this project's folder holding the single word moved, then finish with: cf4 task finish "moved.txt holds moved".
+---
+m-2 · task from you to w1-backup · T-1
+T-1: Write moved.txt
+
+Write a file named moved.txt in this project's folder holding the single word moved, then finish with: cf4 task finish "moved.txt holds moved".
+---
+m-3 · note from board to you · T-1
+T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its harness ended at start 2 times in a row). It finishes there.
+---
