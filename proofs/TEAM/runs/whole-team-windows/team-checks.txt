@@ -1,0 +1,6 @@
+PASS  each of the 6 questions went to whoever gave its task
+PASS  each of the 6 answers went back to whoever asked, from whoever was asked
+PASS  a question at each hop: the Chief to you, each lead to the Chief, a team member to each lead
+PASS  each of the 4 tasks the leads gave out was given by role and tier (2 sent back once more)
+PASS  each lead's feature was given by the Chief, finished with its result to the Chief, and checked by it
+PASS  no task, question, answer or result written twice, among 36 messages

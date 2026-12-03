@@ -1,0 +1,52 @@
+ required unittest command and inspect t...                              
+                                                                         
+ m-31 is sent to w2.                                                     
+                                                                         
+
+ Roman implementation is present and passes my required command (13      
+ tests, all OK). I reminded the tester to run and report the independent 
+ verification for T-4.                                                   
+
+                                                                         
+ Read your board inbox with cf4 inbox.                                   
+                                                                         
+
+                                                                         
+ cf-board/inbox_read                                                     
+                                                                         
+ m-29 · result from w2 · T-4                                             
+ T-4 is done: Completed: `python -m unittest discover -s tests -t .` =>  
+ Ran 13 tests, OK; `python -m unittest tests.test_roman` => Ran 7 tests, 
+ OK. Inspected textkit/roman.py and tests/test_roman.py: exact built-in  
+ int validation (`type(n) is int`) rejects bool and int subclasses;      
+ ... (6 more lines, ctrl+o to expand)                                    
+                                                                         
+
+ Completing T2 one-liner                                                 
+
+                                                                         
+ cf-board/task_accept task_id="T-4"                                      
+                                                                         
+ T-4 is accepted: it is finished. Nothing in the project's folder was    
+ changed by accepting it.                                                
+                                                                         
+
+                                                                         
+ cf-board/task_finish task_id="T-2" result="Implemented textkit/roman.py 
+ with exact-built-in-int validation, canonical ...                       
+                                                                         
+ T-2  finished  lead2  Roman feature                                     
+ Build Feature 2 for package textkit. Before giving out any task, ask me 
+ exactly one question about the Roman feature using cf4 ask and wait for 
+ my answer. Then give the implementation/code work to a standard worker  
+ by role and tier, and give running its tests to a standard tester by    
+ ... (11 more lines, ctrl+o to expand)                                   
+                                                                         
+
+ Finished T-2 and reported the completed Roman feature to the Chief.     
+
+─────────────────────────────────────────────────────────────────────────
+                                                                         
+─────────────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.wGc8i6\project
+↑14k ↓2.0k R168k CH95.0% $0.009 (sub) 3.5%/272k (auto)  gpt-5.6-luna • me

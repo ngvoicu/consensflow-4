@@ -1,4 +1,4 @@
-# A whole team at work, on the Mac (TEAM-39)
+# A whole team at work, on the Mac and on Windows (TEAM-39)
 
 The owner, 2026-12-02: "we need to simulate after that a whole team working". A Chief, two leads and two team members, on four harnesses, built a small Python package from one brief typed to the Chief, with a restart mid-work.
 
@@ -47,8 +47,19 @@ From the Chief's first question to its last note to you: about three minutes, re
 ## What it does not show
 
 - **Results queued for the Chief.** lead2's result came after the Chief had checked lead1's, so one result never waited behind another.
-- **An answer crossing the restart.** At the restart, the work in flight was two tasks given and not yet read. An answer crossing a restart is shown in the two-task scenario ([Claude Code](claude-end-to-end.md)).
+- **An answer crossing the restart, on the Mac.** At the Mac's restart, the work in flight was two tasks given and not yet read. On Windows an answer was written as the host stopped, and read after Resume.
 - **Every task's terminal stopped at the restart.** The check looked at each member's first terminal only, and w1 held two tasks. The scenario now checks each task's terminal too.
-- **Windows.** The same scenario on Windows, with the harnesses that run there, comes next.
+
+## On Windows ([record](runs/whole-team-windows/))
+
+`WINDOWS_HOST=zeewin2 SCENARIO=team scripts/app-run.sh pi`, built at `de93111`, in the native app on the Windows machine, driven from this Mac. ✅ 8 of 8, on the second run.
+
+- **The team:** the same five members, each on Pi (`openai/gpt-5.6-luna`), the one harness shown in the window there. Its tests were run with `python`, Windows' own.
+- **The first run** failed W4 on the run's own check, not on the product. The team works on until the host stops, and a tester's question came after the run's last look at the messages. The check wanted both looks identical. It now wants every message from before the restart unchanged, in order, at the front; on the Mac run both rules hold.
+- **The restart (W4)** came with work in flight under both leads: two tasks working and two waiting for answers. One answer (m-19, lead2 to the tester) was written as the host was stopping, and read after Resume. The board told each worker whose task was under way that its terminal had started again, and to go on.
+- **The team at work:** both leads gave out the code and the tests at once. The tester found no files yet, asked its lead, and was sent back; it reran once the worker had finished: 13 tests, OK. 6 questions, each to whoever gave its task, and 6 answers back.
+- **Seen, not checked:** the tester also wrote two notes to you ("Checked again after your response…"), not to its lead.
+- **W6–W8:** the package does what was asked as the run checks it on that machine; the team's tests pass; reopened, the 36 messages, the tasks and the team the same.
+- Every settings file there kept its time. The desktop agent was started by a one-run scheduled task, deleted after the run, with no agent left running.
 
 **Settings files.** Only `~/.claude.json` changed, which this Claude Code session writes too. `~/cf4-claude-check` was emptied at the end; what the team made there is kept in the record (`project-at-end/`).

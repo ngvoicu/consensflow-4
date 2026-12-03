@@ -1,0 +1,147 @@
+{
+ "members": [
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "chief",
+   "ownHands": false,
+   "role": "chief",
+   "roles": [
+    "chief"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead1",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead2",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "w1",
+   "ownHands": false,
+   "role": "worker",
+   "roles": [
+    "worker"
+   ],
+   "tier": "standard"
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "w2",
+   "ownHands": false,
+   "role": "tester",
+   "roles": [
+    "tester"
+   ],
+   "tier": "standard"
+  }
+ ],
+ "tasks": [
+  {
+   "assignee": "lead1",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/slug.py and tests/test_slug.py. Ran `python -m unittest tests.test_slug`; all 6 slug tests passed."
+   },
+   "id": "T-1",
+   "result": "Implemented textkit/slug.py and tests/test_slug.py with ASCII-only lowercase slugification, collapsed separators, trimmed boundaries, and empty-result handling; verified 6 slug tests pass, while the full discovery suite is currently blocked by an unrelated SyntaxError in tests/test_roman.py.",
+   "routed": null,
+   "state": "checked",
+   "title": "Slug feature"
+  },
+  {
+   "assignee": "lead2",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/roman.py and tests/test_roman.py; confirmed textkit/__init__.py is present. Ran the required `python -m unittest discover -s tests -t .`; all 13 tests passed."
+   },
+   "id": "T-2",
+   "result": "Implemented textkit/roman.py with exact-built-in-int validation, canonical Roman conversion for 1\u20133999, and ValueError for all other inputs; added comprehensive tests/test_roman.py; verified independently with python -m unittest discover -s tests -t . (13 tests OK) and accepted tester T-4.",
+   "routed": null,
+   "state": "checked",
+   "title": "Roman feature"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-3",
+   "result": "Implemented textkit/roman.py with strict exact-int validation and canonical 1\u20133999 Roman numeral conversion; added comprehensive tests/test_roman.py. Check passed: python -m unittest discover -s tests -t .. (13 tests).",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement Roman numerals"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-4",
+   "result": "Completed: `python -m unittest discover -s tests -t .` => Ran 13 tests, OK; `python -m unittest tests.test_roman` => Ran 7 tests, OK. Inspected textkit/roman.py and tests/test_roman.py: exact built-in int validation (`type(n) is int`) rejects bool and int subclasses; 1/3999 boundaries, canonical/subtractive numerals, composites, and invalid ranges/types are covered. Manual edge checks all passed; no defects found.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Run Roman tests"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-5",
+   "result": "Implemented textkit/slug.py with ASCII-only slugify behavior and added tests/test_slug.py plus package initializers; `python -m unittest discover -s tests -t .` passes (6 tests).",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement slugify"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-6",
+   "result": "Reran `python -m unittest discover -s tests -t .` after implementation appeared. Exit status 1; output: `E......`, then ImportError for tests.test_roman caused by SyntaxError in tests/test_roman.py line 40 (`nineteen := 19: \"XIX\",`, expected ':' after dictionary key). Ran 7 tests in 0.001s; FAILED (errors=1).",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Run slug tests"
+  }
+ ]
+}
