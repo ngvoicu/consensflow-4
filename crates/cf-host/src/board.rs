@@ -171,6 +171,39 @@ const SAID_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// What a coordinator said is copied as its turn ends, and once more this much later: a harness
 /// may write the turn's last words to its record after it says the turn ended.
 const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
+
+/// A Chief's or a lead's conversation that its terminal left for another of the same harness
+/// (one begun anew in it, `/new`: heard from the agent, or read in the harness's record), kept
+/// for its history, as one a Switch ends is: by its name, on what the terminal was started on,
+/// from when it was written down to `now`. Nothing for a task's terminal, for the first name
+/// of a conversation, for the same name again, or for one of another harness.
+#[allow(clippy::too_many_arguments, reason = "what the conversation left is kept with, each from its own place")]
+fn keep_the_conversation_left(
+    ledger: &Ledger,
+    member: &Member,
+    key: PaneKey,
+    (harness, name): (&str, &str),
+    written: Option<(String, String)>,
+    began_at_ms: Option<u64>,
+    (model, effort): (Option<&str>, Option<&str>),
+    now: u64,
+) -> Result<(), cf_ledger::LedgerError> {
+    let Some((on, left)) = written.filter(|(on, left)| key.task.is_none() && on == harness && left != name) else {
+        return Ok(());
+    };
+    ledger.earlier_conversation_add(
+        member.id,
+        &cf_ledger::EarlierConversation {
+            harness: on,
+            name: Some(left),
+            model: member.model_name.clone().or_else(|| model.map(str::to_owned)),
+            effort: effort.map(str::to_owned),
+            began_at_ms,
+            ended_at_ms: now,
+            cut: false,
+        },
+    )
+}
 /// The most of a reply's file that is read; what is kept of it is far less.
 const SAID_READ_MOST: u64 = 64 * 1024;
 
@@ -628,22 +661,16 @@ impl BoardRuntime {
             let now = SystemClock.now_ms();
             let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
             let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                // A Chief's or a lead's conversation of this harness that its terminal left for
-                // another one (`/new` typed in it) is kept for its history, as one a Switch ends.
-                if let Some((on, was)) = written.filter(|(on, _)| key.task.is_none() && on == harness_id) {
-                    ledger.earlier_conversation_add(
-                        member.id,
-                        &cf_ledger::EarlierConversation {
-                            harness: on,
-                            name: Some(was),
-                            model: member.model_name.clone().or_else(|| model.clone()),
-                            effort: effort.clone(),
-                            began_at_ms,
-                            ended_at_ms: now,
-                            cut: false,
-                        },
-                    )?;
-                }
+                keep_the_conversation_left(
+                    ledger,
+                    &member,
+                    key,
+                    (harness_id, &name),
+                    written,
+                    began_at_ms,
+                    (model.as_deref(), effort.as_deref()),
+                    now,
+                )?;
                 ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
                 ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
             });
@@ -1037,14 +1064,23 @@ impl BoardRuntime {
             });
             if let Some(((of_task, harness), runs)) = to_keep {
                 let ledger = self.board.ledger();
-                let _ = ledger.conversation_set(member.id, of_task, &harness, session, SystemClock.now_ms());
-                let _ = ledger.conversation_launched(
-                    member.id,
-                    of_task,
-                    runs.model.as_deref(),
-                    runs.effort.as_deref(),
-                    SystemClock.now_ms(),
-                );
+                let now = SystemClock.now_ms();
+                let written = ledger.conversation_of(member.id, of_task).ok().flatten();
+                let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
+                let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                    keep_the_conversation_left(
+                        ledger,
+                        member,
+                        key,
+                        (&harness, session),
+                        written,
+                        began_at_ms,
+                        (runs.model.as_deref(), runs.effort.as_deref()),
+                        now,
+                    )?;
+                    ledger.conversation_set(member.id, of_task, &harness, session, now)?;
+                    ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), now)
+                });
             }
         }
         if caller == Caller::Person && !looks {

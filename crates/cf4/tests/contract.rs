@@ -8026,6 +8026,29 @@ fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_
     assert_eq!(store_of(&scene).earlier_conversations(1).unwrap().len(), 1);
 }
 
+/// Codex names its own session, and its agent's calls carry the name: one begun anew in its
+/// terminal (`/new`, a new thread) is heard with the next call. The conversation it left is kept
+/// for its history, as one a Switch ends is.
+#[test]
+fn a_conversation_the_agent_left_for_a_new_one_is_kept_for_its_history() {
+    let harness = Scripted { door: Door::Command, start: Start::Normal, briefed: true, says: Says::Nothing };
+    let scene = Scene::on(|root| Host::apart(root, &harness));
+    scene.member("chief", "chief", &["cf4 inbox > /dev/null && STANDIN_SESSION=sess-2 cf4 board > /dev/null"]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    let named = |name: &str| {
+        store_of(&scene).conversation_of(1, None).unwrap() == Some(("scripted".to_owned(), name.to_owned()))
+    };
+    wait(10, "the Chief's new conversation heard", || named("sess-2"));
+    let earlier = store_of(&scene).earlier_conversations(1).unwrap();
+    assert_eq!(earlier.iter().map(|one| one.name.as_deref()).collect::<Vec<_>>(), [Some("sess-1")], "{earlier:?}");
+    assert!(!earlier[0].cut);
+    let history = scene.cf4(&["history", "--of", "chief"]);
+    let (left, now) = history.split_once("── the Chief on scripted, now").unwrap_or_else(|| panic!("{history}"));
+    // What was written to it before it was left is told with the conversation it left.
+    assert!(left.contains("── the Chief on scripted, ") && left.contains("Hello."), "{history}");
+    assert!(!now.contains("Hello."), "{history}");
+}
+
 #[test]
 fn a_conversation_that_cannot_be_taken_up_gets_one_start_as_a_new_one() {
     // Claude Code ends at once when it is asked to resume a name it has no conversation
