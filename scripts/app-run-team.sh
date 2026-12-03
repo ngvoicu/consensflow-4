@@ -111,11 +111,12 @@ save_board() {
 team_and_tasks() {
   q "print(json.dumps({'members': [{k: m[k] for k in ('name', 'role', 'tier', 'roles', 'harness', 'model', 'effort', 'args', 'ownHands')} for m in b['members']], 'tasks': [{k: t[k] for k in ('id', 'title', 'state', 'assignee', 'result', 'routed', 'checked')} for t in b['tasks']]}, indent=1, sort_keys=True))"
 }
-# Each question waiting for you, answered in the inbox, all at one opening (opening it reads what
-# is new, and lists only that): the one this run expects as the person would; any other "your
-# call", noted. The Chief's question that holds HOLD_WORDS is held (HELD_ID) until the restart is
-# done (HOLD_RELEASED), and while it waits nothing is answered, so that the inbox is not opened
-# and it stays new; then it is answered VERSION; asked again, the same, noted.
+# Each question waiting for you, answered in the inbox, all at one opening: the one this run
+# expects as the person would; any other "your call", noted. The Chief's question that holds
+# HOLD_WORDS is held (HELD_ID) until the restart is done (HOLD_RELEASED), and while it waits
+# nothing is answered, so that it is still the question the restart finds waiting (the board
+# keeps a question to you unread until it is answered, opened or not); then it is answered
+# VERSION; asked again, the same, noted.
 answer_you() {
   cf --json messages --all > "$OUT/messages-for-you.json"
   waiting=$(python3 -c "import json,os
