@@ -1,0 +1,6 @@
+PASS  H1 lead1 on claude (its own model)
+PASS  H2 lead1 took its turn:  lead1 lead claude idle (turn ended): read board inbox via cf4; agent signaled DONE
+PASS  H3 4 tool calls, told with --tools only (the read before its DONE), and said to be not told without
+NOTE  reasoning on claude: 1 readable lines told; some kept unreadable: no
+NOTE  harness settings files: ~/.claude.json  2026-12-03 14:38:03;
+VERDICT: passed

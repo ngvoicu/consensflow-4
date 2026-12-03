@@ -1,0 +1,6 @@
+PASS  H1 lead1 on codex (its own model)
+PASS  H2 lead1 took its turn:  lead1 lead codex idle (turn ended)
+PASS  H3 3 tool calls, told with --tools only (the read before its DONE), and said to be not told without
+NOTE  reasoning on codex: 0 readable lines told; some kept unreadable: yes
+NOTE  harness settings files: each kept its time
+VERDICT: passed

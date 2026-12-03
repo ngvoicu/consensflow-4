@@ -1,0 +1,17 @@
+{
+  "reply": "log",
+  "messages": [
+    {
+      "id": "m-1",
+      "from": "you",
+      "fromRole": null,
+      "to": "lead1",
+      "taskId": null,
+      "kind": "note",
+      "body": "Think it through first. Then, with your own tools and one call each, in this order: read the file notes.txt in this folder; then run the shell command: ls no-such-folder (it fails, which is expected). Change nothing, start no task, and write to no one. Then reply with exactly one line: DONE.",
+      "replyTo": null,
+      "createdAtMs": 1796301501704,
+      "withheld": null
+    }
+  ]
+}

@@ -53,6 +53,37 @@ The history keeps the copy's own order. The board's messages go in by time among
   - with `--tools`, it tells the call with the key masked, in order.
 - `apps/ui`: the History dialog's "Tool calls too" box asks for them from the newest page.
 
-## Live
+## Live (Mac, 2026-12-03)
 
-Not yet run (CAND-18).
+`scripts/live-history.sh`, run from a copy. No window was opened: a host and `cf4` ran on a scratch home, and your board was not touched.
+
+Each run had one lead on its harness's own model, and one small turn typed to it through the board: think first, read notes.txt, run `ls no-such-folder`, change nothing, and reply DONE.
+
+| Harness | Tool calls told with `--tools` | Reasoning | Records |
+|---|---|---|---|
+| Pi | 3: the board's `inbox_read`, `read path: notes.txt`, `bash command: ls no-such-folder` | readable: told in its place | [history-pi](runs/history-pi/) |
+| Claude Code (in `~/cf4-claude-check`, emptied after) | 4: `ToolSearch`, the board's `inbox_read`, `Read`, `Bash` | readable: told in its place | [history-claude](runs/history-claude/) |
+| Codex | 3: its code, each an `exec_command` (`cf4 inbox`, `cat notes.txt`, `ls no-such-folder`) | none written (an empty summary): said once to be unreadable | [history-codex](runs/history-codex/) |
+
+In each run:
+
+- Without `--tools`, the history told no tool call, and its heading said how many it did not tell. The number matched what `--tools` told.
+- The read of notes.txt was told before the lead's DONE.
+
+Claude Code's lead, with `--tools`:
+
+> lead1's tool call: mcp__cf-board__inbox_read
+>
+> lead1's reasoning: The note comes from the person through the board, and it asks me to read notes.txt, run ls on no-such-folder, and then reply exactly "DONE." …
+>
+> lead1's tool call: Read file_path: ~/cf4-claude-check/notes.txt
+>
+> lead1's tool call: Bash command: ls no-such-folder; description: List a folder that does not exist
+>
+> lead1: DONE
+
+**Found and fixed.** Pi sends the options it leaves unset as `null`, and the first Pi run told them ("read limit: null; offset: null; path: notes.txt"). A field asked as nothing is now left out (test first). The Pi run kept here is the run after the fix.
+
+**Settings files** (names and times only). None changed, except `~/.claude.json` during the Claude Code run. Claude Code rewrites that file in every session, this one included.
+
+Not run: Muse Code. Its account is at its usage limit until 16:00 UTC, and its fixture's reasoning is encrypted.

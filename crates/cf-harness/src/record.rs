@@ -71,13 +71,14 @@ fn held(text: &str, most: usize) -> String {
 }
 
 /// What was asked of a tool, on one line: a text as it is; an object's fields as `name: value`,
-/// the short ones first, each masked and held short.
+/// the short ones first, each masked and held short, and none asked as nothing (null).
 fn asked_line(asked: &Value) -> String {
     match asked {
         Value::String(text) => text.clone(),
         Value::Object(fields) => {
             let mut said: Vec<(bool, String)> = fields
                 .iter()
+                .filter(|(_, value)| !value.is_null())
                 .map(|(name, value)| {
                     let field = match value {
                         Value::String(text) => format!("{name}: {text}"),
@@ -413,6 +414,8 @@ mod tests {
             "edit edits: [{\"oldText\":\"a\"}]; path: n"
         );
         assert_eq!(tool_call("ls", None), "ls");
+        // A field asked as nothing (Pi sends its unset options as null) is not said.
+        assert_eq!(told("read", json!({"limit": null, "offset": null, "path": "notes.txt"})), "read path: notes.txt");
         assert_eq!(told("ls", json!({})), "ls");
         // A key in what was asked is masked.
         assert_eq!(
