@@ -182,7 +182,13 @@ pub(crate) fn name_in_record(harness: &dyn Harness, place: &RecordPlace<'_>) -> 
         RecordAt::Under { .. } => return None,
     };
     let (text, _) = read_end(&path, crate::said::COPY_MOST).ok()?;
-    harness.record_names(&text).ok().flatten()
+    let name = harness.record_names(&text).ok().flatten()?;
+    // Its log, where it keeps one, names the session it is in now, from the moment it is in it:
+    // a record of another is one not written again yet (Devin writes its export as a turn ends).
+    match place.launch_dir.and_then(|launch_dir| name_in_log(harness, launch_dir)) {
+        Some(in_log) if in_log != name => None,
+        _ => Some(name),
+    }
 }
 
 /// The most of a session log's end read for the session it names last: Devin names it in each
@@ -607,6 +613,20 @@ mod tests {
         };
         std::fs::write(&export, of("four-fall")).unwrap();
         assert_eq!(name_in_record(devin.as_ref(), &place).as_deref(), Some("four-fall"));
+        // Where its log names the session it is in now, a record of another is one not written
+        // again yet: its name is not taken. One its log names too is.
+        std::fs::create_dir_all(&launch).unwrap();
+        let log = launch.join("devin-wire.jsonl");
+        std::fs::write(
+            &log,
+            "{\"params\":{\"sessionId\":\"four-fall\"}}\n{\"params\":{\"sessionId\":\"busy-crayfish\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(name_in_log(devin.as_ref(), &launch).as_deref(), Some("busy-crayfish"));
+        assert_eq!(name_in_record(devin.as_ref(), &place), None, "its record is not of the session its log names");
+        std::fs::write(&log, "{\"params\":{\"sessionId\":\"four-fall\"}}\n").unwrap();
+        assert_eq!(name_in_record(devin.as_ref(), &place).as_deref(), Some("four-fall"));
+        std::fs::remove_file(&log).unwrap();
         assert_eq!(record_text(devin.as_ref(), &place, "four-fall", 1 << 20).unwrap(), (of("four-fall"), false));
         let why = record_text(devin.as_ref(), &place, "busy-crayfish", 1 << 20).unwrap_err();
         assert_eq!(why, Unread::OfAnother("four-fall".to_owned()));

@@ -83,7 +83,7 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 - **The first two runs failed on my script.**
   - It did not yet know Devin's question.
   - Then it took three different commands, all reported as "Running command", for one question asked again.
-- **The last step fails for a real reason.** The Devin adapter keeps no conversation, so the Lead came back afresh after the restart. ConsensFlow 3 takes Devin's conversations up; this is to be ported.
+- **The last step fails for a real reason.** The Devin adapter keeps no conversation, so the Lead came back afresh after the restart. ConsensFlow 3 takes Devin's conversations up; this is to be ported. (Since done: 12 of 12 at `5970585`, [Devin's conversation](../../CANDIDATE/devin-conversation.md).)
 
 **agy: not run through.** `agy models` worked on your Mac.
 1. **Run 1:** agy asked to trust the folder, and the run left that unanswered. The trusted folder had been given as `/tmp/…` where agy works in `/private/tmp/…`. Fixed.

@@ -8006,7 +8006,11 @@ fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_
         &[
             "cf4 inbox > /dev/null",
             &format!("cf4 inbox > {read}"),
-            &format!("echo rec-anew > {}; cf4 inbox > /dev/null", own.display()),
+            // Begun anew, as by `/new`: its log names the new one at once, as Devin's does.
+            &format!(
+                "echo rec-anew > {}; printf 'session\\trec-anew\\n' >> \"$STANDIN_SESSION_LOG\"; cf4 inbox > /dev/null",
+                own.display()
+            ),
         ],
     );
     let named = |scene: &Scene, name: &str| {

@@ -15,6 +15,7 @@ After a restart, Devin is started with `--resume <id>`. A resumed Devin came bac
 
 Other cases:
 - **Another conversation in the export:** the export is read only for the conversation it names.
+- **The export and the log disagree:** where the log names another session, the export's name is not taken: the export is one not written again yet. Devin's log names a session from the moment it is in it, a `/new`'s too; its export is written only as a turn ends.
 - **Half written:** an export that can't be read whole is not read at all.
 - **`/new` typed in Devin's terminal:** the board follows it. The conversation left is kept for the history, as one a Switch ends is.
 - **The same for Codex, agy and Muse Code:** each names its session to the board with its agent's calls. Before, a new name was written over the old one, and the history no longer told the old conversation.
@@ -52,7 +53,7 @@ Settings files: only `~/.claude.json` changed, which this Claude Code session wr
 
 The wire log, read as each turn begins, closes that gap (`5970585`).
 
-**In the record's history**, the earlier conversation's heading still says "when it was last copied, its record there is now of another conversation". That is untrue: nothing of it was missing. Devin's one export had moved on to the conversation after the Switch. This build's history says nothing then (`a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_by_that_name`).
+**In the record's history**, the earlier conversation's heading still says "when it was last copied, its record there is now of another conversation". That is untrue: nothing of it was missing. Devin's one export had moved on to the conversation after the Switch. Since `9473d8e` the history says nothing there (`a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_by_that_name`).
 
 ## What it does not show
 
