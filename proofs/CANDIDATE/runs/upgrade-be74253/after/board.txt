@@ -1,0 +1,9 @@
+Upgrade check (<scratch>/project)
+Paused: its team members are not started until it is resumed. Resume it with: cf4 project resume
+Team
+  chief  chief  pi  not running  1 unread  held: the project is paused; resume it with: cf4 project resume
+  lead1  lead  codex  not running  holds T-2  2 unread  held: the project is paused; resume it with: cf4 project resume
+  w1  standard worker  pi  not running  holds T-1  1 unread  held: the project is paused; resume it with: cf4 project resume
+Tasks
+  T-1  queued  w1  Write hello.txt
+  T-2  queued  lead1  The greeting feature

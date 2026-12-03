@@ -1,0 +1,16 @@
+m-1 · task from you to w1 · T-1
+T-1: Write hello.txt
+
+One word: hi.
+---
+m-2 · task from you to lead1 · T-2
+T-2: The greeting feature
+
+Hello and goodbye.
+---
+m-3 · note from you to chief
+Remember: the release codename is upgrade-check.
+---
+m-4 · note from you to lead1
+Use small letters only.
+---
