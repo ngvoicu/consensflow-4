@@ -440,14 +440,24 @@ if [ -n "${SLASH:-}" ]; then
   cf screen lead1 > "$OUT/lead1-screen-slash.txt" 2>&1 || true
   door "return window.__t.type('lead1', '\u001b')" > /dev/null || fail "Esc could not be typed"
   sleep 1
-  # Where Esc closed the menu and left the "/", it is taken back.
-  cf screen lead1 2> /dev/null | grep -qE '^[^/]*[>›❯│|] */ *$' && door "return window.__t.type('lead1', '\u007f')" > /dev/null
-  sleep 1
+  # Where Esc closed the menu and left the "/" in the input (Pi does), it is taken back.
+  LONE_SLASH='^[^/[:alnum:]]*/ *$'
+  if cf screen lead1 2> /dev/null | grep -qE "$LONE_SLASH"; then
+    door "return window.__t.type('lead1', '\u007f')" > /dev/null
+    sleep 1
+  fi
   cf screen lead1 > "$OUT/lead1-screen-after-slash.txt" 2>&1 || true
+  ! grep -qE "$LONE_SLASH" "$OUT/lead1-screen-after-slash.txt" || fail "a / stayed in lead1's input after the menu was closed (lead1-screen-after-slash.txt)"
   # Only what "/" brought: a word of the screen from before (the folder's path) is no command.
   words_of() { grep -oE '(^|[[:space:]])/[a-z][a-z-]+' "$1" | tr -d ' \t' | sort -u; }
   SEEN=$(words_of "$OUT/lead1-screen-slash.txt" | comm -23 - "$(words_of "$OUT/lead1-screen-before-slash.txt" > "$OUT/.before-words"; echo "$OUT/.before-words")" | head -8 | tr '\n' ' ')
   rm -f "$OUT/.before-words"
+  # A menu that lists its commands without the "/" (Pi's): a new line's first word, then its
+  # description after two spaces or more.
+  if [ "$(printf '%s' "$SEEN" | wc -w)" -lt 3 ]; then
+    SEEN=$(grep -vxF -f "$OUT/lead1-screen-before-slash.txt" "$OUT/lead1-screen-slash.txt" \
+      | sed -nE 's/^[[:space:]→>›❯*]*([a-z][a-z-]+)[[:space:]]{2,}[^[:space:]].*/\/\1/p' | head -8 | tr '\n' ' ')
+  fi
   [ "$(printf '%s' "$SEEN" | wc -w)" -ge 3 ] || fail "typing / showed no menu of $HARNESS's own commands (lead1-screen-slash.txt)"
   holds "ready('lead1')" || fail "lead1 is not at rest after the menu was closed: a turn began (lead1-screen-after-slash.txt)"
   pass "slash: / in lead1's terminal opened $HARNESS's own menu of commands ($SEEN); Esc closed it, no turn taken"
