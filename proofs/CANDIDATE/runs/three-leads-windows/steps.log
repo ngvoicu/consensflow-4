@@ -1,0 +1,19 @@
+window opened on the desktop: pid 44444 session 1
+the window's host: host 35904 C:\Users\<user>\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+picked: "the Chief: pi openai/gpt-5.6-luna at its own effort";"lead 1: pi openai/gpt-5.6-luna at its own effort";"lead 2: pi openai/gpt-5.6-luna at its own effort";"lead 3: pi openai/gpt-5.6-luna at its own effort";"worker 1: pi openai/gpt-5.6-luna at its own effort";"worker 2: pi openai/gpt-5.6-luna at its own effort";
+answered m-1 in the inbox: textkit
+held for the restart: m-11 from chief: Which version should the textkit package use?
+stop 1: the host's process before it: 35904
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\<user>\AppData\Local\Temp\cf4-win-app\cf4-app-run.BPGM4Y\home\host.sock)
+stop 1: the host's process 35904 has ended (looked 0 more s after the board went quiet)
+window opened on the desktop: pid 39672 session 1
+the window's host: host 24628 C:\Users\<user>\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe
+the reopened window's question strips: "1One message was written to you on the board.in the inboxRead it"
+answered m-11 in the inbox: 4.7.2
+stop 2: the host's process before it: 24628
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\<user>\AppData\Local\Temp\cf4-win-app\cf4-app-run.BPGM4Y\home\host.sock)
+stop 2: the host's process 24628 has ended (looked 0 more s after the board went quiet)
+window opened on the desktop: pid 28480 session 1
+the window's host: host 61288 C:\Users\<user>\AppData\Local\Temp\cf4-win-app\bin\cf-host.exe

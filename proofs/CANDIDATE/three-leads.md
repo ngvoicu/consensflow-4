@@ -51,3 +51,23 @@ From the Chief's first question (14:55:48) to its last note to you (14:58:55): a
 - **A question of a team member's, waiting across the restart.** The question held was yours. The answer that crossed the restart unread was the Chief's to lead1.
 - **The question's words in For you.** The reopened window's For you said one message was waiting in the inbox; For you does not show what a message says. The inbox showed m-5 with its answer field, and the answer went there.
 - **A question you read but did not answer, across the restart.** The run answered every question at its first opening of the inbox, and never opened it while the version question waited. The board keeps such a question unread until it is answered: reading the inbox shows it and leaves it unread, so For you counts it and the next opening lists it again (`a_question_to_the_person_waits_for_them_until_they_answer_it_read_or_not`, in `crates/cf-engine`). A finding I reported here earlier, that a question read and not answered leaves the window, was wrong: I had read the window's code and the store's query, not the engine's read.
+
+## On Windows ([record](runs/three-leads-windows/))
+
+`WINDOWS_HOST=zeewin2 SCENARIO=leads scripts/app-run.sh pi`, built at `beeab8b`. The Windows app ran on zeewin2 and was driven from this Mac over ssh. ✅ **8 of 8, on the first run.** Every member ran on Pi (`openai/gpt-5.6-luna`), the one harness shown in the window there; its model was picked from Pi's own list. No member was given arguments, and lead3 had "Do with its own hands" on.
+
+| Step | What happened |
+|---|---|
+| W2 | The Chief asked you the name first (m-1), answered "textkit" in the inbox |
+| W3 | The Chief gave T-1 to lead1 and T-2 to lead2, then asked you the version (m-11), which the run held for you |
+| W4 | **The restart while m-11 waits for you**, with six tasks in flight: T-1 and T-2 under their leads, and T-3 to T-6 under w1 and w2. Opened again, the project was paused: no terminal ran and nothing was written for 10 s. Each message from before the stop was the same byte for byte, and two more were written between the run's last look and the stop. m-11 was still unanswered and counted in For you. After Resume it was answered once, "4.7.2" |
+| W5 | Every feature was finished and checked by the Chief. **It sent all three back once** (m-36, m-40, m-43): the tests used pytest, where the brief asks for the standard library alone. lead1 and lead2 gave the fixes to w2 and w1 (T-8, T-9), and wrote to each other to share `tests/__init__.py` (m-41, m-44). lead3 fixed its own |
+| W6 | The package does what was asked, as the run checks it itself, with `__version__` 4.7.2. The team's 14 tests pass |
+| W7 | Over all 57 messages: each of the 9 questions went to whoever gave its task, and each answer back. There was a question at every hop. lead3 gave out no task. Each of the 6 tasks the leads gave out went by role and tier. **w1 and w2 each took tasks from both lead1 and lead2** |
+| W8 | Closed, quit, stopped and opened again: the 57 messages the same byte for byte, and the tasks and the team the same |
+
+**Results waiting for the Chief.** The Mac run did not show this; this one did. The corrected results came within seconds of each other: lead1's (m-49), lead3's (m-50) and lead2's (m-53). Each waited behind the one before, and the Chief checked all three (m-54 to m-56).
+
+**Settings files on zeewin2:** each kept its time.
+
+**The helper on zeewin2's desktop**, which opens the window there, was started by a one-run scheduled task, as you allowed. After the run the task was stopped and deleted: no task, helper or ConsensFlow program was left running.

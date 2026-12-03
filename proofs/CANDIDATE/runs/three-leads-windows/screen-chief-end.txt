@@ -1,0 +1,52 @@
+                                                                                                                 
+
+ Planning parallel record task checks                                                                            
+
+                                                                                                                 
+ cf-board/task_check task_id="T-1" what="Inspected textkit/slug.py and tests/test_slug.py; confirmed ASCII-only  
+ lowerc...                                                                                                       
+                                                                                                                 
+ T-1  checked by chief  lead1  Slug feature                                                                      
+ Build Feature 1 for package textkit. Before giving out any task, ask me one question about the slugify feature  
+ using cf4 ask, then wait for my answer. After I answer, delegate the implementation of textkit/slug.py with     
+ slugify(text) to a standard worker by role and standard tier; instruct that worker to ask you one question with 
+ cf4 ask before writing. Also delegate creation of tests/test_slug.py and running those tests to a standard      
+ ... (7 more lines, ctrl+o to expand)                                                                            
+                                                                                                                 
+
+                                                                                                                 
+ cf-board/task_check task_id="T-2" what="Inspected textkit/roman.py and tests/test_roman.py; confirmed canonical 
+ notat...                                                                                                        
+                                                                                                                 
+ T-2  checked by chief  lead2  Roman feature                                                                     
+ Build Feature 2 for package textkit. Before giving out any task, ask me one question about the to_roman feature 
+ using cf4 ask, then wait for my answer. After I answer, delegate the implementation of textkit/roman.py with    
+ to_roman(n) to a standard worker by role and standard tier; instruct that worker to ask you one question with   
+ cf4 ask before writing. Also delegate creation of tests/test_roman.py and running those tests to a standard     
+ ... (7 more lines, ctrl+o to expand)                                                                            
+                                                                                                                 
+
+                                                                                                                 
+ cf-board/task_check task_id="T-7" what="Inspected textkit/caesar.py, textkit/__init__.py, and                   
+ tests/test_caesar.py; c...                                                                                      
+                                                                                                                 
+ T-7  checked by chief  lead3  Package initializer and Caesar feature                                            
+ Build Feature 3 for package textkit. First ask me one question about the caesar feature using cf4 ask, then     
+ wait for my answer. After I answer, using your own hands and giving out no task, create textkit/caesar.py with  
+ caesar(text, shift): shift ASCII letters a-z and A-Z by shift positions with wraparound and preserved case;     
+ leave all other characters unchanged; support negative and shifts larger than 26. Also create                   
+ ... (9 more lines, ctrl+o to expand)                                                                            
+                                                                                                                 
+
+                                                                                                                 
+ cf-board/say to="you" body="The textkit package is complete: slugify, to_roman, and caesar are implemented,     
+ ve...                                                                                                           
+                                                                                                                 
+ m-57 is sent to you.                                                                                            
+                                                                                                                 
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                                 
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.BPGM4Y\project
+↑33k ↓2.7k R263k CH89.3% $0.015 (sub) 5.0%/272k (auto)                                      gpt-5.6-luna • medium

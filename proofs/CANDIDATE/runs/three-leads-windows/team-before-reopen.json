@@ -1,0 +1,198 @@
+{
+ "members": [
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "chief",
+   "ownHands": false,
+   "role": "chief",
+   "roles": [
+    "chief"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead1",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead2",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead3",
+   "ownHands": true,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "w1",
+   "ownHands": false,
+   "role": "worker",
+   "roles": [
+    "worker"
+   ],
+   "tier": "standard"
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "w2",
+   "ownHands": false,
+   "role": "tester",
+   "roles": [
+    "tester"
+   ],
+   "tier": "standard"
+  }
+ ],
+ "tasks": [
+  {
+   "assignee": "lead1",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/slug.py and tests/test_slug.py; confirmed ASCII-only lowercase slug behavior and unittest tests. Ran `python -m unittest discover -s tests -t .`; full suite passed."
+   },
+   "id": "T-1",
+   "result": "Reworked tests/test_slug.py to stdlib unittest and added tests/__init__.py; accepted T-8 and verified slug tests pass under discovery (6 slug tests), while exact `python -m unittest discover` currently has one unrelated import error from tests/test_roman.py importing unavailable pytest.",
+   "routed": null,
+   "state": "checked",
+   "title": "Slug feature"
+  },
+  {
+   "assignee": "lead2",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/roman.py and tests/test_roman.py; confirmed canonical notation and ValueError validation. Ran `python -m unittest discover -s tests -t .`; full suite passed."
+   },
+   "id": "T-2",
+   "result": "Reworked tests/test_roman.py from pytest to standard-library unittest.TestCase with no pytest dependency; verified exact `python -m unittest discover -s tests -p 'test_*.py'` locally: 14 tests ran and all passed (OK).",
+   "routed": null,
+   "state": "checked",
+   "title": "Roman feature"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-3",
+   "result": "Implemented textkit/slug.py slugify with lowercase ASCII-only slugging, collapsed separators, trimming, and non-ASCII separation; py_compile and 5 behavior checks pass.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement slugify"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-4",
+   "result": "Created tests/test_slug.py with coverage for lowercasing, collapsed/trimmed separators, non-ASCII separator behavior without transliteration, and empty/separator-only inputs. Ran `python -m pytest tests/test_slug.py -q`; unable to execute because pytest is not installed (`No module named pytest`), and textkit.slug is not yet present in this sandbox.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Create and run slug tests"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-5",
+   "result": "Implemented textkit/roman.py to convert integers 1\u20133999 to canonical subtractive Roman numerals, raising ValueError for out-of-range, non-integer, and bool inputs; manual valid/invalid checks passed.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement to_roman"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-6",
+   "result": "Created tests/test_roman.py with 13 canonical/boundary/subtractive conversion cases plus ValueError coverage for out-of-range and non-integer inputs. Ran `python -m pytest tests/test_roman.py -q`; unable to collect because pytest is not installed (`C:\\Python314\\python.exe: No module named pytest`).",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Create and run Roman tests"
+  },
+  {
+   "assignee": "lead3",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/caesar.py, textkit/__init__.py, and tests/test_caesar.py; confirmed case-preserving ASCII shifts, unchanged nonletters, version 4.7.2, and unittest coverage. Ran `python -m unittest discover -s tests -t .`; full suite passed."
+   },
+   "id": "T-7",
+   "result": "Replaced tests/test_caesar.py pytest usage with stdlib unittest.TestCase/assertions and added tests/__init__.py; targeted unittest discovery (`python -m unittest discover -s tests -p \"test_caesar.py\" -v`) passes all 6 tests. Full discovery (`python -m unittest discover -s tests -p \"test_*.py\"`) runs 11 tests but is blocked by pre-existing tests/test_roman.py importing unavailable pytest.",
+   "routed": null,
+   "state": "checked",
+   "title": "Package initializer and Caesar feature"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-8",
+   "result": "Updated tests/test_slug.py to use unittest.TestCase/subTest with all existing slugify coverage and added tests/__init__.py. Ran exactly `python -m unittest discover`: 6 tests ran, 4 passed, 2 errors because tests/test_caesar.py and tests/test_roman.py still import unavailable pytest; slug tests pass.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Fix slug unittest compatibility"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-9",
+   "result": "Updated tests/test_roman.py to pure unittest.TestCase with standard assertions and no pytest imports/decorators; left tests/__init__.py and textkit/roman.py unchanged. Exact command `python -m unittest discover -s tests -p 'test_*.py'` passed: Ran 14 tests, OK.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Fix Roman tests for unittest"
+  }
+ ]
+}
