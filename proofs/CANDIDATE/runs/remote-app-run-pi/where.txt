@@ -1,0 +1,5 @@
+the window: this Mac; the host and the project: zeewin2, C:\Users\<user>\AppData\Local\Temp\cf4-win-app\cf4-app-run.Jj3Rt2
+opening 1: the window on this Mac (process 86463); a host on this Mac on the run's sockets: none; the host on zeewin2: 26368 
+opening 2: the window on this Mac (process 93598); a host on this Mac on the run's sockets: none; the host on zeewin2: 9948 
+opening 3: the window on this Mac (process 1199); a host on this Mac on the run's sockets: none; the host on zeewin2: 29720 
+left running at the end: on zeewin2, 0 of the run's programs; on this Mac, cf4 remote ended

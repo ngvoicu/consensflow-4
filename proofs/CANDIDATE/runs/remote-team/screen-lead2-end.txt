@@ -1,0 +1,47 @@
+
+                                                                 
+ $ python -m unittest discover -v (timeout 30s)                  
+                                                                 
+ ... (21 earlier lines, ctrl+o to expand)                        
+ --------------------------------------------------------------- 
+ -------                                                         
+ Ran 7 tests in 0.001s                                           
+                                                                 
+ OK                                                              
+                                                                 
+ Took 0.2s                                                       
+                                                                 
+
+ Confirming transient encoding fix                               
+
+                                                                 
+ cf-board/task_finish task_id="T-2" result="Built Roman numeral  
+ feature: added textkit/roman.py with canonical subtract...      
+                                                                 
+ T-2  finished  lead2  Build Roman numeral feature               
+ Build Feature 2 for package textkit. Before giving out any      
+ task, ask the chief one question about this feature with cf4    
+ ask, then wait for the chief's answer. After that, give the     
+ implementation to a standard worker by role and standard tier,  
+ ... (16 more lines, ctrl+o to expand)                           
+                                                                 
+
+ Completed T-2. Added:                                           
+                                                                 
+ - textkit/roman.py with canonical Roman numeral conversion for  
+   integers 1–3999                                               
+ - ValueError handling for invalid values, including booleans    
+ - tests/test_roman.py covering valid and invalid cases          
+                                                                 
+ Verification passed:                                            
+                                                                 
+ ```text                                                         
+   python -m unittest discover -v                                
+   Ran 7 tests ... OK                                            
+ ```                                                             
+
+─────────────────────────────────────────────────────────────────
+                                                                 
+─────────────────────────────────────────────────────────────────
+~\AppData\Local\Temp\cf4-win-app\cf4-app-run.MdX5nM\project
+↑27k ↓2.3k R212k CH95.3% $0.012 (sub) 4.3%/272k (auto)  gpt-5.6-l

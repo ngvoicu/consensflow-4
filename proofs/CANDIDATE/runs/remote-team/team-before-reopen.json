@@ -1,0 +1,173 @@
+{
+ "members": [
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "chief",
+   "ownHands": false,
+   "role": "chief",
+   "roles": [
+    "chief"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead1",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "lead2",
+   "ownHands": false,
+   "role": "lead",
+   "roles": [
+    "lead"
+   ],
+   "tier": null
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "w1",
+   "ownHands": false,
+   "role": "worker",
+   "roles": [
+    "worker"
+   ],
+   "tier": "standard"
+  },
+  {
+   "args": [],
+   "effort": null,
+   "harness": "pi",
+   "model": "openai/gpt-5.6-luna",
+   "name": "w2",
+   "ownHands": false,
+   "role": "tester",
+   "roles": [
+    "tester"
+   ],
+   "tier": "standard"
+  }
+ ],
+ "tasks": [
+  {
+   "assignee": "lead1",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/slug.py, textkit/__init__.py, tests/test_slug.py, and confirmed tests/__init__.py exists for discovery. Ran the exact required command `python -m unittest discover -s tests -t .`; all 7 tests passed."
+   },
+   "id": "T-1",
+   "result": "Fixed unittest discovery by adding minimal tests/__init__.py; accepted T-8 and independently ran the exact `python -m unittest discover -s tests -t .` command successfully with 7 tests passing.",
+   "routed": null,
+   "state": "checked",
+   "title": "Build slug feature"
+  },
+  {
+   "assignee": "lead2",
+   "checked": {
+    "by": "chief",
+    "what": "Inspected textkit/roman.py and tests/test_roman.py. Verified canonical subtractive conversion and ValueError validation for out-of-range, non-int, and bool inputs. Ran `python -m unittest discover -s tests -t .`; all 7 tests passed."
+   },
+   "id": "T-2",
+   "result": "Built Roman numeral feature: added textkit/roman.py with canonical subtractive conversion for integer 1\u20133999 and ValueError validation (including bools), plus tests/test_roman.py covering requested valid and invalid cases; verified targeted tests and full unittest discovery, 7 tests passed.",
+   "routed": null,
+   "state": "checked",
+   "title": "Build Roman numeral feature"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-3",
+   "result": "Implemented textkit/slug.py with ASCII-only slugification; py_compile and smoke tests passed.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement slugify"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-4",
+   "result": "Created tests/test_slug.py with 5 slugify tests covering lowercase, separator collapsing/trimming, empty/separator-only input, punctuation, and non-ASCII separators. Ran `python -m unittest discover -s tests -p 'test_slug.py' -v`: Ran 5 tests in 0.001s, OK.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Add and run slug tests"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-5",
+   "result": "Implemented textkit/roman.py with canonical subtractive Roman numeral conversion for integers 1\u20133999, rejecting booleans and all invalid inputs with ValueError; manually verified representative valid and invalid cases.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Implement Roman numeral conversion"
+  },
+  {
+   "assignee": "w2",
+   "checked": null,
+   "id": "T-6",
+   "result": "Roman feature manually validated: 1=I, 4=IV, 9=IX, 40=XL, 90=XC, 400=CD, 900=CM, 3999=MMMCMXCIX; invalid 0, 4000, negatives, 1.5, '1', True, None all raise ValueError as expected. `python -m unittest -v` and `python -m unittest discover -v` ran 0 tests (exit 5); no Roman tests exist. Existing `python -m unittest -v tests/test_slug.py` ran 5 with 1 unrelated non-ASCII failure.",
+   "routed": {
+    "asked": null,
+    "role": "tester",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Test Roman numeral feature"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-7",
+   "result": "Added tests/test_roman.py with unittest coverage for canonical values and all requested invalid inputs; targeted unittest run passes (2 tests).",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Add Roman numeral tests"
+  },
+  {
+   "assignee": "w1",
+   "checked": null,
+   "id": "T-8",
+   "result": "Added the minimal empty tests/__init__.py; `python -m unittest discover -s tests -t .` passed: Ran 7 tests in 0.000s, OK.",
+   "routed": {
+    "asked": null,
+    "role": "worker",
+    "tier": "standard"
+   },
+   "state": "finished",
+   "title": "Fix unittest discovery"
+  }
+ ]
+}

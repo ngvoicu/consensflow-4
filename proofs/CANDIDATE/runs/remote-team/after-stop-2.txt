@@ -1,0 +1,1 @@
+cf4: no ConsensFlow host is running on C:\Users\<user>\AppData\Local\Temp\cf4-win-app\cf4-app-run.MdX5nM\home\host.sock

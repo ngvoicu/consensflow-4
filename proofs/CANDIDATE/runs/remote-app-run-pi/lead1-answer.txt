@@ -1,0 +1,1 @@
+You chose “hi”; the defect was an exclamation mark after it. ───────────────────────────────────────────────────────────────── ───────────────────────────────────────────────────────────────── ~\AppData\Local\Temp\cf4-win-app\cf4-app-run.Jj3Rt2\project ↑8.2k ↓849 R81k CH96.4% $0.004 (sub) 2.0%/272k (auto) gpt-5.6-lu

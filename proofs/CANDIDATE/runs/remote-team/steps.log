@@ -1,0 +1,21 @@
+the host started on zeewin2 through WMI: code 0 pid 8604
+the host on zeewin2 answers (0 s); its process: 13196 
+opening 1: this Mac's cf4 through the remote socket says the project list cf4 on zeewin2 says
+picked: "the Chief: pi openai/gpt-5.6-luna at its own effort";"lead 1: pi openai/gpt-5.6-luna at its own effort";"lead 2: pi openai/gpt-5.6-luna at its own effort";"worker 1: pi openai/gpt-5.6-luna at its own effort";"worker 2: pi openai/gpt-5.6-luna at its own effort";
+answered m-1 in the inbox: textkit
+stop 1: the host's process before it: 13196
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\<user>\AppData\Local\Temp\cf4-win-app\cf4-app-run.MdX5nM\home\host.sock)
+stop 1: the host's process 13196 has ended (looked 0 more s after the board went quiet)
+with no host on zeewin2, this Mac's cf4 through the remote socket exited 2: cf4: no ConsensFlow host is running on <run>/remote.sock
+the host started on zeewin2 through WMI: code 0 pid 34428
+the host on zeewin2 answers (0 s); its process: 13136 
+opening 2: this Mac's cf4 through the remote socket says the project list cf4 on zeewin2 says
+stop 2: the host's process before it: 13136
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on C:\Users\<user>\AppData\Local\Temp\cf4-win-app\cf4-app-run.MdX5nM\home\host.sock)
+stop 2: the host's process 13136 has ended (looked 0 more s after the board went quiet)
+with no host on zeewin2, this Mac's cf4 through the remote socket exited 2: cf4: no ConsensFlow host is running on <run>/remote.sock
+the host started on zeewin2 through WMI: code 0 pid 5680
+the host on zeewin2 answers (0 s); its process: 53560 
+opening 3: this Mac's cf4 through the remote socket says the project list cf4 on zeewin2 says

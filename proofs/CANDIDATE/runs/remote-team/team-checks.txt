@@ -1,0 +1,10 @@
+PASS  each of the 7 questions went to whoever gave its task
+PASS  each of the 7 answers went back to whoever asked, from whoever was asked
+PASS  each of the 1 notes of the team members that take tasks went to whoever gave its task
+PASS  a question at each hop: the Chief to you, each lead to the Chief, a team member to each lead that gives out work
+PASS  each of the 6 tasks the leads gave out was given by role and tier (0 sent back once more)
+PASS  w1 took tasks from lead1 and lead2: shared between them
+PASS  w2 took tasks from lead1 and lead2: shared between them
+PASS  each lead's feature was given by the Chief, finished with its result to the Chief, and checked by it
+NOTE  no result to the Chief came while another waited for it
+PASS  no task, question, answer or result written twice, among 39 messages
