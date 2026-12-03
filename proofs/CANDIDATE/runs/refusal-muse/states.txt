@@ -1,0 +1,2 @@
+w1 {"state": "working", "app": "pi"}
+w1-backup null

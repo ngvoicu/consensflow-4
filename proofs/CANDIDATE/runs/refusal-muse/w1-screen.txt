@@ -1,0 +1,38 @@
+[Skills]                                                                                                                
+  impeccable, kluris-btb-sme, kluris-consensflow-sme, kluris-consensflow4-sme, kluris-iym-sme, kluris-ngvoicu-sme,      
+kluris-pi-sme, kluris-poker-lab-sme, kluris-providers-dev-sme, kluris-trade-copilot-sme, kluris-zeespirevpn-sme         
+
+[Extensions]                                                                                                            
+  cf4-door.mjs, pi-cache-keeper, pi-provimux, pi-web-access:dist                                                        
+
+
+ Warning: Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per     
+ token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in    
+ /settings.                                                                                                             
+
+                                                                                                                        
+ Read your board inbox with cf4 inbox.                                                                                  
+                                                                                                                        
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Package Updates Available                                                                                              
+ Package updates are available. Run pi update --extensions                                                              
+ Packages:                                                                                                              
+ - pi-provimux                                                                                                          
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+                                                                                                                        
+ cf-board/inbox_read                                                                                                    
+                                                                                                                        
+ m-1 · task from the person · T-1                                                                                       
+ T-1: Write answer.txt                                                                                                  
+                                                                                                                        
+ First ask the person which single word to write, with: cf4 ask "Which word should answer.txt hold?" and wait for the   
+ answer. Then write a file named answer.txt in this project's folder holding only that word, and finish with: cf4 task  
+ ... (4 more lines, ctrl+o to expand)                                                                                   
+                                                                                                                        
+
+── ⠇ Working ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+[pi-provimux] providers.dev publishes no mid-conversation effort switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-opus-4-5-20251101, claude-opus-4-6, claude-sonnet-4-6, claude-fable-5, claude-fable-5-1 and 8 more: Pi's own behaviour there (no switch; the effort Pi sends).
+↑4 ↓37 R3.2k W5.2k CH38.0% $0.027 (sub) 0.9%/1.0M (auto)                              (anthropic) claude-opus-5-5 • high
+cache in use · short 5m · long 1h · sub, counted at $4/$20 per M Elapsed 1s

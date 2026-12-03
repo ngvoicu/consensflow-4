@@ -1,0 +1,8 @@
+Refusal check (<run>/project)
+Team
+  w1  standard worker  muse  not running
+  w1-backup  backup of w1 (standard worker)  pi  working  holds T-1
+    T-1's terminal: working
+Tasks
+  T-1  done  w1-backup  Write answer.txt
+For you: 4 unread; read with: cf4 inbox

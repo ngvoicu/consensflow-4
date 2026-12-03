@@ -1,0 +1,7 @@
+PASS  R1 w1 on pi's own model, with the backup w1-backup on the same; T-1 given to w1
+PASS  R2 w1 asked you m-2
+PASS  R3 w1 stopped, changed to muse (its own model), your answer given, w1 started again
+PASS  R4 w1's turn was refused; T-1 moved to w1-backup with m-2 and your answer; you were told once: T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its quota ran out: API error 429 [request_id=[masked]]: Subscription quota exhausted. Your usage window resets at 2026-12-03T16:00:03Z. (rate_limit_error)). It finishes there.
+PASS  R5 w1-backup wrote answer.txt (lantern) and reported T-1
+NOTE  harness settings files: each kept its time
+VERDICT: passed

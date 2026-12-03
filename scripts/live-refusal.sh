@@ -7,15 +7,14 @@
 #       asks w1 to ask you which word to write first;
 #   R2  w1 asks, and the question waits for you;
 #   R3  w1 stopped and changed to REFUSED_HARNESS; you answer; w1 started again;
-#   R4  its first turn there is refused before it reads your answer; its record says why (the
-#       board heard its session when it started the board's server); the task moves to the
-#       backup, with your question and answer; you are told once, why; w1's last screen shows
-#       the board's line once: it was not typed to again;
+#   R4  its turn there is refused, after it read your answer or before (Muse Code's first model
+#       call may run and read the board's inbox, and its next be refused); its record says why;
+#       the task moves to the backup, with your question and answer; you are told once, why;
+#       w1's last screen shows the board's line once: it was not typed to again;
 #   R5  the backup writes answer.txt with your word and reports it.
-# The owner's own case (the answer read, then refused) is the contract tests'; here it is not
-# read, as a turn refused at its first model call reads nothing.
 # The harnesses' settings files: names and times only, before and after. What is kept goes to
-# OUT, with the run's folder written <run>, the home ~, and any email masked.
+# OUT, with the run's folder written <run>, the home ~, the user's name <user>, and any email
+# masked.
 # Run it from a copy: sh reads a script as it goes.
 set -u
 ROOT=${ROOT:-$(cd "$(dirname "$0")/.." && pwd -P)}
@@ -70,7 +69,7 @@ finish() {
   changed=$(diff "$OUT/settings-before.txt" "$OUT/settings-after.txt" | sed -n 's/^> //p' | tr '\n' ';')
   printf 'NOTE  harness settings files: %s\n' "${changed:-each kept its time}" | tee -a "$OUT/verdict.txt"
   python3 -I -c 'import os, re, sys
-out, run, home = sys.argv[1:4]
+out, run, home, user = sys.argv[1:5]
 for name in os.listdir(out):
     path = os.path.join(out, name)
     try:
@@ -79,8 +78,9 @@ for name in os.listdir(out):
         continue
     masked = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}", "[an email]", text)
     masked = masked.replace("/private" + run, "<run>").replace(run, "<run>").replace(home, "~")
+    masked = re.sub(r"\b" + re.escape(user) + r"\b", "<user>", masked)
     if masked != text:
-        open(path, "w", encoding="utf-8").write(masked)' "$OUT" "$RUN" "$HOME"
+        open(path, "w", encoding="utf-8").write(masked)' "$OUT" "$RUN" "$HOME" "$(id -un)"
   rm -rf "$RUN"
   if [ "$code" = 0 ]; then echo "VERDICT: passed" | tee -a "$OUT/verdict.txt"; else echo "VERDICT: failed" | tee -a "$OUT/verdict.txt"; fi
   exit "$code"

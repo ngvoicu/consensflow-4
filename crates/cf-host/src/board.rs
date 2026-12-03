@@ -246,7 +246,7 @@ impl Refused {
                     let minutes = (at - now_ms).div_ceil(60_000);
                     format!("its quota ran out, and resets in about {} h {} min", minutes / 60, minutes % 60)
                 }
-                None => "its quota ran out, and its harness gives no time it resets".to_owned(),
+                None => "its quota ran out".to_owned(),
             },
             cf_harness::record::Refused::Credits => "its account is out of credit".to_owned(),
         };

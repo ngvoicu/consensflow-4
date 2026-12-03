@@ -1,0 +1,23 @@
+
+  Muse Code 1.4.25
+
+  Skills: 38 loaded · 1 warning · 10 details hidden (ctrl+o to expand)
+
+❯ Read your board inbox with cf4 inbox.                                                                                 
+
+◆ Reading your board inbox now.
+
+◆ inbox_read · cf-board · ✓ · 0.1s · ctrl+o
+
+◆ Usage limit reached · /upgrade (https://accountscenter.meta.com/muse_code/?ep=xgrade) for increased limits, or wait
+  for usage to reset at 6:00 PM
+  This turn stopped because your usage limit was reached.
+  Check /usage for details.
+  Send a message to continue when usage is available.
+
+⚠ Usage exhausted (last reported) · 5h: 0% left · resets 6:00 PM · as of 2:12 PM · /usage                               
+This task may stop before it finishes.
+── Voice input (⌥ + v to start) ────────────────────────────────────────────────────────────────────────────────────────
+❯                                                                   
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  muse-wonder-1.0 · xhigh · <run>/project · YOLO

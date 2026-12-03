@@ -8723,7 +8723,7 @@ fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer
     let given = scene.out("backup-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let told = scene.cf4(&["inbox"]);
-    let why = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its quota ran out, and its harness gives no time it resets: 429 Rate limit reached for requests). It finishes there.";
+    let why = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its quota ran out: 429 Rate limit reached for requests). It finishes there.";
     assert_eq!(told.matches(why).count(), 1, "told once: {told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "w1 was not reminded");
 }
@@ -8769,7 +8769,7 @@ fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to
     let given = scene.out("backup-read.txt");
     assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
     let told = scene.cf4(&["inbox"]);
-    assert!(told.contains("w1 could not run it (its quota ran out, and its harness gives no time it resets: You have hit your usage limit)"), "{told}");
+    assert!(told.contains("w1 could not run it (its quota ran out: You have hit your usage limit)"), "{told}");
     assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "not typed to again");
 }
 
@@ -8819,12 +8819,7 @@ fn a_first_turn_refused_before_any_call_is_read_where_the_harness_started_the_bo
     scene.cf4(&["task", "new", "Build", "--brief", "Build it.", "--tier", "standard", "--role", "worker"]);
     scene.wait_task("T-1", TaskState::Done);
     let told = scene.cf4(&["inbox"]);
-    assert!(
-        told.contains(
-            "w1 could not run it (its quota ran out, and its harness gives no time it resets: Usage limit reached)"
-        ),
-        "{told}"
-    );
+    assert!(told.contains("w1 could not run it (its quota ran out: Usage limit reached)"), "{told}");
 }
 
 /// A worker whose harness reports an error that stands, after its provider refused its turn
@@ -8857,7 +8852,7 @@ fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_o
     });
     let moved = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its account is out of credit: 402 Your credit balance is too low). It finishes there.";
     assert_eq!(yours.matches(moved).count(), 1, "{yours}");
-    let refused = "Worker w1-backup's provider refused its turn while it held T-1: its quota ran out, and its harness gives no time it resets.\nWhat its harness said (not a report, and not the board's words):\n> 429 Rate limit reached\n";
+    let refused = "Worker w1-backup's provider refused its turn while it held T-1: its quota ran out.\nWhat its harness said (not a report, and not the board's words):\n> 429 Rate limit reached\n";
     assert_eq!(yours.matches(refused).count(), 1, "{yours}");
     std::thread::sleep(std::time::Duration::from_secs(3));
     assert_eq!(scene.cf4(&["messages"]).matches("provider refused").count(), 1, "told once");

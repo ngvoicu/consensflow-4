@@ -1,0 +1,101 @@
+{
+  "reply": "log",
+  "messages": [
+    {
+      "id": "m-1",
+      "from": "you",
+      "fromRole": null,
+      "to": "w1",
+      "taskId": "T-1",
+      "kind": "task",
+      "body": "T-1: Write answer.txt\n\nFirst ask the person which single word to write, with: cf4 ask \"Which word should answer.txt hold?\" and wait for the answer. Then write a file named answer.txt in this project's folder holding only that word, and finish with: cf4 task finish \"answer.txt holds <the word>\".",
+      "replyTo": null,
+      "createdAtMs": 1796299909000,
+      "withheld": null
+    },
+    {
+      "id": "m-2",
+      "from": "w1",
+      "fromRole": "worker",
+      "to": "you",
+      "taskId": "T-1",
+      "kind": "question",
+      "body": "Which word should answer.txt hold?",
+      "replyTo": null,
+      "createdAtMs": 1796299912367,
+      "withheld": null
+    },
+    {
+      "id": "m-3",
+      "from": "you",
+      "fromRole": null,
+      "to": "w1",
+      "taskId": "T-1",
+      "kind": "answer",
+      "body": "lantern",
+      "replyTo": "m-2",
+      "createdAtMs": 1796299915921,
+      "withheld": null
+    },
+    {
+      "id": "m-4",
+      "from": "board",
+      "fromRole": null,
+      "to": "you",
+      "taskId": "T-1",
+      "kind": "note",
+      "body": "Worker w1, in the middle of T-1, has not read what was last written to it: you stopped it. The board starts no team member that was stopped. Start it with: cf4 team start w1.",
+      "replyTo": null,
+      "createdAtMs": 1796299915923,
+      "withheld": null
+    },
+    {
+      "id": "m-5",
+      "from": "board",
+      "fromRole": null,
+      "to": "you",
+      "taskId": "T-1",
+      "kind": "note",
+      "body": "Worker w1 has now read what had not got to it: T-1 is with it. What was said of it before is over.",
+      "replyTo": null,
+      "createdAtMs": 1796299924046,
+      "withheld": null
+    },
+    {
+      "id": "m-6",
+      "from": "you",
+      "fromRole": null,
+      "to": "w1-backup",
+      "taskId": "T-1",
+      "kind": "task",
+      "body": "T-1: Write answer.txt\n\nFirst ask the person which single word to write, with: cf4 ask \"Which word should answer.txt hold?\" and wait for the answer. Then write a file named answer.txt in this project's folder holding only that word, and finish with: cf4 task finish \"answer.txt holds <the word>\".\n\n@w1 began this task and could not go on: look in the project's folder for changes it made, keep what is right, and go on from there.\n\n@w1 asked m-2: \"Which word should answer.txt hold?\"; it was answered: lantern",
+      "replyTo": null,
+      "createdAtMs": 1796299927721,
+      "withheld": null
+    },
+    {
+      "id": "m-7",
+      "from": "board",
+      "fromRole": null,
+      "to": "you",
+      "taskId": "T-1",
+      "kind": "note",
+      "body": "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its quota ran out: API error 429 [request_id=[masked]]: Subscription quota exhausted. Your usage window resets at 2026-12-03T16:00:03Z. (rate_limit_error)). It finishes there.",
+      "replyTo": null,
+      "createdAtMs": 1796299927721,
+      "withheld": null
+    },
+    {
+      "id": "m-8",
+      "from": "w1-backup",
+      "fromRole": "worker",
+      "to": "you",
+      "taskId": "T-1",
+      "kind": "result",
+      "body": "T-1 is done: answer.txt holds lantern",
+      "replyTo": null,
+      "createdAtMs": 1796299935704,
+      "withheld": null
+    }
+  ]
+}

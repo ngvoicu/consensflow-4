@@ -1,0 +1,3 @@
+T-1  queued  w1  Write answer.txt
+Given by role and tier to w1, a standard worker.
+First ask the person which single word to write, with: cf4 ask "Which word should answer.txt hold?" and wait for the answer. Then write a file named answer.txt in this project's folder holding only that word, and finish with: cf4 task finish "answer.txt holds <the word>".
