@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 
 use crate::registry::PaneRegistry;
+use crate::said;
 
 mod recovery;
 use recovery::{said_line, Identities};
@@ -45,7 +46,8 @@ const ENDED_AS_IT_STARTED: &str = "its harness ended as it started";
 /// its turn, so whoever accepts at once arrives a moment before that turn is over.
 const ACCEPT_WAIT: Duration = Duration::from_secs(30);
 
-/// Whether a call only looks. A call that only looks changes nothing and announces nothing.
+/// Whether a call only looks. A call that only looks changes nothing on the board and announces
+/// nothing (a history told copies what was said first: `crate::said`).
 fn only_looks(call: &BoardCall) -> bool {
     matches!(
         call,
@@ -157,6 +159,9 @@ struct LivePane {
 /// again: a harness may hand it over a moment after it reports the turn's end.
 const SAID_LOOKS: u32 = 15;
 const SAID_LOOK_EVERY: Duration = Duration::from_millis(100);
+/// What a coordinator said is copied as its turn ends, and once more this much later: a harness
+/// may write the turn's last words to its record after it says the turn ended.
+const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
 /// The most of a reply's file that is read; what is kept of it is far less.
 const SAID_READ_MOST: u64 = 64 * 1024;
 
@@ -443,9 +448,71 @@ impl BoardRuntime {
                     Some(format!("its Switch could not be done: {why}"));
             }
         }
+        // What the coordinators said while no host ran, or before this build copied it, is
+        // copied now, while their records are there.
+        let mut all = Vec::new();
+        for project in runtime.board.ledger().projects()? {
+            for member in runtime.board.ledger().members(project.id)? {
+                if member.role.coordinates() {
+                    all.extend(runtime.said_conversations(member.id));
+                }
+            }
+        }
+        runtime.copy_said_soon(all);
         // What the host that ended had under way is kept: a Switch asked before the member is
         // started again tells of the turn that was cut. A start uses it up.
         Ok(runtime)
+    }
+
+    /// A coordinator's conversations whose said lines the board copies: the earlier ones and
+    /// the one it is in, each by its harness's own name for it (one never named has no record
+    /// to copy).
+    fn said_conversations(&self, member_id: i64) -> Vec<said::Conversation> {
+        let ledger = self.board.ledger();
+        let mut all: Vec<said::Conversation> = ledger
+            .earlier_conversations(member_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|one| Some(said::Conversation { member_id, harness: one.harness, name: one.name? }))
+            .collect();
+        if let Ok(Some((harness, name))) = ledger.conversation_of(member_id, None) {
+            all.push(said::Conversation { member_id, harness, name });
+        }
+        all.dedup();
+        all
+    }
+
+    /// Copies what was said in each of `conversations` into the store, from each harness's own
+    /// record ([`said::copy`]). It reads files, so never with the board's turn held: a history
+    /// told (a call that only looks) copies first, and so do a turn's end and a Switch, after.
+    fn copy_said(&self, conversations: &[said::Conversation]) {
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
+            return;
+        };
+        let ledger = self.board.ledger();
+        for one in conversations {
+            let Ok(Some(member)) = ledger.member(one.member_id) else { continue };
+            let Ok(Some(project)) = ledger.project(member.project_id) else { continue };
+            let cwd =
+                cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+            let harness = self.harnesses.get(one.harness.as_str()).cloned();
+            let _ = said::copy(ledger, harness.as_deref(), &folders.place(&cwd), one, SystemClock.now_ms());
+        }
+    }
+
+    /// [`BoardRuntime::copy_said`] off the board's own work: now, and once more a little later.
+    fn copy_said_soon(self: &Arc<Self>, conversations: Vec<said::Conversation>) {
+        if conversations.is_empty() {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        self.rt.spawn(async move {
+            for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
+                tokio::time::sleep(wait).await;
+                let (runtime, conversations) = (Arc::clone(&runtime), conversations.clone());
+                let _ = tokio::task::spawn_blocking(move || runtime.copy_said(&conversations)).await;
+            }
+        });
     }
 
     /// A project as it is shown to `caller`, with whether it is paused.
@@ -552,7 +619,9 @@ impl BoardRuntime {
         let folders = crate::history::Folders::of(&self.cfg.env)?;
         let project = ledger.project(member.project_id).ok().flatten()?;
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
-        let (text, _) = crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name).ok()?;
+        let (text, _) =
+            crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name, crate::history::LAST_USED_MOST)
+                .ok()?;
         // Launched on the harness's own model, any model its record names is the harness's own
         // as well as the person's: they cannot be told apart, and nothing is kept.
         let launched_as = launched_model.as_deref()?;
@@ -1033,16 +1102,23 @@ impl BoardRuntime {
                     )));
                 }
                 let who = if member.role == MemberRole::Chief { "the Chief".to_owned() } else { member.name.clone() };
-                let folders = crate::history::Folders::of(&self.cfg.env)
-                    .ok_or_else(|| refused("no home folder is known to this host"))?;
-                let cwd =
-                    cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+                // Copied first, from whatever of its records is there; told from the copy.
+                self.copy_said(&self.said_conversations(member.id));
+                let now = board.ledger().conversation_of(member.id, None)?;
+                let runs = self.runs_on(&member);
+                let current = crate::history::Current {
+                    harness: now.as_ref().map_or(member.harness.as_str(), |(harness, _)| harness.as_str()),
+                    name: now.as_ref().map(|(_, name)| name.as_str()),
+                    model: runs.model_name.as_deref().or(runs.model.as_deref()),
+                    effort: runs.effort.as_deref(),
+                    began_at_ms: board.ledger().conversation_began(member.id, None)?,
+                };
                 let told = crate::history::told(
                     &who,
                     member.id,
                     &board.ledger().earlier_conversations(member.id)?,
-                    &|id| self.harnesses.get(id).cloned(),
-                    &folders.place(&cwd),
+                    Some(&current),
+                    &board.ledger().said_of(member.id)?,
                     &board.ledger().messages_of(project.id)?,
                     &|party| match party {
                         Party::Person => "the person".to_owned(),
@@ -1920,6 +1996,8 @@ impl BoardRuntime {
             effort: switch.effort.clone(),
             args: Vec::new(),
         };
+        // The conversation the Switch ends: what was said in it to the last is copied after.
+        let ended = ledger.conversation_of(member_id, None)?;
         self.board.member_switch(
             member_id,
             &cf_engine::Switching {
@@ -1942,6 +2020,9 @@ impl BoardRuntime {
                 read_in_cut_turn,
             },
         )?;
+        if let Some((harness, name)) = ended {
+            self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+        }
         if let Some(slot) = self.slots().get_mut(&key) {
             // A new harness, and a new start: what was said of the last ones is over.
             slot.failed_starts = 0;
@@ -2732,9 +2813,12 @@ impl BoardRuntime {
                         .turn_began(member_id, live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()));
                 }
                 // Not as the host itself ends: the turn was cut by that, and the next host is to
-                // know it.
+                // know it. What was said in it is copied.
                 (true, false) if !self.closing.load(std::sync::atomic::Ordering::SeqCst) => {
                     let _ = self.board.ledger().turn_ended(member_id);
+                    if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(member_id, None) {
+                        self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+                    }
                 }
                 _ => {}
             }

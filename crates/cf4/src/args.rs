@@ -90,8 +90,9 @@ You only, from a terminal of your own
                                       on the new model, once it is at rest. Another harness for
                                       either is a Switch
   cf4 history [--page <n>] [--find <words>] [--of <name>]
-                                      a Chief's or a lead's earlier conversations, each ended by a
-                                      Switch: what was said, and what was written on the board, the
+                                      a Chief's or a lead's conversations, the one it is in and the
+                                      earlier ones: what you and it said, kept by the board from its
+                                      harness's record, and what was written on the board, the
                                       newest page first; a member reads its own, you name whose
   cf4 team switch <name> --harness <harness> [--model <model>] [--effort <effort>] [--now]
                                       the Chief or a lead, to another harness or model, on a new

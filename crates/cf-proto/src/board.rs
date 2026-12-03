@@ -596,10 +596,10 @@ pub enum BoardCall {
         #[serde(default)]
         now: bool,
     },
-    /// A Chief's or a lead's earlier conversations, each ended by a Switch, read from each
-    /// harness's own record with what was written on the board meanwhile: a page of them, the
-    /// newest first, or what of them holds `find`. A member reads its own; the person names
-    /// whose (`of`). It only looks.
+    /// A Chief's or a lead's conversations, the earlier ones (each ended by a Switch) and the one
+    /// it is in: what the person and it said, from the board's copy of each harness's own record,
+    /// with what was written on the board meanwhile: a page of them, the newest first, or what of
+    /// them holds `find`. A member reads its own; the person names whose (`of`). It only looks.
     History {
         #[serde(default)]
         of: Option<String>,

@@ -1,4 +1,5 @@
-//! A Chief's or a lead's history: its earlier conversations, as `cf4 history` pages them
+//! A Chief's or a lead's history: its conversations, the earlier ones and the one it is in, as
+//! `cf4 history` pages them
 //! (ConsensFlow 3's `handoff/pages.rs`). A page is no more than every harness's tool shows of a
 //! command's output whole (Codex keeps about 10 KiB and 256 lines): the newest page first, each
 //! page oldest first, an entry too long for one page cut into parts said to go on.
@@ -28,7 +29,7 @@ pub fn utc(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
-/// One earlier conversation as it is told: its heading, and what was said in it, oldest first,
+/// One conversation as it is told: its heading, and what was said in it, oldest first,
 /// one entry each (an entry may hold several lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Told {
@@ -127,7 +128,7 @@ fn framed(pages: Vec<Vec<String>>, top: impl Fn(usize, usize) -> String, more: &
         .collect()
 }
 
-/// The pages of `who`'s history: its earlier conversations, oldest first, paged newest first.
+/// The pages of `who`'s history: its conversations, oldest first, paged newest first.
 /// With none, one page that says so.
 pub fn pages(who: &str, conversations: &[Told]) -> Vec<String> {
     if conversations.is_empty() {

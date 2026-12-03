@@ -1,26 +1,26 @@
-//! `cf4 history`: a Chief's or a lead's earlier conversations, each ended by a Switch, told from
-//! each harness's own record of it (what the person typed and what the agent said), with what
-//! was written to and by it on the board in the same while (which a record holds only as the
-//! board's pointer line and the output of `cf4 inbox`). Only the record of a conversation the
-//! board kept, by the harness's own name for it, is looked for; none of the person's harness
-//! settings is read. No tool output, no thinking. What looks like a credential's value is
-//! masked.
+//! `cf4 history`: a Chief's or a lead's conversations, the earlier ones (each ended by a Switch)
+//! and the one it is in, told from the board's copy of each (`crate::said`: what the person typed
+//! and what the agent said, kept when the harness's own record is gone), with what was written to
+//! and by it on the board in the same while (which a record holds only as the board's pointer
+//! line and the output of `cf4 inbox`). Only the record of a conversation the board kept, by the
+//! harness's own name for it, is looked for; none of the person's harness settings is read. No
+//! tool output, no thinking. What looks like a credential's value is masked.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use cf_base::env::Env;
 use cf_engine::history::{utc, Told};
-use cf_harness::record::{Entry, RecordAt, RecordPlace, Who};
+use cf_harness::record::{RecordAt, RecordPlace};
 use cf_harness::Harness;
-use cf_ledger::{EarlierConversation, Message, Party};
+use cf_ledger::{EarlierConversation, Message, Party, SaidConversation, SaidLine, Sayer};
 use cf_proto::board::{message_label, task_label};
 use cf_proto::Withheld;
 
-/// The most of a record that is read: its end.
-const READ_MOST: u64 = 4 * 1024 * 1024;
 /// The most files and folders looked at for one record.
 const LOOK_MOST: usize = 50_000;
+/// The most of a record read to find the model its conversation last ran on: its end.
+pub(crate) const LAST_USED_MOST: u64 = 4 * 1024 * 1024;
 /// The most of a board message told in a history.
 const MESSAGE_MOST: usize = 600;
 
@@ -88,41 +88,26 @@ fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, Stri
     Err(format!("its record was not found under {}", dir.display()))
 }
 
-/// A record's text: all of it, or its end, with whether its front was left out.
-fn read_end(path: &Path) -> Result<(String, bool), String> {
+/// A record's text: all of it, or its last `most` bytes, with whether its front was left out.
+fn read_end(path: &Path, most: u64) -> Result<(String, bool), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("its record could not be read: {e}"))?;
     let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let cut = size > READ_MOST;
+    let cut = size > most;
     if cut {
-        file.seek(SeekFrom::Start(size - READ_MOST)).map_err(|e| format!("its record could not be read: {e}"))?;
+        file.seek(SeekFrom::Start(size - most)).map_err(|e| format!("its record could not be read: {e}"))?;
     }
     let mut bytes = Vec::new();
-    file.take(READ_MOST).read_to_end(&mut bytes).map_err(|e| format!("its record could not be read: {e}"))?;
+    file.take(most).read_to_end(&mut bytes).map_err(|e| format!("its record could not be read: {e}"))?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
 }
 
-/// What a harness's record of one conversation says, or why nothing of it can be read.
-fn entries_of(
-    harness: Option<&dyn Harness>,
-    place: &RecordPlace<'_>,
-    earlier: &EarlierConversation,
-) -> Result<(Vec<Entry>, bool), String> {
-    let Some(harness) = harness else {
-        return Err(format!("this host runs no harness named {}", earlier.harness));
-    };
-    let Some(name) = earlier.name.as_deref() else {
-        return Err("its harness had not named it: no record of it can be looked for".to_owned());
-    };
-    let (text, cut) = record_text(harness, place, name)?;
-    Ok((harness.record_entries(&text), cut))
-}
-
-/// A harness's record of the conversation it calls `name`: its text (its end), and whether its
-/// front was left out; or why none was read.
+/// A harness's record of the conversation it calls `name`: its text (its last `most` bytes),
+/// and whether its front was left out; or why none was read.
 pub(crate) fn record_text(
     harness: &dyn Harness,
     place: &RecordPlace<'_>,
     name: &str,
+    most: u64,
 ) -> Result<(String, bool), String> {
     let path = match harness.record_at(place, name)? {
         RecordAt::File(path) => {
@@ -133,17 +118,28 @@ pub(crate) fn record_text(
         }
         RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with)?,
     };
-    read_end(&path)
+    read_end(&path, most)
 }
 
-/// One entry, as a history tells it; what looks like a credential's value masked.
-fn told_entry(who: &str, entry: &Entry) -> String {
-    let label = match entry.who {
-        Who::Person => "The person".to_owned(),
-        Who::Agent => who.strip_prefix("the ").map_or_else(|| who.to_owned(), |rest| format!("The {rest}")),
-        Who::Summary => "A summary its harness wrote".to_owned(),
+/// One line, as a history tells it (masked when it was kept, and again here for a line kept by
+/// an earlier build).
+fn told_line(who: &str, line: &SaidLine) -> String {
+    let label = match line.who {
+        Sayer::Person => "The person".to_owned(),
+        Sayer::Agent => who.strip_prefix("the ").map_or_else(|| who.to_owned(), |rest| format!("The {rest}")),
+        Sayer::Summary => "A summary its harness wrote".to_owned(),
     };
-    format!("{label}: {}", cf_harness::models::masked(entry.text.trim()))
+    format!("{label}: {}", cf_harness::models::masked(line.text.trim()))
+}
+
+/// The conversation a coordinator is in now, as its history heads it.
+pub struct Current<'a> {
+    pub harness: &'a str,
+    /// The harness's own name for it; none until the harness named it.
+    pub name: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub began_at_ms: Option<u64>,
 }
 
 /// A message on the board to or from the coordinator, as a history tells it. One withheld from
@@ -171,16 +167,16 @@ fn told_message(member_id: i64, message: &Message, name_of: &dyn Fn(Party) -> St
     format!("{head}{note}: {}", cf_harness::models::masked(&body))
 }
 
-/// A coordinator's earlier conversations, oldest first, as `cf4 history` tells them: a heading
-/// each (on what, from when to when, whether its turn was cut off, and why nothing of it is
-/// told where nothing can be), then what was said in it and what was written on the board,
-/// in order of time where its record has times, else the board's after its record's.
+/// A coordinator's conversations, oldest first, the one it is in last, as `cf4 history` tells
+/// them: a heading each (on what, from when to when, whether its turn was cut off, and what of it
+/// could not be kept, and why), then what was said in it, from the board's copy, and what was
+/// written on the board, in order of time where the copy has times, else the board's after.
 pub fn told(
     who: &str,
     member_id: i64,
     earlier: &[EarlierConversation],
-    harness_of: &dyn Fn(&str) -> Option<std::sync::Arc<dyn Harness>>,
-    place: &RecordPlace<'_>,
+    current: Option<&Current<'_>>,
+    said: &[SaidConversation],
     messages: &[Message],
     name_of: &dyn Fn(Party) -> String,
 ) -> Vec<Told> {
@@ -188,18 +184,7 @@ pub fn told(
     oldest_first.sort_by_key(|one| one.ended_at_ms);
     let mut since = 0;
     let mut told = Vec::new();
-    for one in oldest_first {
-        let on = match (one.model.as_deref(), one.effort.as_deref()) {
-            (Some(model), Some(effort)) => format!("{} ({model} · {effort})", one.harness),
-            (Some(model), None) => format!("{} ({model})", one.harness),
-            _ => one.harness.clone(),
-        };
-        let when = match one.began_at_ms {
-            Some(began) => format!("{} to {}", utc(began), utc(one.ended_at_ms)),
-            None => format!("ended {}", utc(one.ended_at_ms)),
-        };
-        let cut = if one.cut { "; its last turn was cut off" } else { "" };
-        let mut heading = format!("── {who} on {on}, {when}{cut} ──");
+    let mut tell = |heading: String, harness: &str, name: Option<&str>, until: u64, since: u64| {
         // Every message to or from it is told in one conversation: the one that ended next after
         // it was written (the hand-over that began a conversation is its first).
         let board: Vec<(u64, String)> = messages
@@ -207,31 +192,28 @@ pub fn told(
             .filter(|message| {
                 (message.to == Party::Member(member_id) || message.from == Party::Member(member_id))
                     && message.created_at_ms >= since
-                    && message.created_at_ms < one.ended_at_ms
+                    && message.created_at_ms < until
             })
             .map(|message| (message.created_at_ms, told_message(member_id, message, name_of)))
             .collect();
-        let harness = harness_of(&one.harness);
-        let mut entries: Vec<(Option<u64>, String)> = match entries_of(harness.as_deref(), place, one) {
-            Ok((entries, front_cut)) => {
-                if front_cut {
-                    heading.push_str(&format!(
-                        "\n(its record's first part is left out: only its last {} MiB is read)",
-                        READ_MOST / (1024 * 1024)
-                    ));
+        let copied = name.and_then(|name| said.iter().find(|one| one.harness == harness && one.conversation == name));
+        let mut heading = heading;
+        let mut entries: Vec<(Option<u64>, String)> = Vec::new();
+        match (name, copied) {
+            (None, _) => heading
+                .push_str("\n(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)"),
+            (Some(_), None) => heading.push_str("\n(nothing of what was said in it was copied from its record)"),
+            (Some(_), Some(copied)) => {
+                match (&copied.missing, copied.lines.is_empty()) {
+                    (Some(why), true) => heading.push_str(&format!("\n(nothing of what was said in it is told: {why})")),
+                    (Some(why), false) => heading.push_str(&format!(
+                        "\n(when it was last copied, {why}: what is told is what was copied of it before)"
+                    )),
+                    (None, _) => {}
                 }
-                entries
-                    .iter()
-                    // The board's pointer, typed into its prompt, is not the person's words.
-                    .filter(|entry| !(entry.who == Who::Person && entry.text.trim() == cf_engine::text::POINTER))
-                    .map(|entry| (entry.at_ms, told_entry(who, entry)))
-                    .collect()
+                entries = copied.lines.iter().map(|line| (line.at_ms, told_line(who, line))).collect();
             }
-            Err(why) => {
-                heading.push_str(&format!("\n(nothing of what was said in it is told: {why})"));
-                Vec::new()
-            }
-        };
+        }
         if !entries.is_empty() && entries.iter().all(|(at, _)| at.is_some()) {
             entries.extend(board.into_iter().map(|(at, line)| (Some(at), line)));
             entries.sort_by_key(|(at, _)| *at);
@@ -239,14 +221,102 @@ pub fn told(
             entries.extend(board.into_iter().map(|(at, line)| (Some(at), line)));
         }
         told.push(Told { heading, entries: entries.into_iter().map(|(_, line)| line).collect() });
+    };
+    for one in oldest_first {
+        let on = runs_on(&one.harness, one.model.as_deref(), one.effort.as_deref());
+        let when = match one.began_at_ms {
+            Some(began) => format!("{} to {}", utc(began), utc(one.ended_at_ms)),
+            None => format!("ended {}", utc(one.ended_at_ms)),
+        };
+        let cut = if one.cut { "; its last turn was cut off" } else { "" };
+        tell(format!("── {who} on {on}, {when}{cut} ──"), &one.harness, one.name.as_deref(), one.ended_at_ms, since);
         since = one.ended_at_ms;
     }
+    if let Some(now) = current {
+        let on = runs_on(now.harness, now.model, now.effort);
+        let when = now.began_at_ms.map(|began| format!(", since {}", utc(began))).unwrap_or_default();
+        tell(format!("── {who} on {on}, now{when} ──"), now.harness, now.name, u64::MAX, since);
+    }
     told
+}
+
+/// What a conversation ran on, as a heading says it.
+fn runs_on(harness: &str, model: Option<&str>, effort: Option<&str>) -> String {
+    match (model, effort) {
+        (Some(model), Some(effort)) => format!("{harness} ({model} · {effort})"),
+        (Some(model), None) => format!("{harness} ({model})"),
+        _ => harness.to_owned(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn earlier(harness: &str, name: Option<&str>, ended_at_ms: u64) -> EarlierConversation {
+        EarlierConversation {
+            harness: harness.to_owned(),
+            name: name.map(str::to_owned),
+            model: None,
+            effort: None,
+            began_at_ms: None,
+            ended_at_ms,
+            cut: false,
+        }
+    }
+
+    fn copied(harness: &str, name: &str, lines: &[(Sayer, &str)], missing: Option<&str>) -> SaidConversation {
+        SaidConversation {
+            harness: harness.to_owned(),
+            conversation: name.to_owned(),
+            lines: lines
+                .iter()
+                .map(|(who, text)| SaidLine { who: *who, text: (*text).to_owned(), at_ms: Some(1) })
+                .collect(),
+            copied_at_ms: Some(1),
+            missing: missing.map(str::to_owned),
+        }
+    }
+
+    /// Each conversation says what of it is told and why not the rest: one its harness never
+    /// named, one with no reader, one whose record went after it was copied, one never copied;
+    /// the conversation it is in is told last, from its copy.
+    #[test]
+    fn each_conversation_says_exactly_what_of_it_is_missing_and_why() {
+        let earlier = [
+            earlier("pi", None, 10),
+            earlier("devin", Some("d-1"), 20),
+            earlier("claude", Some("c-1"), 30),
+            earlier("codex", Some("x-1"), 40),
+        ];
+        let said = [
+            copied("devin", "d-1", &[], Some("devin's records are not read yet")),
+            copied(
+                "claude",
+                "c-1",
+                &[(Sayer::Person, "Call it quill.")],
+                Some("its record was not found under /h/.claude/projects"),
+            ),
+            copied("pi", "p-2", &[(Sayer::Person, "Ship it."), (Sayer::Agent, "Shipping.")], None),
+        ];
+        let now = Current { harness: "pi", name: Some("p-2"), model: Some("m"), effort: None, began_at_ms: Some(40) };
+        let told = told("lead1", 7, &earlier, Some(&now), &said, &[], &|_| String::new());
+        let headings: Vec<&str> =
+            told.iter().map(|one| one.heading.split_once('\n').map_or("", |(_, why)| why)).collect();
+        assert_eq!(
+            headings,
+            [
+                "(nothing of what was said in it is told: its harness had not named it: no record of it can be looked for)",
+                "(nothing of what was said in it is told: devin's records are not read yet)",
+                "(when it was last copied, its record was not found under /h/.claude/projects: what is told is what was copied of it before)",
+                "(nothing of what was said in it was copied from its record)",
+                "",
+            ]
+        );
+        assert_eq!(told[2].entries, ["The person: Call it quill."]);
+        assert!(told[4].heading.starts_with("── lead1 on pi (m), now, since "), "{}", told[4].heading);
+        assert_eq!(told[4].entries, ["The person: Ship it.", "lead1: Shipping."]);
+    }
 
     #[test]
     fn a_record_is_found_under_its_folder_by_its_exact_name_and_a_compressed_one_is_said() {
@@ -265,10 +335,10 @@ mod tests {
     fn only_the_end_of_a_long_record_is_read_and_that_is_said() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("r.jsonl");
-        std::fs::write(&path, "x".repeat(usize::try_from(READ_MOST).unwrap() + 10)).unwrap();
-        let (text, cut) = read_end(&path).unwrap();
-        assert!(cut && text.len() == usize::try_from(READ_MOST).unwrap());
+        std::fs::write(&path, "x".repeat(110)).unwrap();
+        let (text, cut) = read_end(&path, 100).unwrap();
+        assert!(cut && text.len() == 100);
         std::fs::write(&path, "short").unwrap();
-        assert_eq!(read_end(&path).unwrap(), ("short".to_owned(), false));
+        assert_eq!(read_end(&path, 100).unwrap(), ("short".to_owned(), false));
     }
 }

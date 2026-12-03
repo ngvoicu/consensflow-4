@@ -6,6 +6,7 @@ pub mod lease;
 pub mod models;
 pub mod registry;
 pub mod relay;
+mod said;
 pub mod server;
 pub mod suggested;
 pub mod wire;

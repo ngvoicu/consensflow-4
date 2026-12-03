@@ -728,6 +728,25 @@ fn said_add(
 
 /// Keeps what was copied of a conversation from `place` on apart from its record's places: the
 /// record no longer has it there.
+/// Puts back at `place` the first line kept apart that is `line` (the same words, by the same,
+/// at the same time); says whether there was one.
+fn said_back_at(conn: &Connection, copy: &SaidCopy<'_>, place: usize, line: &SaidLine) -> Result<bool, LedgerError> {
+    let back = conn.execute(
+        "UPDATE said SET place = ?7 WHERE id = (SELECT id FROM said WHERE member_id = ?1 AND harness = ?2
+         AND conversation = ?3 AND place IS NULL AND who = ?4 AND text = ?5 AND at_ms IS ?6 ORDER BY id LIMIT 1)",
+        params![
+            copy.member_id,
+            copy.harness,
+            copy.conversation,
+            line.who.code(),
+            line.text,
+            line.at_ms.map(ms),
+            i64::try_from(place).unwrap_or(i64::MAX)
+        ],
+    )?;
+    Ok(back > 0)
+}
+
 fn said_apart_from(conn: &Connection, copy: &SaidCopy<'_>, place: usize) -> Result<(), LedgerError> {
     conn.execute(
         "UPDATE said SET place = NULL WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 AND place >= ?4",
@@ -1656,8 +1675,9 @@ impl Ledger {
     /// at its place: the same one is left as it is; one whose words go on from the copied ones
     /// grew (a harness that writes a reply as it comes); any other means the record was
     /// rewritten from there, and what was copied of it from there on is kept apart, in the order
-    /// it came, never lost. A record that holds fewer lines than were copied of it is treated the
-    /// same at its end.
+    /// it came, never lost: a line of it the record still says (the same words, by the same, at
+    /// the same time) takes its new place, and is not kept twice. A record that holds fewer
+    /// lines than were copied of it is treated the same at its end.
     pub fn said_copy(&self, copy: &SaidCopy<'_>, now_ms: u64) -> Result<usize, LedgerError> {
         self.atomic(|| {
             let conn = self.conn()?;
@@ -1689,8 +1709,12 @@ impl Ledger {
                                     said_apart_from(&conn, copy, place)?;
                                     held_now = place;
                                 }
-                                said_add(&conn, copy, Some(place), line, now_ms)?;
-                                changed += 1;
+                                // The same line kept apart (it came after the one that changed)
+                                // takes its place again; any other is new.
+                                if !said_back_at(&conn, copy, place, line)? {
+                                    said_add(&conn, copy, Some(place), line, now_ms)?;
+                                    changed += 1;
+                                }
                             }
                         }
                     }
@@ -2770,6 +2794,36 @@ mod tests {
         let after = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Again.", Some(4))];
         assert_eq!(ledger.said_copy(&copy(lead, Some(&after), true, None), 13).unwrap(), 1);
         assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres.", "Again."]);
+    }
+
+    /// A harness that rewrites one reply in place (Muse Code keeps a message's latest words at
+    /// its first place), or puts a line in before others: the old words are kept once, and the
+    /// lines after it, the same, are not kept twice.
+    #[test]
+    fn a_reply_rewritten_in_the_middle_keeps_its_old_words_once_and_the_lines_after_it_once() {
+        let (ledger, lead) = a_lead();
+        let first = [
+            said(Sayer::Person, "Pick a name.", Some(1)),
+            said(Sayer::Agent, "Quill, I think.", Some(2)),
+            said(Sayer::Person, "Agreed.", Some(3)),
+            said(Sayer::Agent, "Done.", Some(4)),
+        ];
+        ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+        let mut rewritten = first.clone();
+        rewritten[1] = said(Sayer::Agent, "Plume.", Some(5));
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 11).unwrap(), 1);
+        assert_eq!(words(&ledger, lead), ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume."]);
+        // Copied again, nothing changes; a line put in before the others moves them, and they
+        // are still kept once.
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 12).unwrap(), 0);
+        let mut put_in = rewritten.to_vec();
+        put_in.insert(1, said(Sayer::Summary, "The person wants a name.", Some(6)));
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 13).unwrap(), 1);
+        assert_eq!(
+            words(&ledger, lead),
+            ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume.", "The person wants a name."]
+        );
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 14).unwrap(), 0);
     }
 
     #[test]

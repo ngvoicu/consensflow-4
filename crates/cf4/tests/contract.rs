@@ -2256,8 +2256,11 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
         scene.out("found.txt")
     );
     assert!(scene.out("no-page.txt").contains("lead1's history has 1 page"), "{}", scene.out("no-page.txt"));
-    // The person reads it by name; a member that takes tasks has none.
-    assert_eq!(scene.cf4(&["history", "--of", "lead1"]), history);
+    // The person reads it by name, with what lead1 said in its conversation since (its
+    // current one is told too); a member that takes tasks has none.
+    let person = scene.cf4(&["history", "--of", "lead1"]);
+    assert!(person.starts_with(history.as_str()), "{person}");
+    assert!(history.contains("── lead1 on other (m-2), now, since "), "{history}");
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
     assert!(scene.cf4_fails(&["history", "--of", "w1"]).contains("only the Chief and the leads are switched"));
     assert!(scene.cf4_fails(&["history"]).contains("say whose history"));
@@ -2271,6 +2274,58 @@ fn history_tells_a_switched_leads_earlier_conversation_from_its_record_and_the_b
         ),
         "{none}"
     );
+}
+
+/// The owner, 2026-12-03: what he typed into a coordinator's terminal and what it replied are
+/// kept on the board, so that the next one recovers a decision when the harness's own record is
+/// gone. A decision typed only into lead1's terminal, with a key in it, is answered; the record
+/// is then rewritten shorter by its harness, and removed; lead1 is switched, and the host
+/// stopped and opened again. The new lead and the person both read the decision, the key masked,
+/// and the history says the record is gone.
+#[test]
+fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_record_gone() {
+    let mut scene = Scene::apart();
+    let steps = a_lead_with_steps(
+        &scene,
+        &[
+            // The person typed it into the terminal; its harness's record keeps it, and the reply.
+            "cf4 inbox > /dev/null && printf 'person\\t1\\tWe decided: call it quill. The key is sk-live-abcdefghijklmnop1234.\\n' >> \"$STANDIN_RECORD\" && printf 'agent\\t2\\tAgreed: quill.\\n' >> \"$STANDIN_RECORD\"",
+            // The harness rewrote its record: what was in it is no longer there. (A moment
+            // after the turn began, so that this is no race with the copy at the last one's end.)
+            "cf4 inbox > /dev/null && sleep 1 && rm -f \"$STANDIN_RECORD\"",
+            &format!("cf4 inbox > {} && cf4 history > {}", scene.o("handover.txt"), scene.o("history.txt")),
+        ],
+    );
+    let turn_of = |n: &str| {
+        std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == n)
+            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    };
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1's first turn to end", || turn_of("1"));
+    scene.cf4(&["say", "lead1", "Go on."]);
+    wait(20, "lead1's second turn to end", || turn_of("2"));
+    // Nothing of its records is left.
+    std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    scene.host.stop();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    scene.cf4(&["project", "resume"]);
+    wait(30, "the new lead to read its history", || !scene.out("history.txt").is_empty());
+    let read = scene.out("history.txt");
+    let person = scene.cf4(&["history", "--of", "lead1"]);
+    for history in [&read, &person] {
+        for words in [
+            "The person: We decided: call it quill. The key is [masked].",
+            "lead1: Agreed: quill.",
+            "lead1: turn 1",
+            "its record was not found",
+        ] {
+            assert!(history.contains(words), "{words:?} in {history}");
+        }
+        assert!(!history.contains("abcdefghijklmnop"), "the key is masked: {history}");
+    }
+    let decided = read.find("We decided").unwrap();
+    assert!(decided < read.find("Agreed: quill.").unwrap(), "in the order it was said: {read}");
 }
 
 /// A lead whose step writes into its record the model the person picked in its terminal (its
