@@ -1,0 +1,7 @@
+PASS  1 team: one Lead (devin) and one standard worker from the New project form, no Chief; model picked from devin's list: "adaptive at its own effort (80 listed)"; no arguments
+PASS  2 brief typed; lead1 asked you first: Which single word should hello.txt contain?
+PASS  3 pending work intact: app quit and host stopped with lead1's question waiting (host process 72195 ended); opened again, it still waits, shown in For you: ["One message was written to you on the board."]
+PASS  4 question answered in the inbox after the restart
+FAIL  lead1 to give the work out: not within 600 s
+NOTE  harness settings files: ~/.claude.json  2026-12-03 16:37:56;
+VERDICT: failed

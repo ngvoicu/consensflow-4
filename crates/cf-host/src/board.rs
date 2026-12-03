@@ -172,6 +172,16 @@ const SAID_LOOK_EVERY: Duration = Duration::from_millis(100);
 /// may write the turn's last words to its record after it says the turn ended.
 const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
 
+/// Where the name of a conversation its harness names itself is read
+/// ([`Named::FromItsRecord`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedIn {
+    /// The log the harness writes in the launch folder, as a turn begins.
+    Log,
+    /// The record the launch told it to keep, as a turn ends.
+    Record,
+}
+
 /// A Chief's or a lead's conversation that its terminal left for another of the same harness
 /// (one begun anew in it, `/new`: heard from the agent, or read in the harness's record), kept
 /// for its history, as one a Switch ends is: by its name, on what the terminal was started on,
@@ -605,39 +615,45 @@ impl BoardRuntime {
         });
     }
 
-    /// A turn of a harness that names its conversation in its record ended
-    /// ([`Named::FromItsRecord`]): the name is read there, off the board's own work, now and once
-    /// more a little later ([`BoardRuntime::name_from_its_record`]).
+    /// A turn of a harness that names its conversation itself began, or ended
+    /// ([`Named::FromItsRecord`]): the name is read in its log, or in its record, off the
+    /// board's own work, now and once more a little later
+    /// ([`BoardRuntime::name_from_its_record`]).
     fn name_from_its_record_soon(
         self: &Arc<Self>,
         key: PaneKey,
         of_task: Option<i64>,
         harness: String,
         runs: (Option<String>, Option<String>),
+        named_in: NamedIn,
     ) {
         let runtime = Arc::clone(self);
         self.rt.spawn(async move {
             for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
                 tokio::time::sleep(wait).await;
                 let (runtime, harness, runs) = (Arc::clone(&runtime), harness.clone(), runs.clone());
-                let _ =
-                    tokio::task::spawn_blocking(move || runtime.name_from_its_record(key, of_task, &harness, &runs))
-                        .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    runtime.name_from_its_record(key, of_task, &harness, &runs, named_in);
+                })
+                .await;
             }
         });
     }
 
-    /// The name of the conversation the terminal of `key` is in, read from the record its
-    /// launch told its harness to keep, written down where it is not the one written already:
-    /// the first turn of a new conversation, or one begun anew in its terminal. With it, what
-    /// that terminal was started on, as for a name heard from the agent. A Chief's or a lead's
-    /// is then copied. Not where the member has moved to another harness since.
+    /// The name of the conversation the terminal of `key` is in, read in the log its harness
+    /// writes in the launch folder as a turn begins (the harness has taken a line in it: there
+    /// is something to take up), or in the record its launch told the harness to keep as a turn
+    /// ends; written down where it is not the one written already: the first turn of a new
+    /// conversation, or one begun anew in its terminal. With it, what that terminal was started
+    /// on, as for a name heard from the agent. A Chief's or a lead's is copied as its turn ends.
+    /// Not where the member has moved to another harness since.
     fn name_from_its_record(
         &self,
         key: PaneKey,
         of_task: Option<i64>,
         harness_id: &str,
         (model, effort): &(Option<String>, Option<String>),
+        named_in: NamedIn,
     ) {
         let ledger = self.board.ledger();
         let Ok(Some(member)) = ledger.member(key.member) else { return };
@@ -652,8 +668,13 @@ impl BoardRuntime {
         };
         let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
         let launch_dir = self.launch_dir(&project, &member, key);
-        let Some(name) = crate::history::name_in_record(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)))
-        else {
+        let name = match named_in {
+            NamedIn::Log => crate::history::name_in_log(harness.as_ref(), &launch_dir),
+            NamedIn::Record => {
+                crate::history::name_in_record(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)))
+            }
+        };
+        let Some(name) = name else {
             return;
         };
         let written = ledger.conversation_of(member.id, of_task).ok().flatten();
@@ -675,7 +696,7 @@ impl BoardRuntime {
                 ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
             });
         }
-        if key.task.is_none() {
+        if key.task.is_none() && named_in == NamedIn::Record {
             self.copy_said(&[said::Conversation { member_id: member.id, harness: harness_id.to_owned(), name }]);
         }
     }
@@ -2966,6 +2987,8 @@ impl BoardRuntime {
         // A turn of a harness that names its conversation in its record ended: whose
         // conversation, its harness, and the model and effort its terminal was started on.
         let mut named_in_record = None;
+        // A turn of such a harness began: the same, for the name its log gives.
+        let mut named_in_log = None;
         {
             let mut slots = self.slots();
             let Some(live) =
@@ -2998,6 +3021,10 @@ impl BoardRuntime {
             if live.telling.in_turn() && !was_in_turn {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
+                // Its harness has taken a line in the conversation its log names now.
+                named_in_log = live.named_by_its_record.clone().map(|(of_task, harness)| {
+                    (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
+                });
             }
             // A turn that ended (not as the host itself ends): a harness that names its
             // conversation in its record has written it there by now.
@@ -3068,8 +3095,11 @@ impl BoardRuntime {
         if let Some((path, began)) = awaited {
             self.rt.spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
         }
+        if let Some((of_task, harness, model, effort)) = named_in_log {
+            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Log);
+        }
         if let Some((of_task, harness, model, effort)) = named_in_record {
-            self.name_from_its_record_soon(key, of_task, harness, (model, effort));
+            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         }
         if let Some((last_reply, began)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(

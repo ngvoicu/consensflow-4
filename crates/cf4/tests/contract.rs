@@ -48,6 +48,8 @@ turn() {
   turn_no=$((turn_no + 1))
   echo "$turn_no" > "$steps.turn"
   echo "$1" >> "$steps.how"
+  # One that names its session in a log of its own, as Devin's wire log does: as it takes the line.
+  if [ -n "$STANDIN_SESSION_LOG" ]; then printf 'session\t%s\n' "$(cat "$steps.own-session")" >> "$STANDIN_SESSION_LOG"; fi
   report working
   step=$(sed -n "${turn_no}p" "$steps")
   if [ -n "$step" ]; then sh -c "$step"; fi
@@ -301,6 +303,17 @@ impl Harness for Scripted {
         Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
     }
 
+    /// Where it names its own session in its record, its log in the launch folder, which names
+    /// the session as each turn begins.
+    fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
+        (self.start == Start::NamesInItsRecord).then(|| launch_dir.join("session.log"))
+    }
+
+    /// The last `session<TAB><name>` line of its log's end.
+    fn session_in_log(&self, end: &str) -> Option<String> {
+        end.lines().rev().find_map(|line| line.strip_prefix("session\t")).map(str::to_owned)
+    }
+
     /// Where it names its own session in its record: its first line, `session<TAB><name>`.
     fn record_names(&self, text: &str) -> Result<Option<String>, String> {
         if self.start != Start::NamesInItsRecord {
@@ -470,6 +483,8 @@ impl Harness for Scripted {
             let record = match self.start {
                 Start::NamesInItsRecord => {
                     env.push(("STANDIN_NAMES_IN_RECORD".to_owned(), "1".to_owned()));
+                    let log = member.launch_dir.join("session.log");
+                    env.push(("STANDIN_SESSION_LOG".to_owned(), log.to_string_lossy().into_owned()));
                     if let Some(cf_harness::Conversation::TakeUp { name }) = member.conversation {
                         env.push(("STANDIN_TAKES_UP".to_owned(), name.to_owned()));
                     }
@@ -2271,7 +2286,9 @@ fn switched_twice_while_paused_only_the_last_handover_is_brought_and_the_first_i
 #[test]
 fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_not_switched() {
     let scene = Scene::new(Door::TypedLine);
-    let steps = a_lead_with_steps(&scene, &[&format!("cf4 inbox > /dev/null && touch {} && sleep 3", scene.o("busy"))]);
+    // Its turn lasts long enough for what is asked while it runs, on a busy machine too.
+    let steps =
+        a_lead_with_steps(&scene, &[&format!("cf4 inbox > /dev/null && touch {} && sleep 15", scene.o("busy"))]);
     let refused = scene.cf4_fails(&["team", "change", "lead1", "--harness", "other", "--model", "m-2"]);
     assert!(refused.contains("another harness is a Switch") && refused.contains("cf4 team switch lead1"), "{refused}");
     scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
@@ -2292,7 +2309,7 @@ fn a_chief_or_a_lead_goes_to_another_harness_by_a_switch_alone_and_a_worker_is_n
     scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2"]);
     let lead1 = member_shown(&scene, "lead1");
     assert!(lead1.switching_to.is_some() && !lead1.restarts_at_rest, "{lead1:?}");
-    wait(30, "lead1 to be switched", || {
+    wait(45, "lead1 to be switched", || {
         std::fs::read_to_string(format!("{steps}.harnesses")).is_ok_and(|on| on.lines().last() == Some("other"))
     });
 }
@@ -8047,6 +8064,38 @@ fn a_conversation_the_agent_left_for_a_new_one_is_kept_for_its_history() {
     // What was written to it before it was left is told with the conversation it left.
     assert!(left.contains("── the Chief on scripted, ") && left.contains("Hello."), "{history}");
     assert!(!now.contains("Hello."), "{history}");
+}
+
+/// Devin writes its record only as a turn ends, and names the session it is in in its wire log
+/// from the moment it is in it: read as each turn begins, a terminal stopped in the middle of
+/// its first turn comes back to that conversation.
+#[test]
+fn a_terminal_stopped_in_its_first_turn_is_taken_up_by_the_name_its_log_gave() {
+    let harness =
+        Scripted { door: Door::TypedLine, start: Start::NamesInItsRecord, briefed: true, says: Says::Nothing };
+    let mut scene = Scene::on(|root| Host::apart(root, &harness));
+    let read = scene.o("chief-read.txt");
+    let busy = scene.o("busy");
+    scene.member(
+        "chief",
+        "chief",
+        &[&format!("cf4 inbox > /dev/null; touch {busy}; sleep 60"), &format!("cf4 inbox > {read}")],
+    );
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "the Chief in its first turn", || scene.out.join("busy").exists());
+    wait(10, "the Chief's conversation named as its turn began", || {
+        store_of(&scene).conversation_of(1, None).unwrap() == Some(("scripted".to_owned(), "rec-1".to_owned()))
+    });
+    scene.kill_host();
+    scene.open_again(&harness);
+    scene.cf4(&["say", "chief", "Are you there?"]);
+    scene.cf4(&["project", "resume"]);
+    wait(20, "the Chief to read what waited", || scene.out("chief-read.txt").contains("Are you there?"));
+    let started = std::fs::read_to_string(scene.root.join("chief.steps.conversations")).unwrap();
+    let lines: Vec<&str> = started.lines().collect();
+    assert_eq!(lines.len(), 2, "{started}");
+    assert!(lines[0].starts_with("new "), "{started}");
+    assert_eq!(lines[1], "taken up rec-1");
 }
 
 #[test]

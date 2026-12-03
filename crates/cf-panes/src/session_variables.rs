@@ -50,6 +50,8 @@ const SESSION_VARIABLES: &[&str] = &[
     "DEVIN_DISABLE_HISTEXPAND",
     "DEVIN_TRACEPARENT",
     "CHISEL_SESSION_DB",
+    // Its wire log: a member's Devin whose conversation the board keeps is given its own.
+    "CHISEL_PURE_ACP_WIRE_LOG",
     // Muse Code
     "MUSE_SESSION_ID",
     "MUSE_THREAD_ID",
@@ -86,6 +88,7 @@ mod tests {
             "CODEX_THREAD_ID",
             "PI_SESSION_ID",
             "CHISEL_SESSION_DB",
+            "CHISEL_PURE_ACP_WIRE_LOG",
             "GEMINI_CLI",
         ] {
             assert!(is_session_variable(OsStr::new(name)), "{name}");

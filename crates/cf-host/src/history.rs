@@ -157,6 +157,18 @@ pub(crate) fn name_in_record(harness: &dyn Harness, place: &RecordPlace<'_>) -> 
     harness.record_names(&text).ok().flatten()
 }
 
+/// The most of a session log's end read for the session it names last: Devin names it in each
+/// line of its own, and its longest line seen was 160 KB.
+const LOG_END_MOST: u64 = 1024 * 1024;
+
+/// What a terminal's harness calls the conversation it is in now, where the log it writes in
+/// the terminal's launch folder `launch_dir` names it ([`Harness::session_log`]); none where it
+/// writes none, or names none yet.
+pub(crate) fn name_in_log(harness: &dyn Harness, launch_dir: &Path) -> Option<String> {
+    let (text, _) = read_end(&harness.session_log(launch_dir)?, LOG_END_MOST).ok()?;
+    harness.session_in_log(&text)
+}
+
 /// One line, as a history tells it (masked when it was kept, and again here for a line kept by
 /// an earlier build); none for a tool call not asked for, or reasoning its harness kept
 /// unreadable.

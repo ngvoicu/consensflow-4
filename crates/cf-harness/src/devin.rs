@@ -133,6 +133,34 @@ fn export_beside(launch_dir: &Path) -> Option<PathBuf> {
 /// What follows the launch folder's name in its export's.
 const EXPORT_AFTER: &str = ".devin-conversation.json";
 
+/// Devin's wire log, in the launch folder: it is read only while the terminal runs.
+const WIRE_LOG: &str = "devin-wire.jsonl";
+
+/// The variable Devin writes its wire log to the file of (ConsensFlow 3's way of learning the
+/// session; still so on 3000.16.11).
+const WIRE_LOG_IN_ENV: &str = "CHISEL_PURE_ACP_WIRE_LOG";
+
+/// The last session `text`, the end of Devin's wire log, names: `"sessionId": "<name>"`, a name
+/// Devin gives (letters, digits, `-` and `_`).
+fn last_session(text: &str) -> Option<String> {
+    const KEY: &str = "\"sessionId\"";
+    let mut before = text.len();
+    while let Some(at) = text[..before].rfind(KEY) {
+        before = at;
+        let rest = text[at + KEY.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix(':').map(str::trim_start).and_then(|rest| rest.strip_prefix('"')) else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else { continue };
+        let name = &rest[..end];
+        let plain = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !name.is_empty() && name.len() <= 200 && plain {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
 /// Devin's export, read whole: what it calls the conversation, and its steps.
 fn exported(text: &str) -> Result<(String, Vec<Value>), String> {
     let not_whole =
@@ -205,6 +233,13 @@ const FLAGS: &[Flag] = &[
               --export is dropped",
     },
     Flag { flag: "--resume <the id its export named>", why: "when the team member comes back to its conversation" },
+    Flag {
+        flag: "CHISEL_PURE_ACP_WIRE_LOG=<its launch folder>/devin-wire.jsonl",
+        why: "Devin logs what it does there, naming the session it is in from the moment it is in \
+              it: the board reads the name as each turn begins, so that a terminal stopped in the \
+              middle of its first turn comes back to it (as ConsensFlow 3 learns it). Only where \
+              the board keeps the conversation",
+    },
 ];
 
 pub struct Devin;
@@ -236,6 +271,14 @@ impl Harness for Devin {
 
     fn record_names(&self, text: &str) -> Result<Option<String>, String> {
         exported(text).map(|(name, _)| Some(name))
+    }
+
+    fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
+        Some(launch_dir.join(WIRE_LOG))
+    }
+
+    fn session_in_log(&self, end: &str) -> Option<String> {
+        last_session(end)
     }
 
     /// By `devin --help` (3000.16.11): the options that say which conversation it is to be in.
@@ -288,12 +331,14 @@ impl Harness for Devin {
         }
         // The conversation: exported beside the launch folder, where the board reads Devin's
         // own name for it; taken up by that name.
+        let mut env = member.agent_env.to_vec();
         let conversation = match (member.conversation, export_beside(member.launch_dir)) {
             (Some(conversation), Some(export)) => {
                 if let crate::Conversation::TakeUp { name } = conversation {
                     args.extend(["--resume".to_owned(), name.to_owned()]);
                 }
                 args.extend(["--export".to_owned(), export.to_string_lossy().into_owned()]);
+                env.push((WIRE_LOG_IN_ENV.to_owned(), member.launch_dir.join(WIRE_LOG).to_string_lossy().into_owned()));
                 crate::Named::FromItsRecord
             }
             _ => crate::Named::NotKept,
@@ -304,7 +349,7 @@ impl Harness for Devin {
             conversation,
             program: "devin".to_owned(),
             args,
-            env: member.agent_env.to_vec(),
+            env,
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
@@ -449,6 +494,35 @@ mod tests {
         let none = launched(None, &[]);
         assert_eq!(none.conversation, crate::Named::NotKept);
         assert!(!none.args.iter().any(|arg| arg == "--export" || arg == "--resume"), "{:?}", none.args);
+        // Its wire log, in the launch folder, names the session from the moment it is in it.
+        let log = ("CHISEL_PURE_ACP_WIRE_LOG".to_owned(), "/launch/demo/lead1/devin-wire.jsonl".to_owned());
+        assert!(new.env.contains(&log) && again.env.contains(&log), "{:?}", new.env);
+        assert!(!none.env.iter().any(|(name, _)| name == "CHISEL_PURE_ACP_WIRE_LOG"), "{:?}", none.env);
+    }
+
+    /// Devin's wire log names the session it is in from the moment it is in it, and again with
+    /// each of its lines: a `/new` typed in its terminal names the new one at once (Devin
+    /// 3000.16.11, 2026-12-03). The last name at its end is the session it is in now. Its lines
+    /// are long (one of Devin's own is 160 KB), so the end read may begin inside one.
+    #[test]
+    fn its_wire_log_names_the_session_it_is_in_last() {
+        assert_eq!(
+            Devin.session_log(Path::new("/launch/demo/lead1")),
+            Some(PathBuf::from("/launch/demo/lead1/devin-wire.jsonl"))
+        );
+        let line = |session: &str| format!("{{\"sessionId\":\"{session}\",\"update\":{{\"sessionUpdate\":\"x\"}}}}\n");
+        let cut = "ionId\":\"partial\",\"steps\":[]}\n";
+        let end = format!("{cut}{}{}{}", line("square-cattle"), line("square-cattle"), line("iron-topaz"));
+        assert_eq!(Devin.session_in_log(&end).as_deref(), Some("iron-topaz"));
+        let spaced = "{\"sessionId\" : \"four-fall\"}\n";
+        assert_eq!(Devin.session_in_log(spaced).as_deref(), Some("four-fall"));
+        // A name Devin does not give (empty, a path) is none; the one before it stands.
+        for odd in ["", "../x", "a b"] {
+            let text = format!("{}{}", line("four-fall"), line(odd));
+            assert_eq!(Devin.session_in_log(&text).as_deref(), Some("four-fall"), "{odd:?}");
+        }
+        assert_eq!(Devin.session_in_log(""), None);
+        assert_eq!(Devin.session_in_log(cut), None);
     }
 
     /// A member's own `--export` would take the board's record away from it: it is dropped. Its

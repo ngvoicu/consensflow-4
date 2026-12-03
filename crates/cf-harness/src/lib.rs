@@ -246,6 +246,18 @@ pub trait Harness: Send + Sync {
     fn record_names(&self, _text: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// The log a harness that names its conversation itself ([`Named::FromItsRecord`]) writes
+    /// as it goes, in the launch folder `launch_dir`, where it names the session it is in from
+    /// the moment it is in it (Devin's wire log): read as each turn begins, so that a terminal
+    /// stopped in the middle of its first turn is taken up by name. None where only its record
+    /// names the conversation, as each turn ends.
+    fn session_log(&self, _launch_dir: &Path) -> Option<PathBuf> {
+        None
+    }
+    /// The session the end of that log says the harness is in now: the last it names.
+    fn session_in_log(&self, _end: &str) -> Option<String> {
+        None
+    }
     /// The model the conversation whose record `text` is last ran on, where the record says it.
     fn record_last_used(&self, _text: &str) -> Option<record::LastUsed> {
         None
