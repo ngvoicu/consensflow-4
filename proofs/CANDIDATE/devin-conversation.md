@@ -46,6 +46,8 @@ Tests, each failing first:
 
 Settings files: only `~/.claude.json` changed, which this Claude Code session writes too. Devin's `config.json` kept its time.
 
+**Again at `9e9c5c7`** ([record](runs/devin-app-12-of-12-9e9c5c7/)), with the export's name taken only where the log agrees: ✅ **12 of 12**. After the reopen: "You chose `hi`; the defect was `hello.txt` contained `hi!` instead of exactly `hi`." Every settings file kept its time. The history now runs to two pages, so the earlier conversation's heading is on page 2, which the record does not hold. Step 12 checked it.
+
 **The first run** ([its record](runs/devin-app-1-stopped-mid-turn/)) stopped at step 5, on a real fault, at `b88ac85`:
 - The host was stopped while lead1's first turn was still under way, just after it asked you its question.
 - Devin writes its export only as a turn ends, so the board did not have the name yet.
