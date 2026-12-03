@@ -155,7 +155,7 @@ pub fn check(harness: &str, listing: &ModelListing, model: &str, effort: Option<
 /// `wall_ms` is the time of day, for when the list was read.
 pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     let ModelRead { program, args, env: added, cwd, make, also_read, first, bound_ms, how, mut exchange } = read;
-    let Some(path) = cf_base::paths::program_on_path(env.os("PATH"), env.os("PATHEXT"), &program) else {
+    let Some(path) = crate::found::program(env, &program) else {
         return ModelListing::failed(format!("{program} is not found where programs are"));
     };
     if let Some(folder) = &make {
@@ -164,7 +164,7 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
         }
     }
     let with = |args: &[String]| {
-        let mut started = cf_process::Program::new(&path).args(args);
+        let mut started = cf_process::Program::new(&path).args(args).env("PATH", crate::found::programs_path(env));
         // A harness session's own variables, where the host was started inside one, are not
         // handed to a read, as they are not to a terminal.
         for (name, _) in env.iter().filter(|(name, _)| cf_panes::session_variables::is_session_variable(name)) {

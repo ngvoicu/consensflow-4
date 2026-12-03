@@ -375,8 +375,9 @@ fn refused(why: impl std::fmt::Display) -> BoardError {
     BoardError::Refused(why.to_string())
 }
 
+/// A harness's program, where ConsensFlow 3 finds one ([`crate::found`]).
 fn find_program(env: &Env, name: &str) -> Option<PathBuf> {
-    cf_base::paths::program_on_path(env.os("PATH"), env.os("PATHEXT"), name)
+    crate::found::program(env, name)
 }
 
 /// A folder as the board names it: resolved, so that two spellings of one folder are one.
@@ -2340,6 +2341,7 @@ impl BoardRuntime {
                     .map(|arg| arg.replace("{session}", &session).replace("{line}", text::POINTER))
                     .collect();
                 let program = find_program(&self.cfg.env, program);
+                let path = crate::found::programs_path(&self.cfg.env);
                 let pane_id = live.pane_id.clone();
                 // Run on a thread of its own, with a limit: a command that hangs holds up
                 // this member alone, and not for long.
@@ -2350,7 +2352,8 @@ impl BoardRuntime {
                     let ended_well = match program {
                         None => Some(false),
                         Some(program) => {
-                            match cf_process::Program::new(program).args(filled).ended_within(COMMAND_LIMIT) {
+                            let command = cf_process::Program::new(program).args(filled).env("PATH", path);
+                            match command.ended_within(COMMAND_LIMIT) {
                                 Ok(Some(code)) => Some(code == 0),
                                 Ok(None) => None,
                                 Err(_) => Some(false),
@@ -2527,7 +2530,7 @@ impl BoardRuntime {
 
         let socket = self.socket_path.to_string_lossy().into_owned();
         let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
-        let path = cf_base::paths::with_first(cf4_dir, self.cfg.env.os("PATH"));
+        let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
         let role_in = self.role_in(member, Some(key));
         let role = role_in.word();
         // Whether it does the work with its own hands, as it was at this start: told to the

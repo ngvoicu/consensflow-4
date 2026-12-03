@@ -78,6 +78,28 @@ pub fn with_first(first: &Path, rest: Option<&OsStr>) -> OsString {
     std::env::join_paths(all).unwrap_or_else(|_| first.as_os_str().to_owned())
 }
 
+/// The folders a package manager of the system puts its programs in, which a login shell puts
+/// on the PATH and an app the Finder opened is not given (its PATH is
+/// `/usr/bin:/bin:/usr/sbin:/sbin`): on a Mac, Homebrew's (`/opt/homebrew`, and `/usr/local`,
+/// Intel's, which other installers use too). Elsewhere none: an app started from the Start
+/// menu has the PATH of the user and the machine, which installers write to. ConsensFlow 3's
+/// (`cf-base/src/env.rs`).
+pub const MACHINE_FOLDERS: &[&str] =
+    if cfg!(target_os = "macos") { &["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] } else { &[] };
+
+/// `PATH` with each of `folders` that is there and not on it after it, joined as this system
+/// joins it: what a program the host starts is given, so that it has Homebrew's `node` and
+/// `git` when the host was started from the Finder.
+pub fn with_after(path: Option<&OsStr>, folders: &[PathBuf]) -> OsString {
+    let mut all: Vec<PathBuf> = path.map(|path| std::env::split_paths(path).collect()).unwrap_or_default();
+    for folder in folders {
+        if folder.is_dir() && !all.contains(folder) {
+            all.push(folder.clone());
+        }
+    }
+    std::env::join_paths(&all).unwrap_or_else(|_| path.map(OsStr::to_owned).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +136,23 @@ mod tests {
         // A path is taken as it is.
         let path = npm.join("pi.cmd");
         assert_eq!(program_found(None, None, path.to_str().unwrap()), Some(path));
+    }
+
+    #[test]
+    fn a_folder_that_is_there_and_not_on_the_path_is_put_after_it_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (brew, on, gone) = (tmp.path().join("brew"), tmp.path().join("on"), tmp.path().join("gone"));
+        std::fs::create_dir_all(&brew).unwrap();
+        std::fs::create_dir_all(&on).unwrap();
+        let path = std::env::join_paths([on.clone(), PathBuf::from("/usr/bin")]).unwrap();
+        let joined = with_after(Some(&path), &[brew.clone(), on.clone(), gone]);
+        let back: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(back, vec![on, PathBuf::from("/usr/bin"), brew.clone()]);
+        // With no PATH, the folders alone.
+        assert_eq!(
+            std::env::split_paths(&with_after(None, std::slice::from_ref(&brew))).collect::<Vec<_>>(),
+            vec![brew]
+        );
     }
 
     #[test]
