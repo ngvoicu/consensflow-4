@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 29;
+const SCHEMA_VERSION: i64 = 30;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -30,6 +30,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/27.sql"),
     include_str!("../upgrades/28.sql"),
     include_str!("../upgrades/29.sql"),
+    include_str!("../upgrades/30.sql"),
 ];
 
 const SCHEMA: &str = "
@@ -197,6 +198,36 @@ CREATE TABLE member_processes (
     PRIMARY KEY (member_id, boot, unique_id, version)
 );
 CREATE INDEX messages_unread ON messages (to_member, read_at_ms);
+-- What was said in a Chief's or a lead's conversations, copied from each harness's own record at
+-- each turn's end and at a Switch, so that it is kept when the record is not: the person's words,
+-- the coordinator's, and the summaries its harness wrote. conversation: the harness's own name
+-- for it. place: where the record had it when it was last read whole; none once the record was
+-- found rewritten before it, or when only the record's end was read. who: person, agent,
+-- summary. text: what looks like a credential's value masked before it was kept. In the order
+-- it was first copied (id).
+CREATE TABLE said (
+    id           INTEGER PRIMARY KEY,
+    member_id    INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    harness      TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    place        INTEGER,
+    who          TEXT NOT NULL,
+    text         TEXT NOT NULL,
+    at_ms        INTEGER,
+    copied_at_ms INTEGER NOT NULL
+);
+CREATE INDEX said_of_conversation ON said (member_id, harness, conversation, id);
+CREATE UNIQUE INDEX said_at_place ON said (member_id, harness, conversation, place) WHERE place IS NOT NULL;
+-- Each conversation's last copy: when, and what of it could not be copied and why (none when
+-- all of it was).
+CREATE TABLE said_copies (
+    member_id    INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    harness      TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    copied_at_ms INTEGER NOT NULL,
+    missing      TEXT,
+    PRIMARY KEY (member_id, harness, conversation)
+);
 ";
 
 /// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
@@ -458,6 +489,71 @@ pub struct EarlierConversation {
     pub cut: bool,
 }
 
+/// Who said a line of a conversation, as its harness's record has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sayer {
+    /// The person, typing into the coordinator's terminal.
+    Person,
+    /// The coordinator.
+    Agent,
+    /// A summary its harness wrote when it compacted the conversation.
+    Summary,
+}
+
+impl Sayer {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Agent => "agent",
+            Self::Summary => "summary",
+        }
+    }
+
+    fn of_code(code: &str) -> Option<Self> {
+        match code {
+            "person" => Some(Self::Person),
+            "agent" => Some(Self::Agent),
+            "summary" => Some(Self::Summary),
+            _ => None,
+        }
+    }
+}
+
+/// A line of a conversation, as it is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaidLine {
+    pub who: Sayer,
+    pub text: String,
+    pub at_ms: Option<u64>,
+}
+
+/// One copy of a conversation's record into the store.
+#[derive(Debug, Clone, Copy)]
+pub struct SaidCopy<'a> {
+    pub member_id: i64,
+    pub harness: &'a str,
+    /// The harness's own name for the conversation.
+    pub conversation: &'a str,
+    /// What its record says, in order; none where nothing of it could be read.
+    pub lines: Option<&'a [SaidLine]>,
+    /// The lines are the whole record's, from its start: each is matched with what was copied
+    /// at its place. Where only the record's end was read, a line is kept unless the same one
+    /// is (by who, time and words).
+    pub from_start: bool,
+    /// What of it could not be copied, and why; none when all of it was.
+    pub missing: Option<&'a str>,
+}
+
+/// A conversation as the store keeps what was said in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaidConversation {
+    pub harness: String,
+    pub conversation: String,
+    pub lines: Vec<SaidLine>,
+    pub copied_at_ms: Option<u64>,
+    pub missing: Option<String>,
+}
+
 /// What a conversation's last terminal was started on, and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launched {
@@ -603,6 +699,41 @@ fn kind_from(text: &str) -> Result<MessageKind, LedgerError> {
         "handover" => Ok(MessageKind::Handover),
         other => Err(LedgerError::Unknown(format!("message kind {other:?}"))),
     }
+}
+
+/// Keeps a line of a conversation as copied.
+fn said_add(
+    conn: &Connection,
+    copy: &SaidCopy<'_>,
+    place: Option<usize>,
+    line: &SaidLine,
+    now_ms: u64,
+) -> Result<(), LedgerError> {
+    conn.execute(
+        "INSERT INTO said (member_id, harness, conversation, place, who, text, at_ms, copied_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            copy.member_id,
+            copy.harness,
+            copy.conversation,
+            place.and_then(|place| i64::try_from(place).ok()),
+            line.who.code(),
+            line.text,
+            line.at_ms.map(ms),
+            ms(now_ms)
+        ],
+    )?;
+    Ok(())
+}
+
+/// Keeps what was copied of a conversation from `place` on apart from its record's places: the
+/// record no longer has it there.
+fn said_apart_from(conn: &Connection, copy: &SaidCopy<'_>, place: usize) -> Result<(), LedgerError> {
+    conn.execute(
+        "UPDATE said SET place = NULL WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 AND place >= ?4",
+        params![copy.member_id, copy.harness, copy.conversation, i64::try_from(place).unwrap_or(i64::MAX)],
+    )?;
+    Ok(())
 }
 
 fn ms(value: u64) -> i64 {
@@ -1518,6 +1649,125 @@ impl Ledger {
                 }))
             },
         )
+    }
+
+    /// Copies what a conversation's record says into the store, as one change, and says how
+    /// many lines were added or grew. Read from its start, a line is matched with the one copied
+    /// at its place: the same one is left as it is; one whose words go on from the copied ones
+    /// grew (a harness that writes a reply as it comes); any other means the record was
+    /// rewritten from there, and what was copied of it from there on is kept apart, in the order
+    /// it came, never lost. A record that holds fewer lines than were copied of it is treated the
+    /// same at its end.
+    pub fn said_copy(&self, copy: &SaidCopy<'_>, now_ms: u64) -> Result<usize, LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn()?;
+            let key = params![copy.member_id, copy.harness, copy.conversation];
+            let mut changed = 0;
+            if let Some(lines) = copy.lines {
+                if copy.from_start {
+                    let held: Vec<(i64, String, String)> = conn
+                        .prepare(
+                            "SELECT id, who, text FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3
+                             AND place IS NOT NULL ORDER BY place",
+                        )?
+                        .query_map(key, |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                        .collect::<Result<_, _>>()?;
+                    let mut held_now = held.len();
+                    for (place, line) in lines.iter().enumerate() {
+                        let at_place = held.get(place).filter(|_| place < held_now);
+                        match at_place {
+                            Some((_, who, text)) if who == line.who.code() && *text == line.text => {}
+                            Some((id, who, text)) if who == line.who.code() && line.text.starts_with(text.as_str()) => {
+                                conn.execute(
+                                    "UPDATE said SET text = ?2, at_ms = ?3, copied_at_ms = ?4 WHERE id = ?1",
+                                    params![id, line.text, line.at_ms.map(ms), ms(now_ms)],
+                                )?;
+                                changed += 1;
+                            }
+                            found => {
+                                if found.is_some() {
+                                    said_apart_from(&conn, copy, place)?;
+                                    held_now = place;
+                                }
+                                said_add(&conn, copy, Some(place), line, now_ms)?;
+                                changed += 1;
+                            }
+                        }
+                    }
+                    if held_now > lines.len() {
+                        said_apart_from(&conn, copy, lines.len())?;
+                    }
+                } else {
+                    for line in lines {
+                        let kept: bool = conn.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3
+                             AND who = ?4 AND text = ?5 AND at_ms IS ?6)",
+                            params![
+                                copy.member_id,
+                                copy.harness,
+                                copy.conversation,
+                                line.who.code(),
+                                line.text,
+                                line.at_ms.map(ms)
+                            ],
+                            |row| row.get(0),
+                        )?;
+                        if !kept {
+                            said_add(&conn, copy, None, line, now_ms)?;
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+            conn.execute(
+                "INSERT INTO said_copies (member_id, harness, conversation, copied_at_ms, missing) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (member_id, harness, conversation) DO UPDATE SET copied_at_ms = excluded.copied_at_ms,
+                     missing = excluded.missing",
+                params![copy.member_id, copy.harness, copy.conversation, ms(now_ms), copy.missing],
+            )?;
+            Ok(changed)
+        })
+    }
+
+    /// What was said in each of a member's conversations the store holds a copy of, each in the
+    /// order it was first copied; the conversations in the order their first line was, those of
+    /// which nothing was copied after them.
+    pub fn said_of(&self, member_id: i64) -> Result<Vec<SaidConversation>, LedgerError> {
+        let conn = self.conn()?;
+        let mut conversations: Vec<SaidConversation> = conn
+            .prepare(
+                "SELECT harness, conversation, copied_at_ms, missing FROM said_copies WHERE member_id = ?1
+                 ORDER BY COALESCE((SELECT MIN(id) FROM said WHERE said.member_id = said_copies.member_id
+                     AND said.harness = said_copies.harness AND said.conversation = said_copies.conversation),
+                     9223372036854775807), copied_at_ms",
+            )?
+            .query_map([member_id], |row| {
+                Ok(SaidConversation {
+                    harness: row.get(0)?,
+                    conversation: row.get(1)?,
+                    lines: Vec::new(),
+                    copied_at_ms: row.get::<_, Option<i64>>(2)?.map(from_ms),
+                    missing: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut lines = conn.prepare(
+            "SELECT who, text, at_ms FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 ORDER BY id",
+        )?;
+        for one in &mut conversations {
+            one.lines = lines
+                .query_map(params![member_id, one.harness, one.conversation], |row| {
+                    let who: String = row.get(0)?;
+                    Ok(Sayer::of_code(&who).map(|who| SaidLine {
+                        who,
+                        text: row.get(1).unwrap_or_default(),
+                        at_ms: row.get::<_, Option<i64>>(2).ok().flatten().map(from_ms),
+                    }))
+                })?
+                .filter_map(|line| line.transpose())
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(conversations)
     }
 
     /// A Switch asked for after the coordinator's turn: kept until it is done, or another is
@@ -2442,5 +2692,137 @@ mod tests {
         drop(Ledger::open(&path).unwrap());
         Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
         assert!(matches!(Ledger::open(&path), Err(LedgerError::Newer { found: 99, .. })));
+    }
+
+    fn said(who: Sayer, text: &str, at_ms: Option<u64>) -> SaidLine {
+        SaidLine { who, text: text.to_owned(), at_ms }
+    }
+
+    /// A store with a lead, and a copy of its conversation `c1` on pi.
+    fn a_lead() -> (Ledger, i64) {
+        let ledger = Ledger::in_memory().unwrap();
+        let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+        let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
+        (ledger, lead.id)
+    }
+
+    fn copy<'a>(
+        member_id: i64,
+        lines: Option<&'a [SaidLine]>,
+        from_start: bool,
+        missing: Option<&'a str>,
+    ) -> SaidCopy<'a> {
+        SaidCopy { member_id, harness: "pi", conversation: "c1", lines, from_start, missing }
+    }
+
+    fn words(ledger: &Ledger, member_id: i64) -> Vec<String> {
+        ledger
+            .said_of(member_id)
+            .unwrap()
+            .iter()
+            .flat_map(|one| one.lines.iter().map(|line| line.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_conversation_copied_again_keeps_each_line_once_a_line_said_twice_twice_and_a_reply_that_grew_grown() {
+        let (ledger, lead) = a_lead();
+        let first = [
+            said(Sayer::Person, "Shall we call it quill?", None),
+            said(Sayer::Agent, "Yes", None),
+            said(Sayer::Person, "yes", None),
+            said(Sayer::Person, "yes", None),
+            said(Sayer::Agent, "Quill it is, with", Some(5)),
+        ];
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap(), 5);
+        assert_eq!(
+            ledger.said_copy(&copy(lead, Some(&first), true, None), 11).unwrap(),
+            0,
+            "nothing new, nothing doubled"
+        );
+        let mut grown = first.to_vec();
+        grown[4].text = "Quill it is, with tests first.".to_owned();
+        grown.push(said(Sayer::Person, "Good.", Some(6)));
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&grown), true, None), 12).unwrap(), 2);
+        assert_eq!(
+            words(&ledger, lead),
+            ["Shall we call it quill?", "Yes", "yes", "yes", "Quill it is, with tests first.", "Good."]
+        );
+        let kept = ledger.said_of(lead).unwrap();
+        assert_eq!((kept.len(), kept[0].copied_at_ms, kept[0].missing.as_deref()), (1, Some(12), None));
+        assert_eq!(kept[0].lines[5].who, Sayer::Person);
+    }
+
+    #[test]
+    fn a_record_rewritten_or_shortened_keeps_what_was_copied_of_it_and_adds_what_it_says_now_after() {
+        let (ledger, lead) = a_lead();
+        let first = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Noted.", Some(2))];
+        ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+        // The harness rewrote its record (a conversation taken up again): a different second line.
+        let rewritten = [
+            said(Sayer::Person, "We decided: Postgres.", Some(1)),
+            said(Sayer::Summary, "The person chose Postgres.", Some(3)),
+        ];
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 11).unwrap(), 1);
+        assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres."]);
+        // Shortened to its first line: nothing is lost, and a line at a freed place is new.
+        ledger.said_copy(&copy(lead, Some(&rewritten[..1]), true, None), 12).unwrap();
+        let after = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Again.", Some(4))];
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&after), true, None), 13).unwrap(), 1);
+        assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres.", "Again."]);
+    }
+
+    #[test]
+    fn a_record_read_only_at_its_end_adds_the_lines_not_kept_yet_and_says_what_is_missing() {
+        let (ledger, lead) = a_lead();
+        let start = [said(Sayer::Person, "First.", Some(1)), said(Sayer::Agent, "One.", Some(2))];
+        ledger.said_copy(&copy(lead, Some(&start), true, None), 10).unwrap();
+        let end = [said(Sayer::Agent, "One.", Some(2)), said(Sayer::Person, "Then.", Some(3))];
+        let why = "its record is larger than 64 MiB: only its last 64 MiB was read";
+        assert_eq!(ledger.said_copy(&copy(lead, Some(&end), false, Some(why)), 11).unwrap(), 1);
+        assert_eq!(words(&ledger, lead), ["First.", "One.", "Then."]);
+        assert_eq!(ledger.said_of(lead).unwrap()[0].missing.as_deref(), Some(why));
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_leaves_what_was_copied_and_says_why() {
+        let (ledger, lead) = a_lead();
+        let lines = [said(Sayer::Person, "Keep this.", Some(1))];
+        ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap();
+        let why = "its record was not found under /home/me/.pi/agent/sessions";
+        assert_eq!(ledger.said_copy(&copy(lead, None, true, Some(why)), 11).unwrap(), 0);
+        let kept = ledger.said_of(lead).unwrap();
+        assert_eq!(
+            (words(&ledger, lead), kept[0].missing.as_deref(), kept[0].copied_at_ms),
+            (vec!["Keep this.".to_owned()], Some(why), Some(11))
+        );
+        // A conversation of which nothing could ever be read is there, with why.
+        let never = SaidCopy {
+            conversation: "c2",
+            lines: None,
+            missing: Some("no record of devin's is read"),
+            ..copy(lead, None, true, None)
+        };
+        ledger.said_copy(&never, 12).unwrap();
+        let both = ledger.said_of(lead).unwrap();
+        assert_eq!(
+            both.iter().map(|one| (one.conversation.as_str(), one.lines.len())).collect::<Vec<_>>(),
+            [("c1", 1), ("c2", 0)]
+        );
+    }
+
+    /// The owner's next build brings his board up from layout 29: what was said starts empty, and
+    /// is copied from then on.
+    #[test]
+    fn a_store_of_layout_29_brought_up_keeps_its_team_and_copies_what_its_coordinators_say() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        a_store_of_layout(&path, 29);
+        let store = Ledger::open(&path).unwrap();
+        assert_eq!(store.members(1).unwrap()[0].name, "w1");
+        assert_eq!(store.said_of(1).unwrap(), []);
+        let lines = [said(Sayer::Person, "Decided.", Some(1))];
+        assert_eq!(store.said_copy(&copy(1, Some(&lines), true, None), 2).unwrap(), 1);
+        assert!(tmp.path().join("board.sqlite3.layout-29").exists(), "a copy of it as it was");
     }
 }
