@@ -7,7 +7,7 @@ Your words, 2026-12-03: "carry my latest send-back correction to the backup, and
 When a task moves to the member's backup, the backup is given the task with three more things:
 
 - **Each note that sent it back**, the latest last.
-- **Each answer the member never read**, with the question it answers. In practice the move happens here: the member's harness is started to read your answer and cannot be.
+- **Each question the member asked of it, with its answer**, in the order asked, whether the member read the answer or not (since `2eefd25`; before it, only an answer never read was carried, and one the member had read was lost: your words of 2026-12-03). In the run below the move happens as the member's harness is started to read your answer and cannot be.
 - **Each question that still waits**, by its number. Answered, the answer goes to the backup, worded as the answer to the member's question. `cf4 answer` says where it went: "m-7 is sent to w1-backup."
 
 An answer to a task the member no longer holds, and no backup holds, is refused. The refusal says why: the task is finished, or someone else holds it.
@@ -16,6 +16,7 @@ Tests (engine, `crates/cf-engine/src/board.rs`), each written first and seen to 
 
 - `a_task_sent_back_and_then_moved_carries_what_sent_it_back_to_the_backup`
 - `an_answer_its_member_never_read_goes_to_the_backup_with_the_task`
+- `every_question_of_the_task_goes_to_the_backup_with_its_answer_read_or_not` (`2eefd25`)
 - `a_question_waiting_when_its_task_moves_is_answered_to_the_backup`
 - `an_answer_to_a_task_no_longer_held_is_refused_saying_why`
 
