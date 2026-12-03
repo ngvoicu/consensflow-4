@@ -256,6 +256,10 @@ impl Harness for Claude {
         record::last_used(text)
     }
 
+    fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
+        record::refusal(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         let mut files = Vec::new();

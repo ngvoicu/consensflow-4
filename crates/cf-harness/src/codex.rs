@@ -383,6 +383,10 @@ impl Harness for Codex {
         record::last_used(text)
     }
 
+    fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
+        record::refusal(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = vec!["--no-daemon".to_owned()];
         // Without asking first and with no sandbox, always: a member's own approval or sandbox

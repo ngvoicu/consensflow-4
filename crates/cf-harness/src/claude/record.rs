@@ -299,6 +299,33 @@ fn fallback_to(line: &Value) -> Option<&str> {
     text_of(field(Some(fallback), "to"), "model")
 }
 
+/// The refusal the record's last turn ended in, as Claude Code writes it: an assistant line marked `isApiErrorMessage`, with its `apiErrorStatus`, its `error` and its words. None where a
+/// later step of the agent's answered.
+pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
+    let mut last = None;
+    for line in lines(text) {
+        let line = Some(&line);
+        if text_of(line, "type") != Some("assistant") || field(line, "isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        if field(line, "isApiErrorMessage") != Some(&Value::Bool(true)) {
+            last = None;
+            continue;
+        }
+        let words = claude_text(field(field(line, "message"), "content"));
+        let status =
+            field(line, "apiErrorStatus").and_then(Value::as_u64).and_then(|status| u16::try_from(status).ok());
+        last =
+            crate::record::refused_for(status, text_of(line, "error"), &words).map(|refused| crate::record::Refusal {
+                refused,
+                said: crate::record::one_line(&words),
+                at_ms: text_of(line, "timestamp").and_then(iso_ms),
+                resets_at_ms: None,
+            });
+    }
+    last
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -679,5 +706,42 @@ mod tests {
         let config = Path::new("/made/up/config");
         assert_eq!(at(&place(home, Some(config)), name), Ok(under(config.join("projects"))));
         assert!(at(&place(home, None), "../x").is_err());
+    }
+
+    fn refused(status: u16, error: &str, words: &str, at: &str) -> Value {
+        json!({"type": "assistant", "isApiErrorMessage": true, "apiErrorStatus": status, "error": error,
+               "timestamp": at, "message": {"role": "assistant", "model": "<synthetic>",
+               "content": [{"type": "text", "text": words}]}})
+    }
+
+    fn answered(words: &str, at: &str) -> Value {
+        json!({"type": "assistant", "timestamp": at, "message": {"role": "assistant", "model": "claude-sonnet-5-5",
+               "content": [{"type": "text", "text": words}]}})
+    }
+
+    /// The format ConsensFlow 3's reader takes (`claude/record/project.rs`); no refusal of
+    /// Claude Code's has been recorded by ConsensFlow 4.
+    #[test]
+    fn a_turn_claude_code_ended_on_an_api_refusal_for_quota_or_credit_is_that_refusal() {
+        use crate::record::Refused;
+        let limit = refused(429, "rate_limit", "API Error: 429 {\"type\":\"error\"}", "2026-12-03T10:00:05.000Z");
+        let read = refusal(&text(&[typed("go on"), limit.clone()])).unwrap();
+        assert_eq!(
+            (read.refused, read.at_ms, read.resets_at_ms),
+            (Refused::Quota, iso_ms("2026-12-03T10:00:05.000Z"), None)
+        );
+        assert!(read.said.starts_with("API Error: 429"), "{}", read.said);
+        let credit = refused(
+            400,
+            "invalid_request",
+            "Your credit balance is too low to access the Anthropic API.",
+            "2026-12-03T10:00:06.000Z",
+        );
+        assert_eq!(refusal(&text(&[typed("go on"), credit])).map(|r| r.refused), Some(Refused::Credits));
+        // Answered after it: the turn did not end refused.
+        assert_eq!(refusal(&text(&[limit, answered("Done.", "2026-12-03T10:01:00.000Z")])), None);
+        // A refusal for a moment is not one.
+        let busy = refused(529, "server_error", "API Error: 529 Overloaded", "2026-12-03T10:00:07.000Z");
+        assert_eq!(refusal(&text(&[busy])), None);
     }
 }

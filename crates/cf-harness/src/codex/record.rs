@@ -243,6 +243,57 @@ fn settings_of(line: &Value) -> Option<LastUsed> {
     })
 }
 
+/// The refusal the record's last turn ended in, as Codex writes it: a `task_complete` whose `error` names its `codex_error_info`, the reset from the fullest window of the latest `rate_limits`. None where a
+/// later step of the agent's answered.
+pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
+    let mut last = None;
+    let mut limits: Option<Value> = None;
+    for line in lines(text) {
+        let payload = field(Some(&line), "payload");
+        if text_of(Some(&line), "type") != Some("event_msg") {
+            continue;
+        }
+        match text_of(payload, "type") {
+            Some("token_count") => {
+                if let Some(now) = field(payload, "rate_limits").filter(|now| now.is_object()) {
+                    limits = Some(now.clone());
+                }
+            }
+            Some("task_complete") => {
+                let error = field(payload, "error").filter(|error| !error.is_null());
+                last = error.and_then(|error| {
+                    let words = text_of(Some(error), "message").unwrap_or_default();
+                    let refused = crate::record::refused_for(None, text_of(Some(error), "codex_error_info"), words)?;
+                    Some(crate::record::Refusal {
+                        refused,
+                        said: crate::record::one_line(words),
+                        at_ms: text_of(Some(&line), "timestamp").and_then(iso_ms),
+                        resets_at_ms: if refused == crate::record::Refused::Quota {
+                            fullest_reset(limits.as_ref())
+                        } else {
+                            None
+                        },
+                    })
+                });
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
+/// When the fuller of the two windows of Codex's rate limits resets, in milliseconds.
+fn fullest_reset(limits: Option<&Value>) -> Option<u64> {
+    ["primary", "secondary"]
+        .into_iter()
+        .filter_map(|window| field(limits, window))
+        .filter_map(|window| {
+            Some((field(Some(window), "used_percent")?.as_f64()?, field(Some(window), "resets_at")?.as_u64()?))
+        })
+        .reduce(|fullest, next| if next.0 > fullest.0 { next } else { fullest })
+        .map(|(_, seconds)| seconds.saturating_mul(1000))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -498,5 +549,38 @@ mod tests {
         let codex = Path::new("/made/up/codex");
         assert_eq!(at(&place(home, Some(codex)), name), Ok(under(codex.join("sessions"))));
         assert!(at(&place(home, None), "").is_err());
+    }
+
+    fn limits(primary: f64, primary_resets: u64, secondary: f64, secondary_resets: u64, at: &str) -> Value {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "info": null, "rate_limits": {
+            "primary": {"used_percent": primary, "window_minutes": 300, "resets_at": primary_resets},
+            "secondary": {"used_percent": secondary, "window_minutes": 10080, "resets_at": secondary_resets},
+            "rate_limit_reached_type": "primary"}}})
+    }
+
+    fn ended(error: Option<(&str, &str)>, at: &str) -> Value {
+        let error = error.map(|(info, words)| json!({"message": words, "codex_error_info": info}));
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1",
+               "last_agent_message": null, "error": error}})
+    }
+
+    /// The format ConsensFlow 3's reader takes (`codex/record.rs`, `codex/quota.rs`); no
+    /// refusal of Codex's has been recorded by ConsensFlow 4.
+    #[test]
+    fn a_turn_codex_ended_for_its_usage_limit_is_a_quota_with_the_reset_of_its_fullest_window() {
+        use crate::record::Refused;
+        let at = "2026-12-03T10:00:05.000Z";
+        let full = limits(100.0, 1_793_640_000, 40.0, 1_794_000_000, at);
+        let limit = ended(Some(("usage_limit_exceeded", "You've hit your usage limit.")), at);
+        let read = refusal(&text(&[full.clone(), limit.clone()])).unwrap();
+        assert_eq!(
+            (read.refused, read.at_ms, read.resets_at_ms, read.said.as_str()),
+            (Refused::Quota, iso_ms(at), Some(1_793_640_000_000), "You've hit your usage limit.")
+        );
+        // A later turn that ended well: none.
+        assert_eq!(refusal(&text(&[full.clone(), limit, ended(None, "2026-12-03T11:00:00.000Z")])), None);
+        // Its server at capacity is not one.
+        let busy = ended(Some(("server_overloaded", "Selected model is at capacity.")), at);
+        assert_eq!(refusal(&text(&[full, busy])), None);
     }
 }

@@ -287,6 +287,26 @@ pub struct TroubleWith<'a> {
     pub reported_before: bool,
 }
 
+/// What the reader of a note of a worker's harness may do about it: the person looks at its
+/// terminal; the Chief cannot, and asks the person, or writes to the worker once it is over.
+fn look_at(worker: &str, task: &str, with: &TroubleWith<'_>) -> String {
+    if with.for_the_person {
+        format!("Look at its terminal: cf4 screen {worker} {task}.")
+    } else {
+        "What its terminal shows is the person's to look at: cf4 say you \"<what you want of them>\".".to_owned()
+    }
+}
+
+/// What is missing of a task that is still open: a task that was reported and sent back has
+/// a result already, and what is missing is one since.
+fn reported(with: &TroubleWith<'_>) -> &'static str {
+    if with.reported_before {
+        "no new result has been reported since it was sent back"
+    } else {
+        "nothing was reported for it"
+    }
+}
+
 /// What whoever decides on a task is told when its worker is not getting on. Each command
 /// named is one the reader may run: the Chief cannot look at a terminal or start a member.
 /// What is offered is what would help: a line to a worker whose terminal is stuck is not
@@ -372,26 +392,11 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             format!("{what} {gave_up_how} {next}")
         }
         Trouble::HarnessError { said } => {
-            // What the reader may do about it: the person looks at the terminal; the Chief
-            // cannot, and asks the person, or writes to the worker once the error is over.
             let head = format!(
                 "Worker {worker}'s harness reported an error while it held {task}. This is \
                  the harness's own error, not a question that waits for an answer."
             );
-            let look = if with.for_the_person {
-                format!("Look at its terminal: cf4 screen {worker} {task}.")
-            } else {
-                "What its terminal shows is the person's to look at: cf4 say you \"<what \
-                 you want of them>\"."
-                    .to_owned()
-            };
-            // A task that was reported and sent back has a result already: what is missing
-            // is one since.
-            let reported = if with.reported_before {
-                "no new result has been reported since it was sent back"
-            } else {
-                "nothing was reported for it"
-            };
+            let (look, reported) = (look_at(worker, task, with), reported(with));
             let tail = format!(
                 "{task} is still open: {reported}. {look} Once the error is over, a \
                  line to it starts a turn: cf4 say {worker} \"<what to do>\"."
@@ -404,6 +409,16 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 ),
                 _ => format!("{head} {tail}"),
             }
+        }
+        Trouble::Refused { why, said } => {
+            let (look, reported) = (look_at(worker, task, with), reported(with));
+            format!(
+                "Worker {worker}'s provider refused its turn while it held {task}: {why}.\nWhat \
+                 its harness said (not a report, and not the board's words):\n{}\n{task} is still \
+                 open: {reported}. {look} Once the limit resets or credit is added, a line to it \
+                 starts a turn: cf4 say {worker} \"<what to do>\".",
+                quoted(said)
+            )
         }
         Trouble::TerminalEnded => {
             // A line to it gives it something to read, and a member with something to read

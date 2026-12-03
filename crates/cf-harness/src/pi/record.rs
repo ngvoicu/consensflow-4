@@ -134,6 +134,29 @@ fn answered_on(line: &Value) -> Option<LastUsed> {
     })
 }
 
+/// The refusal the record's last turn ended in, as Pi writes it: an assistant message whose `stopReason` is `error`, with its `errorMessage`. None where a
+/// later step of the agent's answered.
+pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
+    let mut last = None;
+    for line in lines(text) {
+        let message = field(Some(&line), "message").filter(|message| !message.is_null());
+        if text_of(Some(&line), "type") != Some("message") || text_of(message, "role") != Some("assistant") {
+            continue;
+        }
+        last = None;
+        if text_of(message, "stopReason") == Some("error") {
+            let words = text_of(message, "errorMessage").unwrap_or_default();
+            last = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
+                refused,
+                said: crate::record::one_line(words),
+                at_ms: written_ms(&line, message),
+                resets_at_ms: None,
+            });
+        }
+    }
+    last
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -364,5 +387,28 @@ mod tests {
         let sessions = Path::new("/made/up/sessions");
         assert_eq!(at(&place(home, Some(sessions)), name), Ok(under(sessions.to_path_buf())));
         assert!(at(&place(home, None), "a/b").is_err());
+    }
+
+    fn errored(words: &str, at: &str) -> Value {
+        json!({"type": "message", "id": "e1", "timestamp": at, "message": {"role": "assistant", "content": [],
+               "stopReason": "error", "errorMessage": words}})
+    }
+
+    /// The format ConsensFlow 3's reader takes (`pi/record.rs`); no refusal of Pi's for quota
+    /// has been recorded by ConsensFlow 4.
+    #[test]
+    fn a_turn_pi_ended_on_a_providers_refusal_for_quota_or_credit_is_that_refusal() {
+        use crate::record::Refused;
+        let at = "2026-12-03T10:00:05.000Z";
+        let limit = errored("429 {\"error\":{\"message\":\"Rate limit reached for requests\"}}", at);
+        let read = refusal(&text(&[asked("go on"), limit.clone()])).unwrap();
+        assert_eq!((read.refused, read.at_ms), (Refused::Quota, iso_ms(at)));
+        let credit = errored("402 This request requires more credits, or fewer max_tokens.", at);
+        assert_eq!(refusal(&text(&[credit])).map(|r| r.refused), Some(Refused::Credits));
+        // Answered after it: none.
+        assert_eq!(refusal(&text(&[limit, answer("openai", "gpt-5", "low", "stop")])), None);
+        // Overloaded, and an ending the person made: none.
+        assert_eq!(refusal(&text(&[errored("503 overloaded_error: Overloaded", at)])), None);
+        assert_eq!(refusal(&text(&[answer("openai", "gpt-5", "low", "aborted")])), None);
     }
 }

@@ -237,6 +237,12 @@ pub trait Harness: Send + Sync {
     fn record_last_used(&self, _text: &str) -> Option<record::LastUsed> {
         None
     }
+    /// The refusal the last turn of the conversation whose record is `text` ended in: its
+    /// provider refused it for quota or for credit. None where it did not, or where this
+    /// adapter reads none (the refusal is then any other error of the harness's).
+    fn record_refusal(&self, _text: &str) -> Option<record::Refusal> {
+        None
+    }
 }
 
 #[cfg(test)]

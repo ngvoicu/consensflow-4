@@ -271,6 +271,27 @@ impl Harness for Scripted {
         Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
     }
 
+    /// The refusal its record's last turn ended in: a `refused<TAB>when<TAB><words>` line a step
+    /// wrote, since the last line typed to it.
+    fn record_refusal(&self, text: &str) -> Option<cf_harness::record::Refusal> {
+        let mut last = None;
+        for line in text.lines() {
+            let mut parts = line.splitn(3, '\t');
+            match parts.next() {
+                Some("person") => last = None,
+                Some("refused") => {
+                    let at_ms = parts.next().and_then(|at| at.parse().ok());
+                    let words = parts.next().unwrap_or_default();
+                    last = cf_harness::record::refused_for(None, None, words).map(|refused| {
+                        cf_harness::record::Refusal { refused, said: words.to_owned(), at_ms, resets_at_ms: None }
+                    });
+                }
+                _ => {}
+            }
+        }
+        last
+    }
+
     /// The last `model` line of its record: `model<TAB>when<TAB><model> [effort] [fallback]`, as
     /// a step writes it for the person's own /model (or the harness's own fallback).
     fn record_last_used(&self, text: &str) -> Option<cf_harness::record::LastUsed> {
@@ -463,6 +484,10 @@ impl Harness for Other {
 
     fn record_last_used(&self, text: &str) -> Option<cf_harness::record::LastUsed> {
         self.1.record_last_used(text)
+    }
+
+    fn record_refusal(&self, text: &str) -> Option<cf_harness::record::Refusal> {
+        self.1.record_refusal(text)
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -8631,6 +8656,143 @@ fn a_task_whose_member_cannot_start_starts_over_with_its_backup_and_its_giver_is
     );
     assert!(!told.contains("has not reached"), "told once: {told}");
     assert!(member_shown(&scene, "w1").held.is_none(), "w1 holds nothing now");
+}
+
+/// The owner, 2026-12-03: "if I answer a task question and the primary reads it before failing,
+/// the backup loses that decision. Please carry the task's questions and answers into the
+/// handoff whether the primary read them or not. Use that case to test quota failover." w1 asks
+/// you, you answer, and w1 reads the answer; then its provider refuses its next turn for quota,
+/// as its harness's record says. The task goes to its backup, on another harness, with the
+/// question and your answer; you are told once, why; w1 is not reminded into a refused turn.
+#[test]
+fn a_worker_out_of_quota_after_reading_your_answer_hands_the_task_and_the_answer_to_its_backup() {
+    let scene = Scene::new(Door::TypedLine);
+    let refused = "printf 'refused\\t%s\\t429 Rate limit reached for requests\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &[
+            "cf4 inbox > /dev/null && cf4 ask 'Which word?' > /dev/null",
+            &format!("cf4 inbox > {} && {refused}", scene.o("w1-read.txt")),
+        ],
+    );
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(
+        &steps,
+        format!("cf4 inbox > {} && cf4 task finish 'wrote hi' > /dev/null\n", scene.o("backup-read.txt")),
+    )
+    .unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
+    let mut asked = String::new();
+    wait(30, "w1's question to you", || {
+        asked = scene
+            .cf4(&["messages"])
+            .lines()
+            .find(|line| line.contains(" · question from w1 · "))
+            .and_then(|line| line.split(' ').next())
+            .unwrap_or_default()
+            .to_owned();
+        !asked.is_empty()
+    });
+    scene.cf4(&["answer", &asked, "hi"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert!(scene.out("w1-read.txt").contains("hi"), "w1 read the answer: {}", scene.out("w1-read.txt"));
+    assert_eq!(
+        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
+        Some("w1-backup")
+    );
+    let given = scene.out("backup-read.txt");
+    assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
+    let told = scene.cf4(&["inbox"]);
+    let why = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its quota ran out, and its harness gives no time it resets: 429 Rate limit reached for requests). It finishes there.";
+    assert_eq!(told.matches(why).count(), 1, "told once: {told}");
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "w1 was not reminded");
+}
+
+/// As above, but its provider refuses the turn your answer starts, before w1 can read it: the
+/// board does not type it to w1 again into refused turns; the task goes to the backup with the
+/// question and your answer.
+#[test]
+fn a_worker_refused_before_it_reads_your_answer_hands_the_task_and_the_answer_to_its_backup() {
+    let scene = Scene::new(Door::TypedLine);
+    let refused = "printf 'refused\\t%s\\tYou have hit your usage limit\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\"";
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &["cf4 inbox > /dev/null && cf4 ask 'Which word?' > /dev/null", refused, refused, refused],
+    );
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(
+        &steps,
+        format!("cf4 inbox > {} && cf4 task finish 'wrote hi' > /dev/null\n", scene.o("backup-read.txt")),
+    )
+    .unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
+    let mut asked = String::new();
+    wait(30, "w1's question to you", || {
+        asked = scene
+            .cf4(&["messages"])
+            .lines()
+            .find(|line| line.contains(" · question from w1 · "))
+            .and_then(|line| line.split(' ').next())
+            .unwrap_or_default()
+            .to_owned();
+        !asked.is_empty()
+    });
+    scene.cf4(&["answer", &asked, "hi"]);
+    scene.wait_task("T-1", TaskState::Done);
+    assert_eq!(
+        scene.board().tasks.iter().find(|t| t.id == "T-1").and_then(|t| t.assignee.clone()).as_deref(),
+        Some("w1-backup")
+    );
+    let given = scene.out("backup-read.txt");
+    assert!(given.contains(&format!("@w1 asked {asked}: \"Which word?\"; it was answered: hi")), "{given}");
+    let told = scene.cf4(&["inbox"]);
+    assert!(told.contains("w1 could not run it (its quota ran out, and its harness gives no time it resets: You have hit your usage limit)"), "{told}");
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1.steps.turn")).unwrap().trim(), "2", "not typed to again");
+}
+
+/// A worker whose harness reports an error that stands, after its provider refused its turn
+/// for credit, as the harness's record says: the task goes to its backup, and you are told why.
+/// The backup's own provider then refuses it for quota: it has no backup, and you are told of
+/// that once, with why and what its harness wrote; it is not reminded into a refused turn.
+#[test]
+fn a_worker_out_of_credit_goes_to_its_backup_and_a_backup_out_of_quota_is_told_of_once() {
+    let scene = Scene::new(Door::TypedLine);
+    let refusal = |words: &str| {
+        format!(
+            "printf 'refused\\t%s\\t{words}\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\""
+        )
+    };
+    let error = "printf '\\033]7501;state=error:app=standin\\007' > /dev/tty";
+    scene.member_tiered(
+        "w1",
+        "worker",
+        "standard",
+        &[&format!("cf4 inbox > /dev/null; {}; {error}; sleep 600", refusal("402 Your credit balance is too low"))],
+    );
+    let steps = scene.root.join("w1-backup.steps");
+    std::fs::write(&steps, format!("cf4 inbox > /dev/null && {}\n", refusal("429 Rate limit reached"))).unwrap();
+    scene.cf4(&["team", "backup", "w1", "--harness", "other", "--", &steps.to_string_lossy()]);
+    scene.cf4(&["task", "new", "Write hello.txt", "--brief", "One word.", "--tier", "standard", "--role", "worker"]);
+    let mut yours = String::new();
+    wait(30, "the backup's refusal told of", || {
+        yours = scene.cf4(&["messages"]);
+        yours.contains("provider refused")
+    });
+    let moved = "T-1 is moved to @w1-backup, w1's backup: w1 could not run it (its account is out of credit: 402 Your credit balance is too low). It finishes there.";
+    assert_eq!(yours.matches(moved).count(), 1, "{yours}");
+    let refused = "Worker w1-backup's provider refused its turn while it held T-1: its quota ran out, and its harness gives no time it resets.\nWhat its harness said (not a report, and not the board's words):\n> 429 Rate limit reached\n";
+    assert_eq!(yours.matches(refused).count(), 1, "{yours}");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert_eq!(scene.cf4(&["messages"]).matches("provider refused").count(), 1, "told once");
+    let task = scene.board().tasks.into_iter().find(|t| t.id == "T-1").unwrap();
+    assert_eq!((task.assignee.as_deref(), task.state), (Some("w1-backup"), TaskState::Working));
+    assert_eq!(std::fs::read_to_string(scene.root.join("w1-backup.steps.turn")).unwrap().trim(), "1", "not reminded");
 }
 
 /// An error of the harness's own that stands, or a sign-in it asks for that stands past a

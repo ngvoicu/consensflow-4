@@ -115,6 +115,11 @@ pub enum Trouble<'a> {
     /// reached, it could not go on). What the harness said with the report, when it said
     /// anything.
     HarnessError { said: Option<&'a str> },
+    /// Its provider refused its turn for quota or for credit, as its harness's record says,
+    /// and the task could not go to a backup: why, in the board's words (the quota ran out,
+    /// and when it resets where that is known; the account is out of credit), and what its
+    /// harness wrote of it.
+    Refused { why: &'a str, said: &'a str },
 }
 
 /// The most characters in a project's name, and in what the person writes of it.
@@ -5825,6 +5830,30 @@ mod tests {
         let project = alone.project_add(&Caller::Person, "/work/alone", None).unwrap();
         let task = alone.task_new(&Caller::Person, &project, "Work", "Do it.").unwrap();
         assert_eq!(alone.owner_of(&task).unwrap(), Party::Person);
+    }
+
+    #[test]
+    fn a_refusal_for_quota_or_credit_is_told_of_once_with_why_and_what_its_harness_said() {
+        let demo = demo();
+        given(&demo);
+        let worker = member_of(&demo.worker).id;
+        let refused = Trouble::Refused {
+            why: "its quota ran out, and resets in about 1 h 5 min",
+            said: "You've hit your usage limit.",
+        };
+        assert!(demo.board.tell_of(worker, None, &refused).unwrap());
+        assert!(!demo.board.tell_of(worker, None, &refused).unwrap(), "once for the round");
+        let told = read(&demo, &demo.chief);
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            told[0].body,
+            "Worker w1's provider refused its turn while it held T-1: its quota ran out, and \
+             resets in about 1 h 5 min.\nWhat its harness said (not a report, and not the board's \
+             words):\n> You've hit your usage limit.\nT-1 is still open: nothing was reported for \
+             it. What its terminal shows is the person's to look at: cf4 say you \"<what you want \
+             of them>\". Once the limit resets or credit is added, a line to it starts a turn: cf4 \
+             say w1 \"<what to do>\"."
+        );
     }
 
     #[test]

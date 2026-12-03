@@ -216,6 +216,33 @@ fn model_id(record: Option<&Value>) -> Option<&str> {
     text_of(record, "model_id").filter(|model| !model.is_empty())
 }
 
+/// The refusal the record's last turn ended in, as Muse Code writes it: a run's `model_failure_terminal_intent`, its `reason` the provider's words. None where a
+/// later step of the agent's answered.
+pub(super) fn refusal(text: &str) -> Option<crate::record::Refusal> {
+    let mut last = None;
+    for line in lines(text) {
+        let payload = field(Some(&line), "payload");
+        if text_of(Some(&line), "payload_type") != Some("runtime.session") || text_of(payload, "kind") != Some("run") {
+            continue;
+        }
+        let event = field(payload, "event");
+        match text_of(event, "kind") {
+            Some("assistant_message_committed") => last = None,
+            Some("model_failure_terminal_intent") => {
+                let words = text_of(event, "reason").unwrap_or_default();
+                last = crate::record::refused_for(None, None, words).map(|refused| crate::record::Refusal {
+                    refused,
+                    said: crate::record::one_line(words),
+                    at_ms: recorded_ms(&line),
+                    resets_at_ms: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    last
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -548,5 +575,20 @@ mod tests {
         let data = Path::new("/made/up/data");
         assert_eq!(at(&place(home, Some(data)), name), Ok(under(data.join("muse").join("sessions"))));
         assert!(at(&place(home, None), "..").is_err());
+    }
+
+    /// A real record (`muse-billing-spark.jsonl`): Muse Code on a model whose provider refused
+    /// the account's billing with a 402.
+    #[test]
+    fn a_run_muse_code_ended_on_its_providers_billing_refusal_is_credits() {
+        use crate::record::Refused;
+        let recorded = include_str!("../../tests/fixtures/records/muse-billing-spark.jsonl");
+        let read = refusal(recorded).unwrap();
+        assert_eq!(read.refused, Refused::Credits);
+        assert!(read.said.contains("402") && read.said.contains("billing_error"), "{}", read.said);
+        assert!(read.at_ms.is_some());
+        // An answer of the agent's after it: none.
+        let later = run(json!({"kind": "assistant_message_committed", "message_id": "m9", "text": "Done."}));
+        assert_eq!(refusal(&format!("{recorded}\n{later}")), None);
     }
 }

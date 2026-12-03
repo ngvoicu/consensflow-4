@@ -238,9 +238,138 @@ pub(crate) fn text_of<'a>(value: Option<&'a Value>, name: &str) -> Option<&'a st
     field(value, name).and_then(Value::as_str)
 }
 
+/// What a provider refused a turn for, as its harness's record says it: why a team member
+/// cannot go on with its task, and its work goes to its backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// A usage or rate limit, which resets with time.
+    Quota,
+    /// The account's credit or billing: nothing but the person resets it.
+    Credits,
+}
+
+/// The refusal the last turn of a conversation ended in, read from its harness's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub refused: Refused,
+    /// What the harness wrote of it, on one line: not masked yet.
+    pub said: String,
+    /// When its line was written.
+    pub at_ms: Option<u64>,
+    /// When the limit resets, where the record says it.
+    pub resets_at_ms: Option<u64>,
+}
+
+/// What a refusal is, from what its line says: a status, a harness's or provider's code, and
+/// its words. Credits first (OpenAI's `insufficient_quota` comes as a 429 and resets with
+/// nothing); then a limit that resets. A refusal for a moment (a 5xx, an overloaded model), a
+/// login and any other error are none of these.
+pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Option<Refused> {
+    let status = status.or_else(|| status_in(words));
+    let code = code.map(str::to_ascii_lowercase);
+    let words = words.to_ascii_lowercase();
+    let coded = |codes: &[&str]| code.as_deref().is_some_and(|code| codes.contains(&code));
+    let said = |phrases: &[&str]| phrases.iter().any(|phrase| words.contains(phrase));
+    if status == Some(402) || coded(&CREDIT_CODES) || said(&CREDIT_WORDS) {
+        Some(Refused::Credits)
+    } else if status == Some(429) || coded(&QUOTA_CODES) || said(&QUOTA_WORDS) {
+        Some(Refused::Quota)
+    } else {
+        None
+    }
+}
+
+/// The codes of an account's credit spent or its billing refused: Muse Code's and Anthropic's
+/// `billing_error`, OpenAI's `insufficient_quota`.
+const CREDIT_CODES: [&str; 2] = ["billing_error", "insufficient_quota"];
+/// The same in a provider's words: OpenRouter's "requires more credits", Anthropic's "credit
+/// balance is too low".
+const CREDIT_WORDS: [&str; 6] = [
+    "billing_error",
+    "insufficient_quota",
+    "requires more credits",
+    "credit balance is too low",
+    "insufficient credits",
+    "out of credits",
+];
+/// The codes of a limit that resets: Claude Code's `rate_limit`, Anthropic's
+/// `rate_limit_error`, Codex's `usage_limit_exceeded` and `rate_limit_exceeded`.
+const QUOTA_CODES: [&str; 4] = ["rate_limit", "rate_limit_error", "usage_limit_exceeded", "rate_limit_exceeded"];
+/// The same in a provider's words: Anthropic's spent extra usage (sent as a 400) and a
+/// subscription's usage limit.
+const QUOTA_WORDS: [&str; 2] = ["out of extra usage", "usage limit"];
+
+/// A refusal's words on one line, held to 300 characters.
+pub(crate) fn one_line(words: &str) -> String {
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(300) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line,
+    }
+}
+
+/// The status a provider's words name near their front: "429: …", "OpenAI API error (429): …",
+/// "API Error: 429 {…}", "API error 402 [request_id=…]". Only a client's or a server's error.
+pub fn status_in(words: &str) -> Option<u16> {
+    let start = words.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = words[start..].chars().take_while(char::is_ascii_digit).collect();
+    let before = words[..start].trim_end().to_ascii_lowercase();
+    let opens = before.is_empty() || before.ends_with('(') || before.ends_with("error") || before.ends_with("error:");
+    let after = words[start + digits.len()..].chars().next();
+    let alone = !after.is_some_and(char::is_alphanumeric);
+    let status: u16 = digits.parse().ok().filter(|_| digits.len() == 3 && opens && alone)?;
+    (400..600).contains(&status).then_some(status)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_credits_or_a_quota_by_its_status_its_code_or_its_words_and_nothing_else_is() {
+        use Refused::{Credits, Quota};
+        /// A refusal's status, its code, its words, and what it is.
+        type Case<'a> = (Option<u16>, Option<&'a str>, &'a str, Option<Refused>);
+        let cases: &[Case<'_>] = &[
+            // A limit that resets.
+            (Some(429), None, "Too Many Requests", Some(Quota)),
+            (None, Some("rate_limit"), "", Some(Quota)),
+            (None, Some("usage_limit_exceeded"), "You've hit your usage limit.", Some(Quota)),
+            (None, Some("rate_limit_exceeded"), "", Some(Quota)),
+            (None, None, "429: Rate limit reached for gpt-5 on tokens per min", Some(Quota)),
+            (None, None, "OpenAI API error (429): slow down", Some(Quota)),
+            (None, None, "You're out of extra usage. Add more at claude.ai/settings/usage", Some(Quota)),
+            (None, None, "Claude AI usage limit reached|1793640000", Some(Quota)),
+            // The account's credit: nothing resets it.
+            (Some(402), None, "Payment Required", Some(Credits)),
+            (Some(429), Some("insufficient_quota"), "You exceeded your current quota", Some(Credits)),
+            (None, None, "API error 402 [request_id=x]: Billing verification failed. (billing_error)", Some(Credits)),
+            (None, None, "This request requires more credits, or fewer max_tokens.", Some(Credits)),
+            (None, None, "Your credit balance is too low to access the Anthropic API.", Some(Credits)),
+            // Neither: a refusal for a moment, a login, a bad request, and words that only
+            // mention a limit.
+            (Some(529), Some("overloaded_error"), "Overloaded", None),
+            (None, Some("server_overloaded"), "Selected model is at capacity.", None),
+            (None, None, "503 Service Unavailable", None),
+            (Some(401), Some("authentication_error"), "invalid x-api-key", None),
+            (Some(400), Some("invalid_request_error"), "max_tokens: 900000 > 128000", None),
+            (None, None, "The tool output was cut at the length limit", None),
+        ];
+        for (status, code, words, want) in cases {
+            assert_eq!(refused_for(*status, *code, words), *want, "{status:?} {code:?} {words:?}");
+        }
+    }
+
+    #[test]
+    fn a_status_is_read_only_near_the_words_front_and_only_as_an_error() {
+        assert_eq!(status_in("429: slow down"), Some(429));
+        assert_eq!(status_in("OpenAI API error (429): slow down"), Some(429));
+        assert_eq!(status_in("API Error: 429 {\"type\":\"error\"}"), Some(429));
+        assert_eq!(status_in("API error 402 [request_id=x]: Billing"), Some(402));
+        assert_eq!(status_in("Request 200 went through"), None);
+        assert_eq!(status_in("Wrote 429 lines to the file, then the request failed with a timeout"), None);
+        assert_eq!(status_in("no status here"), None);
+    }
 
     #[test]
     fn a_time_is_read_as_the_harnesses_write_it() {

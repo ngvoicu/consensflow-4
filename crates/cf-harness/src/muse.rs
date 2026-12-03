@@ -331,6 +331,10 @@ impl Harness for Muse {
         record::last_used(text)
     }
 
+    fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
+        record::refusal(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         let mut env = member.agent_env.to_vec();

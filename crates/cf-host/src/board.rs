@@ -113,6 +113,10 @@ struct LivePane {
     telling: Telling,
     /// The harness's own command is being run for this pane; nothing else is done meanwhile.
     command_running: bool,
+    /// Its turn just ended with its task under way, and its harness's record is being read for
+    /// a provider's refusal: nothing is typed to it until that is known, so that a message
+    /// is not typed again into turns its provider refuses.
+    refusal_check: bool,
     /// Whether the agent has been given the member's role text.
     briefed: bool,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
@@ -218,6 +222,42 @@ const NEW_CONVERSATION: &str = "its conversation could not be taken up; it was s
 /// How long a harness's own error stands before whoever decides is told of it: one that
 /// the harness gets over by itself (it tries again) is over well within this.
 const ERROR_STANDS: Duration = Duration::from_secs(2);
+/// How long after a turn's end its harness's record is read for a provider's refusal: the
+/// harness writes it as the turn ends.
+const REFUSAL_LOOK: Duration = Duration::from_millis(500);
+/// How much of a record's end is read for a refusal: the last turn is there.
+const REFUSAL_MOST: u64 = 1024 * 1024;
+/// How far a harness's clock, as its record says the time, may be behind the host's.
+const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
+
+/// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
+/// resets, where its record says), and what its harness wrote of it, masked.
+struct Refused {
+    reason: String,
+    said: String,
+}
+
+impl Refused {
+    fn of(refusal: &cf_harness::record::Refusal, now_ms: u64) -> Self {
+        let reason = match refusal.refused {
+            cf_harness::record::Refused::Quota => match refusal.resets_at_ms.filter(|at| *at > now_ms) {
+                Some(at) => {
+                    let minutes = (at - now_ms).div_ceil(60_000);
+                    format!("its quota ran out, and resets in about {} h {} min", minutes / 60, minutes % 60)
+                }
+                None => "its quota ran out, and its harness gives no time it resets".to_owned(),
+            },
+            cf_harness::record::Refused::Credits => "its account is out of credit".to_owned(),
+        };
+        Self { reason, said: cf_harness::models::masked(&refusal.said) }
+    }
+
+    /// Both, on one line, for a task moved to a backup.
+    fn why(&self) -> String {
+        format!("{}: {}", self.reason, self.said)
+    }
+}
+
 /// How long a harness may wait to be signed in before its member is taken not to be able to
 /// run its task: agy asks to sign in for a moment as it starts, and gets over it by itself.
 const SIGN_IN_STANDS: Duration = Duration::from_secs(4);
@@ -2293,7 +2333,7 @@ impl BoardRuntime {
         let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
             return;
         };
-        if live.command_running {
+        if live.command_running || live.refusal_check {
             return;
         }
         let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
@@ -2686,6 +2726,7 @@ impl BoardRuntime {
                 telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.now_ms()),
                 door: spec.door,
                 command_running: false,
+                refusal_check: false,
                 briefed: spec.briefed,
                 has_read: false,
                 started_on: (member.harness.clone(), runs),
@@ -2774,6 +2815,10 @@ impl BoardRuntime {
         };
         // A reply its harness has yet to hand over, and the turn it is awaited for.
         let mut awaited = None;
+        // A worker's turn that ended in the middle of its task with nothing to say of it: its
+        // provider may have refused it (quota, credit), as its harness's record says. That is
+        // read first, outside everything held, and the board's rule waits for it.
+        let mut refusal_first = None;
         // Its harness reports an error of its own.
         let errored;
         {
@@ -2830,7 +2875,11 @@ impl BoardRuntime {
                 _ => {}
             }
             errored = state == Some(ProgramState::Error);
-            if turn_ended {
+            if turn_ended && key.task.is_some() && self.board.work_under_way(member_id, key.task).unwrap_or(false) {
+                live.read_this_turn = None;
+                live.refusal_check = true;
+                refusal_first = Some((live.last_reply.clone(), live.turn_began_ms));
+            } else if turn_ended {
                 live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
                 // rule. Done while this pane is still known to be the member's: a report that
@@ -2863,6 +2912,15 @@ impl BoardRuntime {
         if let Some((path, began)) = awaited {
             self.rt.spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
         }
+        if let Some((last_reply, began)) = refusal_first {
+            self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(
+                key,
+                pane_id.to_owned(),
+                last_reply,
+                line.clone(),
+                began,
+            ));
+        }
         // What runs under its terminal is written down at each report: its harness as it
         // is once started, and what a turn has running as it begins and ends.
         if self.identities.is_some() {
@@ -2887,29 +2945,146 @@ impl BoardRuntime {
     /// the round was told of already.
     async fn told_of_an_error_that_stands(self: Arc<Self>, key: PaneKey, pane_id: String, said: Option<String>) {
         tokio::time::sleep(ERROR_STANDS).await;
-        let stands = self
+        // When the turn the error ended began, where one did in this terminal.
+        let Some(began) = self
             .slots()
             .get(&key)
             .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error));
-        if !stands {
+            .filter(|live| live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error))
+            .map(|live| live.turn_began_ms)
+        else {
             return;
-        }
+        };
         // Its member cannot run the task: it goes to the member's backup, and whoever owns
-        // it is told of that instead.
-        let why = match said.as_deref() {
-            Some(said) => format!("its harness reported an error: {said}"),
-            None => "its harness reported an error".to_owned(),
+        // it is told of that instead. Where its provider refused it for quota or credit, as
+        // its harness's record says, that is why.
+        let me = Arc::clone(&self);
+        let refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, SystemClock.now_ms()));
+        let why = match (&refused, said.as_deref()) {
+            (Some(refused), _) => refused.why(),
+            (None, Some(said)) => format!("its harness reported an error: {said}"),
+            (None, None) => "its harness reported an error".to_owned(),
         };
         if self.moved_to_backup(key, &why) {
             return;
         }
-        let told = self.board.tell_of(key.member, key.task, &Trouble::HarnessError { said: said.as_deref() });
+        let trouble = match &refused {
+            Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
+            None => Trouble::HarnessError { said: said.as_deref() },
+        };
+        let told = self.board.tell_of(key.member, key.task, &trouble);
         if let Ok(true) = told {
             self.announce(key.member);
             // Whoever was written to is told in turn.
             self.wake.notify_one();
         }
+    }
+
+    /// The end of a worker's turn in the middle of its task, with nothing to read and nothing
+    /// said of it. Where its harness's record says its provider refused the turn for quota or
+    /// credit, the task goes to the member's backup, or, with none, whoever decides on it is
+    /// told once; the member is not reminded, as a reminder would be refused too. Otherwise the
+    /// board's rule, as at any turn's end. Not once the pane is no longer the member's, or a new
+    /// turn of it began.
+    async fn turn_ended_unless_refused(
+        self: Arc<Self>,
+        key: PaneKey,
+        pane_id: String,
+        last_reply: Option<LastReply>,
+        line: Option<String>,
+        began: Option<u64>,
+    ) {
+        // Its harness writes the refusal into its record as the turn ends.
+        tokio::time::sleep(REFUSAL_LOOK).await;
+        let me = Arc::clone(&self);
+        let refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        let awaited = self.turn_ended_as_known(key, &pane_id, refusal, last_reply, line.as_deref(), began);
+        // Known, and done: what waits for it may be typed to it again (nothing is, once its
+        // task moved).
+        if let Some(live) =
+            self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
+        {
+            live.refusal_check = false;
+        }
+        self.wake.notify_one();
+        self.announce(key.member);
+        if let Some(path) = awaited {
+            Arc::clone(&self).turn_ended_once_said(key, pane_id, path, began).await;
+        }
+    }
+
+    /// [`Board::turn_ended_unless_refused`], once the record was read: the task moved to the
+    /// backup (or whoever decides on it told) on a refusal; otherwise the board's rule for the
+    /// turn's end. The reply its harness has yet to hand over, where it is awaited.
+    fn turn_ended_as_known(
+        &self,
+        key: PaneKey,
+        pane_id: &str,
+        refusal: Option<cf_harness::record::Refusal>,
+        last_reply: Option<LastReply>,
+        line: Option<&str>,
+        began: Option<u64>,
+    ) -> Option<PathBuf> {
+        let its_turn_end = self
+            .slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
+        if !its_turn_end {
+            return None;
+        }
+        if let Some(refusal) = refusal {
+            let refused = Refused::of(&refusal, SystemClock.now_ms());
+            if !self.moved_to_backup(key, &refused.why()) {
+                let _ = self.board.tell_of(
+                    key.member,
+                    key.task,
+                    &Trouble::Refused { why: &refused.reason, said: &refused.said },
+                );
+            }
+            return None;
+        }
+        match last_reply {
+            None => {
+                let _ = self.board.turn_ended(key.member, key.task);
+                None
+            }
+            Some(LastReply::WithReport) => {
+                let _ = self.board.turn_ended_saying_its_first_line(key.member, key.task, line);
+                None
+            }
+            Some(LastReply::File(path)) => match said_since(&path, began) {
+                Some(said) => {
+                    let _ = self.board.turn_ended_saying(key.member, key.task, Some(&said));
+                    None
+                }
+                None if self.board.turn_end_counts(key.member, key.task).unwrap_or(false) => Some(path),
+                None => None,
+            },
+        }
+    }
+
+    /// The refusal its provider ended the last turn in the terminal of `key` with (quota or
+    /// credit), as its harness's record says it: one written since `since_ms`, where that is
+    /// known. None where it ended otherwise, or the record cannot be read.
+    fn refusal_of(&self, key: PaneKey, since_ms: Option<u64>) -> Option<cf_harness::record::Refusal> {
+        let ledger = self.board.ledger();
+        let member = ledger.member(key.member).ok().flatten()?;
+        let (on, name) = ledger.conversation_of(member.id, key.task).ok().flatten()?;
+        let harness = self.harnesses.get(on.as_str())?;
+        let folders = crate::history::Folders::of(&self.cfg.env)?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let (text, _) =
+            crate::history::record_text(harness.as_ref(), &folders.place(&cwd), &name, REFUSAL_MOST).ok()?;
+        let refusal = harness.record_refusal(&text)?;
+        // An earlier turn's is not this one's.
+        let this_turns = match (since_ms, refusal.at_ms) {
+            (Some(since), Some(at)) => at.saturating_add(REFUSAL_CLOCK_SLACK_MS) >= since,
+            _ => true,
+        };
+        this_turns.then_some(refusal)
     }
 
     /// The end of a turn whose reply was not there yet: looked for a little longer, outside

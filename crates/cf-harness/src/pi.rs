@@ -106,6 +106,10 @@ impl Harness for Pi {
         record::last_used(text)
     }
 
+    fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
+        record::refusal(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let extension = member.launch_dir.join("cf4-door.mjs");
         let door = member.launch_dir.join("door.txt");
