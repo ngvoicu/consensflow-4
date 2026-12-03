@@ -482,7 +482,7 @@ async fn handle_client(
                 Some(false) => None,
                 Some(true) => Some(
                     "this was asked from inside a team member's terminal with no team member's pass \
-                     (CF4_MEMBER); only the person may ask it, from outside the team's terminalss' terminals",
+                     (CF4_MEMBER); only the person may ask it, from outside the team's terminals",
                 ),
                 None => Some(
                     "the board could not tell where this was asked from, so it does not take \

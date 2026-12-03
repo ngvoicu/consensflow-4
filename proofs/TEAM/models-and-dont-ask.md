@@ -11,7 +11,7 @@ The owner: "The first milestone I want to try is choosing a discovered model and
 - A list that could not be read says why, and no older list is shown in its place.
 - Edit keeps a member's model even when it is not in the list now.
 
-**Every team member starts without asking.** Each harness's adapter trusts the project's folder for that one launch, and starts the harness in its own mode for acting without asking first, as ConsensFlow 3 does. Board approval stays your switch, off by default.
+**Every team member starts without asking.** Each harness's adapter trusts the project's folder for that one launch, and starts the harness in its own mode for acting without asking first, as ConsensFlow 3 does. There is no board approval: it was removed on 2026-12-02, at your word.
 
 **The host checks every pick** against the list it was picked from: a model the harness does not list, one it will not run, or an effort the model does not take is refused, with why.
 
