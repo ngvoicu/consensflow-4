@@ -104,7 +104,7 @@ task, asked = sys.argv[2], sys.argv[3]
 assert len(given) == 1, given
 body = given[0]
 assert f"{task} needs more work: Not draft" in body, body
-assert f"@w1 asked {asked}: " in body and "never read the answer: No capitals" in body, body
+assert f"@w1 asked {asked}: " in body and "it was answered: No capitals" in body, body
 EOF
 wait_for "$LIMIT" "$TB finished by $BACKUP" "T('$TB')['state']=='done' and T('$TB')['assignee']=='$BACKUP'"
 get_file moved.txt > "$OUT/moved.txt" 2> /dev/null || true

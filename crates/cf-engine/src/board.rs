@@ -2425,8 +2425,9 @@ impl Board {
     /// A task its member cannot run, as the host sees it (`why`: its terminal could not be
     /// started, its harness ended as it started, an error of its own stands, or a sign-in
     /// does), moved to the member's backup. It starts over there, given afresh in a terminal
-    /// of the backup's own, with each note that sent it back to the member, and told to look for
-    /// changes the member made when it had begun; and it finishes there. Whoever owns it is told, in one line. Never a task given by name,
+    /// of the backup's own, with each note that sent it back to the member, each question the
+    /// member asked of it with its answer, read or not (one that waits is answered to the backup),
+    /// and told to look for changes the member made when it had begun; and it finishes there. Whoever owns it is told, in one line. Never a task given by name,
     /// one a backup holds, or one whose member has no backup, or one the person stopped: None.
     pub fn moved_to_backup(&self, member_id: i64, task_id: i64, why: &str) -> Result<Option<Member>, BoardError> {
         self.ledger.atomic(|| {
@@ -2445,19 +2446,29 @@ impl Board {
             };
             let now = self.now();
             // Nothing of it is the member's any more: what it had not read, and its conversation.
-            // An answer it never read is the backup's, given with the task.
             let unread: Vec<Message> = self
                 .ledger
                 .unread_for_member(member.id)?
                 .into_iter()
                 .filter(|message| message.task_id == Some(task.id))
                 .collect();
-            let mut answered = Vec::new();
-            for answer in unread.iter().filter(|message| message.kind == MessageKind::Answer) {
-                if let Some(question) = answer.reply_to.map(|id| self.ledger.message(id)).transpose()?.flatten() {
-                    answered.push((question, answer.body.clone()));
-                }
-            }
+            // Each question the member asked of it, in the order asked, with its answer, read or
+            // not: a decision taken for the task is the backup's too.
+            let messages = self.ledger.messages_of(task.project_id)?;
+            let asked: Vec<(&Message, Option<&Message>)> = messages
+                .iter()
+                .filter(|message| {
+                    message.kind == MessageKind::Question
+                        && message.task_id == Some(task.id)
+                        && message.from == Party::Member(member.id)
+                })
+                .map(|question| {
+                    let answer = messages
+                        .iter()
+                        .find(|message| message.kind == MessageKind::Answer && message.reply_to == Some(question.id));
+                    (question, answer)
+                })
+                .collect();
             self.ledger.mark_read(&unread.iter().map(|message| message.id).collect::<Vec<_>>(), now)?;
             self.ledger.conversation_forget(member.id, Some(task.id))?;
             self.ledger.task_set_assignee(task.id, Some(backup.id), now)?;
@@ -2482,25 +2493,22 @@ impl Board {
                     member.name
                 ));
             }
-            for (question, answer) in &answered {
-                body.push_str(&format!(
-                    "\n\n@{} asked {}: \"{}\"; it was answered, and @{} never read the answer: {}",
-                    member.name,
-                    message_label(question.id),
-                    question.body.trim(),
-                    member.name,
-                    answer.trim()
-                ));
-            }
-            // A question the member asked of it that waits: answered, the answer comes here.
-            for asked in self.ledger.unanswered_questions_from(member.id)? {
-                if asked.task_id == Some(task.id) {
-                    body.push_str(&format!(
+            for (question, answer) in &asked {
+                match answer {
+                    Some(answer) => body.push_str(&format!(
+                        "\n\n@{} asked {}: \"{}\"; it was answered: {}",
+                        member.name,
+                        message_label(question.id),
+                        question.body.trim(),
+                        answer.body.trim()
+                    )),
+                    // Answered, the answer comes here.
+                    None => body.push_str(&format!(
                         "\n\n@{} asked {}, which waits for its answer: \"{}\". Its answer comes to you.",
                         member.name,
-                        message_label(asked.id),
-                        asked.body.trim()
-                    ));
+                        message_label(question.id),
+                        question.body.trim()
+                    )),
                 }
             }
             self.send(
@@ -4166,14 +4174,50 @@ mod tests {
         let given = board.ledger().unread_for_member(backup.id).unwrap();
         assert_eq!(given.len(), 1, "{given:?}");
         assert!(
-            given[0].body.contains(&format!(
-                "@w1 asked {}: \"Which word?\"; it was answered, and @w1 never read the answer: hi",
-                message_label(asked.id)
-            )),
+            given[0]
+                .body
+                .contains(&format!("@w1 asked {}: \"Which word?\"; it was answered: hi", message_label(asked.id))),
             "{}",
             given[0].body
         );
         assert!(!given[0].body.contains("waits for its answer"), "{}", given[0].body);
+        assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
+    }
+
+    /// The owner, 2026-12-03: "if I answer a task question and the primary reads it before
+    /// failing, the backup loses that decision. Please carry the task's questions and answers
+    /// into the handoff whether the primary read them or not." Each question of the task, in the
+    /// order asked, goes to the backup with its answer, read or not; one that waits says so.
+    #[test]
+    fn every_question_of_the_task_goes_to_the_backup_with_its_answer_read_or_not() {
+        let (board, project, lead) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+        let backup = board.member_backup(&Caller::Person, &project, "w1", None, &runs_on("codex"), "p-b1").unwrap();
+        let task = board
+            .task_new_routed(&lead, &project, "Write hello.txt", "One word.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        let w1 = board.ledger().member_by_name(project.id, "w1").unwrap().unwrap();
+        let w1_in_task = board.caller(Some(&format!("p-w1/{}", task.id))).unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        let read = board.ask(&w1_in_task, None, "Which word?").unwrap();
+        board.answer(&lead, &project, read.id, "hi").unwrap();
+        board.inbox(&w1_in_task, &project).unwrap();
+        let unread = board.ask(&w1_in_task, None, "Capitals?").unwrap();
+        board.answer(&Caller::Person, &project, unread.id, "No capitals").unwrap();
+        let waits = board.ask(&w1_in_task, None, "Which folder?").unwrap();
+        board.moved_to_backup(w1.id, task.id, "its quota ran out").unwrap().unwrap();
+        let given = board.ledger().unread_for_member(backup.id).unwrap();
+        assert_eq!(given.len(), 1, "{given:?}");
+        let body = &given[0].body;
+        let said = [
+            format!("@w1 asked {}: \"Which word?\"; it was answered: hi", message_label(read.id)),
+            format!("@w1 asked {}: \"Capitals?\"; it was answered: No capitals", message_label(unread.id)),
+            format!("@w1 asked {}, which waits for its answer: \"Which folder?\"", message_label(waits.id)),
+        ];
+        let at: Vec<usize> = said
+            .iter()
+            .map(|line| body.find(line.as_str()).unwrap_or_else(|| panic!("{line:?} not in {body}")))
+            .collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "in the order asked: {body}");
         assert!(board.ledger().unread_for_member(w1.id).unwrap().is_empty(), "nothing of it is w1's");
     }
 
