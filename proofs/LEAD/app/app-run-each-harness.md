@@ -13,6 +13,7 @@ The owner: "Yes to running Codex and Claude Code on Mac too. Use one of those ru
 | Claude Code (Haiku) | ✅ 13 of 13 at `8f05af6`, after that fix (`runs/complete-claude/`) | yes | **3, while board approvals were on**, each answered in its terminal | "You chose 'hi', and the defect sent back was that the file held 'hi!' with an exclamation mark (it also had a trailing newline)." |
 | Muse Code (its own model) | ✅ 12 of 12 at `91893db` (`runs/complete-muse/`) | yes | none: trusted for this launch (`--trust-workspace`) | "You chose 'hi'; the defect was hello.txt held 'hi!' instead of exactly 'hi'." |
 | Devin (its own model) | ◐ 11 of 12 at `91893db` (`runs/complete-devin-11-of-12/`) | yes | **17**, one for each board command (`cf4 ask`, `cf4 inbox`, `cf4 feature open` …), each answered "Allow, Once" | ✗ "the word and defect aren't present in this conversation": ConsensFlow 4 keeps no Devin conversation (`Named::NotKept`), so a Devin Lead starts afresh after a restart |
+| Devin, 2026-12-03 | ✅ 12 of 12 at `5970585` ([Devin's conversation](../../CANDIDATE/devin-conversation.md)) | yes | none: started without asking | ✓ "Word: "hi"; defect: the file contained "hi!" instead of exactly "hi".": its conversation is kept (`--export`, its wire log, `--resume`) |
 | agy | ✗ stopped at step 2 (`runs/agy-blocked/`) | | | not reached |
 
 ## The harness's own permission prompts, while board approvals were on (Claude Code)

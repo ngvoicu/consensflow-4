@@ -36,7 +36,7 @@ pub(crate) fn copy(
     now_ms: u64,
 ) -> Result<usize, LedgerError> {
     let read = match harness {
-        None => Err(format!("this host runs no harness named {}", of.harness)),
+        None => Err(crate::history::Unread::Why(format!("this host runs no harness named {}", of.harness))),
         Some(harness) => crate::history::record_text(harness, place, &of.name, COPY_MOST)
             .map(|(text, cut)| (harness.record_entries(&text), cut)),
     };
@@ -63,7 +63,11 @@ pub(crate) fn copy(
                 now_ms,
             )
         }
-        Err(why) => ledger.said_copy(&SaidCopy { missing: Some(&why), ..base }, now_ms),
+        // The one file its harness keeps, whichever conversation it is in, has moved on to
+        // another: what was copied of this one, as each of its turns ended, stands as it is, and
+        // nothing of it is said to be missing.
+        Err(crate::history::Unread::OfAnother(_)) => Ok(0),
+        Err(crate::history::Unread::Why(why)) => ledger.said_copy(&SaidCopy { missing: Some(&why), ..base }, now_ms),
     }
 }
 

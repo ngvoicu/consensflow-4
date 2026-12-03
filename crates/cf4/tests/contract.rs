@@ -8039,6 +8039,9 @@ fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_
     let (earlier, now) = history.split_once("── the Chief on scripted, now").unwrap_or_else(|| panic!("{history}"));
     assert!(earlier.contains("── the Chief on scripted, ") && earlier.contains("turn 1"), "{history}");
     assert!(earlier.contains("turn 2") && !earlier.contains("turn 3"), "{history}");
+    // Its record has moved on to the new conversation: what was copied of the one it left is all
+    // of it, and its heading says nothing is missing.
+    assert!(!earlier.contains("(when it was last copied") && !earlier.contains("another conversation"), "{history}");
     assert!(now.contains("turn 3") && !now.contains("turn 1"), "{history}");
     assert_eq!(store_of(&scene).earlier_conversations(1).unwrap().len(), 1);
 }

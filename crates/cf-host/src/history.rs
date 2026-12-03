@@ -111,6 +111,34 @@ fn read_end(path: &Path, most: u64) -> Result<(String, bool), String> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
 }
 
+/// Why a record was not read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// The one file a harness keeps, whichever conversation it is in (Devin's export), is of
+    /// another conversation now: the one asked for was left, and what was copied of it, as each
+    /// of its turns ended, is all of it.
+    OfAnother(String),
+    /// Anything else, as it is to be said.
+    Why(String),
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OfAnother(of) => {
+                write!(f, "its record there is now of another conversation ({of}): not read for this one")
+            }
+            Self::Why(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<String> for Unread {
+    fn from(why: String) -> Self {
+        Self::Why(why)
+    }
+}
+
 /// A harness's record of the conversation it calls `name`: its text (its last `most` bytes),
 /// and whether its front was left out; or why none was read.
 pub(crate) fn record_text(
@@ -118,7 +146,7 @@ pub(crate) fn record_text(
     place: &RecordPlace<'_>,
     name: &str,
     most: u64,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool), Unread> {
     // Where it was looked for, the home folder as `~`: what a history says goes to whoever reads
     // it, an agent's model too.
     let home = place.home.display().to_string();
@@ -126,20 +154,20 @@ pub(crate) fn record_text(
     let path = match harness.record_at(place, name)? {
         RecordAt::File(path) => {
             if !path.is_file() {
-                return Err(tilde(format!("its record was not found: {}", path.display())));
+                return Err(Unread::Why(tilde(format!("its record was not found: {}", path.display()))));
             }
             path
         }
-        RecordAt::Under { dir, depth, path_ends_with } => find_under(&dir, depth, &path_ends_with).map_err(tilde)?,
+        RecordAt::Under { dir, depth, path_ends_with } => {
+            find_under(&dir, depth, &path_ends_with).map_err(|why| Unread::Why(tilde(why)))?
+        }
     };
-    let (text, cut) = read_end(&path, most).map_err(tilde)?;
+    let (text, cut) = read_end(&path, most).map_err(|why| Unread::Why(tilde(why)))?;
     // A record that says which conversation it is of (one file, whichever it is: Devin's
     // export) is read for that one only, and only whole.
     match harness.record_names(&text) {
-        Err(why) => Err(why),
-        Ok(Some(of)) if of != name => {
-            Err(format!("its record there is now of another conversation ({of}): not read for this one"))
-        }
+        Err(why) => Err(Unread::Why(why)),
+        Ok(Some(of)) if of != name => Err(Unread::OfAnother(of)),
         Ok(_) => Ok((text, cut)),
     }
 }
@@ -542,7 +570,7 @@ mod tests {
             launch_dir: None,
         };
         let pi = cf_harness::all().into_iter().find(|harness| harness.id() == "pi").unwrap();
-        let why = record_text(pi.as_ref(), &place, "abc", 100).unwrap_err();
+        let why = record_text(pi.as_ref(), &place, "abc", 100).unwrap_err().to_string();
         let looked = tmp.path().join(".pi").join("agent").join("sessions").display().to_string();
         assert_eq!(
             why,
@@ -581,9 +609,13 @@ mod tests {
         assert_eq!(name_in_record(devin.as_ref(), &place).as_deref(), Some("four-fall"));
         assert_eq!(record_text(devin.as_ref(), &place, "four-fall", 1 << 20).unwrap(), (of("four-fall"), false));
         let why = record_text(devin.as_ref(), &place, "busy-crayfish", 1 << 20).unwrap_err();
-        assert_eq!(why, "its record there is now of another conversation (four-fall): not read for this one");
+        assert_eq!(why, Unread::OfAnother("four-fall".to_owned()));
+        assert_eq!(
+            why.to_string(),
+            "its record there is now of another conversation (four-fall): not read for this one"
+        );
         // Its end alone is not it.
-        let why = record_text(devin.as_ref(), &place, "four-fall", 40).unwrap_err();
+        let why = record_text(devin.as_ref(), &place, "four-fall", 40).unwrap_err().to_string();
         assert!(why.starts_with("Devin's export could not be read whole"), "{why}");
         std::fs::write(&export, &of("four-fall")[..30]).unwrap();
         assert!(record_text(devin.as_ref(), &place, "four-fall", 1 << 20).is_err());
