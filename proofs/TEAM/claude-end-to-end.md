@@ -25,4 +25,4 @@ The owner, 2026-12-02: keep the full native experience of each harness; pick one
 
 **Settings files.** Only `~/.claude.json` changed, which this Claude Code session writes too. `~/cf4-claude-check` was emptied at the end.
 
-**One thing to know.** Every Claude Code team member loads your claude.ai connectors too, Interactive Brokers among them, and acts without asking. The brief kept this one to its one tool.
+**Your connectors.** Every Claude Code team member loads your claude.ai connectors too, Interactive Brokers among them, and acts without asking. You chose to keep it so (2026-12-03). The brief kept this one to its one tool.

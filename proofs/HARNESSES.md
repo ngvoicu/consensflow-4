@@ -4,6 +4,9 @@ The owner, 2026-12-02: "Start with a per-harness checklist of what works in the 
 
 **How a team member runs.** Every team member is the harness's own program, started on your own login, in a real terminal that the window shows and that you can type into. The board adds what it needs for that one launch only (its role text, its MCP server or door, the folder's trust, the "don't ask" mode) and writes nothing into your settings. Each adapter lists what it adds and why, in `FLAGS` in its own file (`crates/cf-harness/src/<harness>.rs`).
 
+**Kept by the owner's decision:**
+- Your claude.ai connectors in every Claude Code team member, Interactive Brokers among them (2026-12-03: yes to "leave your claude.ai connectors loaded for Claude Code team members"). They load as in your own Claude Code, and a team member uses them without asking; a brief can keep it to the tools it needs.
+
 **Out by the owner's decision:**
 - Asking before acting (2026-12-02: "never ask before acting, we don't want this feature"). Every team member starts in its harness's own "don't ask" mode, in a trusted folder. A member's own argument that would make it ask is dropped before the launch, and the window no longer shows it.
 - Board approvals (removed 2026-12-02).
