@@ -491,7 +491,11 @@ impl BoardRuntime {
         };
         let ledger = self.board.ledger();
         for one in conversations {
+            // Only a Chief's or a lead's: a member that takes tasks has no history.
             let Ok(Some(member)) = ledger.member(one.member_id) else { continue };
+            if !member.role.coordinates() {
+                continue;
+            }
             let Ok(Some(project)) = ledger.project(member.project_id) else { continue };
             let cwd =
                 cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));

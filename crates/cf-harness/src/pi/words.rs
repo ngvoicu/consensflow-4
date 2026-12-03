@@ -98,9 +98,10 @@ fn ends_in_place(text: &str) -> bool {
     after_digits(text, ':').and_then(|text| after_digits(text, ':')).is_some()
 }
 
-/// A text with what looks like a credential's value masked, and nothing else changed.
+/// A text with what looks like a credential's value masked, and nothing else changed; a long
+/// name of word and number pieces is no credential here (`mask_keeping_names`).
 pub(crate) fn text_masked(text: &str) -> String {
-    mask(text).text
+    mask::mask_keeping_names(text).text
 }
 
 /// Whether a text, as a whole, may hold a credential.

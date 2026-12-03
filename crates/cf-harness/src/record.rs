@@ -352,8 +352,28 @@ mod screened {
             ("Use this: api_key = sk-live-51HfFzKQ2vX9wT8pL3mN", "Use this: api_key = [masked]"),
             ("export GITHUB_TOKEN=ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8", "export GITHUB_TOKEN=[masked]"),
             ("password: hunter2hunter2", "password: [masked]"),
+            // Named, a value of word and number pieces is a credential still.
+            ("DB_PASSWORD=hunter-2026-spring", "DB_PASSWORD=[masked]"),
+            ("token: abcd_1234_efgh_5678", "token: [masked]"),
+            // A long run that mixes letters and digits in one piece is taken for a key.
+            ("then 9fK2xQ7mZ4pL8wR3vN6tB1yH5", "then [masked]"),
         ] {
             assert_eq!(crate::models::masked(real), masked);
+        }
+    }
+
+    /// What a decision names, kept for good in the board's copy of what was said: a long run of
+    /// word and number pieces (a date, a version, a model's id, a file's or a function's name)
+    /// is no key, though the rule for screens takes it for one.
+    #[test]
+    fn a_history_keeps_long_names_of_word_and_number_pieces() {
+        for said in [
+            "The plan is in owner-2026-12-03-candidate.txt.",
+            "Use claude-sonnet-5-5-20261115-preview for the review.",
+            "Rename build_candidate_2026_12_03_package_step to package.",
+            "See proofs/TEAM/runs/whole-team-windows-2026-12-03/report.txt.",
+        ] {
+            assert_eq!(crate::models::masked(said), said);
         }
     }
 }

@@ -568,10 +568,25 @@ struct Rule {
     find: fn(&Chars<'_>) -> Vec<Hit>,
     is_secret: fn(&str) -> bool,
     yields_to_url: bool,
+    /// A long run, taken for a key by its length and its characters alone (no name, no prefix).
+    long_run: bool,
 }
 
 const fn rule(find: fn(&Chars<'_>) -> Vec<Hit>, is_secret: fn(&str) -> bool) -> Rule {
-    Rule { find, is_secret, yields_to_url: false }
+    Rule { find, is_secret, yields_to_url: false, long_run: false }
+}
+
+const fn long_run(find: fn(&Chars<'_>) -> Vec<Hit>, is_secret: fn(&str) -> bool) -> Rule {
+    Rule { find, is_secret, yields_to_url: false, long_run: true }
+}
+
+/// A run of pieces (cut at `-`, `_`, `.` and `/`) each of letters alone or digits alone: a
+/// date, a version, a model's id, a file's or a function's name. A key drawn at random mixes
+/// letters and digits in its pieces.
+fn of_word_and_number_pieces(found: &str) -> bool {
+    found
+        .split(['-', '_', '.', '/'])
+        .all(|piece| piece.chars().all(|c| c.is_ascii_alphabetic()) || piece.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The masker's rules, in ConsensFlow 3's order. Those that begin at a word's edge are tried at
@@ -586,13 +601,13 @@ const RULES: [Rule; 12] = [
     rule(|t| named_values(t, &["key", "token"], 8), a_long_or_numbered_value),
     rule(|t| t.matches(token_at), always),
     // A hex or base64url token with nothing to say what it is.
-    rule(|t| runs(t, base64url_char, 24, false), has_a_letter_and_a_digit),
+    long_run(|t| runs(t, base64url_char, 24, false), has_a_letter_and_a_digit),
     // A base64 token, whose own characters include the path's.
-    rule(|t| runs(t, base64_char, 40, false), has_a_letter_and_a_digit),
+    long_run(|t| runs(t, base64_char, 40, false), has_a_letter_and_a_digit),
     // A base64 value with no digit in it: forty letters and digits or more is no word.
-    rule(|t| runs(t, |c| c.is_ascii_alphanumeric(), 40, true), is_base64_letters),
+    long_run(|t| runs(t, |c| c.is_ascii_alphanumeric(), 40, true), is_base64_letters),
     // One with a `+`, or padded: no path and no word has them.
-    rule(|t| runs(t, base64_body_char, 39, true), is_base64_marked),
+    long_run(|t| runs(t, base64_body_char, 39, true), is_base64_marked),
 ];
 
 /// Whether a token of a kind with a known prefix begins at `s`, with a few characters of its
@@ -673,6 +688,16 @@ pub(super) struct Masked {
 /// and the spans they find are joined where they overlap or touch before any is replaced. A
 /// secret found by two rules is one.
 pub(super) fn mask(text: &str) -> Masked {
+    mask_but(text, |_| false)
+}
+
+/// [`mask`], but for a long run of word and number pieces, which is left: what a history keeps
+/// for good of what was said, where a name lost is lost.
+pub(super) fn mask_keeping_names(text: &str) -> Masked {
+    mask_but(text, of_word_and_number_pieces)
+}
+
+fn mask_but(text: &str, kept_run: fn(&str) -> bool) -> Masked {
     let t = Chars::new(text);
     let mut spans: Vec<(usize, usize)> = url_users(&t).into_iter().map(|span| t.bytes(span)).collect();
     // What an email address gives way to: the URLs' users and passwords read with the fewest
@@ -684,7 +709,8 @@ pub(super) fn mask(text: &str) -> Masked {
     for rule in &RULES {
         for hit in (rule.find)(&t) {
             let span = t.bytes(hit.secret);
-            if !(rule.is_secret)(&text[span.0..span.1]) {
+            let found = &text[span.0..span.1];
+            if !(rule.is_secret)(found) || (rule.long_run && kept_run(found)) {
                 continue;
             }
             let whole = t.bytes(hit.whole);

@@ -2328,6 +2328,56 @@ fn a_decision_typed_to_a_lead_is_told_after_a_switch_and_a_restart_with_its_reco
     assert!(decided < read.find("Agreed: quill.").unwrap(), "in the order it was said: {read}");
 }
 
+/// A turn cut off by a Switch now never ends: what was said in it is copied at the Switch.
+#[test]
+fn what_was_said_in_a_turn_a_switch_cut_off_is_kept() {
+    let scene = Scene::new(Door::TypedLine);
+    let steps = a_lead_with_steps(
+        &scene,
+        &[&format!(
+            "cf4 inbox > /dev/null && printf 'person\\t1\\tDecided: ship on Friday.\\n' >> \"$STANDIN_RECORD\" && printf 'agent\\t2\\tFriday it is.\\n' >> \"$STANDIN_RECORD\" && touch {} && sleep 60",
+            scene.o("busy")
+        )],
+    );
+    scene.cf4(&["say", "lead1", "Think about it."]);
+    wait(20, "lead1 to be in its turn", || scene.out.join("busy").exists());
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--now"]);
+    let read = |what: &str| std::fs::read_to_string(format!("{steps}.{what}")).unwrap_or_default();
+    wait(30, "the new lead to start", || read("harnesses").lines().last() == Some("other"));
+    std::fs::remove_dir_all(scene.root.join("home/records")).unwrap();
+    let history = scene.cf4(&["history", "--of", "lead1"]);
+    for words in ["The person: Decided: ship on Friday.", "lead1: Friday it is.", "its last turn was cut off"] {
+        assert!(history.contains(words), "{words:?} in {history}");
+    }
+}
+
+/// What a lead said while no host ran (its record written on with the host gone) is copied as
+/// the host opens, before anyone reads a history.
+#[test]
+fn what_was_said_while_no_host_ran_is_copied_as_the_host_opens() {
+    let mut scene = Scene::apart();
+    let steps = a_lead_with_steps(&scene, &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["say", "lead1", "Hello."]);
+    wait(20, "lead1's turn to end", || {
+        std::fs::read_to_string(format!("{steps}.turn")).is_ok_and(|turn| turn.trim() == "1")
+            && member_shown(&scene, "lead1").status.as_ref().is_some_and(|s| s.state != cf_proto::ProgramState::Working)
+    });
+    scene.host.stop();
+    let records = scene.root.join("home/records");
+    let record = std::fs::read_dir(&records).unwrap().next().unwrap().unwrap().path();
+    let mut text = std::fs::read_to_string(&record).unwrap();
+    text.push_str("person\t5\tDecided while you were away: keep the name.\nagent\t6\tKept.\n");
+    std::fs::write(&record, text).unwrap();
+    scene.open_again(&Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing });
+    // The copy as the host opens is under way at once; it is given a moment.
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::remove_dir_all(&records).unwrap();
+    let history = scene.cf4(&["history", "--of", "lead1"]);
+    for words in ["The person: Decided while you were away: keep the name.", "lead1: Kept."] {
+        assert!(history.contains(words), "{words:?} in {history}");
+    }
+}
+
 /// A lead whose step writes into its record the model the person picked in its terminal (its
 /// harness's own /model) as the turn ends; then it is stopped and started again: a reopen.
 fn a_lead_reopened_after_its_own_model(

@@ -3,9 +3,11 @@
 //! own record, kept in the store so that the next Chief or lead, and the person, read it when the
 //! record is gone. Copied at each turn's end, after a Switch, when the host starts, and before a
 //! history is told. The readers are each harness's own (`cf_harness::record`): the person's
-//! words, the agent's, and the summaries the harness wrote; no tool output, no thinking, none of
-//! the board's own lines. What looks like a credential's value is masked before it is kept, so it
-//! is never stored. Where nothing, or not all, of a record can be copied, why is kept with it.
+//! words, the agent's, and the summaries the harness wrote; they leave out tool output and
+//! thinking, and the board's pointer line is left out here. What looks like a credential's value
+//! is masked before it is kept, so it is never stored (`cf_harness::models::masked`, which keeps a
+//! long name of word and number pieces). Where nothing, or not all, of a record can be copied,
+//! why is kept with it.
 
 use cf_harness::record::{Entry, RecordPlace, Who};
 use cf_harness::Harness;
@@ -110,14 +112,34 @@ mod tests {
     /// version, a plain address on the web, a model's name.
     #[test]
     fn what_a_decision_names_is_kept_as_it_was_said() {
+        let mut changed = Vec::new();
         for said in [
             "We decided: call the package quill, and ship it in 3 parts.",
             "Revert 4cc46a0 and keep 1b1f36a; the fix is in crates/cf-host/src/board.rs:2380.",
             "Use Postgres 16.4 at https://example.org/docs, not SQLite.",
             "Run it on claude-sonnet-5-5 at high, and gpt-6.2-sol for review.",
             "The token expired; ask again tomorrow.",
+            "The plan is in owner-2026-12-03-candidate.txt.",
+            "Use claude-sonnet-5-5-20261115-preview for the review.",
+            "Rename build_candidate_2026_12_03_package_step to package.",
         ] {
-            assert_eq!(kept(said), said);
+            changed.extend((kept(said) != said).then(|| kept(said)));
+        }
+        assert!(changed.is_empty(), "{changed:#?}");
+    }
+
+    /// A full commit id and a UUID are long runs of hex, as a key drawn at random may be: they are
+    /// masked, and are not kept. (A short commit id is kept.)
+    #[test]
+    fn a_full_commit_id_and_a_uuid_are_masked_as_a_key_would_be() {
+        for (said, masked) in [
+            (
+                "Keep commit 749471d0c3d2e1f4a5b6c7d8e9f0a1b2c3d4e5f6, not 749471d.",
+                "Keep commit [masked], not 749471d.",
+            ),
+            ("Its conversation is 019a7c2e-4b1d-7f3a-9c8e-2d5f6a1b3c4e.", "Its conversation is [masked]."),
+        ] {
+            assert_eq!(kept(said), masked);
         }
     }
 
