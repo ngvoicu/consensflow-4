@@ -1,0 +1,89 @@
+{
+  "reply": "board",
+  "board": {
+    "project": {
+      "slug": "upgrade-check",
+      "name": "Upgrade check",
+      "dir": "<run>/project",
+      "description": null,
+      "paused": false
+    },
+    "members": [
+      {
+        "name": "chief",
+        "role": "chief",
+        "ownHands": false,
+        "tier": null,
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "effort": "low",
+        "modelName": "gpt-6.2-sol",
+        "args": [],
+        "paneId": "11acf002-23f8-41b7-9f91-610b62de6fd2",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "codex"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "11acf002-23f8-41b7-9f91-610b62de6fd2",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "codex"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "lead1",
+        "role": "lead",
+        "ownHands": false,
+        "tier": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": "52494cdf-9709-412e-bf89-f9c55df5839f",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "pi"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "52494cdf-9709-412e-bf89-f9c55df5839f",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "pi"
+            },
+            "held": null
+          }
+        ]
+      }
+    ],
+    "tasks": [],
+    "unreadForYou": 0,
+    "change": 22
+  }
+}

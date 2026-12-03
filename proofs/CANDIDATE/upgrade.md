@@ -24,6 +24,41 @@ All of it ran in a scratch place, and every process was started with `CONSENSFLO
 - `cf4 history --of chief`, new since `be74253`, works on the upgraded board. It shows your note to the Chief, and says nothing was said in a terminal because none was ever started.
 - No harness settings file changed time.
 
-What it did not show: the old project was paused before any terminal started, so its store held no conversation of any member's, and none was resumed after the upgrade. The upgrade with conversations in it, and a project resumed on them, is not shown here.
+What it did not show: the old project was paused before any terminal started, so its store held no conversation of any member's, and none was resumed after the upgrade. That is shown below, on the Candidate packaged for you.
 
 The window asks the host exactly what `cf4` asks, so a project that `cf4` reads whole is one the window opens. The packaged window itself was not opened here: it has no test door, and it would open on your screen.
+
+## With conversations in it (CAND-21, Mac, 2026-12-03)
+
+[scripts/live-upgrade.sh](../../scripts/live-upgrade.sh), run from a copy ([record](runs/upgrade-conversations/)). As before, everything ran on a copy of your installed app and a scratch home. Your app and your board were not touched.
+
+| Step | What happened |
+|---|---|
+| U1 | **The old Candidate** (a copy of yours, build 382, `be74253`) made "Upgrade check" in a scratch folder: a Chief on Codex (`gpt-6.2-sol` at `low`), lead1 on Pi (`openai/gpt-5.6-luna`). Resumed, each was told a word to keep through the board ("amber", "cobalt"), and each took its turn and replied KEPT |
+| U2 | Its host stopped with the team running, as the install steps say: its terminals ended with it |
+| U3 | **This Candidate** (build 475, `6ce7a39`) packaged by `scripts/package-candidate.sh` and put over the copy with `ditto`, as the install steps say. `codesign --verify --deep --strict` passed |
+| U4 | **Opened on the old board.** The store was brought from layout 28 to layout 30, with `board.sqlite3.layout-28` kept beside it. The messages and the project list were the same byte for byte. Every field the old board had kept its value, but what a running host says of its terminals (read running before, paused after). The project was paused. Each history told the turn from before the upgrade, read from the harness's own record: the old build kept no copy of what was said |
+| U5 | **Resumed.** Each was asked which word it had been given, with the word not in the question. The Chief answered AMBER and lead1 COBALT. Each history tells both turns under one heading, one conversation across the upgrade |
+
+The Chief's history after U5 (its heading's count of the two tool calls it does not tell, left out here):
+
+> ── the Chief on codex (gpt-6.2-sol · low), now, since 2026-12-03 13:20 UTC ──
+>
+> On the board, m-1 from the person: Keep this word for later: amber. …
+>
+> The Chief: KEPT
+>
+> On the board, m-3 from the person: Which word did I give you to keep earlier? …
+>
+> The Chief: AMBER
+
+lead1's tells the same, with Pi's reasoning titles between ("Confirming exact one-line reply format"), and ends "lead1: COBALT".
+
+**Settings files:** each kept its time, `~/.claude.json` too (no Claude Code ran).
+
+**The three runs before it** each stopped on the run's own script, never on the app:
+1. lead1's turn ended while the run still waited on the Chief's, and was never seen. The two are now watched at once.
+2. An apostrophe in a comment closed the shell's quotes around the board comparison. It was fixed, and the comparison was run on that run's own files before the next run.
+3. The check looked for "chief:", where the history writes "The Chief:". The Chief's KEPT was told after the upgrade.
+
+**The package for you:** `target/candidate/ConsensFlow4 Candidate.app`, build 475 from `6ce7a39`: the same commit as the build tested here. `codesign --verify` passed.

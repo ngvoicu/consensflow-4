@@ -1,0 +1,38 @@
+ New version 1.8.0 is available. Run pi update                                                                          
+ Changelog: https://pi.dev/changelog                                                                                    
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Package Updates Available                                                                                              
+ Package updates are available. Run pi update --extensions                                                              
+ Packages:                                                                                                              
+ - pi-provimux                                                                                                          
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+                                                                                                                        
+ Read your board inbox with cf4 inbox.                                                                                  
+                                                                                                                        
+
+ Planning inbox reading                                                                                                 
+
+                                                                                                                        
+ cf-board/inbox_read                                                                                                    
+                                                                                                                        
+ m-4 · note from the person                                                                                             
+ Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital 
+ letters, and nothing else.                                                                                             
+                                                                                                                        
+ The person you work for wrote this to you. Do what it asks of you now. To tell the person something, run: cf4 say you  
+ ... (1 more lines, ctrl+o to expand)                                                                                   
+                                                                                                                        
+
+ Enforcing uppercase conversion                                                                                         
+
+ COBALT                                                                                                                 
+
+ TPS 6.5 tok/s. out 57, in 1,000, cache r/w 13,440/0, total 14,497, 8.7s                                                
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[pi-provimux] providers.dev publishes no mid-conversation effort switch or no default effort for gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, claude-opus-4-5-20251101, claude-opus-4-6, claude-sonnet-4-6, claude-fable-5, claude-fable-5-1 and 8 more: Pi's own behaviour there (no switch; the effort Pi sends).
+↑7.8k ↓149 R20k CH96.7% $0.002 (sub) 0.8%/922k (auto)                                       (openai) gpt-5.6-luna • high
+cache lifetime unknown · sent default cache · sub or api, price unknown · providers.dev: no data for this model Elaps...
