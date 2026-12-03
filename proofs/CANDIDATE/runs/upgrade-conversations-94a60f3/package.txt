@@ -1,0 +1,6 @@
+Built: <run>/new/ConsensFlow4 Candidate.app
+  dev.ngvoicu.consensflow4.candidate 4.0.0-alpha.1 (484), from 94a60f38b9dca87c59a3737a06dcc0391728508d; board at ~/.consensflow4-candidate
+To install it over /Applications/ConsensFlow4 Candidate.app: quit it, then
+  "/Applications/ConsensFlow4 Candidate.app/Contents/MacOS/cf4" host stop
+  ditto "<run>/new/ConsensFlow4 Candidate.app" "/Applications/ConsensFlow4 Candidate.app"
+  open "/Applications/ConsensFlow4 Candidate.app"

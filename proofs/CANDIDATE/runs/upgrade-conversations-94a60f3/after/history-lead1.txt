@@ -1,0 +1,16 @@
+The history of lead1, page 1 of 1: the most recent.
+
+── lead1 on pi (openai/gpt-5.6-luna), now, since 2026-12-03 15:13 UTC ──
+(2 tool calls of its are not told here: cf4 history --tools tells them)
+
+On the board, m-2 from the person: Keep this word for later: cobalt. Start no task and write to no one. Reply with exactly one line: KEPT.
+
+lead1's reasoning: **Confirming single-line output format**
+
+lead1: KEPT
+
+On the board, m-4 from the person: Which word did I give you to keep earlier? Start no task and write to no one. Reply with exactly that word, in capital letters, and nothing else.
+
+lead1's reasoning: **Capitalizing answer keywords**
+
+lead1: COBALT

@@ -1,0 +1,29 @@
+{
+  "reply": "log",
+  "messages": [
+    {
+      "id": "m-1",
+      "from": "you",
+      "fromRole": null,
+      "to": "chief",
+      "taskId": null,
+      "kind": "note",
+      "body": "Keep this word for later: amber. Start no task and write to no one. Reply with exactly one line: KEPT.",
+      "replyTo": null,
+      "createdAtMs": 1796310825061,
+      "withheld": null
+    },
+    {
+      "id": "m-2",
+      "from": "you",
+      "fromRole": null,
+      "to": "lead1",
+      "taskId": null,
+      "kind": "note",
+      "body": "Keep this word for later: cobalt. Start no task and write to no one. Reply with exactly one line: KEPT.",
+      "replyTo": null,
+      "createdAtMs": 1796310825096,
+      "withheld": null
+    }
+  ]
+}

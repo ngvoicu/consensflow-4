@@ -62,3 +62,9 @@ lead1's tells the same, with Pi's reasoning titles between ("Confirming exact on
 3. The check looked for "chief:", where the history writes "The Chief:". The Chief's KEPT was told after the upgrade.
 
 **The package for you:** `target/candidate/ConsensFlow4 Candidate.app`, build 475 from `6ce7a39`: the same commit as the build tested here. `codesign --verify` passed.
+
+## Again, and installed (CAND-25, Mac, 2026-12-03)
+
+The same run on this build ([record](runs/upgrade-conversations-94a60f3/)): **passed, U1 to U5.** It used a copy of your installed Candidate (build 382, `be74253`) and a scratch home. The copy was upgraded to build 484 (`94a60f3`), which has Devin's conversation kept ([CAND-23](devin-conversation.md)). The board was brought up with `board.sqlite3.layout-28` kept beside it. The messages and the project list stayed the same byte for byte, and the project stayed paused. After resuming, the Chief answered AMBER and lead1 COBALT. Settings files: only `~/.claude.json` changed, which this Claude Code session writes too.
+
+**Installed over yours.** Your Candidate was not running: no host on your board, no terminals. Build 484 was packaged from `94a60f3` and put over `/Applications/ConsensFlow4 Candidate.app` with `ditto`, and `codesign --verify --deep` passed. Your board (`~/.consensflow4-candidate`) was not opened. The first time you open the app, its host brings the store up and keeps a copy of the old one beside it. Your projects open paused.
