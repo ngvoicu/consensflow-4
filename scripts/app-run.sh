@@ -44,6 +44,9 @@
 #                   on Codex and Pi, team members on Muse Code and Claude Code, building a small
 #                   package from one brief to the Chief, with a restart mid-work; run it with
 #                   PROJECT_DIR=~/cf4-claude-check and the harness claude
+#   SCENARIO=leads  the whole team with three leads (scripts/app-run-team.sh): lead3 with its own
+#                   hands on, two team members shared by lead1 and lead2, and the restart while
+#                   the Chief's question of the version waits for you; run it as SCENARIO=team
 #   SCENARIO=memory a Chief and a lead instead (scripts/app-run-memory.sh): a decision typed into
 #                   each one's terminal, both switched to another harness (TO=codex), a restart,
 #                   their old records moved aside (and put back); each new one finds its decision
@@ -406,8 +409,8 @@ make_project
 EFFORT=${EFFORT:-}
 ROLE=${ROLE:-worker}
 
-# The whole team instead: a scenario of its own from its own team, which ends the run.
-if [ "${SCENARIO:-}" = team ]; then
+# The whole team instead, or three leads: a scenario of its own from its own team, which ends the run.
+if [ "${SCENARIO:-}" = team ] || [ "${SCENARIO:-}" = leads ]; then
   . "$ROOT/scripts/app-run-team.sh"
 fi
 # What you said to a Chief and a lead, kept by the board: its own team too, and it ends the run.
