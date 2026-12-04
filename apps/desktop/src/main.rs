@@ -1,25 +1,40 @@
-//! The ConsensFlow 4 window's shell: one connection to the host, handed to the window's pages
-//! as they ask for it. No rule of the board's lives here: the pages ask the host, through
-//! this, exactly what `cf4` asks. The one thing of the system's it does for them is ask the
-//! person for a folder.
+//! The ConsensFlow 4 window's shell: one active host connection at a time (either the local
+//! `cf-host` or one saved remote SSH `cf-host` via a single persistent multiplexed `ssh -T`
+//! session), handed to the window's pages as they ask for it (`RM-13`). No rule of the board's
+//! lives here: the pages ask the host, through this, exactly what `cf4` asks.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cf_base::env::Env;
-use cf_host::HostClient;
+use cf_host::bootstrap::{BootstrapProgress, RemoteProbe};
+use cf_host::machines::{proxy_socket_path, MachineProfile, MachineRegistry, MachineRunMode};
+use cf_host::proxy::LocalCliProxy;
+use cf_host::session::{
+    ConnectionHealth, HelloOptions, HostSession, SessionError, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_MAX_MISSES,
+};
+use cf_host::ssh::SshConfig;
 use cf_proto::{HostEvent, HostRequest, HostResponse};
 use serde::Serialize;
 use tauri::ipc::Channel;
+use tauri::Manager as _;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
+mod machines;
 #[cfg(feature = "test-door")]
 mod test_door;
+
+use machines::{
+    change_machine_run_mode, check_local_host_status, install_and_save_machine, local_host_launch_path,
+    probe_remote_target, record_machine_seen, register_existing_machine, snapshot_machines, stop_local_host,
+    update_saved_machine, InstallMachineOutcome, LocalHostStatus, MachinesState, UpdateHostOutcome,
+};
 
 /// What the shell tells the pages without being asked.
 #[derive(Debug, Clone, Serialize)]
@@ -27,25 +42,61 @@ mod test_door;
 enum FromHost {
     /// Something the host said by itself, in the order it said it.
     Event { event: HostEvent },
-    /// Some of what the host said was missed here: whatever the pages show is asked for
-    /// again.
+    /// Some of what the host said was missed here: whatever the pages show is asked for again.
     Behind,
+    /// Active heartbeat liveness update (`connected`, `degraded`, `unreachable`, `RM-04`/`RM-13`).
+    Health {
+        status: String,
+        #[serde(rename = "missedPongs")]
+        missed_pongs: u32,
+        #[serde(rename = "lastSeenMs")]
+        last_seen_ms: i64,
+    },
     /// The host is gone. Nothing more comes until the pages ask to be connected again.
     Gone,
 }
 
-/// Where the host is, and the one connection to it.
+/// Where the host is, and the one active connection to it (local or remote SSH).
 struct Shell {
+    cf_home: Option<PathBuf>,
     socket: PathBuf,
-    /// The host's own program, to start one when none answers; `None` when not known.
+    /// The local host's program, to start one ONLY when `active_machine_id == "local"` (`RM-13`).
     host_program: Option<PathBuf>,
-    /// The window's environment, whose login shell the host is started with.
+    /// The window's environment, whose login shell the local host is started with.
     env: Env,
-    /// Serializes concurrent `host_connect` invocations so reconnects never double-spawn `cf-host` (`ARCH-28`).
+    /// Serializes concurrent `host_connect` / `machine_select` operations (`ARCH-28`, `RM-13`).
     connect_lock: Mutex<()>,
-    client: Mutex<Option<Arc<HostClient>>>,
+    /// Active target: `"local"` or a saved `MachineProfile::id` in `machines.json`.
+    active_machine_id: Mutex<String>,
+    /// Monotonically increasing generation bumped on every machine switch (`RM-13`/`RM-14`).
+    connection_gen: AtomicU64,
+    session: Mutex<Option<Arc<HostSession>>>,
     /// Active event-pump task handle; aborted before spawning a replacement pump (`ARCH-28`).
     pump: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// Local authenticated CLI proxy serving `cf4 --machine <name>` over the active SSH session (`RM-05`/`RM-13`).
+    proxy_shutdown: Mutex<Option<watch::Sender<bool>>>,
+    proxy_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+impl Shell {
+    async fn stop_proxy(&self) {
+        if let Some(tx) = self.proxy_shutdown.lock().await.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.proxy_task.lock().await.take() {
+            handle.abort();
+        }
+    }
+
+    async fn disconnect_active(&self) {
+        if let Some(previous) = self.pump.lock().await.take() {
+            previous.abort();
+        }
+        self.stop_proxy().await;
+        if let Some(old) = self.session.lock().await.take() {
+            old.close();
+        }
+    }
 }
 
 /// What the pages are told of the shell itself, for a page that says why nothing is shown.
@@ -54,11 +105,21 @@ struct Shell {
 struct ShellFacts {
     socket: String,
     can_start_host: bool,
+    active_machine_id: String,
+    connection_gen: u64,
+    app_version: String,
 }
 
 #[tauri::command]
-fn shell_facts(shell: tauri::State<'_, Shell>) -> ShellFacts {
-    ShellFacts { socket: shell.socket.to_string_lossy().into_owned(), can_start_host: shell.host_program.is_some() }
+async fn shell_facts(shell: tauri::State<'_, Shell>) -> Result<ShellFacts, String> {
+    let active_machine_id = shell.active_machine_id.lock().await.clone();
+    Ok(ShellFacts {
+        socket: shell.socket.to_string_lossy().into_owned(),
+        can_start_host: shell.host_program.is_some(),
+        active_machine_id,
+        connection_gen: shell.connection_gen.load(Ordering::Relaxed),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
 }
 
 /// The host's program in `dir`, by its name with the system's own ending for a program
@@ -81,11 +142,10 @@ fn host_stderr_stdio(env: &Env) -> std::process::Stdio {
     cf_host::log::open_private_log(&path).map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null())
 }
 
-/// Starts the host as a program of its own, which goes on when the window is closed, with the
-/// environment of the person's login shell over the window's (`cf_host::login`), as a terminal
-/// has it: the Finder gives an app the PATH `/usr/bin:/bin:/usr/sbin:/sbin` and little else.
+/// Starts the local host as a program of its own, which goes on when the window is closed, with
+/// the environment of the person's login shell over the window's (`cf_host::login`).
 #[allow(clippy::disallowed_methods, reason = "the host is started to outlive this program, not run to its end")]
-fn start_host(program: &PathBuf, socket: &PathBuf, env: &Env, login: &cf_host::login::Login) -> Result<(), String> {
+fn start_host(program: &Path, socket: &Path, env: &Env, login: &cf_host::login::Login) -> Result<(), String> {
     if let Some(said) = &login.unanswered {
         let _ = writeln!(std::io::stderr(), "consensflow4: {said}");
     }
@@ -114,23 +174,15 @@ fn start_host(program: &PathBuf, socket: &PathBuf, env: &Env, login: &cf_host::l
     command.spawn().map(|_| ()).map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
 }
 
-/// Connects to the host, starting one when none answers and this shell knows its program,
-/// and sends everything the host says from then on into `events`. Answers with the host's
-/// greeting.
-#[tauri::command]
-async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>) -> Result<HostResponse, String> {
-    let _connecting = shell.connect_lock.lock().await;
-    let connect = || HostClient::connect(&shell.socket, "the window");
-    let (client, hello) = match connect().await {
-        Ok(pair) => pair,
-        // A host of another ConsensFlow 4 holds the socket: another cannot be started beside it.
-        Err(cf_host::ClientError::Protocol(why)) => {
-            return Err(format!(
-                "the host on {} is of another ConsensFlow 4 ({why}). Stop it with: cf4 host stop; \
-                 then open this window again",
-                shell.socket.display()
-            ));
-        }
+async fn connect_local_host(shell: &Shell) -> Result<(HostSession, cf_host::session::HostHelloInfo), String> {
+    let connect = || HostSession::connect_local(&shell.socket, HelloOptions::local("the window"));
+    match connect().await {
+        Ok(pair) => Ok(pair),
+        Err(SessionError::Protocol(why)) => Err(format!(
+            "the host on {} is of another ConsensFlow 4 ({why}). Stop it with: cf4 host stop; \
+             then open this window again",
+            shell.socket.display()
+        )),
         Err(first) => {
             let Some(program) = &shell.host_program else {
                 return Err(format!(
@@ -139,18 +191,19 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
                     shell.socket.display()
                 ));
             };
+            let launch_bin = local_host_launch_path(program, shell.cf_home.as_deref());
             let env = shell.env.clone();
             let login = tokio::task::spawn_blocking(move || cf_host::login::environment(&env, cf_host::login::LIMIT))
                 .await
                 .unwrap_or_default();
-            start_host(program, &shell.socket, &shell.env, &login)?;
+            start_host(&launch_bin, &shell.socket, &shell.env, &login)?;
             let mut tries = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 match connect().await {
-                    Ok(pair) => break pair,
+                    Ok(pair) => break Ok(pair),
                     Err(why) if tries >= 50 => {
-                        return Err(format!(
+                        break Err(format!(
                             "the host was started and does not answer on {}: {why}",
                             shell.socket.display()
                         ));
@@ -159,22 +212,107 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
                 }
             }
         }
+    }
+}
+
+async fn connect_remote_host(
+    shell: &Shell,
+    machine_id: &str,
+) -> Result<(HostSession, cf_host::session::HostHelloInfo, MachineProfile), String> {
+    let Some(cf_home) = &shell.cf_home else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
     };
-    let client = Arc::new(client);
-    let mut said = client.subscribe();
-    *shell.client.lock().await = Some(Arc::clone(&client));
+    let reg = MachineRegistry::load(cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
+    let profile = reg.find(machine_id).ok_or_else(|| format!("saved machine '{machine_id}' not found"))?.clone();
+    let cfg = SshConfig::for_relay(&profile.ssh_target, profile.relay_command());
+    let (session, hello) =
+        HostSession::connect_ssh(&cfg, HelloOptions::remote_desktop("the window")).await.map_err(|e| e.to_string())?;
+    record_machine_seen(cf_home, &profile.id, &hello);
+    Ok((session, hello, profile))
+}
+
+fn health_message(health: &ConnectionHealth) -> FromHost {
+    match health {
+        ConnectionHealth::Connected { last_seen_ms } => {
+            FromHost::Health { status: "connected".to_owned(), missed_pongs: 0, last_seen_ms: *last_seen_ms }
+        }
+        ConnectionHealth::Degraded { missed_pongs, last_seen_ms } => {
+            FromHost::Health { status: "degraded".to_owned(), missed_pongs: *missed_pongs, last_seen_ms: *last_seen_ms }
+        }
+        ConnectionHealth::Unreachable { last_seen_ms } => {
+            FromHost::Health { status: "unreachable".to_owned(), missed_pongs: 3, last_seen_ms: *last_seen_ms }
+        }
+    }
+}
+
+/// Connects to the currently selected host (`local` or saved remote SSH machine), starting the
+/// local host ONLY when `"local"` is active and starting the local CLI proxy for remote machines.
+#[tauri::command]
+async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>) -> Result<HostResponse, String> {
+    let _connecting = shell.connect_lock.lock().await;
+    shell.stop_proxy().await;
+    let target = shell.active_machine_id.lock().await.clone();
+
+    let (session, hello, remote_profile) = if target == "local" {
+        let (session, hello) = connect_local_host(&shell).await?;
+        (session, hello, None)
+    } else {
+        let (session, hello, profile) = connect_remote_host(&shell, &target).await?;
+        (session, hello, Some(profile))
+    };
+
+    let session = Arc::new(session);
+    let mut said = session.subscribe();
+    let mut health_rx = remote_profile.as_ref().map(|_| {
+        session.start_heartbeat(DEFAULT_HEARTBEAT_INTERVAL, Duration::from_secs(8), DEFAULT_HEARTBEAT_MAX_MISSES)
+    });
+
+    if let (Some(profile), Some(cf_home)) = (remote_profile, &shell.cf_home) {
+        let sock = proxy_socket_path(cf_home, &profile.id);
+        let proxy = LocalCliProxy::new(sock, Arc::clone(&session));
+        let stop = proxy.shutdown_handle();
+        let task = tauri::async_runtime::spawn(async move {
+            let _ = proxy.run().await;
+        });
+        *shell.proxy_shutdown.lock().await = Some(stop);
+        *shell.proxy_task.lock().await = Some(task);
+    }
+
+    if let Some(old) = shell.session.lock().await.replace(Arc::clone(&session)) {
+        old.close();
+    }
+
     let handle = tauri::async_runtime::spawn(async move {
+        if let Some(rx) = &health_rx {
+            let initial = rx.borrow().clone();
+            if events.send(health_message(&initial)).is_err() {
+                return;
+            }
+        }
         loop {
-            let next = tokio::select! {
-                got = said.recv() => match got {
-                    Ok(event) => FromHost::Event { event },
-                    Err(RecvError::Lagged(_)) => FromHost::Behind,
-                    Err(RecvError::Closed) => FromHost::Gone,
+            let next = match &mut health_rx {
+                Some(rx) => tokio::select! {
+                    got = said.recv() => match got {
+                        Ok(event) => FromHost::Event { event },
+                        Err(RecvError::Lagged(_)) => FromHost::Behind,
+                        Err(RecvError::Closed) => FromHost::Gone,
+                    },
+                    changed = rx.changed() => match changed {
+                        Ok(()) => health_message(&rx.borrow().clone()),
+                        Err(_) => FromHost::Gone,
+                    },
+                    () = session.closed() => FromHost::Gone,
                 },
-                () = client.closed() => FromHost::Gone,
+                None => tokio::select! {
+                    got = said.recv() => match got {
+                        Ok(event) => FromHost::Event { event },
+                        Err(RecvError::Lagged(_)) => FromHost::Behind,
+                        Err(RecvError::Closed) => FromHost::Gone,
+                    },
+                    () = session.closed() => FromHost::Gone,
+                },
             };
             let gone = matches!(next, FromHost::Gone);
-            // A page that no longer listens ends this as well.
             if events.send(next).is_err() || gone {
                 break;
             }
@@ -183,22 +321,178 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
     if let Some(previous) = shell.pump.lock().await.replace(handle) {
         previous.abort();
     }
-    Ok(hello)
+    Ok(hello.to_response())
 }
 
-/// One request to the host, and its answer.
+/// One request to the active host, and its answer.
 #[tauri::command]
 async fn host_request(shell: tauri::State<'_, Shell>, request: HostRequest) -> Result<HostResponse, String> {
-    let client = shell.client.lock().await.clone();
-    let Some(client) = client else {
+    let session = shell.session.lock().await.clone();
+    let Some(session) = session else {
         return Err("this window is not connected to the host".to_owned());
     };
-    client.request(request).await.map_err(|why| why.to_string())
+    session.request(request).await.map_err(|why| why.to_string())
 }
 
-/// Asks the person for a folder with the system's own dialog, for a new project. Answers
-/// with the folder's path, or nothing when they chose none. The dialog is the system's, and
-/// this does not wait for it on the window's own thread.
+/// Lists saved machines plus active target & connection generation (`RM-13`).
+#[tauri::command]
+async fn machines_list(shell: tauri::State<'_, Shell>) -> Result<MachinesState, String> {
+    let active = shell.active_machine_id.lock().await.clone();
+    let gen = shell.connection_gen.load(Ordering::Relaxed);
+    Ok(snapshot_machines(shell.cf_home.as_deref(), &active, gen))
+}
+
+/// Switches the active machine (`"local"` or a saved remote ID), cleanly closing the previous
+/// session & local CLI proxy and incrementing `connection_gen` (`RM-13`).
+#[tauri::command]
+async fn machine_select(shell: tauri::State<'_, Shell>, machine_id: String) -> Result<MachinesState, String> {
+    let _connecting = shell.connect_lock.lock().await;
+    let target = machine_id.trim();
+    if target != "local" {
+        let Some(cf_home) = &shell.cf_home else {
+            return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+        };
+        let reg = MachineRegistry::load(cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
+        if reg.find(target).is_none() {
+            return Err(format!("unknown machine '{target}'"));
+        }
+    }
+    shell.disconnect_active().await;
+    let resolved_id = if target == "local" {
+        "local".to_owned()
+    } else {
+        shell
+            .cf_home
+            .as_deref()
+            .and_then(|home| MachineRegistry::load(home).ok())
+            .and_then(|reg| reg.find(target).map(|m| m.id.clone()))
+            .unwrap_or_else(|| target.to_owned())
+    };
+    *shell.active_machine_id.lock().await = resolved_id.clone();
+    let gen = shell.connection_gen.fetch_add(1, Ordering::Relaxed) + 1;
+    Ok(snapshot_machines(shell.cf_home.as_deref(), &resolved_id, gen))
+}
+
+/// Probes a remote SSH machine before installation (`RM-11`, `RM-13`).
+#[tauri::command]
+async fn machine_add_probe(ssh_target: String, askpass_reply: Option<String>) -> Result<RemoteProbe, String> {
+    probe_remote_target(ssh_target, askpass_reply).await
+}
+
+/// Installs ConsensFlow Host over SSH (Install A, 4-stage progress) and saves the machine (`RM-11`, `RM-13`).
+#[tauri::command]
+async fn machine_add_install(
+    shell: tauri::State<'_, Shell>,
+    label: String,
+    ssh_target: String,
+    run_mode: MachineRunMode,
+    askpass_reply: Option<String>,
+    progress: Channel<BootstrapProgress>,
+) -> Result<InstallMachineOutcome, String> {
+    let Some(cf_home) = shell.cf_home.clone() else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+    };
+    install_and_save_machine(cf_home, shell.env.clone(), label, ssh_target, run_mode, askpass_reply, |step| {
+        let _ = progress.send(step);
+    })
+    .await
+}
+
+/// Registers an already-installed remote SSH machine without re-downloading an archive (`RM-13`).
+#[tauri::command]
+async fn machine_register_existing(
+    shell: tauri::State<'_, Shell>,
+    label: String,
+    ssh_target: String,
+    run_mode: MachineRunMode,
+    remote_cf4: Option<String>,
+    probe: Option<RemoteProbe>,
+) -> Result<MachineProfile, String> {
+    let Some(cf_home) = &shell.cf_home else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+    };
+    register_existing_machine(cf_home, &label, &ssh_target, run_mode, remote_cf4, probe)
+}
+
+/// Removes a saved remote machine profile (never deleting remote project files) (`RM-13`, `RM-14`).
+#[tauri::command]
+async fn machine_remove(shell: tauri::State<'_, Shell>, machine_id: String) -> Result<MachinesState, String> {
+    let _connecting = shell.connect_lock.lock().await;
+    if machine_id == "local" {
+        return Err("the local machine cannot be removed".to_owned());
+    }
+    let Some(cf_home) = &shell.cf_home else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+    };
+    let mut reg = MachineRegistry::load(cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
+    let removed = reg.remove(&machine_id);
+    if removed {
+        reg.save(cf_home).map_err(|e| format!("could not save machines.json: {e}"))?;
+    }
+    let active = shell.active_machine_id.lock().await;
+    let gen = if *active == machine_id {
+        drop(active);
+        shell.disconnect_active().await;
+        let mut active = shell.active_machine_id.lock().await;
+        *active = "local".to_owned();
+        shell.connection_gen.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        drop(active);
+        shell.connection_gen.load(Ordering::Relaxed)
+    };
+    let now_active = shell.active_machine_id.lock().await.clone();
+    Ok(snapshot_machines(Some(cf_home), &now_active, gen))
+}
+
+/// Stages (or stages + activates) a signed host release on a remote machine (`RM-12`, `RM-13`).
+#[tauri::command]
+async fn machine_update_host(
+    shell: tauri::State<'_, Shell>,
+    machine_id: String,
+    activate_now: bool,
+    askpass_reply: Option<String>,
+) -> Result<UpdateHostOutcome, String> {
+    let Some(cf_home) = shell.cf_home.clone() else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+    };
+    let previous_boot_id = {
+        let active = shell.active_machine_id.lock().await.clone();
+        if active == machine_id {
+            shell.session.lock().await.as_ref().and_then(|s| s.hello_info().map(|h| h.boot_id.clone()))
+        } else {
+            None
+        }
+    };
+    update_saved_machine(&cf_home, &shell.env, &machine_id, activate_now, previous_boot_id, askpass_reply).await
+}
+
+/// Changes the remote host background service mode (`user` default vs `boot` opt-in, `RM-10`/`RM-14`).
+#[tauri::command]
+async fn machine_change_run_mode(
+    shell: tauri::State<'_, Shell>,
+    machine_id: String,
+    run_mode: MachineRunMode,
+    askpass_reply: Option<String>,
+) -> Result<MachineProfile, String> {
+    let Some(cf_home) = shell.cf_home.clone() else {
+        return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
+    };
+    change_machine_run_mode(&cf_home, &machine_id, run_mode, askpass_reply).await
+}
+
+/// Checks whether the local `cf-host` is running without auto-starting it (`RM-13`).
+#[tauri::command]
+async fn local_host_status(shell: tauri::State<'_, Shell>) -> Result<LocalHostStatus, String> {
+    Ok(check_local_host_status(&shell.socket).await)
+}
+
+/// Cleanly stops the local `cf-host` (`RM-13`).
+#[tauri::command]
+async fn local_host_stop(shell: tauri::State<'_, Shell>) -> Result<bool, String> {
+    stop_local_host(&shell.socket).await
+}
+
+/// Asks the person for a folder with the system's own dialog, for a local project.
 #[tauri::command]
 async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt as _;
@@ -211,27 +505,53 @@ async fn choose_folder(app: tauri::AppHandle) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
+fn attach_host_menu(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
+    let menu = Menu::default(app.handle())?;
+    let stop_item = MenuItemBuilder::with_id("stop_local_host", "Stop Local Host").build(app)?;
+    let host_submenu = SubmenuBuilder::new(app, "Host").item(&stop_item).build()?;
+    menu.append(&host_submenu)?;
+    app.set_menu(menu)?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     // The one read of the environment.
     let env = Env::from_process();
-    let Some(socket) = env.path("CF4_SOCKET").or_else(|| env.cf_home().map(|home| home.join("host.sock"))) else {
+    let cf_home = env.cf_home();
+    let Some(socket) = env.path("CF4_SOCKET").or_else(|| cf_home.as_ref().map(|home| home.join("host.sock"))) else {
         let _ = writeln!(std::io::stderr(), "consensflow4: no home folder is known (HOME or CONSENSFLOW4_HOME)");
         return ExitCode::FAILURE;
     };
-    // The host's program: named, or the one beside this program.
+    // The local host's program: named, or the one beside this program.
     let host_program = env
         .path("CF4_HOST_BIN")
         .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
     let shell = Shell {
-        socket,
+        cf_home,
+        socket: socket.clone(),
         host_program,
         env: env.clone(),
         connect_lock: Mutex::new(()),
-        client: Mutex::new(None),
+        active_machine_id: Mutex::new("local".to_owned()),
+        connection_gen: AtomicU64::new(1),
+        session: Mutex::new(None),
         pump: Mutex::new(None),
+        proxy_shutdown: Mutex::new(None),
+        proxy_task: Mutex::new(None),
     };
-    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(shell);
-    // Only in a build for tests, and only when a socket (a named pipe on Windows) is named for it.
+    let menu_socket = socket;
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(shell).on_menu_event(
+        move |_app, event| {
+            if event.id().as_ref() == "stop_local_host" {
+                let sock = menu_socket.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = stop_local_host(&sock).await;
+                });
+            }
+        },
+    );
+
     #[cfg(feature = "test-door")]
     let builder = {
         let door = std::sync::Arc::new(test_door::Door::default());
@@ -243,9 +563,20 @@ fn main() -> ExitCode {
                 host_connect,
                 host_request,
                 choose_folder,
+                machines_list,
+                machine_select,
+                machine_add_probe,
+                machine_add_install,
+                machine_register_existing,
+                machine_remove,
+                machine_update_host,
+                machine_change_run_mode,
+                local_host_status,
+                local_host_stop,
                 test_door::test_door_said
             ])
             .setup(move |app| {
+                let _ = attach_host_menu(app);
                 if let Some(at) = at {
                     test_door::open(app.handle().clone(), door, at);
                 }
@@ -253,11 +584,48 @@ fn main() -> ExitCode {
             })
     };
     #[cfg(not(feature = "test-door"))]
-    let builder =
-        builder.invoke_handler(tauri::generate_handler![shell_facts, host_connect, host_request, choose_folder]);
-    let ran = builder.run(tauri::generate_context!());
-    match ran {
-        Ok(()) => ExitCode::SUCCESS,
+    let builder = builder
+        .invoke_handler(tauri::generate_handler![
+            shell_facts,
+            host_connect,
+            host_request,
+            choose_folder,
+            machines_list,
+            machine_select,
+            machine_add_probe,
+            machine_add_install,
+            machine_register_existing,
+            machine_remove,
+            machine_update_host,
+            machine_change_run_mode,
+            local_host_status,
+            local_host_stop,
+        ])
+        .setup(|app| {
+            let _ = attach_host_menu(app);
+            Ok(())
+        });
+
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|handle, event| {
+                if let tauri::RunEvent::Exit = event {
+                    // Close local SSH process & CLI proxy cleanly; remote host & agents keep running.
+                    let shell_state = handle.state::<Shell>();
+                    if let Ok(mut guard) = shell_state.proxy_shutdown.try_lock() {
+                        if let Some(tx) = guard.take() {
+                            let _ = tx.send(true);
+                        }
+                    }
+                    if let Ok(mut guard) = shell_state.session.try_lock() {
+                        if let Some(session) = guard.take() {
+                            session.close();
+                        }
+                    };
+                }
+            });
+            ExitCode::SUCCESS
+        }
         Err(why) => {
             let _ = writeln!(std::io::stderr(), "consensflow4: {why}");
             ExitCode::FAILURE
@@ -266,6 +634,7 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

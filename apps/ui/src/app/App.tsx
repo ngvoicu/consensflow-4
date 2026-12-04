@@ -1,13 +1,17 @@
-import { type CSSProperties, type KeyboardEvent, type PointerEvent, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type KeyboardEvent, type PointerEvent, useCallback, useEffect, useRef, useState } from "react";
 import type { TaskView } from "../bindings/TaskView";
 import type { Link } from "../host/link";
+import type { MachinesApi, MachinesState } from "../host/machines";
 import { BoardPage } from "./Board";
 import { ask } from "../host/board";
 import { InboxDialog, NewTaskDialog, StackDialog } from "./Dialogs";
+import { AddMachineDialog } from "./dialogs/AddMachineDialog";
+import { MachineSettingsDialog } from "./dialogs/MachineSettingsDialog";
 import { Dock } from "./Dock";
 import { useBoard, useLinkState, useProjects } from "./hooks";
 import { waitingForYou } from "./lanes";
 import { boardWithin, type Folds, keep, keepFolds, kept, keptFolds, keptShare, type Panel, SHARE, shareFor, toggled } from "./layout";
+import { MachineSwitcher } from "./MachineSwitcher";
 import { FoldButton, Problem } from "./parts";
 import { DescribeDialog, NewProjectDialog, ProjectSettingsDialog, RenameDialog } from "./ProjectDialogs";
 import { isMenuKey, projectToShow, takesTasks } from "./projectForms";
@@ -20,12 +24,39 @@ import { TaskDrawer } from "./TaskDrawer";
  * right. Either side folds away to a rail; the divider between the board and the terminals
  * sets how they share the width.
  */
-export function App({ link, note, chooseFolder }: { link: Link; note?: string; chooseFolder?: () => Promise<string | null> }) {
+export function App({
+  link,
+  note,
+  chooseFolder,
+  machines,
+}: {
+  link: Link;
+  note?: string;
+  chooseFolder?: () => Promise<string | null>;
+  machines?: MachinesApi;
+}) {
   const state = useLinkState(link);
+  const [machinesState, setMachinesState] = useState<MachinesState>({
+    activeMachineId: "local",
+    connectionGen: 1,
+    appVersion: "",
+    minProtocol: 15,
+    maxProtocol: 15,
+    machines: [],
+  });
+  const [switchingMachine, setSwitchingMachine] = useState(false);
+  const [stagedUpdateByMachine, setStagedUpdateByMachine] = useState<Record<string, boolean>>({});
+  const connectedHost = state.kind === "connected" ? state.host : undefined;
+  const activeMachineId = machinesState.activeMachineId;
+  const activeProfile =
+    activeMachineId === "local" ? null : machinesState.machines.find((m) => m.id === activeMachineId) ?? null;
+  const isRemote = activeMachineId !== "local";
+  const activeMachineLabel = activeProfile ? activeProfile.label : "Local";
+  const sessionScope = `${activeMachineId}:${machinesState.connectionGen}:${connectedHost?.hostId ?? ""}`;
   const since = state.kind === "connected" ? state.since : null;
-  const { projects, problem: projectsProblem } = useProjects(link, since);
+  const { projects, problem: projectsProblem } = useProjects(link, since, sessionScope);
   const [project, setProject] = useState<string | null>(null);
-  const { board, problem: boardProblem, refresh } = useBoard(link, project, since);
+  const { board, problem: boardProblem, refresh } = useBoard(link, project, since, sessionScope);
   // The workers' terminals the person asked to see, for each project: a terminal shown
   // stays shown across a switch of project and back.
   const [shownIn, setShownIn] = useState<Record<string, string[]>>({});
@@ -36,6 +67,8 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
     | { kind: "new" }
     | { kind: "stack"; title: string; tasks: string[] }
     | { kind: "newProject" }
+    | { kind: "addMachine" }
+    | { kind: "machineSettings" }
     /** A project's own dialog; `fromMenu` when its menu opened it, and the keyboard goes back to the project. */
     | { kind: "rename" | "describe" | "settings"; slug: string; fromMenu: boolean }
     | null
@@ -61,6 +94,52 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
   };
   const main = useRef<HTMLElement>(null);
   const boardBox = useRef<HTMLElement>(null);
+
+  const refreshMachines = useCallback(async () => {
+    if (!machines) {
+      return;
+    }
+    try {
+      const next = await machines.list();
+      setMachinesState(next);
+    } catch {
+      // Non-fatal: switcher keeps Local until registry loads.
+    }
+  }, [machines]);
+
+  useEffect(() => {
+    void refreshMachines();
+  }, [refreshMachines]);
+
+  const resetSessionView = () => {
+    justStarted.current = null;
+    setProject(null);
+    setOpenTask(null);
+    setShownIn({});
+    setReveal(null);
+    setDialog(null);
+    setMenu(null);
+    setSaid(null);
+    inboxRead.current?.shut();
+    setInboxShown(null);
+  };
+
+  const selectMachine = async (machineId: string) => {
+    if (!machines) {
+      return;
+    }
+    setSwitchingMachine(true);
+    try {
+      const next = await machines.select(machineId);
+      resetSessionView();
+      setMachinesState(next);
+      link.retryNow?.();
+    } catch (err) {
+      setSaid(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingMachine(false);
+    }
+  };
 
   // A project just started is shown at once, before the list of projects has heard of it.
   const justStarted = useRef<string | null>(null);
@@ -222,6 +301,19 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
     <div className="shell" data-projects={folds.projects ? "hidden" : "shown"}>
       <header className="command-bar">
         <span className="brand">ConsensFlow</span>
+        {machines ? (
+          <MachineSwitcher
+            activeMachineId={activeMachineId}
+            machines={machinesState.machines}
+            linkState={state}
+            appVersion={machinesState.appVersion}
+            stagedUpdate={Boolean(stagedUpdateByMachine[activeMachineId])}
+            switching={switchingMachine}
+            onSelect={(id) => void selectMachine(id)}
+            onAddMachine={() => setDialog({ kind: "addMachine" })}
+            onOpenSettings={() => setDialog({ kind: "machineSettings" })}
+          />
+        ) : null}
         <div className="session-id">
           <h1>{current ? current.name : "No project"}</h1>
           <span className="project-directory">{current?.dir}</span>
@@ -247,11 +339,43 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
 
       {state.kind === "noHost" ? (
         <p className="host-down" role="alert">
-          <strong>The host is not running.</strong> {state.why} This window asks again by itself.
+          <strong>
+            {state.reason === "terminal"
+              ? state.terminalCode === "protocolIncompatible"
+                ? `Incompatible host on ${activeMachineLabel}.`
+                : `Connection to ${activeMachineLabel} needs attention.`
+              : "The host is not running."}
+          </strong>{" "}
+          {state.why}{" "}
+          {state.reason === "terminal" ? (
+            <>
+              {machines ? (
+                <button type="button" className="quiet-button" onClick={() => setDialog({ kind: "machineSettings" })}>
+                  Machine settings
+                </button>
+              ) : null}{" "}
+              <button type="button" className="quiet-button" onClick={() => link.retryNow?.()}>
+                Retry
+              </button>
+            </>
+          ) : (
+            "This window asks again by itself."
+          )}
         </p>
       ) : state.kind === "connecting" ? (
         <p className="host-down" role="status" data-tone="waiting">
-          <strong>Connecting to the host…</strong>
+          <strong>Connecting to {isRemote ? activeMachineLabel : "the host"}…</strong>
+        </p>
+      ) : state.health && state.health.status !== "connected" ? (
+        <p className="host-down" role="status" data-tone="waiting">
+          <strong>
+            {state.health.status === "unreachable"
+              ? `${activeMachineLabel} is unreachable.`
+              : `Connection to ${activeMachineLabel} is degraded.`}
+          </strong>{" "}
+          {state.health.status === "unreachable"
+            ? "Waiting to reconnect; remote agents continue running."
+            : `Missed ${state.health.missedPongs} heartbeat(s).`}
         </p>
       ) : null}
 
@@ -343,7 +467,21 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
           <div className="divider-grip" role="separator" aria-orientation="vertical" aria-label="Board width" tabIndex={0} {...grip} />
         </div>
         {board ? (
-          <Dock key={board.project.slug} bridge={link} board={board} since={since ?? 0} shown={shown} reveal={reveal} folded={folds.dock} onFold={() => fold("dock")} onHide={hideTerminal} onChanged={refresh} />
+          <Dock
+            key={`${sessionScope}:${board.project.slug}`}
+            bridge={link}
+            board={board}
+            since={since ?? 0}
+            hostId={connectedHost?.hostId}
+            bootId={connectedHost?.bootId}
+            isRemote={isRemote}
+            shown={shown}
+            reveal={reveal}
+            folded={folds.dock}
+            onFold={() => fold("dock")}
+            onHide={hideTerminal}
+            onChanged={refresh}
+          />
         ) : (
           <aside className="dock" aria-label="Terminal dock">
             <div className="panel-head dock-head">
@@ -368,12 +506,56 @@ export function App({ link, note, chooseFolder }: { link: Link; note?: string; c
       {dialog?.kind === "newProject" ? (
         <NewProjectDialog
           bridge={link}
-          chooseFolder={chooseFolder}
+          chooseFolder={isRemote ? undefined : chooseFolder}
+          host={connectedHost}
+          isRemote={isRemote}
+          hostLabel={activeMachineLabel}
           onStarted={(started, words) => {
             justStarted.current = started.slug;
             setProject(started.slug);
             setOpenTask(null);
             setSaid(words);
+          }}
+          onClose={closeDialog}
+        />
+      ) : null}
+      {machines && dialog?.kind === "addMachine" ? (
+        <AddMachineDialog
+          machines={machines}
+          onAdded={(profile, switchNow) => {
+            void refreshMachines().then(() => {
+              if (switchNow) {
+                void selectMachine(profile.id);
+              }
+            });
+          }}
+          onClose={closeDialog}
+        />
+      ) : null}
+      {machines && dialog?.kind === "machineSettings" ? (
+        <MachineSettingsDialog
+          bridge={link}
+          machines={machines}
+          activeMachineId={activeMachineId}
+          profile={activeProfile}
+          linkState={state}
+          appVersion={machinesState.appVersion}
+          hasActiveAgents={Boolean(board?.members.some((m) => m.running))}
+          onUpdated={(words, stagedOnly) => {
+            setSaid(words);
+            if (stagedOnly !== undefined) {
+              setStagedUpdateByMachine((prev) => ({ ...prev, [activeMachineId]: stagedOnly }));
+            }
+            void refreshMachines();
+            if (stagedOnly === false) {
+              link.retryNow?.();
+            }
+          }}
+          onRemoved={() => {
+            resetSessionView();
+            void refreshMachines().then(() => {
+              link.retryNow?.();
+            });
           }}
           onClose={closeDialog}
         />

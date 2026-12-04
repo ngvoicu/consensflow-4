@@ -57,6 +57,9 @@ export function Dock({
   bridge,
   board,
   since,
+  hostId,
+  bootId,
+  isRemote,
   shown,
   reveal,
   folded,
@@ -67,6 +70,9 @@ export function Dock({
   bridge: Bridge;
   board: BoardView;
   since: number;
+  hostId?: string | undefined;
+  bootId?: string | undefined;
+  isRemote?: boolean | undefined;
   /** The workers whose terminals are shown, in the order they were asked for. */
   shown: string[];
   /**
@@ -165,6 +171,9 @@ export function Dock({
             terminal={terminal}
             inHand={!takesTasks(member.role) || terminal !== null || holdsTask(board, member)}
             since={since}
+            hostId={hostId}
+            bootId={bootId}
+            isRemote={isRemote}
             lit={lit === key}
             onKeys={() => setLit(key)}
             onHide={() => onHide(member.name)}
@@ -188,6 +197,9 @@ export function TerminalCard({
   terminal = null,
   inHand,
   since,
+  hostId,
+  bootId,
+  isRemote,
   lit,
   onKeys,
   onHide,
@@ -201,6 +213,9 @@ export function TerminalCard({
   /** Whether it has somewhere to work: the Chief always, a worker with a task in hand. */
   inHand: boolean;
   since: number;
+  hostId?: string | undefined;
+  bootId?: string | undefined;
+  isRemote?: boolean | undefined;
   lit: boolean;
   /** The keyboard went into this card. */
   onKeys: () => void;
@@ -360,7 +375,16 @@ export function TerminalCard({
       ) : null}
       {reading ? <HistoryDialog bridge={bridge} project={project} member={member} onClose={() => setReading(false)} /> : null}
       {member.paneId ? (
-        <TerminalPane bridge={bridge} paneId={member.paneId} since={since} readOnly={!typing} onNotSent={setNotSent} />
+        <TerminalPane
+          bridge={bridge}
+          paneId={member.paneId}
+          since={since}
+          hostId={hostId}
+          bootId={bootId}
+          isRemote={isRemote}
+          readOnly={!typing}
+          onNotSent={setNotSent}
+        />
       ) : (
         <div className="terminal-off">
           <div className="terminal-off-what">{what}</div>

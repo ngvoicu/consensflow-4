@@ -21,9 +21,13 @@ export function useLinkState(link: Link): LinkState {
  * when a board is announced that is not among them (a project added while the window is
  * open).
  */
-export function useProjects(link: Link, since: number | null) {
+export function useProjects(link: Link, since: number | null, scopeKey = "local") {
   const [projects, setProjects] = useState<ProjectView[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  useEffect(() => {
+    setProjects(null);
+    setProblem(null);
+  }, [scopeKey]);
   useEffect(() => {
     if (since === null) {
       return;
@@ -38,12 +42,12 @@ export function useProjects(link: Link, since: number | null) {
     });
     watching.start();
     return () => watching.stop();
-  }, [link, since]);
+  }, [link, since, scopeKey]);
   return { projects, problem };
 }
 
 /** One project's board, kept as the host has it. */
-export function useBoard(link: Link, project: string | null, since: number | null) {
+export function useBoard(link: Link, project: string | null, since: number | null, scopeKey = "local") {
   const [board, setBoard] = useState<BoardView | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const watch = useRef<BoardWatch | null>(null);
@@ -68,7 +72,7 @@ export function useBoard(link: Link, project: string | null, since: number | nul
       watching.stop();
       watch.current = null;
     };
-  }, [link, project, since]);
+  }, [link, project, since, scopeKey]);
   return { board, problem, refresh: () => watch.current?.refresh() };
 }
 

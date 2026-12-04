@@ -19,10 +19,16 @@ export interface HostIdentityInfo {
 
 export type TerminalLinkCode = "hostKeyUnknown" | "authRequired" | "protocolIncompatible";
 
+export interface HostHealth {
+  status: "connected" | "degraded" | "unreachable";
+  missedPongs: number;
+  lastSeenMs: number;
+}
+
 export type LinkState =
   | { kind: "connecting" }
   /** `since` counts up each time everything shown is to be asked for again. */
-  | { kind: "connected"; hostVersion: string; since: number; host?: HostIdentityInfo }
+  | { kind: "connected"; hostVersion: string; since: number; host?: HostIdentityInfo; health?: HostHealth }
   /** Distinguishes clean host stop (`stopped`), retryable failure (`error`), and terminal errors (`terminal`). */
   | { kind: "noHost"; why: string; reason: "stopped" | "error" | "terminal"; terminalCode?: TerminalLinkCode };
 
@@ -34,7 +40,11 @@ export interface Link extends Bridge {
 }
 
 /** What the desktop shell hands the pages without being asked. */
-type FromHost = { kind: "event"; event: HostEvent } | { kind: "behind" } | { kind: "gone" };
+type FromHost =
+  | { kind: "event"; event: HostEvent }
+  | { kind: "behind" }
+  | { kind: "health"; status: "connected" | "degraded" | "unreachable"; missedPongs: number; lastSeenMs: number }
+  | { kind: "gone" };
 
 /** The part of the shell's interface the link uses: handed in, so a test can stand in. */
 export interface ShellCalls {
@@ -263,6 +273,14 @@ export class ShellLink implements Link {
         if (this.current.kind === "connected") {
           this.since += 1;
           this.set({ ...this.current, since: this.since });
+        }
+        return;
+      case "health":
+        if (this.current.kind === "connected") {
+          this.set({
+            ...this.current,
+            health: { status: message.status, missedPongs: message.missedPongs, lastSeenMs: message.lastSeenMs },
+          });
         }
         return;
       case "gone":

@@ -217,4 +217,21 @@ describe("the window's connection to the host", () => {
     link.dispose();
     link2.dispose();
   });
+
+  it("surfaces active heartbeat degraded and unreachable health states on connected links", async () => {
+    const fake = shell();
+    const link = new ShellLink(fake.calls, 10);
+    await settle();
+    fake.say({ kind: "health", status: "degraded", missedPongs: 1, lastSeenMs: 1_700_000_000_000 });
+    expect(link.state()).toMatchObject({
+      kind: "connected",
+      health: { status: "degraded", missedPongs: 1, lastSeenMs: 1_700_000_000_000 },
+    });
+    fake.say({ kind: "health", status: "unreachable", missedPongs: 3, lastSeenMs: 1_700_000_000_000 });
+    expect(link.state()).toMatchObject({
+      kind: "connected",
+      health: { status: "unreachable", missedPongs: 3, lastSeenMs: 1_700_000_000_000 },
+    });
+    link.dispose();
+  });
 });
