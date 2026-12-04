@@ -640,38 +640,50 @@ async fn handle_client(
                 HostResponse::Ok
             }
             HostRequest::PaneInput { pane_id, data_base64 } => match STANDARD.decode(data_base64) {
-                Ok(bytes) => match panes.get(&pane_id) {
-                    Some(pane) => match pane.write_input(&bytes) {
-                        Ok(()) => {
-                            // What the window's terminal reports by itself (focus, the
-                            // pointer) reaches the harness that asked for it, and is not
-                            // the person typing.
-                            if let Some(board) = &board {
-                                if !cf_engine::is_report(&bytes) {
-                                    board.person_typed(&pane_id, &bytes);
-                                }
-                            }
-                            HostResponse::Ok
+                Ok(bytes) => {
+                    if let Some(board) = &board {
+                        // Serialized through the per-pane input owner so PTY write + Telling/UnsentInput
+                        // accounting commit atomically with respect to automated delivery (`ARCH-04`).
+                        match board.write_person_input(&pane_id, &bytes) {
+                            Ok(()) => HostResponse::Ok,
+                            Err((code, message)) => HostResponse::Error { code: code.to_owned(), message },
                         }
-                        Err(e) => HostResponse::Error { code: "write-failed".to_owned(), message: e.to_string() },
-                    },
-                    None => HostResponse::Error {
-                        code: "pane-not-found".to_owned(),
-                        message: format!("unknown pane {pane_id}"),
-                    },
-                },
+                    } else {
+                        match panes.get(&pane_id) {
+                            Some(pane) => match pane.write_input(&bytes) {
+                                Ok(()) => HostResponse::Ok,
+                                Err(e) => {
+                                    HostResponse::Error { code: "write-failed".to_owned(), message: e.to_string() }
+                                }
+                            },
+                            None => HostResponse::Error {
+                                code: "pane-not-found".to_owned(),
+                                message: format!("unknown pane {pane_id}"),
+                            },
+                        }
+                    }
+                }
                 Err(e) => HostResponse::Error { code: "bad-base64".to_owned(), message: e.to_string() },
             },
-            HostRequest::PaneResize { pane_id, cols, rows } => match panes.get(&pane_id) {
-                Some(pane) => match pane.resize(cols, rows) {
-                    Ok(()) => HostResponse::Ok,
-                    Err(e) => HostResponse::Error { code: "resize-failed".to_owned(), message: e.to_string() },
-                },
-                None => HostResponse::Error {
-                    code: "pane-not-found".to_owned(),
-                    message: format!("unknown pane {pane_id}"),
-                },
-            },
+            HostRequest::PaneResize { pane_id, cols, rows } => {
+                if let Some(board) = &board {
+                    match board.resize_pane(&pane_id, cols, rows) {
+                        Ok(()) => HostResponse::Ok,
+                        Err((code, message)) => HostResponse::Error { code: code.to_owned(), message },
+                    }
+                } else {
+                    match panes.get(&pane_id) {
+                        Some(pane) => match pane.resize(cols, rows) {
+                            Ok(()) => HostResponse::Ok,
+                            Err(e) => HostResponse::Error { code: "resize-failed".to_owned(), message: e.to_string() },
+                        },
+                        None => HostResponse::Error {
+                            code: "pane-not-found".to_owned(),
+                            message: format!("unknown pane {pane_id}"),
+                        },
+                    }
+                }
+            }
             HostRequest::PaneKill { pane_id } => {
                 // A client that is shown the pane is still told of its end: the task that
                 // sends it the pane's output is left to say so.
@@ -708,7 +720,7 @@ async fn handle_client(
             },
             HostRequest::DesktopLeaseForceStop => HostResponse::DesktopLeaseStatus { snapshot: leases.force_stop() },
             HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: leases.snapshot() },
-            HostRequest::Board { member, project, call, session } => {
+            HostRequest::Board { member, project, call, session, op_id } => {
                 let Some(board) = board.clone() else {
                     let res = HostResponse::Error {
                         code: "no-board".to_owned(),
@@ -723,7 +735,7 @@ async fn handle_client(
                 let tx_clone = out_tx.clone();
                 tokio::spawn(async move {
                     let done = tokio::task::spawn_blocking(move || {
-                        board.handle(member.as_deref(), project.as_deref(), session.as_deref(), call)
+                        board.handle(member.as_deref(), project.as_deref(), session.as_deref(), op_id.as_deref(), call)
                     })
                     .await;
                     let res = match done {

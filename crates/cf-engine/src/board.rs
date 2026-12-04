@@ -260,6 +260,28 @@ impl Board {
             return Ok(Caller::Person);
         };
         let nobody = || BoardError::NotAllowed("no team member holds this pass".to_owned());
+        // First check opaque revocable per-run grants issued for terminal launches (ARCH-02).
+        if let Some(grant) = self.ledger.run_grant_lookup(pass)? {
+            if grant.revoked_at_ms.is_some() {
+                return Err(BoardError::NotAllowed("this terminal's pass was revoked".to_owned()));
+            }
+            let mut member = self.ledger.member(grant.member_id)?.ok_or_else(nobody)?;
+            if let Some(task_id) = grant.task_id {
+                let holds = member.role.takes_tasks()
+                    && self
+                        .ledger
+                        .task(task_id)?
+                        .is_some_and(|task| task.assignee == Some(member.id) && in_hand(task.state));
+                if !holds {
+                    return refused(format!(
+                        "this terminal's task, {}, is not this team member's open task",
+                        task_label(task_id)
+                    ));
+                }
+                member.scope = Some(task_id);
+            }
+            return Ok(Caller::Member(member));
+        }
         let (pass, task) = match pass.rsplit_once('/') {
             Some((pass, task)) => (pass, Some(task.parse::<i64>().map_err(|_| nobody())?)),
             None => (pass, None),
@@ -280,6 +302,27 @@ impl Board {
             member.scope = Some(task_id);
         }
         Ok(Caller::Member(member))
+    }
+
+    /// Resolves the effective task ID for a member mutation, enforcing strict task-terminal
+    /// scoping (`ARCH-02`): a terminal scoped to `T-1` cannot name sibling `T-2`, while an
+    /// unscoped coordinator (Lead) keeps explicit choice between current and reopened features.
+    fn resolve_scoped_task(&self, member: &Member, named_task: Option<i64>) -> Result<Option<i64>, BoardError> {
+        match member.scope {
+            Some(scoped) => {
+                if let Some(named) = named_task {
+                    if named != scoped {
+                        return refused(format!(
+                            "this terminal is scoped to {} and cannot act on {}",
+                            task_label(scoped),
+                            task_label(named)
+                        ));
+                    }
+                }
+                Ok(Some(scoped))
+            }
+            None => Ok(named_task),
+        }
     }
 
     /// The task the calling member holds: the task of the terminal its call came from
@@ -1517,6 +1560,7 @@ impl Board {
             return refused("ask is for a team member; to write to a team member, use: cf4 say <name> <text>");
         };
         let now = self.now();
+        let task_id = self.resolve_scoped_task(member, task_id)?;
         let task = match task_id {
             Some(id) => {
                 let named = self.ledger.task(id)?.filter(|task| {
@@ -2111,6 +2155,7 @@ impl Board {
         if result.trim().is_empty() {
             return refused("say what the result is, in one line");
         }
+        let task_id = self.resolve_scoped_task(member, task_id)?;
         let task = match task_id {
             Some(id) => self.ledger.task(id)?,
             None => self.the_one_meant(member, "name the one you finish", |t| {
@@ -2424,6 +2469,82 @@ impl Board {
                 Some(task) => self.tell_of_task(&member, &task, trouble),
                 None => Ok(false),
             }
+        })
+    }
+
+    /// Read-only check whether `task_id` on `member_id` is eligible to fail over to an active
+    /// backup (`ARCH-03` two-phase failover Phase A).
+    pub fn failover_candidate(&self, member_id: i64, task_id: i64) -> Result<Option<Member>, BoardError> {
+        let Some(task) = self.ledger.task(task_id)? else {
+            return Ok(None);
+        };
+        let under_way = matches!(task.state, TaskState::Queued | TaskState::Working | TaskState::Waiting);
+        if task.route.is_none() || task.assignee != Some(member_id) || !under_way {
+            return Ok(None);
+        }
+        let Some(member) = self
+            .ledger
+            .member(member_id)?
+            .filter(|member| member.backup_of.is_none() && !member.left && !member.stopped)
+        else {
+            return Ok(None);
+        };
+        Ok(self.ledger.backup_of(member.id)?.filter(|backup| !backup.stopped))
+    }
+
+    /// Durable notice when failover to a backup was held because the previous terminal's process
+    /// tree could not be confirmed stopped (`ARCH-03`), preventing concurrent writers in the
+    /// shared project folder.
+    pub fn failover_blocked_notice(
+        &self,
+        member_id: i64,
+        task_id: i64,
+        backup_name: &str,
+        why: &str,
+    ) -> Result<(), BoardError> {
+        self.ledger.atomic(|| {
+            let Some(task) = self.ledger.task(task_id)? else {
+                return Ok(());
+            };
+            let Some(member) = self.ledger.member(member_id)? else {
+                return Ok(());
+            };
+            let label = task_label(task.id);
+            let now = self.now();
+            let body = format!(
+                "{label} was NOT moved to backup @{backup_name} ({why}) because @{}'s previous terminal could not be \
+                 confirmed stopped. Stop its remaining processes before handing {label} over so two agents do not \
+                 write in the project folder at once.",
+                member.name
+            );
+            let owner = self.owner_of(&task)?;
+            self.send(
+                &NewMessage {
+                    project_id: task.project_id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id: Some(task.id),
+                    kind: MessageKind::Note,
+                    body: &body,
+                    reply_to: None,
+                },
+                now,
+            )?;
+            if owner != Party::Person {
+                self.send(
+                    &NewMessage {
+                        project_id: task.project_id,
+                        to: owner,
+                        from: Party::Board,
+                        task_id: Some(task.id),
+                        kind: MessageKind::Note,
+                        body: &body,
+                        reply_to: None,
+                    },
+                    now,
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -6483,5 +6604,38 @@ mod tests {
         let demo = demo();
         assert_eq!(demo.board.standing_task(member_of(&demo.worker), &[]).unwrap(), None);
         assert_eq!(demo.board.standing_task(member_of(&demo.chief), &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_task_scoped_terminal_cannot_finish_or_ask_about_a_sibling_task_and_revoked_grants_are_rejected() {
+        let demo = demo();
+        let t1 = demo.board.task_new_given(&demo.chief, &demo.project, "First", "One.", "w1").unwrap();
+        let t2 = demo.board.task_new_given(&demo.chief, &demo.project, "Second", "Two.", "w1").unwrap();
+        let worker_id = member_of(&demo.worker).id;
+
+        // Issue revocable per-run grants bound to T-1 and T-2.
+        demo.board.ledger().run_grant_issue("rg-t1", worker_id, Some(t1.id), 1, 100).unwrap();
+        demo.board.ledger().run_grant_issue("rg-t2", worker_id, Some(t2.id), 2, 100).unwrap();
+
+        let caller_t1 = demo.board.caller(Some("rg-t1")).unwrap();
+        let caller_t2 = demo.board.caller(Some("rg-t2")).unwrap();
+
+        // T-1's terminal naming T-2 explicitly must be refused on both task_finish and ask.
+        let err_finish = demo.board.task_finish(&caller_t1, Some(t2.id), "hijacked").unwrap_err();
+        assert!(err_finish.to_string().contains("scoped to T-1"), "{err_finish}");
+        let err_ask = demo.board.ask(&caller_t1, Some(t2.id), "stalling sibling?").unwrap_err();
+        assert!(err_ask.to_string().contains("scoped to T-1"), "{err_ask}");
+        assert_eq!(demo.board.ledger().task(t2.id).unwrap().unwrap().state, TaskState::Queued);
+
+        // T-1's terminal finishing its own task succeeds.
+        let done1 = demo.board.task_finish(&caller_t1, Some(t1.id), "finished T-1").unwrap();
+        assert_eq!(done1.state, TaskState::Done);
+
+        // Revoking T-2's grant immediately rejects delayed calls from the replaced terminal.
+        demo.board.ledger().run_grant_revoke_for(worker_id, Some(t2.id), 200).unwrap();
+        let revoked = demo.board.caller(Some("rg-t2")).unwrap_err();
+        assert!(revoked.to_string().contains("revoked"), "{revoked}");
+        let _ = caller_t2;
+        assert_eq!(demo.board.ledger().task(t2.id).unwrap().unwrap().state, TaskState::Queued);
     }
 }

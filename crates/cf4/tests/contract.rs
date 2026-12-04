@@ -1513,7 +1513,7 @@ fn asked_of(scene: &Scene, project: Option<String>, call: cf_proto::BoardCall) -
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     runtime.block_on(async {
         let (client, _) = HostClient::connect(&scene.host.socket, "the person's window").await.unwrap();
-        client.request(HostRequest::Board { member: None, project, call, session: None }).await.unwrap()
+        client.request(HostRequest::Board { member: None, project, call, session: None, op_id: None }).await.unwrap()
     })
 }
 
@@ -4626,6 +4626,7 @@ fn looking_at_the_board_changes_nothing_and_announces_nothing() {
                 project: Some(scene.project.to_string_lossy().into_owned()),
                 call,
                 session: None,
+                op_id: None,
             };
             assert!(matches!(client.request(request).await.unwrap(), HostResponse::Board { .. }));
         }
@@ -8591,7 +8592,7 @@ fn a_project_with_leads_and_no_chief_comes_back_whole_after_a_host_that_was_kill
 /// number. The same line many times: two terminals that turn at once share the steps file.
 fn steps_of_each_task(scene: &Scene, then: &str) -> Vec<String> {
     let line = format!(
-        "t=${{CF4_MEMBER##*/}}; echo \"$t $STANDIN_CONVERSATION\" >> {convs}; {then}",
+        "t=${{CF4_TASK:-${{CF4_MEMBER##*/}}}}; echo \"$t $STANDIN_CONVERSATION\" >> {convs}; {then}",
         convs = scene.o("convs")
     );
     vec![line; 8]

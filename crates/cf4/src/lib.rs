@@ -75,6 +75,7 @@ impl Line {
             project: self.project.clone(),
             call,
             session: session.or_else(|| self.session.clone()),
+            op_id: None,
         };
         match self.client.request(request).await {
             Ok(HostResponse::Board { reply }) => Ok(*reply),

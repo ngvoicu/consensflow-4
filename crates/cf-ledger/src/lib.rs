@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 30;
+const SCHEMA_VERSION: i64 = 31;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -31,6 +31,7 @@ const UPGRADES: &[&str] = &[
     include_str!("../upgrades/28.sql"),
     include_str!("../upgrades/29.sql"),
     include_str!("../upgrades/30.sql"),
+    include_str!("../upgrades/31.sql"),
 ];
 
 const SCHEMA: &str = "
@@ -106,7 +107,8 @@ CREATE TABLE tasks (
     first_given_to INTEGER NOT NULL DEFAULT 0,
     route_role    TEXT,
     route_tier    TEXT,
-    route_asked   TEXT
+    route_asked   TEXT,
+    parent_feature_id INTEGER REFERENCES tasks(id)
 );
 -- A message. To and from a member, or the person where none is named; from the board where
 -- from_board is set. read_at_ms is the receipt: the member's own read. said_unreached:
@@ -228,6 +230,50 @@ CREATE TABLE said_copies (
     missing      TEXT,
     PRIMARY KEY (member_id, harness, conversation)
 );
+CREATE INDEX tasks_of_project ON tasks (project_id, id);
+CREATE INDEX tasks_by_assignee_state ON tasks (assignee, state);
+CREATE INDEX tasks_by_given_by ON tasks (given_by);
+CREATE INDEX tasks_by_first_given_to ON tasks (first_given_to);
+CREATE INDEX messages_of_project_to ON messages (project_id, to_member, id);
+CREATE INDEX messages_from_kind ON messages (from_member, kind, id);
+CREATE INDEX messages_by_reply_to ON messages (reply_to);
+CREATE INDEX members_by_backup_of ON members (backup_of);
+CREATE INDEX earlier_conversations_of_member ON earlier_conversations (member_id, id);
+CREATE TABLE task_dependencies (
+    task_id       INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    needs_task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    PRIMARY KEY (task_id, needs_task_id)
+);
+CREATE INDEX task_dependencies_by_needs ON task_dependencies (needs_task_id);
+CREATE TABLE operation_receipts (
+    caller_scope   TEXT NOT NULL,
+    op_id          TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    reply_json     TEXT NOT NULL,
+    created_at_ms  INTEGER NOT NULL,
+    PRIMARY KEY (caller_scope, op_id)
+);
+CREATE TABLE pending_handoffs (
+    task_id       INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    from_member   INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    to_member     INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    why           TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE TABLE member_cooldowns (
+    member_id INTEGER PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+    until_ms  INTEGER NOT NULL,
+    reason    TEXT NOT NULL
+);
+CREATE TABLE run_grants (
+    token         TEXT PRIMARY KEY,
+    member_id     INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    task_id       INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    run_gen       INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER
+);
+CREATE INDEX run_grants_by_member_task ON run_grants (member_id, task_id);
 ";
 
 /// One process of a member's terminal, as it was seen: see `member_processes` in the layout.
@@ -288,6 +334,8 @@ const THE_PERSON: i64 = 0;
 pub enum LedgerError {
     #[error("the board's store failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("the board's store file operation failed: {0}")]
+    Io(#[from] std::io::Error),
     #[error("the board's store holds a value this ConsensFlow does not know: {0}")]
     Unknown(String),
     #[error("the board's store was left locked by a writer that failed")]
@@ -428,6 +476,47 @@ pub struct Task {
     pub first_given_to: Option<i64>,
     /// The role and tier it was given by, when the board picked its member.
     pub route: Option<Route>,
+    /// The lead's feature that spawned this subtask, when given by a lead holding a feature.
+    pub parent_feature_id: Option<i64>,
+}
+
+/// An opaque, revocable board pass issued for one terminal launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunGrant {
+    pub token: String,
+    pub member_id: i64,
+    pub task_id: Option<i64>,
+    pub run_gen: i64,
+    pub created_at_ms: u64,
+    pub revoked_at_ms: Option<u64>,
+}
+
+/// A caller-scoped idempotency record for durable board mutations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationReceipt {
+    pub caller_scope: String,
+    pub op_id: String,
+    pub request_digest: String,
+    pub reply_json: String,
+    pub created_at_ms: u64,
+}
+
+/// Two-phase failover record persisted before terminating the outgoing terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHandoff {
+    pub task_id: i64,
+    pub from_member: i64,
+    pub to_member: i64,
+    pub why: String,
+    pub created_at_ms: u64,
+}
+
+/// Quota/credit cooldown holding a slot primary out of routing until reset time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberCooldown {
+    pub member_id: i64,
+    pub until_ms: u64,
+    pub reason: String,
 }
 
 /// The role and tier a task was given by: the tier it went to, and the one asked when that
@@ -603,8 +692,9 @@ pub struct Ledger {
 
 struct Held {
     conn: Connection,
-    /// Whether the holding thread is inside [`Ledger::atomic`].
-    in_change: Cell<bool>,
+    /// Nesting depth of [`Ledger::atomic`]: 0 = outside transaction, 1 = root transaction,
+    /// >=2 = SQLite SAVEPOINT.
+    tx_depth: Cell<u32>,
 }
 
 /// The connection, for as long as this is kept.
@@ -618,18 +708,24 @@ impl std::ops::Deref for Conn<'_> {
     }
 }
 
-/// A change that has begun. Undone when it is dropped without having been kept: by an error,
-/// or by a panic on the way.
+/// A change that has begun (root transaction at depth 0, or `SAVEPOINT` at depth >= 1).
+/// Undone when dropped without having been committed/released.
 struct Begun<'a> {
     held: &'a Held,
+    depth: u32,
     kept: bool,
 }
 
 impl Drop for Begun<'_> {
     fn drop(&mut self) {
-        self.held.in_change.set(false);
+        self.held.tx_depth.set(self.depth);
         if !self.kept {
-            let _ = self.held.conn.execute_batch("ROLLBACK");
+            if self.depth == 0 {
+                let _ = self.held.conn.execute_batch("ROLLBACK");
+            } else {
+                let sp = format!("cf_sp_{}", self.depth);
+                let _ = self.held.conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"));
+            }
         }
     }
 }
@@ -786,7 +882,7 @@ const MEMBER_COLS: &str = "id, project_id, name, role, harness, model, args, pas
                            model_name, roles, backup_of, left_at_ms";
 const TASK_COLS: &str =
     "id, project_id, title, brief, state, assignee, result, nudged, told, said, given_by, updated_at_ms, \
-     checked, checked_by, first_given_to, route_role, route_tier, route_asked";
+     checked, checked_by, first_given_to, route_role, route_tier, route_asked, parent_feature_id";
 const MESSAGE_COLS: &str = "id, project_id, to_member, from_member, from_board, task_id, kind, body, \
                             reply_to, created_at_ms, read_at_ms, said_unreached, withheld";
 
@@ -846,6 +942,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let first_given_to: i64 = row.get(14)?;
     let (route_role, route_tier, route_asked): (Option<String>, Option<String>, Option<String>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
+    let parent_feature_id: Option<i64> = row.get(18)?;
     let route = (|| -> Result<Option<Route>, LedgerError> {
         let (Some(role), Some(tier)) = (route_role, tier_from(route_tier)?) else {
             return Ok(None);
@@ -875,6 +972,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         }),
         first_given_to: (first_given_to != 0).then_some(first_given_to),
         route,
+        parent_feature_id,
     }))
 }
 
@@ -955,16 +1053,26 @@ impl Ledger {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // A store of a kept layout is copied aside, as it is, before it is brought up: kept
-        // beside it as `<file>.layout-<n>`, and never written over.
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // A store of a kept layout is copied aside, as it is, before it is brought up: staged
+        // via a temporary file and atomically renamed to `<file>.layout-<n>` so an interrupted
+        // backup never leaves a corrupt partial snapshot.
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if (KEPT_FROM..SCHEMA_VERSION).contains(&found) {
             let mut kept = path.as_os_str().to_owned();
             kept.push(format!(".layout-{found}"));
             let kept = std::path::PathBuf::from(kept);
             if !kept.exists() {
-                conn.execute("VACUUM INTO ?1", [kept.to_string_lossy()])?;
+                let mut tmp = kept.as_os_str().to_owned();
+                tmp.push(".tmp");
+                let tmp = std::path::PathBuf::from(tmp);
+                if tmp.exists() {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+                std::fs::rename(&tmp, &kept)?;
             }
         }
         Self::prepared(conn)
@@ -976,6 +1084,7 @@ impl Ledger {
     }
 
     fn prepared(conn: Connection) -> Result<Self, LedgerError> {
+        conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match found {
@@ -997,7 +1106,7 @@ impl Ledger {
             newer if newer > SCHEMA_VERSION => return Err(LedgerError::Newer { found: newer, known: SCHEMA_VERSION }),
             older => return Err(LedgerError::Older { found: older, known: SCHEMA_VERSION }),
         }
-        Ok(Self { held: ReentrantMutex::new(Held { conn, in_change: Cell::new(false) }) })
+        Ok(Self { held: ReentrantMutex::new(Held { conn, tx_depth: Cell::new(0) }) })
     }
 
     fn conn(&self) -> Result<Conn<'_>, LedgerError> {
@@ -1006,18 +1115,27 @@ impl Ledger {
 
     /// Makes one change of several writes: all of what `change` writes is kept, or, when it
     /// ends in an error, none of it. Nobody else reads or writes the store until it is over.
-    /// A change begun inside another is part of it.
+    /// Nested calls use SQLite `SAVEPOINT`s so an inner error rolls back its own partial writes
+    /// cleanly even if the outer caller handles the error and commits.
     pub fn atomic<T, E: From<LedgerError>>(&self, change: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let held = self.held.lock();
-        if held.in_change.get() {
-            return change();
+        let depth = held.tx_depth.get();
+        if depth == 0 {
+            held.conn.execute_batch("BEGIN IMMEDIATE").map_err(LedgerError::from)?;
+        } else {
+            let sp = format!("cf_sp_{depth}");
+            held.conn.execute_batch(&format!("SAVEPOINT {sp}")).map_err(LedgerError::from)?;
         }
-        held.conn.execute_batch("BEGIN IMMEDIATE").map_err(LedgerError::from)?;
-        held.in_change.set(true);
-        let mut begun = Begun { held: &held, kept: false };
+        held.tx_depth.set(depth + 1);
+        let mut begun = Begun { held: &held, depth, kept: false };
         let done = change();
         if done.is_ok() {
-            held.conn.execute_batch("COMMIT").map_err(LedgerError::from)?;
+            if depth == 0 {
+                held.conn.execute_batch("COMMIT").map_err(LedgerError::from)?;
+            } else {
+                let sp = format!("cf_sp_{depth}");
+                held.conn.execute_batch(&format!("RELEASE SAVEPOINT {sp}")).map_err(LedgerError::from)?;
+            }
             begun.kept = true;
         }
         done
@@ -1295,6 +1413,7 @@ impl Ledger {
             check: None,
             first_given_to: None,
             route: None,
+            parent_feature_id: None,
         })
     }
 
@@ -1551,17 +1670,17 @@ impl Ledger {
     /// Forgets these of a member's rows, each by its unique id and version: they name
     /// nothing that runs any more.
     pub fn member_processes_drop(&self, member_id: i64, boot: &str, gone: &[(u64, u32)]) -> Result<(), LedgerError> {
-        let conn = self.conn()?;
-        let all = conn.unchecked_transaction()?;
-        for (unique, version) in gone {
-            all.execute(
-                "DELETE FROM member_processes
-                 WHERE member_id = ?1 AND boot = ?2 AND unique_id = ?3 AND version = ?4",
-                params![member_id, boot, unique.cast_signed(), i64::from(*version)],
-            )?;
-        }
-        all.commit()?;
-        Ok(())
+        self.atomic(|| {
+            let conn = self.conn()?;
+            for (unique, version) in gone {
+                conn.execute(
+                    "DELETE FROM member_processes
+                     WHERE member_id = ?1 AND boot = ?2 AND unique_id = ?3 AND version = ?4",
+                    params![member_id, boot, unique.cast_signed(), i64::from(*version)],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// Forgets what was written down in any run of the machine but `boot`: the system's
@@ -2118,13 +2237,238 @@ impl Ledger {
     }
 
     pub fn mark_read(&self, ids: &[i64], now_ms: u64) -> Result<(), LedgerError> {
-        let conn = self.conn()?;
-        for id in ids {
-            conn.execute(
-                "UPDATE messages SET read_at_ms = ?2 WHERE id = ?1 AND read_at_ms IS NULL",
-                params![id, ms(now_ms)],
-            )?;
+        self.atomic(|| {
+            let conn = self.conn()?;
+            for id in ids {
+                conn.execute(
+                    "UPDATE messages SET read_at_ms = ?2 WHERE id = ?1 AND read_at_ms IS NULL",
+                    params![id, ms(now_ms)],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    // ── Layout 31 additions: feature provenance, dependencies, receipts, handoffs, cooldowns, run grants ──
+
+    pub fn task_set_parent_feature(&self, task_id: i64, parent_feature_id: Option<i64>) -> Result<(), LedgerError> {
+        self.conn()?
+            .execute("UPDATE tasks SET parent_feature_id = ?2 WHERE id = ?1", params![task_id, parent_feature_id])?;
+        Ok(())
+    }
+
+    pub fn task_dependencies_add(&self, task_id: i64, needs: &[i64]) -> Result<(), LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn()?;
+            for &need in needs {
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_dependencies (task_id, needs_task_id) VALUES (?1, ?2)",
+                    params![task_id, need],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn task_dependencies_of(&self, task_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT needs_task_id FROM task_dependencies WHERE task_id = ?1 ORDER BY needs_task_id",
+            [task_id],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
+    pub fn task_dependents_of(&self, needs_task_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT task_id FROM task_dependencies WHERE needs_task_id = ?1 ORDER BY task_id",
+            [needs_task_id],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
+    pub fn task_dependencies_unfinished(&self, task_id: i64) -> Result<Vec<i64>, LedgerError> {
+        self.many(
+            "SELECT d.needs_task_id
+             FROM task_dependencies AS d
+             JOIN tasks AS t ON t.id = d.needs_task_id
+             WHERE d.task_id = ?1 AND t.state NOT IN ('finished', 'checked')
+             ORDER BY d.needs_task_id",
+            [task_id],
+            |row| row.get(0).map(Ok),
+        )
+    }
+
+    pub fn operation_receipt_get(
+        &self,
+        caller_scope: &str,
+        op_id: &str,
+    ) -> Result<Option<OperationReceipt>, LedgerError> {
+        self.one(
+            "SELECT caller_scope, op_id, request_digest, reply_json, created_at_ms
+             FROM operation_receipts WHERE caller_scope = ?1 AND op_id = ?2",
+            params![caller_scope, op_id],
+            |row| {
+                Ok(Ok(OperationReceipt {
+                    caller_scope: row.get(0)?,
+                    op_id: row.get(1)?,
+                    request_digest: row.get(2)?,
+                    reply_json: row.get(3)?,
+                    created_at_ms: from_ms(row.get(4)?),
+                }))
+            },
+        )
+    }
+
+    pub fn operation_receipt_put(
+        &self,
+        caller_scope: &str,
+        op_id: &str,
+        request_digest: &str,
+        reply_json: &str,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT OR IGNORE INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![caller_scope, op_id, request_digest, reply_json, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_handoff_set(
+        &self,
+        task_id: i64,
+        from_member: i64,
+        to_member: i64,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO pending_handoffs (task_id, from_member, to_member, why, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (task_id) DO UPDATE SET
+                 from_member = excluded.from_member,
+                 to_member = excluded.to_member,
+                 why = excluded.why,
+                 created_at_ms = excluded.created_at_ms",
+            params![task_id, from_member, to_member, why, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_handoff_get(&self, task_id: i64) -> Result<Option<PendingHandoff>, LedgerError> {
+        self.one(
+            "SELECT task_id, from_member, to_member, why, created_at_ms FROM pending_handoffs WHERE task_id = ?1",
+            [task_id],
+            |row| {
+                Ok(Ok(PendingHandoff {
+                    task_id: row.get(0)?,
+                    from_member: row.get(1)?,
+                    to_member: row.get(2)?,
+                    why: row.get(3)?,
+                    created_at_ms: from_ms(row.get(4)?),
+                }))
+            },
+        )
+    }
+
+    pub fn pending_handoff_clear(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute("DELETE FROM pending_handoffs WHERE task_id = ?1", [task_id])?;
+        Ok(())
+    }
+
+    pub fn member_cooldown_set(&self, member_id: i64, until_ms: u64, reason: &str) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO member_cooldowns (member_id, until_ms, reason) VALUES (?1, ?2, ?3)
+             ON CONFLICT (member_id) DO UPDATE SET until_ms = excluded.until_ms, reason = excluded.reason",
+            params![member_id, ms(until_ms), reason],
+        )?;
+        Ok(())
+    }
+
+    pub fn member_cooldown_active(&self, member_id: i64, now_ms: u64) -> Result<Option<MemberCooldown>, LedgerError> {
+        self.one(
+            "SELECT member_id, until_ms, reason FROM member_cooldowns WHERE member_id = ?1 AND until_ms > ?2",
+            params![member_id, ms(now_ms)],
+            |row| {
+                Ok(Ok(MemberCooldown { member_id: row.get(0)?, until_ms: from_ms(row.get(1)?), reason: row.get(2)? }))
+            },
+        )
+    }
+
+    pub fn member_cooldown_clear(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.conn()?.execute("DELETE FROM member_cooldowns WHERE member_id = ?1", [member_id])?;
+        Ok(())
+    }
+
+    pub fn run_grant_issue(
+        &self,
+        token: &str,
+        member_id: i64,
+        task_id: Option<i64>,
+        run_gen: i64,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![token, member_id, task_id, run_gen, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_grant_lookup(&self, token: &str) -> Result<Option<RunGrant>, LedgerError> {
+        self.one(
+            "SELECT token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms
+             FROM run_grants WHERE token = ?1",
+            [token],
+            |row| {
+                let revoked: Option<i64> = row.get(5)?;
+                Ok(Ok(RunGrant {
+                    token: row.get(0)?,
+                    member_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    run_gen: row.get(3)?,
+                    created_at_ms: from_ms(row.get(4)?),
+                    revoked_at_ms: revoked.map(from_ms),
+                }))
+            },
+        )
+    }
+
+    pub fn run_grant_revoke_for(&self, member_id: i64, task_id: Option<i64>, now_ms: u64) -> Result<(), LedgerError> {
+        match task_id {
+            Some(tid) => {
+                self.conn()?.execute(
+                    "UPDATE run_grants SET revoked_at_ms = ?3
+                     WHERE member_id = ?1 AND task_id = ?2 AND revoked_at_ms IS NULL",
+                    params![member_id, tid, ms(now_ms)],
+                )?;
+            }
+            None => {
+                self.conn()?.execute(
+                    "UPDATE run_grants SET revoked_at_ms = ?2
+                     WHERE member_id = ?1 AND task_id IS NULL AND revoked_at_ms IS NULL",
+                    params![member_id, ms(now_ms)],
+                )?;
+            }
         }
+        Ok(())
+    }
+
+    pub fn run_grant_revoke_token(&self, token: &str, now_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE run_grants SET revoked_at_ms = ?2 WHERE token = ?1 AND revoked_at_ms IS NULL",
+            params![token, ms(now_ms)],
+        )?;
+        Ok(())
+    }
+
+    pub fn run_grant_revoke_all_for_member(&self, member_id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE run_grants SET revoked_at_ms = ?2 WHERE member_id = ?1 AND revoked_at_ms IS NULL",
+            params![member_id, ms(now_ms)],
+        )?;
         Ok(())
     }
 }
@@ -2915,5 +3259,67 @@ mod tests {
         let lines = [said(Sayer::Person, "Decided.", Some(1))];
         assert_eq!(store.said_copy(&copy(1, Some(&lines), true, None), 2).unwrap(), 1);
         assert!(tmp.path().join("board.sqlite3.layout-29").exists(), "a copy of it as it was");
+    }
+
+    #[test]
+    fn nested_atomic_uses_savepoints_so_inner_errors_do_not_leak_writes() {
+        let store = Ledger::in_memory().unwrap();
+        let p = store.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+        store
+            .atomic(|| -> Result<(), LedgerError> {
+                store.project_rename(p.id, "Outer").unwrap();
+                let inner: Result<(), LedgerError> = store.atomic(|| {
+                    store.project_rename(p.id, "InnerShouldRollback").unwrap();
+                    Err(LedgerError::Unknown("abort inner".into()))
+                });
+                assert!(inner.is_err());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.project(p.id).unwrap().unwrap().name, "Outer");
+    }
+
+    #[test]
+    fn layout_31_tables_and_pragmas_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        a_store_of_layout(&path, 30);
+        let store = Ledger::open(&path).unwrap();
+        assert!(tmp.path().join("board.sqlite3.layout-30").exists());
+        assert!(!tmp.path().join("board.sqlite3.layout-30.tmp").exists());
+        let timeout: i64 = store.conn().unwrap().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+        assert_eq!(timeout, 5000);
+
+        // Run grants
+        store.run_grant_issue("g-1", 1, Some(1), 1, 100).unwrap();
+        let g = store.run_grant_lookup("g-1").unwrap().unwrap();
+        assert_eq!((g.member_id, g.task_id, g.run_gen, g.revoked_at_ms), (1, Some(1), 1, None));
+        store.run_grant_revoke_for(1, Some(1), 200).unwrap();
+        assert_eq!(store.run_grant_lookup("g-1").unwrap().unwrap().revoked_at_ms, Some(200));
+
+        // Operation receipts
+        store.operation_receipt_put("person", "op-1", "sha256:abc", r#"{"ok":true}"#, 100).unwrap();
+        let rec = store.operation_receipt_get("person", "op-1").unwrap().unwrap();
+        assert_eq!(rec.request_digest, "sha256:abc");
+
+        // Pending handoffs
+        store.pending_handoff_set(1, 1, 1, "quota", 100).unwrap();
+        assert_eq!(store.pending_handoff_get(1).unwrap().unwrap().why, "quota");
+        store.pending_handoff_clear(1).unwrap();
+        assert!(store.pending_handoff_get(1).unwrap().is_none());
+
+        // Cooldowns
+        store.member_cooldown_set(1, 500, "quota").unwrap();
+        assert!(store.member_cooldown_active(1, 400).unwrap().is_some());
+        assert!(store.member_cooldown_active(1, 500).unwrap().is_none());
+        store.member_cooldown_clear(1).unwrap();
+
+        // Parent feature & dependencies
+        store.task_set_parent_feature(2, Some(1)).unwrap();
+        assert_eq!(store.task(2).unwrap().unwrap().parent_feature_id, Some(1));
+        store.task_dependencies_add(3, &[1, 2]).unwrap();
+        assert_eq!(store.task_dependencies_of(3).unwrap(), [1, 2]);
+        assert_eq!(store.task_dependents_of(1).unwrap(), [3]);
+        assert_eq!(store.task_dependencies_unfinished(3).unwrap(), [1, 2]);
     }
 }

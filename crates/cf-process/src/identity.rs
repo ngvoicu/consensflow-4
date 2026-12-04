@@ -274,6 +274,44 @@ pub fn in_session_of(_leader: &Identity) -> Vec<Identity> {
     Vec::new()
 }
 
+/// Processes in the sessions led by `leaders`, computed from a single `live` process snapshot.
+/// Each matched process is re-verified in that session with its leader still alive so PID reuse
+/// between the snapshot and verification is never attributed to a leader.
+#[cfg(unix)]
+pub fn sessions_from(live: &[Identity], leaders: &[Identity]) -> std::collections::HashMap<u64, Vec<Identity>> {
+    use std::collections::HashMap;
+    let live_leaders: HashMap<u32, Identity> = leaders
+        .iter()
+        .copied()
+        .filter(|leader| of(leader.pid).is_some_and(|now| now.unique == leader.unique))
+        .map(|leader| (leader.pid, leader))
+        .collect();
+    if live_leaders.is_empty() {
+        return HashMap::new();
+    }
+    let mut out: HashMap<u64, Vec<Identity>> = HashMap::new();
+    for its in live {
+        let Some(sid) = crate::tree::session_of(its.pid) else {
+            continue;
+        };
+        let Some(leader) = live_leaders.get(&sid) else {
+            continue;
+        };
+        if of(its.pid).is_some_and(|now| now.unique == its.unique)
+            && crate::tree::session_of(its.pid) == Some(leader.pid)
+            && of(leader.pid).is_some_and(|now| now.unique == leader.unique)
+        {
+            out.entry(leader.unique).or_default().push(*its);
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+pub fn sessions_from(_live: &[Identity], _leaders: &[Identity]) -> std::collections::HashMap<u64, Vec<Identity>> {
+    std::collections::HashMap::new()
+}
+
 /// One process as it was written down while it could be seen: its unique id, and its
 /// version then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

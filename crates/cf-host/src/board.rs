@@ -26,8 +26,10 @@ use uuid::Uuid;
 use crate::registry::PaneRegistry;
 use crate::said;
 
+mod input_owner;
 mod recovery;
-use recovery::{said_line, Identities};
+use input_owner::PaneInputOwner;
+use recovery::{said_line, Identities, SeenTo};
 
 /// How long a harness's own command for handing a message in is waited for. One that hangs
 /// must not hold up the telling of anyone else.
@@ -62,6 +64,71 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::Log
             | BoardCall::History { .. }
     )
+}
+
+/// Whether a call is a pure SQLite board mutation (no pane spawn/kill I/O) so its
+/// `operation_receipts` row can commit inside the exact same SQLite transaction (`ARCH-08`).
+fn is_pure_ledger_mutation(call: &BoardCall) -> bool {
+    matches!(
+        call,
+        BoardCall::ProjectAdd { .. }
+            | BoardCall::ProjectRename { .. }
+            | BoardCall::ProjectDescribe { .. }
+            | BoardCall::MemberChange { .. }
+            | BoardCall::MemberTier { .. }
+            | BoardCall::MemberRole { .. }
+            | BoardCall::MemberBackup { .. }
+            | BoardCall::MemberAdd { .. }
+            | BoardCall::MemberHands { .. }
+            | BoardCall::Say { .. }
+            | BoardCall::TaskNew { .. }
+            | BoardCall::FeatureOpen { .. }
+            | BoardCall::TaskAssign { .. }
+            | BoardCall::TaskRework { .. }
+            | BoardCall::TaskCheck { .. }
+            | BoardCall::TaskFinish { .. }
+            | BoardCall::Inbox
+            | BoardCall::Ask { .. }
+            | BoardCall::Answer { .. }
+    )
+}
+
+/// Stable scope key for caller-scoped `op_id` receipts (`ARCH-08`).
+fn caller_scope(caller: &Caller) -> String {
+    match caller {
+        Caller::Person => "person".to_owned(),
+        Caller::Member(member) => match member.scope {
+            Some(task_id) => format!("m:{}:t:{task_id}", member.id),
+            None => format!("m:{}", member.id),
+        },
+    }
+}
+
+/// SHA-256 hex digest of `(project, call)` so reusing an `op_id` for a different request is refused.
+fn request_digest(project: Option<&str>, call: &BoardCall) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut hasher = Sha256::new();
+    if let Ok(bytes) = serde_json::to_vec(&(project, call)) {
+        hasher.update(bytes);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Outcome of a two-phase stop-confirmed backup failover attempt (`ARCH-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailoverOutcome {
+    /// Previous terminal was confirmed stopped and the task was assigned to the backup.
+    Moved,
+    /// Previous terminal could not be confirmed stopped; handoff kept pending and notice emitted.
+    Blocked,
+    /// Task/member is not eligible for backup failover (no backup, stopped, named task, etc.).
+    NotEligible,
 }
 
 /// The exit code of a host a test stopped at a step of a change (`BoardConfig::crash_at`).
@@ -109,6 +176,8 @@ struct Brought {
 
 struct LivePane {
     pane_id: String,
+    /// Opaque revocable per-run grant passed to this terminal as `CF4_MEMBER` (`ARCH-02`).
+    grant: String,
     door: DeliveryDoor,
     /// Everything that decides when and how this pane is told: `cf_engine::telling`.
     telling: Telling,
@@ -118,6 +187,9 @@ struct LivePane {
     /// a provider's refusal: nothing is typed to it until that is known, so that a message
     /// is not typed again into turns its provider refuses.
     refusal_check: bool,
+    /// Counts each refusal check / turn start on this pane so a stale check cannot overwrite a
+    /// newer turn's `refusal_check` flag (`ARCH-09`).
+    refusal_seq: u64,
     /// Its harness just reported an error, and the host is waiting to see whether it stands
     /// (`ERROR_STANDS`) and checking for a refusal or backup move: nothing is typed meanwhile.
     error_check: bool,
@@ -399,6 +471,10 @@ pub struct BoardRuntime {
     harnesses: HashMap<&'static str, Arc<dyn Harness>>,
     /// Each terminal, by whose it is.
     terminals: Mutex<HashMap<PaneKey, TerminalSlot>>,
+    /// Single per-pane ordered input gate serializing human input, resizes, and automated delivery (`ARCH-04`).
+    input_owner: PaneInputOwner,
+    /// Monotonic generation counter for per-run revocable grants (`ARCH-02`).
+    run_gen: std::sync::atomic::AtomicI64,
     programs: Mutex<MemberPrograms>,
     /// See [`Identities`]. Read once, as the host opens.
     identities: Option<Identities>,
@@ -518,6 +594,8 @@ impl BoardRuntime {
             panes,
             harnesses,
             terminals: Mutex::new(HashMap::new()),
+            input_owner: PaneInputOwner::new(),
+            run_gen: std::sync::atomic::AtomicI64::new(0),
             programs: Mutex::new(MemberPrograms::default()),
             identities,
             written_down: Mutex::new(Instant::now()),
@@ -939,6 +1017,7 @@ impl BoardRuntime {
         effort: Option<&str>,
         read: Option<&str>,
         was: Option<&Member>,
+        prefetched: Option<&cf_proto::ModelListing>,
     ) -> Result<CheckedRuns, BoardError> {
         let Some(model) = model else {
             if let Some(effort) = effort {
@@ -965,10 +1044,80 @@ impl BoardRuntime {
         }
         let listing = match read.and_then(|read| self.models.kept(harness, read)) {
             Some(listing) => listing,
-            None => self.models_of(harness, false).0,
+            None => match prefetched {
+                Some(listing) => listing.clone(),
+                None => self.models_of(harness, false).0,
+            },
         };
         let checked = crate::models::check(harness, &listing, model, effort).map_err(refused)?;
         Ok((Some(checked.launch), checked.effort, Some(checked.name)))
+    }
+
+    /// Runs any required `models_of` subprocess reads BEFORE `self.turn` is acquired (`ARCH-09`)
+    /// so slow model-list probes never stall concurrent board operations.
+    fn prefetch_models(
+        &self,
+        caller: &Caller,
+        project: Option<&str>,
+        call: &BoardCall,
+    ) -> HashMap<String, cf_proto::ModelListing> {
+        let mut needed: Vec<String> = Vec::new();
+        let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
+        let needs_read = |harness: &str, model: Option<&str>, read: Option<&str>| -> bool {
+            let Some(_) = model else { return false };
+            if read.and_then(|r| self.models.kept(harness, r)).is_some() {
+                return false;
+            }
+            self.harnesses.get(harness).is_some_and(|adapter| {
+                adapter
+                    .model_read(&cf_harness::models::ReadPlace { home: place_home, codex_home: None, refresh: false })
+                    .is_some()
+            })
+        };
+        match call {
+            BoardCall::ProjectStart { members, .. } => {
+                for m in members {
+                    if needs_read(&m.harness, m.model.as_deref(), m.read.as_deref()) {
+                        needed.push(m.harness.clone());
+                    }
+                }
+            }
+            BoardCall::MemberAdd { harness, model, read, .. }
+            | BoardCall::MemberBackup { harness, model, read, .. }
+            | BoardCall::MemberSwitch { harness, model, read, .. } => {
+                if needs_read(harness, model.as_deref(), read.as_deref()) {
+                    needed.push(harness.clone());
+                }
+            }
+            BoardCall::MemberChange { name, harness, model, effort, read, .. }
+                if needs_read(harness, model.as_deref(), read.as_deref()) =>
+            {
+                // Skip probing if the member already runs on this exact model & effort.
+                let unchanged = self
+                    .board
+                    .project_for(caller, project)
+                    .ok()
+                    .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten())
+                    .filter(|was| was.harness == *harness)
+                    .is_some_and(|was| {
+                        let runs = self.runs_on(&was);
+                        let named = runs.model_name.as_deref().or(runs.model.as_deref());
+                        named == model.as_deref() && runs.effort.as_deref() == effort.as_deref()
+                    });
+                if !unchanged {
+                    needed.push(harness.clone());
+                }
+            }
+            _ => {}
+        }
+        needed.sort();
+        needed.dedup();
+        let mut out = HashMap::new();
+        for harness in needed {
+            let (listing, _) = self.models_of(&harness, false);
+            out.insert(harness, listing);
+        }
+        out
     }
 
     /// Refuses a harness this host does not know, naming the ones it does.
@@ -1046,15 +1195,41 @@ impl BoardRuntime {
 
     // Calls
 
+    fn replay_receipt(&self, scope: &str, op_id: &str, digest: &str) -> Result<Option<BoardReply>, BoardError> {
+        let Some(receipt) = self.board.ledger().operation_receipt_get(scope, op_id)? else {
+            return Ok(None);
+        };
+        if receipt.request_digest != digest {
+            return Err(refused(format!("op_id {op_id:?} was already used for a different request")));
+        }
+        let reply: BoardReply = serde_json::from_str(&receipt.reply_json)
+            .map_err(|e| BoardError::Refused(format!("corrupt operation receipt for {op_id:?}: {e}")))?;
+        Ok(Some(reply))
+    }
+
     pub fn handle(
         self: &Arc<Self>,
         pass: Option<&str>,
         project: Option<&str>,
         session: Option<&str>,
+        op_id: Option<&str>,
         call: BoardCall,
     ) -> Result<BoardReply, BoardError> {
         let caller = self.board.caller(pass)?;
         let looks = only_looks(&call);
+        let receipt_key = (!looks)
+            .then(|| op_id.filter(|id| !id.is_empty()))
+            .flatten()
+            .map(|id| (caller_scope(&caller), id.to_owned(), request_digest(project, &call)));
+        // Fast-path replay before any pre-turn checks (e.g. a retried `TaskAccept` whose task
+        // is already finished).
+        if let Some((scope, id, digest)) = &receipt_key {
+            if let Some(reply) = self.replay_receipt(scope, id, digest)? {
+                return Ok(reply);
+            }
+        }
+        // Probe harness model lists OUTSIDE `self.turn` so slow subprocesses never stall the board.
+        let prefetched = self.prefetch_models(&caller, project, &call);
         if let BoardCall::TaskAccept { task_id, .. } = &call {
             // Whether the caller may accept this task at all comes first: one who may not is
             // told so at once. Then the member's turn is waited for, before the board's own
@@ -1066,6 +1241,12 @@ impl BoardRuntime {
         }
         // One change at a time. A call that only looks waits for nobody.
         let _turn = (!looks).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // Re-check receipt under `self.turn` in case two retries with the same `op_id` raced.
+        if let Some((scope, id, digest)) = &receipt_key {
+            if let Some(reply) = self.replay_receipt(scope, id, digest)? {
+                return Ok(reply);
+            }
+        }
         if let (Caller::Member(member), false) = (&caller, looks) {
             // A member's call that changes something comes from that member's terminal (for a
             // member that takes tasks, the terminal of the task it calls from). One that waited
@@ -1110,120 +1291,170 @@ impl BoardRuntime {
                 });
             }
         }
-        if caller == Caller::Person && !looks {
-            // The person did something: a harness that ended at start is tried again. Why
-            // the last start failed is still said until one works: a member with nothing to
-            // read is not started by this, and is still down for that reason.
-            for slot in self.slots().values_mut() {
-                slot.failed_starts = 0;
-            }
-        }
-        match call {
-            BoardCall::ProjectAdd { dir, name } => {
-                let dir = self.project_folder(&dir)?;
-                let project = self.board.project_add(&caller, &dir, name.as_deref())?;
-                self.touched_in_the_list(&project);
-                Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
-            }
-            BoardCall::ProjectStart { dir, name, members } => {
-                let dir = self.project_folder(&dir)?;
-                let mut checked = Vec::with_capacity(members.len());
-                let mut model_names = Vec::with_capacity(members.len());
-                for member in members {
-                    self.known_harness(&member.harness)?;
-                    let (model, effort, model_name) = self
-                        .checked(
-                            &member.harness,
-                            member.model.as_deref(),
-                            member.effort.as_deref(),
-                            member.read.as_deref(),
-                            None,
-                        )
-                        .map_err(|why| match why {
-                            BoardError::Refused(why) => refused(format!("{}: {why}", member.name)),
-                            other => other,
-                        })?;
-                    model_names.push(model_name);
-                    checked.push(cf_proto::board::MemberSpec { model, effort, ..member });
-                }
-                let members = checked;
-                let passes: Vec<String> = members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
-                let (project, added) =
-                    self.board.project_start_named(&caller, &dir, name.as_deref(), &members, &passes, &model_names)?;
-                self.touched_in_the_list(&project);
-                // Its Chief's and its leads' terminals are started now, for the person to
-                // brief them there: nothing has been written to them yet, and a terminal is
-                // otherwise started only for something to read.
-                let mut chief_failed = None;
-                let mut not_started = Vec::new();
-                for coordinator in added.iter().filter(|member| member.role.coordinates()) {
-                    self.start_pane(coordinator, PaneKey::own(coordinator.id));
-                    let failed =
-                        self.slots().get(&PaneKey::own(coordinator.id)).filter(|slot| slot.live.is_none()).map(
-                            |slot| {
-                                slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned())
-                            },
-                        );
-                    match (coordinator.role, failed) {
-                        (MemberRole::Chief, failed) => chief_failed = failed,
-                        (_, Some(why)) => {
-                            not_started.push(cf_proto::board::NotStarted { member: coordinator.name.clone(), why })
-                        }
-                        (_, None) => {}
-                    }
-                }
-                Ok(BoardReply::ProjectStarted {
-                    project: self.project_shown(&project, &caller),
-                    chief_failed,
-                    not_started,
-                })
-            }
-            BoardCall::ProjectList => Ok(BoardReply::Projects {
-                projects: self
-                    .board
-                    .ledger()
-                    .projects()?
-                    .iter()
-                    .map(|project| self.project_shown(project, &caller))
-                    .collect(),
-            }),
-            BoardCall::Harnesses => {
-                let mut harnesses: Vec<HarnessView> = self
-                    .harnesses
-                    .values()
-                    .map(|harness| HarnessView {
-                        id: harness.id().to_owned(),
-                        installed: find_program(&self.cfg.env, harness.program()).is_some(),
-                    })
-                    .collect();
-                harnesses.sort_by(|a, b| a.id.cmp(&b.id));
-                Ok(BoardReply::Harnesses { harnesses })
-            }
-            BoardCall::SuggestedTeam => {
-                // Checked against every harness ConsensFlow has an adapter for, as it is
-                // shipped with them; one this host does not run is the window's to skip.
-                let known: Vec<&str> = cf_harness::all().iter().map(|harness| harness.id()).collect();
-                let team = crate::suggested::suggested_team(&known).map_err(refused)?;
-                Ok(BoardReply::SuggestedTeam { team })
-            }
-            BoardCall::Models { harness, refresh } => {
-                self.known_harness(&harness)?;
-                let (listing, read) = self.models_of(&harness, refresh);
-                Ok(BoardReply::Models { harness, listing, read })
-            }
-            other => {
-                let named = project.map(str::to_owned);
-                let project = self.board.project_for(&caller, named.as_deref())?;
-                let in_the_list = matches!(other, BoardCall::ProjectRename { .. } | BoardCall::ProjectDescribe { .. });
-                let reply = self.in_project(&caller, &project, other)?;
-                if in_the_list {
+        let pure_ledger = is_pure_ledger_mutation(&call);
+        let task_given_step = matches!(
+            &call,
+            BoardCall::TaskNew { assignee: Some(_), tier: None, .. }
+                | BoardCall::TaskNew { assignee: None, tier: Some(_), .. }
+                | BoardCall::TaskNew { assignee: None, tier: None, role: Some(MemberRole::Designer), .. }
+        );
+        let execute = || -> Result<BoardReply, BoardError> {
+            match call {
+                BoardCall::ProjectAdd { dir, name } => {
+                    let dir = self.project_folder(&dir)?;
+                    let project = self.board.project_add(&caller, &dir, name.as_deref())?;
                     self.touched_in_the_list(&project);
-                } else if !looks {
-                    self.touched(&project);
+                    Ok(BoardReply::Project { project: self.project_shown(&project, &caller) })
                 }
-                Ok(reply)
+                BoardCall::ProjectStart { dir, name, members } => {
+                    let dir = self.project_folder(&dir)?;
+                    let mut checked = Vec::with_capacity(members.len());
+                    let mut model_names = Vec::with_capacity(members.len());
+                    for member in members {
+                        self.known_harness(&member.harness)?;
+                        let (model, effort, model_name) = self
+                            .checked(
+                                &member.harness,
+                                member.model.as_deref(),
+                                member.effort.as_deref(),
+                                member.read.as_deref(),
+                                None,
+                                prefetched.get(&member.harness),
+                            )
+                            .map_err(|why| match why {
+                                BoardError::Refused(why) => refused(format!("{}: {why}", member.name)),
+                                other => other,
+                            })?;
+                        model_names.push(model_name);
+                        checked.push(cf_proto::board::MemberSpec { model, effort, ..member });
+                    }
+                    let members = checked;
+                    let passes: Vec<String> = members.iter().map(|_| format!("s-{}", Uuid::new_v4())).collect();
+                    let (project, added) = self.board.project_start_named(
+                        &caller,
+                        &dir,
+                        name.as_deref(),
+                        &members,
+                        &passes,
+                        &model_names,
+                    )?;
+                    self.touched_in_the_list(&project);
+                    // Its Chief's and its leads' terminals are started now, for the person to
+                    // brief them there: nothing has been written to them yet, and a terminal is
+                    // otherwise started only for something to read.
+                    let mut chief_failed = None;
+                    let mut not_started = Vec::new();
+                    for coordinator in added.iter().filter(|member| member.role.coordinates()) {
+                        self.start_pane(coordinator, PaneKey::own(coordinator.id));
+                        let failed = self
+                            .slots()
+                            .get(&PaneKey::own(coordinator.id))
+                            .filter(|slot| slot.live.is_none())
+                            .map(|slot| {
+                                slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned())
+                            });
+                        match (coordinator.role, failed) {
+                            (MemberRole::Chief, failed) => chief_failed = failed,
+                            (_, Some(why)) => {
+                                not_started.push(cf_proto::board::NotStarted { member: coordinator.name.clone(), why })
+                            }
+                            (_, None) => {}
+                        }
+                    }
+                    Ok(BoardReply::ProjectStarted {
+                        project: self.project_shown(&project, &caller),
+                        chief_failed,
+                        not_started,
+                    })
+                }
+                BoardCall::ProjectList => Ok(BoardReply::Projects {
+                    projects: self
+                        .board
+                        .ledger()
+                        .projects()?
+                        .iter()
+                        .map(|project| self.project_shown(project, &caller))
+                        .collect(),
+                }),
+                BoardCall::Harnesses => {
+                    let mut harnesses: Vec<HarnessView> = self
+                        .harnesses
+                        .values()
+                        .map(|harness| HarnessView {
+                            id: harness.id().to_owned(),
+                            installed: find_program(&self.cfg.env, harness.program()).is_some(),
+                        })
+                        .collect();
+                    harnesses.sort_by(|a, b| a.id.cmp(&b.id));
+                    Ok(BoardReply::Harnesses { harnesses })
+                }
+                BoardCall::SuggestedTeam => {
+                    // Checked against every harness ConsensFlow has an adapter for, as it is
+                    // shipped with them; one this host does not run is the window's to skip.
+                    let known: Vec<&str> = cf_harness::all().iter().map(|harness| harness.id()).collect();
+                    let team = crate::suggested::suggested_team(&known).map_err(refused)?;
+                    Ok(BoardReply::SuggestedTeam { team })
+                }
+                BoardCall::Models { harness, refresh } => {
+                    self.known_harness(&harness)?;
+                    let (listing, read) = self.models_of(&harness, refresh);
+                    Ok(BoardReply::Models { harness, listing, read })
+                }
+                other => {
+                    let named = project.map(str::to_owned);
+                    let project = self.board.project_for(&caller, named.as_deref())?;
+                    if caller == Caller::Person && !looks {
+                        // Reset failed_starts ONLY for this project's members (`ARCH-09`).
+                        let member_ids: HashSet<i64> =
+                            self.board.ledger().members(project.id)?.into_iter().map(|member| member.id).collect();
+                        for (key, slot) in self.slots().iter_mut() {
+                            if member_ids.contains(&key.member) {
+                                slot.failed_starts = 0;
+                            }
+                        }
+                    }
+                    let in_the_list = matches!(
+                        other,
+                        BoardCall::ProjectRename { .. }
+                            | BoardCall::ProjectDescribe { .. }
+                            | BoardCall::ProjectResume
+                            | BoardCall::ProjectClose
+                    );
+                    let reply = self.in_project(&caller, &project, other, &prefetched)?;
+                    if in_the_list {
+                        self.touched_in_the_list(&project);
+                    } else if !looks {
+                        self.touched(&project);
+                    }
+                    Ok(reply)
+                }
             }
+        };
+        let reply = match (&receipt_key, pure_ledger) {
+            (Some((scope, id, digest)), true) => {
+                // Commit the mutation AND its operation receipt inside one atomic SQLite tx.
+                self.board.ledger().atomic(|| -> Result<BoardReply, BoardError> {
+                    let reply = execute()?;
+                    let reply_json = serde_json::to_string(&reply)
+                        .map_err(|e| BoardError::Refused(format!("failed to serialize receipt: {e}")))?;
+                    self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, SystemClock.now_ms())?;
+                    Ok(reply)
+                })?
+            }
+            (Some((scope, id, digest)), false) => {
+                let reply = execute()?;
+                if let Ok(reply_json) = serde_json::to_string(&reply) {
+                    let _ =
+                        self.board.ledger().operation_receipt_put(scope, id, digest, &reply_json, SystemClock.now_ms());
+                }
+                reply
+            }
+            (None, _) => execute()?,
+        };
+        if task_given_step {
+            self.board.step("a task given, not yet answered");
         }
+        Ok(reply)
     }
 
     fn task_id(text: &str) -> Result<i64, BoardError> {
@@ -1235,6 +1466,7 @@ impl BoardRuntime {
         caller: &Caller,
         project: &Project,
         call: BoardCall,
+        prefetched: &HashMap<String, cf_proto::ModelListing>,
     ) -> Result<BoardReply, BoardError> {
         let board = &self.board;
         let message =
@@ -1269,8 +1501,14 @@ impl BoardRuntime {
                         was.name, was.harness, was.name
                     )));
                 }
-                let (model, effort, model_name) =
-                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), was.as_ref())?;
+                let (model, effort, model_name) = self.checked(
+                    &harness,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    read.as_deref(),
+                    was.as_ref(),
+                    prefetched.get(&harness),
+                )?;
                 let runs = cf_engine::Runs {
                     harness: &harness,
                     model: model.as_deref(),
@@ -1350,8 +1588,14 @@ impl BoardRuntime {
             BoardCall::MemberSwitch { name, harness, model, effort, read, now } => {
                 self.known_harness(&harness)?;
                 let member = board.member_to_switch(caller, project, &name)?;
-                let (model, effort, model_name) =
-                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
+                let (model, effort, model_name) = self.checked(
+                    &harness,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    read.as_deref(),
+                    None,
+                    prefetched.get(&harness),
+                )?;
                 let was = self.runs_on(&member);
                 let named =
                     |model: &Option<String>, model_name: &Option<String>| model_name.clone().or_else(|| model.clone());
@@ -1363,7 +1607,7 @@ impl BoardRuntime {
                 }
                 board.ledger().switch_set(
                     member.id,
-                    &cf_ledger::Switch { harness, model, effort, model_name, asked_at_ms: self.now_ms() },
+                    &cf_ledger::Switch { harness, model, effort, model_name, asked_at_ms: SystemClock.now_ms() },
                 )?;
                 // The later of the two acts stands: a change that waited for rest is not made.
                 let has_terminal = {
@@ -1391,8 +1635,14 @@ impl BoardRuntime {
             }),
             BoardCall::MemberBackup { of, name, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
-                let (model, effort, model_name) =
-                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
+                let (model, effort, model_name) = self.checked(
+                    &harness,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    read.as_deref(),
+                    None,
+                    prefetched.get(&harness),
+                )?;
                 let pass = format!("s-{}", Uuid::new_v4());
                 let runs = cf_engine::Runs {
                     harness: &harness,
@@ -1413,18 +1663,25 @@ impl BoardRuntime {
                     .transpose()?
                     .flatten();
                 let member = board.member_remove(caller, project, &name)?;
-                // What its terminals left on the screen goes with it.
+                // What its terminals left on the screen goes with it, and all grants are revoked.
+                let now = SystemClock.now_ms();
                 for gone in std::iter::once(&member).chain(backup.as_ref()) {
+                    let _ = board.ledger().run_grant_revoke_all_for_member(gone.id, now);
                     self.end_panes_of(gone.id);
-                    self.slots().retain(|key, _| key.member != gone.id);
+                    self.forget_slots_of(gone.id);
                 }
-                self.touched(project);
                 Ok(BoardReply::MemberRemoved { name: member.name, backup: backup.map(|backup| backup.name) })
             }
             BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;
-                let (model, effort, model_name) =
-                    self.checked(&harness, model.as_deref(), effort.as_deref(), read.as_deref(), None)?;
+                let (model, effort, model_name) = self.checked(
+                    &harness,
+                    model.as_deref(),
+                    effort.as_deref(),
+                    read.as_deref(),
+                    None,
+                    prefetched.get(&harness),
+                )?;
                 let pass = format!("s-{}", Uuid::new_v4());
                 let runs = cf_engine::Runs {
                     harness: &harness,
@@ -1439,12 +1696,12 @@ impl BoardRuntime {
             BoardCall::MemberStop { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 board.ledger().member_set_stopped(member.id, true)?;
+                let _ = board.ledger().run_grant_revoke_all_for_member(member.id, SystemClock.now_ms());
                 // Its terminals are ended (each task's, for a member that takes tasks), with
                 // everything they started. That is the person's doing, and does not count as a
                 // harness that ended by itself. Whether all of it is seen to be gone is part of
                 // the answer.
                 let (_, all_ended) = self.end_panes_of(member.id);
-                self.touched(project);
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 Ok(BoardReply::MemberStopped { member: self.member_view(&member, true)?, all_ended })
             }
@@ -1473,7 +1730,6 @@ impl BoardRuntime {
                         not_started.push(cf_proto::board::NotStarted { member: member.name, why: failures.join("; ") });
                     }
                 }
-                self.touched_in_the_list(project);
                 self.wake.notify_one();
                 Ok(BoardReply::ProjectResumed { project: self.project_shown(project, caller), started, not_started })
             }
@@ -1482,8 +1738,10 @@ impl BoardRuntime {
                 // Paused first: nothing is started again for what is unread while its
                 // terminals are being ended.
                 self.set_paused(project.id, true);
+                let now = SystemClock.now_ms();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 for member in board.ledger().members(project.id)? {
+                    let _ = board.ledger().run_grant_revoke_all_for_member(member.id, now);
                     // Ended with everything they started, as a Stop ends them; the member is
                     // not marked as stopped, and comes back with the project. Named once,
                     // however many terminals it had.
@@ -1493,7 +1751,6 @@ impl BoardRuntime {
                         ended.push(member.name);
                     }
                 }
-                self.touched_in_the_list(project);
                 Ok(BoardReply::ProjectClosed { project: self.project_shown(project, caller), ended, all_ended })
             }
             BoardCall::MemberStart { name } => {
@@ -1516,13 +1773,11 @@ impl BoardRuntime {
                     }
                 }
                 let failed = (!failures.is_empty()).then(|| failures.join("; "));
-                self.touched(project);
                 self.wake.notify_one();
                 Ok(BoardReply::MemberStarted { member: self.member_view(&member, true)?, failed })
             }
             BoardCall::MemberHands { name, own_hands } => {
                 let member = board.member_hands(caller, project, &name, own_hands)?;
-                self.touched(project);
                 self.wake.notify_one();
                 Ok(BoardReply::MemberHands { member: self.member_view(&member, true)? })
             }
@@ -1540,14 +1795,12 @@ impl BoardRuntime {
                         ));
                     }
                     let given = board.task_new_given(caller, project, &title, &brief, &member)?;
-                    board.step("a task given, not yet answered");
                     task(given)
                 }
                 // The board picks the member: one of the role (a worker's with none) and tier.
                 (None, Some(tier)) => {
                     let given =
                         board.task_new_routed(caller, project, &title, &brief, role.unwrap_or_default(), tier)?;
-                    board.step("a task given, not yet answered");
                     task(given)
                 }
                 // The image designer's task has no tier: it goes to the project's one.
@@ -1559,7 +1812,6 @@ impl BoardRuntime {
                         .find(|member| member.role == MemberRole::Designer)
                         .ok_or_else(|| refused("this project has no image designer: the person adds one, on Codex"))?;
                     let given = board.task_new_given(caller, project, &title, &brief, &designer.name)?;
-                    board.step("a task given, not yet answered");
                     task(given)
                 }
                 (None, None) => {
@@ -1884,36 +2136,84 @@ impl BoardRuntime {
             )));
         }
         let finished = self.board.accepted(task.id)?;
+        let _ = self.board.ledger().pending_handoff_clear(task.id);
         // A task's terminal was started for it and ends with it. A lead's is its own across
         // its features, as the Chief's is, and goes on.
         if let Some(key) = key.filter(|key| key.task.is_some()) {
             // No new terminal is started for the task meanwhile: that is a change of the
             // board, and this call holds the board's turn.
             let gone = self.end_pane(key);
-            // The task is held no longer: its terminal is forgotten, and a start that failed
-            // for it is not held against its member.
-            self.slots().remove(&key);
+            // The task is held no longer: its terminal (and any ended pane buffer) is forgotten,
+            // and a start that failed for it is not held against its member.
+            self.forget_slot(key);
             // Its launch's own files go with it, once nothing of it runs.
             if let (true, Ok(Some(member))) = (gone, self.board.ledger().member(key.member)) {
                 let _ = std::fs::remove_dir_all(self.launch_dir(project, &member, key));
             }
         }
-        self.touched(project);
         Ok(BoardReply::Accept { task: self.board.task_view(&finished)? })
     }
 
     // Panes
 
-    /// Records what the person typed into a pane, so that a draft is never typed over.
-    pub fn person_typed(&self, pane_id: &str, bytes: &[u8]) {
-        let mut slots = self.slots();
-        if let Some(live) =
-            slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
-        {
-            live.telling.keys(self.now_ms(), bytes);
+    /// Frees an ended pane from `PaneRegistry` and drops its per-pane input gate (`ARCH-09`).
+    fn drop_ended_pane(&self, ended: Option<String>) {
+        if let Some(pane_id) = ended {
+            self.panes.kill(&pane_id);
+            self.input_owner.forget(&pane_id);
         }
-        drop(slots);
-        self.wake.notify_one();
+    }
+
+    /// Removes one slot and frees any ended pane buffer it still held (`ARCH-09`).
+    fn forget_slot(&self, key: PaneKey) {
+        let ended = self.slots().remove(&key).and_then(|slot| slot.ended_pane);
+        self.drop_ended_pane(ended);
+    }
+
+    /// Removes all slots of `member_id` and frees every ended pane buffer they held (`ARCH-09`).
+    fn forget_slots_of(&self, member_id: i64) {
+        let ended: Vec<String> = {
+            let mut slots = self.slots();
+            let keys: Vec<PaneKey> = slots.keys().filter(|key| key.member == member_id).copied().collect();
+            keys.into_iter().filter_map(|key| slots.remove(&key).and_then(|slot| slot.ended_pane)).collect()
+        };
+        for pane_id in ended {
+            self.drop_ended_pane(Some(pane_id));
+        }
+    }
+
+    /// Writes human input to a pane and updates `Telling`/`UnsentInput` atomically under the
+    /// pane's `PaneInputOwner` gate so automated Enter can never race with human typing (`ARCH-04`).
+    pub fn write_person_input(&self, pane_id: &str, bytes: &[u8]) -> Result<(), (&'static str, String)> {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return Err(("pane-not-found", format!("unknown pane {pane_id}")));
+        };
+        let gate = self.input_owner.gate(pane_id);
+        let _held = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pane.write_input(bytes).map_err(|e| ("write-failed", e.to_string()))?;
+        // What the window's terminal reports by itself (focus, the pointer) reaches the harness
+        // that asked for it, and is not the person typing.
+        if !cf_engine::is_report(bytes) {
+            let mut slots = self.slots();
+            if let Some(live) =
+                slots.values_mut().filter_map(|slot| slot.live.as_mut()).find(|live| live.pane_id == pane_id)
+            {
+                live.telling.keys(self.now_ms(), bytes);
+            }
+            drop(slots);
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Resizes a pane serialized with human and automated writes through `PaneInputOwner` (`ARCH-04`).
+    pub fn resize_pane(&self, pane_id: &str, cols: u16, rows: u16) -> Result<(), (&'static str, String)> {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return Err(("pane-not-found", format!("unknown pane {pane_id}")));
+        };
+        let gate = self.input_owner.gate(pane_id);
+        let _held = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pane.resize(cols, rows).map_err(|e| ("resize-failed", e.to_string()))
     }
 
     /// Ends a terminal's pane and comes back only when everything it started has ended; so
@@ -1923,6 +2223,13 @@ impl BoardRuntime {
     fn end_pane(&self, key: PaneKey) -> bool {
         let member_id = key.member;
         let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
+        // Revoke the outgoing run's board grant immediately before signalling its process tree
+        // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
+        let now = SystemClock.now_ms();
+        if let Some(live) = &live {
+            let _ = self.board.ledger().run_grant_revoke_token(&live.grant, now);
+        }
+        let _ = self.board.ledger().run_grant_revoke_for(member_id, key.task, now);
         // A Chief's or a lead's terminal ended in the middle of its turn: that turn is kept as
         // cut, with the brief it read in it, until a start of the member uses it up (a Switch
         // before then tells of it). By the person, unless the Switch ending it says otherwise.
@@ -1964,14 +2271,19 @@ impl BoardRuntime {
         let mut done_with = None;
         if let Some(pane_id) = live {
             match self.panes.kill_and_wait(&pane_id) {
-                Some(true) => self.forget_program(&pane_id),
+                Some(true) => {
+                    self.forget_program(&pane_id);
+                    self.input_owner.forget(&pane_id);
+                }
                 Some(false) => {
                     gone = false;
                     done_with = Some(pane_id);
                 }
                 // No longer held as a pane: its program is ended below, by what the system
                 // knows of it.
-                None => {}
+                None => {
+                    self.input_owner.forget(&pane_id);
+                }
             }
         }
         // Every program a terminal of this member was started with and that is not yet seen
@@ -2154,7 +2466,7 @@ impl BoardRuntime {
                 .map(|open| open.iter().any(|task| Some(task.id) == key.task));
             if matches!(still, Ok(false)) {
                 self.end_pane(key);
-                self.slots().remove(&key);
+                self.forget_slot(key);
                 self.announce(key.member);
             }
         }
@@ -2448,8 +2760,29 @@ impl BoardRuntime {
 
     /// Starts a terminal that has something to read and no pane running. This is a change of
     /// the board, made with the board's turn held from the look to the terminal being the
-    /// member's: a task is never accepted in between.
+    /// member's: a task is never accepted in between. Leftover cleanup runs before taking
+    /// `self.turn` so waiting on stubborn earlier processes never stalls concurrent board calls.
     fn start_for(self: &Arc<Self>, key: PaneKey) {
+        let can_start = || -> Option<Member> {
+            if self.slots().get(&key).is_some_and(|slot| slot.live.is_some() || slot.failed_starts >= START_TRIES) {
+                return None;
+            }
+            self.next_unread(key)?;
+            if let Some(task_id) = key.task {
+                // Do not auto-restart a task whose failover is held pending human stop confirmation.
+                if self.board.ledger().pending_handoff_get(task_id).ok().flatten().is_some() {
+                    return None;
+                }
+            }
+            let member = self.board.ledger().member(key.member).ok().flatten()?;
+            (!member.stopped && self.has_place_for(&member, key) && !self.is_paused(member.project_id))
+                .then_some(member)
+        };
+        if can_start().is_none() {
+            return;
+        }
+        // Clean up leftovers from crashed earlier terminals OUTSIDE `self.turn` (`ARCH-09`).
+        let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
         // Not waited for: whoever holds the turn may be accepting this member's task, and the
         // next pass comes in a moment.
         let _turn = match self.turn.try_lock() {
@@ -2458,18 +2791,8 @@ impl BoardRuntime {
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
         // Looked at again, now that nothing else changes.
-        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
-        if has_pane || self.next_unread(key).is_none() {
-            return;
-        }
-        if let Ok(Some(member)) = self.board.ledger().member(key.member) {
-            // A member the person stopped is theirs to start again. A worker that holds no
-            // task has nowhere to be started: what waits for it is read with its next task.
-            // In a paused project nothing is started for what is unread: the person
-            // resumes it.
-            if !member.stopped && self.has_place_for(&member, key) && !self.is_paused(member.project_id) {
-                self.start_pane(&member, key);
-            }
+        if let Some(member) = can_start() {
+            self.start_pane_with(&member, key, Some(seen_to));
         }
     }
 
@@ -2491,13 +2814,26 @@ impl BoardRuntime {
     }
 
     /// Asks the member's telling what to do now, and does it. Asking and writing happen in one
-    /// go, with the member's state held: no report of the harness's comes in between. What the
-    /// pane was told is kept by its telling and nowhere else.
+    /// go, serialized under `PaneInputOwner` BEFORE `self.slots()`: human typing, resizes, and
+    /// automated delivery share one strict lock order and never race (`ARCH-04`).
     fn step(self: &Arc<Self>, key: PaneKey) {
         let newest = self.next_unread(key);
+        let pane_id = {
+            let slots = self.slots();
+            let Some(live) = slots.get(&key).and_then(|slot| slot.live.as_ref()) else {
+                return;
+            };
+            if live.command_running || live.refusal_check || live.error_check {
+                return;
+            }
+            live.pane_id.clone()
+        };
+        let gate = self.input_owner.gate(&pane_id);
+        let _held = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = self.now_ms();
         let mut slots = self.slots();
-        let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
+        let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
+        else {
             return;
         };
         if live.command_running || live.refusal_check || live.error_check {
@@ -2628,6 +2964,10 @@ impl BoardRuntime {
     }
 
     fn start_pane(self: &Arc<Self>, member: &Member, key: PaneKey) {
+        self.start_pane_with(member, key, None);
+    }
+
+    fn start_pane_with(self: &Arc<Self>, member: &Member, key: PaneKey, pre_seen: Option<SeenTo>) {
         // A Chief or a lead taking its conversation up keeps the model the person picked in its
         // terminal (the harness's own /model), as ConsensFlow 3 does.
         let own = self.own_model_at_reopen(member);
@@ -2635,14 +2975,12 @@ impl BoardRuntime {
         if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
             return;
         }
-        let started = self.try_start(member, key);
+        let started = self.try_start(member, key, pre_seen);
         let mut slots = self.slots();
         let slot = slots.entry(key).or_default();
         match started {
             Ok((live, pane)) => {
-                if let Some(old) = slot.ended_pane.take() {
-                    self.panes.kill(&old);
-                }
+                let old = slot.ended_pane.take();
                 slot.start_error = None;
                 slot.told_unread = false;
                 // Started on what the member runs on now: a change waiting for rest is in it.
@@ -2660,6 +2998,7 @@ impl BoardRuntime {
                 }
                 slot.live = Some(live);
                 drop(slots);
+                self.drop_ended_pane(old);
                 self.rt.spawn(Arc::clone(self).watch(key, pane));
             }
             Err(why) => {
@@ -2669,57 +3008,146 @@ impl BoardRuntime {
                 let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
                 slot.start_error = Some(why.clone());
                 // Given up on: its member cannot run the task, which goes to its backup.
+                // `start_pane` is always invoked with `self.turn` held, so use `_under_turn`.
                 if slot.failed_starts >= START_TRIES {
                     slot.moving = key.task.is_some();
                     drop(slots);
-                    self.moved_to_backup(key, &format!("its terminal could not be started: {why}"));
+                    self.moved_to_backup_under_turn(key, &format!("its terminal could not be started: {why}"));
                 }
             }
         }
     }
 
-    /// A task's terminal whose member cannot run the task, as the board sees it (its terminal
-    /// was not started, or its harness ended, START_TRIES times; an error of the harness's own
-    /// stands; a sign-in stands): the task goes to the member's backup, where the board's
-    /// rule has it moved ([`Board::moved_to_backup`]), and what is left of this terminal goes
-    /// with it. Not as the host ends, and not for a member the person stopped. True when it
-    /// was moved; where it was not, what did not reach its member is said as of any other.
-    fn moved_to_backup(&self, key: PaneKey, why: &str) -> bool {
-        let moved = self.move_to_backup(key, why);
-        if !moved {
+    /// Two-phase stop-confirmed backup failover (`ARCH-03`) for callers NOT holding `self.turn`:
+    ///
+    /// - Phase A (short `self.turn`): verify failover eligibility, persist `pending_handoffs`,
+    ///   and revoke outgoing `run_grants`.
+    /// - Phase B (no `self.turn`): call `end_pane(key)` and inspect its confirmation `bool`.
+    /// - Phase C (short `self.turn`): re-verify the pending handoff wasn't superseded by `accept`,
+    ///   `MemberStop`, or `ProjectClose`. If exit was NOT confirmed, keep `pending_handoffs` and
+    ///   emit a durable `failover_blocked_notice` to the person & owner. Only when exit IS
+    ///   confirmed, commit `moved_to_backup` + clear `pending_handoffs` atomically.
+    fn moved_to_backup(&self, key: PaneKey, why: &str) -> FailoverOutcome {
+        let outcome = self.move_to_backup_two_phase(key, why, false);
+        self.finish_failover_slot(key, outcome);
+        outcome
+    }
+
+    /// Same two-phase stop-confirmed failover for callers that already hold `self.turn`
+    /// (`start_pane` when `try_start` failed `START_TRIES` times).
+    fn moved_to_backup_under_turn(&self, key: PaneKey, why: &str) -> FailoverOutcome {
+        let outcome = self.move_to_backup_two_phase(key, why, true);
+        self.finish_failover_slot(key, outcome);
+        outcome
+    }
+
+    fn finish_failover_slot(&self, key: PaneKey, outcome: FailoverOutcome) {
+        if outcome == FailoverOutcome::NotEligible {
             let was_moving = self.slots().get_mut(&key).is_some_and(|slot| std::mem::take(&mut slot.moving));
             if was_moving {
                 self.announce(key.member);
             }
         }
-        moved
     }
 
-    fn move_to_backup(&self, key: PaneKey, why: &str) -> bool {
+    fn move_to_backup_two_phase(&self, key: PaneKey, why: &str, holds_turn: bool) -> FailoverOutcome {
         let Some(task) = key.task else {
-            return false;
+            return FailoverOutcome::NotEligible;
         };
+        let ledger = self.board.ledger();
+
+        // Phase A: validate eligibility, persist pending_handoffs, and revoke outgoing grant.
+        let prepared: Option<Member> = {
+            let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return FailoverOutcome::NotEligible;
+            }
+            let Ok(Some(member)) = ledger.member(key.member) else {
+                return FailoverOutcome::NotEligible;
+            };
+            if member.stopped || self.is_paused(member.project_id) {
+                return FailoverOutcome::NotEligible;
+            }
+            let Ok(Some(backup)) = self.board.failover_candidate(key.member, task) else {
+                return FailoverOutcome::NotEligible;
+            };
+            let now = SystemClock.now_ms();
+            let staged = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                ledger.pending_handoff_set(task, key.member, backup.id, why, now)?;
+                ledger.run_grant_revoke_for(key.member, Some(task), now)
+            });
+            if staged.is_err() {
+                return FailoverOutcome::NotEligible;
+            }
+            Some(backup)
+        };
+        let Some(backup) = prepared else {
+            return FailoverOutcome::NotEligible;
+        };
+
+        // Phase B: stop the outgoing terminal and verify its process tree exited (`self.turn` free
+        // unless caller already held it).
+        let stopped = self.end_pane(key);
+
+        // Phase C: commit assignment ONLY if stop was confirmed and state was not superseded.
+        let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            return false;
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
         }
-        if !matches!(self.board.ledger().member(key.member), Ok(Some(member)) if !member.stopped) {
-            return false;
-        }
-        let Ok(Some(backup)) = self.board.moved_to_backup(key.member, task, why) else {
-            return false;
+        let Ok(Some(pending)) = ledger.pending_handoff_get(task) else {
+            // Superseded while stopping (e.g. task accepted or cancelled).
+            return FailoverOutcome::NotEligible;
         };
-        self.end_pane(key);
-        if let Some(gone) = self.slots().remove(&key).and_then(|slot| slot.ended_pane) {
-            self.panes.kill(&gone);
+        if pending.from_member != key.member || pending.to_member != backup.id {
+            return FailoverOutcome::NotEligible;
         }
+        let Ok(Some(member)) = ledger.member(key.member) else {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        };
+        if member.stopped || self.is_paused(member.project_id) {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        }
+        if !stopped {
+            // Outgoing writer could not be confirmed stopped: keep `pending_handoffs` durable,
+            // refuse to start the backup on the shared project folder, and alert the person.
+            let _ = self.board.failover_blocked_notice(key.member, task, &backup.name, why);
+            if let Some(slot) = self.slots().get_mut(&key) {
+                slot.moving = false;
+                slot.told_unread = true;
+                slot.start_error = Some(format!(
+                    "failover to {} held: previous terminal processes could not be confirmed stopped",
+                    backup.name
+                ));
+            }
+            self.announce(key.member);
+            return FailoverOutcome::Blocked;
+        }
+        let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
+            let moved = self.board.moved_to_backup(key.member, task, why)?;
+            ledger.pending_handoff_clear(task)?;
+            Ok(moved)
+        });
+        let Ok(Some(backup)) = committed else {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        };
+        self.forget_slot(key);
         self.announce(key.member);
         self.announce(backup.id);
         // Its backup's terminal is started for it.
         self.wake.notify_one();
-        true
+        FailoverOutcome::Moved
     }
 
-    fn try_start(&self, member: &Member, key: PaneKey) -> Result<(LivePane, Arc<PaneHandle>), String> {
+    fn try_start(
+        &self,
+        member: &Member,
+        key: PaneKey,
+        pre_seen: Option<SeenTo>,
+    ) -> Result<(LivePane, Arc<PaneHandle>), String> {
         let ledger = self.board.ledger();
         let project = ledger.project(member.project_id).map_err(|e| e.to_string())?.ok_or("its project is gone")?;
         let place = self.place(member, &project, key)?;
@@ -2743,19 +3171,29 @@ impl BoardRuntime {
         // Whether it does the work with its own hands, as it was at this start: told to the
         // board's tools too, which hand the role's text to a harness that reads it there.
         let own_hands = if member.own_hands { "1" } else { "0" };
-        // A task's terminal is handed the task's number with its member's pass: its calls are
-        // that task's, to the board's tools too.
-        let pass = match key.task {
-            Some(task) => format!("{}/{task}", member.pass),
-            None => member.pass.clone(),
-        };
-        let agent_env = vec![
+        // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
+        // so a worker terminal can neither forge a sibling task's pass nor call the board after
+        // its terminal is accepted, stopped, or failed over.
+        let run_gen = self.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let grant = format!("rg-{}", Uuid::new_v4());
+        let grant_now = SystemClock.now_ms();
+        ledger
+            .atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                ledger.run_grant_revoke_for(member.id, key.task, grant_now)?;
+                ledger.run_grant_issue(&grant, member.id, key.task, run_gen, grant_now)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut agent_env = vec![
             ("CF4_SOCKET".to_owned(), socket.clone()),
-            ("CF4_MEMBER".to_owned(), pass.clone()),
+            ("CF4_MEMBER".to_owned(), grant.clone()),
             ("CF4_ROLE".to_owned(), role.to_owned()),
             ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
             ("PATH".to_owned(), path.to_string_lossy().into_owned()),
         ];
+        if let Some(task) = key.task {
+            // Informational task number for scripts/diagnostics; never trusted for auth.
+            agent_env.push(("CF4_TASK".to_owned(), task.to_string()));
+        }
         let held = self.roles_held(member.project_id);
         let mcp = McpServer {
             name: "cf-board".to_owned(),
@@ -2763,7 +3201,7 @@ impl BoardRuntime {
             args: vec!["mcp".to_owned()],
             env: vec![
                 ("CF4_SOCKET".to_owned(), socket),
-                ("CF4_MEMBER".to_owned(), pass),
+                ("CF4_MEMBER".to_owned(), grant.clone()),
                 ("CF4_ROLE".to_owned(), role.to_owned()),
                 ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
                 // The roles its team holds, for a coordinator's text the board's tools give.
@@ -2814,17 +3252,23 @@ impl BoardRuntime {
             role_brief: &brief,
             own_settings: own.as_own(),
         });
-        let program =
-            find_program(&self.cfg.env, &spec.program).ok_or_else(|| format!("{} is not installed", spec.program))?;
+        let Some(program) = find_program(&self.cfg.env, &spec.program) else {
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err(format!("{} is not installed", spec.program));
+        };
         // The launch's own files, written fresh each time, its owner's alone (a copy of the
         // person's settings may be among them). A file may be in a folder of the launch
         // folder's (agy's role rule is).
         let _ = std::fs::remove_dir_all(&launch_dir);
-        crate::launch_files::make_folder(&launch_dir)
-            .map_err(|e| format!("its launch folder could not be made: {e}"))?;
+        if let Err(e) = crate::launch_files::make_folder(&launch_dir) {
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err(format!("its launch folder could not be made: {e}"));
+        }
         for file in &spec.files {
-            crate::launch_files::write_file(&file.path, &file.contents)
-                .map_err(|e| format!("{} could not be written: {e}", file.path.display()))?;
+            if let Err(e) = crate::launch_files::write_file(&file.path, &file.contents) {
+                let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+                return Err(format!("{} could not be written: {e}", file.path.display()));
+            }
         }
 
         let mut config = PaneConfig::new(program.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned());
@@ -2834,15 +3278,26 @@ impl BoardRuntime {
         // who asks whose a caller is gets an answer while it is half done.
         // What the member's earlier terminals left running is seen to first: see
         // [`BoardRuntime::see_to_what_was_left`]. The member is started whatever comes of it.
-        let seen_to = self.see_to_what_was_left(member.id).unwrap_or_default();
+        let seen_to = pre_seen.unwrap_or_else(|| self.see_to_what_was_left(member.id).unwrap_or_default());
         // What was written down of the member's earlier terminals is forgotten when nothing
         // of theirs is running; while something is, it stays, and this terminal's is added.
         if self.running_of(member.id).is_some_and(|running| running.is_empty()) {
             let _ = self.board.ledger().member_processes_forget(member.id);
         }
         let mut programs = self.programs();
-        let pane_id = self.panes.spawn(config).map_err(|e| e.to_string())?;
-        let pane = self.panes.get(&pane_id).ok_or("its pane ended at once")?;
+        let pane_id = match self.panes.spawn(config) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(programs);
+                let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+                return Err(e.to_string());
+            }
+        };
+        let Some(pane) = self.panes.get(&pane_id) else {
+            drop(programs);
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err("its pane ended at once".to_owned());
+        };
         let mut started_as = None;
         match pane.program() {
             Some(program) => {
@@ -2901,10 +3356,12 @@ impl BoardRuntime {
         Ok((
             LivePane {
                 pane_id,
+                grant,
                 telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.now_ms()),
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,
+                refusal_seq: 0,
                 error_check: false,
                 error_seq: 0,
                 briefed: spec.briefed,
@@ -2930,6 +3387,7 @@ impl BoardRuntime {
     }
 
     /// Follows one terminal's pane: what it reports, when its turn ends, and when it is gone.
+    /// All blocking SQLite / FS / process-tree work is offloaded onto `spawn_blocking` (`ARCH-09`).
     async fn watch(self: Arc<Self>, key: PaneKey, pane: Arc<PaneHandle>) {
         let pane_id = pane.pane_id().to_owned();
         let mut events = pane.subscribe();
@@ -2937,7 +3395,8 @@ impl BoardRuntime {
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
             self.signs_in(key, &pane_id, &pane, &root);
-            self.reported(key, &pane_id, Some((root.state, root.msg)));
+            let (me, pid) = (Arc::clone(&self), pane_id.clone());
+            let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, Some((root.state, root.msg)))).await;
         }
         let mut alive = now.alive;
         while alive {
@@ -2947,20 +3406,25 @@ impl BoardRuntime {
                     if let Some(root) = &root {
                         self.signs_in(key, &pane_id, &pane, root);
                     }
-                    self.reported(key, &pane_id, root.map(|root| (root.state, root.msg)));
+                    let (me, pid) = (Arc::clone(&self), pane_id.clone());
+                    let report = root.map(|root| (root.state, root.msg));
+                    let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, report)).await;
                 }
                 Ok(PaneEvent::Exited { .. }) | Err(broadcast::error::RecvError::Closed) => {
                     alive = false;
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let now = pane.snapshot();
-                    self.reported(key, &pane_id, now.root_status.map(|root| (root.state, root.msg)));
+                    let (me, pid) = (Arc::clone(&self), pane_id.clone());
+                    let report = now.root_status.map(|root| (root.state, root.msg));
+                    let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, report)).await;
                     alive = now.alive;
                 }
                 Ok(_) => {}
             }
         }
-        self.pane_ended(key, &pane_id);
+        let (me, pid) = (Arc::clone(&self), pane_id.clone());
+        let _ = tokio::task::spawn_blocking(move || me.pane_ended(key, &pid)).await;
         // A program that ended by itself may have left something running: that is ended
         // too, so that nothing of a terminal that is gone works on in the project's folder.
         let me = Arc::clone(&self);
@@ -2977,14 +3441,20 @@ impl BoardRuntime {
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
         self.rt.spawn(async move {
             tokio::time::sleep(SIGN_IN_STANDS).await;
-            let still = pane.snapshot().root_status.is_some_and(|root| {
-                root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth)
-            });
-            let its =
-                me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.pane_id == pane_id);
-            if still && its {
-                me.moved_to_backup(key, "its harness waits to be signed in");
-            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let still = pane.snapshot().root_status.is_some_and(|root| {
+                    root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth)
+                });
+                let its = me
+                    .slots()
+                    .get(&key)
+                    .and_then(|slot| slot.live.as_ref())
+                    .is_some_and(|live| live.pane_id == pane_id);
+                if still && its {
+                    me.moved_to_backup(key, "its harness waits to be signed in");
+                }
+            })
+            .await;
         });
     }
 
@@ -3041,6 +3511,8 @@ impl BoardRuntime {
             if live.telling.in_turn() && !was_in_turn {
                 live.turn_began_ms = Some(SystemClock.now_ms());
                 live.read_this_turn = None;
+                live.refusal_seq = live.refusal_seq.wrapping_add(1);
+                live.refusal_check = false;
                 // Its harness has taken a line in the conversation its log names now.
                 named_in_log = live.named_by_its_record.clone().map(|(of_task, harness)| {
                     (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
@@ -3091,8 +3563,9 @@ impl BoardRuntime {
             }
             if turn_ended && key.task.is_some() && self.board.work_under_way(member_id, key.task).unwrap_or(false) {
                 live.read_this_turn = None;
+                live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = true;
-                refusal_first = Some((live.last_reply.clone(), live.turn_began_ms));
+                refusal_first = Some((live.last_reply.clone(), live.turn_began_ms, live.refusal_seq));
             } else if turn_ended {
                 live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
@@ -3132,13 +3605,14 @@ impl BoardRuntime {
         if let Some((of_task, harness, model, effort)) = named_in_record {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         }
-        if let Some((last_reply, began)) = refusal_first {
+        if let Some((last_reply, began, refusal_seq)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(
                 key,
                 pane_id.to_owned(),
                 last_reply,
                 line.clone(),
                 began,
+                refusal_seq,
             ));
         }
         // What runs under its terminal is written down at each report: its harness as it
@@ -3199,72 +3673,79 @@ impl BoardRuntime {
         // its harness's record says, that is why.
         let me = Arc::clone(&self);
         let refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
-        let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-            live.pane_id == pane_id && live.error_seq == error_seq && live.telling.state() == Some(ProgramState::Error)
-        });
-        if !still {
-            return;
-        }
-        let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, SystemClock.now_ms()));
-        let why = match (&refused, said.as_deref()) {
-            (Some(refused), _) => refused.why(),
-            (None, Some(said)) => format!("its harness reported an error: {said}"),
-            (None, None) => "its harness reported an error".to_owned(),
-        };
-        if self.moved_to_backup(key, &why) {
-            return;
-        }
-        let trouble = match &refused {
-            Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
-            None => Trouble::HarnessError { said: said.as_deref() },
-        };
-        let _ = self.board.tell_of(key.member, key.task, &trouble);
-        let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
-        let mut named_in_record = None;
-        let mut copy_now = None;
-        {
-            let mut slots = self.slots();
-            if let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
+        let me = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || {
+            let still = me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
                 live.pane_id == pane_id
                     && live.error_seq == error_seq
                     && live.telling.state() == Some(ProgramState::Error)
-            }) {
-                live.error_check = false;
-                let ended_turn = live.telling.error_stood(refused.is_none());
-                if ended_turn {
-                    live.read_this_turn = None;
-                    if !closing {
-                        named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
-                            (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
-                        });
-                        if key.task.is_none() {
-                            let _ = self.board.ledger().turn_ended(key.member);
-                            if named_in_record.is_none() {
-                                if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(key.member, None)
-                                {
-                                    copy_now = Some(said::Conversation { member_id: key.member, harness, name });
+            });
+            if !still {
+                return;
+            }
+            let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, SystemClock.now_ms()));
+            let why = match (&refused, said.as_deref()) {
+                (Some(refused), _) => refused.why(),
+                (None, Some(said)) => format!("its harness reported an error: {said}"),
+                (None, None) => "its harness reported an error".to_owned(),
+            };
+            if matches!(me.moved_to_backup(key, &why), FailoverOutcome::Moved | FailoverOutcome::Blocked) {
+                return;
+            }
+            let trouble = match &refused {
+                Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
+                None => Trouble::HarnessError { said: said.as_deref() },
+            };
+            let _ = me.board.tell_of(key.member, key.task, &trouble);
+            let closing = me.closing.load(std::sync::atomic::Ordering::SeqCst);
+            let mut named_in_record = None;
+            let mut copy_now = None;
+            {
+                let mut slots = me.slots();
+                if let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
+                    live.pane_id == pane_id
+                        && live.error_seq == error_seq
+                        && live.telling.state() == Some(ProgramState::Error)
+                }) {
+                    live.error_check = false;
+                    let ended_turn = live.telling.error_stood(refused.is_none());
+                    if ended_turn {
+                        live.read_this_turn = None;
+                        if !closing {
+                            named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
+                                (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
+                            });
+                            if key.task.is_none() {
+                                let _ = me.board.ledger().turn_ended(key.member);
+                                if named_in_record.is_none() {
+                                    if let Ok(Some((harness, name))) =
+                                        me.board.ledger().conversation_of(key.member, None)
+                                    {
+                                        copy_now = Some(said::Conversation { member_id: key.member, harness, name });
+                                    }
                                 }
-                            }
-                            if refused.is_none() {
-                                // A lead whose turn ended in a non-refusal error (such as Devin's
-                                // empty response) while holding an open feature with nothing out
-                                // gets the same single reminder as at a normal turn's end.
-                                let _ = self.board.turn_ended(key.member, None);
+                                if refused.is_none() {
+                                    // A lead whose turn ended in a non-refusal error (such as Devin's
+                                    // empty response) while holding an open feature with nothing out
+                                    // gets the same single reminder as at a normal turn's end.
+                                    let _ = me.board.turn_ended(key.member, None);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        if let Some((of_task, harness, model, effort)) = named_in_record {
-            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
-        }
-        if let Some(conversation) = copy_now {
-            self.copy_said_soon(vec![conversation]);
-        }
-        self.announce(key.member);
-        // Whoever was written to (and this member, if a new message waits) is told in turn.
-        self.wake.notify_one();
+            if let Some((of_task, harness, model, effort)) = named_in_record {
+                me.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
+            }
+            if let Some(conversation) = copy_now {
+                me.copy_said_soon(vec![conversation]);
+            }
+            me.announce(key.member);
+            // Whoever was written to (and this member, if a new message waits) is told in turn.
+            me.wake.notify_one();
+        })
+        .await;
     }
 
     /// The end of a worker's turn in the middle of its task, with nothing to read and nothing
@@ -3280,6 +3761,7 @@ impl BoardRuntime {
         last_reply: Option<LastReply>,
         line: Option<String>,
         began: Option<u64>,
+        refusal_seq: u64,
     ) {
         // Its harness writes the refusal into its record as the turn ends.
         tokio::time::sleep(REFUSAL_LOOK).await;
@@ -3292,16 +3774,26 @@ impl BoardRuntime {
             let me = Arc::clone(&self);
             refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
         }
-        let awaited = self.turn_ended_as_known(key, &pane_id, refusal, last_reply, line.as_deref(), began);
-        // Known, and done: what waits for it may be typed to it again (nothing is, once its
-        // task moved).
-        if let Some(live) =
-            self.slots().get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| live.pane_id == pane_id)
-        {
-            live.refusal_check = false;
-        }
-        self.wake.notify_one();
-        self.announce(key.member);
+        let (me, pid) = (Arc::clone(&self), pane_id.clone());
+        let awaited = tokio::task::spawn_blocking(move || {
+            let awaited = me.turn_ended_as_known(key, &pid, refusal, last_reply, line.as_deref(), began, refusal_seq);
+            // Known, and done: clear `refusal_check` ONLY if this check's `refusal_seq` is still
+            // current so a newer turn's check is never cleared early (`ARCH-09`).
+            if let Some(live) = me
+                .slots()
+                .get_mut(&key)
+                .and_then(|slot| slot.live.as_mut())
+                .filter(|live| live.pane_id == pid && live.refusal_seq == refusal_seq)
+            {
+                live.refusal_check = false;
+            }
+            me.wake.notify_one();
+            me.announce(key.member);
+            awaited
+        })
+        .await
+        .ok()
+        .flatten();
         if let Some(path) = awaited {
             Arc::clone(&self).turn_ended_once_said(key, pane_id, path, began).await;
         }
@@ -3310,6 +3802,7 @@ impl BoardRuntime {
     /// [`Board::turn_ended_unless_refused`], once the record was read: the task moved to the
     /// backup (or whoever decides on it told) on a refusal; otherwise the board's rule for the
     /// turn's end. The reply its harness has yet to hand over, where it is awaited.
+    #[allow(clippy::too_many_arguments, reason = "turn-end refusal check parameters")]
     fn turn_ended_as_known(
         &self,
         key: PaneKey,
@@ -3318,18 +3811,18 @@ impl BoardRuntime {
         last_reply: Option<LastReply>,
         line: Option<&str>,
         began: Option<u64>,
+        refusal_seq: u64,
     ) -> Option<PathBuf> {
-        let its_turn_end = self
-            .slots()
-            .get(&key)
-            .and_then(|slot| slot.live.as_ref())
-            .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
+        let its_turn_end =
+            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
+                live.pane_id == pane_id && live.refusal_seq == refusal_seq && !live.telling.in_turn()
+            });
         if !its_turn_end {
             return None;
         }
         if let Some(refusal) = refusal {
             let refused = Refused::of(&refusal, SystemClock.now_ms());
-            if !self.moved_to_backup(key, &refused.why()) {
+            if self.moved_to_backup(key, &refused.why()) == FailoverOutcome::NotEligible {
                 let _ = self.board.tell_of(
                     key.member,
                     key.task,
@@ -3390,30 +3883,37 @@ impl BoardRuntime {
         let mut said = None;
         for _ in 0..SAID_LOOKS {
             tokio::time::sleep(SAID_LOOK_EVERY).await;
-            said = said_since(&path, began);
+            let p = path.clone();
+            said = tokio::task::spawn_blocking(move || said_since(&p, began)).await.ok().flatten();
             if said.is_some() {
                 break;
             }
         }
-        {
-            let slots = self.slots();
-            let still_its_turn_end = slots
-                .get(&key)
-                .and_then(|slot| slot.live.as_ref())
-                .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
-            if !still_its_turn_end {
-                return;
+        let me = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || {
+            {
+                let slots = me.slots();
+                let still_its_turn_end = slots
+                    .get(&key)
+                    .and_then(|slot| slot.live.as_ref())
+                    .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
+                if !still_its_turn_end {
+                    return;
+                }
+                let _ = me.board.turn_ended_saying(key.member, key.task, said.as_deref());
             }
-            let _ = self.board.turn_ended_saying(key.member, key.task, said.as_deref());
-        }
-        self.wake.notify_one();
-        self.announce(key.member);
+            me.wake.notify_one();
+            me.announce(key.member);
+        })
+        .await;
     }
 
     fn pane_ended(&self, key: PaneKey, pane_id: &str) {
         let member_id = key.member;
         // Given up on: the board starts it no more.
         let gave_up: Option<String>;
+        let replaced_ended: Option<String>;
+        let revoked_grant: String;
         {
             let mut slots = self.slots();
             let Some(slot) = slots.get_mut(&key) else {
@@ -3423,6 +3923,7 @@ impl BoardRuntime {
             let Some(live) = slot.live.take_if(|live| live.pane_id == pane_id) else {
                 return;
             };
+            revoked_grant = live.grant;
             if key.task.is_none() && !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
                 let _ = self.board.ledger().turn_ended(member_id);
             }
@@ -3438,8 +3939,11 @@ impl BoardRuntime {
                 // What was done about what the terminals before it left is still to be
                 // said: the start that follows finds nothing more to do about it.
                 slot.ended_before = live.ended_at_start.clone();
-                slot.ended_pane = Some(live.pane_id);
+                let old_ended = slot.ended_pane.replace(live.pane_id);
                 drop(slots);
+                let _ = self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms());
+                self.input_owner.forget(pane_id);
+                self.drop_ended_pane(old_ended);
                 self.wake.notify_one();
                 self.announce(member_id);
                 return;
@@ -3463,11 +3967,14 @@ impl BoardRuntime {
             }
             gave_up = slot.start_error.clone().filter(|_| slot.failed_starts >= START_TRIES);
             slot.moving = gave_up.is_some() && key.task.is_some();
-            slot.ended_pane = Some(live.pane_id);
+            replaced_ended = slot.ended_pane.replace(live.pane_id);
         }
+        let _ = self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms());
+        self.input_owner.forget(pane_id);
+        self.drop_ended_pane(replaced_ended);
         // Its member cannot run its task: the task goes to the member's backup, if it has one.
         if let Some(why) = gave_up {
-            if self.moved_to_backup(key, &why) {
+            if matches!(self.moved_to_backup(key, &why), FailoverOutcome::Moved | FailoverOutcome::Blocked) {
                 return;
             }
         }

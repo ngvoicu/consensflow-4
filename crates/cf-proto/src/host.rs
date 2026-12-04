@@ -117,6 +117,10 @@ pub enum HostRequest {
         call: BoardCall,
         #[serde(default)]
         session: Option<String>,
+        /// Optional caller-scoped idempotency key for durable mutations across disconnects.
+        #[serde(default)]
+        #[ts(optional)]
+        op_id: Option<String>,
     },
     Shutdown,
 }

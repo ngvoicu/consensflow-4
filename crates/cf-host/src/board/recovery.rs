@@ -161,9 +161,9 @@ fn open_by_terminal(rows: &[SeenRow]) -> std::collections::BTreeMap<u64, Vec<cf_
 
 /// How often the processes of a member's terminal are written down while its agent is in a
 /// turn, beside each time its harness reports: a command's shell that lives this long is
-/// seen, and what it started is then known by it after it has gone. One reading of every
-/// process takes about half a millisecond.
-const WRITE_DOWN_EVERY: Duration = Duration::from_millis(250);
+/// seen, and what it started is then known by it after it has gone. One snapshot serves all
+/// active members and commits in one SQLite transaction.
+const WRITE_DOWN_EVERY: Duration = Duration::from_millis(1500);
 
 impl BoardRuntime {
     /// The terminals whose own program runs now: each member's, by the unique id of that
@@ -222,32 +222,6 @@ impl BoardRuntime {
         Some(cf_process::identity::theirs(&live, &seen, Some(identities.me), &|_| false))
     }
 
-    /// Writes these down as a member's, each once, for one of its terminals (by the unique
-    /// id of that terminal's own program).
-    fn write_down(
-        &self,
-        member_id: i64,
-        identities: &Identities,
-        theirs: &[cf_process::identity::Identity],
-        terminal: u64,
-    ) {
-        for one in theirs {
-            if one.unique != identities.me {
-                let _ = self.board.ledger().member_process_seen(
-                    member_id,
-                    &cf_ledger::SeenProcess {
-                        boot: identities.boot.clone(),
-                        pid: one.pid,
-                        unique: one.unique,
-                        version: one.version,
-                        closed: cf_ledger::Closed::No,
-                        terminal,
-                    },
-                );
-            }
-        }
-    }
-
     /// Sees to what a member's earlier terminals left running, just before its next one is
     /// started. Returns what there is to say of it on the member's line.
     ///
@@ -289,15 +263,30 @@ impl BoardRuntime {
         use cf_ledger::Closed;
         use cf_process::identity::{self, Identity, Seen, Sent};
         let identities = self.identities.as_ref()?;
-        let runs = self
+        // Never touch processes belonging to another terminal of this member that is currently
+        // running (e.g. a sibling task terminal on a concurrent multi-task worker), while still
+        // cleaning up processes left behind by earlier dead terminals of this member.
+        let running_terminals: HashSet<u64> = self
             .programs()
             .known
             .iter()
             .filter(|known| known.member_id == member_id)
             .filter_map(|known| known.identity)
-            .any(|its| identity::of(its.pid).is_some_and(|now| now.unique == its.unique));
-        let rows = self.seen_of(member_id, identities);
-        if runs || rows.is_empty() {
+            .filter(|its| identity::of(its.pid).is_some_and(|now| now.unique == its.unique))
+            .map(|its| its.unique)
+            .collect();
+        let rows: Vec<SeenRow> = self
+            .seen_of(member_id, identities)
+            .into_iter()
+            .filter(|row| {
+                if running_terminals.is_empty() {
+                    true
+                } else {
+                    row.terminal != 0 && !running_terminals.contains(&row.terminal)
+                }
+            })
+            .collect();
+        if rows.is_empty() {
             return None;
         }
         // Nothing is written down here, so the rows are read once.
@@ -485,8 +474,33 @@ impl BoardRuntime {
         let Some(live) = cf_process::identity::all() else {
             return;
         };
-        for member_id in members {
-            let rows = self.seen_of(*member_id, identities);
+        let member_set: HashSet<i64> = members.iter().copied().collect();
+        let leaders_by_member: HashMap<i64, Vec<cf_process::identity::Identity>> = {
+            let mut by: HashMap<i64, Vec<cf_process::identity::Identity>> = HashMap::new();
+            for known in &self.programs().known {
+                if member_set.contains(&known.member_id) {
+                    if let Some(its) = known.identity {
+                        by.entry(known.member_id).or_default().push(its);
+                    }
+                }
+            }
+            by
+        };
+        let all_leaders: Vec<cf_process::identity::Identity> =
+            leaders_by_member.values().flat_map(|list| list.iter().copied()).collect();
+        // One session pass across the single OS snapshot for every active leader combined.
+        let sessions = cf_process::identity::sessions_from(&live, &all_leaders);
+        let live_leader_uniques: HashSet<u64> = all_leaders
+            .iter()
+            .filter(|leader| cf_process::identity::of(leader.pid).is_some_and(|now| now.unique == leader.unique))
+            .map(|leader| leader.unique)
+            .collect();
+
+        let mut drops: Vec<(i64, Vec<(u64, u32)>)> = Vec::new();
+        let mut inserts: Vec<(i64, cf_ledger::SeenProcess)> = Vec::new();
+
+        for &member_id in members {
+            let rows = self.seen_of(member_id, identities);
             let mut seen: Vec<cf_process::identity::Seen> = rows.iter().map(|row| row.seen).collect();
             // What a terminal that runs now starts is known by what was written down for
             // it, and not by what is left of a terminal a host has dealt with: what that
@@ -502,48 +516,60 @@ impl BoardRuntime {
                 if matter.len() < seen.len() {
                     let gone: Vec<(u64, u32)> =
                         seen.iter().filter(|row| !matter.contains(row)).map(|row| (row.unique, row.version)).collect();
-                    let _ = self.board.ledger().member_processes_drop(*member_id, &identities.boot, &gone);
+                    drops.push((member_id, gone));
                     seen = matter;
                 }
             }
-            // Those the store does not hold yet, each written under its terminal: first
-            // what is in the session of a terminal's program that runs (that terminal's),
-            // then what is theirs by the rows of each terminal.
-            let mut write = |theirs: Vec<cf_process::identity::Identity>, terminal: u64| {
-                let new: Vec<cf_process::identity::Identity> = theirs
-                    .into_iter()
-                    .filter(|one| {
-                        !seen.contains(&cf_process::identity::Seen { unique: one.unique, version: one.version })
-                    })
-                    .collect();
-                seen.extend(
-                    new.iter().map(|one| cf_process::identity::Seen { unique: one.unique, version: one.version }),
-                );
-                self.write_down(*member_id, identities, &new, terminal);
+            let mut seen_set: HashSet<cf_process::identity::Seen> = seen.into_iter().collect();
+            let mut queue = |theirs: Vec<cf_process::identity::Identity>, terminal: u64| {
+                for one in theirs {
+                    if one.unique == identities.me {
+                        continue;
+                    }
+                    let key = cf_process::identity::Seen { unique: one.unique, version: one.version };
+                    if seen_set.insert(key) {
+                        inserts.push((
+                            member_id,
+                            cf_ledger::SeenProcess {
+                                boot: identities.boot.clone(),
+                                pid: one.pid,
+                                unique: one.unique,
+                                version: one.version,
+                                closed: cf_ledger::Closed::No,
+                                terminal,
+                            },
+                        ));
+                    }
+                }
             };
-            let leaders: Vec<cf_process::identity::Identity> = self
-                .programs()
-                .known
-                .iter()
-                .filter(|known| known.member_id == *member_id)
-                .filter_map(|known| known.identity)
-                .collect();
-            // Only a terminal whose own program still runs: the same process, by its unique
-            // id, and not one that took its number.
+            let leaders = leaders_by_member.get(&member_id).map(Vec::as_slice).unwrap_or(&[]);
             let lives = |terminal: u64| {
-                leaders.iter().any(|leader| {
-                    leader.unique == terminal
-                        && cf_process::identity::of(leader.pid).is_some_and(|now| now.unique == leader.unique)
-                })
+                leaders.iter().any(|leader| leader.unique == terminal && live_leader_uniques.contains(&terminal))
             };
-            for leader in leaders.iter().filter(|leader| lives(leader.unique)) {
-                write(cf_process::identity::in_session_of(leader), leader.unique);
+            for leader in leaders.iter().filter(|leader| live_leader_uniques.contains(&leader.unique)) {
+                if let Some(in_sess) = sessions.get(&leader.unique) {
+                    queue(in_sess.clone(), leader.unique);
+                }
             }
             for (terminal, rows) in open.into_iter().filter(|(terminal, _)| lives(*terminal)) {
                 let theirs = cf_process::identity::theirs(&live, &rows, Some(identities.me), &|_| true);
-                write(theirs, terminal);
+                queue(theirs, terminal);
             }
         }
+
+        if drops.is_empty() && inserts.is_empty() {
+            return;
+        }
+        let ledger = self.board.ledger();
+        let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+            for (member_id, gone) in &drops {
+                ledger.member_processes_drop(*member_id, &identities.boot, gone)?;
+            }
+            for (member_id, seen_proc) in &inserts {
+                ledger.member_process_seen(*member_id, seen_proc)?;
+            }
+            Ok(())
+        });
     }
 
     /// The members whose agent is in a turn have their terminals' processes written down
