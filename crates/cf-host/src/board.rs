@@ -131,6 +131,13 @@ enum FailoverOutcome {
     NotEligible,
 }
 
+/// Logs a non-fatal board/ledger/filesystem side-effect error instead of swallowing it silently (`ARCH-10`).
+fn warn_err<T, E: std::fmt::Display>(op: &'static str, res: Result<T, E>) {
+    if let Err(err) = res {
+        tracing::warn!(op, error = %err, "board side-effect failed");
+    }
+}
+
 /// The exit code of a host a test stopped at a step of a change (`BoardConfig::crash_at`).
 pub const CRASHED: i32 = 86;
 
@@ -585,7 +592,10 @@ impl BoardRuntime {
         // nothing that runs now.
         let identities = Identities::read();
         if let Some(identities) = &identities {
-            let _ = board.ledger().member_processes_forget_other_runs(&identities.boot);
+            warn_err(
+                "member_processes_forget_other_runs",
+                board.ledger().member_processes_forget_other_runs(&identities.boot),
+            );
         }
         let runtime = Self {
             board,
@@ -674,12 +684,15 @@ impl BoardRuntime {
                 cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
             let harness = self.harnesses.get(one.harness.as_str()).cloned();
             let launch_dir = self.launch_dir(&project, &member, PaneKey::own(member.id));
-            let _ = said::copy(
-                ledger,
-                harness.as_deref(),
-                &folders.place(&cwd, Some(&launch_dir)),
-                one,
-                SystemClock.now_ms(),
+            warn_err(
+                "said_copy",
+                said::copy(
+                    ledger,
+                    harness.as_deref(),
+                    &folders.place(&cwd, Some(&launch_dir)),
+                    one,
+                    SystemClock.now_ms(),
+                ),
             );
         }
     }
@@ -765,20 +778,23 @@ impl BoardRuntime {
         if written.as_ref().is_none_or(|(on, was)| on != harness_id || *was != name) {
             let now = SystemClock.now_ms();
             let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
-            let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                keep_the_conversation_left(
-                    ledger,
-                    &member,
-                    key,
-                    (harness_id, &name),
-                    written,
-                    began_at_ms,
-                    (model.as_deref(), effort.as_deref()),
-                    now,
-                )?;
-                ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
-                ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
-            });
+            warn_err(
+                "record_conversation_set",
+                ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                    keep_the_conversation_left(
+                        ledger,
+                        &member,
+                        key,
+                        (harness_id, &name),
+                        written,
+                        began_at_ms,
+                        (model.as_deref(), effort.as_deref()),
+                        now,
+                    )?;
+                    ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
+                    ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
+                }),
+            );
         }
         if key.task.is_none() && named_in == NamedIn::Record {
             self.copy_said(&[said::Conversation { member_id: member.id, harness: harness_id.to_owned(), name }]);
@@ -821,7 +837,7 @@ impl BoardRuntime {
         let lived: Vec<(i64, u64)> =
             std::mem::take(&mut *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for (member_id, terminal) in lived {
-            let _ = self.board.ledger().member_processes_closed(member_id, terminal);
+            warn_err("member_processes_closed", self.board.ledger().member_processes_closed(member_id, terminal));
         }
     }
 
@@ -1275,20 +1291,29 @@ impl BoardRuntime {
                 let now = SystemClock.now_ms();
                 let written = ledger.conversation_of(member.id, of_task).ok().flatten();
                 let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
-                let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
-                    keep_the_conversation_left(
-                        ledger,
-                        member,
-                        key,
-                        (&harness, session),
-                        written,
-                        began_at_ms,
-                        (runs.model.as_deref(), runs.effort.as_deref()),
-                        now,
-                    )?;
-                    ledger.conversation_set(member.id, of_task, &harness, session, now)?;
-                    ledger.conversation_launched(member.id, of_task, runs.model.as_deref(), runs.effort.as_deref(), now)
-                });
+                warn_err(
+                    "agent_conversation_set",
+                    ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                        keep_the_conversation_left(
+                            ledger,
+                            member,
+                            key,
+                            (&harness, session),
+                            written,
+                            began_at_ms,
+                            (runs.model.as_deref(), runs.effort.as_deref()),
+                            now,
+                        )?;
+                        ledger.conversation_set(member.id, of_task, &harness, session, now)?;
+                        ledger.conversation_launched(
+                            member.id,
+                            of_task,
+                            runs.model.as_deref(),
+                            runs.effort.as_deref(),
+                            now,
+                        )
+                    }),
+                );
             }
         }
         let pure_ledger = is_pure_ledger_mutation(&call);
@@ -1666,7 +1691,7 @@ impl BoardRuntime {
                 // What its terminals left on the screen goes with it, and all grants are revoked.
                 let now = SystemClock.now_ms();
                 for gone in std::iter::once(&member).chain(backup.as_ref()) {
-                    let _ = board.ledger().run_grant_revoke_all_for_member(gone.id, now);
+                    warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
                     self.end_panes_of(gone.id);
                     self.forget_slots_of(gone.id);
                 }
@@ -1696,7 +1721,10 @@ impl BoardRuntime {
             BoardCall::MemberStop { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "stop a team member")?;
                 board.ledger().member_set_stopped(member.id, true)?;
-                let _ = board.ledger().run_grant_revoke_all_for_member(member.id, SystemClock.now_ms());
+                warn_err(
+                    "revoke_member_grants_stop",
+                    board.ledger().run_grant_revoke_all_for_member(member.id, SystemClock.now_ms()),
+                );
                 // Its terminals are ended (each task's, for a member that takes tasks), with
                 // everything they started. That is the person's doing, and does not count as a
                 // harness that ended by itself. Whether all of it is seen to be gone is part of
@@ -1741,7 +1769,10 @@ impl BoardRuntime {
                 let now = SystemClock.now_ms();
                 let (mut ended, mut all_ended) = (Vec::new(), true);
                 for member in board.ledger().members(project.id)? {
-                    let _ = board.ledger().run_grant_revoke_all_for_member(member.id, now);
+                    warn_err(
+                        "revoke_member_grants_close",
+                        board.ledger().run_grant_revoke_all_for_member(member.id, now),
+                    );
                     // Ended with everything they started, as a Stop ends them; the member is
                     // not marked as stopped, and comes back with the project. Named once,
                     // however many terminals it had.
@@ -1983,7 +2014,7 @@ impl BoardRuntime {
                     {
                         // A Chief's or a lead's turn is kept in the store, for a Switch.
                         if let (Some(read), None) = (brought.message, key.task) {
-                            let _ = self.board.ledger().turn_read(member.id, read);
+                            warn_err("turn_read", self.board.ledger().turn_read(member.id, read));
                         }
                         live.read_this_turn = Some(brought);
                     }
@@ -2136,7 +2167,7 @@ impl BoardRuntime {
             )));
         }
         let finished = self.board.accepted(task.id)?;
-        let _ = self.board.ledger().pending_handoff_clear(task.id);
+        warn_err("pending_handoff_clear_accept", self.board.ledger().pending_handoff_clear(task.id));
         // A task's terminal was started for it and ends with it. A lead's is its own across
         // its features, as the Chief's is, and goes on.
         if let Some(key) = key.filter(|key| key.task.is_some()) {
@@ -2227,24 +2258,27 @@ impl BoardRuntime {
         // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
         let now = SystemClock.now_ms();
         if let Some(live) = &live {
-            let _ = self.board.ledger().run_grant_revoke_token(&live.grant, now);
+            warn_err("revoke_live_grant", self.board.ledger().run_grant_revoke_token(&live.grant, now));
         }
-        let _ = self.board.ledger().run_grant_revoke_for(member_id, key.task, now);
+        warn_err("revoke_slot_grants", self.board.ledger().run_grant_revoke_for(member_id, key.task, now));
         // A Chief's or a lead's terminal ended in the middle of its turn: that turn is kept as
         // cut, with the brief it read in it, until a start of the member uses it up (a Switch
         // before then tells of it). By the person, unless the Switch ending it says otherwise.
         if key.task.is_none() {
             match live.as_ref().filter(|live| live.telling.in_turn()) {
                 Some(live) => {
-                    let _ = self.board.ledger().turn_cut(
-                        member_id,
-                        live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
-                        live.read_this_turn.as_ref().and_then(|brought| brought.message),
-                        text::CutBy::Person.code(),
+                    warn_err(
+                        "turn_cut",
+                        self.board.ledger().turn_cut(
+                            member_id,
+                            live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
+                            live.read_this_turn.as_ref().and_then(|brought| brought.message),
+                            text::CutBy::Person.code(),
+                        ),
                     );
                 }
                 None => {
-                    let _ = self.board.ledger().turn_ended(member_id);
+                    warn_err("turn_ended_on_end_pane", self.board.ledger().turn_ended(member_id));
                 }
             }
         }
@@ -2572,7 +2606,13 @@ impl BoardRuntime {
             .and_then(|slot| slot.live.as_ref())
             .is_some_and(|live| live.command_running || !live.telling.at_rest(now));
         if !waits {
-            let _ = self.switch_member(member_id);
+            if let Err(why) = self.switch_member(member_id) {
+                tracing::error!(member_id, error = %why, "deferred member switch failed; clearing pending switch");
+                warn_err("switch_clear_after_failure", self.board.ledger().switch_clear(member_id));
+                self.slots().entry(PaneKey::own(member_id)).or_default().start_error =
+                    Some(format!("its Switch could not be done: {why}"));
+                self.announce(member_id);
+            }
         }
     }
 
@@ -2778,21 +2818,29 @@ impl BoardRuntime {
             (!member.stopped && self.has_place_for(&member, key) && !self.is_paused(member.project_id))
                 .then_some(member)
         };
-        if can_start().is_none() {
-            return;
+        // Claim start eligibility under a quick `self.turn.try_lock()` first so we NEVER race
+        // with `ProjectResume` / `MemberStart` (which hold `self.turn` while starting members),
+        // then drop `self.turn` during `see_to_what_was_left` so slow leftover cleanup never
+        // stalls concurrent board calls (`ARCH-09`).
+        {
+            let _turn = match self.turn.try_lock() {
+                Ok(turn) => turn,
+                Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if can_start().is_none() {
+                return;
+            }
         }
         // Clean up leftovers from crashed earlier terminals OUTSIDE `self.turn` (`ARCH-09`).
         let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
-        // Not waited for: whoever holds the turn may be accepting this member's task, and the
-        // next pass comes in a moment.
-        let _turn = match self.turn.try_lock() {
-            Ok(turn) => turn,
-            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
-        };
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Looked at again, now that nothing else changes.
         if let Some(member) = can_start() {
             self.start_pane_with(&member, key, Some(seen_to));
+        } else if !seen_to.ended.is_empty() {
+            // Preserve any processes we just ended so the next start still tells the agent.
+            self.slots().entry(key).or_default().ended_before.extend(seen_to.ended);
         }
     }
 
@@ -2980,6 +3028,13 @@ impl BoardRuntime {
         let slot = slots.entry(key).or_default();
         match started {
             Ok((live, pane)) => {
+                tracing::info!(
+                    member_id = member.id,
+                    task_id = key.task,
+                    pane_id = %live.pane_id,
+                    harness = %member.harness,
+                    "member terminal started"
+                );
                 let old = slot.ended_pane.take();
                 slot.start_error = None;
                 slot.told_unread = false;
@@ -3002,6 +3057,13 @@ impl BoardRuntime {
                 self.rt.spawn(Arc::clone(self).watch(key, pane));
             }
             Err(why) => {
+                tracing::warn!(
+                    member_id = member.id,
+                    task_id = key.task,
+                    harness = %member.harness,
+                    failed_starts = slot.failed_starts + 1,
+                    "member terminal start failed"
+                );
                 // Counted like a harness that ended at start: not tried over and over.
                 slot.failed_starts += 1;
                 // On one line, whatever the system wrote: a member is shown on one.
@@ -3113,7 +3175,16 @@ impl BoardRuntime {
         if !stopped {
             // Outgoing writer could not be confirmed stopped: keep `pending_handoffs` durable,
             // refuse to start the backup on the shared project folder, and alert the person.
-            let _ = self.board.failover_blocked_notice(key.member, task, &backup.name, why);
+            tracing::warn!(
+                member_id = key.member,
+                task_id = task,
+                backup_id = backup.id,
+                "failover blocked: outgoing terminal process tree not confirmed stopped"
+            );
+            warn_err(
+                "failover_blocked_notice",
+                self.board.failover_blocked_notice(key.member, task, &backup.name, why),
+            );
             if let Some(slot) = self.slots().get_mut(&key) {
                 slot.moving = false;
                 slot.told_unread = true;
@@ -3135,6 +3206,12 @@ impl BoardRuntime {
             return FailoverOutcome::NotEligible;
         };
         self.forget_slot(key);
+        tracing::info!(
+            from_member = key.member,
+            to_member = backup.id,
+            task_id = task,
+            "failover committed after confirmed stop"
+        );
         self.announce(key.member);
         self.announce(backup.id);
         // Its backup's terminal is started for it.
@@ -3497,14 +3574,20 @@ impl BoardRuntime {
             if live.telling.idle_seen() {
                 if let Some((of_task, harness, name)) = live.to_keep.take() {
                     let ledger = self.board.ledger();
-                    let _ = ledger.conversation_set(member_id, of_task, &harness, &name, SystemClock.now_ms());
+                    warn_err(
+                        "conversation_set",
+                        ledger.conversation_set(member_id, of_task, &harness, &name, SystemClock.now_ms()),
+                    );
                     let runs = &live.started_on.1;
-                    let _ = ledger.conversation_launched(
-                        member_id,
-                        of_task,
-                        runs.model.as_deref(),
-                        runs.effort.as_deref(),
-                        SystemClock.now_ms(),
+                    warn_err(
+                        "conversation_launched",
+                        ledger.conversation_launched(
+                            member_id,
+                            of_task,
+                            runs.model.as_deref(),
+                            runs.effort.as_deref(),
+                            SystemClock.now_ms(),
+                        ),
                     );
                 }
             }
@@ -3696,7 +3779,7 @@ impl BoardRuntime {
                 Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
                 None => Trouble::HarnessError { said: said.as_deref() },
             };
-            let _ = me.board.tell_of(key.member, key.task, &trouble);
+            warn_err("tell_of_error_stood", me.board.tell_of(key.member, key.task, &trouble));
             let closing = me.closing.load(std::sync::atomic::Ordering::SeqCst);
             let mut named_in_record = None;
             let mut copy_now = None;
@@ -3823,26 +3906,32 @@ impl BoardRuntime {
         if let Some(refusal) = refusal {
             let refused = Refused::of(&refusal, SystemClock.now_ms());
             if self.moved_to_backup(key, &refused.why()) == FailoverOutcome::NotEligible {
-                let _ = self.board.tell_of(
-                    key.member,
-                    key.task,
-                    &Trouble::Refused { why: &refused.reason, said: &refused.said },
+                warn_err(
+                    "tell_of_refused",
+                    self.board.tell_of(
+                        key.member,
+                        key.task,
+                        &Trouble::Refused { why: &refused.reason, said: &refused.said },
+                    ),
                 );
             }
             return None;
         }
         match last_reply {
             None => {
-                let _ = self.board.turn_ended(key.member, key.task);
+                warn_err("turn_ended_known", self.board.turn_ended(key.member, key.task));
                 None
             }
             Some(LastReply::WithReport) => {
-                let _ = self.board.turn_ended_saying_its_first_line(key.member, key.task, line);
+                warn_err(
+                    "turn_ended_saying_first_line",
+                    self.board.turn_ended_saying_its_first_line(key.member, key.task, line),
+                );
                 None
             }
             Some(LastReply::File(path)) => match said_since(&path, began) {
                 Some(said) => {
-                    let _ = self.board.turn_ended_saying(key.member, key.task, Some(&said));
+                    warn_err("turn_ended_saying_file", self.board.turn_ended_saying(key.member, key.task, Some(&said)));
                     None
                 }
                 None if self.board.turn_end_counts(key.member, key.task).unwrap_or(false) => Some(path),
@@ -3969,7 +4058,11 @@ impl BoardRuntime {
             slot.moving = gave_up.is_some() && key.task.is_some();
             replaced_ended = slot.ended_pane.replace(live.pane_id);
         }
-        let _ = self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms());
+        warn_err(
+            "revoke_grant_on_pane_end",
+            self.board.ledger().run_grant_revoke_token(&revoked_grant, SystemClock.now_ms()),
+        );
+        tracing::info!(member_id, task_id = key.task, pane_id, "member terminal ended");
         self.input_owner.forget(pane_id);
         self.drop_ended_pane(replaced_ended);
         // Its member cannot run its task: the task goes to the member's backup, if it has one.
@@ -3984,7 +4077,10 @@ impl BoardRuntime {
         if !self.closing.load(std::sync::atomic::Ordering::SeqCst) {
             if let Ok(Some(member)) = self.board.ledger().member(member_id) {
                 if let Ok(Some(_)) = self.board.under_way_with_nothing_to_read(&member, key.task) {
-                    let _ = self.board.tell_of(member_id, key.task, &Trouble::TerminalEnded);
+                    warn_err(
+                        "tell_of_terminal_ended",
+                        self.board.tell_of(member_id, key.task, &Trouble::TerminalEnded),
+                    );
                 }
             }
         }

@@ -50,6 +50,7 @@ You only, from a terminal of your own
   cf4 screen <name> [<T-n>]           what a team member's terminal shows now: a member that
                                       takes tasks has one for each task it holds
   cf4 host stop                       end the host and every terminal it runs
+  cf4 doctor                          content-free diagnostic report of host, store, logs & harnesses
   cf4 project add [<folder>] [--name <name>]
   cf4 project list                    each project's short name, its name, its folder
   cf4 project resume                  bring a paused project's team back, each in its own
@@ -139,6 +140,8 @@ pub enum Command {
         task: Option<String>,
     },
     HostStop,
+    /// Content-free diagnostic report of host, SQLite store, logs, and harnesses (`ARCH-10`).
+    Doctor,
     /// Run on the host's computer by ssh: this program's input and output joined to the host.
     Relay,
     /// The host of another computer, reached through `ssh <ssh>` running `far` there (`cf4
@@ -456,6 +459,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["host", "stop"] => {
             no_more(&all, 2, &written)?;
             Command::HostStop
+        }
+        ["doctor", ..] => {
+            no_more(&all, 1, "doctor")?;
+            Command::Doctor
         }
         ["relay", ..] => {
             no_more(&all, 1, "relay")?;

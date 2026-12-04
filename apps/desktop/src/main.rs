@@ -64,11 +64,24 @@ fn host_beside(dir: &Path, exe_suffix: &str) -> Option<PathBuf> {
     beside.is_file().then_some(beside)
 }
 
+/// Opens `<cf_home>/logs/host-stderr.log` for desktop-spawned `cf-host` stderr, truncating
+/// when it grows past 1 MiB so host crash/startup output is preserved without unbounded growth (`ARCH-10`).
+fn host_stderr_stdio(env: &Env) -> std::process::Stdio {
+    let Some(home) = env.cf_home() else {
+        return std::process::Stdio::null();
+    };
+    let path = cf_host::log::host_stderr_path(&home);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1024 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    cf_host::log::open_private_log(&path).map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null())
+}
+
 /// Starts the host as a program of its own, which goes on when the window is closed, with the
 /// environment of the person's login shell over the window's (`cf_host::login`), as a terminal
 /// has it: the Finder gives an app the PATH `/usr/bin:/bin:/usr/sbin:/sbin` and little else.
 #[allow(clippy::disallowed_methods, reason = "the host is started to outlive this program, not run to its end")]
-fn start_host(program: &PathBuf, socket: &PathBuf, login: &cf_host::login::Login) -> Result<(), String> {
+fn start_host(program: &PathBuf, socket: &PathBuf, env: &Env, login: &cf_host::login::Login) -> Result<(), String> {
     if let Some(said) = &login.unanswered {
         let _ = writeln!(std::io::stderr(), "consensflow4: {said}");
     }
@@ -79,7 +92,7 @@ fn start_host(program: &PathBuf, socket: &PathBuf, login: &cf_host::login::Login
         .arg(socket)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stderr(host_stderr_stdio(env));
     #[cfg(unix)]
     {
         // A group of its own: what ends this window's group does not end the host.
@@ -117,7 +130,7 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
             let login = tokio::task::spawn_blocking(move || cf_host::login::environment(&env, cf_host::login::LIMIT))
                 .await
                 .unwrap_or_default();
-            start_host(program, &shell.socket, &login)?;
+            start_host(program, &shell.socket, &shell.env, &login)?;
             let mut tries = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;

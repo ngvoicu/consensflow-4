@@ -20,9 +20,11 @@ cf-base.workspace = true
 cf-engine.workspace = true
 cf-harness.workspace = true
 cf-host.workspace = true
+cf-ledger.workspace = true
 # ssh, for a host on another computer (cf4 remote).
 cf-process.workspace = true
 cf-proto.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 vt100.workspace = true

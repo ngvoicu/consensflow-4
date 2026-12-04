@@ -1,10 +1,11 @@
 pub mod board;
 pub mod client;
-mod found;
+pub mod found;
 pub mod history;
 pub mod images;
 mod launch_files;
 pub mod lease;
+pub mod log;
 pub mod login;
 pub mod models;
 pub mod registry;

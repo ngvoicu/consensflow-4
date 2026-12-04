@@ -11,7 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 use thiserror::Error;
 
 /// The store's layout as this code reads and writes it, made whole when the store is new.
-const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// The first layout a store is brought up from (the owner, 2026-12-01: "preserve the previous
 /// board layout before asking me to put a real project on it"). A store of it or of a later
@@ -1043,6 +1043,48 @@ fn layout_26_whole(conn: &Connection) -> Result<String, LedgerError> {
          );\n",
     );
     Ok(sql)
+}
+
+/// Content-free read-only diagnostic summary of a SQLite ledger file (`cf4 doctor`, `ARCH-10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerHealth {
+    pub schema_version: i64,
+    pub expected_schema_version: i64,
+    pub integrity_ok: bool,
+    pub integrity_detail: String,
+    pub projects_count: i64,
+    pub open_tasks_count: i64,
+    pub active_run_grants: i64,
+    pub pending_handoffs: i64,
+}
+
+/// Inspects an existing ledger file strictly read-only (never creates or migrates the database).
+pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.pragma_update(None, "busy_timeout", 2000);
+    let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let integrity_detail: String =
+        conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)).unwrap_or_else(|e| e.to_string());
+    let integrity_ok = integrity_detail.eq_ignore_ascii_case("ok");
+    let count_of = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap_or(0) };
+    let projects_count = count_of("SELECT COUNT(*) FROM projects");
+    let open_tasks_count =
+        count_of("SELECT COUNT(*) FROM tasks WHERE state NOT IN ('backlog', 'lined', 'finished', 'checked')");
+    let active_run_grants = count_of("SELECT COUNT(*) FROM run_grants WHERE revoked_at_ms IS NULL");
+    let pending_handoffs = count_of("SELECT COUNT(*) FROM pending_handoffs");
+    Ok(LedgerHealth {
+        schema_version,
+        expected_schema_version: SCHEMA_VERSION,
+        integrity_ok,
+        integrity_detail,
+        projects_count,
+        open_tasks_count,
+        active_run_grants,
+        pending_handoffs,
+    })
 }
 
 impl Ledger {
@@ -3321,5 +3363,11 @@ mod tests {
         assert_eq!(store.task_dependencies_of(3).unwrap(), [1, 2]);
         assert_eq!(store.task_dependents_of(1).unwrap(), [3]);
         assert_eq!(store.task_dependencies_unfinished(3).unwrap(), [1, 2]);
+
+        // Read-only health inspection
+        let health = inspect_readonly(&path).unwrap();
+        assert_eq!(health.schema_version, SCHEMA_VERSION);
+        assert!(health.integrity_ok);
+        assert_eq!(health.projects_count, 1);
     }
 }

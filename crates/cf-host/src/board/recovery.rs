@@ -163,7 +163,7 @@ fn open_by_terminal(rows: &[SeenRow]) -> std::collections::BTreeMap<u64, Vec<cf_
 /// turn, beside each time its harness reports: a command's shell that lives this long is
 /// seen, and what it started is then known by it after it has gone. One snapshot serves all
 /// active members and commits in one SQLite transaction.
-const WRITE_DOWN_EVERY: Duration = Duration::from_millis(1500);
+const WRITE_DOWN_EVERY: Duration = Duration::from_millis(500);
 
 impl BoardRuntime {
     /// The terminals whose own program runs now: each member's, by the unique id of that
@@ -186,7 +186,9 @@ impl BoardRuntime {
     /// with nobody there, as after a killed host, and is ended at the member's next start.
     pub(super) fn ended_by_the_host(&self, member_id: i64, terminal: Option<u64>) {
         if let Some(terminal) = terminal {
-            let _ = self.board.ledger().member_processes_closed(member_id, terminal);
+            if let Err(err) = self.board.ledger().member_processes_closed(member_id, terminal) {
+                tracing::warn!(member_id, terminal, error = %err, "failed to mark terminal processes closed");
+            }
         }
     }
 
@@ -561,7 +563,7 @@ impl BoardRuntime {
             return;
         }
         let ledger = self.board.ledger();
-        let _ = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+        if let Err(err) = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
             for (member_id, gone) in &drops {
                 ledger.member_processes_drop(*member_id, &identities.boot, gone)?;
             }
@@ -569,7 +571,9 @@ impl BoardRuntime {
                 ledger.member_process_seen(*member_id, seen_proc)?;
             }
             Ok(())
-        });
+        }) {
+            tracing::warn!(drops = drops.len(), inserts = inserts.len(), error = %err, "failed to persist seen processes batch");
+        }
     }
 
     /// The members whose agent is in a turn have their terminals' processes written down

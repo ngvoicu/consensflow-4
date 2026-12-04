@@ -253,9 +253,13 @@ impl HostServer {
                         Err(e) if is_transient_accept_error(&e) => {
                             // Never exit the host and kill live agent terminals on transient
                             // accept errors (e.g. EMFILE, ECONNABORTED, or rejected peer UID).
+                            tracing::warn!(error = %e, kind = ?e.kind(), "transient IPC accept error; backing off");
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            tracing::error!(error = %e, kind = ?e.kind(), "fatal IPC accept error; stopping host");
+                            break;
+                        }
                     }
                 }
             }
@@ -348,12 +352,20 @@ async fn forward_pane(
                 exit_sent = true;
                 vec![HostEvent::PaneExited { pane_id, exit_code }]
             }
-            Err(broadcast::error::RecvError::Lagged(_)) => {
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 let Some(pane) = pane.as_ref() else {
                     break;
                 };
                 let missed = pane.replay_since(Some(sent_seq));
                 let now = pane.snapshot();
+                tracing::info!(
+                    pane_id = %now.pane_id,
+                    skipped,
+                    from_seq = sent_seq,
+                    to_seq = missed.seq,
+                    truncated = missed.truncated,
+                    "pane output receiver lagged; sending resync"
+                );
                 sent_seq = missed.seq;
                 let mut events = vec![
                     HostEvent::PaneResync {
@@ -480,6 +492,7 @@ async fn handle_client(
         let line = match read {
             LineRead::Line(line) => line,
             LineRead::TooLong => {
+                tracing::warn!(max_bytes = wire::MAX_REQUEST_LINE_BYTES, "IPC request exceeded max frame size");
                 let res = HostResponse::Error {
                     code: "frame-too-large".to_owned(),
                     message: format!("IPC frame exceeded {} bytes", wire::MAX_REQUEST_LINE_BYTES),
@@ -497,6 +510,7 @@ async fn handle_client(
             Ok(frame @ WireFrame::Request { .. }) => frame,
             Ok(_) => continue,
             Err(err) => {
+                tracing::warn!(error = %err, "malformed IPC request frame");
                 // Report malformed frames explicitly when an id is recoverable, then drop unknown garbage.
                 if let Some(id) =
                     serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id")?.as_u64())

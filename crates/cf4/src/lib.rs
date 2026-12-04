@@ -12,6 +12,7 @@ use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
 
 pub mod args;
 pub mod demo;
+pub mod doctor;
 pub mod mcp;
 #[cfg(unix)]
 pub mod remote;
@@ -272,6 +273,19 @@ pub fn run(
             };
         }
         Command::Remote { ssh, far } => return remote(&socket, ssh, far, err),
+        Command::Doctor => {
+            if env.text("CF4_MEMBER").is_some() {
+                let _ = writeln!(err, "cf4: doctor is for the person alone, from outside a team member's terminal");
+                return 1;
+            }
+            let report = doctor::collect(env, &socket, &runtime);
+            if invocation.json {
+                let _ = writeln!(out, "{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            } else {
+                let _ = write!(out, "{}", doctor::render(&report));
+            }
+            return 0;
+        }
         _ => {}
     }
     // Stopping is asked of a host whatever ConsensFlow 4 it is of, so that one of another can
@@ -333,7 +347,8 @@ pub fn run(
         | Command::TurnSaid { .. }
         | Command::SessionRole { .. }
         | Command::Relay
-        | Command::Remote { .. } => 0,
+        | Command::Remote { .. }
+        | Command::Doctor => 0,
         Command::Mcp => {
             let role =
                 env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);

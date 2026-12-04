@@ -6638,4 +6638,36 @@ mod tests {
         let _ = caller_t2;
         assert_eq!(demo.board.ledger().task(t2.id).unwrap().unwrap().state, TaskState::Queued);
     }
+
+    #[test]
+    fn failover_candidate_and_blocked_notice_keep_task_on_original_owner_until_stop_confirmed() {
+        let demo = demo();
+        let w1_id = member_of(&demo.worker).id;
+        let _backup = demo
+            .board
+            .member_backup(
+                &Caller::Person,
+                &demo.project,
+                "w1",
+                Some("w1-backup"),
+                &Runs { harness: "pi", model: None, effort: None, model_name: None, args: &[] },
+                "pass-b1",
+            )
+            .unwrap();
+        let t1 = demo
+            .board
+            .task_new_routed(&demo.chief, &demo.project, "Build", "Do it.", MemberRole::Worker, Tier::Standard)
+            .unwrap();
+        assert_eq!(t1.assignee, Some(w1_id));
+
+        let candidate = demo.board.failover_candidate(w1_id, t1.id).unwrap().unwrap();
+        assert_eq!(candidate.name, "w1-backup");
+
+        // When outgoing terminal exit cannot be confirmed, failover_blocked_notice alerts both
+        // person and task owner while leaving the task assigned to w1 (no dual writers!).
+        demo.board.failover_blocked_notice(w1_id, t1.id, &candidate.name, "quota ran out").unwrap();
+        assert_eq!(demo.board.ledger().task(t1.id).unwrap().unwrap().assignee, Some(w1_id));
+        let for_person = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
+        assert!(for_person.iter().any(|m| m.body.contains("NOT moved to backup @w1-backup")), "{for_person:?}");
+    }
 }

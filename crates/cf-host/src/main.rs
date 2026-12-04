@@ -35,7 +35,18 @@ async fn main() -> ExitCode {
     let Some(home) = env.cf_home() else {
         return refuse("no home folder is known (HOME or CONSENSFLOW4_HOME)");
     };
+    let _ = cf_host::log::init(&home, env.text("CF4_LOG"));
+    let incarnation = uuid::Uuid::new_v4();
     let path = socket_path.unwrap_or_else(|| home.join("host.sock"));
+    tracing::info!(
+        %incarnation,
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        socket = %path.display(),
+        "cf-host starting"
+    );
     // The `cf4` command the agents run sits beside this program unless another is named.
     let Some(cf4) = cf4.or_else(|| {
         let beside = std::env::current_exe().ok()?.parent()?.join(format!("cf4{}", std::env::consts::EXE_SUFFIX));
@@ -78,7 +89,13 @@ async fn main() -> ExitCode {
         let _ = stop.send(true);
     });
     match server.run().await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(why) => refuse(why),
+        Ok(()) => {
+            tracing::info!(%incarnation, "cf-host stopped cleanly");
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            tracing::error!(%incarnation, error = %why, "cf-host exited with error");
+            refuse(why)
+        }
     }
 }
