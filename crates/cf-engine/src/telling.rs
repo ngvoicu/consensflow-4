@@ -63,22 +63,24 @@ pub enum Step {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum How {
-    /// The line is in the prompt; Enter has not been pressed.
-    LineInPrompt,
-    /// Enter was pressed, this many times.
-    Entered(u32),
-    /// A file or a command handed it in.
-    Door { grace_ms: u64 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Told {
-    /// The newest message this telling is for.
-    upto: i64,
-    at_ms: u64,
-    how: How,
+/// Explicit state machine for one delivery attempt (`ARCH-26`), making invalid flag
+/// combinations (such as `not_started` during `LineInPrompt` or stale `person_entered`
+/// after submission) unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DeliveryPhase {
+    /// No telling attempt is currently in flight.
+    #[default]
+    Idle,
+    /// The board's line is in the prompt; Enter has not yet been pressed by the board.
+    /// `person_entered` records whether the person pressed Enter (plain `\r` or Kitty
+    /// `\x1b[13u`/`\x1b[13;1u`, never inside paste) after the line went in.
+    LineInPrompt { upto: i64, at_ms: u64, person_entered: bool },
+    /// Enter was pressed `attempts` times; waiting `TYPED_GRACE_MS` for a turn to start.
+    Entered { upto: i64, at_ms: u64, attempts: u32 },
+    /// Handed in via a file or command door; waiting `grace_ms` for a turn to start.
+    HandedIn { upto: i64, at_ms: u64, grace_ms: u64, unsure: bool, stuck: bool },
+    /// Exhausted Enter retries with no turn started; waiting for person intervention.
+    NotStarted,
 }
 
 /// Whether these keys close a screen the person opened in a harness: Esc alone, as a key or
@@ -103,25 +105,17 @@ pub struct Telling {
     draft: UnsentInput,
     keys_at_ms: Option<u64>,
     session: Option<String>,
-    told: Option<Told>,
+    /// Current phase of the delivery attempt (`ARCH-26`).
+    phase: DeliveryPhase,
     /// The message this pane was last told of: the one its member is to be brought. What a
     /// pane was told is known here and nowhere else: it ends with the pane.
     told_upto: Option<i64>,
     /// How often the pane was told again of messages it had been told of and did not read.
     told_again: u32,
-    /// Enter was pressed as often as the board does and no turn started.
-    not_started: bool,
     command_failed: bool,
-    /// The person pressed Enter in the pane since the board's line went into its prompt.
-    person_entered: bool,
     /// The person ran a command of the harness's own, and nothing has said since that the
     /// screen it may have opened is closed.
     screen_open: bool,
-    /// The door's file has lain there longer than a harness takes to pick it up.
-    door_stuck: bool,
-    /// The harness's own command was stopped at its limit: whether it handed the line in is
-    /// not known.
-    unsure: bool,
     /// The harness's error has stood (not a retry in the middle of a turn, and the host's
     /// look at it is done): `Some(true)` when the pane may be told of a new message (a harness
     /// such as Devin stays in `error` at its prompt until the next message is sent);
@@ -148,15 +142,11 @@ impl Telling {
             draft: UnsentInput::default(),
             keys_at_ms: None,
             session: None,
-            told: None,
+            phase: DeliveryPhase::Idle,
             told_upto: None,
             told_again: 0,
-            not_started: false,
             command_failed: false,
-            person_entered: false,
             screen_open: false,
-            door_stuck: false,
-            unsure: false,
             error_stood: None,
         }
     }
@@ -180,13 +170,8 @@ impl Telling {
                 // itself (a background task that ended, a hook, Codex's moment of work as it
                 // starts), and the line is in the prompt still, owed its Enter.
                 if !self.line_waits_for_enter() {
-                    self.told = None;
+                    self.phase = DeliveryPhase::Idle;
                 }
-                self.not_started = false;
-                self.door_stuck = false;
-                self.unsure = false;
-                // What the person typed and did not send is in the prompt still, by the same
-                // reasoning: only Enter sends, and their own Enter ends the draft by itself.
             }
             Some(ProgramState::Blocked | ProgramState::Error) | None => {}
         }
@@ -228,7 +213,7 @@ impl Telling {
     pub fn at_rest(&self, now_ms: u64) -> bool {
         self.idle_seen
             && !self.in_turn
-            && self.told.is_none()
+            && matches!(self.phase, DeliveryPhase::Idle | DeliveryPhase::NotStarted)
             && self.may_write_with(now_ms, self.error_stood.is_some()).is_ok()
     }
 
@@ -237,15 +222,20 @@ impl Telling {
         self.keys_at_ms = Some(now_ms);
         // While the harness reports a question of its own (may it run this, which of these,
         // sign in), the keys go to the question and not to the prompt: the key that answers
-        // it is no draft, and an Enter there is not the Enter for a line in the prompt. The
-        // question takes them with it when it closes. A screen the person opened is another
-        // matter: nothing says it is really there, so what is typed then stays a draft.
-        if self.state == Some(ProgramState::Blocked) {
+        // it is no draft, and an Enter there is not the Enter for a line in the prompt.
+        let enter_sent = if self.state == Some(ProgramState::Blocked) {
             self.draft.feed_elsewhere(bytes);
+            false
         } else {
             self.draft.feed(bytes);
-            if bytes.contains(&b'\r') {
-                self.person_entered = true;
+            // Recognizes both plain `\r` and Kitty `\x1b[13u`/`\x1b[13;1u`, and ignores
+            // `\r` inside bracketed or multi-byte pastes (`ARCH-26`).
+            self.draft.take_enter_sent()
+        };
+        if enter_sent {
+            if let DeliveryPhase::LineInPrompt { person_entered, at_ms, .. } = &mut self.phase {
+                *person_entered = true;
+                *at_ms = now_ms;
             }
         }
         if self.draft.take_command_sent() {
@@ -253,11 +243,10 @@ impl Telling {
         } else if closes_a_screen(bytes) {
             self.screen_open = false;
         }
-        if self.not_started {
+        if self.phase == DeliveryPhase::NotStarted {
             // The person has had a hand in the pane: whatever kept the line from starting a
             // turn, they have seen it. The pane is told afresh once they leave it alone.
-            self.not_started = false;
-            self.told = None;
+            self.phase = DeliveryPhase::Idle;
             self.told_upto = None;
             self.told_again = 0;
         }
@@ -268,7 +257,7 @@ impl Telling {
     /// another try when somebody writes to it. A telling under way is left as it is, and
     /// so is one that waits on the person (no turn began; its harness did not take it).
     pub fn more_arrived(&mut self) {
-        if self.told.is_none() {
+        if self.phase == DeliveryPhase::Idle {
             self.told_upto = None;
             self.told_again = 0;
         }
@@ -292,22 +281,18 @@ impl Telling {
         // A line nobody pressed Enter on is in the prompt still, whoever read meanwhile: it
         // is owed its Enter, and is not forgotten for another line to be typed on top of it.
         if !self.line_waits_for_enter() {
-            self.told = None;
+            self.phase = DeliveryPhase::Idle;
         }
         self.told_again = 0;
         // What it was told of, it has read: whatever comes to the head next is told anew,
         // one that was the head before something went ahead of it too.
         self.told_upto = None;
-        self.not_started = false;
-        self.door_stuck = false;
-        // Whatever was in doubt about how the line got there: it got there.
-        self.unsure = false;
     }
 
     /// Whether the board's line is in the prompt with no Enter pressed on it, by the board
     /// or by the person.
     fn line_waits_for_enter(&self) -> bool {
-        !self.person_entered && matches!(self.told, Some(Told { how: How::LineInPrompt, .. }))
+        matches!(self.phase, DeliveryPhase::LineInPrompt { person_entered: false, .. })
     }
 
     /// Whether the harness has reported idle, or the end of a turn, since it started.
@@ -368,10 +353,21 @@ impl Telling {
     /// waits for it; the name is from when a member read everything at once), `None` when it
     /// has read everything. `door_full` says the door's file is still there, not yet taken.
     pub fn next(&mut self, now_ms: u64, newest: Option<i64>, door_full: bool) -> Step {
-        if let Some(told) = self.told {
-            let since = now_ms.saturating_sub(told.at_ms);
-            match told.how {
-                How::LineInPrompt => {
+        match self.phase {
+            DeliveryPhase::Idle => {}
+            DeliveryPhase::NotStarted => return Step::Nothing,
+            DeliveryPhase::LineInPrompt { at_ms, person_entered, .. } => {
+                let since = now_ms.saturating_sub(at_ms);
+                if person_entered {
+                    // The person already pressed Enter on the board's line (`ARCH-26`): do NOT
+                    // send a duplicate Enter. Wait `TYPED_GRACE_MS` for the turn to start; if
+                    // nothing started, clear back to Idle so normal telling can resume once the
+                    // person leaves the pane alone.
+                    if since < TYPED_GRACE_MS {
+                        return Step::Nothing;
+                    }
+                    self.phase = DeliveryPhase::Idle;
+                } else {
                     let (Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. }) = self.way else {
                         return Step::Nothing;
                     };
@@ -382,42 +378,45 @@ impl Telling {
                     }
                     return Step::Nothing;
                 }
-                How::Entered(times) => {
-                    if since < TYPED_GRACE_MS {
-                        return Step::Nothing;
-                    }
-                    if times > self.enter_again {
-                        self.not_started = true;
-                        return Step::Nothing;
-                    }
-                    if self.may_write(now_ms).is_ok() {
-                        return Step::PressEnter;
+            }
+            DeliveryPhase::Entered { at_ms, attempts, .. } => {
+                let since = now_ms.saturating_sub(at_ms);
+                if since < TYPED_GRACE_MS {
+                    return Step::Nothing;
+                }
+                if attempts > self.enter_again {
+                    self.phase = DeliveryPhase::NotStarted;
+                    return Step::Nothing;
+                }
+                if self.may_write(now_ms).is_ok() {
+                    return Step::PressEnter;
+                }
+                return Step::Nothing;
+            }
+            DeliveryPhase::HandedIn { at_ms, grace_ms, unsure, .. } => {
+                let since = now_ms.saturating_sub(at_ms);
+                if door_full {
+                    // Not taken: nothing more can be handed in. Past the time a harness
+                    // takes over it, the member says so.
+                    if let DeliveryPhase::HandedIn { stuck, .. } = &mut self.phase {
+                        *stuck = since >= grace_ms;
                     }
                     return Step::Nothing;
                 }
-                How::Door { grace_ms } => {
-                    if door_full {
-                        // Not taken: nothing more can be handed in. Past the time a harness
-                        // takes over it, the member says so.
-                        self.door_stuck = since >= grace_ms;
-                        return Step::Nothing;
-                    }
-                    self.door_stuck = false;
-                    if since < grace_ms {
-                        return Step::Nothing;
-                    }
-                    // Handed in, and no turn started: this telling is over, unread. A command
-                    // that was stopped at its limit and started no turn did not hand it in:
-                    // it is not run again for this session.
-                    if std::mem::take(&mut self.unsure) {
-                        self.command_failed = true;
-                    }
-                    self.told = None;
+                if let DeliveryPhase::HandedIn { stuck, .. } = &mut self.phase {
+                    *stuck = false;
                 }
+                if since < grace_ms {
+                    return Step::Nothing;
+                }
+                // Handed in, and no turn started: this telling is over, unread. A command
+                // that was stopped at its limit and started no turn did not hand it in:
+                // it is not run again for this session.
+                if unsure {
+                    self.command_failed = true;
+                }
+                self.phase = DeliveryPhase::Idle;
             }
-        }
-        if self.not_started {
-            return Step::Nothing;
         }
 
         // What there is to tell: something no pane was told of, or, once more, something
@@ -452,7 +451,7 @@ impl Telling {
         }
     }
 
-    fn began(&mut self, now_ms: u64, upto: i64, how: How) {
+    fn record_told(&mut self, upto: i64) {
         if self.told_upto == Some(upto) {
             // Told of this one before, and not read.
             self.told_again += 1;
@@ -461,23 +460,24 @@ impl Telling {
             self.told_upto = Some(upto);
             self.told_again = 0;
         }
-        self.told = Some(Told { upto, at_ms: now_ms, how });
     }
 
     /// The line is in the prompt.
     pub fn line_typed(&mut self, now_ms: u64, upto: i64) {
-        self.person_entered = false;
-        self.began(now_ms, upto, How::LineInPrompt);
+        self.record_told(upto);
+        self.phase = DeliveryPhase::LineInPrompt { upto, at_ms: now_ms, person_entered: false };
     }
 
     pub fn enter_pressed(&mut self, now_ms: u64) {
-        if let Some(told) = &mut self.told {
-            told.at_ms = now_ms;
-            told.how = match told.how {
-                How::Entered(times) => How::Entered(times + 1),
-                How::LineInPrompt | How::Door { .. } => How::Entered(1),
-            };
-        }
+        self.phase = match self.phase {
+            DeliveryPhase::Entered { upto, attempts, .. } => {
+                DeliveryPhase::Entered { upto, at_ms: now_ms, attempts: attempts + 1 }
+            }
+            DeliveryPhase::LineInPrompt { upto, .. } | DeliveryPhase::HandedIn { upto, .. } => {
+                DeliveryPhase::Entered { upto, at_ms: now_ms, attempts: 1 }
+            }
+            other => other,
+        };
     }
 
     /// The door's file is written, or the harness's command ended well.
@@ -486,39 +486,39 @@ impl Telling {
             Way::Command { taken_within_ms, .. } => taken_within_ms,
             Way::Typed { .. } | Way::File => DOOR_GRACE_MS,
         };
-        self.began(now_ms, upto, How::Door { grace_ms });
+        self.record_told(upto);
+        self.phase = DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, unsure: false, stuck: false };
     }
 
     /// The harness's own command was stopped at its limit. It may have handed the line in
     /// before that, so the line is not typed on top; a turn that does not follow is what
     /// says it did not, and from then on the line is typed.
     pub fn handed_in_unsure(&mut self, now_ms: u64, upto: i64) {
-        self.handed_in(now_ms, upto);
-        self.unsure = true;
+        let grace_ms = match self.way {
+            Way::Command { taken_within_ms, .. } => taken_within_ms,
+            Way::Typed { .. } | Way::File => DOOR_GRACE_MS,
+        };
+        self.record_told(upto);
+        self.phase = DeliveryPhase::HandedIn { upto, at_ms: now_ms, grace_ms, unsure: true, stuck: false };
     }
 
     /// The harness's own command did not end well: from now on the line is typed.
     pub fn failed(&mut self) {
         self.command_failed = true;
-        self.told = None;
-        self.door_stuck = false;
+        self.phase = DeliveryPhase::Idle;
     }
 
     /// Why the member's unread messages are not getting to it, when they are not.
     pub fn held(&self, now_ms: u64, newest: Option<i64>) -> Option<Hold> {
         newest?;
-        if self.not_started {
-            return Some(Hold::ToldNotStarted);
-        }
-        if self.door_stuck {
-            return Some(Hold::DoorNotTaken);
-        }
-        if self.told.is_some() {
-            // Under way; a line that waits for its Enter says what it waits for.
-            return match self.told.map(|told| told.how) {
-                Some(How::LineInPrompt | How::Entered(_)) => self.may_write(now_ms).err(),
-                _ => None,
-            };
+        match self.phase {
+            DeliveryPhase::NotStarted => return Some(Hold::ToldNotStarted),
+            DeliveryPhase::HandedIn { stuck: true, .. } => return Some(Hold::DoorNotTaken),
+            DeliveryPhase::HandedIn { stuck: false, .. } => return None,
+            DeliveryPhase::LineInPrompt { .. } | DeliveryPhase::Entered { .. } => {
+                return self.may_write(now_ms).err();
+            }
+            DeliveryPhase::Idle => {}
         }
         if self.owed(newest).is_none() {
             if self.state == Some(ProgramState::Error) {
@@ -541,22 +541,22 @@ impl Telling {
                 earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
             }
         };
-        if let Some(told) = self.told {
-            match told.how {
-                How::LineInPrompt => {
-                    if let Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. } = self.way {
-                        consider(told.at_ms.saturating_add(enter_after_ms));
-                    }
-                }
-                How::Entered(_) => {
-                    if !self.not_started {
-                        consider(told.at_ms.saturating_add(TYPED_GRACE_MS));
-                    }
-                }
-                How::Door { grace_ms } => {
-                    consider(told.at_ms.saturating_add(grace_ms));
+        match self.phase {
+            DeliveryPhase::LineInPrompt { at_ms, person_entered: false, .. } => {
+                if let Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. } = self.way {
+                    consider(at_ms.saturating_add(enter_after_ms));
                 }
             }
+            DeliveryPhase::LineInPrompt { at_ms, person_entered: true, .. } => {
+                consider(at_ms.saturating_add(TYPED_GRACE_MS));
+            }
+            DeliveryPhase::Entered { at_ms, .. } => {
+                consider(at_ms.saturating_add(TYPED_GRACE_MS));
+            }
+            DeliveryPhase::HandedIn { at_ms, grace_ms, .. } => {
+                consider(at_ms.saturating_add(grace_ms));
+            }
+            DeliveryPhase::Idle | DeliveryPhase::NotStarted => {}
         }
         if matches!(self.state, Some(ProgramState::Idle | ProgramState::Done))
             || (self.state == Some(ProgramState::Error) && self.error_stood.is_some())
@@ -1355,5 +1355,32 @@ mod tests {
         assert_eq!(t.held(5000, Some(2)), Some(Hold::Errored));
         t.more_arrived();
         assert_eq!(t.next(5100, Some(2), false), Step::TypeLine { upto: 2 });
+    }
+
+    #[test]
+    fn kitty_enter_and_bracketed_paste_work_properly_during_line_in_prompt() {
+        // Kitty keyboard Enter (`\x1b[13u`) counts as person_entered and suppresses duplicate Enter.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1000, 1);
+        t.keys(1100, b"\x1b[13u");
+        // Even if the harness is slow to emit Working past enter_after_ms, no duplicate Enter is sent.
+        assert_eq!(t.next(1100 + 300, Some(1), false), Step::Nothing);
+        assert_eq!(t.next(1100 + TYPED_GRACE_MS - 1, Some(1), false), Step::Nothing);
+        t.status(1200, Some(Working));
+        t.read();
+        t.status(3000, Some(Done));
+        assert_eq!(t.next(60_000, None, false), Step::Nothing);
+
+        // A bracketed paste containing `\r` is NOT Enter: draft stays pending and board holds off.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1000, 1);
+        t.keys(1100, b"\x1b[200~foo\rbar\x1b[201~");
+        assert_eq!(t.held(1100 + PERSON_QUIET_MS, Some(1)), Some(Hold::UnsentInput));
+        // Even if the harness starts a background turn, line_waits_for_enter stays true (not cleared).
+        t.status(1200, Some(Working));
+        t.status(2000, Some(Done));
+        assert_eq!(t.held(2000 + PERSON_QUIET_MS, Some(1)), Some(Hold::UnsentInput));
     }
 }

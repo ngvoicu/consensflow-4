@@ -132,12 +132,74 @@ pub fn end_now(its: &Identity) -> Sent {
     send(its, sys::SIGKILL)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Packs a monotonic start timestamp (42 bits) and process ID (22 bits) into a collision-free
+/// per-boot unique identifier used by Linux (`/proc/<pid>/stat` starttime) and Windows
+/// (`GetProcessTimes` creation time) process identity implementations (`ARCH-28`).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn encode_time_unique(time_units: u64, pid: u32) -> u64 {
+    ((time_units & 0x03ff_ffff_ffff) << 22) | (u64::from(pid) & 0x003f_ffff)
+}
+
+/// Parses Linux `/proc/<pid>/stat` extracting `(ppid, starttime_ticks)`, handling arbitrary
+/// process names containing spaces or parentheses by scanning from the last `')'` (`ARCH-28`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_proc_stat(contents: &str) -> Option<(u32, u64)> {
+    let after_comm = contents.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    // Field 4 is ppid (index 1 after ')'); field 22 is starttime (index 19 after ')').
+    let starttime: u64 = fields.nth(17)?.parse().ok()?;
+    Some((ppid, starttime))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_send(its: &Identity, sig: rustix::process::Signal) -> Sent {
+    if its.pid <= 1 || its.pid == std::process::id() {
+        return Sent::Refused;
+    }
+    let Some(now) = of(its.pid) else {
+        return Sent::NotThere;
+    };
+    if now.unique != its.unique || now.version != its.version {
+        return Sent::NotThere;
+    }
+    let Some(pid) = i32::try_from(its.pid).ok().and_then(rustix::process::Pid::from_raw) else {
+        return Sent::Refused;
+    };
+    match rustix::process::kill_process(pid, sig) {
+        Ok(()) => Sent::Delivered,
+        Err(rustix::io::Errno::SRCH) => Sent::NotThere,
+        Err(_) => Sent::Refused,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn ask_to_end(its: &Identity) -> Sent {
+    linux_send(its, rustix::process::Signal::TERM)
+}
+
+#[cfg(target_os = "linux")]
+pub fn end_now(its: &Identity) -> Sent {
+    linux_send(its, rustix::process::Signal::KILL)
+}
+
+#[cfg(windows)]
+pub fn ask_to_end(its: &Identity) -> Sent {
+    crate::windows::terminate_verified(its.pid, its.unique, its.version)
+}
+
+#[cfg(windows)]
+pub fn end_now(its: &Identity) -> Sent {
+    crate::windows::terminate_verified(its.pid, its.unique, its.version)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn ask_to_end(_its: &Identity) -> Sent {
     Sent::Refused
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn end_now(_its: &Identity) -> Sent {
     Sent::Refused
 }
@@ -173,7 +235,64 @@ pub fn signals_work() -> bool {
     works && ended.is_ok_and(|status| !status.success())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn signals_work() -> bool {
+    let sleep_bin = if std::path::Path::new("/bin/sleep").is_file() { "/bin/sleep" } else { "/usr/bin/sleep" };
+    #[allow(clippy::disallowed_methods, reason = "a child of this program's own, to try the sending on")]
+    let child = crate::while_starting(|| {
+        std::process::Command::new(sleep_bin)
+            .arg("5")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let works = of(child.id()).is_some_and(|its| {
+        let another = Identity { version: its.version.wrapping_add(1), ..its };
+        let spared = ask_to_end(&another) == Sent::NotThere
+            && matches!(child.try_wait(), Ok(None))
+            && of(its.pid).is_some_and(|now| now.unique == its.unique);
+        spared && ask_to_end(&its) == Sent::Delivered
+    });
+    if !works {
+        let _ = child.kill();
+    }
+    let ended = child.wait();
+    works && ended.is_ok_and(|status| !status.success())
+}
+
+#[cfg(windows)]
+pub fn signals_work() -> bool {
+    #[allow(clippy::disallowed_methods, reason = "a child of this program's own, to try the sending on")]
+    let child = crate::while_starting(|| {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 6 127.0.0.1 > nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let works = of(child.id()).is_some_and(|its| {
+        let another = Identity { version: its.version.wrapping_add(1), ..its };
+        let spared = ask_to_end(&another) == Sent::NotThere
+            && matches!(child.try_wait(), Ok(None))
+            && of(its.pid).is_some_and(|now| now.unique == its.unique);
+        spared && ask_to_end(&its) == Sent::Delivered
+    });
+    if !works {
+        let _ = child.kill();
+    }
+    let ended = child.wait();
+    works && ended.is_ok_and(|status| !status.success())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn signals_work() -> bool {
     false
 }
@@ -206,7 +325,55 @@ pub fn of(pid: u32) -> Option<Identity> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn linux_raw(pid: u32) -> Option<(u32, u64, u64, u32)> {
+    let contents = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (ppid, starttime) = parse_linux_proc_stat(&contents)?;
+    let unique = encode_time_unique(starttime, pid);
+    let version = (starttime as u32) ^ pid;
+    Some((ppid, starttime, unique, version))
+}
+
+#[cfg(target_os = "linux")]
+pub fn of(pid: u32) -> Option<Identity> {
+    if pid == 0 {
+        return None;
+    }
+    let (ppid, starttime, unique, version) = linux_raw(pid)?;
+    let (starter, forker_version) = if ppid > 0 && ppid != pid {
+        linux_raw(ppid)
+            .filter(|(_, parent_start, parent_unique, _)| *parent_start <= starttime && *parent_unique < unique)
+            .map_or((0, 0), |(_, _, parent_unique, parent_version)| (parent_unique, parent_version))
+    } else {
+        (0, 0)
+    };
+    Some(Identity { pid, unique, starter, version, forker_version })
+}
+
+#[cfg(windows)]
+pub fn of(pid: u32) -> Option<Identity> {
+    if pid == 0 {
+        return None;
+    }
+    let creation = crate::windows::started(pid)?;
+    let unique = encode_time_unique(creation >> 10, pid);
+    let version = (creation & 0xffff_ffff) as u32;
+    let ppid = crate::windows::listed()?.into_iter().find(|(p, _)| *p == pid).map(|(_, ppid)| ppid).unwrap_or(0);
+    let (starter, forker_version) = if ppid > 0 && ppid != pid {
+        crate::windows::started(ppid)
+            .filter(|&parent_creation| parent_creation <= creation)
+            .map(|parent_creation| {
+                (encode_time_unique(parent_creation >> 10, ppid), (parent_creation & 0xffff_ffff) as u32)
+            })
+            .filter(|(parent_unique, _)| *parent_unique < unique)
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    Some(Identity { pid, unique, starter, version, forker_version })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn of(_pid: u32) -> Option<Identity> {
     None
 }
@@ -237,7 +404,25 @@ pub fn numbers() -> Option<Vec<u32>> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn numbers() -> Option<Vec<u32>> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut pids = Vec::new();
+    for entry in entries.flatten() {
+        if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()).filter(|&p| p > 0) {
+            pids.push(pid);
+        }
+    }
+    (!pids.is_empty()).then_some(pids)
+}
+
+#[cfg(windows)]
+pub fn numbers() -> Option<Vec<u32>> {
+    let pids: Vec<u32> = crate::windows::listed()?.into_iter().map(|(pid, _)| pid).filter(|&p| p > 0).collect();
+    (!pids.is_empty()).then_some(pids)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn numbers() -> Option<Vec<u32>> {
     None
 }
@@ -493,7 +678,23 @@ pub fn folder_of(its: &Identity) -> Folder {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn folder_of(its: &Identity) -> Folder {
+    let is_still = || of(its.pid).is_some_and(|now| now.unique == its.unique);
+    if !is_still() {
+        return Folder::Gone;
+    }
+    let cwd = std::fs::read_link(format!("/proc/{}/cwd", its.pid));
+    if !is_still() {
+        return Folder::Gone;
+    }
+    match cwd {
+        Ok(path) => Folder::In(path),
+        Err(_) => Folder::Unknown,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn folder_of(_its: &Identity) -> Folder {
     Folder::Unknown
 }
@@ -507,7 +708,62 @@ pub fn boot() -> Option<String> {
     (done.success() && !id.is_empty()).then_some(id)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn boot() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let trimmed = id.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+#[cfg(windows)]
+pub fn boot() -> Option<String> {
+    #[repr(C)]
+    struct SystemTimeOfDayInformation {
+        boot_time: i64,
+        current_time: i64,
+        time_zone_bias: i64,
+        time_zone_id: u32,
+        reserved: u32,
+        boot_time_bias: u64,
+        sleep_time_bias: u64,
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQuerySystemInformation(
+            info_class: u32,
+            info: *mut std::ffi::c_void,
+            length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    const SYSTEM_TIMEOFDAY_INFORMATION: u32 = 3;
+    let mut info = SystemTimeOfDayInformation {
+        boot_time: 0,
+        current_time: 0,
+        time_zone_bias: 0,
+        time_zone_id: 0,
+        reserved: 0,
+        boot_time_bias: 0,
+        sleep_time_bias: 0,
+    };
+    let size = u32::try_from(std::mem::size_of::<SystemTimeOfDayInformation>()).ok()?;
+    // SAFETY: `info` is a plain-data struct of `size` bytes; `NtQuerySystemInformation` writes at most `size` bytes.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_TIMEOFDAY_INFORMATION,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 || info.boot_time == 0 {
+        return None;
+    }
+    let stable_boot = (info.boot_time as u64).wrapping_sub(info.boot_time_bias);
+    Some(format!("win-boot-{stable_boot:016x}"))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn boot() -> Option<String> {
     None
 }
@@ -520,10 +776,11 @@ pub fn works() -> bool {
     let Some(me) = of(std::process::id()) else {
         return false;
     };
+    let sleep_bin = if std::path::Path::new("/bin/sleep").is_file() { "/bin/sleep" } else { "/usr/bin/sleep" };
     // A child of our own, held by its handle and ended by it: nothing else is signalled.
     #[allow(clippy::disallowed_methods, reason = "a child of this program's own, to try the reading on")]
     let child = crate::while_starting(|| {
-        std::process::Command::new("/bin/sleep")
+        std::process::Command::new(sleep_bin)
             .arg("5")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -539,7 +796,30 @@ pub fn works() -> bool {
     its.is_some_and(|its| its.unique != me.unique && its.starter == me.unique && its.forker_version == me.version)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn works() -> bool {
+    let Some(me) = of(std::process::id()) else {
+        return false;
+    };
+    #[allow(clippy::disallowed_methods, reason = "a child of this program's own, to try the reading on")]
+    let child = crate::while_starting(|| {
+        std::process::Command::new("cmd.exe")
+            .args(["/c", "ping -n 6 127.0.0.1 > nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    });
+    let Ok(mut child) = child else {
+        return false;
+    };
+    let its = of(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    its.is_some_and(|its| its.unique != me.unique && its.starter == me.unique && its.forker_version == me.version)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn works() -> bool {
     false
 }
@@ -800,5 +1080,25 @@ mod tests {
         let _ = crate::Program::new("kill").args(["-9", &left.to_string()]).output();
         let _ = std::fs::remove_file(&pid_file);
         let _ = std::fs::remove_file(&shell_file);
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_proc_stat_including_spaces_and_parens_in_comm() {
+        let stat = "4242 (my (weird) proc) S 1001 4242 1001 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345 67";
+        assert_eq!(parse_linux_proc_stat(stat), Some((1001, 987654)));
+        assert_eq!(parse_linux_proc_stat("malformed"), None);
+    }
+
+    #[test]
+    fn encodes_monotonic_time_unique_ids_for_linux_and_windows() {
+        let parent = encode_time_unique(1_000, 500);
+        let child = encode_time_unique(1_001, 200);
+        assert!(parent < child);
+        assert_ne!(encode_time_unique(1_000, 500), encode_time_unique(1_000, 501));
     }
 }

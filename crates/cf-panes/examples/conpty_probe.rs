@@ -84,7 +84,8 @@ async fn main() {
     let mut status = std::fs::File::create(a.out.join("status.log")).unwrap();
     let cwd = std::env::current_dir().unwrap();
 
-    let mut cfg = PaneConfig::new(a.program.clone(), cwd.to_string_lossy().to_string());
+    let mut cfg = PaneConfig::new(a.program.clone(), cwd.to_string_lossy().to_string())
+        .with_env(&cf_base::env::Env::from_process());
     cfg.args = a.args.clone();
     cfg.env = a.env.clone();
     let started = Instant::now();

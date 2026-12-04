@@ -128,7 +128,8 @@ async fn message_is_delivered(launch: Launch, receipt: &Path) {
         println!("[{}] NOT INSTALLED, nothing probed", launch.label);
         return;
     };
-    let mut cfg = PaneConfig::new(program, launch.cwd.to_string_lossy().to_string());
+    let mut cfg =
+        PaneConfig::new(program, launch.cwd.to_string_lossy().to_string()).with_env(&cf_base::env::Env::from_process());
     cfg.args = launch.args;
     cfg.env = launch.env;
     let pane = PaneHandle::spawn(cfg).unwrap();

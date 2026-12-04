@@ -1101,11 +1101,16 @@ impl BoardRuntime {
         self.board.project_for(caller, named, resolved_dir.as_deref())
     }
 
+    /// The host's environment snapshot passed down to spawned terminals (`ARCH-26`).
+    pub(crate) fn env(&self) -> &Env {
+        &self.cfg.env
+    }
+
     /// A folder that can be a project: any folder there is. It is written from the top, or
     /// from the person's home (`~`): a folder named any other way would be looked for in the
     /// place this host happens to run in.
     fn project_folder(&self, dir: &str) -> Result<String, BoardError> {
-        let home = self.cfg.env.path("HOME");
+        let home = self.cfg.env.user_home();
         let dir = cf_base::paths::from_home(dir, home.as_deref())
             .map_or_else(|| dir.to_owned(), |path| path.to_string_lossy().into_owned());
         if !Path::new(&dir).is_absolute() {

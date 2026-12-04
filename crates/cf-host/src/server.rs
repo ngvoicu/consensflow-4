@@ -598,6 +598,18 @@ async fn handle_client(
             HostRequest::Ping => HostResponse::Pong,
             HostRequest::PaneSpawn { program, args, cwd, env, cols, rows } => {
                 let mut cfg = PaneConfig::new(program, cwd);
+                if let Some(board) = &board {
+                    cfg = cfg.with_env(board.env());
+                } else {
+                    #[cfg(unix)]
+                    {
+                        cfg.inherit = Some(vec![("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into())]);
+                    }
+                    #[cfg(windows)]
+                    {
+                        cfg = cfg.with_env(&cf_base::env::Env::from_process());
+                    }
+                }
                 cfg.args = args;
                 cfg.env = env;
                 cfg.cols = cols;

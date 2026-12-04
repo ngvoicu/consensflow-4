@@ -122,7 +122,8 @@ mod windows_tests {
     fn a_program_that_asks_for_status_reports_hears_the_answer_before_the_terminals_description() {
         let folder = scratch("asks");
         let heard = folder.join("heard.bin");
-        let mut cfg = PaneConfig::new(std::env::current_exe().unwrap().to_string_lossy(), folder.to_string_lossy());
+        let mut cfg = PaneConfig::new(std::env::current_exe().unwrap().to_string_lossy(), folder.to_string_lossy())
+            .with_env(&cf_base::env::Env::from_process());
         cfg.args = ["--exact", "conpty::windows_tests::asker_in_a_pane", "--nocapture", "--test-threads=1"]
             .map(str::to_owned)
             .to_vec();
@@ -147,7 +148,8 @@ mod windows_tests {
         // The board types its one line into Claude Code's, Muse Code's and agy's terminals.
         let folder = scratch("typed");
         let got = folder.join("got.txt");
-        let mut cfg = PaneConfig::new("powershell.exe", folder.to_string_lossy());
+        let mut cfg =
+            PaneConfig::new("powershell.exe", folder.to_string_lossy()).with_env(&cf_base::env::Env::from_process());
         cfg.args = vec![
             "-NoProfile".to_owned(),
             "-Command".to_owned(),

@@ -396,13 +396,28 @@ pub fn known_session_leader(pid: u32) -> Option<Root> {
     known(pid).map(|root| Root { group: pid, session: pid, ..root })
 }
 
+/// Releases OS-level terminal process-group/job tracking resources (such as a Windows Job Object)
+/// after a pane's process exits naturally (`ARCH-28`).
+#[cfg(windows)]
+pub fn forget_terminal(root: &Root) {
+    crate::windows::forget_job(root);
+}
+
+#[cfg(not(windows))]
+pub fn forget_terminal(_root: &Root) {}
+
 #[cfg(unix)]
 fn signal(name: &str, all: &[Listed], chosen: &[Listed], me: u32) {
-    let pids: Vec<String> = chosen.iter().filter(|p| may_signal(all, p.pid, me)).map(|p| p.pid.to_string()).collect();
-    if pids.is_empty() {
-        return;
+    let sig = match name {
+        "TERM" => rustix::process::Signal::TERM,
+        "KILL" => rustix::process::Signal::KILL,
+        _ => return,
+    };
+    for p in chosen.iter().filter(|p| may_signal(all, p.pid, me)) {
+        if let Some(pid) = i32::try_from(p.pid).ok().and_then(rustix::process::Pid::from_raw) {
+            let _ = rustix::process::kill_process(pid, sig);
+        }
     }
-    let _ = Program::new("kill").arg(format!("-{name}")).args(pids).output();
 }
 
 /// What a process was started as, for whoever is told of it: its command line, on one

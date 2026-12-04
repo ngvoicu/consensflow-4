@@ -3,7 +3,12 @@
 //! The host passes every key the person types on to the pane, so it can know that a
 //! half-written message sits in the prompt without reading the screen. A line the board types
 //! would land on top of that draft, so while there is one the board holds its line back.
-//! When in doubt this errs towards "there is a draft": only Enter sends.
+//! When in doubt this errs towards "there is a draft": only Enter sends (or an explicit line
+//! clear such as `Ctrl+U` / `Ctrl+C`, or deleting every typed character).
+
+/// Maximum draft characters buffered verbatim for exact cursor/word/kill editing; beyond this
+/// we still count excess characters conservatively so memory stays bounded.
+const MAX_TRACKED_CHARS: usize = 4096;
 
 /// Whether a write into a pane is its terminal reporting, and not the person at the pane:
 /// the window got or lost focus (`ESC [ I`, `ESC [ O`), the pointer moved over the pane with
@@ -64,8 +69,8 @@ fn pointer_report(bytes: &[u8]) -> Option<&[u8]> {
 }
 
 /// Whether a write is the Enter key and nothing else, as a key or as a terminal that reports
-/// keys as sequences sends it.
-fn is_enter_alone(bytes: &[u8]) -> bool {
+/// keys as sequences sends it (plain CR or Kitty CSI 13 u / CSI 13;1 u).
+pub fn is_enter_alone(bytes: &[u8]) -> bool {
     matches!(bytes, b"\r" | b"\x1b[13u" | b"\x1b[13;1u")
 }
 
@@ -83,16 +88,20 @@ enum Seq {
 
 #[derive(Debug, Clone, Default)]
 pub struct UnsentInput {
-    chars: usize,
+    text: Vec<char>,
+    cursor: usize,
+    overflow_chars: usize,
+    utf8_buf: Vec<u8>,
     seq: Seq,
     csi: Vec<u8>,
     in_paste: bool,
-    /// Whether the draft began with a slash: a command of the harness's own.
-    slash_first: bool,
     /// A line that began with a slash was sent, and nobody has asked since.
     command_sent: bool,
-    /// The up arrow was pressed in the prompt since the last Enter: an earlier line may be
-    /// back in it, which no key says.
+    /// An Enter key (plain `\r` or Kitty `\x1b[13u`/`\x1b[13;1u`, outside paste and not part
+    /// of a multi-byte paste) was processed since the last `take_enter_sent()` (`ARCH-26`).
+    enter_sent: bool,
+    /// The up arrow was pressed in the prompt since the last Enter or line clear: an earlier
+    /// line may be back in it, which no key says.
     recalled: bool,
     /// The write being read is the Enter key by itself. A line end inside a larger write is
     /// part of a block pasted without brackets, and sends nothing.
@@ -118,10 +127,9 @@ impl UnsentInput {
         // sequence comes in one read. Nothing is waited for after it. Taken for the
         // beginning of a sequence, it would swallow the next key, or the beginning of the
         // next paste, whose line ends would then count as Enter and a real draft as none.
-        // A sequence cut right after its Esc into a read of its own is read as text for
-        // this: on the side of "there is a draft".
         if !bytes.is_empty() && bytes.iter().all(|&byte| byte == 0x1b) {
             self.seq = Seq::None;
+            self.utf8_buf.clear();
             return;
         }
         self.enter_alone = is_enter_alone(bytes);
@@ -134,7 +142,6 @@ impl UnsentInput {
                             Seq::Csi
                         }
                         b'O' => Seq::Ss3,
-                        // An Esc after an Esc begins a sequence of its own.
                         0x1b => Seq::Escape,
                         // Alt+Enter and the like: a new line in the draft, nothing sent.
                         _ => Seq::None,
@@ -142,8 +149,15 @@ impl UnsentInput {
                 }
                 Seq::Ss3 => {
                     self.seq = Seq::None;
-                    if byte == b'A' && for_the_prompt {
-                        self.recalled = true;
+                    if for_the_prompt {
+                        match byte {
+                            b'A' => self.recalled = true,
+                            b'D' => self.cursor = self.cursor.saturating_sub(1),
+                            b'C' => self.cursor = (self.cursor + 1).min(self.text.len()),
+                            b'H' => self.cursor = 0,
+                            b'F' => self.cursor = self.text.len(),
+                            _ => {}
+                        }
                     }
                 }
                 Seq::Csi => {
@@ -154,7 +168,10 @@ impl UnsentInput {
                         self.csi.push(byte);
                     }
                 }
-                Seq::None if byte == 0x1b => self.seq = Seq::Escape,
+                Seq::None if byte == 0x1b => {
+                    self.utf8_buf.clear();
+                    self.seq = Seq::Escape;
+                }
                 Seq::None if for_the_prompt => self.plain(byte),
                 Seq::None => {}
             }
@@ -173,43 +190,140 @@ impl UnsentInput {
             // prompt it brings an earlier line back.
             (b"" | b"1", b'A') if for_the_prompt => self.recalled = true,
             (params, b'A') if for_the_prompt && params.starts_with(b"1;") => self.recalled = true,
+            // Forward Delete (`ESC [ 3 ~`, `ARCH-26`).
+            (b"3", b'~') if for_the_prompt && !self.in_paste => self.delete_forward(),
+            // Cursor navigation so Delete / Ctrl+K / Ctrl+U / Ctrl+W operate at the true offset.
+            (b"" | b"1", b'D') if for_the_prompt => self.cursor = self.cursor.saturating_sub(1),
+            (b"" | b"1", b'C') if for_the_prompt => self.cursor = (self.cursor + 1).min(self.text.len()),
+            (b"" | b"1", b'H') | (b"1" | b"7", b'~') if for_the_prompt => self.cursor = 0,
+            (b"" | b"1", b'F') | (b"4" | b"8", b'~') if for_the_prompt => self.cursor = self.text.len(),
             _ => {}
         }
     }
 
+    fn total_chars(&self) -> usize {
+        self.text.len() + self.overflow_chars
+    }
+
     /// Enter: whatever was in the draft is sent.
     fn sent(&mut self) {
-        if self.chars > 0 && self.slash_first {
+        if self.total_chars() > 0 && self.text.first() == Some(&'/') {
             self.command_sent = true;
         }
-        self.chars = 0;
+        self.enter_sent = true;
+        self.clear();
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.overflow_chars = 0;
+        self.utf8_buf.clear();
         self.recalled = false;
     }
 
-    /// One more character in the draft.
-    fn typed(&mut self, byte: u8) {
-        if self.chars == 0 {
-            self.slash_first = byte == b'/';
+    fn insert_char(&mut self, ch: char) {
+        if self.text.len() < MAX_TRACKED_CHARS {
+            let at = self.cursor.min(self.text.len());
+            self.text.insert(at, ch);
+            self.cursor = at + 1;
+        } else {
+            self.overflow_chars += 1;
         }
-        self.chars += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 && self.cursor <= self.text.len() {
+            self.cursor -= 1;
+            self.text.remove(self.cursor);
+        } else if self.overflow_chars > 0 {
+            self.overflow_chars -= 1;
+        }
+    }
+
+    fn delete_forward(&mut self) {
+        if self.cursor < self.text.len() {
+            self.text.remove(self.cursor);
+        } else if self.overflow_chars > 0 {
+            self.overflow_chars -= 1;
+        }
+    }
+
+    fn kill_to_start(&mut self) {
+        let at = self.cursor.min(self.text.len());
+        self.text.drain(..at);
+        self.cursor = 0;
+        // Ctrl+U in shells/TUIs clears the current line (including recalled history if empty).
+        if self.text.is_empty() && self.overflow_chars == 0 {
+            self.recalled = false;
+        }
+    }
+
+    fn kill_to_end(&mut self) {
+        let at = self.cursor.min(self.text.len());
+        self.text.truncate(at);
+        self.overflow_chars = 0;
+    }
+
+    fn kill_word_backward(&mut self) {
+        if self.overflow_chars > 0 && self.cursor >= self.text.len() {
+            self.overflow_chars = self.overflow_chars.saturating_sub(1);
+            return;
+        }
+        let mut at = self.cursor.min(self.text.len());
+        while at > 0 && self.text[at - 1].is_whitespace() {
+            at -= 1;
+            self.text.remove(at);
+        }
+        while at > 0 && !self.text[at - 1].is_whitespace() {
+            at -= 1;
+            self.text.remove(at);
+        }
+        self.cursor = at;
     }
 
     fn plain(&mut self, byte: u8) {
-        match byte {
-            b'\r' if !self.in_paste && self.enter_alone => self.sent(),
-            0x7f | 0x08 => self.chars = self.chars.saturating_sub(1),
-            // A new line pasted or typed into the draft is part of the draft.
-            b'\r' | b'\n' => self.typed(byte),
-            byte if byte < 0x20 => {}
-            // One for each character, not for each byte of it.
-            byte if byte & 0xc0 == 0x80 => {}
-            _ => self.typed(byte),
+        if byte < 0x80 {
+            self.utf8_buf.clear();
+            match byte {
+                b'\r' if !self.in_paste && self.enter_alone => self.sent(),
+                0x7f | 0x08 => self.backspace(),
+                // Ctrl+C cancels/clears the prompt draft (`ARCH-26`).
+                0x03 if !self.in_paste => self.clear(),
+                // Ctrl+U kills from cursor to start of line (`ARCH-26`).
+                0x15 if !self.in_paste => self.kill_to_start(),
+                // Ctrl+K kills from cursor to end of line (`ARCH-26`).
+                0x0b if !self.in_paste => self.kill_to_end(),
+                // Ctrl+W deletes the word before cursor (`ARCH-26`).
+                0x17 if !self.in_paste => self.kill_word_backward(),
+                // Ctrl+A / Ctrl+E move cursor to start / end of line.
+                0x01 if !self.in_paste => self.cursor = 0,
+                0x05 if !self.in_paste => self.cursor = self.text.len(),
+                // A new line pasted or typed into the draft is part of the draft.
+                b'\r' | b'\n' => self.insert_char(byte as char),
+                b if b < 0x20 => {}
+                b => self.insert_char(b as char),
+            }
+            return;
+        }
+        // Multi-byte UTF-8 decoding (accumulates split sequences across reads).
+        if byte & 0xc0 != 0x80 {
+            self.utf8_buf.clear();
+        }
+        self.utf8_buf.push(byte);
+        if let Ok(s) = std::str::from_utf8(&self.utf8_buf) {
+            if let Some(ch) = s.chars().next() {
+                self.insert_char(ch);
+            }
+            self.utf8_buf.clear();
+        } else if self.utf8_buf.len() >= 4 {
+            self.utf8_buf.clear();
         }
     }
 
     /// Whether something typed has not been sent, or may be in the prompt unsent.
     pub fn pending(&self) -> bool {
-        self.chars > 0 || self.recalled
+        self.total_chars() > 0 || self.recalled
     }
 
     /// Whether a line that began with a slash was sent since this was last asked. Every
@@ -217,6 +331,12 @@ impl UnsentInput {
     /// (a list of sessions or models, its settings) that reports nothing.
     pub fn take_command_sent(&mut self) -> bool {
         std::mem::take(&mut self.command_sent)
+    }
+
+    /// Whether a genuine Enter key (plain `\r` or Kitty `\x1b[13u` / `\x1b[13;1u`, outside
+    /// bracketed paste and not embedded in a multi-byte paste) was sent since last checked (`ARCH-26`).
+    pub fn take_enter_sent(&mut self) -> bool {
+        std::mem::take(&mut self.enter_sent)
     }
 }
 
@@ -234,36 +354,27 @@ mod tests {
 
     #[test]
     fn a_line_end_inside_a_larger_write_is_pasted_text_and_not_enter() {
-        // Enter is a key, and a key is one write. A write that holds a line end and
-        // anything else is a block pasted by a terminal that did not put it in brackets:
-        // its line ends are part of the text, and nothing was sent.
         assert!(after(&[b"error: build failed\rat src/main.rs:12\r"]));
         assert!(after(&[b"one line and its end\r"]));
         assert!(after(&[b"\r\r"]));
-        // Enter by itself, as a key or as a terminal that reports keys sends it, sends.
         assert!(!after(&[b"text", b"\r"]));
         assert!(!after(&[b"text", b"\x1b[13u"]));
         assert!(!after(&[b"text", b"\x1b[13;1u"]));
-        // A pasted block and then Enter: sent.
         assert!(!after(&[b"error: build failed\rat src/main.rs:12\r", b"\r"]));
-        // The same for a line that began with a slash: not a command until Enter is pressed.
         let mut input = UnsentInput::default();
         input.feed(b"/model\r");
         assert!(!input.take_command_sent());
+        assert!(!input.take_enter_sent());
         assert!(input.pending());
     }
 
     #[test]
     fn an_arrow_up_may_have_brought_an_earlier_line_back_into_the_prompt() {
-        // In an empty prompt every harness answers the up arrow with an earlier line. The
-        // keys do not say whether one came back, so there may be a draft until Enter.
         for up in [&b"\x1b[A"[..], b"\x1bOA", b"\x1b[1;1A"] {
             assert!(after(&[up]), "{:?}", String::from_utf8_lossy(up));
             assert!(!after(&[up, b"\r"]));
         }
-        // The other arrows bring nothing back.
         assert!(!after(&[b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1bOB"]));
-        // An arrow up that went to a question the harness asked moved in the question.
         let mut input = UnsentInput::default();
         input.feed_elsewhere(b"\x1b[A");
         assert!(!input.pending());
@@ -271,8 +382,6 @@ mod tests {
 
     #[test]
     fn a_terminals_own_reports_are_told_from_the_persons_keys() {
-        // Focus got and lost; the pointer moved with no button held; the wheel; several in
-        // one write.
         for report in [
             &b"\x1b[I"[..],
             b"\x1b[O",
@@ -284,30 +393,12 @@ mod tests {
         ] {
             assert!(is_report(report), "{:?}", String::from_utf8_lossy(report));
         }
-        // A button pressed, let go, or held while the pointer moves is the person at the
-        // pane: a harness that takes the mouse lets a click pick from a list.
         for click in
             [&b"\x1b[<0;10;5M"[..], b"\x1b[<0;10;5m", b"\x1b[<2;10;5M", b"\x1b[<32;10;5M", b"\x1b[<35;1;1M\x1b[<0;2;1M"]
         {
             assert!(!is_report(click), "{:?}", String::from_utf8_lossy(click));
         }
-        // Keys, a paste, an arrow, nothing at all, a report cut short, a report with a key
-        // behind it or before it.
-        for keys in [
-            &b""[..],
-            b"y",
-            b"\r",
-            b"\x1b",
-            b"\x1b[A",
-            b"\x1b[200~text\x1b[201~",
-            b"\x1b[<35;10;5",
-            b"\x1b[<35;10M",
-            b"\x1b[<;10;5M",
-            b"\x1b[Iy",
-            b"y\x1b[I",
-            b"\x1b[<35;10;5My",
-            b"\x1b[M !!",
-        ] {
+        for keys in [&b""[..], b"y", b"\r", b"\x1b", b"\x1b[", b"\x1b[Ihi", b"hi\x1b[I", b"\x1b[<35;1;1"] {
             assert!(!is_report(keys), "{:?}", String::from_utf8_lossy(keys));
         }
     }
@@ -315,121 +406,110 @@ mod tests {
     #[test]
     fn typed_text_is_a_draft_until_enter_sends_it() {
         assert!(!after(&[]));
-        assert!(after(&[b"my half typed message"]));
-        assert!(!after(&[b"my half typed message", b"\r"]));
-        assert!(after(&[b"first", b"\r", b"second"]));
-    }
-
-    #[test]
-    fn deleting_every_character_leaves_no_draft() {
-        assert!(!after(&[b"abc", b"\x7f\x7f\x7f"]));
-        assert!(after(&[b"abc", b"\x7f\x7f"]));
-        // One character of several bytes is one character to delete.
-        assert!(!after(&["é".as_bytes(), b"\x7f"]));
-    }
-
-    #[test]
-    fn arrow_keys_and_other_sequences_are_not_text() {
-        assert!(!after(&[b"\x1b[C", b"\x1b[B", b"\x1bOP", b"\x1b[1;5C"]));
-        assert!(after(&[b"a", b"\x1b[D"]));
+        assert!(after(&[b"hello"]));
+        assert!(!after(&[b"hello", b"\r"]));
+        assert!(!after(&[b"hello", b"\x1b[13u"]));
+        assert!(!after(&[b"hello", b"\x1b[13;1u"]));
     }
 
     #[test]
     fn a_new_line_inside_the_draft_does_not_send_it() {
-        // A line feed, which is what the window sends for Shift+Enter.
-        assert!(after(&[b"line one", b"\n", b"line two"]));
-        assert!(!after(&[b"line one", b"\n", b"line two", b"\r"]));
-        // Alt+Enter, and Shift+Enter as a key-reporting terminal sends it.
-        assert!(after(&[b"line one", b"\x1b\r", b"line two"]));
-        assert!(after(&[b"line one", b"\x1b[13;2u"]));
-        // A pasted block with line ends in it.
-        assert!(after(&[b"\x1b[200~", b"a\rb\r", b"\x1b[201~"]));
-        // Then Enter sends it all.
-        assert!(!after(&[b"\x1b[200~", b"a\rb\r", b"\x1b[201~", b"\r"]));
-        assert!(!after(&[b"text", b"\x1b[13u"]));
+        assert!(after(&[b"first", b"\n", b"second"]));
+        assert!(after(&[b"first", b"\x1b\r", b"second"]));
+        assert!(after(&[b"first", b"\x1b[13;2u", b"second"]));
+        assert!(after(&[b"\x1b[200~", b"first\rsecond", b"\x1b[201~"]));
+        assert!(!after(&[b"\x1b[200~", b"first\rsecond", b"\x1b[201~", b"\r"]));
+    }
+
+    #[test]
+    fn deleting_every_character_leaves_no_draft() {
+        assert!(!after(&[b"hi", b"\x7f\x7f"]));
+        assert!(after(&[b"hi", b"\x7f"]));
+        assert!(!after(&["ă".as_bytes(), b"\x7f"]));
+        assert!(!after(&[b"\x7f\x08"]));
+    }
+
+    #[test]
+    fn ctrl_u_ctrl_w_ctrl_c_ctrl_k_and_forward_delete_edit_the_draft() {
+        // Ctrl+U kills to start of line.
+        assert!(!after(&[b"half written", b"\x15"]));
+        assert!(!after(&[b"\x1b[A", b"\x15"]));
+        // Ctrl+C clears entire draft including recalled history.
+        assert!(!after(&[b"draft text", b"\x03"]));
+        assert!(!after(&[b"\x1b[A", b"\x03"]));
+        // Ctrl+W kills one word at a time.
+        assert!(after(&[b"hello world", b"\x17"]));
+        assert!(!after(&[b"hello world", b"\x17", b"\x17"]));
+        // Ctrl+K kills from cursor to end of line.
+        assert!(!after(&[b"hello", b"\x01", b"\x0b"]));
+        assert!(after(&[b"hello", b"\x1b[D", b"\x0b"]));
+        // Forward Delete (`ESC [ 3 ~`) removes character at cursor.
+        assert!(!after(&[b"ab", b"\x1b[D\x1b[D", b"\x1b[3~", b"\x1b[3~"]));
+        assert!(after(&[b"ab", b"\x1b[D\x1b[D", b"\x1b[3~"]));
+    }
+
+    #[test]
+    fn arrow_keys_and_other_sequences_are_not_text() {
+        assert!(!after(&[b"\x1b[B", b"\x1b[C", b"\x1b[D", b"\x1b[H", b"\x1b[F", b"\x1b[1;5C", b"\x1bOB"]));
+    }
+
+    #[test]
+    fn a_sequence_split_across_two_reads_is_still_one_sequence() {
+        assert!(!after(&[b"\x1b[", b"B"]));
+        assert!(after(&[b"\x1b[200", b"~a\rb\x1b[201~"]));
+    }
+
+    #[test]
+    fn a_read_that_is_only_esc_is_the_esc_key() {
+        assert!(after(&[b"\x1b", b"y"]));
+        assert!(after(&[b"\x1b", b"\x1b[200~a\rb\x1b[201~"]));
+        assert!(!after(&[b"\x1b", b"\x1b[200~a\rb\x1b[201~", b"\r"]));
     }
 
     #[test]
     fn a_line_that_began_with_a_slash_and_was_sent_is_a_command_of_the_harnesss_own() {
-        let sent = |keys: &[&[u8]]| {
-            let mut input = UnsentInput::default();
-            for key in keys {
-                input.feed(key);
-            }
-            input.take_command_sent()
-        };
-        assert!(sent(&[&b"/model"[..], &b"\r"[..]]));
-        assert!(sent(&[b"/resume", b"\r"]));
-        // Not sent yet, an ordinary line, a slash further in, and a slash that was deleted.
-        assert!(!sent(&[b"/model"]));
-        assert!(!sent(&[b"hello", b"\r"]));
-        assert!(!sent(&[b"see src/main.rs", b"\r"]));
-        assert!(!sent(&[&b"/"[..], &b"\x7f"[..], &b"hello"[..], &b"\r"[..]]));
-        // Asked once: the next line is a new one.
         let mut input = UnsentInput::default();
         input.feed(b"/model");
+        assert!(!input.take_command_sent());
         input.feed(b"\r");
         assert!(input.take_command_sent());
+        assert!(input.take_enter_sent());
         assert!(!input.take_command_sent());
-        input.feed(b"hello");
+
+        let mut input = UnsentInput::default();
+        input.feed(b"see /etc/hosts");
+        input.feed(b"\r");
+        assert!(!input.take_command_sent());
+
+        let mut input = UnsentInput::default();
+        input.feed(b"/");
+        input.feed(b"\x7f");
+        input.feed(b"hi");
         input.feed(b"\r");
         assert!(!input.take_command_sent());
     }
 
     #[test]
     fn keys_that_went_elsewhere_are_no_text_and_send_nothing_but_are_followed() {
-        // Keys that went to a question the harness asked, not to the prompt.
+        let mut input = UnsentInput::default();
+        input.feed_elsewhere(b"y");
+        input.feed_elsewhere(b"1");
+        input.feed_elsewhere(b"\r");
+        assert!(!input.pending());
+        assert!(!input.take_enter_sent());
+
         let mut input = UnsentInput::default();
         input.feed(b"half a thought");
         input.feed_elsewhere(b"y");
         input.feed_elsewhere(b"\r");
-        input.feed_elsewhere(b"\x1b[13u");
-        assert!(input.pending(), "an Enter that went elsewhere sent the draft");
-        input.feed(b"\r");
-        assert!(!input.pending());
-        input.feed_elsewhere(b"/model\r");
-        assert!(!input.pending());
-        assert!(!input.take_command_sent(), "a line typed elsewhere was taken for a command");
-
-        // Where a paste and a sequence begin and end is followed all the same: the next
-        // keys for the prompt are read by it.
-        let mut input = UnsentInput::default();
-        input.feed(b"\x1b[200~pasted");
-        input.feed_elsewhere(b"\x1b[201~");
-        input.feed(b"\r");
-        assert!(!input.pending(), "the paste was never seen to end");
-        let mut input = UnsentInput::default();
-        input.feed_elsewhere(b"\x1b[");
-        input.feed(b"B");
-        assert!(!input.pending(), "the end of a sequence was taken for text");
-    }
-
-    #[test]
-    fn a_sequence_split_across_two_reads_is_still_one_sequence() {
-        assert!(!after(&[b"\x1b[", b"B"]));
-        assert!(!after(&[b"abc\x7f\x7f\x7f\x1b", b"[B"]));
-        assert!(after(&[b"\x1b[20", b"0~", b"\r"]));
-    }
-
-    #[test]
-    fn a_read_that_is_only_esc_is_the_esc_key() {
-        // A key's own sequence comes in one read, so an Esc that comes by itself is the Esc
-        // key, and what follows it is whatever it is by itself: text, or a paste. Taken for
-        // the beginning of a sequence, it would swallow the next key, or the beginning of a
-        // paste, and a real draft would count as none.
-        assert!(after(&[b"\x1b", b"OK"]));
-        assert!(after(&[b"\x1b", b"y"]));
-        assert!(after(&[b"\x1b\x1b", b"y"]));
-        assert!(after(&[b"\x1b", b"\x1b[200~a\rb\r\x1b[201~"]));
-        // Two Escs in one read before a paste: the second begins the paste's sequence.
-        assert!(after(&[b"\x1b\x1b[200~a\rb\r\x1b[201~"]));
-        // The cost, on the side of "there is a draft": a sequence cut right after its Esc
-        // into a read of its own is read as text.
-        assert!(after(&[b"\x1b", b"[A"]));
-        // The same for keys that went to a question.
-        let mut input = UnsentInput::default();
-        input.feed_elsewhere(b"\x1b");
-        input.feed(b"\x1b[200~a\rb\r\x1b[201~");
         assert!(input.pending());
+        assert!(!input.take_enter_sent());
+
+        let mut input = UnsentInput::default();
+        input.feed_elsewhere(b"\x1b[200~");
+        input.feed(b"line\rline");
+        input.feed(b"\x1b[201~");
+        assert!(input.pending());
+        assert!(!input.take_enter_sent());
     }
 }

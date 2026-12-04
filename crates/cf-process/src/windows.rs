@@ -69,7 +69,7 @@ fn started_of(process: &Handle) -> Option<u64> {
     (told != 0).then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-fn started(pid: u32) -> Option<u64> {
+pub(crate) fn started(pid: u32) -> Option<u64> {
     started_of(&open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?)
 }
 
@@ -81,7 +81,7 @@ fn has_ended(process: &Handle) -> bool {
 }
 
 /// Every process there is now: its number, and the number of whoever started it.
-fn listed() -> Option<Vec<(u32, u32)>> {
+pub(crate) fn listed() -> Option<Vec<(u32, u32)>> {
     // SAFETY: a plain call; the snapshot is owned by the value made of it.
     let snapshot = Handle::opened(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
     // SAFETY: a plain-data struct, all zeros before the system fills it.
@@ -121,14 +121,61 @@ pub fn known(pid: u32) -> Option<Root> {
 /// is then found by who started it.
 pub fn known_terminal_program(pid: u32) -> Option<Root> {
     let process = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA | PROCESS_TERMINATE)?;
-    let started = started_of(&process)?;
+    let started_at = started_of(&process)?;
+    // Prune any Job Object handles whose root and child processes have already exited
+    // naturally so `JOBS` stays bounded even if a caller never invokes `end` (`ARCH-28`).
+    with_jobs(|jobs| {
+        jobs.retain(|(job_pid, job_started, job)| {
+            let root_alive = started(*job_pid) == Some(*job_started);
+            let active = active_in(job).unwrap_or(1);
+            root_alive || active > 0
+        });
+    });
     if let Some(job) = new_job() {
         // SAFETY: both handles are open for this call.
         if unsafe { AssignProcessToJobObject(job.0, process.0) } != 0 {
-            with_jobs(|jobs| jobs.push((pid, started, job)));
+            with_jobs(|jobs| jobs.push((pid, started_at, job)));
         }
     }
-    Some(root_of(pid, started))
+    Some(root_of(pid, started_at))
+}
+
+/// Removes and closes the Windows Job Object for `root` once its pane has exited naturally
+/// and has zero active processes left in the job (`ARCH-28`).
+pub fn forget_job(root: &Root) {
+    with_jobs(|jobs| {
+        if let Some(at) = jobs.iter().position(|(pid, job_started, job)| {
+            *pid == root.pid && job_started.to_string() == root.started && active_in(job) == Some(0)
+        }) {
+            // Dropping the `Handle` calls `CloseHandle` and releases the OS Job Object.
+            let _ = jobs.swap_remove(at);
+        }
+    });
+}
+
+/// Terminates `pid` only if its handle's `GetProcessTimes` creation time still matches
+/// `expected_version` (`(creation_100ns as u32)`), avoiding PID-reuse races (`ARCH-28`).
+pub(crate) fn terminate_verified(pid: u32, expected_unique: u64, expected_version: u32) -> crate::identity::Sent {
+    if pid <= 4 || pid == std::process::id() {
+        return crate::identity::Sent::Refused;
+    }
+    let Some(process) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE) else {
+        return crate::identity::Sent::NotThere;
+    };
+    let Some(creation) = started_of(&process) else {
+        return crate::identity::Sent::NotThere;
+    };
+    let unique = crate::identity::encode_time_unique(creation >> 10, pid);
+    let version = (creation & 0xffff_ffff) as u32;
+    if unique != expected_unique || version != expected_version || has_ended(&process) {
+        return crate::identity::Sent::NotThere;
+    }
+    // SAFETY: the handle is open for this call and verified against creation time.
+    if unsafe { TerminateProcess(process.0, 1) } != 0 {
+        crate::identity::Sent::Delivered
+    } else {
+        crate::identity::Sent::Refused
+    }
 }
 
 /// A job whose processes are all ended when the last handle to it is closed: when the host

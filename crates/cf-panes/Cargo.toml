@@ -13,6 +13,7 @@ portable-pty.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 uuid.workspace = true
+vt100.workspace = true
 # What the host's environment is, to start a terminal's program from.
 cf-base.workspace = true
 

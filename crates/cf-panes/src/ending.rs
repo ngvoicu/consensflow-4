@@ -99,7 +99,7 @@ mod windows_tests {
 
     #[test]
     fn a_program_that_ends_by_itself_is_seen_to_end_with_its_code() {
-        let mut cfg = PaneConfig::new("cmd.exe", here());
+        let mut cfg = PaneConfig::new("cmd.exe", here()).with_env(&cf_base::env::Env::from_process());
         cfg.args = vec!["/c".to_owned(), "exit 3".to_owned()];
         let pane = PaneHandle::spawn(cfg).unwrap();
         let ended = ended_within(&pane, 10);
@@ -109,7 +109,7 @@ mod windows_tests {
 
     #[test]
     fn a_closed_pane_is_seen_to_end() {
-        let mut cfg = PaneConfig::new("cmd.exe", here());
+        let mut cfg = PaneConfig::new("cmd.exe", here()).with_env(&cf_base::env::Env::from_process());
         cfg.args = vec!["/c".to_owned(), "ping -n 30 127.0.0.1 > nul".to_owned()];
         let pane = PaneHandle::spawn(cfg).unwrap();
         std::thread::sleep(Duration::from_millis(500));

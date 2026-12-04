@@ -65,6 +65,13 @@ impl PaneConfig {
             ring_capacity: DEFAULT_RING_CAPACITY,
         }
     }
+
+    /// Populates the base inherited environment from an explicit `Env` snapshot (`ARCH-26`).
+    #[must_use]
+    pub fn with_env(mut self, env: &Env) -> Self {
+        self.inherit = Some(env.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect());
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +139,8 @@ pub struct PaneHandle {
     tree_end: Mutex<TreeEnd>,
     attached_clients: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
+    /// Packed `(cols << 16) | rows` synced lock-free into the reader thread's `vt100::Parser` (`ARCH-26`).
+    size_packed: Arc<std::sync::atomic::AtomicU32>,
     events: broadcast::Sender<PaneEvent>,
     lifecycle_events: broadcast::Sender<PaneLifecycleEvent>,
 }
@@ -154,10 +163,9 @@ impl PaneHandle {
         // What the program inherits: the host's environment (or the one it was given), with
         // nothing of a harness session the host was itself started from.
         cmd.env_clear();
-        let base: Vec<(OsString, OsString)> = match &config.inherit {
-            Some(base) => base.clone(),
-            None => Env::from_process().iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
-        };
+        // Zero implicit `Env::from_process()` fallback: callers explicitly pass `inherit` /
+        // `with_env(&env)` so ambient process secrets or session vars never leak (`ARCH-26`).
+        let base: Vec<(OsString, OsString)> = config.inherit.unwrap_or_default();
         for (name, value) in base {
             if !crate::session_variables::is_session_variable(&name) {
                 cmd.env(name, value);
@@ -209,37 +217,71 @@ impl PaneHandle {
         let writer = Arc::new(Mutex::new(writer));
         let attached_clients = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
+        let initial_packed = (u32::from(size.cols) << 16) | u32::from(size.rows);
+        let size_packed = Arc::new(std::sync::atomic::AtomicU32::new(initial_packed));
         let (events, _) = broadcast::channel(512);
         let (lifecycle_events, _) = broadcast::channel(256);
 
+        // Dedicated bounded PTY reply writer channel so the stdout reader thread never blocks
+        // writing terminal query replies (DA1/DA2/DSR/OSC 7501) back to PTY stdin (`ARCH-26`).
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let reply_writer = Arc::clone(&writer);
+        let _ = thread::Builder::new().name(format!("cf-pty-reply-{}", &pane_id[..8])).spawn(move || {
+            while let Ok(reply) = reply_rx.recv() {
+                if let Ok(mut w) = reply_writer.lock() {
+                    if w.write_all(&reply).is_err() || w.flush().is_err() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        });
+
         let reader_state = Arc::clone(&state);
-        let reader_writer = Arc::clone(&writer);
         let reader_attached = Arc::clone(&attached_clients);
+        let reader_size = Arc::clone(&size_packed);
         let reader_events = events.clone();
         let reader_lifecycle = lifecycle_events.clone();
         let reader_pane_id = pane_id.clone();
+        let reader_program = program.clone();
 
         thread::Builder::new()
             .name(format!("cf-pty-read-{}", &pane_id[..8]))
             .spawn(move || {
                 let mut scanner = QueryScanner::new();
+                let mut vt = vt100::Parser::new(size.rows, size.cols, 0);
+                let mut cur_packed = initial_packed;
                 let mut buf = [0u8; 8192];
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            let latest_packed = reader_size.load(Ordering::Relaxed);
+                            if latest_packed != cur_packed {
+                                cur_packed = latest_packed;
+                                let cols = (cur_packed >> 16) as u16;
+                                let rows = (cur_packed & 0xffff) as u16;
+                                vt.set_size(rows.max(4), cols.max(20));
+                            }
                             let chunk = &buf[..n];
-                            let scan = scanner.feed(chunk);
+                            let mut vt_pos = 0usize;
+                            let scan = scanner.feed_with_cursor(chunk, |offset| {
+                                if offset >= vt_pos {
+                                    vt.process(&chunk[vt_pos..=offset]);
+                                    vt_pos = offset + 1;
+                                }
+                                let (r, c) = vt.screen().cursor_position();
+                                (r.saturating_add(1), c.saturating_add(1))
+                            });
+                            if vt_pos < chunk.len() {
+                                vt.process(&chunk[vt_pos..]);
+                            }
 
                             let detached = HOST_ANSWERS_WHILE_ATTACHED || reader_attached.load(Ordering::Acquire) == 0;
                             let replies = if detached { &scan.ordered_replies_detached } else { &scan.replies_always };
-                            if !replies.is_empty() {
-                                if let Ok(mut w) = reader_writer.lock() {
-                                    for r in replies {
-                                        let _ = w.write_all(r);
-                                    }
-                                    let _ = w.flush();
-                                }
+                            for r in replies {
+                                let _ = reply_tx.try_send(r.clone());
                             }
 
                             let (seq, status_events) = {
@@ -282,6 +324,9 @@ impl PaneHandle {
                 }
 
                 let exit_code = program_ended();
+                if let Some(ref root) = reader_program {
+                    cf_process::tree::forget_terminal(root);
+                }
                 if let Ok(mut guard) = reader_state.lock() {
                     guard.alive = false;
                     guard.exit_code = exit_code;
@@ -302,6 +347,7 @@ impl PaneHandle {
             tree_end: Mutex::new(TreeEnd::NotAsked),
             attached_clients,
             closed,
+            size_packed,
             events,
             lifecycle_events,
         })
@@ -437,6 +483,7 @@ impl PaneHandle {
             guard.cols = cols;
             guard.rows = rows;
         }
+        self.size_packed.store((u32::from(cols) << 16) | u32::from(rows), Ordering::Relaxed);
         Ok(())
     }
 
@@ -462,14 +509,17 @@ impl PaneHandle {
             // for under it.
             None => TreeEnd::Ended(false),
         };
+        let need_fallback_killer = self.child.is_none() || matches!(*slot, TreeEnd::Ended(false));
         drop(slot);
-        // The program's number is its own only until it has been waited for: after that the
-        // system may give the number to another program, which is not this pane's to signal.
-        let still_ours = self.state.lock().is_ok_and(|state| state.alive);
-        if let Ok(mut guard) = self.killer.lock() {
-            if let Some(mut killer) = guard.take() {
-                if still_ours {
-                    let _ = killer.kill();
+        // Only invoke portable-pty's immediate SIGKILL fallback when `cf_process::tree::end`
+        // could not take over graceful SIGTERM -> grace -> SIGKILL termination (`ARCH-26`).
+        if need_fallback_killer {
+            let still_ours = self.state.lock().is_ok_and(|state| state.alive);
+            if let Ok(mut guard) = self.killer.lock() {
+                if let Some(mut killer) = guard.take() {
+                    if still_ours {
+                        let _ = killer.kill();
+                    }
                 }
             }
         }
@@ -494,6 +544,12 @@ impl PaneHandle {
     }
 }
 
+impl Drop for PaneHandle {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -501,6 +557,14 @@ mod tests {
     use cf_proto::ProgramState;
 
     use super::*;
+
+    fn test_env() -> Env {
+        Env::from_pairs([("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")])
+    }
+
+    fn sh_cfg(cwd: impl Into<String>) -> PaneConfig {
+        PaneConfig::new("/bin/sh", cwd).with_env(&test_env())
+    }
 
     /// A host started from inside a harness's own session (an agent's shell, a test run) hands
     /// its terminals nothing of that session: a Claude Code given the parent's
@@ -546,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn answers_osc7501_probe_before_da1_on_real_pty_and_records_status() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().to_string());
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
         cfg.args = vec![
             "-c".to_owned(),
             r#"
@@ -589,7 +653,7 @@ esac
     async fn each_report_reaches_whoever_listens_as_it_is_made() {
         // The program reports only once it is told to, so that the listener is there first.
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().to_string());
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
         cfg.args = vec![
             "-c".to_owned(),
             r#"
@@ -692,7 +756,7 @@ IFS= read -r go
     async fn closing_a_pane_ends_every_process_the_agent_started() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_string_lossy().to_string();
-        let mut cfg = PaneConfig::new("/bin/sh", dir);
+        let mut cfg = sh_cfg(dir);
         // What an agent leaves running: a command that ignores the terminal going away, one
         // its shell tool started in a process group of its own, and one that ignores a
         // polite request to end.
@@ -750,7 +814,7 @@ wait
         // group. Whoever waits for the pane to end is about to remove the folder.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_string_lossy().to_string();
-        let mut cfg = PaneConfig::new("/bin/sh", dir);
+        let mut cfg = sh_cfg(dir);
         cfg.args = vec![
             "-c".to_owned(),
             r#"
@@ -788,7 +852,7 @@ while :; do sleep 0.05; done
         // left who started it. Closing the pane ends it.
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_string_lossy().to_string();
-        let mut cfg = PaneConfig::new("/bin/sh", dir);
+        let mut cfg = sh_cfg(dir);
         cfg.args = vec![
             "-c".to_owned(),
             r#"sh -c 'trap "" HUP; echo $$ > left.pid; exec sleep 300' >/dev/null 2>&1 &
@@ -818,7 +882,7 @@ while [ ! -s left.pid ]; do sleep 0.05; done"#
         // so only once it is gone. (The job waits for the word and not for a time: on a busy
         // machine a time could run out before the pane is closed.)
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy());
         cfg.args = vec![
             "-c".to_owned(),
             r#"set -m
@@ -861,7 +925,7 @@ while [ ! -s job.pid ]; do sleep 0.02; done
         }
         for _ in 0..3 {
             let tmp = tempfile::tempdir().unwrap();
-            let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
+            let mut cfg = sh_cfg(tmp.path().to_string_lossy());
             cfg.args = vec![
                 "-c".to_owned(),
                 r#"set -m; sh -c 'trap "" HUP; echo $$ > job.pid; exec sleep 30' </dev/null >/dev/null 2>&1 &"#
@@ -898,7 +962,7 @@ while [ ! -s job.pid ]; do sleep 0.02; done
         // first is in the middle of closing.
         for _ in 0..5 {
             let tmp = tempfile::tempdir().unwrap();
-            let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy());
+            let mut cfg = sh_cfg(tmp.path().to_string_lossy());
             cfg.args = vec!["-c".to_owned(), "sleep 300".to_owned()];
             let pane = std::sync::Arc::new(PaneHandle::spawn(cfg).unwrap());
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -926,7 +990,7 @@ while [ ! -s job.pid ]; do sleep 0.02; done
     #[tokio::test]
     async fn answers_da1_and_cursor_queries_while_a_window_is_attached() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().to_string());
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
         cfg.args = vec![
             "-c".to_owned(),
             r#"
@@ -954,5 +1018,30 @@ esac
         pane.kill();
         assert!(exited, "the program is still waiting for a terminal reply nobody sent; output={text:?}");
         assert!(text.contains("ATTACHED_QUERIES_OK"), "unexpected output: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn answers_dsr_with_tracked_cursor_position_not_hardcoded_1_1() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = sh_cfg(tmp.path().to_string_lossy().to_string());
+        cfg.args = vec![
+            "-c".to_owned(),
+            r#"
+stty -echo raw
+printf '\033[5;8H\033[6n'
+pos=$(dd bs=1 count=6 2>/dev/null || true)
+case "$pos" in
+  *"[5;8R"*) printf 'CURSOR_POS_OK\n' ;;
+  *) printf 'CURSOR_POS_BAD:%s\n' "$pos" ;;
+esac
+"#
+            .to_owned(),
+        ];
+        let pane = PaneHandle::spawn(cfg).unwrap();
+        let exited = ended_within(&pane, Duration::from_secs(5)).await;
+        let text = String::from_utf8_lossy(&pane.replay_since(None).bytes).into_owned();
+        pane.kill();
+        assert!(exited, "child timed out waiting for DSR reply; output={text:?}");
+        assert!(text.contains("CURSOR_POS_OK"), "expected tracked cursor [5;8R], got: {text:?}");
     }
 }

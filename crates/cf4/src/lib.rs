@@ -294,7 +294,7 @@ pub fn run(
     }
     // A folder written from the person's home is under the home of whoever typed it.
     if let Command::Call(BoardCall::ProjectAdd { dir, .. }) = &mut invocation.command {
-        if let Some(path) = cf_base::paths::from_home(dir, env.path("HOME").as_deref()) {
+        if let Some(path) = cf_base::paths::from_home(dir, env.user_home().as_deref()) {
             *dir = path.to_string_lossy().into_owned();
         }
     }
@@ -376,7 +376,7 @@ pub fn run(
                 .and_then(|name| env.text(name))
                 .filter(|session| !session.is_empty())
                 .map(str::to_owned),
-            project: Some(project_named(invocation.project.as_deref(), cwd, env.path("HOME").as_deref())),
+            project: Some(project_named(invocation.project.as_deref(), cwd, env.user_home().as_deref())),
         },
         Err(_) if env.text("CF4_MEMBER").is_some() => {
             // An agent in a member: its host runs, or it would not have been started. A harness

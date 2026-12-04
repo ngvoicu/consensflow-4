@@ -115,8 +115,15 @@ impl QueryScanner {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> ScanOutcome {
+        self.feed_with_cursor(bytes, |_| (1, 1))
+    }
+
+    /// Scans `bytes` for terminal queries and OSC 7501 status updates, calling `cursor_at(offset)`
+    /// to obtain the real 1-based `(row, col)` whenever a DSR (`\x1b[6n`) query is encountered
+    /// instead of hardcoding `\x1b[1;1R` (`ARCH-26`).
+    pub fn feed_with_cursor(&mut self, bytes: &[u8], mut cursor_at: impl FnMut(usize) -> (u16, u16)) -> ScanOutcome {
         let mut outcome = ScanOutcome::default();
-        for &b in bytes {
+        for (idx, &b) in bytes.iter().enumerate() {
             let next = match std::mem::replace(&mut self.state, ParserState::Ground) {
                 ParserState::Ground => {
                     if b == 0x1b {
@@ -180,7 +187,7 @@ impl QueryScanner {
                 },
                 ParserState::Csi(mut buf) => {
                     if (0x40..=0x7e).contains(&b) {
-                        handle_csi(&buf, b, &mut outcome);
+                        handle_csi(&buf, b, &mut outcome, || cursor_at(idx));
                         ParserState::Ground
                     } else if b == 0x1b {
                         ParserState::Esc
@@ -239,11 +246,12 @@ fn handle_osc(payload: &[u8], cut: bool, term: Terminator, out: &mut ScanOutcome
     }
 }
 
-fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome) {
+fn handle_csi(params: &[u8], final_byte: u8, out: &mut ScanOutcome, cursor: impl FnOnce() -> (u16, u16)) {
     match (params, final_byte) {
         (b"6", b'n') => {
             out.dsr_queries_seen += 1;
-            let reply = b"\x1b[1;1R".to_vec();
+            let (row, col) = cursor();
+            let reply = format!("\x1b[{};{}R", row.max(1), col.max(1)).into_bytes();
             out.replies_when_detached.push(reply.clone());
             out.ordered_replies_detached.push(reply);
         }

@@ -41,7 +41,11 @@ struct Shell {
     host_program: Option<PathBuf>,
     /// The window's environment, whose login shell the host is started with.
     env: Env,
+    /// Serializes concurrent `host_connect` invocations so reconnects never double-spawn `cf-host` (`ARCH-28`).
+    connect_lock: Mutex<()>,
     client: Mutex<Option<Arc<HostClient>>>,
+    /// Active event-pump task handle; aborted before spawning a replacement pump (`ARCH-28`).
+    pump: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 /// What the pages are told of the shell itself, for a page that says why nothing is shown.
@@ -99,6 +103,14 @@ fn start_host(program: &PathBuf, socket: &PathBuf, env: &Env, login: &cf_host::l
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        // Detached background process with no flashing console window (`ARCH-28`).
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
     command.spawn().map(|_| ()).map_err(|why| format!("the host ({}) could not be started: {why}", program.display()))
 }
 
@@ -107,6 +119,7 @@ fn start_host(program: &PathBuf, socket: &PathBuf, env: &Env, login: &cf_host::l
 /// greeting.
 #[tauri::command]
 async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>) -> Result<HostResponse, String> {
+    let _connecting = shell.connect_lock.lock().await;
     let connect = || HostClient::connect(&shell.socket, "the window");
     let (client, hello) = match connect().await {
         Ok(pair) => pair,
@@ -150,7 +163,7 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
     let client = Arc::new(client);
     let mut said = client.subscribe();
     *shell.client.lock().await = Some(Arc::clone(&client));
-    tauri::async_runtime::spawn(async move {
+    let handle = tauri::async_runtime::spawn(async move {
         loop {
             let next = tokio::select! {
                 got = said.recv() => match got {
@@ -167,6 +180,9 @@ async fn host_connect(shell: tauri::State<'_, Shell>, events: Channel<FromHost>)
             }
         }
     });
+    if let Some(previous) = shell.pump.lock().await.replace(handle) {
+        previous.abort();
+    }
     Ok(hello)
 }
 
@@ -206,7 +222,14 @@ fn main() -> ExitCode {
     let host_program = env
         .path("CF4_HOST_BIN")
         .or_else(|| host_beside(std::env::current_exe().ok()?.parent()?, std::env::consts::EXE_SUFFIX));
-    let shell = Shell { socket, host_program, env: env.clone(), client: Mutex::new(None) };
+    let shell = Shell {
+        socket,
+        host_program,
+        env: env.clone(),
+        connect_lock: Mutex::new(()),
+        client: Mutex::new(None),
+        pump: Mutex::new(None),
+    };
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(shell);
     // Only in a build for tests, and only when a socket (a named pipe on Windows) is named for it.
     #[cfg(feature = "test-door")]
