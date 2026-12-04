@@ -140,6 +140,7 @@ fn warn_err<T, E: std::fmt::Display>(op: &'static str, res: Result<T, E>) {
 }
 
 /// The exit code of a host a test stopped at a step of a change (`BoardConfig::crash_at`).
+#[cfg(any(test, feature = "fault-inject"))]
 pub const CRASHED: i32 = 86;
 
 /// What the host needs to run a board.
@@ -154,7 +155,8 @@ pub struct BoardConfig {
     /// What is done about what a member's earlier terminals left running.
     pub leftovers: Leftovers,
     /// A named step of a change at which the host ends at once, as a crash does: for a test
-    /// of what a crash there leaves. `None` outside a test.
+    /// of what a crash there leaves. Only compiled in tests / `fault-inject` builds (`ARCH-24`).
+    #[cfg(any(test, feature = "fault-inject"))]
     pub crash_at: Option<String>,
 }
 
@@ -571,7 +573,9 @@ impl BoardRuntime {
         rt: tokio::runtime::Handle,
     ) -> Result<Arc<Self>, BoardError> {
         let ledger = Ledger::open(&cfg.ledger_path)?;
+        #[cfg_attr(not(any(test, feature = "fault-inject")), allow(unused_mut))]
         let mut board = Board::new(ledger, Arc::new(SystemClock));
+        #[cfg(any(test, feature = "fault-inject"))]
         if let Some(at) = cfg.crash_at.clone() {
             // At once, with nothing run on the way out: a change not yet kept is not kept.
             board = board.stopping_at(Arc::new(move |step| {
@@ -1110,7 +1114,6 @@ impl BoardRuntime {
             {
                 // Skip probing if the member already runs on this exact model & effort.
                 let unchanged = self
-                    .board
                     .project_for(caller, project)
                     .ok()
                     .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten())
@@ -1144,6 +1147,16 @@ impl BoardRuntime {
         let mut known: Vec<&str> = self.harnesses.keys().copied().collect();
         known.sort_unstable();
         Err(refused(format!("no harness is named {harness:?}; this host knows: {}", known.join(", "))))
+    }
+
+    /// Resolves a project by caller, slug, or canonicalized directory path (keeping filesystem
+    /// access in `cf-host` rather than `cf-engine`, `ARCH-24`).
+    fn project_for(&self, caller: &Caller, named: Option<&str>) -> Result<Project, BoardError> {
+        let resolved_dir = named
+            .filter(|n| Path::new(n).is_absolute())
+            .and_then(|n| cf_base::paths::canonical(n).ok())
+            .filter(|p| p.is_dir());
+        self.board.project_for(caller, named, resolved_dir.as_deref())
     }
 
     /// A folder that can be a project: any folder there is. It is written from the top, or
@@ -1251,7 +1264,7 @@ impl BoardRuntime {
             // told so at once. Then the member's turn is waited for, before the board's own
             // turn is taken: a member that is finishing its turn makes board calls of its own.
             let named = project.map(str::to_owned);
-            let in_project = self.board.project_for(&caller, named.as_deref())?;
+            let in_project = self.project_for(&caller, named.as_deref())?;
             let task = self.board.may_accept(&caller, &in_project, Self::task_id(task_id)?)?;
             self.wait_for_the_terminal_to_rest(self.key_of_task(&task), task_id)?;
         }
@@ -1433,7 +1446,7 @@ impl BoardRuntime {
                 }
                 other => {
                     let named = project.map(str::to_owned);
-                    let project = self.board.project_for(&caller, named.as_deref())?;
+                    let project = self.project_for(&caller, named.as_deref())?;
                     if caller == Caller::Person && !looks {
                         // Reset failed_starts ONLY for this project's members (`ARCH-09`).
                         let member_ids: HashSet<i64> =
@@ -1944,19 +1957,13 @@ impl BoardRuntime {
                 task(board.task_finish(caller, id, &result)?)
             }
             BoardCall::ForYou => {
-                let messages = board
-                    .for_you(caller, project)?
-                    .iter()
-                    .map(|message| board.message_view(message))
-                    .collect::<Result<_, _>>()?;
+                let raw = board.for_you(caller, project)?;
+                let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::ForYou { messages })
             }
             BoardCall::Log => {
-                let messages = board
-                    .log(caller, project)?
-                    .iter()
-                    .map(|message| board.message_view(message))
-                    .collect::<Result<_, _>>()?;
+                let raw = board.log(caller, project)?;
+                let messages = board.message_views(project.id, &raw)?;
                 Ok(BoardReply::Log { messages })
             }
             BoardCall::Inbox => {
@@ -1990,10 +1997,7 @@ impl BoardRuntime {
                     }
                     Caller::Person => 0,
                 };
-                let mut messages = Vec::with_capacity(read.len());
-                for m in &read {
-                    messages.push(board.message_view(m)?);
-                }
+                let messages = board.message_views(project.id, &read)?;
                 // An agent whose harness could not be handed its place at launch reads it
                 // with the first inbox of its pane.
                 let brief = match (caller, key) {
@@ -4611,10 +4615,8 @@ impl BoardRuntime {
         for member in ledger.members(project.id)? {
             members.push(self.member_view(&member, matches!(caller, Caller::Person))?);
         }
-        let mut tasks = Vec::new();
-        for task in ledger.tasks(project.id)? {
-            tasks.push(self.board.task_view(&task)?);
-        }
+        let raw_tasks = ledger.tasks(project.id)?;
+        let tasks = self.board.task_views(project.id, &raw_tasks)?;
         Ok(BoardView {
             project: self.project_shown(project, caller),
             members,

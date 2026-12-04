@@ -1,0 +1,451 @@
+//! The board: who may do what, and what each step does to a task.
+
+mod handover;
+mod members;
+mod messages;
+mod projects;
+mod tasks;
+mod views;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use cf_base::time::Clock;
+use cf_ledger::{Ledger, LedgerError, Member, Message, NewMessage, Party, Project, Task};
+use cf_proto::board::{task_label, BOARD, PERSON};
+use cf_proto::{MemberRole, TaskState, Tier};
+use thiserror::Error;
+
+use crate::delivery::GaveUp;
+use crate::text;
+
+#[derive(Debug, Error)]
+pub enum BoardError {
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    /// The caller is not who may do this.
+    #[error("{0}")]
+    NotAllowed(String),
+    /// The thing named is not on the board.
+    #[error("{0}")]
+    NotFound(String),
+    /// The thing named is there, and this cannot be done to it as it stands.
+    #[error("{0}")]
+    Refused(String),
+    /// A role and tier another member holds: a slot holds one member. Says whose.
+    #[error("{0}")]
+    SlotTaken(String),
+}
+
+impl BoardError {
+    /// A short fixed word for the kind of refusal, for a caller that is a program.
+    pub fn code(&self) -> &'static str {
+        match self {
+            BoardError::Ledger(_) => "store-failed",
+            BoardError::NotAllowed(_) => "not-allowed",
+            BoardError::NotFound(_) => "not-found",
+            BoardError::Refused(_) => "refused",
+            BoardError::SlotTaken(_) => "slot-taken",
+        }
+    }
+}
+
+/// The refusal of a slot `name` holds: `role` at `tier` (the image designer's at none).
+fn slot_taken(role: MemberRole, tier: Option<Tier>, name: &str) -> BoardError {
+    BoardError::SlotTaken(match tier {
+        Some(tier) => format!(
+            "the {} {} slot is @{name}'s: a role and tier holds one member. Pick another tier",
+            tier.word(),
+            role.name()
+        ),
+        None => format!("a project has one {}: @{name} holds its slot", role.name()),
+    })
+}
+
+/// The most leads a project has.
+const MOST_LEADS: usize = 3;
+
+/// Who is making a call: the person at the command line or the window, or a member's agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "one is made for each call, and read where it was made")]
+pub enum Caller {
+    Person,
+    Member(Member),
+}
+
+impl Caller {
+    fn party(&self) -> Party {
+        match self {
+            Caller::Person => Party::Person,
+            Caller::Member(member) => Party::Member(member.id),
+        }
+    }
+}
+
+pub struct Board {
+    ledger: Ledger,
+    clock: Arc<dyn Clock>,
+    #[cfg(any(test, feature = "fault-inject"))]
+    stop: Option<StopAt>,
+}
+
+/// What is done as a change reaches one of its named steps: a test's host ends there, as a
+/// crash would, to show what a crash at that step leaves. A board has none outside a test.
+#[cfg(any(test, feature = "fault-inject"))]
+pub type StopAt = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+/// Why a worker is not getting on with its task, as whoever decides on the task is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble<'a> {
+    /// Its turn ended, after its one reminder, with no result reported and no question.
+    /// What it said as its turn ended the first time, and what it said after the reminder,
+    /// where its harness hands that over.
+    Silent {
+        said_then: Option<&'a str>,
+        said_after: Option<&'a str>,
+        /// What its harness hands over is the first line of what the agent said, and no
+        /// more: the note says so, and does not pass a line off as the whole reply.
+        first_line: bool,
+    },
+    /// What was written to it did not get to it, and the board has stopped trying: what the
+    /// board saw, and how it gave up, which says what would get it going again.
+    NotReached { why: &'a str, gave_up: GaveUp },
+    /// Its terminal ended while the task was under way, with nothing waiting that would
+    /// start it.
+    TerminalEnded,
+    /// Its harness reported an error while it held the task: not a question that waits for
+    /// the person, an error of the harness's own (its provider refused, its limit was
+    /// reached, it could not go on). What the harness said with the report, when it said
+    /// anything.
+    HarnessError { said: Option<&'a str> },
+    /// Its provider refused its turn for quota or for credit, as its harness's record says,
+    /// and the task could not go to a backup: why, in the board's words (the quota ran out,
+    /// and when it resets where that is known; the account is out of credit), and what its
+    /// harness wrote of it.
+    Refused { why: &'a str, said: &'a str },
+}
+
+/// The most characters in a project's name, and in what the person writes of it.
+const NAME_MOST: usize = 100;
+const DESCRIPTION_MOST: usize = 200;
+
+fn refused<T>(why: impl Into<String>) -> Result<T, BoardError> {
+    Err(BoardError::Refused(why.into()))
+}
+
+fn slug_of(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "project".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn member_name_is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+        && !name.starts_with('-')
+        && name != PERSON
+        && name != BOARD
+}
+
+/// What an image designer runs on: Codex, whose image tool draws, on its own default model;
+/// it is given no model or effort (ConsensFlow 3's).
+pub fn image_designer_runs(harness: &str, model: Option<&str>, effort: Option<&str>) -> Result<(), BoardError> {
+    if harness != "codex" {
+        return refused(format!("an image designer runs on Codex, whose image tool draws: not on {harness}"));
+    }
+    if model.is_some() || effort.is_some() {
+        return refused("an image designer is given no model or effort: Codex draws with its own image model");
+    }
+    Ok(())
+}
+
+/// Whether a task in this state is in its member's hand: given and not accepted/cancelled, as
+/// `Ledger::open_tasks_of` has it.
+fn in_hand(state: TaskState) -> bool {
+    !matches!(
+        state,
+        TaskState::Backlog
+            | TaskState::Lined
+            | TaskState::Finished
+            | TaskState::Checked
+            | TaskState::Reopened
+            | TaskState::Cancelled
+    )
+}
+
+/// A task's state as a hand-over says it.
+fn state_word(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Backlog => "not given to anyone yet",
+        TaskState::Queued => "not read yet",
+        TaskState::Working => "working",
+        TaskState::Waiting => "waiting for an answer",
+        TaskState::Lined => "waiting in line",
+        TaskState::Done => "done, its result waiting",
+        TaskState::Finished => "finished",
+        TaskState::Checked => "checked",
+        TaskState::Reopened => "sent back, to be fixed",
+        TaskState::Cancelled => "cancelled",
+    }
+}
+
+/// Whether `name` addresses the person (`person` is canonical; `you` and `human` are aliases, `ARCH-19`).
+pub fn is_person_target(name: &str) -> bool {
+    name.eq_ignore_ascii_case(PERSON) || name.eq_ignore_ascii_case("person") || name.eq_ignore_ascii_case("human")
+}
+
+/// A Switch of a Chief or a lead, as it is done: what it runs on next, and what is known of the
+/// conversation it leaves.
+#[derive(Debug, Clone, Copy)]
+pub struct Switching<'a> {
+    /// What it runs on next. A Switch to another harness takes no arguments of the old one.
+    pub to: Runs<'a>,
+    /// What it ran on, and what it runs on next, as the hand-over says them ("Pi · m · low").
+    pub from_words: &'a str,
+    pub to_words: &'a str,
+    /// What the conversation it leaves ran on: the model as its list names it, and the effort.
+    pub from_model: Option<&'a str>,
+    pub from_effort: Option<&'a str>,
+    /// A turn was under way when its terminal was ended: when it began (where known), whether
+    /// the host's ending ended it, and the message it had read in it.
+    pub cut: bool,
+    pub cut_began_ms: Option<u64>,
+    pub cut_by: text::CutBy,
+    pub read_in_cut_turn: Option<i64>,
+}
+
+/// What a team member runs on: its harness, the model its launch passes, the effort and the
+/// model's listed name where they were picked from the harness's list, and the person's own
+/// arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct Runs<'a> {
+    pub harness: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub model_name: Option<&'a str>,
+    pub args: &'a [String],
+}
+
+impl Board {
+    pub fn new(ledger: Ledger, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            ledger,
+            clock,
+            #[cfg(any(test, feature = "fault-inject"))]
+            stop: None,
+        }
+    }
+
+    /// A board that does `stop` at each named step of a change: for a test of a crash there.
+    #[cfg(any(test, feature = "fault-inject"))]
+    #[must_use]
+    pub fn stopping_at(mut self, stop: StopAt) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// A named step of a change, where a test may stop the process.
+    #[inline]
+    pub fn step(&self, #[allow(unused_variables)] name: &'static str) {
+        #[cfg(any(test, feature = "fault-inject"))]
+        if let Some(stop) = &self.stop {
+            stop(name);
+        }
+    }
+
+    pub fn ledger(&self) -> &Ledger {
+        &self.ledger
+    }
+
+    fn now(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// Who a call is from. A pass that no member holds is refused; it is never taken for the
+    /// person. A task's terminal is handed its member's pass and the task's number
+    /// (`<pass>/<n>`): its calls are that task's ([`Member::scope`]), which must be a task its
+    /// member holds open. The Chief's and a lead's terminal is its own, and no task's.
+    pub fn caller(&self, pass: Option<&str>) -> Result<Caller, BoardError> {
+        let Some(pass) = pass else {
+            return Ok(Caller::Person);
+        };
+        let nobody = || BoardError::NotAllowed("no team member holds this pass".to_owned());
+        // First check opaque revocable per-run grants issued for terminal launches (ARCH-02).
+        if let Some(grant) = self.ledger.run_grant_lookup(pass)? {
+            if grant.revoked_at_ms.is_some() {
+                return Err(BoardError::NotAllowed("this terminal's pass was revoked".to_owned()));
+            }
+            let mut member = self.ledger.member(grant.member_id)?.ok_or_else(nobody)?;
+            if let Some(task_id) = grant.task_id {
+                let holds = member.role.takes_tasks()
+                    && self
+                        .ledger
+                        .task(task_id)?
+                        .is_some_and(|task| task.assignee == Some(member.id) && in_hand(task.state));
+                if !holds {
+                    return refused(format!(
+                        "this terminal's task, {}, is not this team member's open task",
+                        task_label(task_id)
+                    ));
+                }
+                member.scope = Some(task_id);
+            }
+            return Ok(Caller::Member(member));
+        }
+        let (pass, task) = match pass.rsplit_once('/') {
+            Some((pass, task)) => (pass, Some(task.parse::<i64>().map_err(|_| nobody())?)),
+            None => (pass, None),
+        };
+        let mut member = self.ledger.member_by_pass(pass)?.ok_or_else(nobody)?;
+        if let Some(task_id) = task {
+            let holds = member.role.takes_tasks()
+                && self
+                    .ledger
+                    .task(task_id)?
+                    .is_some_and(|task| task.assignee == Some(member.id) && in_hand(task.state));
+            if !holds {
+                return refused(format!(
+                    "this terminal's task, {}, is not this team member's open task",
+                    task_label(task_id)
+                ));
+            }
+            member.scope = Some(task_id);
+        }
+        Ok(Caller::Member(member))
+    }
+
+    /// Resolves the effective task ID for a member mutation, enforcing strict task-terminal
+    /// scoping (`ARCH-02`): a terminal scoped to `T-1` cannot name sibling `T-2`, while an
+    /// unscoped coordinator (Lead) keeps explicit choice between current and reopened features.
+    fn resolve_scoped_task(&self, member: &Member, named_task: Option<i64>) -> Result<Option<i64>, BoardError> {
+        match member.scope {
+            Some(scoped) => {
+                if let Some(named) = named_task {
+                    if named != scoped {
+                        return refused(format!(
+                            "this terminal is scoped to {} and cannot act on {}",
+                            task_label(scoped),
+                            task_label(named)
+                        ));
+                    }
+                }
+                Ok(Some(scoped))
+            }
+            None => Ok(named_task),
+        }
+    }
+
+    /// The task the calling member holds: the task of the terminal its call came from
+    /// ([`Member::scope`]), for a member that takes tasks; else its oldest open task (a lead's
+    /// feature in hand, or the oldest task of a member whose call named no terminal). None
+    /// where that task is not open, or the member holds none.
+    pub fn held_task(&self, member: &Member) -> Result<Option<Task>, BoardError> {
+        match member.scope {
+            Some(id) => {
+                Ok(self.ledger.task(id)?.filter(|task| task.assignee == Some(member.id) && in_hand(task.state)))
+            }
+            None => Ok(self.ledger.open_task_of(member.id)?),
+        }
+    }
+
+    /// A member as one of its terminals is: `task`'s, for a member that takes tasks (none: its
+    /// oldest open task's); the Chief's or a lead's one terminal, whatever `task` says.
+    fn in_terminal(&self, member_id: i64, task: Option<i64>) -> Result<Option<Member>, BoardError> {
+        Ok(self.ledger.member(member_id)?.map(|mut member| {
+            member.scope = task.filter(|_| member.role.takes_tasks());
+            member
+        }))
+    }
+
+    /// What waits for a member in one terminal of its, as it came: everything, for the Chief
+    /// and a lead, which have one terminal. For a member that takes tasks, what is about the
+    /// task of that terminal ([`Member::scope`], else its oldest open task); and in its oldest
+    /// task's terminal, what is about no task it holds (the person's line, one about a task
+    /// accepted since). A member that holds no task has no terminal: all of it waits there.
+    fn unread_in(&self, member: &Member) -> Result<Vec<Message>, BoardError> {
+        let all = self.ledger.unread_for_member(member.id)?;
+        if !member.role.takes_tasks() {
+            return Ok(all);
+        }
+        let open: Vec<i64> = self.ledger.open_tasks_of(member.id)?.iter().map(|task| task.id).collect();
+        let Some(&oldest) = open.first() else {
+            return Ok(all);
+        };
+        let terminal = member.scope.unwrap_or(oldest);
+        if !open.contains(&terminal) {
+            return Ok(Vec::new());
+        }
+        Ok(all
+            .into_iter()
+            .filter(|message| match message.task_id.filter(|id| open.contains(id)) {
+                Some(id) => id == terminal,
+                None => terminal == oldest,
+            })
+            .collect())
+    }
+
+    fn lead(&self, caller: &Caller, project: &Project, doing: &str) -> Result<(), BoardError> {
+        match caller {
+            Caller::Person => Ok(()),
+            Caller::Member(member) if member.role.coordinates() && member.project_id == project.id => Ok(()),
+            Caller::Member(_) => {
+                Err(BoardError::NotAllowed(format!("only the Chief, a lead or the person may {doing}")))
+            }
+        }
+    }
+
+    /// Whether the caller decides on a task: the person always, a coordinator on what it
+    /// owns ([`Board::owner_of`]) and on nothing else.
+    fn owns(&self, caller: &Caller, task: &Task, doing: &str) -> Result<(), BoardError> {
+        let Caller::Member(member) = caller else {
+            return Ok(());
+        };
+        match self.owner_of(task)? {
+            Party::Member(owner) if owner == member.id => Ok(()),
+            Party::Member(owner) => {
+                let name = self.party_name(Party::Member(owner))?;
+                refused(format!("{} is {name}'s to {doing}: its result goes to {name}", task_label(task.id)))
+            }
+            Party::Person | Party::Board => refused(format!("{} is the person's to {doing}", task_label(task.id))),
+        }
+    }
+
+    fn person_only(caller: &Caller, doing: &str) -> Result<(), BoardError> {
+        match caller {
+            Caller::Person => Ok(()),
+            Caller::Member(_) => Err(BoardError::NotAllowed(format!("only the person may {doing}"))),
+        }
+    }
+
+    fn task_in(&self, project: &Project, task_id: i64) -> Result<Task, BoardError> {
+        self.ledger
+            .task(task_id)?
+            .filter(|task| task.project_id == project.id)
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", task_label(task_id))))
+    }
+
+    /// Writes a message.
+    fn send(&self, new: &NewMessage<'_>, now_ms: u64) -> Result<Message, BoardError> {
+        Ok(self.ledger.message_add(new, now_ms)?)
+    }
+
+    fn reread(&self, task_id: i64) -> Result<Task, BoardError> {
+        self.ledger
+            .task(task_id)?
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", task_label(task_id))))
+    }
+}

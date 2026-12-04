@@ -1,0 +1,835 @@
+use super::*;
+use crate::schema::{KEPT_FROM, UPGRADES};
+use rusqlite::Connection;
+
+fn member<'a>(project_id: i64, name: &'a str, role: MemberRole, pass: &'a str) -> NewMember<'a> {
+    NewMember {
+        project_id,
+        name,
+        role,
+        harness: "pi",
+        model: None,
+        effort: None,
+        model_name: None,
+        args: &[],
+        pass,
+        tier: None,
+        roles: &[],
+        backup_of: None,
+    }
+}
+
+#[test]
+fn what_is_written_is_read_back_after_the_store_is_closed_and_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("deep").join("board.sqlite3");
+    {
+        let ledger = Ledger::open(&path).unwrap();
+        let project = ledger.project_add("demo", "Demo", "/work/demo", 10).unwrap();
+        let args = vec!["--no-session".to_owned()];
+        let mut worker = member(project.id, "w1", MemberRole::Worker, "pass-w1");
+        worker.model = Some("small");
+        worker.args = &args;
+        let worker = ledger.member_add(&worker, 11).unwrap();
+        let task = ledger.task_add(project.id, "Say hi", "Write hi.", 12).unwrap();
+        ledger.task_set_assignee(task.id, Some(worker.id), 13).unwrap();
+        ledger.task_set_state(task.id, TaskState::Queued, 13).unwrap();
+    }
+    let ledger = Ledger::open(&path).unwrap();
+    let project = ledger.project_by_slug("demo").unwrap().unwrap();
+    assert_eq!(project.dir, "/work/demo");
+    let worker = ledger.member_by_pass("pass-w1").unwrap().unwrap();
+    assert_eq!(worker.role, MemberRole::Worker);
+    assert_eq!(worker.model.as_deref(), Some("small"));
+    assert_eq!(worker.args, vec!["--no-session".to_owned()]);
+    let task = ledger.open_task_of(worker.id).unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Queued);
+}
+
+#[test]
+fn a_member_holds_as_many_open_tasks_as_it_is_given_oldest_first() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+    let mut given = Vec::new();
+    for (title, state) in [
+        ("One", TaskState::Working),
+        ("Two", TaskState::Queued),
+        ("Three", TaskState::Done),
+        ("Four", TaskState::Finished),
+    ] {
+        let task = ledger.task_add(project.id, title, "", 2).unwrap();
+        ledger.task_set_assignee(task.id, Some(worker.id), 3).unwrap();
+        ledger.task_set_state(task.id, state, 3).unwrap();
+        given.push(task.id);
+    }
+    // Three open at once, each in a terminal of its own; the accepted one is not in hand.
+    let open: Vec<i64> = ledger.open_tasks_of(worker.id).unwrap().iter().map(|task| task.id).collect();
+    assert_eq!(open, given[..3]);
+    assert_eq!(ledger.open_task_of(worker.id).unwrap().map(|task| task.id), Some(given[0]));
+    // A member read from the store is no task's terminal: that is the call's to say.
+    assert_eq!(ledger.member(worker.id).unwrap().unwrap().scope, None);
+}
+
+#[test]
+fn a_message_is_unread_until_its_member_reads_it() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let chief = ledger.member_add(&member(project.id, "chief", MemberRole::Chief, "pass-c"), 1).unwrap();
+    let worker = ledger.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w"), 1).unwrap();
+    let sent = ledger
+        .message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: Party::Member(worker.id),
+                from: Party::Member(chief.id),
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "hello",
+                reply_to: None,
+            },
+            5,
+        )
+        .unwrap();
+    assert_eq!(ledger.members_with_unread().unwrap(), vec![worker.id]);
+    assert_eq!(ledger.newest_unread(worker.id).unwrap(), Some(sent.id));
+    assert_eq!(ledger.newest_unread(chief.id).unwrap(), None);
+    assert_eq!(ledger.unread_for_member(worker.id).unwrap().len(), 1);
+
+    ledger.mark_read(&[sent.id], 7).unwrap();
+    assert!(ledger.unread_for_member(worker.id).unwrap().is_empty());
+    assert!(ledger.members_with_unread().unwrap().is_empty());
+    assert_eq!(ledger.newest_unread(worker.id).unwrap(), None);
+    let read = ledger.message(sent.id).unwrap().unwrap();
+    assert_eq!(read.read_at_ms, Some(7));
+    assert_eq!(read.from, Party::Member(chief.id));
+
+    // A message for the person is the person's to read, and owes no pane a pointer.
+    ledger
+        .message_add(
+            &NewMessage {
+                project_id: project.id,
+                to: Party::Person,
+                from: Party::Board,
+                task_id: None,
+                kind: MessageKind::Note,
+                body: "for you",
+                reply_to: None,
+            },
+            8,
+        )
+        .unwrap();
+    let mine = ledger.unread_for_person(project.id).unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!(mine[0].from, Party::Board);
+    assert!(ledger.members_with_unread().unwrap().is_empty());
+}
+
+#[test]
+fn a_change_of_several_writes_is_kept_whole_or_not_at_all() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+
+    // The second write is made, and then the change fails: neither is kept.
+    let failed: Result<(), LedgerError> = ledger.atomic(|| {
+        let task = ledger.task_add(project.id, "One", "", 2)?;
+        ledger.task_set_result(task.id, "half done", 3)?;
+        assert_eq!(ledger.tasks(project.id)?.len(), 1, "seen from inside the change");
+        Err(LedgerError::Unknown("it went wrong".to_owned()))
+    });
+    assert!(failed.is_err());
+    assert!(ledger.tasks(project.id).unwrap().is_empty());
+
+    // A change that ends well is kept, and so is one made inside it.
+    let made: Result<Task, LedgerError> = ledger.atomic(|| {
+        let task = ledger.task_add(project.id, "Two", "", 4)?;
+        ledger.atomic(|| ledger.task_set_result(task.id, "done", 5))?;
+        Ok(task)
+    });
+    let made = made.unwrap();
+    let kept = ledger.task(made.id).unwrap().unwrap();
+    assert_eq!(kept.result.as_deref(), Some("done"));
+
+    // An inner change that fails takes the whole change with it.
+    let failed: Result<(), LedgerError> = ledger.atomic(|| {
+        ledger.task_add(project.id, "Three", "", 6)?;
+        ledger.atomic(|| Err(LedgerError::Unknown("inside".to_owned())))
+    });
+    assert!(failed.is_err());
+    assert_eq!(ledger.tasks(project.id).unwrap().len(), 1);
+}
+
+#[test]
+fn a_members_effort_and_its_models_listed_name_are_kept_and_changed_with_its_model() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+    // Devin's launch id holds the effort; the name its list gives the model does not.
+    let added = ledger
+        .member_add(
+            &NewMember {
+                model: Some("swe-2-low"),
+                effort: Some("low"),
+                model_name: Some("swe-2"),
+                harness: "devin",
+                ..member(project.id, "w1", MemberRole::Worker, "pass-w1")
+            },
+            1,
+        )
+        .unwrap();
+    assert_eq!((added.effort.as_deref(), added.model_name.as_deref()), (Some("low"), Some("swe-2")));
+    let read = ledger.member(added.id).unwrap().unwrap();
+    assert_eq!(read, added);
+    ledger.member_change(added.id, "codex", Some("gpt-5.6-luna"), Some("high"), Some("gpt-5.6-luna"), &[]).unwrap();
+    let changed = ledger.member(added.id).unwrap().unwrap();
+    assert_eq!(
+        (changed.harness.as_str(), changed.model.as_deref(), changed.effort.as_deref(), changed.model_name.as_deref()),
+        ("codex", Some("gpt-5.6-luna"), Some("high"), Some("gpt-5.6-luna"))
+    );
+    // A member of the harness's own model and effort keeps none.
+    ledger.member_change(added.id, "pi", None, None, None, &[]).unwrap();
+    let plain = ledger.member(added.id).unwrap().unwrap();
+    assert_eq!((plain.model, plain.effort, plain.model_name), (None, None, None));
+}
+
+#[test]
+fn the_store_itself_takes_a_second_open_task_of_a_worker_beside_the_first() {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+    let worker = ledger
+        .member_add(
+            &NewMember {
+                project_id: project.id,
+                name: "w1",
+                role: MemberRole::Worker,
+                harness: "pi",
+                model: None,
+                effort: None,
+                model_name: None,
+                args: &[],
+                pass: "pass-w1",
+                tier: None,
+                roles: &[],
+                backup_of: None,
+            },
+            1,
+        )
+        .unwrap();
+    let first = ledger.task_add(project.id, "One", "", 2).unwrap();
+    let second = ledger.task_add(project.id, "Two", "", 2).unwrap();
+    ledger.task_set_assignee(first.id, Some(worker.id), 3).unwrap();
+    ledger.task_set_state(first.id, TaskState::Queued, 3).unwrap();
+
+    // A store of layout 27 said one at a time; this one holds both, each in hand.
+    ledger.task_set_assignee(second.id, Some(worker.id), 4).unwrap();
+    ledger.task_set_state(second.id, TaskState::Queued, 4).unwrap();
+    let open: Vec<i64> = ledger.open_tasks_of(worker.id).unwrap().iter().map(|task| task.id).collect();
+    assert_eq!(open, [first.id, second.id]);
+
+    // The first accepted, the second is still in hand.
+    ledger.task_set_state(first.id, TaskState::Finished, 5).unwrap();
+    assert_eq!(ledger.open_task_of(worker.id).unwrap().map(|task| task.id), Some(second.id));
+}
+
+#[test]
+fn a_project_keeps_its_short_name_and_folder_when_it_is_renamed_and_described() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
+    let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+    assert_eq!(project.description, None);
+
+    ledger.project_rename(project.id, "The demo").unwrap();
+    ledger.project_describe(project.id, Some("what it is for")).unwrap();
+    let now = ledger.project(project.id).unwrap().unwrap();
+    assert_eq!(
+        now,
+        Project { name: "The demo".to_owned(), description: Some("what it is for".to_owned()), ..project.clone() }
+    );
+    // Found by its short name as before, and listed with what it has now.
+    assert_eq!(ledger.project_by_slug("demo").unwrap(), Some(now.clone()));
+    assert_eq!(ledger.projects().unwrap(), vec![now]);
+
+    // No description takes it away.
+    ledger.project_describe(project.id, None).unwrap();
+    assert_eq!(ledger.project(project.id).unwrap().unwrap().description, None);
+}
+
+#[test]
+fn a_member_that_is_changed_keeps_its_name_its_role_and_its_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(&tmp.path().join("board.sqlite3")).unwrap();
+    let project = ledger.project_add("demo", "demo", "/work/demo", 1).unwrap();
+    let member = ledger
+        .member_add(
+            &NewMember {
+                project_id: project.id,
+                name: "w1",
+                role: MemberRole::Worker,
+                harness: "codex",
+                model: Some("small"),
+                effort: None,
+                model_name: None,
+                args: &["-a".to_owned(), "never".to_owned()],
+                pass: "s-1",
+                tier: None,
+                roles: &[],
+                backup_of: None,
+            },
+            1,
+        )
+        .unwrap();
+    ledger
+        .member_change(member.id, "claude", None, None, None, &["--permission-mode".to_owned(), "x y".to_owned()])
+        .unwrap();
+    assert_eq!(
+        ledger.member(member.id).unwrap(),
+        Some(Member {
+            harness: "claude".to_owned(),
+            model: None,
+            args: vec!["--permission-mode".to_owned(), "x y".to_owned()],
+            ..member
+        })
+    );
+}
+
+#[test]
+fn a_row_written_after_its_terminal_was_marked_ended_by_a_host_is_marked_too() {
+    // From the look at the rule (T-80, its owner's list): a write that was under way
+    // while a stop marked the terminal left one row of it unmarked, and the next start
+    // ended that process as left by a terminal no host had dealt with.
+    let store = Ledger::in_memory().unwrap();
+    let project = store.project_add("demo", "Demo", "/demo", 1).unwrap();
+    let w1 = store.member_add(&member(project.id, "w1", MemberRole::Worker, "pass-w1"), 1).unwrap().id;
+    let row = |unique: u64, terminal: u64| SeenProcess {
+        boot: "boot".to_owned(),
+        pid: 100 + u32::try_from(unique).unwrap(),
+        unique,
+        version: 1,
+        closed: Closed::No,
+        terminal,
+    };
+    store.member_process_seen(w1, &row(1, 7)).unwrap();
+    store.member_processes_closed(w1, 7).unwrap();
+    // Written after the mark, for the same terminal: marked; for another: not.
+    store.member_process_seen(w1, &row(2, 7)).unwrap();
+    store.member_process_seen(w1, &row(3, 8)).unwrap();
+    let closed =
+        |unique: u64| store.member_processes(w1).unwrap().into_iter().find(|r| r.unique == unique).unwrap().closed;
+    assert_eq!(closed(1), Closed::ByAHost);
+    assert_eq!(closed(2), Closed::ByAHost);
+    assert_eq!(closed(3), Closed::No);
+}
+
+#[test]
+fn a_store_of_an_earlier_layout_is_not_opened_and_says_what_to_do() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    drop(Ledger::open(&path).unwrap());
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 17).unwrap();
+    let refused = Ledger::open(&path).err().expect("an earlier layout was opened");
+    assert!(matches!(refused, LedgerError::Older { found: 17, known: SCHEMA_VERSION }));
+    assert!(refused.to_string().contains("move it away and a new one is made"), "{refused}");
+}
+
+/// A store made new at a kept layout, with a project, a member and two tasks waiting in
+/// line for it (the later-written one first in line), as that layout wrote them.
+fn a_store_of_layout(path: &std::path::Path, version: i64) {
+    a_store_of_layout_file(path, version, &version.to_string());
+}
+
+/// As [`a_store_of_layout`], from the kept layout file `layouts/<file>.sql`.
+fn a_store_of_layout_file(path: &std::path::Path, version: i64, file: &str) {
+    let layout = std::fs::read_to_string(format!("{}/layouts/{file}.sql", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(&format!("BEGIN; {layout} PRAGMA user_version = {version}; COMMIT;")).unwrap();
+    conn.execute_batch(
+        "INSERT INTO projects (id, slug, name, dir, created_at_ms) VALUES (1, 'kept', 'Kept', '/work/kept', 1);
+         INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms) VALUES (1, 1, 'w1', 'worker', 'pi', '[]', 'p-1', 1);
+         INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms) VALUES
+           (1, 1, 'In hand', '', 'working', 1, 1, 1),
+           (2, 1, 'Written first', '', 'lined', 1, 2, 2),
+           (3, 1, 'Written second', '', 'lined', 1, 3, 3);
+         INSERT INTO messages (project_id, to_member, task_id, kind, body, created_at_ms) VALUES (1, 1, 1, 'task', 'T-1: In hand', 1);",
+    )
+    .unwrap();
+}
+
+/// The tables, their columns and the indexes of a store, as SQLite describes them.
+fn layout_of(conn: &Connection) -> Vec<String> {
+    let mut said = Vec::new();
+    let names: Vec<(String, String)> = conn
+        .prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (kind, name) in names {
+        if kind == "table" {
+            let columns: Vec<String> = conn
+                .prepare(&format!("PRAGMA table_info({name})"))
+                .unwrap()
+                .query_map([], |row| {
+                    Ok(format!(
+                        "{}:{}:{}:{:?}:{}",
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            said.push(format!("table {name} {}", columns.join(" ")));
+        } else {
+            let sql: Option<String> =
+                conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [&name], |row| row.get(0)).unwrap();
+            said.push(format!(
+                "{kind} {name} {}",
+                sql.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
+    }
+    said
+}
+
+#[test]
+fn a_store_of_a_kept_layout_is_brought_up_whole_and_a_copy_of_it_is_kept_beside_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 21);
+    let store = Ledger::open(&path).unwrap();
+    // What it held is there, read as this layout reads it.
+    assert_eq!(store.projects().unwrap().len(), 1);
+    assert_eq!(store.members(1).unwrap()[0].name, "w1");
+    // A worker of a layout that had no tiers is a standard one.
+    assert_eq!(store.members(1).unwrap()[0].tier, Some(Tier::Standard));
+    assert_eq!(store.open_task_of(1).unwrap().map(|t| t.id), Some(1));
+    assert_eq!(store.unread_for_member(1).unwrap().len(), 1);
+    // Tasks that were in line keep the order they had: the store then knew only the
+    // order they were written in.
+    assert_eq!(store.next_in_line(1).unwrap().map(|t| t.id), Some(2));
+    drop(store);
+    // A copy of the store as it was, beside it, untouched.
+    let kept = tmp.path().join("board.sqlite3.layout-21");
+    let old = Connection::open(&kept).unwrap();
+    assert_eq!(old.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 21);
+    assert_eq!(old.query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+    // Opened again, it is the current layout, and nothing is brought up or copied twice.
+    let again = Connection::open(&path).unwrap();
+    assert_eq!(again.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), SCHEMA_VERSION);
+    drop(again);
+    drop(Ledger::open(&path).unwrap());
+}
+
+/// A board made by the build before this one is of layout 27, whose store says a member holds
+/// one task at a time: brought up, it takes a worker's second open task beside the first.
+#[test]
+fn a_store_of_layout_27_brought_up_takes_a_workers_second_open_task_beside_the_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 27);
+    // As layout 27 had it: w1 holds T-1, and the store itself refuses it another.
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch("UPDATE tasks SET state = 'backlog', assignee = NULL WHERE id IN (2, 3);").unwrap();
+    assert!(old.execute_batch("UPDATE tasks SET state = 'queued', assignee = 1 WHERE id = 2;").is_err());
+    drop(old);
+    let store = Ledger::open(&path).unwrap();
+    store.task_set_assignee(2, Some(1), 5).unwrap();
+    store.task_set_state(2, TaskState::Queued, 5).unwrap();
+    let open: Vec<i64> = store.open_tasks_of(1).unwrap().iter().map(|task| task.id).collect();
+    assert_eq!(open, [1, 2]);
+    assert!(tmp.path().join("board.sqlite3.layout-27").exists(), "a copy of it as it was");
+}
+
+/// The owner's installed build is of layout 28, where several members may share a role and
+/// tier: brought up, every member keeps who it is and gets its role as its list of roles,
+/// none is a backup or has left, two that share a slot are both there, and its tasks and
+/// messages are as they were.
+#[test]
+fn a_store_of_layout_28_brought_up_keeps_its_team_and_two_members_of_one_slot_as_they_were() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 28);
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(
+        "UPDATE members SET tier = 'standard' WHERE id = 1;
+         INSERT INTO members (id, project_id, name, role, harness, model, args, pass, created_at_ms, tier, effort, model_name)
+           VALUES (2, 1, 'w2', 'worker', 'codex', 'gpt-x', '[]', 'p-2', 2, 'standard', 'high', 'gpt-x'),
+                  (3, 1, 'lead1', 'lead', 'pi', NULL, '[]', 'p-3', 3, NULL, NULL, NULL),
+                  (4, 1, 'r1', 'reviewer', 'pi', NULL, '[\"--x\"]', 'p-4', 4, 'complex', NULL, NULL);
+         INSERT INTO tasks (id, project_id, title, brief, state, assignee, created_at_ms, updated_at_ms, given_by, route_role, route_tier, first_given_to)
+           VALUES (4, 1, 'By tier', 'As said.', 'queued', 2, 4, 4, 3, 'worker', 'standard', 2),
+                  (5, 1, 'Waits', '', 'lined', NULL, 5, 5, 3, 'reviewer', 'light', 0);
+         INSERT INTO messages (project_id, to_member, from_member, task_id, kind, body, created_at_ms) VALUES (1, 2, 3, 4, 'task', 'T-4: By tier', 4);",
+    )
+    .unwrap();
+    drop(old);
+    let store = Ledger::open(&path).unwrap();
+    let members = store.members(1).unwrap();
+    let shown: Vec<String> = members
+        .iter()
+        .map(|m| format!("{} {:?} {:?} {:?} {:?}", m.name, m.role, m.roles, m.tier, m.backup_of))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "w1 Worker [Worker] Some(Standard) None",
+            "w2 Worker [Worker] Some(Standard) None",
+            "lead1 Lead [Lead] None None",
+            "r1 Reviewer [Reviewer] Some(Complex) None",
+        ]
+    );
+    assert!(members.iter().all(|m| !m.left), "nobody has left");
+    let w2 = &members[1];
+    assert_eq!(
+        (w2.harness.as_str(), w2.model.as_deref(), w2.effort.as_deref(), w2.pass.as_str()),
+        ("codex", Some("gpt-x"), Some("high"), "p-2")
+    );
+    assert_eq!(members[3].args, ["--x"]);
+    // Its tasks as they were: the one given by tier to w2, the one waiting for a light reviewer.
+    let by_tier = store.task(4).unwrap().unwrap();
+    assert_eq!(
+        (by_tier.state, by_tier.assignee, by_tier.given_by, by_tier.first_given_to),
+        (TaskState::Queued, Some(2), Some(3), Some(2))
+    );
+    assert_eq!(by_tier.route, Some(Route { role: MemberRole::Worker, tier: Tier::Standard, asked: None }));
+    let waits = store.task(5).unwrap().unwrap();
+    assert_eq!(
+        (waits.state, waits.assignee, waits.route.map(|r| (r.role, r.tier))),
+        (TaskState::Lined, None, Some((MemberRole::Reviewer, Tier::Light)))
+    );
+    assert_eq!(store.unread_for_member(2).unwrap().iter().map(|m| m.task_id).collect::<Vec<_>>(), [Some(4)]);
+    assert_eq!(store.tasks(1).unwrap().len(), 5);
+    assert!(tmp.path().join("board.sqlite3.layout-28").exists(), "a copy of it as it was");
+}
+
+#[test]
+fn every_kept_layout_brought_up_is_the_layout_a_new_store_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fresh = Ledger::in_memory().unwrap();
+    let want = layout_of(&fresh.conn());
+    assert_eq!(
+        UPGRADES.len(),
+        usize::try_from(SCHEMA_VERSION - KEPT_FROM).unwrap(),
+        "one upgrade a layout since the first kept"
+    );
+    for version in KEPT_FROM..SCHEMA_VERSION {
+        let path = tmp.path().join(format!("board-{version}.sqlite3"));
+        a_store_of_layout(&path, version);
+        let store = Ledger::open(&path).unwrap();
+        assert_eq!(layout_of(&store.conn()), want, "layout {version} brought up");
+    }
+    // Layout 26 as its second build made it.
+    let path = tmp.path().join("board-26-e930be0.sqlite3");
+    a_store_of_layout_file(&path, 26, "26-e930be0");
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(layout_of(&store.conn()), want, "layout 26 of e930be0 brought up");
+}
+
+/// A store of either build of layout 26, with messages of every kind it could hold: none
+/// needed approval, one approved, one waiting for approval, one declined, and (the second
+/// build) a hand-over a later Switch replaced. Brought up, each is there as it was written;
+/// what waited is brought, what was declined or replaced is kept and never brought.
+#[test]
+fn a_store_of_either_build_of_layout_26_is_brought_up_with_its_messages_intact() {
+    for (file, replaced) in [("26", false), ("26-e930be0", true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("board.sqlite3");
+        a_store_of_layout_file(&path, 26, file);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO members (id, project_id, name, role, harness, args, pass, created_at_ms) VALUES (2, 1, 'lead1', 'lead', 'pi', '[]', 'p-2', 1);
+             INSERT INTO messages (project_id, to_member, from_member, task_id, kind, body, created_at_ms, approval) VALUES
+               (1, 2, NULL, NULL, 'note', 'From the person.', 2, 0),
+               (1, 1, 2, 1, 'task', 'Approved, and brought.', 3, 2),
+               (1, 1, 2, 2, 'task', 'Waiting for approval.', 4, 1),
+               (1, 1, 2, 3, 'task', 'Declined.', 5, 3);",
+        )
+        .unwrap();
+        if replaced {
+            conn.execute_batch(
+                "INSERT INTO messages (project_id, to_member, from_board, kind, body, created_at_ms, superseded) VALUES
+                   (1, 2, 1, 'handover', 'A hand-over replaced.', 6, 1);",
+            )
+            .unwrap();
+        }
+        let before: Vec<(i64, String)> = conn
+            .prepare("SELECT id, body FROM messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        drop(conn);
+        let store = Ledger::open(&path).unwrap();
+        let after: Vec<Message> = store.messages_of(1).unwrap();
+        assert_eq!(after.iter().map(|m| (m.id, m.body.clone())).collect::<Vec<_>>(), before, "{file}");
+        let withheld = |body: &str| after.iter().find(|m| m.body == body).unwrap().withheld;
+        assert_eq!(withheld("Approved, and brought."), None, "{file}");
+        assert_eq!(withheld("Waiting for approval."), None, "{file}");
+        assert_eq!(withheld("Declined."), Some(Withheld::Declined), "{file}");
+        if replaced {
+            assert_eq!(withheld("A hand-over replaced."), Some(Withheld::Replaced));
+        }
+        // What waited is now brought to its member; what was declined is not.
+        let unread: Vec<String> = store.unread_for_member(1).unwrap().into_iter().map(|m| m.body).collect();
+        assert!(
+            unread.contains(&"Waiting for approval.".to_owned()) && !unread.contains(&"Declined.".to_owned()),
+            "{file}: {unread:?}"
+        );
+        assert!(tmp.path().join("board.sqlite3.layout-26").exists(), "{file}: a copy of it as it was");
+    }
+}
+
+#[test]
+fn a_store_from_a_newer_consensflow_is_not_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    drop(Ledger::open(&path).unwrap());
+    Connection::open(&path).unwrap().pragma_update(None, "user_version", 99).unwrap();
+    assert!(matches!(Ledger::open(&path), Err(LedgerError::Newer { found: 99, .. })));
+}
+
+fn said(who: Sayer, text: &str, at_ms: Option<u64>) -> SaidLine {
+    SaidLine { who, text: text.to_owned(), at_ms }
+}
+
+/// A store with a lead, and a copy of its conversation `c1` on pi.
+fn a_lead() -> (Ledger, i64) {
+    let ledger = Ledger::in_memory().unwrap();
+    let project = ledger.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    let lead = ledger.member_add(&member(project.id, "lead1", MemberRole::Lead, "pass-l"), 1).unwrap();
+    (ledger, lead.id)
+}
+
+fn copy<'a>(member_id: i64, lines: Option<&'a [SaidLine]>, from_start: bool, missing: Option<&'a str>) -> SaidCopy<'a> {
+    SaidCopy { member_id, harness: "pi", conversation: "c1", lines, from_start, missing }
+}
+
+fn words(ledger: &Ledger, member_id: i64) -> Vec<String> {
+    ledger.said_of(member_id).unwrap().iter().flat_map(|one| one.lines.iter().map(|line| line.text.clone())).collect()
+}
+
+#[test]
+fn a_conversation_copied_again_keeps_each_line_once_a_line_said_twice_twice_and_a_reply_that_grew_grown() {
+    let (ledger, lead) = a_lead();
+    let first = [
+        said(Sayer::Person, "Shall we call it quill?", None),
+        said(Sayer::Agent, "Yes", None),
+        said(Sayer::Person, "yes", None),
+        said(Sayer::Person, "yes", None),
+        said(Sayer::Agent, "Quill it is, with", Some(5)),
+    ];
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap(), 5);
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&first), true, None), 11).unwrap(), 0, "nothing new, nothing doubled");
+    let mut grown = first.to_vec();
+    grown[4].text = "Quill it is, with tests first.".to_owned();
+    grown.push(said(Sayer::Person, "Good.", Some(6)));
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&grown), true, None), 12).unwrap(), 2);
+    assert_eq!(
+        words(&ledger, lead),
+        ["Shall we call it quill?", "Yes", "yes", "yes", "Quill it is, with tests first.", "Good."]
+    );
+    let kept = ledger.said_of(lead).unwrap();
+    assert_eq!((kept.len(), kept[0].copied_at_ms, kept[0].missing.as_deref()), (1, Some(12), None));
+    assert_eq!(kept[0].lines[5].who, Sayer::Person);
+}
+
+#[test]
+fn a_record_rewritten_or_shortened_keeps_what_was_copied_of_it_and_adds_what_it_says_now_after() {
+    let (ledger, lead) = a_lead();
+    let first = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Noted.", Some(2))];
+    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+    // The harness rewrote its record (a conversation taken up again): a different second line.
+    let rewritten = [
+        said(Sayer::Person, "We decided: Postgres.", Some(1)),
+        said(Sayer::Summary, "The person chose Postgres.", Some(3)),
+    ];
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 11).unwrap(), 1);
+    assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres."]);
+    // Shortened to its first line: nothing is lost, and a line at a freed place is new.
+    ledger.said_copy(&copy(lead, Some(&rewritten[..1]), true, None), 12).unwrap();
+    let after = [said(Sayer::Person, "We decided: Postgres.", Some(1)), said(Sayer::Agent, "Again.", Some(4))];
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&after), true, None), 13).unwrap(), 1);
+    assert_eq!(words(&ledger, lead), ["We decided: Postgres.", "Noted.", "The person chose Postgres.", "Again."]);
+}
+
+/// The agent's tool calls and its reasoning are kept as such, an unreadable reasoning with
+/// no words; a line whose kind a later build added is read past by this one.
+#[test]
+fn a_tool_call_and_reasoning_are_kept_as_such_and_a_kind_unknown_here_is_read_past() {
+    let (ledger, lead) = a_lead();
+    let lines = [
+        said(Sayer::Person, "Read the notes.", Some(1)),
+        said(Sayer::Reasoning, "", Some(2)),
+        said(Sayer::Reasoning, "Read them first.", Some(3)),
+        said(Sayer::Tool, "Read file_path: notes.txt", Some(4)),
+        said(Sayer::Agent, "Read.", Some(5)),
+    ];
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap(), 5);
+    assert_eq!(ledger.said_of(lead).unwrap()[0].lines, lines);
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&lines), true, None), 11).unwrap(), 0);
+    ledger
+        .conn()
+        .execute(
+            "INSERT INTO said (member_id, harness, conversation, place, who, text, at_ms, copied_at_ms)
+             VALUES (?1, 'pi', 'c1', 5, 'a-later-kind', 'x', 6, 12)",
+            [lead],
+        )
+        .unwrap();
+    assert_eq!(ledger.said_of(lead).unwrap()[0].lines, lines);
+}
+
+/// A harness that rewrites one reply in place (Muse Code keeps a message's latest words at
+/// its first place), or puts a line in before others: the old words are kept once, and the
+/// lines after it, the same, are not kept twice.
+#[test]
+fn a_reply_rewritten_in_the_middle_keeps_its_old_words_once_and_the_lines_after_it_once() {
+    let (ledger, lead) = a_lead();
+    let first = [
+        said(Sayer::Person, "Pick a name.", Some(1)),
+        said(Sayer::Agent, "Quill, I think.", Some(2)),
+        said(Sayer::Person, "Agreed.", Some(3)),
+        said(Sayer::Agent, "Done.", Some(4)),
+    ];
+    ledger.said_copy(&copy(lead, Some(&first), true, None), 10).unwrap();
+    let mut rewritten = first.clone();
+    rewritten[1] = said(Sayer::Agent, "Plume.", Some(5));
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 11).unwrap(), 1);
+    assert_eq!(words(&ledger, lead), ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume."]);
+    // Copied again, nothing changes; a line put in before the others moves them, and they
+    // are still kept once.
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&rewritten), true, None), 12).unwrap(), 0);
+    let mut put_in = rewritten.to_vec();
+    put_in.insert(1, said(Sayer::Summary, "The person wants a name.", Some(6)));
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 13).unwrap(), 1);
+    assert_eq!(
+        words(&ledger, lead),
+        ["Pick a name.", "Quill, I think.", "Agreed.", "Done.", "Plume.", "The person wants a name."]
+    );
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&put_in), true, None), 14).unwrap(), 0);
+}
+
+#[test]
+fn a_record_read_only_at_its_end_adds_the_lines_not_kept_yet_and_says_what_is_missing() {
+    let (ledger, lead) = a_lead();
+    let start = [said(Sayer::Person, "First.", Some(1)), said(Sayer::Agent, "One.", Some(2))];
+    ledger.said_copy(&copy(lead, Some(&start), true, None), 10).unwrap();
+    let end = [said(Sayer::Agent, "One.", Some(2)), said(Sayer::Person, "Then.", Some(3))];
+    let why = "its record is larger than 64 MiB: only its last 64 MiB was read";
+    assert_eq!(ledger.said_copy(&copy(lead, Some(&end), false, Some(why)), 11).unwrap(), 1);
+    assert_eq!(words(&ledger, lead), ["First.", "One.", "Then."]);
+    assert_eq!(ledger.said_of(lead).unwrap()[0].missing.as_deref(), Some(why));
+}
+
+#[test]
+fn a_record_that_cannot_be_read_leaves_what_was_copied_and_says_why() {
+    let (ledger, lead) = a_lead();
+    let lines = [said(Sayer::Person, "Keep this.", Some(1))];
+    ledger.said_copy(&copy(lead, Some(&lines), true, None), 10).unwrap();
+    let why = "its record was not found under /home/me/.pi/agent/sessions";
+    assert_eq!(ledger.said_copy(&copy(lead, None, true, Some(why)), 11).unwrap(), 0);
+    let kept = ledger.said_of(lead).unwrap();
+    assert_eq!(
+        (words(&ledger, lead), kept[0].missing.as_deref(), kept[0].copied_at_ms),
+        (vec!["Keep this.".to_owned()], Some(why), Some(11))
+    );
+    // A conversation of which nothing could ever be read is there, with why.
+    let never = SaidCopy {
+        conversation: "c2",
+        lines: None,
+        missing: Some("no record of devin's is read"),
+        ..copy(lead, None, true, None)
+    };
+    ledger.said_copy(&never, 12).unwrap();
+    let both = ledger.said_of(lead).unwrap();
+    assert_eq!(
+        both.iter().map(|one| (one.conversation.as_str(), one.lines.len())).collect::<Vec<_>>(),
+        [("c1", 1), ("c2", 0)]
+    );
+}
+
+/// The owner's next build brings his board up from layout 29: what was said starts empty, and
+/// is copied from then on.
+#[test]
+fn a_store_of_layout_29_brought_up_keeps_its_team_and_copies_what_its_coordinators_say() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 29);
+    let store = Ledger::open(&path).unwrap();
+    assert_eq!(store.members(1).unwrap()[0].name, "w1");
+    assert_eq!(store.said_of(1).unwrap(), []);
+    let lines = [said(Sayer::Person, "Decided.", Some(1))];
+    assert_eq!(store.said_copy(&copy(1, Some(&lines), true, None), 2).unwrap(), 1);
+    assert!(tmp.path().join("board.sqlite3.layout-29").exists(), "a copy of it as it was");
+}
+
+#[test]
+fn nested_atomic_uses_savepoints_so_inner_errors_do_not_leak_writes() {
+    let store = Ledger::in_memory().unwrap();
+    let p = store.project_add("demo", "Demo", "/work/demo", 1).unwrap();
+    store
+        .atomic(|| -> Result<(), LedgerError> {
+            store.project_rename(p.id, "Outer").unwrap();
+            let inner: Result<(), LedgerError> = store.atomic(|| {
+                store.project_rename(p.id, "InnerShouldRollback").unwrap();
+                Err(LedgerError::Unknown("abort inner".into()))
+            });
+            assert!(inner.is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.project(p.id).unwrap().unwrap().name, "Outer");
+}
+
+#[test]
+fn layout_31_tables_and_pragmas_work() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("board.sqlite3");
+    a_store_of_layout(&path, 30);
+    let store = Ledger::open(&path).unwrap();
+    assert!(tmp.path().join("board.sqlite3.layout-30").exists());
+    assert!(!tmp.path().join("board.sqlite3.layout-30.tmp").exists());
+    let timeout: i64 = store.conn().query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+    assert_eq!(timeout, 5000);
+
+    // Run grants
+    store.run_grant_issue("g-1", 1, Some(1), 1, 100).unwrap();
+    let g = store.run_grant_lookup("g-1").unwrap().unwrap();
+    assert_eq!((g.member_id, g.task_id, g.run_gen, g.revoked_at_ms), (1, Some(1), 1, None));
+    store.run_grant_revoke_for(1, Some(1), 200).unwrap();
+    assert_eq!(store.run_grant_lookup("g-1").unwrap().unwrap().revoked_at_ms, Some(200));
+
+    // Operation receipts
+    store.operation_receipt_put("person", "op-1", "sha256:abc", r#"{"ok":true}"#, 100).unwrap();
+    let rec = store.operation_receipt_get("person", "op-1").unwrap().unwrap();
+    assert_eq!(rec.request_digest, "sha256:abc");
+
+    // Pending handoffs
+    store.pending_handoff_set(1, 1, 1, "quota", 100).unwrap();
+    assert_eq!(store.pending_handoff_get(1).unwrap().unwrap().why, "quota");
+    store.pending_handoff_clear(1).unwrap();
+    assert!(store.pending_handoff_get(1).unwrap().is_none());
+
+    // Cooldowns
+    store.member_cooldown_set(1, 500, "quota").unwrap();
+    assert!(store.member_cooldown_active(1, 400).unwrap().is_some());
+    assert!(store.member_cooldown_active(1, 500).unwrap().is_none());
+    store.member_cooldown_clear(1).unwrap();
+
+    // Parent feature & dependencies
+    store.task_set_parent_feature(2, Some(1)).unwrap();
+    assert_eq!(store.task(2).unwrap().unwrap().parent_feature_id, Some(1));
+    store.task_dependencies_add(3, &[1, 2]).unwrap();
+    assert_eq!(store.task_dependencies_of(3).unwrap(), [1, 2]);
+    assert_eq!(store.task_dependents_of(1).unwrap(), [3]);
+    assert_eq!(store.task_dependencies_unfinished(3).unwrap(), [1, 2]);
+
+    // Read-only health inspection
+    let health = inspect_readonly(&path).unwrap();
+    assert_eq!(health.schema_version, SCHEMA_VERSION);
+    assert!(health.integrity_ok);
+    assert_eq!(health.projects_count, 1);
+}

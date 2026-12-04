@@ -625,6 +625,7 @@ mod tests {
             env: cf_base::env::Env::from_pairs([("HOME", tmp.path().join("home").into_os_string())]),
             harnesses: Vec::new(),
             leftovers: crate::Leftovers::default(),
+            #[cfg(any(test, feature = "fault-inject"))]
             crash_at: None,
         };
         let first_sock = tmp.path().join("first.sock");

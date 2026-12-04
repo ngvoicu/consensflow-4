@@ -1,0 +1,218 @@
+use std::path::Path;
+
+use cf_ledger::{Member, Project};
+use cf_proto::board::MemberSpec;
+
+use super::{refused, slug_of, Board, BoardError, Caller, Runs, DESCRIPTION_MOST, NAME_MOST};
+
+impl Board {
+    /// The project a call is about: a member's own; for the person, the one named by its short
+    /// name or by a folder that is the project's or lies inside it.
+    ///
+    /// When `named` is an absolute path, the host canonicalizes it and passes `resolved_dir`
+    /// (`Some(path)` iff it resolves to an existing directory) so `cf-engine` stays pure with
+    /// zero filesystem calls (`ARCH-24`).
+    pub fn project_for(
+        &self,
+        caller: &Caller,
+        named: Option<&str>,
+        resolved_dir: Option<&Path>,
+    ) -> Result<Project, BoardError> {
+        if let Caller::Member(member) = caller {
+            return self
+                .ledger
+                .project(member.project_id)?
+                .ok_or_else(|| BoardError::NotFound("this team member's project is gone".to_owned()));
+        }
+        let Some(named) = named else {
+            return Err(BoardError::NotFound("no project was named".to_owned()));
+        };
+        // A short name first, as it was given: a folder of that name, wherever, is not it.
+        if let Some(project) = self.ledger.project_by_slug(named)? {
+            return Ok(project);
+        }
+        // Else a folder, by its whole path: whoever asks says where they are, and nothing
+        // is looked for among the folders of the place the host happens to run in.
+        let asked = Path::new(named);
+        if !asked.is_absolute() {
+            return Err(BoardError::NotFound(format!(
+                "no project has the short name {named}; see them with: cf4 project list. A \
+                 folder is named by its path."
+            )));
+        }
+        let Some(leads_to) = resolved_dir else {
+            return Err(BoardError::NotFound(format!(
+                "no folder is at {named}. A project is named by its short name (see them \
+                 with: cf4 project list) or by a folder that is there."
+            )));
+        };
+        self.ledger
+            .projects()?
+            .into_iter()
+            .filter(|project| leads_to.starts_with(&project.dir))
+            .max_by_key(|project| project.dir.len())
+            .ok_or_else(|| BoardError::NotFound(format!("no project is at {named}; add one with: cf4 project add")))
+    }
+
+    /// Resuming and closing a project are the person's alone.
+    pub fn may_resume_or_close(caller: &Caller, doing: &str) -> Result<(), BoardError> {
+        Self::person_only(caller, doing)
+    }
+
+    // Setting a project up
+
+    /// Adds a project. `dir` is the project's folder as the host resolved it.
+    pub fn project_add(&self, caller: &Caller, dir: &str, name: Option<&str>) -> Result<Project, BoardError> {
+        Self::person_only(caller, "add a project")?;
+        let folder = Path::new(dir).file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = name.map_or(folder, str::to_owned);
+        let base = slug_of(&name);
+        self.ledger.atomic(|| {
+            if let Some(existing) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
+                return Ok(existing);
+            }
+            let mut slug = base.clone();
+            let mut n = 2;
+            while self.ledger.project_by_slug(&slug)?.is_some() {
+                slug = format!("{base}-{n}");
+                n += 1;
+            }
+            Ok(self.ledger.project_add(&slug, &name, dir, self.now())?)
+        })
+    }
+
+    /// Adds a project with its staff, all of it or nothing. `dir` is the project's folder as
+    /// the host resolved it; `passes` are the fresh passes the host made, one for each member.
+    pub fn project_start(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+        members: &[MemberSpec],
+        passes: &[String],
+    ) -> Result<(Project, Vec<Member>), BoardError> {
+        let names = vec![None; members.len()];
+        self.project_start_named(caller, dir, name, members, passes, &names)
+    }
+
+    /// As [`Board::project_start`], with each member's model as its harness's list names it,
+    /// where it was checked against one (`model_names`, one for each member).
+    pub fn project_start_named(
+        &self,
+        caller: &Caller,
+        dir: &str,
+        name: Option<&str>,
+        members: &[MemberSpec],
+        passes: &[String],
+        model_names: &[Option<String>],
+    ) -> Result<(Project, Vec<Member>), BoardError> {
+        Self::person_only(caller, "start a project")?;
+        if passes.len() != members.len() || model_names.len() != members.len() {
+            return refused("a project is started with one pass for each of its team members");
+        }
+        // Somebody leads it: a Chief, or one to three leads, or both.
+        if !members.iter().any(|member| member.role.coordinates()) {
+            return refused("a project needs a Chief or a lead to brief: add one, or more leads (up to three)");
+        }
+        self.ledger.atomic(|| {
+            if let Some(there) = self.ledger.projects()?.into_iter().find(|project| project.dir == dir) {
+                return refused(format!(
+                    "{dir} is a project already: {}; its staff is changed in its settings",
+                    there.name
+                ));
+            }
+            let project = self.project_add(caller, dir, name)?;
+            let mut added = Vec::with_capacity(members.len());
+            for ((member, pass), model_name) in members.iter().zip(passes).zip(model_names) {
+                let runs = Runs {
+                    harness: &member.harness,
+                    model: member.model.as_deref(),
+                    effort: member.effort.as_deref(),
+                    model_name: model_name.as_deref(),
+                    args: &member.args,
+                };
+                // A backup, of a member named before it: it holds no slot.
+                if let Some(of) = &member.backup_of {
+                    let Some(of) = added.iter().find(|one: &&Member| one.name == *of) else {
+                        return refused(format!(
+                            "{} is a backup of {of}, named before it: a backup comes after its member",
+                            member.name
+                        ));
+                    };
+                    if member.role != of.role {
+                        return refused(format!(
+                            "{} is a backup of {}: its role is its member's ({})",
+                            member.name,
+                            of.name,
+                            of.role.word()
+                        ));
+                    }
+                    let of = of.clone();
+                    let backup = self.member_backup(caller, &project, &of.name, Some(&member.name), &runs, pass)?;
+                    added.push(backup);
+                    continue;
+                }
+                // Each slot it holds is checked against those added before it: a team that names
+                // one slot twice is refused whole.
+                let roles = if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() };
+                if roles[0] != member.role {
+                    return refused(format!("{}'s first role is its role ({})", member.name, member.role.word()));
+                }
+                let mut new =
+                    self.member_add_roles(caller, &project, &member.name, &roles, member.tier, &runs, pass)?;
+                if member.own_hands && member.role.coordinates() {
+                    self.ledger.member_set_own_hands(new.id, true)?;
+                    new.own_hands = true;
+                }
+                added.push(new);
+            }
+            Ok((project, added))
+        })
+    }
+
+    /// Gives a project another name to be shown by: some text on one line, at most 100
+    /// characters. Its short name and its folder stay, so it is found as before.
+    pub fn project_rename(&self, caller: &Caller, project: &Project, name: &str) -> Result<Project, BoardError> {
+        Self::person_only(caller, "rename a project")?;
+        let name = name.trim();
+        if name.is_empty() {
+            return refused("a project's name is some text");
+        }
+        if name.contains(['\n', '\r']) {
+            return refused("a project's name is one line");
+        }
+        if name.chars().count() > NAME_MOST {
+            return refused(format!("a project's name is at most {NAME_MOST} characters"));
+        }
+        self.ledger.atomic(|| {
+            self.ledger.project_rename(project.id, name)?;
+            self.project_again(project)
+        })
+    }
+
+    /// What the person writes of a project, for themselves: one line of at most 200
+    /// characters. Left empty, it is taken away. No member is told it.
+    pub fn project_describe(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        description: &str,
+    ) -> Result<Project, BoardError> {
+        Self::person_only(caller, "describe a project")?;
+        let description = description.trim();
+        if description.contains(['\n', '\r']) {
+            return refused("a project's description is one line");
+        }
+        if description.chars().count() > DESCRIPTION_MOST {
+            return refused(format!("a project's description is at most {DESCRIPTION_MOST} characters"));
+        }
+        self.ledger.atomic(|| {
+            self.ledger.project_describe(project.id, (!description.is_empty()).then_some(description))?;
+            self.project_again(project)
+        })
+    }
+
+    fn project_again(&self, project: &Project) -> Result<Project, BoardError> {
+        self.ledger.project(project.id)?.ok_or_else(|| BoardError::NotFound("the project is gone".to_owned()))
+    }
+}

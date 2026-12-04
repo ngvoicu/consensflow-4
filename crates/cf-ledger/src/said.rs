@@ -1,0 +1,383 @@
+//! Conversations, earlier conversations, active turns, and linear-time `said_copy` transcript
+//! snapshots (`ARCH-25`).
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use rusqlite::{params, Connection};
+
+use crate::schema::{from_ms, ms, NO_TASK};
+use crate::{EarlierConversation, Launched, Ledger, LedgerError, SaidConversation, SaidCopy, SaidLine, Sayer};
+
+/// Keeps a line of a conversation as copied.
+fn said_add(
+    conn: &Connection,
+    copy: &SaidCopy<'_>,
+    place: Option<usize>,
+    line: &SaidLine,
+    now_ms: u64,
+) -> Result<(), LedgerError> {
+    conn.prepare_cached(
+        "INSERT INTO said (member_id, harness, conversation, place, who, text, at_ms, copied_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        copy.member_id,
+        copy.harness,
+        copy.conversation,
+        place.and_then(|place| i64::try_from(place).ok()),
+        line.who.code(),
+        line.text,
+        line.at_ms.map(ms),
+        ms(now_ms)
+    ])?;
+    Ok(())
+}
+
+fn said_apart_from(conn: &Connection, copy: &SaidCopy<'_>, place: usize) -> Result<(), LedgerError> {
+    conn.prepare_cached(
+        "UPDATE said SET place = NULL WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 AND place >= ?4",
+    )?
+    .execute(params![
+        copy.member_id,
+        copy.harness,
+        copy.conversation,
+        i64::try_from(place).unwrap_or(i64::MAX)
+    ])?;
+    Ok(())
+}
+
+struct SaidRow {
+    id: i64,
+    place: Option<i64>,
+    who: String,
+    text: String,
+    at_ms: Option<i64>,
+}
+
+type LineKey = (String, String, Option<i64>);
+
+impl Ledger {
+    /// Writes down what a harness calls the conversation a member is in: the member's own
+    /// (`task` is `None`) or the one it has for a task it holds. `now_ms`: when it began, kept
+    /// while it goes on under the same name.
+    pub fn conversation_set(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        harness: &str,
+        name: &str,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT INTO conversations (member_id, task_id, harness, name, began_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (member_id, task_id) DO UPDATE SET harness = excluded.harness,
+                 name = excluded.name,
+                 began_at_ms = CASE WHEN conversations.harness = excluded.harness AND conversations.name = excluded.name
+                     THEN conversations.began_at_ms ELSE excluded.began_at_ms END",
+            params![member_id, task.unwrap_or(NO_TASK), harness, name, ms(now_ms)],
+        )
+    }
+
+    /// What the terminal that took a member's conversation was last started on: its model and
+    /// effort as the launch passed them.
+    pub fn conversation_launched(
+        &self,
+        member_id: i64,
+        task: Option<i64>,
+        model: Option<&str>,
+        effort: Option<&str>,
+        at_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE conversations SET launched_model = ?3, launched_effort = ?4, launched_at_ms = ?5 WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task.unwrap_or(NO_TASK), model, effort, ms(at_ms)],
+        )
+    }
+
+    /// What the terminal that took a member's conversation was last started on, and when,
+    /// where that was written down (from layout 26).
+    pub fn conversation_launched_on(&self, member_id: i64, task: Option<i64>) -> Result<Option<Launched>, LedgerError> {
+        Ok(self
+            .one(
+                "SELECT launched_model, launched_effort, launched_at_ms FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+                params![member_id, task.unwrap_or(NO_TASK)],
+                |row| {
+                    Ok(Ok(row.get::<_, Option<i64>>(2)?.map(|at| Launched {
+                        model: row.get(0).ok().flatten(),
+                        effort: row.get(1).ok().flatten(),
+                        at_ms: from_ms(at),
+                    })))
+                },
+            )?
+            .flatten())
+    }
+
+    /// When the conversation a member is in was written down under its name: none for one
+    /// written before layout 26.
+    pub fn conversation_began(&self, member_id: i64, task: Option<i64>) -> Result<Option<u64>, LedgerError> {
+        Ok(self
+            .one(
+                "SELECT began_at_ms FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+                params![member_id, task.unwrap_or(NO_TASK)],
+                |row| Ok(Ok(row.get::<_, Option<i64>>(0)?)),
+            )?
+            .flatten()
+            .map(from_ms))
+    }
+
+    /// The harness and the name of the conversation a member is in, its own or a task's.
+    pub fn conversation_of(&self, member_id: i64, task: Option<i64>) -> Result<Option<(String, String)>, LedgerError> {
+        self.one(
+            "SELECT harness, name FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task.unwrap_or(NO_TASK)],
+            |row| Ok(Ok((row.get(0)?, row.get(1)?))),
+        )
+    }
+
+    /// Forgets one conversation of a member: its own, or a task's.
+    pub fn conversation_forget(&self, member_id: i64, task: Option<i64>) -> Result<(), LedgerError> {
+        self.exec(
+            "DELETE FROM conversations WHERE member_id = ?1 AND task_id = ?2",
+            params![member_id, task.unwrap_or(NO_TASK)],
+        )
+    }
+
+    /// Forgets every conversation of a task, whoever held it: it is accepted, and its
+    /// conversation is over.
+    pub fn conversations_forget_for_task(&self, task_id: i64) -> Result<(), LedgerError> {
+        self.exec("DELETE FROM conversations WHERE task_id = ?1", [task_id])
+    }
+
+    /// Forgets every conversation of a member: it is changed to another harness or model, and
+    /// starts afresh.
+    pub fn conversations_forget_for_member(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.exec("DELETE FROM conversations WHERE member_id = ?1", [member_id])
+    }
+
+    /// Keeps a Chief's or a lead's conversation that a Switch ended, for its history.
+    pub fn earlier_conversation_add(&self, member_id: i64, earlier: &EarlierConversation) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT INTO earlier_conversations (member_id, harness, name, model, effort, began_at_ms, ended_at_ms, cut)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                member_id,
+                earlier.harness,
+                earlier.name,
+                earlier.model,
+                earlier.effort,
+                earlier.began_at_ms.map(ms),
+                ms(earlier.ended_at_ms),
+                earlier.cut
+            ],
+        )
+    }
+
+    /// A Chief's or a lead's earlier conversations, the most recently ended first.
+    pub fn earlier_conversations(&self, member_id: i64) -> Result<Vec<EarlierConversation>, LedgerError> {
+        self.many(
+            "SELECT harness, name, model, effort, began_at_ms, ended_at_ms, cut FROM earlier_conversations
+             WHERE member_id = ?1 ORDER BY ended_at_ms DESC, id DESC",
+            [member_id],
+            |row| {
+                Ok(Ok(EarlierConversation {
+                    harness: row.get(0)?,
+                    name: row.get(1)?,
+                    model: row.get(2)?,
+                    effort: row.get(3)?,
+                    began_at_ms: row.get::<_, Option<i64>>(4)?.map(from_ms),
+                    ended_at_ms: from_ms(row.get(5)?),
+                    cut: row.get(6)?,
+                }))
+            },
+        )
+    }
+
+    /// Copies what a conversation's record says into the store, as one change, and says how
+    /// many lines were added or grew. Uses a single linear-time `SELECT` + in-memory index
+    /// (`O(L log L)` instead of `O(L^2)` per-line SQL scans, `ARCH-25`).
+    pub fn said_copy(&self, copy: &SaidCopy<'_>, now_ms: u64) -> Result<usize, LedgerError> {
+        self.atomic(|| {
+            let conn = self.conn();
+            let key = params![copy.member_id, copy.harness, copy.conversation];
+            let mut changed = 0;
+            if let Some(lines) = copy.lines {
+                // Single pass load of all existing rows for this conversation.
+                let rows: Vec<SaidRow> = conn
+                    .prepare_cached(
+                        "SELECT id, place, who, text, at_ms FROM said
+                         WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3
+                         ORDER BY id",
+                    )?
+                    .query_map(key, |row| {
+                        Ok(SaidRow {
+                            id: row.get(0)?,
+                            place: row.get(1)?,
+                            who: row.get(2)?,
+                            text: row.get(3)?,
+                            at_ms: row.get(4)?,
+                        })
+                    })?
+                    .collect::<Result<_, _>>()?;
+
+                if copy.from_start {
+                    let mut held_pairs: Vec<(usize, SaidRow)> = Vec::new();
+                    let mut apart: HashMap<LineKey, BinaryHeap<Reverse<i64>>> = HashMap::new();
+                    for row in rows {
+                        match row.place.and_then(|p| usize::try_from(p).ok()) {
+                            Some(p) => held_pairs.push((p, row)),
+                            None => {
+                                apart.entry((row.who, row.text, row.at_ms)).or_default().push(Reverse(row.id));
+                            }
+                        }
+                    }
+                    held_pairs.sort_by_key(|(p, _)| *p);
+                    let mut held_now = held_pairs.len();
+
+                    for (place, line) in lines.iter().enumerate() {
+                        let at_place = held_pairs.get(place).filter(|_| place < held_now);
+                        match at_place {
+                            Some((_, row)) if row.who == line.who.code() && row.text == line.text => {}
+                            Some((_, row)) if row.who == line.who.code() && line.text.starts_with(row.text.as_str()) => {
+                                conn.prepare_cached(
+                                    "UPDATE said SET text = ?2, at_ms = ?3, copied_at_ms = ?4 WHERE id = ?1",
+                                )?
+                                .execute(params![row.id, line.text, line.at_ms.map(ms), ms(now_ms)])?;
+                                changed += 1;
+                            }
+                            found => {
+                                if found.is_some() {
+                                    said_apart_from(&conn, copy, place)?;
+                                    // Move the detached suffix into the in-memory `apart` index in exact id order.
+                                    for (_, row) in &held_pairs[place..held_now] {
+                                        apart
+                                            .entry((row.who.clone(), row.text.clone(), row.at_ms))
+                                            .or_default()
+                                            .push(Reverse(row.id));
+                                    }
+                                    held_now = place;
+                                }
+                                let lookup_key = (line.who.code().to_owned(), line.text.clone(), line.at_ms.map(ms));
+                                let reused = apart.get_mut(&lookup_key).and_then(|heap| heap.pop()).map(|rev| rev.0);
+                                if let Some(id) = reused {
+                                    conn.prepare_cached("UPDATE said SET place = ?2 WHERE id = ?1")?
+                                        .execute(params![id, i64::try_from(place).unwrap_or(i64::MAX)])?;
+                                } else {
+                                    said_add(&conn, copy, Some(place), line, now_ms)?;
+                                    changed += 1;
+                                }
+                            }
+                        }
+                    }
+                    if held_now > lines.len() {
+                        said_apart_from(&conn, copy, lines.len())?;
+                    }
+                } else {
+                    let mut existing: HashSet<LineKey> =
+                        rows.into_iter().map(|row| (row.who, row.text, row.at_ms)).collect();
+                    for line in lines {
+                        let key = (line.who.code().to_owned(), line.text.clone(), line.at_ms.map(ms));
+                        if existing.insert(key) {
+                            said_add(&conn, copy, None, line, now_ms)?;
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+            conn.prepare_cached(
+                "INSERT INTO said_copies (member_id, harness, conversation, copied_at_ms, missing) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (member_id, harness, conversation) DO UPDATE SET copied_at_ms = excluded.copied_at_ms,
+                     missing = excluded.missing",
+            )?
+            .execute(params![copy.member_id, copy.harness, copy.conversation, ms(now_ms), copy.missing])?;
+            Ok(changed)
+        })
+    }
+
+    /// What was said in each of a member's conversations the store holds a copy of, each in the
+    /// order it was first copied; the conversations in the order their first line was, those of
+    /// which nothing was copied after them.
+    pub fn said_of(&self, member_id: i64) -> Result<Vec<SaidConversation>, LedgerError> {
+        let conn = self.conn();
+        let mut conversations: Vec<SaidConversation> = conn
+            .prepare_cached(
+                "SELECT harness, conversation, copied_at_ms, missing FROM said_copies WHERE member_id = ?1
+                 ORDER BY COALESCE((SELECT MIN(id) FROM said WHERE said.member_id = said_copies.member_id
+                     AND said.harness = said_copies.harness AND said.conversation = said_copies.conversation),
+                     9223372036854775807), copied_at_ms",
+            )?
+            .query_map([member_id], |row| {
+                Ok(SaidConversation {
+                    harness: row.get(0)?,
+                    conversation: row.get(1)?,
+                    lines: Vec::new(),
+                    copied_at_ms: row.get::<_, Option<i64>>(2)?.map(from_ms),
+                    missing: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut lines = conn.prepare_cached(
+            "SELECT who, text, at_ms FROM said WHERE member_id = ?1 AND harness = ?2 AND conversation = ?3 ORDER BY id",
+        )?;
+        for one in &mut conversations {
+            one.lines = lines
+                .query_map(params![member_id, one.harness, one.conversation], |row| {
+                    let who: String = row.get(0)?;
+                    Ok(Sayer::of_code(&who).map(|who| SaidLine {
+                        who,
+                        text: row.get(1).unwrap_or_default(),
+                        at_ms: row.get::<_, Option<i64>>(2).ok().flatten().map(from_ms),
+                    }))
+                })?
+                .filter_map(|line| line.transpose())
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(conversations)
+    }
+
+    /// A member's turn began: kept until it ends, so that a host started again knows it was cut.
+    pub fn turn_began(&self, member_id: i64, at_ms: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (?1, ?2, NULL, 0)
+             ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = NULL, cut_by = 0",
+            params![member_id, ms(at_ms)],
+        )
+    }
+
+    /// The message a member read in its turn under way.
+    pub fn turn_read(&self, member_id: i64, message_id: i64) -> Result<(), LedgerError> {
+        self.exec("UPDATE turns_under_way SET read_message = ?2 WHERE member_id = ?1", params![member_id, message_id])
+    }
+
+    /// A member's turn ended, or its terminal did.
+    pub fn turn_ended(&self, member_id: i64) -> Result<(), LedgerError> {
+        self.exec("DELETE FROM turns_under_way WHERE member_id = ?1", [member_id])
+    }
+
+    /// The turn a member had under way, as its terminal last reported it: when it began, the
+    /// message it read in it, and what ended its terminal in the middle of it (`cut_by`).
+    pub fn turn_under_way(&self, member_id: i64) -> Result<Option<(u64, Option<i64>, i64)>, LedgerError> {
+        self.one(
+            "SELECT began_at_ms, read_message, cut_by FROM turns_under_way WHERE member_id = ?1",
+            [member_id],
+            |row| Ok(Ok((from_ms(row.get(0)?), row.get(1)?, row.get(2)?))),
+        )
+    }
+
+    /// A turn whose terminal was ended in the middle of it, and by what (`cut_by`: 0 the host,
+    /// 1 a Switch, 2 the person): kept until a start of the member uses it up.
+    pub fn turn_cut(
+        &self,
+        member_id: i64,
+        began_at_ms: u64,
+        read: Option<i64>,
+        cut_by: i64,
+    ) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT INTO turns_under_way (member_id, began_at_ms, read_message, cut_by) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (member_id) DO UPDATE SET began_at_ms = excluded.began_at_ms, read_message = excluded.read_message,
+                 cut_by = excluded.cut_by",
+            params![member_id, ms(began_at_ms), read, cut_by],
+        )
+    }
+}

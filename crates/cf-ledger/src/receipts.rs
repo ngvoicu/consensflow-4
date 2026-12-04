@@ -1,0 +1,107 @@
+//! Idempotency operation receipts and opaque revocable per-run grants (`ARCH-25`).
+
+use rusqlite::params;
+
+use crate::schema::{from_ms, ms};
+use crate::{Ledger, LedgerError, OperationReceipt, RunGrant};
+
+impl Ledger {
+    pub fn operation_receipt_get(
+        &self,
+        caller_scope: &str,
+        op_id: &str,
+    ) -> Result<Option<OperationReceipt>, LedgerError> {
+        self.one(
+            "SELECT caller_scope, op_id, request_digest, reply_json, created_at_ms
+             FROM operation_receipts WHERE caller_scope = ?1 AND op_id = ?2",
+            params![caller_scope, op_id],
+            |row| {
+                Ok(Ok(OperationReceipt {
+                    caller_scope: row.get(0)?,
+                    op_id: row.get(1)?,
+                    request_digest: row.get(2)?,
+                    reply_json: row.get(3)?,
+                    created_at_ms: from_ms(row.get(4)?),
+                }))
+            },
+        )
+    }
+
+    pub fn operation_receipt_put(
+        &self,
+        caller_scope: &str,
+        op_id: &str,
+        request_digest: &str,
+        reply_json: &str,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT OR IGNORE INTO operation_receipts (caller_scope, op_id, request_digest, reply_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![caller_scope, op_id, request_digest, reply_json, ms(now_ms)],
+        )
+    }
+
+    pub fn run_grant_issue(
+        &self,
+        token: &str,
+        member_id: i64,
+        task_id: Option<i64>,
+        run_gen: i64,
+        now_ms: u64,
+    ) -> Result<(), LedgerError> {
+        self.exec(
+            "INSERT INTO run_grants (token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![token, member_id, task_id, run_gen, ms(now_ms)],
+        )
+    }
+
+    pub fn run_grant_lookup(&self, token: &str) -> Result<Option<RunGrant>, LedgerError> {
+        self.one(
+            "SELECT token, member_id, task_id, run_gen, created_at_ms, revoked_at_ms
+             FROM run_grants WHERE token = ?1",
+            [token],
+            |row| {
+                let revoked: Option<i64> = row.get(5)?;
+                Ok(Ok(RunGrant {
+                    token: row.get(0)?,
+                    member_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    run_gen: row.get(3)?,
+                    created_at_ms: from_ms(row.get(4)?),
+                    revoked_at_ms: revoked.map(from_ms),
+                }))
+            },
+        )
+    }
+
+    pub fn run_grant_revoke_for(&self, member_id: i64, task_id: Option<i64>, now_ms: u64) -> Result<(), LedgerError> {
+        match task_id {
+            Some(tid) => self.exec(
+                "UPDATE run_grants SET revoked_at_ms = ?3
+                 WHERE member_id = ?1 AND task_id = ?2 AND revoked_at_ms IS NULL",
+                params![member_id, tid, ms(now_ms)],
+            ),
+            None => self.exec(
+                "UPDATE run_grants SET revoked_at_ms = ?2
+                 WHERE member_id = ?1 AND task_id IS NULL AND revoked_at_ms IS NULL",
+                params![member_id, ms(now_ms)],
+            ),
+        }
+    }
+
+    pub fn run_grant_revoke_token(&self, token: &str, now_ms: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE run_grants SET revoked_at_ms = ?2 WHERE token = ?1 AND revoked_at_ms IS NULL",
+            params![token, ms(now_ms)],
+        )
+    }
+
+    pub fn run_grant_revoke_all_for_member(&self, member_id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.exec(
+            "UPDATE run_grants SET revoked_at_ms = ?2 WHERE member_id = ?1 AND revoked_at_ms IS NULL",
+            params![member_id, ms(now_ms)],
+        )
+    }
+}

@@ -1,0 +1,459 @@
+use cf_ledger::{Member, Message, NewMessage, Party, Project, Task};
+use cf_proto::board::{message_label, task_label};
+use cf_proto::{MessageKind, TaskState};
+
+use super::{in_hand, is_person_target, refused, Board, BoardError, Caller};
+use crate::text;
+
+impl Board {
+    // Messages
+
+    fn party_named(&self, project: &Project, name: &str) -> Result<Party, BoardError> {
+        if is_person_target(name) {
+            return Ok(Party::Person);
+        }
+        self.ledger
+            .member_by_name(project.id, name)?
+            .map(|member| Party::Member(member.id))
+            .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))
+    }
+
+    /// A plain message from the caller to a member, or to the person.
+    pub fn say(&self, caller: &Caller, project: &Project, to: &str, body: &str) -> Result<Message, BoardError> {
+        self.say_about(caller, project, to, body, None)
+    }
+
+    /// A plain message from the caller to a member (optionally targeting a specific open task
+    /// terminal `task_id` when the member holds multiple concurrent tasks, `ARCH-19`), or to the person.
+    pub fn say_about(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        to: &str,
+        body: &str,
+        task_id: Option<i64>,
+    ) -> Result<Message, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger.atomic(|| self.say_as_one(caller, project, to, body, task_id))
+    }
+
+    fn say_as_one(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        to: &str,
+        body: &str,
+        task_id: Option<i64>,
+    ) -> Result<Message, BoardError> {
+        // A member that takes tasks writes to whoever gave the task it holds, whatever name it
+        // writes (ConsensFlow 3's rule): cf4 says where it went.
+        let (to, mut about) = match caller {
+            Caller::Member(member) if member.role.takes_tasks() => self.note_goes_to(member)?,
+            _ => (self.party_named(project, to)?, None),
+        };
+        if let Caller::Member(member) = caller {
+            if to == Party::Member(member.id) {
+                return refused("a team member does not write to itself");
+            }
+        }
+        if let Party::Member(id) = to {
+            let reader = self.ledger.member(id)?;
+            if let Some(worker) = reader.as_ref().filter(|member| member.role.takes_tasks()) {
+                match task_id {
+                    Some(tid) => {
+                        let task = self.task_in(project, tid)?;
+                        if task.assignee != Some(worker.id) || !in_hand(task.state) {
+                            return refused(format!(
+                                "{} does not hold {} open; name an open task of {} with --task <T-n>",
+                                worker.name,
+                                task_label(tid),
+                                worker.name
+                            ));
+                        }
+                        self.new_round(task.id)?;
+                        about = Some(task.id);
+                    }
+                    None => {
+                        let open = self.ledger.open_tasks_of(worker.id)?;
+                        match open.as_slice() {
+                            [] => {
+                                return refused(format!(
+                                    "{name} holds no task, and a worker with no task has no terminal \
+                                     to read in. Put what it should know into its next task: cf4 \
+                                     task new \"<title>\" --brief \"<text>\" --to {name}",
+                                    name = worker.name
+                                ));
+                            }
+                            [only] => {
+                                self.new_round(only.id)?;
+                                about = Some(only.id);
+                            }
+                            many => {
+                                let labels: Vec<String> = many.iter().map(|t| task_label(t.id)).collect();
+                                return refused(format!(
+                                    "{name} holds {} open tasks ({}); specify which task terminal with: \
+                                     cf4 say {name} --task <T-n> \"<text>\"",
+                                    many.len(),
+                                    labels.join(", "),
+                                    name = worker.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(tid) = task_id {
+                    let task = self.task_in(project, tid)?;
+                    about = Some(task.id);
+                }
+                if let Some(task) = self.ledger.open_task_of(id)? {
+                    self.new_round(task.id)?;
+                }
+            }
+        }
+        self.send(
+            &NewMessage {
+                project_id: project.id,
+                to,
+                from: caller.party(),
+                task_id: about,
+                kind: MessageKind::Note,
+                body,
+                reply_to: None,
+            },
+            self.now(),
+        )
+    }
+
+    /// Where a note of a member that takes tasks goes, and the task it is about: whoever gave
+    /// the task it holds (the person, when the person gave it); the Chief when it holds none,
+    /// or when whoever gave it is no longer on the team; the person with no Chief.
+    fn note_goes_to(&self, member: &Member) -> Result<(Party, Option<i64>), BoardError> {
+        let chief = || -> Result<Party, BoardError> {
+            Ok(self.ledger.chief(member.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)))
+        };
+        let Some(task) = self.held_task(member)? else {
+            return Ok((chief()?, None));
+        };
+        let to = match task.given_by {
+            None => Party::Person,
+            Some(giver) => match self.ledger.member(giver)? {
+                Some(giver) if giver.project_id == member.project_id && !giver.left => Party::Member(giver.id),
+                _ => chief()?,
+            },
+        };
+        Ok((to, Some(task.id)))
+    }
+
+    /// What the caller has not read, now read. Reading a task is what starts it.
+    /// What is new for the caller, read now: for the person, everything; for a member, the
+    /// one message it is brought next (see [`Board::next_unread`]), or nothing.
+    pub fn inbox(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger.atomic(|| self.inbox_as_one(caller, project))
+    }
+
+    /// What waits for a member in one terminal of its ([`Board::unread_in`]), in the order it is
+    /// brought there: its task first (given, or sent back), which is the work itself; then what
+    /// the person wrote; then the rest. Each as it came, oldest first.
+    pub(super) fn queue_of(&self, member: &Member) -> Result<Vec<Message>, BoardError> {
+        let mut waiting = self.unread_in(member)?;
+        // Kept in the order they came within each kind: the sort is a stable one.
+        // A Switch's hand-over goes ahead of all: it says what the rest is.
+        waiting.sort_by_key(|message| match (message.kind, message.from) {
+            (MessageKind::Handover, _) => 0,
+            (MessageKind::Task, _) => 1,
+            (_, Party::Person) => 2,
+            _ => 3,
+        });
+        Ok(waiting)
+    }
+
+    /// The message a member is brought next in the terminal of `task` (the Chief's or a lead's
+    /// one terminal, whatever `task` says): the head of what waits there.
+    pub fn next_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok(None);
+        };
+        Ok(self.queue_of(&member)?.first().map(|message| message.id))
+    }
+
+    /// The newest message that waits in the terminal of `task`.
+    pub fn newest_unread(&self, member_id: i64, task: Option<i64>) -> Result<Option<i64>, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok(None);
+        };
+        Ok(self.unread_in(&member)?.iter().map(|message| message.id).max())
+    }
+
+    /// How many messages wait in the terminal of `task`.
+    pub fn waiting_for(&self, member_id: i64, task: Option<i64>) -> Result<usize, BoardError> {
+        let Some(member) = self.in_terminal(member_id, task)? else {
+            return Ok(0);
+        };
+        Ok(self.unread_in(&member)?.len())
+    }
+
+    fn inbox_as_one(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        let now = self.now();
+        let messages: Vec<Message> = match caller {
+            // The person reads everything written to them at once.
+            Caller::Person => {
+                let messages = self.ledger.unread_for_person(project.id)?;
+                // A question to the person waits for them until they answer it: shown with the
+                // rest, and kept unread, so that it is there to answer the next time too.
+                let answered = self.ledger.answered_question_ids_for_person(project.id)?;
+                let ids: Vec<i64> = messages
+                    .iter()
+                    .filter(|message| !(message.kind == MessageKind::Question && !answered.contains(&message.id)))
+                    .map(|message| message.id)
+                    .collect();
+                self.ledger.mark_read(&ids, now)?;
+                return Ok(messages);
+            }
+            // A member is brought one message at a time: each gets a turn of its own, and
+            // none is skimmed past in a pile. The rest wait, and stay unread. A member that
+            // takes tasks reads in each task's terminal what is that task's.
+            Caller::Member(member) => self.queue_of(member)?.into_iter().take(1).collect(),
+        };
+        let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
+        self.ledger.mark_read(&ids, now)?;
+        if let Caller::Member(member) = caller {
+            for message in &messages {
+                let starts = match message.kind {
+                    MessageKind::Task => Some(TaskState::Queued),
+                    MessageKind::Answer => Some(TaskState::Waiting),
+                    _ => None,
+                };
+                let Some(from_state) = starts else { continue };
+                let task = match message.task_id {
+                    Some(id) => self.ledger.task(id)?,
+                    None => self.held_task(member)?,
+                };
+                if let Some(task) = task {
+                    if task.assignee == Some(member.id) && task.state == from_state {
+                        self.ledger.task_set_state(task.id, TaskState::Working, now)?;
+                    }
+                }
+            }
+            // Somebody was told that this very message did not get to the member, and it is
+            // read now: they are told that as well, so that nobody looks into what is over.
+            // Said of the message that had not arrived, and of no other: a member is brought
+            // one message at a time, and what it reads first may be the person's line that
+            // went ahead, with the one that did not arrive still waiting.
+            for message in messages.iter().filter(|message| message.said_unreached) {
+                self.ledger.message_set_said_unreached(message.id, false)?;
+                // The task named is the one the message is about, when it is about one (a
+                // task given or sent back, the board's reminder). Not the task the member
+                // holds now: a line that waited through an accept is read under the next
+                // task, and is not that task's.
+                let about = match message.task_id {
+                    Some(id) => self.ledger.task(id)?.filter(|t| {
+                        !matches!(t.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
+                    }),
+                    None => None,
+                };
+                self.read_after_all(member, about.as_ref())?;
+                // What its worker does from here is told of anew.
+                if member.role.takes_tasks() {
+                    if let Some(task) = self.held_task(member)? {
+                        self.ledger.task_set_told(task.id, false)?;
+                    }
+                }
+            }
+        }
+        Ok(messages)
+    }
+
+    /// A question from a member about the work it holds: `task`, named, or with none named
+    /// the one it holds. It goes to whoever owns that work: a worker's to the coordinator
+    /// that gave its task, a lead's to the Chief (the person, with no Chief), the Chief's to
+    /// the person. A lead with a feature sent back to it beside the one in its hand names
+    /// which feature it asks about; a question about the one sent back changes nothing of
+    /// the one in its hand.
+    pub fn ask(&self, caller: &Caller, task: Option<i64>, question: &str) -> Result<Message, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger.atomic(|| self.ask_as_one(caller, task, question))
+    }
+
+    fn ask_as_one(&self, caller: &Caller, task_id: Option<i64>, question: &str) -> Result<Message, BoardError> {
+        let Caller::Member(member) = caller else {
+            return refused("ask is for a team member; to write to a team member, use: cf4 say <name> <text>");
+        };
+        let now = self.now();
+        let task_id = self.resolve_scoped_task(member, task_id)?;
+        let task = match task_id {
+            Some(id) => {
+                let named = self.ledger.task(id)?.filter(|task| {
+                    task.assignee == Some(member.id)
+                        && !matches!(
+                            task.state,
+                            TaskState::Backlog | TaskState::Finished | TaskState::Checked | TaskState::Cancelled
+                        )
+                });
+                match named {
+                    Some(task) => Some(task),
+                    None => {
+                        return refused(format!(
+                            "{} holds no open {}; a question is about work it holds",
+                            member.name,
+                            task_label(id)
+                        ))
+                    }
+                }
+            }
+            None => self.the_one_meant(member, "name the feature your question is about", |t| {
+                format!("cf4 ask {t} \"<your question>\"")
+            })?,
+        };
+        // A question goes to whoever owns the work it is about.
+        let to = self.answers_to(member, task.as_ref())?;
+        if let Some(task) = &task {
+            // The work in its hand waits for the answer. A feature sent back is not in its
+            // hand: it stays as it is, and so does the feature that is.
+            if matches!(task.state, TaskState::Queued | TaskState::Working) {
+                self.ledger.task_set_state(task.id, TaskState::Waiting, now)?;
+            }
+            // It said something: it is not silent.
+            self.ledger.task_set_told(task.id, false)?;
+            self.ledger.task_set_said(task.id, None)?;
+        }
+        self.send(
+            &NewMessage {
+                project_id: member.project_id,
+                to,
+                from: Party::Member(member.id),
+                task_id: task.map(|task| task.id),
+                kind: MessageKind::Question,
+                body: question,
+                reply_to: None,
+            },
+            now,
+        )
+    }
+
+    /// The answer to a question, from whoever it was put to (or from the person).
+    pub fn answer(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        body: &str,
+    ) -> Result<Message, BoardError> {
+        // One change: kept whole, or not at all.
+        self.ledger.atomic(|| self.answer_as_one(caller, project, message_id, body))
+    }
+
+    fn answer_as_one(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        message_id: i64,
+        body: &str,
+    ) -> Result<Message, BoardError> {
+        let question = self
+            .ledger
+            .message(message_id)?
+            .filter(|message| message.project_id == project.id)
+            .ok_or_else(|| BoardError::NotFound(format!("{} is not on this board", message_label(message_id))))?;
+        if question.kind != MessageKind::Question {
+            return refused(format!("{} is not a question", message_label(message_id)));
+        }
+        let asked = match caller {
+            Caller::Person => true,
+            Caller::Member(member) => question.to == Party::Member(member.id),
+        };
+        if !asked {
+            return Err(BoardError::NotAllowed(format!(
+                "{} was not put to this team member",
+                message_label(message_id)
+            )));
+        }
+        // A worker that no longer holds the task it asked about has no terminal of that task's to
+        // read the answer in. Where the task moved to the worker's backup, the answer goes there,
+        // as the answer to the worker's question. Otherwise (it was accepted since) it is said to
+        // whoever answers, at once; the answer is not kept where it would be read at the head of
+        // other work.
+        let mut to = question.from;
+        let mut said = body.to_owned();
+        if let Party::Member(asker) = question.from {
+            let worker = self.ledger.member(asker)?.filter(|member| member.role.takes_tasks());
+            if let Some(worker) = worker {
+                let task = match question.task_id {
+                    Some(id) => self.ledger.task(id)?,
+                    None => None,
+                };
+                let holds = |task: &Task, member_id: i64| task.assignee == Some(member_id) && in_hand(task.state);
+                let has_terminal = match (&task, question.task_id) {
+                    (Some(task), _) => holds(task, worker.id),
+                    (None, Some(_)) => false,
+                    (None, None) => self.ledger.open_task_of(worker.id)?.is_some(),
+                };
+                let moved_to = match &task {
+                    Some(task) if !has_terminal => {
+                        self.ledger.backup_of(worker.id)?.filter(|backup| holds(task, backup.id))
+                    }
+                    _ => None,
+                };
+                if let (Some(backup), Some(task)) = (&moved_to, &task) {
+                    to = Party::Member(backup.id);
+                    said = text::moved_question_answer(
+                        &message_label(question.id),
+                        &worker.name,
+                        &task_label(task.id),
+                        question.body.trim(),
+                        body,
+                    );
+                } else if !has_terminal {
+                    let about = match &task {
+                        Some(task) if in_hand(task.state) => {
+                            format!("{}, which it no longer holds", task_label(task.id))
+                        }
+                        Some(task) => format!("{}, which is finished", task_label(task.id)),
+                        None => "a task that is finished".to_owned(),
+                    };
+                    return refused(format!(
+                        "{name} asked this about {about}, and that task's terminal is gone: it \
+                         would read an answer at the head of other work, or nowhere. Nothing was \
+                         sent. If it still matters, put it into a task: cf4 task new \"<title>\" \
+                         --brief \"<text>\" --to {name}",
+                        name = worker.name
+                    ));
+                }
+            }
+        }
+        let now = self.now();
+        self.ledger.mark_read(&[question.id], now)?;
+        if let Some(task_id) = question.task_id {
+            self.new_round(task_id)?;
+        }
+        self.send(
+            &NewMessage {
+                project_id: project.id,
+                to,
+                from: caller.party(),
+                task_id: question.task_id,
+                kind: MessageKind::Answer,
+                body: &said,
+                reply_to: Some(question.id),
+            },
+            now,
+        )
+    }
+
+    /// Every message of a project, to anyone, read or not, oldest first. Nothing is marked
+    /// read. The person's alone.
+    pub fn log(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        Self::person_only(caller, "read every message of the project")?;
+        Ok(self.ledger.messages_of(project.id)?)
+    }
+
+    /// Every message written to the person in a project, read or not, oldest first.
+    /// Nothing is marked read. The person's alone: an agent reads its own inbox.
+    pub fn for_you(&self, caller: &Caller, project: &Project) -> Result<Vec<Message>, BoardError> {
+        if caller != &Caller::Person {
+            return Err(BoardError::NotAllowed("what was written to the person is the person's to read".to_owned()));
+        }
+        Ok(self.ledger.messages_for_person(project.id)?)
+    }
+}

@@ -1,0 +1,162 @@
+use std::collections::HashMap;
+
+use cf_ledger::{Check, Member, Message, Party, Project, Task};
+use cf_proto::board::{message_label, task_label, BOARD, PERSON};
+use cf_proto::{CheckView, MessageView, ProjectView, RouteView, TaskView};
+
+use super::{Board, BoardError, Caller};
+
+fn party_name_from_map(party: Party, members: &HashMap<i64, Member>) -> String {
+    match party {
+        Party::Person => PERSON.to_owned(),
+        Party::Board => BOARD.to_owned(),
+        Party::Member(id) => members.get(&id).map_or_else(|| format!("member-{id}"), |member| member.name.clone()),
+    }
+}
+
+impl Board {
+    // How things are shown
+
+    pub fn party_name(&self, party: Party) -> Result<String, BoardError> {
+        Ok(match party {
+            Party::Person => PERSON.to_owned(),
+            Party::Board => BOARD.to_owned(),
+            Party::Member(id) => self.ledger.member(id)?.map_or_else(|| format!("member-{id}"), |member| member.name),
+        })
+    }
+
+    /// A project as it is shown to `caller`. What the person wrote of it is the person's
+    /// alone: no member is told it.
+    pub fn project_view(project: &Project, caller: &Caller) -> ProjectView {
+        ProjectView {
+            slug: project.slug.clone(),
+            name: project.name.clone(),
+            dir: project.dir.clone(),
+            description: match caller {
+                Caller::Person => project.description.clone(),
+                Caller::Member(_) => None,
+            },
+            // Whether it is paused is the host's to say: it is so for one run of the host.
+            paused: false,
+        }
+    }
+
+    pub fn task_view(&self, task: &Task) -> Result<TaskView, BoardError> {
+        let (assignee, assignee_role) = match task.assignee {
+            Some(id) => match self.ledger.member(id)? {
+                Some(member) => (Some(member.name), Some(member.role)),
+                None => (Some(format!("member-{id}")), None),
+            },
+            None => (None, None),
+        };
+        let needs_ids = self.ledger.task_dependencies_of(task.id)?;
+        let needs = (!needs_ids.is_empty()).then(|| needs_ids.into_iter().map(task_label).collect());
+        Ok(TaskView {
+            id: task_label(task.id),
+            title: task.title.clone(),
+            brief: task.brief.clone(),
+            state: task.state,
+            assignee,
+            result: task.result.clone(),
+            changed_at_ms: task.changed_at_ms,
+            checked: match &task.check {
+                Some(Check { what, by }) => Some(CheckView { by: self.party_name(*by)?, what: what.clone() }),
+                None => None,
+            },
+            routed: task.route.map(|route| RouteView { role: route.role, tier: route.tier, asked: route.asked }),
+            assignee_role,
+            parent_feature_id: task.parent_feature_id.map(task_label),
+            needs,
+        })
+    }
+
+    /// Batch-renders tasks for a project using a single member lookup and a single dependency
+    /// lookup, eliminating N+1 queries on board refresh (`ARCH-24`).
+    pub fn task_views(&self, project_id: i64, tasks: &[Task]) -> Result<Vec<TaskView>, BoardError> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let members: HashMap<i64, Member> =
+            self.ledger.all_members_in_project(project_id)?.into_iter().map(|m| (m.id, m)).collect();
+        let mut deps_by_task: HashMap<i64, Vec<String>> = HashMap::new();
+        for (task_id, needs_id) in self.ledger.task_dependencies_in_project(project_id)? {
+            deps_by_task.entry(task_id).or_default().push(task_label(needs_id));
+        }
+        let mut out = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let (assignee, assignee_role) = match task.assignee {
+                Some(id) => match members.get(&id) {
+                    Some(member) => (Some(member.name.clone()), Some(member.role)),
+                    None => (Some(format!("member-{id}")), None),
+                },
+                None => (None, None),
+            };
+            let needs = deps_by_task.remove(&task.id).filter(|list| !list.is_empty());
+            out.push(TaskView {
+                id: task_label(task.id),
+                title: task.title.clone(),
+                brief: task.brief.clone(),
+                state: task.state,
+                assignee,
+                result: task.result.clone(),
+                changed_at_ms: task.changed_at_ms,
+                checked: task
+                    .check
+                    .as_ref()
+                    .map(|Check { what, by }| CheckView { by: party_name_from_map(*by, &members), what: what.clone() }),
+                routed: task.route.map(|route| RouteView { role: route.role, tier: route.tier, asked: route.asked }),
+                assignee_role,
+                parent_feature_id: task.parent_feature_id.map(task_label),
+                needs,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn message_view(&self, message: &Message) -> Result<MessageView, BoardError> {
+        Ok(MessageView {
+            id: message_label(message.id),
+            from: self.party_name(message.from)?,
+            from_role: match message.from {
+                Party::Member(id) => self.ledger.member(id)?.map(|member| member.role),
+                Party::Person | Party::Board => None,
+            },
+            to: self.party_name(message.to)?,
+            task_id: message.task_id.map(task_label),
+            kind: message.kind,
+            body: message.body.clone(),
+            reply_to: message.reply_to.map(message_label),
+            created_at_ms: message.created_at_ms,
+            withheld: message.withheld,
+        })
+    }
+
+    /// Batch-renders messages for a project with a single member lookup instead of 3 SQL queries
+    /// per message (`ARCH-24`).
+    pub fn message_views(&self, project_id: i64, messages: &[Message]) -> Result<Vec<MessageView>, BoardError> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let members: HashMap<i64, Member> =
+            self.ledger.all_members_in_project(project_id)?.into_iter().map(|m| (m.id, m)).collect();
+        let mut out = Vec::with_capacity(messages.len());
+        for message in messages {
+            out.push(MessageView {
+                id: message_label(message.id),
+                from: party_name_from_map(message.from, &members),
+                from_role: match message.from {
+                    Party::Member(id) => members.get(&id).map(|member| member.role),
+                    Party::Person | Party::Board => None,
+                },
+                to: party_name_from_map(message.to, &members),
+                task_id: message.task_id.map(task_label),
+                kind: message.kind,
+                body: message.body.clone(),
+                reply_to: message.reply_to.map(message_label),
+                created_at_ms: message.created_at_ms,
+                withheld: message.withheld,
+            });
+        }
+        Ok(out)
+    }
+}
