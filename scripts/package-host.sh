@@ -64,6 +64,8 @@ if [ "$TARGET" = "$HOST_NATIVE" ]; then
     BIN_DIR="$ROOT/target/release"
 elif [ "$TARGET" = "windows-x64" ]; then
     CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" \
+    CC_x86_64_pc_windows_gnu="${CC_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-gcc}" \
+    AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}" \
         cargo build --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/$RUST_TARGET/release"
 else

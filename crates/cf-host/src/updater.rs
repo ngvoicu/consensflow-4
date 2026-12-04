@@ -9,7 +9,10 @@
 use cf_proto::{negotiate_protocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 
-use crate::bootstrap::{run_ssh_command, stage_release_over_ssh, BootstrapError, RemoteProbe, SshRunOptions};
+use crate::bootstrap::{
+    powershell_encoded_command, run_ssh_command, stage_release_over_ssh, BootstrapError, RemoteProbe, RemoteShell,
+    SshRunOptions,
+};
 use crate::release::ReleaseSource;
 use crate::session::{HelloOptions, HostHelloInfo, HostSession};
 use crate::ssh::SshConfig;
@@ -84,21 +87,45 @@ pub async fn activate_staged_remote_release(
     if !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) || version.is_empty() {
         return Err(BootstrapError::RemoteCommand(format!("invalid release version {version:?}")));
     }
+    let custom_home = ssh_opts.remote_home.map(str::trim).filter(|s| !s.is_empty());
     let cmd = if probe.os == "windows" {
-        format!(
-            "\"%USERPROFILE%\\.consensflow4\\releases\\{version}\\cf-host.exe\" stage-activate --from \"%USERPROFILE%\\.consensflow4\\releases\\{version}\" --timeout-secs 5"
-        )
+        let home_expr = match custom_home {
+            Some(h) => format!("'{}'", h.replace('\'', "''")),
+            None => "Join-Path $env:USERPROFILE '.consensflow4'".to_owned(),
+        };
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $h = {home_expr}\n\
+             $d = Join-Path $h 'releases\\{version}'\n\
+             & (Join-Path $d 'cf-host.exe') @('stage-activate', '--from', $d, '--home', $h, '--timeout-secs', '5')\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+        powershell_encoded_command(&script)
     } else {
+        let home_expr = match custom_home {
+            Some(h) => format!("'{}'", h.replace('\'', "'\\''")),
+            None => "\"$HOME/.consensflow4\"".to_owned(),
+        };
         format!(
-            "\"$HOME/.consensflow4/releases/{version}/cf-host\" stage-activate --from \"$HOME/.consensflow4/releases/{version}\" --timeout-secs 5"
+            "h={home_expr}; \"$h/releases/{version}/cf-host\" stage-activate --from \"$h/releases/{version}\" --home \"$h\" --timeout-secs 5"
         )
     };
     let _ = run_ssh_command(ssh_target, &cmd, None, ssh_opts.extra_env, ssh_opts.batch_mode)?;
 
-    let relay_cmd = if probe.os == "windows" {
-        r"%USERPROFILE%\.consensflow4\current\cf4.exe relay".to_owned()
-    } else {
-        r#""$HOME/.consensflow4/current/cf4" relay"#.to_owned()
+    let relay_cmd = match (probe.os.as_str(), probe.shell, custom_home) {
+        ("windows", RemoteShell::CmdExe, Some(h)) => format!(r#""{h}\current\cf4.exe" --socket "{h}\host.sock" relay"#),
+        ("windows", RemoteShell::CmdExe, None) => r#""%USERPROFILE%\.consensflow4\current\cf4.exe" relay"#.to_owned(),
+        ("windows", _, Some(h)) => format!(
+            r#"& '{}\current\cf4.exe' --socket '{}\host.sock' relay"#,
+            h.replace('\'', "''"),
+            h.replace('\'', "''")
+        ),
+        ("windows", _, None) => r#"& "$env:USERPROFILE\.consensflow4\current\cf4.exe" relay"#.to_owned(),
+        (_, _, Some(h)) => {
+            let q = h.replace('\'', "'\\''");
+            format!("'{q}/current/cf4' --socket '{q}/host.sock' relay")
+        }
+        (_, _, None) => r#""$HOME/.consensflow4/current/cf4" relay"#.to_owned(),
     };
     let mut ssh_cfg = SshConfig::for_relay(ssh_target, relay_cmd);
     ssh_cfg.batch_mode = ssh_opts.batch_mode;

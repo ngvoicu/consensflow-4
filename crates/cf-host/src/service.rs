@@ -140,8 +140,8 @@ pub fn render_systemd_unit(cf_host_bin: &Path, cf4_bin: &Path, cf_home: &Path, m
 }
 
 /// Renders a Windows per-user Scheduled Task command line (`AtLogon`, zero admin required) (`RM-10`).
-pub fn windows_schtasks_create_args(cf_host_bin: &Path, cf4_bin: &Path) -> Vec<String> {
-    let tr = format!("\"{}\" --cf4 \"{}\"", cf_host_bin.display(), cf4_bin.display());
+pub fn windows_schtasks_create_args(cf_host_bin: &Path, cf4_bin: &Path, cf_home: &Path) -> Vec<String> {
+    let tr = format!("\"{}\" --home \"{}\" --cf4 \"{}\"", cf_host_bin.display(), cf_home.display(), cf4_bin.display());
     vec![
         "/Create".into(),
         "/F".into(),
@@ -175,6 +175,14 @@ pub fn read_current_release(cf_home: &Path) -> Option<PathBuf> {
 /// Atomically switches `cf_home/current` to `release_dir`.
 pub fn set_current_release(cf_home: &Path, release_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(cf_home)?;
+    // If caller passed `<cf_home>/current` itself, resolve its underlying target first so we
+    // never delete `current` before re-linking it.
+    let target_dir = if release_dir == cf_home.join("current") {
+        read_current_release(cf_home).unwrap_or_else(|| release_dir.to_path_buf())
+    } else {
+        release_dir.to_path_buf()
+    };
+    let release_dir = target_dir.as_path();
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -190,6 +198,26 @@ pub fn set_current_release(cf_home: &Path, release_dir: &Path) -> io::Result<()>
         let tmp = cf_home.join(format!("current.{}.tmp", std::process::id()));
         std::fs::write(&tmp, format!("{}\n", release_dir.display()))?;
         std::fs::rename(&tmp, cf_home.join("current.txt"))?;
+        // Maintain a `current` directory junction (works without admin rights on Windows) so
+        // `<cf_home>\current\cf4.exe` and `<cf_home>\current\cf-host.exe` resolve directly.
+        let current_link = cf_home.join("current");
+        let _ = Program::new("cmd.exe")
+            .args([
+                "/d",
+                "/c",
+                "if",
+                "exist",
+                &current_link.to_string_lossy(),
+                "rmdir",
+                &current_link.to_string_lossy(),
+            ])
+            .output();
+        let mk = Program::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", &current_link.to_string_lossy(), &release_dir.to_string_lossy()])
+            .output()?;
+        if !mk.success() {
+            return Err(io::Error::other(format!("mklink /J failed: {}", String::from_utf8_lossy(&mk.stderr).trim())));
+        }
         Ok(())
     }
 }
@@ -201,11 +229,23 @@ pub fn release_binaries(release_dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// Installs the background service for the current OS in `User` (default) or `Boot` mode (`RM-10`).
+/// When `register_os_service` is `false`, updates the `current` pointer and starts a detached host
+/// directly without registering a machine/user OS service (used by isolated test runs).
 pub fn install_service(
     cf_home: &Path,
     release_dir: &Path,
     mode: MachineRunMode,
     env: &cf_base::env::Env,
+) -> Result<ServiceStatus, ServiceError> {
+    install_service_with_options(cf_home, release_dir, mode, env, true)
+}
+
+pub fn install_service_with_options(
+    cf_home: &Path,
+    release_dir: &Path,
+    mode: MachineRunMode,
+    env: &cf_base::env::Env,
+    register_os_service: bool,
 ) -> Result<ServiceStatus, ServiceError> {
     let (cf_host_bin, cf4_bin) = release_binaries(release_dir);
     let _ = &cf4_bin;
@@ -217,6 +257,22 @@ pub fn install_service(
     }
     set_current_release(cf_home, release_dir)?;
     let _ = std::fs::create_dir_all(cf_home.join("logs"));
+    let socket = cf_home.join("host.sock");
+
+    if !register_os_service {
+        let active_dir = cf_home.join("current");
+        let (active_host, active_cf4) = release_binaries(&active_dir);
+        if let Some(child) = spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)? {
+            std::mem::forget(child);
+        }
+        return Ok(ServiceStatus {
+            installed: true,
+            running: true,
+            mode,
+            current_release: read_current_release(cf_home).map(|p| p.display().to_string()),
+            detail: "detached host started (OS service registration skipped)".to_owned(),
+        });
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -258,14 +314,16 @@ pub fn install_service(
         let (active_host, active_cf4) = release_binaries(&active_dir);
         std::fs::write(&unit_path, render_systemd_unit(&active_host, &active_cf4, cf_home, mode))?;
         let _ = Program::new("systemctl").args(["--user", "daemon-reload"]).output();
-        let done = Program::new("systemctl").args(["--user", "enable", "--now", LINUX_SERVICE_UNIT]).output()?;
-        if !done.success() {
-            return Err(ServiceError::Command {
-                cmd: "systemctl --user enable --now".into(),
-                detail: String::from_utf8_lossy(&done.stderr).trim().to_owned(),
-            });
+        let done = Program::new("systemctl").args(["--user", "enable", "--now", LINUX_SERVICE_UNIT]).output();
+        let systemd_ok = done.as_ref().is_ok_and(|out| out.success());
+        if !systemd_ok {
+            // Headless Linux / container SSH sessions often lack a `systemd --user` D-Bus socket:
+            // keep the unit file written and launch a detached host directly so Install A still succeeds.
+            if let Some(child) = spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)? {
+                std::mem::forget(child);
+            }
         }
-        if mode == MachineRunMode::Boot {
+        if systemd_ok && mode == MachineRunMode::Boot {
             if let Some(user) = env.text("USER") {
                 let linger = Program::new("loginctl").args(["enable-linger", user]).output()?;
                 if !linger.success() {
@@ -281,9 +339,11 @@ pub fn install_service(
     #[cfg(windows)]
     {
         let _ = env;
+        let active_dir = cf_home.join("current");
+        let (active_host, active_cf4) = release_binaries(&active_dir);
         match mode {
             MachineRunMode::User => {
-                let args = windows_schtasks_create_args(&cf_host_bin, &cf4_bin);
+                let args = windows_schtasks_create_args(&active_host, &active_cf4, cf_home);
                 let done = Program::new("schtasks").args(args).output()?;
                 if !done.success() {
                     return Err(ServiceError::Command {
@@ -291,11 +351,20 @@ pub fn install_service(
                         detail: String::from_utf8_lossy(&done.stderr).trim().to_owned(),
                     });
                 }
-                let _ = Program::new("schtasks").args(["/Run", "/TN", WINDOWS_SERVICE_NAME]).output();
+                let ran = Program::new("schtasks").args(["/Run", "/TN", WINDOWS_SERVICE_NAME]).output();
+                if !ran.is_ok_and(|out| out.success()) {
+                    if let Some(child) = spawn_detached_host(&active_host, &active_cf4, cf_home, &socket)? {
+                        std::mem::forget(child);
+                    }
+                }
             }
             MachineRunMode::Boot => {
-                let binpath =
-                    format!("binPath= \"\\\"{}\\\" --cf4 \\\"{}\\\"\"", cf_host_bin.display(), cf4_bin.display());
+                let binpath = format!(
+                    "binPath= \"\\\"{}\\\" --home \\\"{}\\\" --cf4 \\\"{}\\\"\"",
+                    active_host.display(),
+                    cf_home.display(),
+                    active_cf4.display()
+                );
                 let _ = Program::new("sc.exe").args(["stop", WINDOWS_SERVICE_NAME]).output();
                 let _ = Program::new("sc.exe").args(["delete", WINDOWS_SERVICE_NAME]).output();
                 let done = Program::new("sc.exe")
@@ -437,7 +506,9 @@ pub async fn stage_activate(
     match wait_for_hello(&socket, health_timeout).await {
         Ok(info) => {
             // Detach handle cleanly: candidate is now the live host.
-            std::mem::forget(candidate);
+            if let Some(child) = candidate {
+                std::mem::forget(child);
+            }
             Ok(ActivationOutcome {
                 active_release: from_dir.to_path_buf(),
                 previous_release: previous,
@@ -447,8 +518,10 @@ pub async fn stage_activate(
         }
         Err(why) => {
             // Health check failed: kill broken candidate and roll back immediately.
-            let _ = candidate.kill();
-            let _ = candidate.wait();
+            if let Some(child) = candidate.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             stop_host_if_running(&socket).await;
             if let Some(prev) = previous {
                 let _ = set_current_release(cf_home, &prev);
@@ -456,7 +529,9 @@ pub async fn stage_activate(
                 if prev_host.is_file() {
                     if let Ok(prev_child) = spawn_detached_host(&prev_host, &prev_cf4, cf_home, &socket) {
                         if wait_for_hello(&socket, health_timeout).await.is_ok() {
-                            std::mem::forget(prev_child);
+                            if let Some(child) = prev_child {
+                                std::mem::forget(child);
+                            }
                         }
                     }
                 }
@@ -482,20 +557,79 @@ async fn stop_host_if_running(socket: &Path) {
     }
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "detached background host must outlive SSH/service installer with closed stdio"
+)]
 fn spawn_detached_host(
     host_bin: &Path,
     cf4_bin: &Path,
     cf_home: &Path,
     socket: &Path,
-) -> Result<std::process::Child, ServiceError> {
-    let mut proc = Program::new(host_bin)
-        .args(["--socket", &socket.to_string_lossy()])
+) -> Result<Option<std::process::Child>, ServiceError> {
+    let stderr_path = crate::log::host_stderr_path(cf_home);
+    let stderr_stdio = crate::log::open_private_log(&stderr_path)
+        .map(std::process::Stdio::from)
+        .unwrap_or_else(|_| std::process::Stdio::null());
+    let mut cmd = std::process::Command::new(host_bin);
+    cmd.arg("--home")
+        .arg(cf_home)
+        .arg("--socket")
+        .arg(socket)
         .env("CONSENSFLOW4_HOME", cf_home)
-        .env("CF4_SKIP_LOGIN_ENV", "1");
+        .env("CF4_SKIP_LOGIN_ENV", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr_stdio);
     if cf4_bin.is_file() {
-        proc = proc.args(["--cf4", &cf4_bin.to_string_lossy()]);
+        cmd.arg("--cf4").arg(cf4_bin);
     }
-    proc.spawn_piped_all().map_err(ServiceError::Io)
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+        cmd.spawn().map(Some).map_err(ServiceError::Io)
+    }
+    #[cfg(windows)]
+    {
+        // Prefer WMI `Win32_Process::Create`: on Windows OpenSSH, direct `CreateProcess`
+        // inherits sshd's pipe handles (causing the SSH command to hang until the host exits)
+        // and can remain bound to sshd's Job Object. WMI spawns cleanly via WmiPrvSE with zero
+        // inherited handles and outside any SSH Job Object.
+        if spawn_windows_wmi_host(host_bin, cf4_bin, cf_home, socket).is_ok() {
+            return Ok(None);
+        }
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+        cmd.spawn().map(Some).map_err(ServiceError::Io)
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_wmi_host(host_bin: &Path, cf4_bin: &Path, cf_home: &Path, socket: &Path) -> Result<(), ServiceError> {
+    let mut line =
+        format!("\"{}\" --home \"{}\" --socket \"{}\"", host_bin.display(), cf_home.display(), socket.display());
+    if cf4_bin.is_file() {
+        line.push_str(&format!(" --cf4 \"{}\"", cf4_bin.display()));
+    }
+    let ps_cmd = format!(
+        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{}' }}; \
+         if ($r.ReturnValue -ne 0) {{ Write-Error ('WMI ReturnValue ' + $r.ReturnValue); exit 1 }}",
+        line.replace('\'', "''")
+    );
+    let out =
+        Program::new("powershell").args(["-NoProfile", "-Command", &ps_cmd]).output().map_err(ServiceError::Io)?;
+    if !out.success() {
+        return Err(ServiceError::Command {
+            cmd: "Win32_Process::Create".into(),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 async fn wait_for_hello(socket: &Path, timeout: Duration) -> Result<HostHelloInfo, String> {
@@ -543,7 +677,11 @@ mod tests {
         assert!(unit.contains("ExecStart=\"/home/alice/.consensflow4/current/cf-host\""));
         assert!(unit.contains("CF4_RUN_MODE=user"));
 
-        let sch = windows_schtasks_create_args(Path::new(r"C:\cf\cf-host.exe"), Path::new(r"C:\cf\cf4.exe"));
+        let sch = windows_schtasks_create_args(
+            Path::new(r"C:\cf\cf-host.exe"),
+            Path::new(r"C:\cf\cf4.exe"),
+            Path::new(r"C:\cf\home"),
+        );
         assert!(sch.contains(&"ONLOGON".to_owned()));
         assert!(sch.contains(&WINDOWS_SERVICE_NAME.to_owned()));
     }

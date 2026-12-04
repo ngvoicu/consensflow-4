@@ -55,6 +55,7 @@ fn run_service_cli(args: &[String], env: &Env) -> ExitCode {
     let mut mode_str: Option<String> = None;
     let mut from_dir: Option<PathBuf> = None;
     let mut home_override: Option<PathBuf> = None;
+    let mut register_os_service = true;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -69,6 +70,9 @@ fn run_service_cli(args: &[String], env: &Env) -> ExitCode {
             "--home" => {
                 i += 1;
                 home_override = args.get(i).map(PathBuf::from);
+            }
+            "--no-register" => {
+                register_os_service = false;
             }
             other => return refuse(format!("unknown option {other:?}")),
         }
@@ -88,7 +92,8 @@ fn run_service_cli(args: &[String], env: &Env) -> ExitCode {
             let Some(release_dir) = release_dir else {
                 return refuse("could not determine release directory; pass --from <dir>");
             };
-            match cf_host::service::install_service(&cf_home, &release_dir, mode, env) {
+            match cf_host::service::install_service_with_options(&cf_home, &release_dir, mode, env, register_os_service)
+            {
                 Ok(status) => {
                     let _ =
                         writeln!(std::io::stdout(), "{}", serde_json::to_string_pretty(&status).unwrap_or_default());
@@ -261,7 +266,7 @@ async fn main() -> ExitCode {
     }
 
     // Self-sufficient login-shell PATH when launched under launchd or systemd --user (`RM-10`).
-    let env = merge_login_env(env);
+    let mut env = merge_login_env(env);
 
     // On Windows, which ConPTY its terminals use: Windows' own drops the answer to the status
     // question of Claude Code, Muse Code and agy (`cf_panes::conpty`).
@@ -271,18 +276,21 @@ async fn main() -> ExitCode {
 
     let mut args = raw_args.into_iter();
     let mut socket_path: Option<PathBuf> = None;
+    let mut home_override: Option<PathBuf> = None;
     let mut cf4: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--socket" => socket_path = args.next().map(PathBuf::from),
+            "--home" => home_override = args.next().map(PathBuf::from),
             "--cf4" => cf4 = args.next().map(PathBuf::from),
             _ => {}
         }
     }
     // No folder is made up: without a known home, the host does not start.
-    let Some(home) = env.cf_home() else {
+    let Some(home) = home_override.or_else(|| env.cf_home()) else {
         return refuse("no home folder is known (HOME or CONSENSFLOW4_HOME)");
     };
+    env.set("CONSENSFLOW4_HOME", home.to_string_lossy().into_owned());
     let _ = cf_host::log::init(&home, env.text("CF4_LOG"));
     let incarnation = uuid::Uuid::new_v4();
     let path = socket_path.unwrap_or_else(|| home.join("host.sock"));

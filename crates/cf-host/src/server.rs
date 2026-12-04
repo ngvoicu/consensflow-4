@@ -860,7 +860,7 @@ async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Ar
             }
             HostRequest::Ping => HostResponse::Pong,
             HostRequest::PaneSpawn { program, args, cwd, env, cols, rows } => {
-                let mut cfg = PaneConfig::new(program, cwd);
+                let mut cfg = PaneConfig::new(program, cwd).with_env(&host_env);
                 if let Some(board) = &board {
                     cfg = cfg.with_env(board.env());
                 } else {

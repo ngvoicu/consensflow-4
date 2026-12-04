@@ -33,7 +33,7 @@ mod test_door;
 use machines::{
     change_machine_run_mode, check_local_host_status, install_and_save_machine, local_host_launch_path,
     probe_remote_target, record_machine_seen, register_existing_machine, snapshot_machines, stop_local_host,
-    update_saved_machine, InstallMachineOutcome, LocalHostStatus, MachinesState, UpdateHostOutcome,
+    update_saved_machine, InstallMachineArgs, InstallMachineOutcome, LocalHostStatus, MachinesState, UpdateHostOutcome,
 };
 
 /// What the shell tells the pages without being asked.
@@ -381,18 +381,31 @@ async fn machine_add_probe(ssh_target: String, askpass_reply: Option<String>) ->
 
 /// Installs ConsensFlow Host over SSH (Install A, 4-stage progress) and saves the machine (`RM-11`, `RM-13`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "Tauri IPC command parameters are deserialized by name from JS")]
 async fn machine_add_install(
     shell: tauri::State<'_, Shell>,
     label: String,
     ssh_target: String,
     run_mode: MachineRunMode,
     askpass_reply: Option<String>,
+    remote_home: Option<String>,
+    register_service: Option<bool>,
     progress: Channel<BootstrapProgress>,
 ) -> Result<InstallMachineOutcome, String> {
     let Some(cf_home) = shell.cf_home.clone() else {
         return Err("no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned());
     };
-    install_and_save_machine(cf_home, shell.env.clone(), label, ssh_target, run_mode, askpass_reply, |step| {
+    let env_remote_home = shell.env.text("CF4_REMOTE_HOME_OVERRIDE").map(str::to_owned);
+    let env_register = shell.env.text("CF4_REMOTE_NO_REGISTER").is_none();
+    let args = InstallMachineArgs {
+        label,
+        ssh_target,
+        run_mode,
+        askpass_reply,
+        remote_home: remote_home.or(env_remote_home),
+        register_service: register_service.unwrap_or(env_register),
+    };
+    install_and_save_machine(cf_home, shell.env.clone(), args, |step| {
         let _ = progress.send(step);
     })
     .await

@@ -866,7 +866,8 @@ impl BoardRuntime {
             }
         }
 
-        let mut config = PaneConfig::new(program.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned());
+        let mut config = PaneConfig::new(program.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned())
+            .with_env(&self.cfg.env);
         config.args = spec.args;
         config.env = spec.env;
         // The program is written down as a member's in the same moment it is started: nobody

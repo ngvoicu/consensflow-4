@@ -35,6 +35,9 @@ pub struct MachineProfile {
     /// Optional explicit remote `cf4` binary path or relay command override.
     #[serde(default)]
     pub remote_cf4: Option<String>,
+    /// Detected remote SSH shell (`"posix"`, `"powershell"`, `"cmd"`).
+    #[serde(default)]
+    pub remote_shell: Option<String>,
     /// Background service mode on the remote host.
     #[serde(default)]
     pub run_mode: MachineRunMode,
@@ -64,10 +67,26 @@ impl MachineProfile {
                 return format!("{trimmed} relay");
             }
         }
-        // Default Install A location plus PATH fallback for POSIX & Windows OpenSSH remotes.
-        match self.last_os.as_deref() {
-            Some("windows") => r"%USERPROFILE%\.consensflow4\current\cf4.exe relay".to_owned(),
-            _ => r#""$HOME/.consensflow4/current/cf4" relay 2>/dev/null || cf4 relay"#.to_owned(),
+        let custom_home = self.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match (self.last_os.as_deref(), self.remote_shell.as_deref()) {
+            (Some("windows"), Some("cmd")) => match custom_home {
+                Some(h) => format!(r#""{h}\current\cf4.exe" --socket "{h}\host.sock" relay"#),
+                None => r#""%USERPROFILE%\.consensflow4\current\cf4.exe" relay"#.to_owned(),
+            },
+            (Some("windows"), _) => match custom_home {
+                Some(h) => {
+                    let q = h.replace('\'', "''");
+                    format!(r#"& '{q}\current\cf4.exe' --socket '{q}\host.sock' relay"#)
+                }
+                None => r#"& "$env:USERPROFILE\.consensflow4\current\cf4.exe" relay"#.to_owned(),
+            },
+            _ => match custom_home {
+                Some(h) => {
+                    let q = h.replace('\'', "'\\''");
+                    format!("'{q}/current/cf4' --socket '{q}/host.sock' relay")
+                }
+                None => r#""$HOME/.consensflow4/current/cf4" relay 2>/dev/null || cf4 relay"#.to_owned(),
+            },
         }
     }
 }
@@ -210,6 +229,7 @@ mod tests {
             ssh_target: "gab@zeewin2".into(),
             remote_home: None,
             remote_cf4: None,
+            remote_shell: Some("powershell".into()),
             run_mode: MachineRunMode::User,
             last_host_id: Some("host-123".into()),
             last_os: Some("windows".into()),
@@ -224,7 +244,7 @@ mod tests {
         assert_eq!(loaded.find("zeewin2").unwrap().label, "Windows Workstation");
         assert_eq!(loaded.find("windows workstation").unwrap().id, "zeewin2");
         assert_eq!(loaded.find("gab@zeewin2").unwrap().id, "zeewin2");
-        assert!(loaded.find("zeewin2").unwrap().relay_command().contains("cf4.exe relay"));
+        assert!(loaded.find("zeewin2").unwrap().relay_command().contains("cf4.exe\" relay"));
 
         #[cfg(unix)]
         {
@@ -243,6 +263,7 @@ mod tests {
             ssh_target: "box".into(),
             remote_home: None,
             remote_cf4: None,
+            remote_shell: None,
             run_mode: MachineRunMode::User,
             last_host_id: None,
             last_os: None,
@@ -257,6 +278,7 @@ mod tests {
             ssh_target: "-oProxyCommand=sh".into(),
             remote_home: None,
             remote_cf4: None,
+            remote_shell: None,
             run_mode: MachineRunMode::User,
             last_host_id: None,
             last_os: None,
@@ -264,5 +286,38 @@ mod tests {
             last_seen_ms: None,
         };
         assert!(reg.upsert(bad_target).is_err());
+    }
+
+    #[test]
+    fn relay_command_covers_posix_powershell_and_cmd_with_custom_home() {
+        let base = |os: &str, shell: Option<&str>, home: Option<&str>| MachineProfile {
+            id: "m".into(),
+            label: "M".into(),
+            ssh_target: "box".into(),
+            remote_home: home.map(str::to_owned),
+            remote_cf4: None,
+            remote_shell: shell.map(str::to_owned),
+            run_mode: MachineRunMode::User,
+            last_host_id: None,
+            last_os: Some(os.into()),
+            last_arch: None,
+            last_seen_ms: None,
+        };
+        assert_eq!(
+            base("windows", Some("powershell"), None).relay_command(),
+            r#"& "$env:USERPROFILE\.consensflow4\current\cf4.exe" relay"#
+        );
+        assert_eq!(
+            base("windows", Some("powershell"), Some(r"C:\Temp\cf4")).relay_command(),
+            r#"& 'C:\Temp\cf4\current\cf4.exe' --socket 'C:\Temp\cf4\host.sock' relay"#
+        );
+        assert_eq!(
+            base("windows", Some("cmd"), Some(r"C:\Temp\cf4")).relay_command(),
+            r#""C:\Temp\cf4\current\cf4.exe" --socket "C:\Temp\cf4\host.sock" relay"#
+        );
+        assert_eq!(
+            base("linux", Some("posix"), Some("/tmp/cf4")).relay_command(),
+            "'/tmp/cf4/current/cf4' --socket '/tmp/cf4/host.sock' relay"
+        );
     }
 }

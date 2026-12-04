@@ -50,6 +50,8 @@ export const tauriMachines: MachinesApi = {
       sshTarget: args.sshTarget,
       runMode: args.runMode,
       askpassReply: args.askpassReply ?? null,
+      remoteHome: null,
+      registerService: null,
       progress,
     });
   },

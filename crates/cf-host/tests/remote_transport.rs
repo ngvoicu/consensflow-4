@@ -582,3 +582,53 @@ async fn rm15_local_cli_proxy_multiplexes_concurrent_clients_and_fs_browse_rpcs(
     session.close();
     host.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rm16_pane_spawn_inherits_host_base_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("host.sock");
+    let host = RunningHost::start(sock.clone(), None).await;
+    let (session, _) = HostSession::connect_local(&sock, HelloOptions::local("env-check")).await.unwrap();
+
+    let HostResponse::PaneSpawned { pane_id } = session
+        .request(HostRequest::PaneSpawn {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf 'HAS_PATH=%s\\n' \"${PATH:+yes}\"; exit 0".into()],
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected PaneSpawned");
+    };
+
+    let mut events = session.subscribe();
+    let HostResponse::PaneAttached { mut replay_base64, .. } =
+        session.request(HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None }).await.unwrap()
+    else {
+        panic!("expected PaneAttached");
+    };
+    let mut output = base64::engine::general_purpose::STANDARD.decode(&replay_base64).unwrap_or_default();
+    replay_base64.clear();
+    let _ = replay_base64;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&output).contains("HAS_PATH=") && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(HostEvent::PaneOutput { pane_id: id, data_base64, .. })) =
+            tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+        {
+            if id == pane_id {
+                output.extend(base64::engine::general_purpose::STANDARD.decode(&data_base64).unwrap_or_default());
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains("HAS_PATH=yes"), "spawned pane lost base PATH from host env: {text:?}");
+
+    session.close();
+    host.shutdown().await;
+}

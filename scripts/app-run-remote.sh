@@ -8,33 +8,47 @@
 #   REMOTE_LEGACY_WMI=1 REMOTE_HOST=zeewin2 scripts/app-run.sh pi   # legacy WMI spike mode
 #
 # In default product mode (`REMOTE_LEGACY_WMI` unset):
-#   1. Builds a signed host-only release archive into `$RUN/releases` via `scripts/package-host.sh`
-#      and sets `CF4_HOST_RELEASES_DIR="$RUN/releases"`.
-#   2. Launches the desktop window and drives the built-in `machine_add_install` / `machine_select`
-#      flow (no manual WMI or hand-started `cf4 remote`), verifying the built-in persistent SSH
-#      session and local authenticated CLI proxy (`cf4 --machine <REMOTE_HOST>`).
+#   1. Packages a signed `windows-x64` host-only bundle (including pinned ConPTY) into
+#      `$RUN/releases` via `scripts/package-host.sh` and exports `CF4_HOST_RELEASES_DIR`.
+#   2. Drives the real desktop UI (`MachineSwitcher` -> `+ Add machine…` -> `Install & connect`
+#      -> `Switch to <REMOTE_HOST>`), installing into isolated `$WRUN\home` (`CF4_REMOTE_HOME_OVERRIDE`
+#      + `CF4_REMOTE_NO_REGISTER=1` so the remote machine's personal `~/.consensflow4` and
+#      Scheduled Tasks stay untouched).
 #   3. Verifies zero local `cf-host` processes hold sockets under `$RUN/` and that local
-#      `cf4 --machine <REMOTE_HOST> project list` matches remote `cf4 project list` byte for byte.
+#      `cf4 --machine <REMOTE_HOST> project list` (via the desktop app's built-in CLI proxy)
+#      matches remote `cf4 project list` byte for byte.
 
 REMOTE_SOCK=$RUN/remote.sock
 REMOTE_PID=
 OPENS=0
-REMOTE_MACHINE_ID=
 
 build_all() {
   if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
     (cd "$ROOT" && CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc cargo build -q --release --target "$WTARGET" -p cf-host -p cf4)
   else
     REMOTE_TARGET=${REMOTE_TARGET:-windows-x64}
-    (cd "$ROOT" && sh scripts/package-host.sh --target "$REMOTE_TARGET" --out "$RUN/releases" > /dev/null)
+    (cd "$ROOT" && sh scripts/package-host.sh --target "$REMOTE_TARGET" --out "$RUN/releases")
   fi
   (cd "$ROOT" && cargo build -q -p cf4)
   (cd "$ROOT/apps/ui" && pnpm build > /dev/null 2>&1)
   (cd "$ROOT/apps/desktop" && CARGO_TARGET_DIR=target/test-door cargo build -q --features pages-inside,test-door)
 }
 
-# In legacy WMI mode, copies binaries directly; in product mode, Install A uploads the signed bundle
-# over SSH when the window runs `machine_add_install`.
+if [ "${REMOTE_LEGACY_WMI:-0}" != "1" ]; then
+  # Override Windows layer commands to use Install A's isolated `$WRUN\home\current\cf4.exe`.
+  cf() {
+    args=""
+    for a in "$@"; do args="$args '$(printf '%s' "$a" | sed "s/'/''/g")'"; done
+    win "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \$env:CF4_SOCKET = '$WRUN\\home\\host.sock'; & '$WRUN\\home\\current\\cf4.exe' --project '$PROJECT'$args; exit \$LASTEXITCODE"
+  }
+  stop_host() {
+    win "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \$env:CONSENSFLOW4_HOME = '$WRUN\\home'; if (Test-Path '$WRUN\\home\\current\\cf4.exe') { & '$WRUN\\home\\current\\cf4.exe' host stop; exit \$LASTEXITCODE } else { exit 0 }"
+  }
+  host_pids() {
+    win "Get-CimInstance Win32_Process -Filter \"Name = 'cf-host.exe'\" | Where-Object { \$_.ExecutablePath -like '$WRUN\\home\\*' } | ForEach-Object { \$_.ProcessId }"
+  }
+fi
+
 make_project() {
   win "New-Item -ItemType Directory -Force '$WBIN', '$WRUN\\home', '$WRUN\\project' | Out-Null"
   if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
@@ -59,7 +73,11 @@ remove_project() {
   [ -f "$OUT/settings-after.txt" ] || settings_times > "$OUT/settings-after.txt" 2> /dev/null || true
   if [ -z "${LEFT_SAID:-}" ]; then
     LEFT_SAID=1
-    there=$(win "@(Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '$WBIN\\*' }).Count" 2> /dev/null || echo '?')
+    if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
+      there=$(win "@(Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '$WBIN\\*' }).Count" 2> /dev/null || echo '?')
+    else
+      there=$(win "@(Get-CimInstance Win32_Process | Where-Object { \$_.ExecutablePath -like '$WRUN\\home\\*' }).Count" 2> /dev/null || echo '?')
+    fi
     printf 'left running at the end: on %s, %s of the run'"'"'s programs; on this Mac, cf4 remote %s\n' \
       "$WIN" "$there" "$( [ -n "$REMOTE_PID" ] && kill -0 "$REMOTE_PID" 2> /dev/null && echo running || echo ended)" >> "$OUT/where.txt"
   fi
@@ -67,25 +85,29 @@ remove_project() {
 
 door() { python3 "$ROOT/scripts/mac-app/door.py" "$RUN/door.sock" "$1"; }
 
-# This Mac's cf4: uses `--machine` through the desktop app's built-in CLI proxy in product mode,
-# or `CF4_SOCKET=$REMOTE_SOCK` in legacy mode.
 cf_here() {
   if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
     CF4_SOCKET="$REMOTE_SOCK" "$ROOT/target/debug/cf4" --project "$PROJECT" "$@"
   else
-    CONSENSFLOW4_HOME="$RUN/home" "$ROOT/target/debug/cf4" --machine "${REMOTE_MACHINE_ID:-$WIN}" --project "$PROJECT" "$@"
+    CONSENSFLOW4_HOME="$RUN/home" "$ROOT/target/debug/cf4" --machine "$WIN" --project "$PROJECT" "$@"
   fi
 }
 
-# Legacy WMI fallback host start (only used when REMOTE_LEGACY_WMI=1).
+# Brings the installed remote host back up after explicit `host_down` steps (3 & 9) in product mode,
+# or starts via WMI in legacy mode.
 far_host_up() {
   [ -z "$(host_pids)" ] || return 0
-  OPENS_HOST=$((${OPENS_HOST:-0} + 1))
-  said=$(win "\$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /d /c set \"CONSENSFLOW4_HOME=$WRUN\\home\" && \"$WBIN\\cf-host.exe\" > \"$WRUN\\host-$OPENS_HOST.log\" 2>&1' }; 'code ' + \$r.ReturnValue + ' pid ' + \$r.ProcessId")
-  case "$said" in
-    "code 0 "*) log "the host started on $WIN through WMI: $said" ;;
-    *) fail "the host could not be started on $WIN through WMI: $said" ;;
-  esac
+  if [ "${REMOTE_LEGACY_WMI:-0}" = "1" ]; then
+    OPENS_HOST=$((${OPENS_HOST:-0} + 1))
+    said=$(win "\$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = 'cmd.exe /d /c set \"CONSENSFLOW4_HOME=$WRUN\\home\" && \"$WBIN\\cf-host.exe\" > \"$WRUN\\host-$OPENS_HOST.log\" 2>&1' }; 'code ' + \$r.ReturnValue + ' pid ' + \$r.ProcessId")
+    case "$said" in
+      "code 0 "*) log "the host started on $WIN through WMI: $said" ;;
+      *) fail "the host could not be started on $WIN through WMI: $said" ;;
+    esac
+  else
+    win "& '$WRUN\\home\\current\\cf-host.exe' service install --mode user --from '$WRUN\\home\\current' --home '$WRUN\\home' --no-register" > /dev/null
+    log "restarted installed remote host on $WIN via cf-host.exe service install --no-register"
+  fi
   n=0
   until cf project list > /dev/null 2>&1; do
     n=$((n + 1))
@@ -113,7 +135,6 @@ remote_down() {
   if [ -n "$REMOTE_PID" ]; then kill "$REMOTE_PID" 2> /dev/null || true; wait "$REMOTE_PID" 2> /dev/null || true; fi
 }
 
-# Opens the window on this Mac and connects it to the remote machine.
 open_window() {
   OPENS=$((OPENS + 1))
   rm -f "$RUN/door.sock"
@@ -128,7 +149,12 @@ open_window() {
     env -u CF4_HOST_BIN CONSENSFLOW4_HOME="$RUN/home" CF4_SOCKET="$REMOTE_SOCK" CF4_TEST_DOOR="$RUN/door.sock" \
       "$ROOT/apps/desktop/target/test-door/debug/cf-desktop" >> "$RUN/app.log" 2>&1 &
   else
-    env -u CF4_HOST_BIN CONSENSFLOW4_HOME="$RUN/home" CF4_HOST_RELEASES_DIR="$RUN/releases" CF4_TEST_DOOR="$RUN/door.sock" \
+    # On reopen after explicit host_down, bring the installed remote host back up cleanly.
+    if [ "$OPENS" -gt 1 ]; then
+      far_host_up
+    fi
+    env -u CF4_HOST_BIN CONSENSFLOW4_HOME="$RUN/home" CF4_HOST_RELEASES_DIR="$RUN/releases" \
+      CF4_REMOTE_HOME_OVERRIDE="$WRUN\\home" CF4_REMOTE_NO_REGISTER=1 CF4_TEST_DOOR="$RUN/door.sock" \
       "$ROOT/apps/desktop/target/test-door/debug/cf-desktop" >> "$RUN/app.log" 2>&1 &
   fi
   APP=$!
@@ -138,26 +164,63 @@ open_window() {
     [ "$n" -le 60 ] || fail "the window opened no door within 60 s"
     sleep 1
   done
+  sleep 2
 
-  # In product mode, bootstrap Install A on first open and switch via the built-in machine switcher.
   if [ "${REMOTE_LEGACY_WMI:-0}" != "1" ]; then
+    door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "page helpers failed to load"
     if [ "$OPENS" -eq 1 ]; then
-      REMOTE_MACHINE_ID=$(door "
-        const inv = window.__TAURI_INTERNALS__.invoke;
-        const ch = new window.__TAURI_INTERNALS__.Channel();
-        const out = await inv('machine_add_install', {
-          label: '$WIN', sshTarget: '$WIN', runMode: 'user', askpassReply: null, progress: ch
-        });
-        await inv('machine_select', { machineId: out.profile.id });
-        return out.profile.id;
-      " | tr -d '"')
-      log "bootstrapped & selected remote machine '$REMOTE_MACHINE_ID' via built-in Install A"
+      # Drive the real UI Add Machine wizard (Install A over SSH).
+      door "
+        document.querySelector('.machine-trigger').click();
+        await new Promise((r) => setTimeout(r, 120));
+        const addBtn = [...document.querySelectorAll('.machine-option')].find((b) => b.textContent.includes('Add machine'));
+        if (!addBtn) throw new Error('Add machine menu item missing');
+        addBtn.click();
+        return 1;
+      " > /dev/null || fail "could not open Add Machine dialog"
+      sleep 0.5
+      door "
+        const t = window.__t;
+        t.set('input[name=sshTarget]', '$WIN');
+        t.set('input[name=label]', '$WIN');
+        t.btn('Install & connect', 'dialog');
+        return 1;
+      " > /dev/null || fail "could not start Install & connect"
+      n=0
+      until [ "$(door "const b = [...document.querySelectorAll('dialog button')].find((x) => x.textContent.includes('Switch to $WIN')); return Boolean(b)")" = true ]; do
+        err=$(door "const e = document.querySelector('dialog .dialog-refusal'); return e ? e.textContent : ''")
+        if [ "$err" != '""' ] && [ -n "$err" ]; then
+          fail "Add Machine Install A failed: $err"
+        fi
+        n=$((n + 1))
+        [ "$n" -le 90 ] || fail "Add Machine Install A did not finish within 90 s"
+        sleep 1
+      done
+      door "
+        const b = [...document.querySelectorAll('dialog button')].find((x) => x.textContent.includes('Switch to $WIN'));
+        b.click();
+        return 1;
+      " > /dev/null || fail "could not switch to $WIN"
+      log "opening 1: installed & switched to $WIN through built-in Add Machine UI (Install A)"
     else
-      door "await window.__TAURI_INTERNALS__.invoke('machine_select', { machineId: '${REMOTE_MACHINE_ID:-$WIN}' });" > /dev/null
+      # Reopen: select saved remote machine via the real MachineSwitcher UI.
+      door "
+        document.querySelector('.machine-trigger').click();
+        await new Promise((r) => setTimeout(r, 120));
+        const opt = [...document.querySelectorAll('.machine-option')].find((b) => b.textContent.includes('$WIN'));
+        if (!opt) throw new Error('saved machine $WIN missing in switcher');
+        opt.click();
+        return 1;
+      " > /dev/null || fail "could not switch to $WIN on reopen"
+      log "opening $OPENS: switched to saved machine $WIN through MachineSwitcher UI"
     fi
-    # Trigger UI reconnect after machine_select via the built-in switcher state.
-    door "window.location.reload();" > /dev/null || true
-    sleep 2
+    # Wait for the window to report Connected on $WIN.
+    n=0
+    until [ "$(door "const s = document.querySelector('.machine-trigger'); return Boolean(s && s.textContent.includes('$WIN') && s.textContent.includes('Connected'))")" = true ]; do
+      n=$((n + 1))
+      [ "$n" -le 60 ] || fail "window did not reach Connected state on $WIN within 60 s: $(door "return document.querySelector('.machine-trigger')?.textContent || ''")"
+      sleep 1
+    done
   fi
 
   # Prove no local cf-host holds a socket under $RUN/.
@@ -173,7 +236,7 @@ open_window() {
   cf_here project list > "$OUT/project-list-here-$OPENS.txt" 2>&1 || true
   cmp -s "$OUT/project-list-there-$OPENS.txt" "$OUT/project-list-here-$OPENS.txt" \
     || fail "this Mac's cf4 through the remote proxy says another project list than cf4 on $WIN (project-list-here-$OPENS.txt)"
-  log "opening $OPENS: this Mac's cf4 through the remote proxy matches cf4 on $WIN byte for byte"
+  log "opening $OPENS: this Mac's cf4 --machine $WIN through the desktop proxy matches cf4 on $WIN byte for byte"
 }
 quit_window() {
   if [ -n "$APP" ]; then kill "$APP" 2> /dev/null || true; wait "$APP" 2> /dev/null || true; fi

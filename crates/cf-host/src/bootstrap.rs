@@ -7,7 +7,9 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
+use base64::Engine as _;
 use cf_process::Program;
 use cf_proto::board::HarnessView;
 use cf_proto::{BoardCall, BoardReply, HostRequest, HostResponse};
@@ -87,13 +89,45 @@ const POSIX_PROBE_CMD: &str = concat!(
     "readlink \"$HOME/.consensflow4/current\" 2>/dev/null | sed 's/^/CUR=/'"
 );
 
-/// Fixed Windows `cmd.exe` / PowerShell probe fallback (zero user interpolation).
+/// Fixed Windows PowerShell probe command (zero user interpolation).
+const POWERSHELL_PROBE_CMD: &str = concat!(
+    "Write-Output 'CF4_PROBE_V1'; Write-Output 'SHELL=powershell'; ",
+    "Write-Output ('OS=' + [Environment]::OSVersion.VersionString); ",
+    "Write-Output ('ARCH=' + $env:PROCESSOR_ARCHITECTURE); ",
+    "Write-Output ('HOME=' + $env:USERPROFILE); ",
+    "$r = Join-Path $env:USERPROFILE '.consensflow4\\releases'; ",
+    "if (Test-Path $r) { Get-ChildItem -Name $r | ForEach-Object { Write-Output ('REL=' + $_) } }; ",
+    "$c = Join-Path $env:USERPROFILE '.consensflow4\\current.txt'; ",
+    "if (Test-Path $c) { Write-Output ('CUR=' + (Get-Content -First 1 $c)) }"
+);
+
+/// Fixed Windows `cmd.exe` probe fallback (zero user interpolation).
 const WINDOWS_PROBE_CMD: &str = concat!(
     "echo CF4_PROBE_V1 & echo SHELL=cmd & echo OS=%OS% & ",
     "echo ARCH=%PROCESSOR_ARCHITECTURE% & echo HOME=%USERPROFILE% & ",
     "if exist \"%USERPROFILE%\\.consensflow4\\current.txt\" ",
     "(for /f \"usebackq delims=\" %i in (\"%USERPROFILE%\\.consensflow4\\current.txt\") do echo CUR=%i)"
 );
+
+/// Encodes a PowerShell script as UTF-16LE base64 for `powershell -NoProfile -EncodedCommand`,
+/// which runs identically under both PowerShell and `cmd.exe` Windows OpenSSH shells with zero
+/// shell-quoting issues.
+pub fn powershell_encoded_command(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&utf16_bytes);
+    format!("powershell -NoProfile -EncodedCommand {encoded}")
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
 
 /// Parses output from either the POSIX or Windows remote probe into a normalized [`RemoteProbe`].
 pub fn parse_probe_output(stdout: &str) -> Result<RemoteProbe, BootstrapError> {
@@ -165,11 +199,15 @@ pub fn parse_probe_output(stdout: &str) -> Result<RemoteProbe, BootstrapError> {
 pub struct SshRunOptions<'a> {
     pub extra_env: &'a [(String, String)],
     pub batch_mode: bool,
+    /// Optional isolated remote ConsensFlow home directory (defaults to `~/.consensflow4`).
+    pub remote_home: Option<&'a str>,
+    /// Whether `cf-host service install` registers an OS service (`true` by default; `false` for isolated test runs).
+    pub register_service: bool,
 }
 
 impl Default for SshRunOptions<'static> {
     fn default() -> Self {
-        Self { extra_env: &[], batch_mode: true }
+        Self { extra_env: &[], batch_mode: true, remote_home: None, register_service: true }
     }
 }
 
@@ -196,10 +234,18 @@ pub fn run_ssh_command(
         let mut child = proc
             .spawn_piped_all()
             .map_err(|e| SshError::SpawnFailed { program: program.display().to_string(), detail: e.to_string() })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(data);
-        }
+        // Write stdin on a dedicated thread so `wait_with_output()` drains stdout/stderr
+        // concurrently and large payloads never deadlock on full OS pipe buffers.
+        let writer = child.stdin.take().map(|mut stdin| {
+            let owned = data.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            })
+        });
         let out = child.wait_with_output().map_err(|e| SshError::NetworkError { detail: e.to_string() })?;
+        if let Some(handle) = writer {
+            let _ = handle.join();
+        }
         (out.status.success(), out.stdout, out.stderr)
     } else {
         let done = proc
@@ -226,22 +272,113 @@ pub fn probe_remote(
     batch_mode: bool,
 ) -> Result<RemoteProbe, BootstrapError> {
     validate_ssh_target(ssh_target)?;
-    // Try POSIX probe first; fall back to Windows cmd/PowerShell probe if POSIX syntax fails.
-    match run_ssh_command(ssh_target, POSIX_PROBE_CMD, None, extra_env, batch_mode) {
-        Ok(out) => {
-            if let Ok(probe) = parse_probe_output(&out) {
-                return Ok(probe);
+    // Try POSIX `sh`, then Windows PowerShell, then Windows `cmd.exe` in order.
+    for cmd in [POSIX_PROBE_CMD, POWERSHELL_PROBE_CMD] {
+        match run_ssh_command(ssh_target, cmd, None, extra_env, batch_mode) {
+            Ok(out) => {
+                if let Ok(probe) = parse_probe_output(&out) {
+                    return Ok(probe);
+                }
             }
+            Err(BootstrapError::Ssh(err)) if err.is_terminal() => return Err(BootstrapError::Ssh(err)),
+            Err(_) => {}
         }
-        Err(BootstrapError::Ssh(err)) if err.is_terminal() => return Err(BootstrapError::Ssh(err)),
-        Err(_) => {}
     }
     let out = run_ssh_command(ssh_target, WINDOWS_PROBE_CMD, None, extra_env, batch_mode)?;
     parse_probe_output(&out)
 }
 
+/// Formats an absolute remote path for OpenSSH `sftp` `put` (converting Windows `C:\...` to `/C:/...`).
+fn sftp_remote_path(path: &str, is_windows: bool) -> String {
+    if !is_windows {
+        return path.to_owned();
+    }
+    let slashed = path.replace('\\', "/");
+    let bytes = slashed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("/{slashed}")
+    } else {
+        slashed
+    }
+}
+
+/// Uploads `bytes` to `remote_dest` over hardened OpenSSH `sftp -b -` (`RM-11`).
+fn upload_via_sftp(
+    ssh_target: &str,
+    bytes: &[u8],
+    remote_dest: &str,
+    is_windows: bool,
+    extra_env: &[(String, String)],
+    batch_mode: bool,
+) -> Result<(), BootstrapError> {
+    validate_ssh_target(ssh_target)?;
+    let tmp_name = format!("cf4-upload-{}-{}.bin", std::process::id(), uuid::Uuid::new_v4());
+    let local_tmp = std::env::temp_dir().join(tmp_name);
+    struct TmpFileGuard(std::path::PathBuf);
+    impl Drop for TmpFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    std::fs::write(&local_tmp, bytes).map_err(|e| BootstrapError::RemoteCommand(format!("temp file error: {e}")))?;
+    let _guard = TmpFileGuard(local_tmp.clone());
+
+    let local_str = local_tmp.to_string_lossy().replace('\\', "/").replace('"', "\\\"");
+    let remote_str = sftp_remote_path(remote_dest, is_windows).replace('"', "\\\"");
+    let batch_cmd = format!("put \"{local_str}\" \"{remote_str}\"\n");
+
+    let mut args = vec![
+        "-b".to_owned(),
+        "-".to_owned(),
+        "-o".to_owned(),
+        "ForwardAgent=no".to_owned(),
+        "-o".to_owned(),
+        "ForwardX11=no".to_owned(),
+        "-o".to_owned(),
+        "ClearAllForwardings=yes".to_owned(),
+        "-o".to_owned(),
+        "PermitLocalCommand=no".to_owned(),
+        "-o".to_owned(),
+        "Tunnel=no".to_owned(),
+        "-o".to_owned(),
+        "ConnectTimeout=15".to_owned(),
+    ];
+    if batch_mode {
+        args.push("-o".to_owned());
+        args.push("BatchMode=yes".to_owned());
+    }
+    args.push("--".to_owned());
+    args.push(ssh_target.to_owned());
+
+    let mut proc = Program::new("sftp").args(args);
+    for (k, v) in extra_env {
+        proc = proc.env(k, v);
+    }
+    let mut child =
+        proc.spawn_piped_all().map_err(|e| SshError::SpawnFailed { program: "sftp".into(), detail: e.to_string() })?;
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(batch_cmd.as_bytes());
+        })
+    });
+    let out = child.wait_with_output().map_err(|e| SshError::NetworkError { detail: e.to_string() })?;
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
+    if !out.status.success() {
+        let stderr_str = String::from_utf8_lossy(&out.stderr);
+        let classified = classify_ssh_stderr(&stderr_str);
+        if classified.is_terminal() {
+            return Err(BootstrapError::Ssh(classified));
+        }
+        return Err(BootstrapError::RemoteCommand(format!("sftp upload failed: {}", stderr_str.trim())));
+    }
+    Ok(())
+}
+
 /// Stages a locally verified release archive into `~/.consensflow4/releases/<version>/` on the
-/// remote host via stdin pipe over SSH, verifying remote SHA-256 before unpacking (`RM-11`/`RM-12`).
+/// remote host via `sftp` (Windows) or stdin-pipe/sftp (Unix), verifying remote SHA-256 before
+/// unpacking (`RM-11`/`RM-12`).
 pub async fn stage_release_over_ssh(
     ssh_target: &str,
     probe: &RemoteProbe,
@@ -261,37 +398,94 @@ pub async fn stage_release_over_ssh(
     let bundle = fetch_verified_bundle(source, version, target, public_key_raw).await?;
     let expected_sha = bundle.manifest.archive_sha256.to_ascii_lowercase();
 
-    let (upload_cmd, release_dir) = if probe.os == "windows" {
-        let dir = format!(r"%USERPROFILE%\.consensflow4\releases\{version}");
-        let ps = format!(
-            "powershell -NoProfile -Command \"\
-             $d = Join-Path $env:USERPROFILE '.consensflow4\\releases\\{version}'; \
-             New-Item -ItemType Directory -Force -Path $d | Out-Null; \
-             $z = Join-Path $d 'bundle.zip'; \
-             $s = [Console]::OpenStandardInput(); $f = [IO.File]::Create($z); $s.CopyTo($f); $f.Close(); \
-             $h = (Get-FileHash -Algorithm SHA256 $z).Hash.ToLower(); \
-             if ($h -ne '{expected_sha}') {{ Remove-Item -Force $z; throw ('SHA256 mismatch: ' + $h) }}; \
-             Expand-Archive -Force -Path $z -DestinationPath $d; \
-             Remove-Item -Force $z\"",
+    let custom_home = ssh_opts.remote_home.map(str::trim).filter(|s| !s.is_empty());
+    if probe.os == "windows" {
+        let home_expr = match custom_home {
+            Some(h) => ps_single_quote(h),
+            None => "Join-Path $env:USERPROFILE '.consensflow4'".to_owned(),
+        };
+        let mkdir_script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $h = {home_expr}\n\
+             $d = Join-Path $h 'releases\\{version}'\n\
+             New-Item -ItemType Directory -Force -Path $d | Out-Null\n\
+             Write-Output $d\n"
         );
-        (ps, dir)
+        let mkdir_cmd = powershell_encoded_command(&mkdir_script);
+        let target_owned = ssh_target.to_owned();
+        let env_owned = ssh_opts.extra_env.to_vec();
+        let batch_mode = ssh_opts.batch_mode;
+        let resolved_dir = tokio::task::spawn_blocking(move || {
+            run_ssh_command(&target_owned, &mkdir_cmd, None, &env_owned, batch_mode)
+        })
+        .await
+        .map_err(|e| BootstrapError::RemoteCommand(format!("mkdir join error: {e}")))??;
+        let resolved_dir = resolved_dir.trim().to_owned();
+        if resolved_dir.is_empty() {
+            return Err(BootstrapError::RemoteCommand("remote release directory path was empty".to_owned()));
+        }
+        let remote_zip = format!(r"{resolved_dir}\bundle.zip");
+
+        let target_owned = ssh_target.to_owned();
+        let env_owned = ssh_opts.extra_env.to_vec();
+        let archive_bytes = bundle.archive_bytes;
+        let remote_zip_clone = remote_zip.clone();
+        tokio::task::spawn_blocking(move || {
+            upload_via_sftp(&target_owned, &archive_bytes, &remote_zip_clone, true, &env_owned, batch_mode)
+        })
+        .await
+        .map_err(|e| BootstrapError::RemoteCommand(format!("sftp join error: {e}")))??;
+
+        let unpack_script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $d = {}\n\
+             $z = {}\n\
+             $sha = (Get-FileHash -Algorithm SHA256 $z).Hash.ToLower()\n\
+             if ($sha -ne '{expected_sha}') {{ Remove-Item -Force $z; throw ('SHA256 mismatch: ' + $sha) }}\n\
+             Expand-Archive -Force -Path $z -DestinationPath $d\n\
+             Remove-Item -Force $z\n\
+             Write-Output $d\n",
+            ps_single_quote(&resolved_dir),
+            ps_single_quote(&remote_zip),
+        );
+        let unpack_cmd = powershell_encoded_command(&unpack_script);
+        let target_owned = ssh_target.to_owned();
+        let env_owned = ssh_opts.extra_env.to_vec();
+        let _ = tokio::task::spawn_blocking(move || {
+            run_ssh_command(&target_owned, &unpack_cmd, None, &env_owned, batch_mode)
+        })
+        .await
+        .map_err(|e| BootstrapError::RemoteCommand(format!("unpack join error: {e}")))??;
+        Ok(resolved_dir)
     } else {
-        let dir = format!("$HOME/.consensflow4/releases/{version}");
+        let home_expr = match custom_home {
+            Some(h) => sh_single_quote(h),
+            None => "\"$HOME/.consensflow4\"".to_owned(),
+        };
+        let fallback_dir = match custom_home {
+            Some(h) => format!("{h}/releases/{version}"),
+            None => format!("$HOME/.consensflow4/releases/{version}"),
+        };
         let sh = format!(
-            "set -eu; d=\"$HOME/.consensflow4/releases/{version}\"; mkdir -p \"$d\"; \
+            "set -eu; h={home_expr}; d=\"$h/releases/{version}\"; mkdir -p \"$d\"; \
              cat > \"$d/bundle.tar.gz\"; \
              if command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$d/bundle.tar.gz\" | awk '{{print $1}}'); \
              else got=$(sha256sum \"$d/bundle.tar.gz\" | awk '{{print $1}}'); fi; \
              [ \"$got\" = \"{expected_sha}\" ] || {{ rm -f \"$d/bundle.tar.gz\"; echo \"sha256 mismatch: $got\" >&2; exit 1; }}; \
              tar -xzf \"$d/bundle.tar.gz\" -C \"$d\"; rm -f \"$d/bundle.tar.gz\"; printf '%s\\n' \"$d\""
         );
-        (sh, dir)
-    };
-
-    let out =
-        run_ssh_command(ssh_target, &upload_cmd, Some(&bundle.archive_bytes), ssh_opts.extra_env, ssh_opts.batch_mode)?;
-    let trimmed = out.trim();
-    Ok(if trimmed.is_empty() { release_dir } else { trimmed.to_owned() })
+        let target_owned = ssh_target.to_owned();
+        let env_owned = ssh_opts.extra_env.to_vec();
+        let batch_mode = ssh_opts.batch_mode;
+        let archive_bytes = bundle.archive_bytes;
+        let out = tokio::task::spawn_blocking(move || {
+            run_ssh_command(&target_owned, &sh, Some(&archive_bytes), &env_owned, batch_mode)
+        })
+        .await
+        .map_err(|e| BootstrapError::RemoteCommand(format!("unix stage join error: {e}")))??;
+        let trimmed = out.trim();
+        Ok(if trimmed.is_empty() { fallback_dir } else { trimmed.to_owned() })
+    }
 }
 
 /// Full 4-stage Install A remote machine bootstrapper (`RM-11`):
@@ -308,7 +502,14 @@ pub async fn bootstrap_remote(
     ssh_opts: SshRunOptions<'_>,
     mut on_progress: impl FnMut(BootstrapProgress),
 ) -> Result<BootstrapReport, BootstrapError> {
-    let probe = probe_remote(ssh_target, ssh_opts.extra_env, ssh_opts.batch_mode)?;
+    let probe = {
+        let t = ssh_target.to_owned();
+        let e = ssh_opts.extra_env.to_vec();
+        let b = ssh_opts.batch_mode;
+        tokio::task::spawn_blocking(move || probe_remote(&t, &e, b))
+            .await
+            .map_err(|err| BootstrapError::RemoteCommand(format!("probe join error: {err}")))??
+    };
     on_progress(BootstrapProgress::Probed { probe: probe.clone() });
 
     let release_dir = stage_release_over_ssh(ssh_target, &probe, source, version, public_key_raw, ssh_opts).await?;
@@ -322,27 +523,86 @@ pub async fn bootstrap_remote(
         MachineRunMode::User => "user",
         MachineRunMode::Boot => "boot",
     };
+    let custom_home = ssh_opts.remote_home.map(str::trim).filter(|s| !s.is_empty());
+    let no_reg_flag = if ssh_opts.register_service { "" } else { " --no-register" };
     let install_cmd = if probe.os == "windows" {
-        format!(
-            "\"%USERPROFILE%\\.consensflow4\\releases\\{version}\\cf-host.exe\" service install --mode {mode_flag} --from \"%USERPROFILE%\\.consensflow4\\releases\\{version}\""
-        )
+        let home_expr = match custom_home {
+            Some(h) => ps_single_quote(h),
+            None => "Join-Path $env:USERPROFILE '.consensflow4'".to_owned(),
+        };
+        let extra_arg = if ssh_opts.register_service { "" } else { ", '--no-register'" };
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $h = {home_expr}\n\
+             $d = Join-Path $h 'releases\\{version}'\n\
+             $bin = Join-Path $d 'cf-host.exe'\n\
+             & $bin @('service', 'install', '--mode', '{mode_flag}', '--from', $d, '--home', $h{extra_arg})\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+        powershell_encoded_command(&script)
     } else {
+        let home_expr = match custom_home {
+            Some(h) => sh_single_quote(h),
+            None => "\"$HOME/.consensflow4\"".to_owned(),
+        };
         format!(
-            "\"$HOME/.consensflow4/releases/{version}/cf-host\" service install --mode {mode_flag} --from \"$HOME/.consensflow4/releases/{version}\""
+            "h={home_expr}; \"$h/releases/{version}/cf-host\" service install --mode {mode_flag} --from \"$h/releases/{version}\" --home \"$h\"{no_reg_flag}"
         )
     };
-    let run_detail = run_ssh_command(ssh_target, &install_cmd, None, ssh_opts.extra_env, ssh_opts.batch_mode)?;
+    let run_detail = {
+        let t = ssh_target.to_owned();
+        let e = ssh_opts.extra_env.to_vec();
+        let b = ssh_opts.batch_mode;
+        tokio::task::spawn_blocking(move || run_ssh_command(&t, &install_cmd, None, &e, b))
+            .await
+            .map_err(|err| BootstrapError::RemoteCommand(format!("install join error: {err}")))??
+    };
     on_progress(BootstrapProgress::Running { mode, detail: run_detail.trim().to_owned() });
 
-    let relay_cmd = if probe.os == "windows" {
-        r"%USERPROFILE%\.consensflow4\current\cf4.exe relay".to_owned()
-    } else {
-        r#""$HOME/.consensflow4/current/cf4" relay"#.to_owned()
+    let relay_cmd = match (probe.os.as_str(), probe.shell, custom_home) {
+        ("windows", RemoteShell::CmdExe, Some(h)) => format!(r#""{h}\current\cf4.exe" --socket "{h}\host.sock" relay"#),
+        ("windows", RemoteShell::CmdExe, None) => r#""%USERPROFILE%\.consensflow4\current\cf4.exe" relay"#.to_owned(),
+        ("windows", _, Some(h)) => format!(
+            r#"& '{}\current\cf4.exe' --socket '{}\host.sock' relay"#,
+            h.replace('\'', "''"),
+            h.replace('\'', "''")
+        ),
+        ("windows", _, None) => r#"& "$env:USERPROFILE\.consensflow4\current\cf4.exe" relay"#.to_owned(),
+        (_, _, Some(h)) => format!(
+            "{} --socket {} relay",
+            sh_single_quote(&format!("{h}/current/cf4")),
+            sh_single_quote(&format!("{h}/host.sock"))
+        ),
+        (_, _, None) => r#""$HOME/.consensflow4/current/cf4" relay"#.to_owned(),
     };
     let mut ssh_cfg = SshConfig::for_relay(ssh_target, relay_cmd);
     ssh_cfg.batch_mode = ssh_opts.batch_mode;
     ssh_cfg.extra_env = ssh_opts.extra_env.to_vec();
-    let (session, info) = HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_desktop("bootstrap")).await?;
+    // Newly started remote host may take a moment to bind its local socket/named pipe.
+    let (session, info) = {
+        let mut last_err = None;
+        let mut connected = None;
+        for attempt in 0..16 {
+            match HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_desktop("bootstrap")).await {
+                Ok(pair) => {
+                    connected = Some(pair);
+                    break;
+                }
+                Err(err) => {
+                    if err.is_terminal() || attempt == 15 {
+                        last_err = Some(err);
+                        break;
+                    }
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+            }
+        }
+        match connected {
+            Some(pair) => pair,
+            None => return Err(BootstrapError::Session(last_err.unwrap_or(SessionError::Closed))),
+        }
+    };
 
     let projects_count = match session
         .request(HostRequest::Board {
@@ -463,5 +723,21 @@ mod tests {
         assert_eq!(pl.os, "linux");
         assert_eq!(pl.target.as_deref(), Some("linux-x64"));
         assert!(pl.installed_releases.is_empty());
+
+        let win_ps = "CF4_PROBE_V1\r\nSHELL=powershell\r\nOS=Windows_NT\r\nARCH=AMD64\r\nHOME=C:\\Users\\AGV\r\nREL=4.0.0-alpha.1\r\nCUR=C:\\Users\\AGV\\.consensflow4\\releases\\4.0.0-alpha.1\r\n";
+        let pps = parse_probe_output(win_ps).unwrap();
+        assert_eq!(pps.os, "windows");
+        assert_eq!(pps.shell, RemoteShell::PowerShell);
+        assert_eq!(pps.installed_releases, vec!["4.0.0-alpha.1"]);
+    }
+
+    #[test]
+    fn powershell_encoded_command_round_trips_utf16le() {
+        let cmd = powershell_encoded_command("Write-Output 'hi'");
+        let encoded = cmd.strip_prefix("powershell -NoProfile -EncodedCommand ").unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        assert_eq!(bytes.len() % 2, 0);
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(String::from_utf16(&units).unwrap(), "Write-Output 'hi'");
     }
 }

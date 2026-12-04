@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
 use cf_host::bootstrap::{
-    bootstrap_remote, probe_remote, run_ssh_command, stage_release_over_ssh, write_one_shot_askpass_script,
-    BootstrapProgress, BootstrapReport, RemoteProbe, SshRunOptions,
+    bootstrap_remote, powershell_encoded_command, probe_remote, run_ssh_command, stage_release_over_ssh,
+    write_one_shot_askpass_script, BootstrapProgress, BootstrapReport, RemoteProbe, RemoteShell, SshRunOptions,
 };
 use cf_host::machines::{slug_for_machine, MachineProfile, MachineRegistry, MachineRunMode};
 use cf_host::release::{decode_public_key_bytes, ReleaseSource};
@@ -222,36 +222,60 @@ pub async fn probe_remote_target(ssh_target: String, askpass_reply: Option<Strin
     .map_err(|e| format!("probe task failed: {e}"))?
 }
 
+fn shell_label(shell: RemoteShell) -> String {
+    match shell {
+        RemoteShell::PosixSh => "posix".to_owned(),
+        RemoteShell::PowerShell => "powershell".to_owned(),
+        RemoteShell::CmdExe => "cmd".to_owned(),
+    }
+}
+
+/// Optional parameters for `install_and_save_machine`.
+pub struct InstallMachineArgs {
+    pub label: String,
+    pub ssh_target: String,
+    pub run_mode: MachineRunMode,
+    pub askpass_reply: Option<String>,
+    pub remote_home: Option<String>,
+    pub register_service: bool,
+}
+
 /// Runs the 4-stage Install A remote bootstrapper and persists the resulting profile in `machines.json`.
 pub async fn install_and_save_machine(
     cf_home: PathBuf,
     env: Env,
-    label: String,
-    ssh_target: String,
-    run_mode: MachineRunMode,
-    askpass_reply: Option<String>,
+    args: InstallMachineArgs,
     on_progress: impl FnMut(BootstrapProgress),
 ) -> Result<InstallMachineOutcome, String> {
-    let askpass = prepare_askpass(askpass_reply.as_deref())?;
+    let askpass = prepare_askpass(args.askpass_reply.as_deref())?;
     let source = ReleaseSource::from_env(&env);
     let pub_key = release_public_key(&env)?;
     let version = env!("CARGO_PKG_VERSION");
-    let ssh_opts = SshRunOptions { extra_env: &askpass.env_vars, batch_mode: askpass.batch_mode };
-    let report = bootstrap_remote(&ssh_target, run_mode, &source, version, pub_key.as_deref(), ssh_opts, on_progress)
-        .await
-        .map_err(|e| e.to_string())?;
+    let custom_home = args.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let ssh_opts = SshRunOptions {
+        extra_env: &askpass.env_vars,
+        batch_mode: askpass.batch_mode,
+        remote_home: custom_home,
+        register_service: args.register_service,
+    };
+    let report =
+        bootstrap_remote(&args.ssh_target, args.run_mode, &source, version, pub_key.as_deref(), ssh_opts, on_progress)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let display_label = if label.trim().is_empty() { ssh_target.trim().to_owned() } else { label.trim().to_owned() };
+    let display_label =
+        if args.label.trim().is_empty() { args.ssh_target.trim().to_owned() } else { args.label.trim().to_owned() };
     let mut reg = MachineRegistry::load(&cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
     let base_id = slug_for_machine(&display_label);
-    let id = unique_machine_id(&reg, &base_id, &ssh_target);
+    let id = unique_machine_id(&reg, &base_id, &args.ssh_target);
     let profile = MachineProfile {
         id,
         label: display_label,
-        ssh_target: ssh_target.trim().to_owned(),
-        remote_home: if report.probe.remote_home.is_empty() { None } else { Some(report.probe.remote_home.clone()) },
+        ssh_target: args.ssh_target.trim().to_owned(),
+        remote_home: custom_home.map(str::to_owned),
         remote_cf4: None,
-        run_mode,
+        remote_shell: Some(shell_label(report.probe.shell)),
+        run_mode: args.run_mode,
         last_host_id: Some(report.host_id.clone()),
         last_os: Some(report.probe.os.clone()),
         last_arch: Some(report.probe.arch.clone()),
@@ -279,8 +303,9 @@ pub fn register_existing_machine(
         id,
         label: display_label,
         ssh_target: ssh_target.trim().to_owned(),
-        remote_home: probe.as_ref().and_then(|p| (!p.remote_home.is_empty()).then(|| p.remote_home.clone())),
+        remote_home: None,
         remote_cf4: remote_cf4.and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_owned())),
+        remote_shell: probe.as_ref().map(|p| shell_label(p.shell)),
         run_mode,
         last_host_id: None,
         last_os: probe.as_ref().map(|p| p.os.clone()),
@@ -316,7 +341,12 @@ pub async fn update_saved_machine(
     let source = ReleaseSource::from_env(env);
     let pub_key = release_public_key(env)?;
     let version = env!("CARGO_PKG_VERSION");
-    let ssh_opts = SshRunOptions { extra_env: &askpass.env_vars, batch_mode: askpass.batch_mode };
+    let ssh_opts = SshRunOptions {
+        extra_env: &askpass.env_vars,
+        batch_mode: askpass.batch_mode,
+        remote_home: profile.remote_home.as_deref(),
+        register_service: true,
+    };
     if activate_now {
         let info = stage_and_activate_remote(
             &profile.ssh_target,
@@ -364,9 +394,25 @@ pub async fn change_machine_run_mode(
         MachineRunMode::Boot => "boot",
     };
     let cmd = if profile.last_os.as_deref() == Some("windows") {
-        format!(r#""%USERPROFILE%\.consensflow4\current\cf-host.exe" service install --mode {mode_flag}"#)
+        let home_expr = match profile.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => format!("'{}'", h.replace('\'', "''")),
+            None => "Join-Path $env:USERPROFILE '.consensflow4'".to_owned(),
+        };
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $h = {home_expr}\n\
+             & (Join-Path $h 'current\\cf-host.exe') @('service', 'install', '--mode', '{mode_flag}', '--home', $h)\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n"
+        );
+        powershell_encoded_command(&script)
     } else {
-        format!(r#""$HOME/.consensflow4/current/cf-host" service install --mode {mode_flag}"#)
+        match profile.remote_home.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(h) => {
+                let q = h.replace('\'', "'\\''");
+                format!("'{q}/current/cf-host' service install --mode {mode_flag} --home '{q}'")
+            }
+            None => format!(r#""$HOME/.consensflow4/current/cf-host" service install --mode {mode_flag}"#),
+        }
     };
     let target = profile.ssh_target.clone();
     tokio::task::spawn_blocking(move || {
