@@ -170,9 +170,15 @@ open_window() {
     door "$(cat "$ROOT/scripts/mac-app/page-helpers.js")" > /dev/null || fail "page helpers failed to load"
     if [ "$OPENS" -eq 1 ]; then
       # Drive the real UI Add Machine wizard (Install A over SSH).
+      n=0
+      until [ "$(door "return Boolean(document.querySelector('.machine-trigger'))")" = true ]; do
+        n=$((n + 1))
+        [ "$n" -le 30 ] || fail "MachineSwitcher did not mount within 15 s"
+        sleep 0.5
+      done
       door "
         document.querySelector('.machine-trigger').click();
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 200));
         const addBtn = [...document.querySelectorAll('.machine-option')].find((b) => b.textContent.includes('Add machine'));
         if (!addBtn) throw new Error('Add machine menu item missing');
         addBtn.click();
@@ -204,9 +210,15 @@ open_window() {
       log "opening 1: installed & switched to $WIN through built-in Add Machine UI (Install A)"
     else
       # Reopen: select saved remote machine via the real MachineSwitcher UI.
+      n=0
+      until [ "$(door "return Boolean(document.querySelector('.machine-trigger'))")" = true ]; do
+        n=$((n + 1))
+        [ "$n" -le 30 ] || fail "MachineSwitcher did not mount on reopen within 15 s"
+        sleep 0.5
+      done
       door "
         document.querySelector('.machine-trigger').click();
-        await new Promise((r) => setTimeout(r, 120));
+        await new Promise((r) => setTimeout(r, 200));
         const opt = [...document.querySelectorAll('.machine-option')].find((b) => b.textContent.includes('$WIN'));
         if (!opt) throw new Error('saved machine $WIN missing in switcher');
         opt.click();
