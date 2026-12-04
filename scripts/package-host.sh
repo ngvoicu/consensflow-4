@@ -91,6 +91,7 @@ fi
 
 DEST="$OUT_DIR/$VERSION/$TARGET"
 mkdir -p "$DEST"
+DEST=$(cd "$DEST" && pwd)
 
 if [ "$TARGET" = "windows-x64" ]; then
     (cd "$STAGE" && zip -q -r "$DEST/$ARCHIVE" .)
