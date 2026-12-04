@@ -117,7 +117,23 @@ export class HostSocket {
     const old = this.socket;
     this.socket = fresh;
     old?.destroy();
-    return { kind: "hello", protocol_version: PROTOCOL, host_version: "through the dev bridge", host_pid: 0 };
+    return {
+      kind: "hello",
+      protocol_version: PROTOCOL,
+      min_protocol: PROTOCOL,
+      max_protocol: PROTOCOL,
+      host_id: "",
+      boot_id: "",
+      host_version: "through the dev bridge",
+      host_pid: 0,
+      os: "",
+      arch: "",
+      hostname: "",
+      home_dir: "",
+      path_sep: "/",
+      capabilities: [],
+      max_frame_bytes: 1_048_576,
+    };
   }
 
   /** Ends the connection in use, as the host's going would. */

@@ -3,7 +3,7 @@ import type { BoardReply } from "./BoardReply";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { PaneSummary } from "./PaneSummary";
 
-export type HostResponse = { "kind": "hello", protocol_version: number, host_version: string, host_pid: number, } | { "kind": "pong" } | { "kind": "paneSpawned", pane_id: string, } | { "kind": "paneList", panes: Array<PaneSummary>, } | { "kind": "paneAttached", pane: PaneSummary, replay_base64: string, 
+export type HostResponse = { "kind": "hello", protocol_version: number, min_protocol: number, max_protocol: number, host_id: string, boot_id: string, host_version: string, host_pid: number, os: string, arch: string, hostname: string, home_dir: string, path_sep: string, capabilities: Array<string>, max_frame_bytes: number, } | { "kind": "pong" } | { "kind": "paneSpawned", pane_id: string, } | { "kind": "paneList", panes: Array<PaneSummary>, } | { "kind": "paneAttached", pane: PaneSummary, replay_base64: string, 
 /**
  * Exact byte sequence at the end of `replay_base64`, taken under the same pane lock as
  * `replay_base64` so clients deduplicate live `PaneOutput` without dropping chunks.
@@ -13,4 +13,9 @@ replay_end_seq: number, truncated: boolean,
  * This showing's number, to end it by. A client that shows a pane again while an
  * earlier showing of it is still being ended has two; each ends only its own.
  */
-attach: number, } | { "kind": "desktopLeaseGranted", lease_id: string, snapshot: DesktopLeaseSnapshot, } | { "kind": "desktopLeaseStatus", snapshot: DesktopLeaseSnapshot, } | { "kind": "board", reply: BoardReply, } | { "kind": "ok" } | { "kind": "error", code: string, message: string, };
+attach: number, 
+/**
+ * When `true`, `replay_base64` is empty and the replay follows in `<=256 KiB`
+ * [`HostEvent::PaneReplayChunk`] frames ending with `done: true` (`RM-02`).
+ */
+replay_chunked: boolean, } | { "kind": "desktopLeaseGranted", lease_id: string, snapshot: DesktopLeaseSnapshot, } | { "kind": "desktopLeaseStatus", snapshot: DesktopLeaseSnapshot, } | { "kind": "board", reply: BoardReply, } | { "kind": "ok" } | { "kind": "error", code: string, message: string, };

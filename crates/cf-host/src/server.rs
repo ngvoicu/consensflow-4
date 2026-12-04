@@ -6,7 +6,10 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
-use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
+use cf_proto::{
+    negotiate_protocol, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -60,6 +63,94 @@ pub enum WireFrame {
         #[serde(flatten)]
         ev: HostEvent,
     },
+}
+
+/// Stable per-home host identity + ephemeral per-boot metadata exchanged in `Hello` (`RM-01`).
+#[derive(Debug, Clone)]
+pub(crate) struct HostIdentity {
+    pub host_id: String,
+    pub boot_id: String,
+    pub os: String,
+    pub arch: String,
+    pub hostname: String,
+    pub home_dir: String,
+    pub path_sep: String,
+    pub capabilities: Vec<String>,
+    pub max_frame_bytes: u64,
+}
+
+impl HostIdentity {
+    fn load(identity_dir: Option<&Path>, env: &cf_base::env::Env) -> Self {
+        let host_id = identity_dir.and_then(load_or_create_host_id).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let boot_id = uuid::Uuid::new_v4().to_string();
+        let hostname = detect_hostname(env);
+        let home_dir = env.user_home().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let path_sep = if cfg!(windows) { "\\" } else { "/" }.to_owned();
+        Self {
+            host_id,
+            boot_id,
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            hostname,
+            home_dir,
+            path_sep,
+            capabilities: vec![
+                "range-negotiation".to_owned(),
+                "chunked-replay".to_owned(),
+                "control-priority".to_owned(),
+                "op-id".to_owned(),
+            ],
+            max_frame_bytes: MAX_FRAME_BYTES as u64,
+        }
+    }
+}
+
+fn load_or_create_host_id(dir: &Path) -> Option<String> {
+    let path = dir.join("host-id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 64 {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join(format!("host-id.{}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&tmp) {
+        use std::io::Write as _;
+        if file.write_all(format!("{id}\n").as_bytes()).is_ok()
+            && file.sync_all().is_ok()
+            && std::fs::rename(&tmp, &path).is_ok()
+        {
+            return Some(id);
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Some(id)
+}
+
+fn detect_hostname(env: &cf_base::env::Env) -> String {
+    #[cfg(unix)]
+    {
+        let uname = rustix::system::uname();
+        let name = uname.nodename().to_string_lossy().trim().to_owned();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    env.text("HOSTNAME")
+        .or_else(|| env.text("COMPUTERNAME"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_owned()
 }
 
 pub struct HostServer {
@@ -196,6 +287,20 @@ impl HostServer {
         let mut listener = Listener::bind(&self.socket_path)
             .map_err(|source| ServerError::Bind { path: self.socket_path.clone(), source })?;
 
+        let identity_dir = self
+            .board
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(|cfg| cfg.ledger_path.parent().map(Path::to_path_buf)))
+            .or_else(|| self.socket_path.parent().map(Path::to_path_buf));
+        let host_env = self
+            .board
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|cfg| cfg.env.clone()))
+            .unwrap_or_else(cf_base::env::Env::from_process);
+        let identity = Arc::new(HostIdentity::load(identity_dir.as_deref(), &host_env));
+
         let board = match self.board.lock().ok().and_then(|mut slot| slot.take()) {
             Some(config) => {
                 let runtime = BoardRuntime::open(
@@ -238,10 +343,12 @@ impl HostServer {
                             let leases = Arc::clone(&self.leases);
                             let shutdown = self.shutdown_tx.clone();
                             let board = board.clone();
+                            let identity = Arc::clone(&identity);
                             tokio::spawn(async move {
                                 handle_client(
                                     stream,
                                     CallerPrincipal::LocalPeer { pid: peer },
+                                    identity,
                                     panes,
                                     leases,
                                     board,
@@ -297,7 +404,7 @@ const LOCK_PATIENCE: Duration = Duration::from_millis(400);
 
 /// Whether a request is the person's alone: a board call that shows no member's pass, anything
 /// done to a terminal, and stopping the host or another's use of the desktop.
-fn persons_alone(req: &HostRequest) -> bool {
+pub(crate) fn persons_alone(req: &HostRequest) -> bool {
     match req {
         HostRequest::Board { member, .. } => member.is_none(),
         HostRequest::Hello { .. }
@@ -323,34 +430,89 @@ fn persons_alone(req: &HostRequest) -> bool {
 /// and no showing on the new one may have that number.
 static SHOWINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Sends one attached client a pane's live events. The pane never waits for a client: one that
-/// falls behind the live channel is brought up to date from the pane's scrollback and its
-/// status as it stands, and then follows the live events again.
+/// Slices a replay byte buffer into `<= REPLAY_CHUNK_BYTES` [`HostEvent::PaneReplayChunk`]
+/// frames carrying exact byte offsets (`start_seq..end_seq`) (`RM-02`).
+fn chunk_replay_events(pane_id: &str, attach: u64, bytes: &[u8], end_seq: u64, truncated: bool) -> Vec<HostEvent> {
+    let base_seq = end_seq.saturating_sub(bytes.len() as u64);
+    if bytes.is_empty() {
+        return vec![HostEvent::PaneReplayChunk {
+            pane_id: pane_id.to_owned(),
+            attach,
+            start_seq: end_seq,
+            end_seq,
+            data_base64: String::new(),
+            done: true,
+            truncated,
+        }];
+    }
+    let chunks: Vec<&[u8]> = bytes.chunks(REPLAY_CHUNK_BYTES).collect();
+    let total = chunks.len();
+    let mut out = Vec::with_capacity(total);
+    let mut offset = 0usize;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let start = base_seq.saturating_add(offset as u64);
+        offset += chunk.len();
+        let end = base_seq.saturating_add(offset as u64);
+        let done = idx + 1 == total;
+        out.push(HostEvent::PaneReplayChunk {
+            pane_id: pane_id.to_owned(),
+            attach,
+            start_seq: start,
+            end_seq: end,
+            data_base64: STANDARD.encode(chunk),
+            done,
+            truncated: done && truncated,
+        });
+    }
+    out
+}
+
+/// Sends one attached client a pane's live events across the split control (`PaneStatus`) and
+/// display (`PaneOutput`, `PaneReplayChunk`, `PaneResync`, `PaneExited`) lanes (`RM-02`).
 async fn forward_pane(
     mut rx: broadcast::Receiver<PaneEvent>,
     pane: Option<Arc<PaneHandle>>,
-    out: mpsc::Sender<WireFrame>,
+    showing: u64,
+    ctrl_tx: mpsc::Sender<WireFrame>,
+    disp_tx: mpsc::Sender<WireFrame>,
+    initial_chunks: Vec<HostEvent>,
     mut sent_seq: u64,
 ) {
+    for ev in initial_chunks {
+        if disp_tx.send(WireFrame::Event { ev }).await.is_err() {
+            return;
+        }
+    }
     let mut exit_sent = false;
     loop {
-        let events = match rx.recv().await {
+        match rx.recv().await {
             Ok(PaneEvent::Output { pane_id, seq, bytes }) => {
                 if seq <= sent_seq {
                     continue;
                 }
+                let start_seq = seq.saturating_sub(bytes.len() as u64);
                 sent_seq = seq;
-                vec![HostEvent::PaneOutput { pane_id, seq, data_base64: STANDARD.encode(bytes) }]
+                let ev = HostEvent::PaneOutput { pane_id, start_seq, seq, data_base64: STANDARD.encode(bytes) };
+                if disp_tx.send(WireFrame::Event { ev }).await.is_err() {
+                    return;
+                }
             }
             Ok(PaneEvent::StatusChanged { pane_id, root, subs }) => {
-                vec![HostEvent::PaneStatus { pane_id, root_status: root, sub_statuses: subs }]
+                let ev = HostEvent::PaneStatus { pane_id, root_status: root, sub_statuses: subs };
+                if ctrl_tx.send(WireFrame::Event { ev }).await.is_err() {
+                    return;
+                }
             }
             Ok(PaneEvent::Exited { pane_id, exit_code }) => {
                 if exit_sent {
                     continue;
                 }
                 exit_sent = true;
-                vec![HostEvent::PaneExited { pane_id, exit_code }]
+                // Ordered on the display lane behind any buffered stdout from the exiting pane.
+                let ev = HostEvent::PaneExited { pane_id, exit_code };
+                if disp_tx.send(WireFrame::Event { ev }).await.is_err() {
+                    return;
+                }
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 let Some(pane) = pane.as_ref() else {
@@ -367,38 +529,70 @@ async fn forward_pane(
                     "pane output receiver lagged; sending resync"
                 );
                 sent_seq = missed.seq;
-                let mut events = vec![
-                    HostEvent::PaneResync {
+                if missed.bytes.len() <= REPLAY_CHUNK_BYTES {
+                    let ev = HostEvent::PaneResync {
                         pane_id: now.pane_id.clone(),
                         seq: missed.seq,
                         data_base64: STANDARD.encode(&missed.bytes),
                         truncated: missed.truncated,
-                    },
-                    HostEvent::PaneStatus {
-                        pane_id: now.pane_id.clone(),
-                        root_status: now.root_status,
-                        sub_statuses: now.sub_statuses,
-                    },
-                ];
+                    };
+                    if disp_tx.send(WireFrame::Event { ev }).await.is_err() {
+                        return;
+                    }
+                } else {
+                    for ev in chunk_replay_events(&now.pane_id, showing, &missed.bytes, missed.seq, missed.truncated) {
+                        if disp_tx.send(WireFrame::Event { ev }).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let status = HostEvent::PaneStatus {
+                    pane_id: now.pane_id.clone(),
+                    root_status: now.root_status,
+                    sub_statuses: now.sub_statuses,
+                };
+                if ctrl_tx.send(WireFrame::Event { ev: status }).await.is_err() {
+                    return;
+                }
                 if !now.alive && !exit_sent {
                     exit_sent = true;
-                    events.push(HostEvent::PaneExited { pane_id: now.pane_id, exit_code: now.exit_code });
+                    let ev = HostEvent::PaneExited { pane_id: now.pane_id, exit_code: now.exit_code };
+                    if disp_tx.send(WireFrame::Event { ev }).await.is_err() {
+                        return;
+                    }
                 }
-                events
             }
             Err(broadcast::error::RecvError::Closed) => break,
-        };
-        for ev in events {
-            if out.send(WireFrame::Event { ev }).await.is_err() {
-                return;
+        }
+    }
+}
+
+/// Checks whether a local connecting PID is descended from any running team member terminal.
+async fn check_peer_inside_pane(
+    cached: Option<bool>,
+    peer: Option<u32>,
+    board: Option<&Arc<BoardRuntime>>,
+) -> Option<bool> {
+    let (members, a_member_unknown) = board.map(|b| b.member_programs()).unwrap_or_default();
+    match (cached, peer) {
+        (Some(known), _) => Some(known),
+        _ if members.is_empty() && !a_member_unknown => Some(false),
+        (None, Some(pid)) => {
+            let found =
+                tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &members)).await.unwrap_or(None);
+            match found {
+                Some(false) if a_member_unknown => None,
+                told => told,
             }
         }
+        (None, None) => None,
     }
 }
 
 async fn handle_client(
     stream: Accepted,
-    principal: CallerPrincipal,
+    mut principal: CallerPrincipal,
+    identity: Arc<HostIdentity>,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     board: Option<Arc<BoardRuntime>>,
@@ -408,15 +602,42 @@ async fn handle_client(
         CallerPrincipal::RemoteDesktop { .. } => Some(false),
         CallerPrincipal::LocalPeer { .. } => None,
     };
-    let peer = match principal {
-        CallerPrincipal::LocalPeer { pid } => pid,
+    let peer = match &principal {
+        CallerPrincipal::LocalPeer { pid } => *pid,
         CallerPrincipal::RemoteDesktop { .. } => None,
     };
     let (read_half, mut write_half) = tokio::io::split(stream);
-    let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(256);
+    // Split high-priority control lane from bounded display lane (`RM-02`).
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<WireFrame>(256);
+    let (disp_tx, mut disp_rx) = mpsc::channel::<WireFrame>(128);
 
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = out_rx.recv().await {
+        let mut ctrl_open = true;
+        let mut disp_open = true;
+        loop {
+            let frame = tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv(), if ctrl_open => match ctrl {
+                    Some(frame) => frame,
+                    None => {
+                        ctrl_open = false;
+                        if !disp_open {
+                            break;
+                        }
+                        continue;
+                    }
+                },
+                disp = disp_rx.recv(), if disp_open => match disp {
+                    Some(frame) => frame,
+                    None => {
+                        disp_open = false;
+                        if !ctrl_open {
+                            break;
+                        }
+                        continue;
+                    }
+                },
+            };
             let Ok(mut line) = serde_json::to_string(&frame) else {
                 continue;
             };
@@ -428,7 +649,7 @@ async fn handle_client(
     });
 
     let mut lease_rx = leases.subscribe();
-    let lease_out = out_tx.clone();
+    let lease_out = ctrl_tx.clone();
     let lease_now = Arc::clone(&leases);
     let lease_task = tokio::spawn(async move {
         loop {
@@ -448,7 +669,7 @@ async fn handle_client(
     let board_task = board.as_ref().map(|board| {
         let mut changes = board.subscribe();
         let board = Arc::clone(board);
-        let out = out_tx.clone();
+        let out = ctrl_tx.clone();
         tokio::spawn(async move {
             loop {
                 let changed = match changes.recv().await {
@@ -468,18 +689,13 @@ async fn handle_client(
         })
     });
 
-    // The panes this client is shown, each with the one task that sends it that pane's
-    // output. Shown a second time, a pane is sent from its history on by a new task and the
-    // old one is ended; no longer shown, it is sent no more.
-    // Each showing is given a number, and is ended by it: an ending that arrives after the
-    // pane was shown afresh names the showing that is already gone, and ends nothing.
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
     let mut lease_waiters: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
-    // A host that is stopping lets go of its clients: each is sent what is already on its
-    // way and then finds the connection closed, which is how it learns the host is gone.
     let mut stopping = shutdown_tx.subscribe();
+    let mut hello_ok = false;
+    let mut hello_seen = false;
 
     loop {
         let read = tokio::select! {
@@ -494,10 +710,10 @@ async fn handle_client(
             LineRead::TooLong => {
                 tracing::warn!(max_bytes = wire::MAX_REQUEST_LINE_BYTES, "IPC request exceeded max frame size");
                 let res = HostResponse::Error {
-                    code: "frame-too-large".to_owned(),
+                    code: HostErrorCode::FrameTooLarge.as_str().to_owned(),
                     message: format!("IPC frame exceeded {} bytes", wire::MAX_REQUEST_LINE_BYTES),
                 };
-                let _ = out_tx.send(WireFrame::Response { id: 0, res }).await;
+                let _ = ctrl_tx.send(WireFrame::Response { id: 0, res }).await;
                 break;
             }
             LineRead::Eof => break,
@@ -516,10 +732,10 @@ async fn handle_client(
                     serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id")?.as_u64())
                 {
                     let res = HostResponse::Error {
-                        code: "invalid-frame".to_owned(),
+                        code: HostErrorCode::InvalidFrame.as_str().to_owned(),
                         message: format!("malformed request frame: {err}"),
                     };
-                    if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
                         break;
                     }
                     continue;
@@ -530,33 +746,27 @@ async fn handle_client(
             continue;
         };
 
+        // Enforce mandatory `Hello` as the first frame (`RM-01`). `Shutdown` is also permitted
+        // after a mismatched `Hello` so `cf4 host stop` can stop an incompatible host cleanly.
+        if !hello_ok
+            && !matches!(req, HostRequest::Hello { .. })
+            && !(hello_seen && matches!(req, HostRequest::Shutdown))
+        {
+            let res = HostResponse::Error {
+                code: HostErrorCode::HandshakeRequired.as_str().to_owned(),
+                message: "hello handshake is required as the first request".to_owned(),
+            };
+            if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                break;
+            }
+            continue;
+        }
+
         // What only the person may ask is refused when it comes from inside a member's
         // terminal: there, no pass means the agent lost its pass, not that it is the person.
         // It is refused too when the board cannot tell where it comes from.
         if persons_alone(&req) && from_a_pane != Some(false) {
-            // Every member's terminal that may have something running under it, from the
-            // moment its program was started until all of that is seen to be gone.
-            let (members, a_member_unknown) = board.as_ref().map(|board| board.member_programs()).unwrap_or_default();
-            let inside = match (from_a_pane, peer) {
-                (Some(known), _) => Some(known),
-                // No member has a terminal: nothing can be inside one.
-                _ if members.is_empty() && !a_member_unknown => Some(false),
-                (None, Some(pid)) => {
-                    let found = tokio::task::spawn_blocking(move || cf_process::tree::is_under(pid, &members))
-                        .await
-                        .unwrap_or(None);
-                    match found {
-                        // Under none of the programs the board knows, with a member's terminal
-                        // running whose program it does not know: that cannot be told.
-                        Some(false) if a_member_unknown => None,
-                        told => told,
-                    }
-                }
-                (None, None) => None,
-            };
-            // Process ancestry is immutable after fork(): once verified inside OR outside member
-            // terminals, cache the decision for the lifetime of this IPC connection so typing
-            // does not re-fork `/bin/ps` on every keystroke.
+            let inside = check_peer_inside_pane(from_a_pane, peer, board.as_ref()).await;
             if let Some(known) = inside {
                 from_a_pane = Some(known);
             }
@@ -572,8 +782,11 @@ async fn handle_client(
                 ),
             };
             if let Some(message) = refusal {
-                let res = HostResponse::Error { code: "not-allowed".to_owned(), message: message.to_owned() };
-                if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                let res = HostResponse::Error {
+                    code: HostErrorCode::NotAllowed.as_str().to_owned(),
+                    message: message.to_owned(),
+                };
+                if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
                     break;
                 }
                 continue;
@@ -581,17 +794,54 @@ async fn handle_client(
         }
 
         let response = match req {
-            HostRequest::Hello { protocol_version, .. } => {
-                if protocol_version != PROTOCOL_VERSION {
-                    HostResponse::Error {
-                        code: "protocol-mismatch".to_owned(),
-                        message: format!("expected protocol {PROTOCOL_VERSION}, got {protocol_version}"),
+            HostRequest::Hello { protocol_version, min_protocol, max_protocol, session_mode, client_name, .. } => {
+                hello_seen = true;
+                let c_min = min_protocol.unwrap_or(protocol_version);
+                let c_max = max_protocol.unwrap_or(protocol_version);
+                if let Some(negotiated) = negotiate_protocol(c_min, c_max, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION) {
+                    let mut mode_denied: Option<String> = None;
+                    if matches!(session_mode, Some(SessionMode::RemoteDesktop)) {
+                        let inside = check_peer_inside_pane(from_a_pane, peer, board.as_ref()).await;
+                        if let Some(known) = inside {
+                            from_a_pane = Some(known);
+                        }
+                        if inside != Some(false) {
+                            mode_denied = Some(
+                                "remote desktop session mode is refused from inside a team member's terminal \
+                                 or an indeterminate peer"
+                                    .to_owned(),
+                            );
+                        } else {
+                            let session_id = uuid::Uuid::new_v4().to_string();
+                            tracing::info!(%session_id, %client_name, "authenticated RemoteDesktop session");
+                            principal = CallerPrincipal::RemoteDesktop { session_id };
+                        }
+                    }
+                    if let Some(message) = mode_denied {
+                        HostResponse::Error { code: HostErrorCode::NotAllowed.as_str().to_owned(), message }
+                    } else {
+                        hello_ok = true;
+                        HostResponse::Hello {
+                            protocol_version: negotiated,
+                            min_protocol: MIN_PROTOCOL_VERSION,
+                            max_protocol: PROTOCOL_VERSION,
+                            host_id: identity.host_id.clone(),
+                            boot_id: identity.boot_id.clone(),
+                            host_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            host_pid: std::process::id(),
+                            os: identity.os.clone(),
+                            arch: identity.arch.clone(),
+                            hostname: identity.hostname.clone(),
+                            home_dir: identity.home_dir.clone(),
+                            path_sep: identity.path_sep.clone(),
+                            capabilities: identity.capabilities.clone(),
+                            max_frame_bytes: identity.max_frame_bytes,
+                        }
                     }
                 } else {
-                    HostResponse::Hello {
-                        protocol_version: PROTOCOL_VERSION,
-                        host_version: env!("CARGO_PKG_VERSION").to_owned(),
-                        host_pid: std::process::id(),
+                    HostResponse::Error {
+                        code: HostErrorCode::ProtocolMismatch.as_str().to_owned(),
+                        message: format!("expected protocol {PROTOCOL_VERSION}, got {protocol_version}"),
                     }
                 }
             }
@@ -616,43 +866,59 @@ async fn handle_client(
                 cfg.rows = rows;
                 match panes.spawn(cfg) {
                     Ok(pane_id) => HostResponse::PaneSpawned { pane_id },
-                    Err(e) => HostResponse::Error { code: "spawn-failed".to_owned(), message: e.to_string() },
-                }
-            }
-            HostRequest::PaneList => HostResponse::PaneList { panes: panes.list() },
-            HostRequest::PaneAttach { pane_id, since_seq } => {
-                match panes.attach(&pane_id, since_seq) {
-                    Some((pane, replay, rx)) => {
-                        let showing = SHOWINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        let replay_end_seq = replay.seq;
-                        let res = HostResponse::PaneAttached {
-                            pane,
-                            replay_base64: STANDARD.encode(replay.bytes),
-                            replay_end_seq,
-                            truncated: replay.truncated,
-                            attach: showing,
-                        };
-                        // Enqueue PaneAttached BEFORE spawning forward_pane so live output chunks
-                        // never overtake the attach reply on the wire.
-                        if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
-                            panes.detach(&pane_id);
-                            break;
-                        }
-                        let forwarder =
-                            tokio::spawn(forward_pane(rx, panes.get(&pane_id), out_tx.clone(), replay_end_seq));
-                        if let Some((_, before)) = attached.insert(pane_id.clone(), (showing, forwarder)) {
-                            // Counted once as a client of the pane, however often it asks.
-                            before.abort();
-                            panes.detach(&pane_id);
-                        }
-                        continue;
-                    }
-                    None => HostResponse::Error {
-                        code: "pane-not-found".to_owned(),
-                        message: format!("unknown pane {pane_id}"),
+                    Err(e) => HostResponse::Error {
+                        code: HostErrorCode::SpawnFailed.as_str().to_owned(),
+                        message: e.to_string(),
                     },
                 }
             }
+            HostRequest::PaneList => HostResponse::PaneList { panes: panes.list() },
+            HostRequest::PaneAttach { pane_id, since_seq } => match panes.attach(&pane_id, since_seq) {
+                Some((pane, replay, rx)) => {
+                    let showing = SHOWINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let replay_end_seq = replay.seq;
+                    let (replay_base64, replay_chunked, initial_chunks) = if replay.bytes.len() <= REPLAY_CHUNK_BYTES {
+                        (STANDARD.encode(replay.bytes), false, Vec::new())
+                    } else {
+                        let chunks =
+                            chunk_replay_events(&pane_id, showing, &replay.bytes, replay_end_seq, replay.truncated);
+                        (String::new(), true, chunks)
+                    };
+                    let res = HostResponse::PaneAttached {
+                        pane,
+                        replay_base64,
+                        replay_end_seq,
+                        truncated: replay.truncated,
+                        attach: showing,
+                        replay_chunked,
+                    };
+                    // Enqueue PaneAttached on the high-priority control lane BEFORE spawning
+                    // forward_pane so replay chunks and live output never overtake it on the wire.
+                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        panes.detach(&pane_id);
+                        break;
+                    }
+                    let forwarder = tokio::spawn(forward_pane(
+                        rx,
+                        panes.get(&pane_id),
+                        showing,
+                        ctrl_tx.clone(),
+                        disp_tx.clone(),
+                        initial_chunks,
+                        replay_end_seq,
+                    ));
+                    if let Some((_, before)) = attached.insert(pane_id.clone(), (showing, forwarder)) {
+                        // Counted once as a client of the pane, however often it asks.
+                        before.abort();
+                        panes.detach(&pane_id);
+                    }
+                    continue;
+                }
+                None => HostResponse::Error {
+                    code: HostErrorCode::PaneNotFound.as_str().to_owned(),
+                    message: format!("unknown pane {pane_id}"),
+                },
+            },
             HostRequest::PaneDetach { pane_id, attach } => {
                 // Only the showing that is named, when one is: a newer one stays.
                 let named =
@@ -678,18 +944,21 @@ async fn handle_client(
                         match panes.get(&pane_id) {
                             Some(pane) => match pane.write_input(&bytes) {
                                 Ok(()) => HostResponse::Ok,
-                                Err(e) => {
-                                    HostResponse::Error { code: "write-failed".to_owned(), message: e.to_string() }
-                                }
+                                Err(e) => HostResponse::Error {
+                                    code: HostErrorCode::WriteFailed.as_str().to_owned(),
+                                    message: e.to_string(),
+                                },
                             },
                             None => HostResponse::Error {
-                                code: "pane-not-found".to_owned(),
+                                code: HostErrorCode::PaneNotFound.as_str().to_owned(),
                                 message: format!("unknown pane {pane_id}"),
                             },
                         }
                     }
                 }
-                Err(e) => HostResponse::Error { code: "bad-base64".to_owned(), message: e.to_string() },
+                Err(e) => {
+                    HostResponse::Error { code: HostErrorCode::BadBase64.as_str().to_owned(), message: e.to_string() }
+                }
             },
             HostRequest::PaneResize { pane_id, cols, rows } => {
                 if let Some(board) = &board {
@@ -701,23 +970,24 @@ async fn handle_client(
                     match panes.get(&pane_id) {
                         Some(pane) => match pane.resize(cols, rows) {
                             Ok(()) => HostResponse::Ok,
-                            Err(e) => HostResponse::Error { code: "resize-failed".to_owned(), message: e.to_string() },
+                            Err(e) => HostResponse::Error {
+                                code: HostErrorCode::ResizeFailed.as_str().to_owned(),
+                                message: e.to_string(),
+                            },
                         },
                         None => HostResponse::Error {
-                            code: "pane-not-found".to_owned(),
+                            code: HostErrorCode::PaneNotFound.as_str().to_owned(),
                             message: format!("unknown pane {pane_id}"),
                         },
                     }
                 }
             }
             HostRequest::PaneKill { pane_id } => {
-                // A client that is shown the pane is still told of its end: the task that
-                // sends it the pane's output is left to say so.
                 if panes.kill(&pane_id) {
                     HostResponse::Ok
                 } else {
                     HostResponse::Error {
-                        code: "pane-not-found".to_owned(),
+                        code: HostErrorCode::PaneNotFound.as_str().to_owned(),
                         message: format!("unknown pane {pane_id}"),
                     }
                 }
@@ -725,11 +995,14 @@ async fn handle_client(
             HostRequest::DesktopLeaseAcquire { task_id, participant, ttl_ms } => {
                 lease_waiters.retain(|h| !h.is_finished());
                 let leases_clone = Arc::clone(&leases);
-                let tx_clone = out_tx.clone();
+                let tx_clone = ctrl_tx.clone();
                 let waiter = tokio::spawn(async move {
                     let res = match leases_clone.acquire(task_id, participant, ttl_ms).await {
                         Ok((lease_id, snapshot)) => HostResponse::DesktopLeaseGranted { lease_id, snapshot },
-                        Err(e) => HostResponse::Error { code: "lease-failed".to_owned(), message: e.to_string() },
+                        Err(e) => HostResponse::Error {
+                            code: HostErrorCode::LeaseFailed.as_str().to_owned(),
+                            message: e.to_string(),
+                        },
                     };
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
@@ -738,27 +1011,33 @@ async fn handle_client(
             }
             HostRequest::DesktopLeaseRenew { lease_id, ttl_ms } => match leases.renew(&lease_id, ttl_ms) {
                 Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                Err(e) => HostResponse::Error { code: "lease-renew-failed".to_owned(), message: e.to_string() },
+                Err(e) => HostResponse::Error {
+                    code: HostErrorCode::LeaseRenewFailed.as_str().to_owned(),
+                    message: e.to_string(),
+                },
             },
             HostRequest::DesktopLeaseRelease { lease_id } => match leases.release(&lease_id) {
                 Ok(snapshot) => HostResponse::DesktopLeaseStatus { snapshot },
-                Err(e) => HostResponse::Error { code: "lease-release-failed".to_owned(), message: e.to_string() },
+                Err(e) => HostResponse::Error {
+                    code: HostErrorCode::LeaseReleaseFailed.as_str().to_owned(),
+                    message: e.to_string(),
+                },
             },
             HostRequest::DesktopLeaseForceStop => HostResponse::DesktopLeaseStatus { snapshot: leases.force_stop() },
             HostRequest::DesktopLeaseStatus => HostResponse::DesktopLeaseStatus { snapshot: leases.snapshot() },
             HostRequest::Board { member, project, call, session, op_id } => {
                 let Some(board) = board.clone() else {
                     let res = HostResponse::Error {
-                        code: "no-board".to_owned(),
+                        code: HostErrorCode::NoBoard.as_str().to_owned(),
                         message: "this host runs no board".to_owned(),
                     };
-                    if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
                         break;
                     }
                     continue;
                 };
                 // The store and the system are slow next to a keystroke: off the client's own loop.
-                let tx_clone = out_tx.clone();
+                let tx_clone = ctrl_tx.clone();
                 tokio::spawn(async move {
                     let done = tokio::task::spawn_blocking(move || {
                         board.handle(member.as_deref(), project.as_deref(), session.as_deref(), op_id.as_deref(), call)
@@ -767,7 +1046,10 @@ async fn handle_client(
                     let res = match done {
                         Ok(Ok(reply)) => HostResponse::Board { reply: Box::new(reply) },
                         Ok(Err(e)) => HostResponse::Error { code: e.code().to_owned(), message: e.to_string() },
-                        Err(e) => HostResponse::Error { code: "board-failed".to_owned(), message: e.to_string() },
+                        Err(e) => HostResponse::Error {
+                            code: HostErrorCode::BoardFailed.as_str().to_owned(),
+                            message: e.to_string(),
+                        },
                     };
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
@@ -775,16 +1057,17 @@ async fn handle_client(
             }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);
-                let _ = out_tx.send(WireFrame::Response { id, res: HostResponse::Ok }).await;
+                let _ = ctrl_tx.send(WireFrame::Response { id, res: HostResponse::Ok }).await;
                 break;
             }
         };
 
-        if out_tx.send(WireFrame::Response { id, res: response }).await.is_err() {
+        if ctrl_tx.send(WireFrame::Response { id, res: response }).await.is_err() {
             break;
         }
     }
 
+    let _ = &principal;
     for waiter in lease_waiters {
         waiter.abort();
     }
@@ -796,6 +1079,7 @@ async fn handle_client(
     if let Some(task) = board_task {
         task.abort();
     }
-    drop(out_tx);
+    drop(ctrl_tx);
+    drop(disp_tx);
     let _ = writer_task.await;
 }

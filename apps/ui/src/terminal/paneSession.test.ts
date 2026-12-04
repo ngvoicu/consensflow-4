@@ -75,6 +75,7 @@ const attachedWith = (history: string, seq: number, attach = 1, replayEndSeq = s
   replay_end_seq: replayEndSeq,
   truncated: false,
   attach,
+  replay_chunked: false,
 });
 
 /**
@@ -96,7 +97,7 @@ class HostOfOneWindow implements Bridge {
     if (request.op === "paneAttach") {
       this.showings += 1;
       this.sendings.set(request.pane_id, this.showings);
-      return { kind: "paneAttached", pane: { ...pane(this.seq), paneId: request.pane_id }, replay_base64: b64("history "), replay_end_seq: this.seq, truncated: false, attach: this.showings };
+      return { kind: "paneAttached", pane: { ...pane(this.seq), paneId: request.pane_id }, replay_base64: b64("history "), replay_end_seq: this.seq, truncated: false, attach: this.showings, replay_chunked: false };
     }
     if (request.op === "paneDetach") {
       const there = this.sendings.get(request.pane_id);
@@ -123,6 +124,7 @@ class HostOfOneWindow implements Bridge {
 const output = (seq: number, data: string, pane_id = "p1"): HostEvent => ({
   event: "paneOutput",
   pane_id,
+  start_seq: Math.max(0, seq - data.length),
   seq,
   data_base64: b64(data),
 });
@@ -259,6 +261,7 @@ describe("a pane shown afresh", () => {
         replay_end_seq: 50,
         truncated: true,
         attach: 3,
+        replay_chunked: false,
       },
       "paneAttach",
     );
@@ -396,7 +399,7 @@ describe("what the person types", () => {
     expect(host.inputs()).toEqual(["a", "d"]);
   });
 
-  it("is given up when the host cannot be reached", async () => {
+  it("reports input delivery unknown when the host drops mid-flight without auto-retyping", async () => {
     const { host, session, notSent } = await attached();
     session.typed(text("a"));
     session.typed(text("b"));
@@ -404,7 +407,38 @@ describe("what the person types", () => {
     host.failOldest("no host");
     await session.sent();
     expect(host.inputs()).toEqual(["a"]);
-    expect(notSent).toEqual(["the terminal did not take what was typed: no host"]);
+    expect(notSent).toEqual(["Input delivery unknown (connection dropped): no host"]);
+  });
+
+  it("reassembles chunked paneReplayChunk frames in order and notifies on truncation", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    let truncatedCount = 0;
+    const session = new PaneSession({
+      bridge: host,
+      paneId: "p1",
+      screen,
+      onTruncated: () => {
+        truncatedCount += 1;
+      },
+    });
+    const attaching = session.attach();
+    host.answer({
+      kind: "paneAttached",
+      pane: pane(12),
+      replay_base64: "",
+      replay_end_seq: 12,
+      truncated: true,
+      attach: 9,
+      replay_chunked: true,
+    });
+    await attaching;
+    // Live output arriving before final chunk is buffered until chunk replay completes.
+    host.say(output(15, "END"));
+    host.say({ event: "paneReplayChunk", pane_id: "p1", attach: 9, start_seq: 0, end_seq: 6, data_base64: b64("part1-"), done: false, truncated: false });
+    host.say({ event: "paneReplayChunk", pane_id: "p1", attach: 9, start_seq: 6, end_seq: 12, data_base64: b64("part2-"), done: true, truncated: true });
+    expect(screen.log.join("")).toBe("part1-part2-END");
+    expect(truncatedCount).toBeGreaterThanOrEqual(1);
   });
 
   it("is not sent before the pane is shown, or after the showing has ended", async () => {

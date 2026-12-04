@@ -14,8 +14,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 /// exhaust host/client memory.
 pub(crate) const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Maximum size of an inbound client request line (2 MiB, covering 1 MiB raw base64 pastes).
-pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum size of an inbound client request line (1 MiB, `RM-01`/`RM-02`).
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = cf_proto::MAX_FRAME_BYTES;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LineRead {

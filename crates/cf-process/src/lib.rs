@@ -128,6 +128,29 @@ impl Program {
         while_starting(|| command.spawn())
     }
 
+    /// Starts the program with stdin, stdout, and stderr all piped to the caller (and no console
+    /// window on Windows), serialized under [`while_starting`]. Used by persistent SSH transports.
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
+    pub fn spawn_piped_all(&self) -> std::io::Result<std::process::Child> {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for name in &self.without {
+            command.env_remove(name);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        while_starting(|| command.spawn())
+    }
+
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
     /// one still running then is ended, and `None` is returned. What it wrote is not kept.
     #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]

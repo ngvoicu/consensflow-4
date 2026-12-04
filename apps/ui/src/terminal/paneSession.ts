@@ -35,6 +35,8 @@ export interface PaneSessionOptions {
   onExited?: (exitCode: number | null) => void;
   /** Input that did not go into the pane, and why. */
   onNotSent?: (why: string) => void;
+  /** Called when a truncated replay/resync reset the terminal ("Partial scrollback restored", `RM-06`). */
+  onTruncated?: () => void;
 }
 
 type PaneEvent = Extract<HostEvent, { pane_id: string }>;
@@ -62,6 +64,9 @@ export class PaneSession {
   private writes: Promise<void> = Promise.resolve();
   /** Counts up when a write fails: what was typed behind it is not sent. */
   private failures = 0;
+  /** Buffered chunks while a `paneReplayChunk` stream is being reassembled (`RM-02`/`RM-06`). */
+  private replayChunks: Uint8Array[] = [];
+  private waitingReplayChunks = false;
   readOnly: boolean;
 
   constructor(options: PaneSessionOptions) {
@@ -134,19 +139,38 @@ export class PaneSession {
     this.attached = true;
     this.showing = reply.attach;
     this.taking = true;
-    if (incremental && reply.truncated) {
-      this.screen.reset();
+    this.replayChunks = [];
+    this.waitingReplayChunks = reply.replay_chunked;
+    if (reply.truncated) {
+      if (incremental) {
+        this.screen.reset();
+      }
+      this.options.onTruncated?.();
     }
-    const bytes = fromBase64(reply.replay_base64);
-    if (bytes.length > 0) {
-      this.screen.write(bytes);
-    }
-    this.shownUpTo = reply.replay_end_seq;
-    this.options.onStatus?.(reply.pane.rootStatus, reply.pane.subStatuses);
-    const early = this.early;
-    this.early = [];
-    for (const event of early) {
-      this.show(event);
+    if (!reply.replay_chunked) {
+      const bytes = fromBase64(reply.replay_base64);
+      if (bytes.length > 0) {
+        this.screen.write(bytes);
+      }
+      this.shownUpTo = reply.replay_end_seq;
+      this.options.onStatus?.(reply.pane.rootStatus, reply.pane.subStatuses);
+      const early = this.early;
+      this.early = [];
+      for (const event of early) {
+        this.show(event);
+      }
+    } else {
+      this.options.onStatus?.(reply.pane.rootStatus, reply.pane.subStatuses);
+      // Drain any replay chunks that already arrived while PaneAttached was in flight.
+      const early = this.early;
+      this.early = [];
+      for (const event of early) {
+        if (event.event === "paneReplayChunk") {
+          this.show(event);
+        } else {
+          this.early.push(event);
+        }
+      }
     }
     if (!reply.pane.alive) {
       this.options.onExited?.(reply.pane.exitCode);
@@ -156,6 +180,14 @@ export class PaneSession {
 
   private heard(event: HostEvent): void {
     if (!("pane_id" in event) || event.pane_id !== this.paneId) {
+      return;
+    }
+    if (this.waitingReplayChunks) {
+      if (event.event === "paneReplayChunk") {
+        this.show(event);
+      } else {
+        this.early.push(event);
+      }
       return;
     }
     if (this.shownUpTo === null) {
@@ -175,12 +207,47 @@ export class PaneSession {
         this.screen.write(fromBase64(event.data_base64));
         this.shownUpTo = event.seq;
         return;
+      case "paneReplayChunk": {
+        if (this.showing !== null && event.attach !== 0 && event.attach !== this.showing) {
+          return;
+        }
+        const chunk = fromBase64(event.data_base64);
+        if (chunk.length > 0) {
+          this.replayChunks.push(chunk);
+        }
+        if (!event.done) {
+          return;
+        }
+        const chunks = this.replayChunks;
+        this.replayChunks = [];
+        const wasInitial = this.waitingReplayChunks;
+        this.waitingReplayChunks = false;
+        if (event.truncated) {
+          if (!wasInitial) {
+            this.screen.reset();
+          }
+          this.options.onTruncated?.();
+        }
+        for (const piece of chunks) {
+          this.screen.write(piece);
+        }
+        this.shownUpTo = event.end_seq;
+        if (wasInitial && this.early.length > 0) {
+          const queued = this.early;
+          this.early = [];
+          for (const queuedEvent of queued) {
+            this.show(queuedEvent);
+          }
+        }
+        return;
+      }
       case "paneResync":
         // The host says this client fell behind. What it sends is everything since the
         // last piece it had sent; when some of that is gone for good, the screen starts
         // again from nothing, since what it shows no longer joins up.
         if (event.truncated) {
           this.screen.reset();
+          this.options.onTruncated?.();
         }
         this.screen.write(fromBase64(event.data_base64));
         this.shownUpTo = event.seq;
@@ -223,7 +290,10 @@ export class PaneSession {
           this.failed(reply.message);
         }
       } catch (error) {
-        this.failed(error instanceof Error ? error.message : String(error));
+        // Mid-flight transport drop: never auto-retype; honestly surface delivery uncertainty (`RM-04`).
+        const why = error instanceof Error ? error.message : String(error);
+        this.failures += 1;
+        this.options.onNotSent?.(`Input delivery unknown (connection dropped): ${why}`);
       }
     });
   }

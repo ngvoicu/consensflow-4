@@ -1,11 +1,28 @@
 import { describe, expect, it } from "vitest";
 import type { HostEvent } from "../bindings/HostEvent";
+import type { HostRequest } from "../bindings/HostRequest";
 import type { HostResponse } from "../bindings/HostResponse";
 import { ShellLink, type ShellCalls } from "./link";
 import { PROTOCOL_VERSION } from "./protocol";
 
 type Message = Parameters<Parameters<ShellCalls["connect"]>[0]>[0];
-const hello: HostResponse = { kind: "hello", protocol_version: PROTOCOL_VERSION, host_version: "4.0.0-alpha.1", host_pid: 7 };
+const hello: HostResponse = {
+  kind: "hello",
+  protocol_version: PROTOCOL_VERSION,
+  min_protocol: PROTOCOL_VERSION,
+  max_protocol: PROTOCOL_VERSION,
+  host_id: "",
+  boot_id: "",
+  host_version: "4.0.0-alpha.1",
+  host_pid: 7,
+  os: "",
+  arch: "",
+  hostname: "",
+  home_dir: "",
+  path_sep: "/",
+  capabilities: [],
+  max_frame_bytes: 1_048_576,
+};
 const settle = (ms = 0) => new Promise((done) => setTimeout(done, ms));
 
 function shell() {
@@ -159,5 +176,45 @@ describe("the window's connection to the host", () => {
     link.dispose();
     await settle(100);
     expect(fake.connects()).toBe(countBeforeDispose);
+  });
+
+  it("stops retrying immediately on terminal host-key/auth/protocol errors and injects op_id on durable mutations", async () => {
+    const fake = shell();
+    fake.refuseWith("SSH host key is unknown or changed: Host key verification failed");
+    const link = new ShellLink(fake.calls, 10);
+    await settle(5);
+    expect(link.state()).toEqual({
+      kind: "noHost",
+      why: "SSH host key is unknown or changed: Host key verification failed",
+      reason: "terminal",
+      terminalCode: "hostKeyUnknown",
+    });
+    const attempts = fake.connects();
+    await settle(50);
+    expect(fake.connects()).toBe(attempts);
+
+    const seen: HostRequest[] = [];
+    const trackingCalls: ShellCalls = {
+      async connect() {
+        return { ...hello, host_id: "h-1", boot_id: "b-1", os: "linux", arch: "x86_64" };
+      },
+      async request(req) {
+        seen.push(req);
+        return { kind: "ok" };
+      },
+    };
+    const link2 = new ShellLink(trackingCalls, 10);
+    await settle();
+    expect(link2.state()).toMatchObject({ kind: "connected", host: { hostId: "h-1", bootId: "b-1", os: "linux" } });
+    await link2.request({
+      op: "board",
+      member: null,
+      project: "demo",
+      session: null,
+      call: { call: "taskAccept", task_id: "T-1" },
+    });
+    expect(seen[0]?.op === "board" && typeof seen[0].op_id === "string" && seen[0].op_id.length > 0).toBe(true);
+    link.dispose();
+    link2.dispose();
   });
 });

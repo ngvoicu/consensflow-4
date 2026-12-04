@@ -1,19 +1,11 @@
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
+use cf_proto::{HostEvent, HostRequest, HostResponse};
 use thiserror::Error;
-use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::broadcast;
 
-use crate::server::WireFrame;
-use crate::wire::{self, LineRead};
-
-/// Timeout for the initial `Hello` handshake.
-const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
+use crate::session::{HelloOptions, HostHelloInfo, HostSession, SessionError};
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -31,19 +23,21 @@ pub enum ClientError {
     Protocol(String),
 }
 
-#[derive(Default)]
-struct PendingState {
-    closed: bool,
-    map: HashMap<u64, oneshot::Sender<HostResponse>>,
+impl From<SessionError> for ClientError {
+    fn from(err: SessionError) -> Self {
+        match err {
+            SessionError::Io(e) => Self::Io(e),
+            SessionError::Json(e) => Self::Json(e),
+            SessionError::Closed => Self::Closed,
+            SessionError::Timeout(d) => Self::Timeout(d),
+            SessionError::Protocol(s) => Self::Protocol(s),
+            SessionError::Ssh(e) => Self::Io(std::io::Error::other(e.to_string())),
+        }
+    }
 }
 
 pub struct HostClient {
-    next_id: AtomicU64,
-    out_tx: mpsc::Sender<WireFrame>,
-    pending: Arc<Mutex<PendingState>>,
-    events: broadcast::Sender<HostEvent>,
-    /// Set once the host's end of the connection is gone.
-    gone: tokio::sync::watch::Receiver<bool>,
+    session: HostSession,
 }
 
 impl HostClient {
@@ -53,17 +47,9 @@ impl HostClient {
         socket_path: impl AsRef<Path>,
         client_name: impl Into<String>,
     ) -> Result<(Self, HostResponse), ClientError> {
-        let (client, hello) = Self::connect_any(socket_path, client_name).await?;
-        match &hello {
-            HostResponse::Hello { protocol_version, .. } if *protocol_version == PROTOCOL_VERSION => {
-                Ok((client, hello))
-            }
-            HostResponse::Hello { protocol_version, .. } => Err(ClientError::Protocol(format!(
-                "it speaks protocol {protocol_version}, this one {PROTOCOL_VERSION}"
-            ))),
-            HostResponse::Error { message, .. } => Err(ClientError::Protocol(message.clone())),
-            other => Err(ClientError::Protocol(format!("it greeted with {other:?}"))),
-        }
+        let (session, info) = HostSession::connect_local(socket_path, HelloOptions::local(client_name)).await?;
+        let hello = info.to_response();
+        Ok((Self { session }, hello))
     }
 
     /// As [`HostClient::connect`], whatever the host's protocol: for asking a host of another
@@ -72,125 +58,52 @@ impl HostClient {
         socket_path: impl AsRef<Path>,
         client_name: impl Into<String>,
     ) -> Result<(Self, HostResponse), ClientError> {
-        let stream = crate::wire::connect(socket_path.as_ref()).await?;
-        let (read_half, mut write_half) = tokio::io::split(stream);
-        let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(128);
-        let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
-        let (events, _) = broadcast::channel(256);
-        let (gone_tx, gone) = tokio::sync::watch::channel(false);
+        let (session, hello) = HostSession::connect_local_any(socket_path, HelloOptions::local(client_name)).await?;
+        Ok((Self { session }, hello))
+    }
 
-        tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                let Ok(mut line) = serde_json::to_string(&frame) else {
-                    continue;
-                };
-                line.push('\n');
-                if write_half.write_all(line.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        });
+    /// Wraps an already-connected [`HostSession`] (local or SSH).
+    pub fn from_session(session: HostSession) -> Self {
+        Self { session }
+    }
 
-        let pending_reader = Arc::clone(&pending);
-        let events_reader = events.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(read_half);
-            let mut line_buf = Vec::new();
-            while let Ok(LineRead::Line(line)) =
-                wire::read_bounded_line(&mut reader, &mut line_buf, wire::MAX_IPC_LINE_BYTES).await
-            {
-                let Ok(frame) = serde_json::from_str::<WireFrame>(&line) else {
-                    continue;
-                };
-                match frame {
-                    WireFrame::Response { id, res } => {
-                        let tx = pending_reader.lock().ok().and_then(|mut state| state.map.remove(&id));
-                        if let Some(tx) = tx {
-                            let _ = tx.send(res);
-                        }
-                    }
-                    WireFrame::Event { ev } => {
-                        let _ = events_reader.send(ev);
-                    }
-                    WireFrame::Request { .. } => {}
-                }
-            }
-            // Mark closed under the same lock that guards `pending.map` so no concurrent
-            // `request()` can insert a waiter after `map.clear()`.
-            if let Ok(mut state) = pending_reader.lock() {
-                state.closed = true;
-                state.map.clear();
-            }
-            let _ = gone_tx.send(true);
-        });
-
-        let client = Self { next_id: AtomicU64::new(1), out_tx, pending, events, gone };
-        let hello = client
-            .request_timeout(
-                HostRequest::Hello { protocol_version: PROTOCOL_VERSION, client_name: client_name.into() },
-                HELLO_TIMEOUT,
-            )
-            .await?;
-        Ok((client, hello))
+    /// Host metadata exchanged during `Hello`, when available.
+    pub fn hello_info(&self) -> Option<&HostHelloInfo> {
+        self.session.hello_info()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<HostEvent> {
-        self.events.subscribe()
+        self.session.subscribe()
     }
 
     /// Comes back when the host is gone from the other end, and at once when it already is.
     pub async fn closed(&self) {
-        let mut gone = self.gone.clone();
-        // An error here means the reader itself is gone, which is the same answer.
-        let _ = gone.wait_for(|gone| *gone).await;
+        self.session.closed().await;
     }
 
     pub async fn request(&self, req: HostRequest) -> Result<HostResponse, ClientError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        {
-            let Ok(mut state) = self.pending.lock() else {
-                return Err(ClientError::Closed);
-            };
-            if state.closed {
-                return Err(ClientError::Closed);
-            }
-            state.map.insert(id, tx);
-        }
-        // Always remove `id` from `pending` if `out_tx.send` fails or the future is cancelled.
-        struct PendingGuard<'a> {
-            pending: &'a Mutex<PendingState>,
-            id: u64,
-        }
-        impl Drop for PendingGuard<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut state) = self.pending.lock() {
-                    state.map.remove(&self.id);
-                }
-            }
-        }
-        let _guard = PendingGuard { pending: &self.pending, id };
-        self.out_tx.send(WireFrame::Request { id, req }).await.map_err(|_| ClientError::Closed)?;
-        rx.await.map_err(|_| ClientError::Closed)
+        self.session.request(req).await.map_err(ClientError::from)
     }
 
     pub async fn request_timeout(&self, req: HostRequest, timeout: Duration) -> Result<HostResponse, ClientError> {
-        tokio::time::timeout(timeout, self.request(req)).await.map_err(|_| ClientError::Timeout(timeout))?
+        self.session.request_timeout(req, timeout).await.map_err(ClientError::from)
     }
 }
 
 // Unix sockets and `/bin/sh` throughout.
 #[cfg(all(test, unix))]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
-    use tokio::io::AsyncBufReadExt as _;
+    use cf_proto::PROTOCOL_VERSION;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::UnixStream;
 
     use super::*;
-    use crate::server::HostServer;
+    use crate::server::{HostServer, WireFrame};
 
     /// A host of another ConsensFlow 4: it answers a greeting of this protocol as one of the
     /// protocol before it does, and serves what is asked of it after that.
@@ -263,7 +176,14 @@ mod tests {
         // A client from before the answers changed says the older number, and is told so:
         // it would wait for ever for an answer it cannot read.
         let older = client_a
-            .request(HostRequest::Hello { protocol_version: 1, client_name: "a window from before".into() })
+            .request(HostRequest::Hello {
+                protocol_version: 1,
+                client_name: "a window from before".into(),
+                min_protocol: None,
+                max_protocol: None,
+                client_version: None,
+                session_mode: None,
+            })
             .await
             .unwrap();
         assert!(
@@ -777,13 +697,23 @@ mod tests {
             other => panic!("expected PaneSpawned, got {other:?}"),
         };
 
-        // A raw client, so the test decides when it reads: it attaches, then stops reading
-        // while the pane floods.
+        // A raw client, so the test decides when it reads: it handshakes, attaches, then stops
+        // reading while the pane floods.
         let mut raw = UnixStream::connect(&sock).await.unwrap();
+        let hello = WireFrame::Request {
+            id: 0,
+            req: HostRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "raw-flood".into(),
+                min_protocol: None,
+                max_protocol: None,
+                client_version: None,
+                session_mode: None,
+            },
+        };
         let attach =
             WireFrame::Request { id: 1, req: HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None } };
-        let mut line = serde_json::to_string(&attach).unwrap();
-        line.push('\n');
+        let line = format!("{}\n{}\n", serde_json::to_string(&hello).unwrap(), serde_json::to_string(&attach).unwrap());
         raw.write_all(line.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(3000)).await;
 
@@ -792,10 +722,6 @@ mod tests {
         let mut resyncs = 0u32;
         let mut pending = Vec::new();
         let mut buf = vec![0u8; 256 * 1024];
-        // The reading ends at the marker. The limits are for a host that hangs, and are wide:
-        // sixteen megabytes through a host on a machine that is busy with other builds took
-        // more than twenty seconds once, and the test said the client was never brought up
-        // to date when it only had not been yet.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
         'read: while tokio::time::Instant::now() < deadline {
             let n = match tokio::time::timeout(Duration::from_secs(60), raw.read(&mut buf)).await {
@@ -812,6 +738,12 @@ mod tests {
                     WireFrame::Event { ev: HostEvent::PaneOutput { data_base64, .. } } => data_base64,
                     WireFrame::Event { ev: HostEvent::PaneResync { data_base64, .. } } => {
                         resyncs += 1;
+                        data_base64
+                    }
+                    WireFrame::Event { ev: HostEvent::PaneReplayChunk { data_base64, done, .. } } => {
+                        if done {
+                            resyncs += 1;
+                        }
                         data_base64
                     }
                     _ => continue,
@@ -864,8 +796,19 @@ mod tests {
             other => panic!("expected DesktopLeaseGranted, got {other:?}"),
         };
 
-        // Raw client queues for the lease and disconnects abruptly without releasing.
+        // Raw client handshakes, queues for the lease, and disconnects abruptly without releasing.
         let mut raw = UnixStream::connect(&sock).await.unwrap();
+        let hello = WireFrame::Request {
+            id: 0,
+            req: HostRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                client_name: "ghost-waiter".into(),
+                min_protocol: None,
+                max_protocol: None,
+                client_version: None,
+                session_mode: None,
+            },
+        };
         let req = WireFrame::Request {
             id: 1,
             req: HostRequest::DesktopLeaseAcquire {
@@ -874,8 +817,7 @@ mod tests {
                 ttl_ms: Some(60_000),
             },
         };
-        let mut line = serde_json::to_string(&req).unwrap();
-        line.push('\n');
+        let line = format!("{}\n{}\n", serde_json::to_string(&hello).unwrap(), serde_json::to_string(&req).unwrap());
         raw.write_all(line.as_bytes()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(raw);
@@ -934,6 +876,207 @@ mod tests {
         );
 
         let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn rm01_mandatory_hello_gate_and_stable_host_id_across_restarts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("rm01.sock");
+
+        // Start host #1.
+        let server1 = Arc::new(HostServer::new(&sock));
+        let stop1 = server1.shutdown_handle();
+        let t1 = tokio::spawn({
+            let s = Arc::clone(&server1);
+            async move { s.run().await }
+        });
+        let (_ready, hello1) = connect_when_ready(&sock, "probe-1").await;
+        let info1 = HostHelloInfo::from_response(&hello1).unwrap();
+        assert!(!info1.host_id.is_empty());
+        assert!(!info1.boot_id.is_empty());
+        assert!(!info1.os.is_empty());
+        assert!(!info1.arch.is_empty());
+        assert!(info1.capabilities.contains(&"chunked-replay".to_owned()));
+
+        // Raw client sending Ping without Hello first is rejected with `handshake-required`.
+        let raw = UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = tokio::io::split(raw);
+        let mut lines = BufReader::new(r).lines();
+        let ping = WireFrame::Request { id: 7, req: HostRequest::Ping };
+        w.write_all(format!("{}\n", serde_json::to_string(&ping).unwrap()).as_bytes()).await.unwrap();
+        let reply: WireFrame = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(
+            matches!(reply, WireFrame::Response { id: 7, res: HostResponse::Error { ref code, .. } } if code == "handshake-required"),
+            "{reply:?}"
+        );
+
+        let _ = stop1.send(true);
+        let _ = t1.await;
+
+        // Start host #2 on the same directory: host_id stays identical, boot_id rotates.
+        let server2 = Arc::new(HostServer::new(&sock));
+        let stop2 = server2.shutdown_handle();
+        let t2 = tokio::spawn({
+            let s = Arc::clone(&server2);
+            async move { s.run().await }
+        });
+        let (_ready2, hello2) = connect_when_ready(&sock, "probe-2").await;
+        let info2 = HostHelloInfo::from_response(&hello2).unwrap();
+        assert_eq!(info1.host_id, info2.host_id, "host_id persists across restarts");
+        assert_ne!(info1.boot_id, info2.boot_id, "boot_id rotates on each host startup");
+
+        let _ = stop2.send(true);
+        let _ = t2.await;
+    }
+
+    #[tokio::test]
+    async fn rm02_rm04_rm05_chunked_replay_heartbeat_and_multiplexed_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("host.sock");
+        let proxy_sock = tmp.path().join("proxy.sock");
+
+        let server = Arc::new(HostServer::new(&sock));
+        let stop = server.shutdown_handle();
+        let srv_task = tokio::spawn({
+            let s = Arc::clone(&server);
+            async move { s.run().await }
+        });
+        let _ = connect_when_ready(&sock, "warmup").await;
+
+        // Shared persistent HostSession + LocalCliProxy multiplexing multiple local CLI callers.
+        let (session, info) = HostSession::connect_local(&sock, HelloOptions::remote_desktop("desktop")).await.unwrap();
+        let session = Arc::new(session);
+        let proxy = Arc::new(crate::proxy::LocalCliProxy::new(&proxy_sock, Arc::clone(&session)));
+        let proxy_stop = proxy.shutdown_handle();
+        let proxy_task = tokio::spawn({
+            let p = Arc::clone(&proxy);
+            async move { p.run().await }
+        });
+        for _ in 0..50 {
+            if proxy_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Two concurrent CLI clients hit the proxy simultaneously over the single HostSession.
+        let (c1, h1) = HostClient::connect(&proxy_sock, "cli-1").await.unwrap();
+        let (c2, h2) = HostClient::connect(&proxy_sock, "cli-2").await.unwrap();
+        assert_eq!(HostHelloInfo::from_response(&h1).unwrap().host_id, info.host_id);
+        assert_eq!(HostHelloInfo::from_response(&h2).unwrap().boot_id, info.boot_id);
+        let (r1, r2) = tokio::join!(c1.request(HostRequest::Ping), c2.request(HostRequest::Ping));
+        assert!(matches!(r1.unwrap(), HostResponse::Pong));
+        assert!(matches!(r2.unwrap(), HostResponse::Pong));
+
+        // Large pane scrollback (>256 KiB) streams cleanly via PaneReplayChunk frames.
+        let pane_id = match session
+            .request(HostRequest::PaneSpawn {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "head -c 400000 /dev/zero | tr '\\0' A; echo DONE_BIG; sleep 5".into()],
+                cwd: tmp.path().to_string_lossy().into_owned(),
+                env: vec![],
+                cols: 120,
+                rows: 40,
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::PaneSpawned { pane_id } => pane_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        // Wait for output to accumulate in scrollback.
+        for _ in 0..100 {
+            if let Ok(HostResponse::PaneList { panes }) = session.request(HostRequest::PaneList).await {
+                if panes.iter().any(|p| p.pane_id == pane_id && p.seq >= 400_000) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let mut rx = session.subscribe();
+        let attached =
+            session.request(HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None }).await.unwrap();
+        let HostResponse::PaneAttached { replay_chunked, replay_base64, attach, .. } = attached else {
+            panic!("expected PaneAttached, got {attached:?}");
+        };
+        assert!(replay_chunked, "400 KiB replay must be chunked");
+        assert!(replay_base64.is_empty());
+        let mut reassembled = Vec::new();
+        let mut chunks = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(HostEvent::PaneReplayChunk { pane_id: pid, attach: a, data_base64, done, .. })) =
+                tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+            {
+                if pid == pane_id && a == attach {
+                    let bytes = STANDARD.decode(data_base64).unwrap();
+                    assert!(bytes.len() <= cf_proto::REPLAY_CHUNK_BYTES);
+                    reassembled.extend_from_slice(&bytes);
+                    chunks += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(chunks >= 2, "expected >=2 replay chunks, got {chunks}");
+        assert!(String::from_utf8_lossy(&reassembled).contains("DONE_BIG"));
+
+        // Heartbeat detects a dead/unresponsive stream and transitions to Unreachable.
+        let (client_end, _silent_server_end) = tokio::io::duplex(4096);
+        let (fake_host, fake_client) = tokio::io::duplex(4096);
+        // Respond to Hello once, then go completely silent so Pings time out.
+        tokio::spawn(async move {
+            let (r, mut w) = tokio::io::split(fake_host);
+            let mut lines = BufReader::new(r).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let res = WireFrame::Response {
+                    id: req["id"].as_u64().unwrap(),
+                    res: HostResponse::Hello {
+                        protocol_version: PROTOCOL_VERSION,
+                        min_protocol: PROTOCOL_VERSION,
+                        max_protocol: PROTOCOL_VERSION,
+                        host_id: "h1".into(),
+                        boot_id: "b1".into(),
+                        host_version: "4.0.0".into(),
+                        host_pid: 1,
+                        os: "linux".into(),
+                        arch: "x86_64".into(),
+                        hostname: "test".into(),
+                        home_dir: "/tmp".into(),
+                        path_sep: "/".into(),
+                        capabilities: vec![],
+                        max_frame_bytes: 1_048_576,
+                    },
+                };
+                w.write_all(format!("{}\n", serde_json::to_string(&res).unwrap()).as_bytes()).await.unwrap();
+                // Stay open and silent forever (simulating wedged TCP/SSH link).
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let _ = client_end;
+        let (wedged, _) = HostSession::from_stream(fake_client, HelloOptions::remote_desktop("hb-test")).await.unwrap();
+        let wedged = Arc::new(wedged);
+        let mut health = wedged.start_heartbeat(Duration::from_millis(25), Duration::from_millis(25), 2);
+        let reached_unreachable = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(*health.borrow(), crate::session::ConnectionHealth::Unreachable { .. }) {
+                    return true;
+                }
+                if health.changed().await.is_err() {
+                    return matches!(*health.borrow(), crate::session::ConnectionHealth::Unreachable { .. });
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(reached_unreachable, "heartbeat must transition to Unreachable after missed pongs");
+
+        let _ = proxy_stop.send(true);
+        let _ = proxy_task.await;
+        let _ = stop.send(true);
         let _ = srv_task.await;
     }
 }

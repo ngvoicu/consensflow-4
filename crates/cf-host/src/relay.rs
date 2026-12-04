@@ -31,12 +31,58 @@ where
     }
 }
 
+/// Spawns a dedicated OS thread to read `std::io::stdin()` into a bounded channel so closing the
+/// host side terminates `relay_stdio` immediately without hanging Tokio's blocking pool (`RM-03`).
+fn spawn_stdin_reader() -> tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let _ = std::thread::Builder::new().name("cf4-relay-stdin".into()).spawn(move || {
+        use std::io::Read as _;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = tx.blocking_send(Err(err));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
 /// This program's own input and output, joined to the host named by `socket` on this computer,
-/// until either ends.
+/// until either ends. Uses a detached OS stdin thread so host shutdown exits cleanly on macOS,
+/// Linux, and Windows (`RM-03`).
 pub async fn relay_stdio(socket: &Path) -> io::Result<()> {
     let host = crate::wire::connect(socket).await?;
-    let (from_host, to_host) = tokio::io::split(host);
-    splice(tokio::io::stdin(), tokio::io::stdout(), from_host, to_host).await
+    let (mut from_host, mut to_host) = tokio::io::split(host);
+    let mut stdin_rx = spawn_stdin_reader();
+    let mut stdout = tokio::io::stdout();
+
+    let stdin_to_host = async {
+        while let Some(chunk) = stdin_rx.recv().await {
+            let bytes = chunk?;
+            to_host.write_all(&bytes).await?;
+        }
+        to_host.shutdown().await
+    };
+    let host_to_stdout = async {
+        tokio::io::copy(&mut from_host, &mut stdout).await?;
+        stdout.flush().await
+    };
+
+    tokio::select! {
+        ended = stdin_to_host => ended,
+        ended = host_to_stdout => ended,
+    }
 }
 
 #[cfg(test)]

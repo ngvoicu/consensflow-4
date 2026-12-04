@@ -27,8 +27,96 @@ use crate::osc7501::Osc7501Record;
 // 14: a role and tier holds one team member, its slot; a member may hold several roles at its
 // tier (`MemberView::roles`); a backup of a member (`MemberView::backup_of`); the suggested team.
 // 15: atomic `PaneAttached::replay_end_seq` watermark; private `DesktopLease` renewal token
-// removed from public `DesktopLeaseHolder` snapshots.
+// removed from public `DesktopLeaseHolder` snapshots; negotiated `[min_protocol, max_protocol]`
+// handshake with host identity/capabilities; prioritized control/display lanes & chunked replays.
 pub const PROTOCOL_VERSION: u32 = 15;
+pub const MIN_PROTOCOL_VERSION: u32 = 15;
+/// Hard ceiling on a single client request or chunked replay wire frame (1 MiB, `RM-01`/`RM-02`).
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Maximum raw byte payload inside a single `PaneAttached` / `PaneReplayChunk` replay frame (256 KiB).
+pub const REPLAY_CHUNK_BYTES: usize = 256 * 1024;
+
+fn default_protocol_version() -> u32 {
+    PROTOCOL_VERSION
+}
+
+fn default_path_sep() -> String {
+    "/".to_owned()
+}
+
+fn default_max_frame_bytes() -> u64 {
+    MAX_FRAME_BYTES as u64
+}
+
+/// How the connecting client is reaching this host (`RM-01`/`RM-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SessionMode {
+    #[default]
+    Local,
+    RemoteDesktop,
+    RemoteCli,
+}
+
+/// Typed wire error codes returned in `HostResponse::Error { code, .. }` (`RM-01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum HostErrorCode {
+    HandshakeRequired,
+    ProtocolMismatch,
+    AuthRequired,
+    FrameTooLarge,
+    InvalidFrame,
+    NotAllowed,
+    PaneNotFound,
+    SpawnFailed,
+    WriteFailed,
+    ResizeFailed,
+    BadBase64,
+    LeaseFailed,
+    LeaseRenewFailed,
+    LeaseReleaseFailed,
+    NoBoard,
+    BoardFailed,
+    FsError,
+}
+
+impl HostErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandshakeRequired => "handshake-required",
+            Self::ProtocolMismatch => "protocol-mismatch",
+            Self::AuthRequired => "auth-required",
+            Self::FrameTooLarge => "frame-too-large",
+            Self::InvalidFrame => "invalid-frame",
+            Self::NotAllowed => "not-allowed",
+            Self::PaneNotFound => "pane-not-found",
+            Self::SpawnFailed => "spawn-failed",
+            Self::WriteFailed => "write-failed",
+            Self::ResizeFailed => "resize-failed",
+            Self::BadBase64 => "bad-base64",
+            Self::LeaseFailed => "lease-failed",
+            Self::LeaseRenewFailed => "lease-renew-failed",
+            Self::LeaseReleaseFailed => "lease-release-failed",
+            Self::NoBoard => "no-board",
+            Self::BoardFailed => "board-failed",
+            Self::FsError => "fs-error",
+        }
+    }
+}
+
+/// Negotiates the highest mutually supported protocol version between client `[c_min, c_max]`
+/// and host `[h_min, h_max]`. Returns `None` when the ranges do not overlap.
+pub fn negotiate_protocol(c_min: u32, c_max: u32, h_min: u32, h_max: u32) -> Option<u32> {
+    if c_min > c_max || h_min > h_max {
+        return None;
+    }
+    let low = c_min.max(h_min);
+    let high = c_max.min(h_max);
+    (low <= high).then_some(high)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +140,18 @@ pub enum HostRequest {
     Hello {
         protocol_version: u32,
         client_name: String,
+        #[serde(default)]
+        #[ts(optional)]
+        min_protocol: Option<u32>,
+        #[serde(default)]
+        #[ts(optional)]
+        max_protocol: Option<u32>,
+        #[serde(default)]
+        #[ts(optional)]
+        client_version: Option<String>,
+        #[serde(default)]
+        #[ts(optional)]
+        session_mode: Option<SessionMode>,
     },
     Ping,
     PaneSpawn {
@@ -131,8 +231,31 @@ pub enum HostRequest {
 pub enum HostResponse {
     Hello {
         protocol_version: u32,
+        #[serde(default = "default_protocol_version")]
+        min_protocol: u32,
+        #[serde(default = "default_protocol_version")]
+        max_protocol: u32,
+        #[serde(default)]
+        host_id: String,
+        #[serde(default)]
+        boot_id: String,
         host_version: String,
         host_pid: u32,
+        #[serde(default)]
+        os: String,
+        #[serde(default)]
+        arch: String,
+        #[serde(default)]
+        hostname: String,
+        #[serde(default)]
+        home_dir: String,
+        #[serde(default = "default_path_sep")]
+        path_sep: String,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default = "default_max_frame_bytes")]
+        #[ts(type = "number")]
+        max_frame_bytes: u64,
     },
     Pong,
     PaneSpawned {
@@ -153,6 +276,10 @@ pub enum HostResponse {
         /// earlier showing of it is still being ended has two; each ends only its own.
         #[ts(type = "number")]
         attach: u64,
+        /// When `true`, `replay_base64` is empty and the replay follows in `<=256 KiB`
+        /// [`HostEvent::PaneReplayChunk`] frames ending with `done: true` (`RM-02`).
+        #[serde(default)]
+        replay_chunked: bool,
     },
     DesktopLeaseGranted {
         lease_id: String,
@@ -178,9 +305,27 @@ pub enum HostResponse {
 pub enum HostEvent {
     PaneOutput {
         pane_id: String,
+        /// Starting byte offset (`start_seq..seq`) so clients detect any sequence gap (`RM-02`).
+        #[serde(default)]
+        #[ts(type = "number")]
+        start_seq: u64,
         #[ts(type = "number")]
         seq: u64,
         data_base64: String,
+    },
+    /// Chunked replay/resync frame (<=256 KiB raw bytes per frame, `RM-02`) emitted when
+    /// scrollback exceeds a single wire chunk.
+    PaneReplayChunk {
+        pane_id: String,
+        #[ts(type = "number")]
+        attach: u64,
+        #[ts(type = "number")]
+        start_seq: u64,
+        #[ts(type = "number")]
+        end_seq: u64,
+        data_base64: String,
+        done: bool,
+        truncated: bool,
     },
     PaneStatus {
         pane_id: String,
@@ -221,7 +366,7 @@ pub enum HostEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::PROTOCOL_VERSION;
+    use super::{negotiate_protocol, HostErrorCode, HostRequest, HostResponse, SessionMode, PROTOCOL_VERSION};
 
     /// The window's pages say the wire's version in one place of their own; it is this one.
     #[test]
@@ -233,5 +378,45 @@ mod tests {
             .find_map(|line| line.strip_prefix("export const PROTOCOL_VERSION = "))
             .and_then(|rest| rest.trim_end_matches(';').parse::<u32>().ok());
         assert_eq!(said, Some(PROTOCOL_VERSION), "{path}");
+    }
+
+    #[test]
+    fn protocol_range_negotiation_picks_highest_overlap_and_rejects_disjoint() {
+        assert_eq!(negotiate_protocol(14, 16, 15, 17), Some(16));
+        assert_eq!(negotiate_protocol(15, 15, 15, 15), Some(15));
+        assert_eq!(negotiate_protocol(12, 14, 15, 16), None);
+        assert_eq!(negotiate_protocol(16, 14, 15, 16), None);
+    }
+
+    #[test]
+    fn hello_round_trip_and_error_codes_match_wire_names() {
+        assert_eq!(HostErrorCode::HandshakeRequired.as_str(), "handshake-required");
+        assert_eq!(HostErrorCode::ProtocolMismatch.as_str(), "protocol-mismatch");
+        assert_eq!(HostErrorCode::FrameTooLarge.as_str(), "frame-too-large");
+
+        let req = HostRequest::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: "desktop".into(),
+            min_protocol: Some(15),
+            max_protocol: Some(16),
+            client_version: Some("4.0.0-alpha.1".into()),
+            session_mode: Some(SessionMode::RemoteDesktop),
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: HostRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        // Older minimal Hello payload still deserializes with None defaults.
+        let minimal: HostRequest =
+            serde_json::from_str(r#"{"op":"hello","protocol_version":15,"client_name":"cf4"}"#).unwrap();
+        assert!(matches!(
+            minimal,
+            HostRequest::Hello { protocol_version: 15, min_protocol: None, max_protocol: None, .. }
+        ));
+
+        let res: HostResponse =
+            serde_json::from_str(r#"{"kind":"hello","protocol_version":15,"host_version":"4.0.0","host_pid":42}"#)
+                .unwrap();
+        assert!(matches!(res, HostResponse::Hello { protocol_version: 15, host_pid: 42, .. }));
     }
 }

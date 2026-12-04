@@ -63,6 +63,7 @@ class FixtureLink implements Link {
           replay_end_seq: 1,
           truncated: false,
           attach: 1,
+          replay_chunked: false,
         };
       }
       case "board":

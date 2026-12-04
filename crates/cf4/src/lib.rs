@@ -7,7 +7,7 @@ use std::io::{BufRead, Read as _, Write};
 use std::path::{Path, PathBuf};
 
 use cf_base::env::Env;
-use cf_host::HostClient;
+use cf_host::{HelloOptions, HostClient, HostSession, LocalCliProxy, MachineRegistry, SshConfig};
 use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
 
 pub mod args;
@@ -111,11 +111,34 @@ impl Line {
                 .map(|terminal| terminal.pane_id.clone())
                 .ok_or_else(|| format!("{member} has no terminal of {task}"))?,
         };
-        let attach = HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
-        let shown = match self.client.request(attach).await {
-            Ok(HostResponse::PaneAttached { pane, replay_base64, .. }) => {
-                let bytes =
-                    base64::engine::general_purpose::STANDARD.decode(replay_base64).map_err(|e| e.to_string())?;
+        let mut events = self.client.subscribe();
+        let attach_req = HostRequest::PaneAttach { pane_id: pane_id.clone(), since_seq: None };
+        let shown = match self.client.request(attach_req).await {
+            Ok(HostResponse::PaneAttached { pane, replay_base64, replay_chunked, attach, .. }) => {
+                let bytes = if replay_chunked {
+                    let mut buf = Vec::new();
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while tokio::time::Instant::now() < deadline {
+                        let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await
+                        else {
+                            break;
+                        };
+                        if let HostEvent::PaneReplayChunk { pane_id: pid, attach: a, data_base64, done, .. } = ev {
+                            if pid == pane_id && a == attach {
+                                let chunk = base64::engine::general_purpose::STANDARD
+                                    .decode(data_base64)
+                                    .map_err(|e| e.to_string())?;
+                                buf.extend_from_slice(&chunk);
+                                if done {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    buf
+                } else {
+                    base64::engine::general_purpose::STANDARD.decode(replay_base64).map_err(|e| e.to_string())?
+                };
                 render::screen(pane.rows, pane.cols, &bytes)
             }
             Ok(HostResponse::Error { message, .. }) => return Err(message),
@@ -131,13 +154,15 @@ impl Line {
     }
 
     /// One call, with the session the harness named for it, when it named one.
+    /// Attaches a caller-scoped UUID `op_id` on durable mutations (`RM-04`).
     async fn call_from(&self, call: BoardCall, session: Option<String>) -> Result<BoardReply, String> {
+        let op_id = is_durable_mutation(&call).then(|| uuid::Uuid::new_v4().to_string());
         let request = HostRequest::Board {
             member: self.member.clone(),
             project: self.project.clone(),
             call,
             session: session.or_else(|| self.session.clone()),
-            op_id: None,
+            op_id,
         };
         match self.client.request(request).await {
             Ok(HostResponse::Board { reply }) => Ok(*reply),
@@ -146,6 +171,30 @@ impl Line {
             Err(e) => Err(format!("the host did not answer: {e}")),
         }
     }
+}
+
+fn is_durable_mutation(call: &BoardCall) -> bool {
+    matches!(
+        call,
+        BoardCall::ProjectAdd { .. }
+            | BoardCall::ProjectStart { .. }
+            | BoardCall::ProjectClose
+            | BoardCall::ProjectResume
+            | BoardCall::MemberAdd { .. }
+            | BoardCall::MemberSwitch { .. }
+            | BoardCall::MemberRemove { .. }
+            | BoardCall::TaskNew { .. }
+            | BoardCall::TaskAssign { .. }
+            | BoardCall::FeatureOpen { .. }
+            | BoardCall::TaskAccept { .. }
+            | BoardCall::TaskRework { .. }
+            | BoardCall::TaskCheck { .. }
+            | BoardCall::TaskFinish { .. }
+            | BoardCall::TaskCancel { .. }
+            | BoardCall::Say { .. }
+            | BoardCall::Ask { .. }
+            | BoardCall::Answer { .. }
+    )
 }
 
 /// Whether a reply says the board did not do what was asked: a member whose terminal could
@@ -262,6 +311,89 @@ fn remote(_socket: &Path, _ssh: &str, _far: &[String], err: &mut dyn Write) -> u
     2
 }
 
+/// Serves a saved remote machine locally over one persistent multiplexed SSH session (`RM-05`).
+fn remote_start(
+    machine_query: &str,
+    explicit_socket: Option<&Path>,
+    env: &Env,
+    runtime: &tokio::runtime::Runtime,
+    err: &mut dyn Write,
+) -> u8 {
+    let Some(cf_home) = env.cf_home() else {
+        let _ = writeln!(err, "cf4: no home folder is known (HOME or CONSENSFLOW4_HOME)");
+        return 2;
+    };
+    let registry = match MachineRegistry::load(&cf_home) {
+        Ok(reg) => reg,
+        Err(why) => {
+            let _ = writeln!(err, "cf4: could not read machines.json: {why}");
+            return 2;
+        }
+    };
+    let Some(profile) = registry.find(machine_query).cloned() else {
+        let _ = writeln!(err, "cf4: no saved machine matches {machine_query:?} in machines.json");
+        return 2;
+    };
+    let proxy_sock = explicit_socket
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cf_host::machines::proxy_socket_path(&cf_home, &profile.id));
+    let ssh_cfg = SshConfig::for_relay(&profile.ssh_target, profile.relay_command());
+    let connected = runtime.block_on(HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_desktop("cf4-remote")));
+    let (session, info) = match connected {
+        Ok(pair) => pair,
+        Err(why) => {
+            let _ = writeln!(err, "cf4: could not connect to {} ({}): {why}", profile.label, profile.ssh_target);
+            return 2;
+        }
+    };
+    let session = std::sync::Arc::new(session);
+    let _health = session.start_heartbeat(
+        cf_host::session::DEFAULT_HEARTBEAT_INTERVAL,
+        cf_host::session::DEFAULT_HEARTBEAT_INTERVAL,
+        cf_host::session::DEFAULT_HEARTBEAT_MAX_MISSES,
+    );
+    let proxy = LocalCliProxy::new(&proxy_sock, session);
+    let _ = writeln!(
+        err,
+        "cf4: {} ({}/{}, host {}) served via persistent SSH on {}",
+        profile.label,
+        info.os,
+        info.arch,
+        info.host_id,
+        proxy_sock.display()
+    );
+    match runtime.block_on(proxy.run()) {
+        Ok(()) => 0,
+        Err(why) => {
+            let _ = writeln!(err, "cf4: proxy stopped with error: {why}");
+            2
+        }
+    }
+}
+
+/// Connects to a saved remote machine: reuses its running local proxy socket if available,
+/// otherwise opens a direct hardened SSH session (`RM-05`).
+fn connect_remote_machine(
+    machine_query: &str,
+    env: &Env,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<(HostClient, cf_proto::HostResponse), String> {
+    let cf_home = env.cf_home().ok_or_else(|| "no home folder is known (HOME or CONSENSFLOW4_HOME)".to_owned())?;
+    let registry = MachineRegistry::load(&cf_home).map_err(|e| format!("could not read machines.json: {e}"))?;
+    let profile = registry
+        .find(machine_query)
+        .ok_or_else(|| format!("no saved machine matches {machine_query:?} in machines.json"))?;
+    let proxy_sock = cf_host::machines::proxy_socket_path(&cf_home, &profile.id);
+    if let Ok((client, hello)) = runtime.block_on(HostClient::connect(&proxy_sock, "cf4")) {
+        return Ok((client, hello));
+    }
+    let ssh_cfg = SshConfig::for_relay(&profile.ssh_target, profile.relay_command());
+    let (session, info) = runtime
+        .block_on(HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_cli("cf4")))
+        .map_err(|e| format!("could not reach {} ({}): {e}", profile.label, profile.ssh_target))?;
+    Ok((HostClient::from_session(session), info.to_response()))
+}
+
 fn socket_of(invocation: &Invocation, env: &Env) -> Result<PathBuf, String> {
     invocation
         .socket
@@ -292,10 +424,14 @@ pub fn run(
         say_the_role(input, out, role.as_deref(), env, &invocation, cwd);
         return 0;
     }
-    // A folder written from the person's home is under the home of whoever typed it.
-    if let Command::Call(BoardCall::ProjectAdd { dir, .. }) = &mut invocation.command {
-        if let Some(path) = cf_base::paths::from_home(dir, env.user_home().as_deref()) {
-            *dir = path.to_string_lossy().into_owned();
+    let remote_machine = invocation.machine.clone().or_else(|| env.text("CF4_MACHINE").map(str::to_owned));
+    // A folder written from the person's home is under the local home only for local hosts;
+    // remote `--machine` calls send raw `~` and paths untouched to the remote host (`RM-05`).
+    if remote_machine.is_none() {
+        if let Command::Call(BoardCall::ProjectAdd { dir, .. }) = &mut invocation.command {
+            if let Some(path) = cf_base::paths::from_home(dir, env.user_home().as_deref()) {
+                *dir = path.to_string_lossy().into_owned();
+            }
         }
     }
     if invocation.command == Command::Help {
@@ -335,6 +471,9 @@ pub fn run(
             };
         }
         Command::Remote { ssh, far } => return remote(&socket, ssh, far, err),
+        Command::RemoteStart { machine } => {
+            return remote_start(machine, invocation.socket.as_deref(), env, &runtime, err);
+        }
         Command::Doctor => {
             if env.text("CF4_MEMBER").is_some() {
                 let _ = writeln!(err, "cf4: doctor is for the person alone, from outside a team member's terminal");
@@ -352,7 +491,15 @@ pub fn run(
     }
     // Stopping is asked of a host whatever ConsensFlow 4 it is of, so that one of another can
     // be ended and started anew; nothing else is asked of one.
-    let connected = if invocation.command == Command::HostStop {
+    let connected = if let Some(machine_name) = remote_machine.as_deref() {
+        match connect_remote_machine(machine_name, env, &runtime) {
+            Ok(pair) => Ok(pair),
+            Err(why) => {
+                let _ = writeln!(err, "cf4: {why}");
+                return 2;
+            }
+        }
+    } else if invocation.command == Command::HostStop {
         runtime.block_on(HostClient::connect_any(&socket, "cf4"))
     } else {
         runtime.block_on(HostClient::connect(&socket, "cf4"))
@@ -376,7 +523,11 @@ pub fn run(
                 .and_then(|name| env.text(name))
                 .filter(|session| !session.is_empty())
                 .map(str::to_owned),
-            project: Some(project_named(invocation.project.as_deref(), cwd, env.user_home().as_deref())),
+            project: if remote_machine.is_some() {
+                invocation.project.clone()
+            } else {
+                Some(project_named(invocation.project.as_deref(), cwd, env.user_home().as_deref()))
+            },
         },
         Err(_) if env.text("CF4_MEMBER").is_some() => {
             // An agent in a member: its host runs, or it would not have been started. A harness
@@ -407,7 +558,12 @@ pub fn run(
     };
     match invocation.command {
         // Each was done above, with no line of cf4's own to the host.
-        Command::Help | Command::SessionRole { .. } | Command::Relay | Command::Remote { .. } | Command::Doctor => 0,
+        Command::Help
+        | Command::SessionRole { .. }
+        | Command::Relay
+        | Command::Remote { .. }
+        | Command::RemoteStart { .. }
+        | Command::Doctor => 0,
         Command::Mcp => {
             let role =
                 env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);

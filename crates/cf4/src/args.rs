@@ -128,8 +128,11 @@ You only, from a terminal of your own
 Anywhere
   --project <short name|folder>       which project (default: the folder you are in); a
                                       folder is written as a path: ./sub, /work/project
+  --machine <name>                    run against a saved remote machine over SSH (reuses
+                                      the app's or `cf4 remote start`'s persistent session)
   --socket <path>                     which host
   --json                              the reply as JSON
+  cf4 remote start <machine>          serve a saved remote machine locally over one persistent SSH session
   cf4 mcp                             the same board as an MCP server on stdin/stdout
 ";
 
@@ -163,6 +166,11 @@ pub enum Command {
         ssh: String,
         far: Vec<String>,
     },
+    /// Serves a saved remote machine from `machines.json` over one persistent multiplexed SSH
+    /// session (`RM-05`). Works on macOS, Linux, and Windows.
+    RemoteStart {
+        machine: String,
+    },
     Call(BoardCall),
 }
 
@@ -177,13 +185,14 @@ pub enum TextSource {
 pub struct Invocation {
     pub socket: Option<PathBuf>,
     pub project: Option<String>,
+    pub machine: Option<String>,
     pub json: bool,
     pub command: Command,
     pub text_source: Option<TextSource>,
 }
 
-/// The options every command takes: which host, which project, and how to print.
-const EVERYWHERE_VALUES: &[&str] = &["--socket", "--project"];
+/// The options every command takes: which host, which project, which remote machine, and how to print.
+const EVERYWHERE_VALUES: &[&str] = &["--socket", "--project", "--machine"];
 const EVERYWHERE_SWITCHES: &[&str] = &["--json"];
 
 /// What a command takes beside its words: its own options, and where its free text begins
@@ -507,9 +516,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let mut line = Line::read(args)?;
     let socket = line.option("--socket").map(PathBuf::from);
     let project = line.option("--project");
+    let machine = line.option("--machine");
     let json = line.switch("--json");
     if line.asks_for_help() {
-        return Ok(Invocation { socket, project, json, command: Command::Help, text_source: None });
+        return Ok(Invocation { socket, project, machine, json, command: Command::Help, text_source: None });
     }
     let mut text_source: Option<TextSource> = None;
 
@@ -528,6 +538,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             return Ok(Invocation {
                 socket,
                 project,
+                machine,
                 json,
                 command: Command::SessionRole { role: words.get(1).map(PathBuf::from) },
                 text_source: None,
@@ -548,6 +559,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         ["relay", ..] => {
             no_more(&all, 1, "relay")?;
             Command::Relay
+        }
+        ["remote", "start"] => {
+            no_more(&all, 3, "remote start")?;
+            Command::RemoteStart { machine: one(&all, 2, "the saved machine's name or id")?.to_owned() }
         }
         ["remote", ..] => {
             no_more(&words, 2, "remote")?;
@@ -653,20 +668,23 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             // From the person's home it goes as it is written, and the host reads it: a
             // shell leaves `~` as it is inside quotes, and joined to where the person is it
             // named a folder of that spelling there.
-            let from_home = |dir: &str| dir == "~" || dir.starts_with("~/");
+            let from_home = |dir: &str| dir == "~" || dir.starts_with("~/") || dir.starts_with("~\\");
             let dir = match all.get(2) {
-                None => cwd.to_path_buf(),
-                // A folder that was written and is empty is a script's variable with
-                // nothing in it: not the folder the person happens to be in.
+                None if machine.is_some() => {
+                    return Err("with --machine, pass the folder path on the remote host explicitly".to_owned());
+                }
+                None => cwd.to_string_lossy().into_owned(),
                 Some(dir) if dir.trim().is_empty() => {
                     return Err("the folder to add is empty; with no folder named, the \
                                 one you are in is added"
                         .to_owned())
                 }
-                Some(dir) if from_home(dir) => PathBuf::from(dir),
-                Some(dir) => cwd.join(dir),
+                // On a remote machine, forward the raw folder string untouched so the remote host
+                // resolves `~`, Windows drive letters, or POSIX paths on its own OS (`RM-05`).
+                Some(dir) if machine.is_some() || from_home(dir) => dir.clone(),
+                Some(dir) => cwd.join(dir).to_string_lossy().into_owned(),
             };
-            Command::Call(BoardCall::ProjectAdd { dir: dir.to_string_lossy().into_owned(), name })
+            Command::Call(BoardCall::ProjectAdd { dir, name })
         }
         ["team", "add"] => {
             let role = role_of(line.option("--role"))?;
@@ -917,7 +935,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     if let Some(unread) = line.options.first().map(|(name, _)| *name).or_else(|| line.switches.first().copied()) {
         return Err(format!("cf4 {written} takes no {unread}. To write {unread} as text, put it after --"));
     }
-    Ok(Invocation { socket, project, json, command, text_source })
+    Ok(Invocation { socket, project, machine, json, command, text_source })
 }
 
 #[cfg(test)]

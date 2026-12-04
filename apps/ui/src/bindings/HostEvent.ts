@@ -2,7 +2,11 @@
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { Osc7501Record } from "./Osc7501Record";
 
-export type HostEvent = { "event": "paneOutput", pane_id: string, seq: number, data_base64: string, } | { "event": "paneStatus", pane_id: string, root_status: Osc7501Record | null, sub_statuses: Array<Osc7501Record>, } | { "event": "paneExited", pane_id: string, exit_code: number | null, } | { "event": "paneResync", pane_id: string, seq: number, data_base64: string, truncated: boolean, } | { "event": "desktopLeaseChanged", snapshot: DesktopLeaseSnapshot, } | { "event": "boardChanged", project: string, change: number, 
+export type HostEvent = { "event": "paneOutput", pane_id: string, 
+/**
+ * Starting byte offset (`start_seq..seq`) so clients detect any sequence gap (`RM-02`).
+ */
+start_seq: number, seq: number, data_base64: string, } | { "event": "paneReplayChunk", pane_id: string, attach: number, start_seq: number, end_seq: number, data_base64: string, done: boolean, truncated: boolean, } | { "event": "paneStatus", pane_id: string, root_status: Osc7501Record | null, sub_statuses: Array<Osc7501Record>, } | { "event": "paneExited", pane_id: string, exit_code: number | null, } | { "event": "paneResync", pane_id: string, seq: number, data_base64: string, truncated: boolean, } | { "event": "desktopLeaseChanged", snapshot: DesktopLeaseSnapshot, } | { "event": "boardChanged", project: string, change: number, 
 /**
  * The list of projects changed with it: a project was added, renamed or described.
  * A client that shows the list asks for it again.
