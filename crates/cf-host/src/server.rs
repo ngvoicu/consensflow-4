@@ -393,6 +393,8 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
             | ErrorKind::Interrupted
             | ErrorKind::ConnectionAborted
             | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::BrokenPipe
             | ErrorKind::PermissionDenied
     ) || matches!(e.raw_os_error(), Some(23 | 24)) // ENFILE / EMFILE
 }

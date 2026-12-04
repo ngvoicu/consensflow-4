@@ -12,13 +12,13 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
 
 /// Hard ceiling on a single NDJSON IPC line (16 MiB) so a runaway or malformed peer can never
 /// exhaust host/client memory.
-pub(crate) const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum size of an inbound client request line (1 MiB, `RM-01`/`RM-02`).
-pub(crate) const MAX_REQUEST_LINE_BYTES: usize = cf_proto::MAX_FRAME_BYTES;
+pub const MAX_REQUEST_LINE_BYTES: usize = cf_proto::MAX_FRAME_BYTES;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LineRead {
+pub enum LineRead {
     Eof,
     Line(String),
     TooLong,
@@ -26,7 +26,7 @@ pub(crate) enum LineRead {
 
 /// Reads one newline-terminated UTF-8 line up to `max_bytes`. If a line exceeds `max_bytes`,
 /// returns `LineRead::TooLong` immediately without buffering unbounded data.
-pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -115,7 +115,12 @@ mod system {
         /// connecting process's PID when available.
         pub async fn accept(&mut self) -> io::Result<(Accepted, Option<u32>)> {
             let (stream, _) = self.0.accept().await?;
-            let cred = stream.peer_cred()?;
+            // A client closing immediately after connect can make `peer_cred()` fail with
+            // ENOTCONN/EINVAL on macOS; treat that as a transient per-connection abort rather
+            // than a fatal listener error.
+            let cred = stream.peer_cred().map_err(|err| {
+                io::Error::new(io::ErrorKind::ConnectionAborted, format!("peer closed before cred check: {err}"))
+            })?;
             let expected_uid = rustix::process::geteuid().as_raw();
             if cred.uid() != expected_uid {
                 return Err(io::Error::new(
@@ -247,10 +252,11 @@ mod system {
     }
 }
 
-pub(crate) use system::{Accepted, Connected, Listener};
+pub use system::Connected;
+pub(crate) use system::{Accepted, Listener};
 
 /// A connection to the host named by `path`.
-pub(crate) async fn connect(path: &Path) -> io::Result<Connected> {
+pub async fn connect(path: &Path) -> io::Result<Connected> {
     system::connect(path).await
 }
 

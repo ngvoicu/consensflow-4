@@ -62,6 +62,10 @@ HOST_NATIVE=$(detect_host_target)
 if [ "$TARGET" = "$HOST_NATIVE" ]; then
     cargo build --release -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/release"
+elif [ "$TARGET" = "windows-x64" ]; then
+    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}" \
+        cargo build --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
+    BIN_DIR="$ROOT/target/$RUST_TARGET/release"
 else
     cargo build --release --target "$RUST_TARGET" -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/$RUST_TARGET/release"
@@ -78,7 +82,9 @@ cp "$BIN_DIR/cf4$EXT" "$STAGE/cf4$EXT"
 
 if [ "$TARGET" = "windows-x64" ]; then
     echo "── bundling pinned ConPTY beside Windows host binaries"
-    sh "$ROOT/scripts/windows-conpty.sh" "$STAGE"
+    cargo build -q -p cf-conpty
+    CONPTY_SEED="${CONPTY_SEED:-$ROOT/../consensflow/app/.cache/microsoft.windows.console.conpty.1.25.260930003.nupkg}"
+    "$ROOT/target/debug/cf-conpty" --cache "$ROOT/.cache/conpty" --into "$STAGE" --seed "$CONPTY_SEED"
 fi
 
 DEST="$OUT_DIR/$VERSION/$TARGET"
