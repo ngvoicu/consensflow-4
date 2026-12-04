@@ -12,6 +12,7 @@ impl BoardRuntime {
         let now = pane.snapshot();
         if let Some(root) = now.root_status {
             self.signs_in(key, &pane_id, &pane, &root);
+            self.claude_trust_notice(key, &pane_id, &pane, &root);
             let (me, pid) = (Arc::clone(&self), pane_id.clone());
             let _ = tokio::task::spawn_blocking(move || me.reported(key, &pid, Some((root.state, root.msg)))).await;
         }
@@ -22,6 +23,7 @@ impl BoardRuntime {
                 Ok(PaneLifecycleEvent::StatusChanged { root, .. }) => {
                     if let Some(root) = &root {
                         self.signs_in(key, &pane_id, &pane, root);
+                        self.claude_trust_notice(key, &pane_id, &pane, root);
                     }
                     let (me, pid) = (Arc::clone(&self), pane_id.clone());
                     let report = root.map(|root| (root.state, root.msg));
@@ -84,6 +86,87 @@ impl BoardRuntime {
             })
             .await;
         });
+    }
+
+    /// Detects a Claude Code pane blocked on one-time folder trust via OSC 7501 alone (zero
+    /// screen-scraping, zero writes to `~/.claude`) and notifies the person once (`TEAM-35`).
+    pub(super) fn claude_trust_notice(
+        self: &Arc<Self>,
+        key: PaneKey,
+        pane_id: &str,
+        pane: &Arc<PaneHandle>,
+        root: &cf_proto::Osc7501Record,
+    ) {
+        if !Self::is_claude_trust_block(root, self.claude_trust_eligible(key, pane_id)) {
+            return;
+        }
+        let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
+        self.rt.spawn(async move {
+            tokio::time::sleep(TRUST_NOTICE_STANDS).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let still = pane.snapshot().root_status.is_some_and(|root| {
+                    root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Permission)
+                });
+                if still {
+                    me.notify_claude_trust_once(key, &pane_id);
+                }
+            })
+            .await;
+        });
+    }
+
+    /// Returns `(is_claude_harness, before_idle_seen, already_told)` for `key`/`pane_id`.
+    pub(super) fn claude_trust_eligible(&self, key: PaneKey, pane_id: &str) -> (bool, bool, bool) {
+        self.slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .filter(|live| live.pane_id == pane_id)
+            .map_or((false, false, true), |live| {
+                (live.started_on.0 == "claude", !live.telling.idle_seen(), live.told_trust)
+            })
+    }
+
+    /// Pure predicate for whether an OSC 7501 report on a Claude Code pane indicates a folder
+    /// trust prompt (either a `Permission` block before first idle or one whose OSC message
+    /// mentions trust/folder/workspace).
+    pub(super) fn is_claude_trust_block(
+        root: &cf_proto::Osc7501Record,
+        (is_claude, before_idle, already_told): (bool, bool, bool),
+    ) -> bool {
+        if !is_claude || already_told {
+            return false;
+        }
+        if root.state != ProgramState::Blocked || root.kind != Some(cf_proto::BlockedKind::Permission) {
+            return false;
+        }
+        if before_idle {
+            return true;
+        }
+        root.msg.as_deref().is_some_and(|msg| {
+            let low = msg.to_ascii_lowercase();
+            low.contains("trust") || low.contains("folder") || low.contains("workspace")
+        })
+    }
+
+    /// Sends the one-time Claude Code folder trust board note to the person if not yet sent on
+    /// this terminal (`TEAM-35`).
+    pub(super) fn notify_claude_trust_once(&self, key: PaneKey, pane_id: &str) -> bool {
+        {
+            let mut slots = self.slots();
+            let Some(live) = slots
+                .get_mut(&key)
+                .and_then(|slot| slot.live.as_mut())
+                .filter(|live| live.pane_id == pane_id && live.started_on.0 == "claude" && !live.told_trust)
+            else {
+                return false;
+            };
+            live.told_trust = true;
+        }
+        let sent = self.board.tell_folder_trust_needed(key.member, key.task).unwrap_or(false);
+        if sent {
+            self.announce(key.member);
+        }
+        sent
     }
 
     /// What a terminal's harness reports now: its state, and the line of text it sent with it.
@@ -329,9 +412,8 @@ impl BoardRuntime {
             let now_ms = SystemClock.now_ms();
             let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
             if let (Some(refusal), Some(refused)) = (refusal.as_ref(), refused.as_ref()) {
-                if let Some(until) = refusal.resets_at_ms.filter(|at| *at > now_ms) {
-                    warn_err("record_cooldown_error", me.board.record_cooldown(key.member, until, &refused.reason));
-                }
+                let until = Refused::cooldown_until(refusal, now_ms);
+                warn_err("record_cooldown_error", me.board.record_cooldown(key.member, until, &refused.reason));
             }
             let why = match (&refused, said.as_deref()) {
                 (Some(refused), _) => refused.why(),
@@ -524,9 +606,8 @@ impl BoardRuntime {
         if let Some(refusal) = refusal {
             let now_ms = SystemClock.now_ms();
             let refused = Refused::of(&refusal, now_ms);
-            if let Some(until) = refusal.resets_at_ms.filter(|at| *at > now_ms) {
-                warn_err("record_cooldown_turn_end", self.board.record_cooldown(key.member, until, &refused.reason));
-            }
+            let until = Refused::cooldown_until(&refusal, now_ms);
+            warn_err("record_cooldown_turn_end", self.board.record_cooldown(key.member, until, &refused.reason));
             if self.moved_to_backup(key, &refused.why()) == FailoverOutcome::NotEligible {
                 warn_err(
                     "tell_of_refused",

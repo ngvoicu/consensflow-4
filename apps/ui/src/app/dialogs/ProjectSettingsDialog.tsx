@@ -71,6 +71,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
         runsOn: runsOnLine(member),
         state: member.stopped ? "stopped" : (member.held ?? (member.running ? "running" : "not running")),
         backup: backupOf(member.name)?.name ?? null,
+        cooldown: member.cooldownReason ?? null,
       }));
     });
   // The suggested team, filled into the empty slots: shown in them until the person saves it.
@@ -370,6 +371,7 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
             onEdit={editFromSlot}
             onBackup={backupFromSlot}
             onGive={(role, tier, name) => void actOn({ call: "memberRole", name, role, add: true }, `${name} holds the ${tier} ${roleName(role)} slot too now.`)}
+            onTryAgain={(name) => void actOn({ call: "memberStart", name }, `${name} is ready to take tasks again.`)}
           />
           <SuggestLine suggestion={suggestion} onSuggest={() => void suggest()}>
             {suggestion && suggestion.fills.length > 0 ? (

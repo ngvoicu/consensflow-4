@@ -88,6 +88,7 @@ fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
         left: None,
         ended_at_start: Vec::new(),
         others_at_start: Vec::new(),
+        told_trust: false,
     }
 }
 
@@ -307,4 +308,138 @@ async fn lifecycle_channel_never_drops_status_transitions_under_heavy_pty_output
             "Working transition observed without subsequent Done: {states:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn unavailable_model_refusal_records_cooldown_shown_in_member_view_and_cleared_on_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+
+    let project_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("p".to_owned()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("p"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".to_owned(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "mock".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    let w1 = rt.board.ledger().member_by_name(1, "w1").unwrap().unwrap();
+    let refusal = cf_harness::record::Refusal {
+        refused: cf_harness::record::Refused::ModelUnavailable,
+        said: "404 model_not_found: gpt-retired".to_owned(),
+        at_ms: Some(10_000),
+        resets_at_ms: None,
+    };
+    let refused = Refused::of(&refusal, 10_000);
+    assert!(refused.reason.contains("unavailable or has been moved"), "{}", refused.reason);
+    let until = Refused::cooldown_until(&refusal, 10_000);
+    assert_eq!(until, 10_000 + MANUAL_COOLDOWN_MS);
+    rt.board.record_cooldown(w1.id, until, &refused.reason).unwrap();
+
+    // BoardView exposes cooldown_reason and cooldown_until_ms on MemberView.
+    let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show).unwrap() else {
+        panic!("expected Board");
+    };
+    let view = board.members.iter().find(|m| m.name == "w1").unwrap();
+    assert_eq!(view.cooldown_reason.as_deref(), Some("its model is unavailable or has been moved"));
+    assert_eq!(view.cooldown_until_ms, Some(until));
+
+    // "Try again now" (MemberStart) clears the cooldown immediately.
+    rt.handle(None, Some("p"), None, None, BoardCall::MemberStart { name: "w1".to_owned() }).unwrap();
+    let BoardReply::Board { board } = rt.handle(None, Some("p"), None, None, BoardCall::Show).unwrap() else {
+        panic!("expected Board");
+    };
+    let view = board.members.iter().find(|m| m.name == "w1").unwrap();
+    assert_eq!(view.cooldown_reason, None);
+    assert_eq!(view.cooldown_until_ms, None);
+}
+
+#[tokio::test]
+async fn claude_folder_trust_osc_notifies_person_once_without_screen_scraping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+
+    let project_dir = tmp.path().join("claude-proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    rt.handle(
+        None,
+        None,
+        None,
+        None,
+        BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("cp".to_owned()) },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some("cp"),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".to_owned(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    let chief = rt.board.ledger().member_by_name(1, "chief").unwrap().unwrap();
+    let key = PaneKey::own(chief.id);
+    let mut live = dummy_live_pane("p-claude", "rg-claude", Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0));
+    live.started_on.0 = "claude".to_owned();
+    rt.slots().insert(key, TerminalSlot { live: Some(live), ..Default::default() });
+
+    let perm_block = cf_proto::Osc7501Record {
+        state: ProgramState::Blocked,
+        kind: Some(cf_proto::BlockedKind::Permission),
+        app: None,
+        id: None,
+        progress: None,
+        msg: Some("Do you trust the files in this folder?".to_owned()),
+    };
+    assert!(BoardRuntime::is_claude_trust_block(&perm_block, rt.claude_trust_eligible(key, "p-claude")));
+    // Non-claude harness and auth blocks are never misclassified as Claude folder trust.
+    assert!(!BoardRuntime::is_claude_trust_block(&perm_block, (false, true, false)));
+    let auth_block = cf_proto::Osc7501Record {
+        state: ProgramState::Blocked,
+        kind: Some(cf_proto::BlockedKind::Auth),
+        app: None,
+        id: None,
+        progress: None,
+        msg: None,
+    };
+    assert!(!BoardRuntime::is_claude_trust_block(&auth_block, (true, true, false)));
+
+    // First call sends exactly one board note to the person naming the project directory; second is a no-op.
+    assert!(rt.notify_claude_trust_once(key, "p-claude"));
+    assert!(!rt.notify_claude_trust_once(key, "p-claude"));
+    let for_you = rt.board.ledger().unread_for_person(1).unwrap();
+    assert_eq!(for_you.len(), 1);
+    assert!(for_you[0].body.contains("one-time folder trust"), "{}", for_you[0].body);
+    assert!(for_you[0].body.contains("claude-proj"), "{}", for_you[0].body);
+    assert!(for_you[0].body.contains("cf4 screen chief"), "{}", for_you[0].body);
 }

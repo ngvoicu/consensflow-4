@@ -545,4 +545,9 @@ impl Board {
         self.ledger.member_cooldown_clear(member_id)?;
         Ok(())
     }
+
+    /// Returns the active cooldown on `member_id`, if any, as of the board clock (`TEAM-34`).
+    pub fn active_cooldown(&self, member_id: i64) -> Result<Option<cf_ledger::MemberCooldown>, BoardError> {
+        Ok(self.ledger.member_cooldown_active(member_id, self.now())?)
+    }
 }

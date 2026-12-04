@@ -425,9 +425,11 @@ impl BoardRuntime {
                 let member = board.member_change_runs(caller, project, &name, &runs)?;
                 // The later of the two acts stands: a Switch that waited is not done, where
                 // what the member runs on was changed (a Save of its own hands alone is no
-                // such change).
+                // such change). Changing harness/model/effort also clears any active cooldown
+                // (`TEAM-34`).
                 if before != Some((member.harness.clone(), self.runs_on(&member))) {
                     board.ledger().switch_clear(member.id)?;
+                    warn_err("clear_cooldown_change", board.clear_cooldown(member.id));
                 }
                 self.change_when_at_rest(&member);
                 Ok(BoardReply::MemberChanged { member: self.member_view(&member, true)? })
@@ -516,6 +518,7 @@ impl BoardRuntime {
                     member.id,
                     &cf_ledger::Switch { harness, model, effort, model_name, asked_at_ms: SystemClock.now_ms() },
                 )?;
+                warn_err("clear_cooldown_switch", board.clear_cooldown(member.id));
                 // The later of the two acts stands: a change that waited for rest is not made.
                 let has_terminal = {
                     let mut slots = self.slots();

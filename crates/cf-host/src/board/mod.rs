@@ -193,6 +193,9 @@ struct LivePane {
     ended_at_start: Vec<String>,
     /// The rest of what was said of it.
     others_at_start: Vec<String>,
+    /// Whether the person has already been notified once about a Claude Code folder-trust
+    /// permission prompt on this terminal (`TEAM-35`).
+    told_trust: bool,
 }
 
 /// Single brief retry window when a harness flushes its transcript record slightly after
@@ -302,6 +305,12 @@ const REFUSAL_MOST: u64 = 1024 * 1024;
 /// How far a harness's clock, as its record says the time, may be behind the host's.
 const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
 
+/// Fallback cooldown when a provider reports quota exhaustion without a reset timestamp (`TEAM-34`).
+const DEFAULT_QUOTA_COOLDOWN_MS: u64 = 15 * 60 * 1000;
+/// Cooldown for account credits or a moved/unavailable model until the person acts
+/// ("Try again now" or changing the member's model) (`TEAM-34`).
+const MANUAL_COOLDOWN_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
 /// resets, where its record says), and what its harness wrote of it, masked.
 struct Refused {
@@ -320,8 +329,22 @@ impl Refused {
                 None => "its quota ran out".to_owned(),
             },
             cf_harness::record::Refused::Credits => "its account is out of credit".to_owned(),
+            cf_harness::record::Refused::ModelUnavailable => "its model is unavailable or has been moved".to_owned(),
         };
         Self { reason, said: cf_harness::models::masked(&refusal.said) }
+    }
+
+    /// Epoch timestamp until which routed tasks should bypass this member for its backup (`TEAM-34`).
+    fn cooldown_until(refusal: &cf_harness::record::Refusal, now_ms: u64) -> u64 {
+        match refusal.refused {
+            cf_harness::record::Refused::Quota => refusal
+                .resets_at_ms
+                .filter(|at| *at > now_ms)
+                .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_QUOTA_COOLDOWN_MS)),
+            cf_harness::record::Refused::Credits | cf_harness::record::Refused::ModelUnavailable => {
+                now_ms.saturating_add(MANUAL_COOLDOWN_MS)
+            }
+        }
     }
 
     /// Both, on one line, for a task moved to a backup.
@@ -333,6 +356,9 @@ impl Refused {
 /// How long a harness may wait to be signed in before its member is taken not to be able to
 /// run its task: agy asks to sign in for a moment as it starts, and gets over it by itself.
 const SIGN_IN_STANDS: Duration = Duration::from_secs(4);
+/// How long a Claude Code permission block stands before notifying the person once that one-time
+/// folder trust is needed (`TEAM-35`).
+const TRUST_NOTICE_STANDS: Duration = Duration::from_secs(2);
 
 fn way_of(door: &DeliveryDoor) -> Way {
     match door {

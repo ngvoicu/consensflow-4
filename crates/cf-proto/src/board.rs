@@ -426,6 +426,15 @@ pub struct MemberView {
     /// `status` and `held` above are the first's (its oldest task's).
     #[serde(default)]
     pub terminals: Vec<TerminalView>,
+    /// Why new routed tasks are currently bypassing this member for its backup (quota, credits,
+    /// or an unavailable model), cleared on expiry, model change, or "Try again now" (`TEAM-34`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cooldown_reason: Option<String>,
+    /// Milliseconds since epoch when the active cooldown expires (`TEAM-34`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub cooldown_until_ms: Option<u64>,
 }
 
 /// One terminal of a member's: the Chief's or a lead's own, or one task's.

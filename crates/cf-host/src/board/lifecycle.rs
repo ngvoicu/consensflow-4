@@ -984,6 +984,7 @@ impl BoardRuntime {
                 left: said_line(&seen_to.ended, &seen_to.others),
                 ended_at_start: seen_to.ended,
                 others_at_start: seen_to.others,
+                told_trust: false,
             },
             pane,
         ))

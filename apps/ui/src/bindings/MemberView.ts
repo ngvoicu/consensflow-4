@@ -89,4 +89,13 @@ note: string | null,
  * those that have a pane, running or ended with its last screen kept. `pane_id`, `running`,
  * `status` and `held` above are the first's (its oldest task's).
  */
-terminals: Array<TerminalView>, };
+terminals: Array<TerminalView>, 
+/**
+ * Why new routed tasks are currently bypassing this member for its backup (quota, credits,
+ * or an unavailable model), cleared on expiry, model change, or "Try again now" (`TEAM-34`).
+ */
+cooldownReason?: string, 
+/**
+ * Milliseconds since epoch when the active cooldown expires (`TEAM-34`).
+ */
+cooldownUntilMs?: number, };

@@ -314,6 +314,22 @@ pub fn coordinator_attention_body(role: MemberRole, name: &str, why: &str, said:
     }
 }
 
+/// One-time notice sent to the person when Claude Code reports via OSC 7501 that it is blocked
+/// waiting for folder trust in the project directory (`TEAM-35`). ConsensFlow never scrapes
+/// terminal screens or writes into `~/.claude`.
+pub fn folder_trust_body(role: MemberRole, name: &str, dir: &str, task: Option<&str>) -> String {
+    let who = role_subject(role, name);
+    let screen = match (role.takes_tasks(), task) {
+        (true, Some(task)) => format!("cf4 screen {name} {task}"),
+        _ => format!("cf4 screen {name}"),
+    };
+    format!(
+        "{who} (Claude Code) is waiting for one-time folder trust for {dir}. Open its terminal \
+         ({screen}) and trust this folder once so it can continue (ConsensFlow does not write to \
+         ~/.claude or scrape terminal screens)."
+    )
+}
+
 /// `a`, `a and b`, `a, b and c`.
 pub fn and_list(items: &[String]) -> String {
     match items {

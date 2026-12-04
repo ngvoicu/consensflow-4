@@ -740,6 +740,33 @@ impl Board {
         })
     }
 
+    /// Sends a one-time notice to the person when a Claude Code pane reports via OSC 7501
+    /// that it is blocked waiting for one-time folder trust (`TEAM-35`).
+    pub fn tell_folder_trust_needed(&self, member_id: i64, task_id: Option<i64>) -> Result<bool, BoardError> {
+        self.ledger.atomic(|| {
+            let Some(member) = self.ledger.member(member_id)? else {
+                return Ok(false);
+            };
+            let Some(project) = self.ledger.project(member.project_id)? else {
+                return Ok(false);
+            };
+            let task = task_id.map(task_label);
+            self.send(
+                &NewMessage {
+                    project_id: member.project_id,
+                    to: Party::Person,
+                    from: Party::Board,
+                    task_id,
+                    kind: MessageKind::Note,
+                    body: &text::folder_trust_body(member.role, &member.name, &project.dir, task.as_deref()),
+                    reply_to: None,
+                },
+                self.now(),
+            )?;
+            Ok(true)
+        })
+    }
+
     /// A lead's open features eligible for turn-end check (none unread, no delegated tasks still
     /// running, no unanswered question on them).
     fn lead_idle_features(&self, lead: &Member) -> Result<Vec<Task>, BoardError> {

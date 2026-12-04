@@ -14,6 +14,8 @@ export interface SlotCard {
   runsOn: string;
   state: string;
   backup: string | null;
+  /** Active cooldown reason bypassing this member for its backup (`TEAM-34`). */
+  cooldown?: string | null;
   /** From the suggested team, not saved yet: its Remove takes it out of the suggestion. */
   suggested?: boolean;
 }
@@ -35,6 +37,7 @@ export function SlotGrid({
   onEdit,
   onBackup,
   onGive,
+  onTryAgain,
 }: {
   cards: SlotCard[];
   /** What is open in a role's row: a member's form, or a backup's. */
@@ -47,6 +50,8 @@ export function SlotGrid({
   onBackup: (name: string, act: "add" | "change" | "remove") => void;
   /** An empty slot given to a member of its tier, as another role of its: Project settings'. */
   onGive?: (role: TakingRole, tier: Tier, name: string) => void;
+  /** Clears an active quota/credit/unavailable-model cooldown early (`TEAM-34`). */
+  onTryAgain?: (name: string) => void;
 }) {
   // The member chosen in each empty slot's "give it to", by the slot's words.
   const [giving, setGiving] = useState<Record<string, string>>({});
@@ -63,8 +68,14 @@ export function SlotGrid({
             <span className="member-name">@{card.name}</span>
             <span className="member-meta">{card.runsOn}</span>
             <span className="member-meta">{card.state}</span>
+            {card.cooldown ? <span className="member-meta member-cooldown">on cooldown: {card.cooldown}</span> : null}
             {card.backup ? <span className="member-meta">backup @{card.backup}</span> : null}
             <span className="slot-tools">
+              {card.own && card.cooldown && onTryAgain ? (
+                <button type="button" className="quiet-button" aria-label={`Try ${card.name} again now`} onClick={() => onTryAgain(card.name)}>
+                  Try again now
+                </button>
+              ) : null}
               <button type="button" className="quiet-button" aria-label={`Remove ${roleName(role)} from ${card.name}`} onClick={() => onRemove(card)}>
                 Remove
               </button>

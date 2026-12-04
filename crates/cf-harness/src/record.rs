@@ -337,6 +337,8 @@ pub enum Refused {
     Quota,
     /// The account's credit or billing: nothing but the person resets it.
     Credits,
+    /// The configured model was moved, deprecated, retired, or is unavailable on this account.
+    ModelUnavailable,
 }
 
 /// The refusal the last turn of a conversation ended in, read from its harness's record.
@@ -353,18 +355,21 @@ pub struct Refusal {
 
 /// What a refusal is, from what its line says: a status, a harness's or provider's code, and
 /// its words. Credits first (OpenAI's `insufficient_quota` comes as a 429 and resets with
-/// nothing); then a limit that resets. A refusal for a moment (a 5xx, an overloaded model), a
-/// login and any other error are none of these.
+/// nothing); then a limit that resets; then a moved, deprecated, or unavailable model. A refusal
+/// for a moment (a 5xx, an overloaded model), a login and any other error are none of these.
 pub fn refused_for(status: Option<u16>, code: Option<&str>, words: &str) -> Option<Refused> {
     let status = status.or_else(|| status_in(words));
     let code = code.map(str::to_ascii_lowercase);
     let words = words.to_ascii_lowercase();
     let coded = |codes: &[&str]| code.as_deref().is_some_and(|code| codes.contains(&code));
     let said = |phrases: &[&str]| phrases.iter().any(|phrase| words.contains(phrase));
+    let model_404 = (status == Some(404) || code.as_deref() == Some("not_found_error")) && words.contains("model");
     if status == Some(402) || coded(&CREDIT_CODES) || said(&CREDIT_WORDS) {
         Some(Refused::Credits)
     } else if status == Some(429) || coded(&QUOTA_CODES) || said(&QUOTA_WORDS) {
         Some(Refused::Quota)
+    } else if coded(&MODEL_CODES) || said(&MODEL_WORDS) || model_404 {
+        Some(Refused::ModelUnavailable)
     } else {
         None
     }
@@ -392,6 +397,19 @@ const QUOTA_CODES: [&str; 5] =
 /// subscription's usage limit, and Gemini/Devin rate-limit or quota exhaustion text.
 const QUOTA_WORDS: [&str; 5] =
     ["out of extra usage", "usage limit", "resource_exhausted", "rate limit exceeded", "quota exceeded"];
+/// The codes of a moved, deprecated, or unavailable model (`TEAM-34`).
+const MODEL_CODES: [&str; 3] = ["model_not_found", "model_deprecated", "model_unavailable"];
+/// The same in a provider's words (`TEAM-34`).
+const MODEL_WORDS: [&str; 8] = [
+    "model_not_found",
+    "model_deprecated",
+    "model is not supported",
+    "model is no longer supported",
+    "model has been deprecated",
+    "does not exist or you do not have access",
+    "unknown model",
+    "invalid model",
+];
 
 /// A refusal's words on one line, held to 300 characters.
 pub(crate) fn one_line(words: &str) -> String {
@@ -495,8 +513,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_is_credits_or_a_quota_by_its_status_its_code_or_its_words_and_nothing_else_is() {
-        use Refused::{Credits, Quota};
+    fn a_refusal_is_credits_quota_or_unavailable_model_and_nothing_else_is() {
+        use Refused::{Credits, ModelUnavailable, Quota};
         /// A refusal's status, its code, its words, and what it is.
         type Case<'a> = (Option<u16>, Option<&'a str>, &'a str, Option<Refused>);
         let cases: &[Case<'_>] = &[
@@ -515,8 +533,33 @@ mod tests {
             (None, None, "API error 402 [request_id=x]: Billing verification failed. (billing_error)", Some(Credits)),
             (None, None, "This request requires more credits, or fewer max_tokens.", Some(Credits)),
             (None, None, "Your credit balance is too low to access the Anthropic API.", Some(Credits)),
-            // Neither: a refusal for a moment, a login, a bad request, and words that only
-            // mention a limit.
+            // A moved, deprecated, or unavailable model (`TEAM-34`).
+            (Some(404), Some("model_not_found"), "The model `gpt-4o-old` does not exist", Some(ModelUnavailable)),
+            (
+                None,
+                Some("not_found_error"),
+                "model: claude-3-5-sonnet-20240620",
+                Some(ModelUnavailable),
+            ),
+            (
+                None,
+                None,
+                "API Error: 404 {\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"model: claude-old\"}}",
+                Some(ModelUnavailable),
+            ),
+            (
+                Some(404),
+                None,
+                "models/gemini-1.5-pro is not found for API version v1beta",
+                Some(ModelUnavailable),
+            ),
+            (None, Some("model_deprecated"), "Model retired", Some(ModelUnavailable)),
+            (None, None, "The selected model is no longer supported on this endpoint.", Some(ModelUnavailable)),
+            (None, None, "Unknown model: openai/gpt-removed", Some(ModelUnavailable)),
+            // Neither: a refusal for a moment, a login, a non-model 404, a bad request, and words
+            // that only mention a limit.
+            (Some(404), None, "File not found on server", None),
+            (Some(404), Some("not_found_error"), "endpoint /v1/batches/123 not found", None),
             (Some(529), Some("overloaded_error"), "Overloaded", None),
             (None, Some("server_overloaded"), "Selected model is at capacity.", None),
             (None, None, "503 Service Unavailable", None),

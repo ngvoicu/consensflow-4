@@ -203,6 +203,9 @@ pub fn board(view: &BoardView) -> String {
         if let Some(why) = &member.held {
             let _ = write!(out, "  held: {why}");
         }
+        if let Some(why) = &member.cooldown_reason {
+            let _ = write!(out, "  cooldown: {why} (clear with: cf4 team start {})", member.name);
+        }
         if let Some(note) = &member.note {
             let _ = write!(out, "  note: {note}");
         }
@@ -696,6 +699,8 @@ mod tests {
             status: None,
             unread: 0,
             held: None,
+            cooldown_reason: None,
+            cooldown_until_ms: None,
         };
         // A stop that could not end everything does not say the terminal is ended.
         let stopped = |all_ended| reply(&BoardReply::MemberStopped { member: member(false), all_ended });
@@ -737,6 +742,8 @@ mod tests {
             status: None,
             unread: u32::from(held.is_some()),
             held: held.map(str::to_owned),
+            cooldown_reason: None,
+            cooldown_until_ms: None,
         };
         let text = board(&BoardView {
             project: ProjectView {
@@ -871,6 +878,8 @@ mod tests {
             status: None,
             unread: 0,
             held: None,
+            cooldown_reason: None,
+            cooldown_until_ms: None,
         };
         // Devin's launch id holds the effort: the model is shown as Devin lists it.
         assert_eq!(runs_on(&member(Some("swe-2-1-low"), Some("swe-2-1"), Some("low"))), "devin (swe-2-1 · low)");

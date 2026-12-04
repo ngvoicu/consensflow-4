@@ -200,6 +200,22 @@ describe("Project settings: the team's slots", () => {
     await press(page, "Save");
     expect(calls.filter((call) => call.call === "memberChange")).toMatchObject([{ name: "w1" }]);
   });
+
+  it("shows an active cooldown on a slot card and clears it with Try again now", async () => {
+    const cooled = [
+      member("w1", {
+        roles: ["worker"],
+        cooldownReason: "its model is unavailable or has been moved",
+        cooldownUntilMs: 9_999_999_999_999,
+      }),
+    ];
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(cooled)} onChanged={() => undefined} onClose={() => undefined} />);
+    const card = cell(page, "standard worker").querySelector(".slot-card");
+    expect(words(card)).toContain("on cooldown: its model is unavailable or has been moved");
+    await press(page, "Try w1 again now");
+    expect(calls.filter((call) => call.call === "memberStart")).toEqual([{ call: "memberStart", name: "w1" }]);
+    expect(words(page.querySelector("[role=status]"))).toBe("w1 is ready to take tasks again.");
+  });
 });
 
 describe("Project settings: an empty slot given to a member of its tier", () => {

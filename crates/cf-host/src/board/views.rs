@@ -78,6 +78,11 @@ impl BoardRuntime {
             Some(of) => ledger.member(of)?.map(|of| of.name),
             None => None,
         };
+        let cooldown = self.board.active_cooldown(member.id)?;
+        let (cooldown_reason, cooldown_until_ms) = match cooldown {
+            Some(cd) => (Some(cd.reason), Some(cd.until_ms)),
+            None => (None, None),
+        };
         Ok(MemberView {
             name: member.name.clone(),
             role: member.role,
@@ -101,6 +106,8 @@ impl BoardRuntime {
             switching_to,
             note: (!note.is_empty()).then(|| note.join("; ")),
             terminals,
+            cooldown_reason,
+            cooldown_until_ms,
         })
     }
 

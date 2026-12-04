@@ -475,6 +475,8 @@ mod tests {
             switching_to: None,
             note: None,
             terminals: Vec::new(),
+            cooldown_reason: None,
+            cooldown_until_ms: None,
         }
     }
 
