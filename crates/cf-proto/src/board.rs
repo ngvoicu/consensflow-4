@@ -197,6 +197,8 @@ pub enum TaskState {
     /// A lead's feature, sent back with a defect after it was finished. Its lead fixes it
     /// beside whatever feature it holds now, and finishes it again.
     Reopened,
+    /// Cancelled before completion by its owner, Chief, or the person (`ARCH-21`).
+    Cancelled,
 }
 
 /// Why a message on the board was kept and never brought to its member.
@@ -439,6 +441,19 @@ pub struct TaskView {
     /// The role and tier it was given by, when the board picked its member: with no member
     /// yet, it waits in that tier's line for the first of them to be free.
     pub routed: Option<RouteView>,
+    /// The assignee's role, when assigned, so standalone task rendering knows a lead's feature
+    /// even without the full team list (`ARCH-18`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assignee_role: Option<MemberRole>,
+    /// The lead feature (`T-<n>`) this task belongs to, when created by a lead (`ARCH-21`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_feature_id: Option<String>,
+    /// Prerequisite tasks (`T-<n>`) that must finish before this task runs (`ARCH-21`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub needs: Option<Vec<String>>,
 }
 
 /// The role and tier a task was given by.
@@ -680,6 +695,11 @@ pub enum BoardCall {
     Say {
         to: String,
         body: String,
+        /// For a taking member holding multiple concurrent tasks, routes the note to that task's
+        /// terminal (`ARCH-19`).
+        #[serde(default)]
+        #[ts(optional)]
+        task_id: Option<String>,
     },
     /// A task written, and given: to the member named (`assignee`), or to the member of the
     /// slot named, a role (a worker when none is named) and tier, or it waits for one there.
@@ -691,6 +711,11 @@ pub enum BoardCall {
         tier: Option<Tier>,
         #[serde(default)]
         role: Option<MemberRole>,
+        /// Optional prerequisite tasks (`T-<n>`) that must reach Finished/Checked before this task
+        /// is released from `lined` (`ARCH-21`).
+        #[serde(default)]
+        #[ts(optional)]
+        needs: Option<Vec<String>>,
     },
     TaskAssign {
         task_id: String,
@@ -726,6 +751,13 @@ pub enum BoardCall {
     TaskFinish {
         task_id: Option<String>,
         result: String,
+    },
+    /// Cancels an unfinished task or feature, stopping its terminal and revoking its grant (`ARCH-21`).
+    TaskCancel {
+        task_id: String,
+        #[serde(default)]
+        #[ts(optional)]
+        reason: Option<String>,
     },
     Inbox,
     /// Every message written to the person in the project, read or not, oldest first. Marks
@@ -889,6 +921,10 @@ pub enum BoardReply {
     },
     /// A task whose result was accepted.
     Accept {
+        task: TaskView,
+    },
+    /// A task or feature cancelled before completion (`ARCH-21`).
+    TaskCancelled {
         task: TaskView,
     },
     /// The calling member's current live role brief and content revision.

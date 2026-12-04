@@ -1,240 +1,25 @@
 //! The board as an MCP server on stdin and stdout: the same calls as the command line, for a
 //! harness that reaches tools through MCP. One JSON-RPC message per line.
+//!
+//! Tool definitions, role visibility, argument validation, and error codes live in
+//! [`crate::catalog`] so CLI and MCP stay in lockstep (`ARCH-18`).
 
 use std::io::{BufRead, Write};
 
-use cf_proto::{BoardCall, MemberRole, Tier};
+use cf_proto::{BoardCall, MemberRole};
 use serde_json::{json, Value};
 
+use crate::catalog::{self, CatalogError};
+
 const PROTOCOL: &str = "2025-06-18";
+const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// The tools a member is offered: the ones its role may use, and no others.
-fn tools(role: MemberRole) -> Value {
-    let chief = role == MemberRole::Chief;
-    let text = |what: &str| json!({ "type": "string", "description": what });
-    let nothing = json!({ "type": "object", "properties": {} });
-    let inbox = json!({
-        "name": "inbox_read",
-        "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox: it does what the command `cf4 inbox` does, and it reaches the board where a sandbox keeps a command from it.",
-        "inputSchema": nothing
-    });
-    let ask = json!({
-        "name": "ask",
-        "description": if chief { "Ask the person a question." } else { "Ask the Chief a question when you are blocked." },
-        "inputSchema": if role == MemberRole::Lead {
-            json!({
-                "type": "object",
-                "properties": {
-                    "question": text("Your question"),
-                    "task_id": text("The feature it is about (T-<n>): needed when one was sent back to you; without it, the one you hold")
-                },
-                "required": ["question"]
-            })
-        } else {
-            json!({
-                "type": "object",
-                "properties": { "question": text("Your question") },
-                "required": ["question"]
-            })
-        }
-    });
-    let say = json!({
-        "name": "say",
-        "description": if role.coordinates() {
-            "Write to a team member by its name, or to the person as \"you\".".to_owned()
-        } else {
-            format!("Write to whoever gave you your task something that needs no answer. {}", cf_engine::text::NOTES_GO)
-        },
-        "inputSchema": {
-            "type": "object",
-            "properties": { "to": text("A team member's name, or \"you\""), "body": text("The text") },
-            "required": ["to", "body"]
-        }
-    });
-    if role.takes_tasks() {
-        return json!([
-            inbox,
-            {
-                "name": "task_show",
-                "description": "Read the task you hold again: its brief, its state, its copy.",
-                "inputSchema": nothing
-            },
-            {
-                "name": "task_finish",
-                "description": "Report the result of the task you hold, in one line. It does what the command `cf4 task finish` does.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "result": text("The result, in one line") },
-                    "required": ["result"]
-                }
-            },
-            ask,
-            say
-        ]);
-    }
-    let task = |name: &str, what: &str| {
-        json!({
-            "name": name,
-            "description": what,
-            "inputSchema": {
-                "type": "object",
-                "properties": { "task_id": text("The task (T-<n>)") },
-                "required": ["task_id"]
-            }
-        })
-    };
-    let held = [
-        json!({
-            "name": "task_show",
-            "description": "Read the feature you hold again: its brief and its state.",
-            "inputSchema": nothing
-        }),
-        json!({
-            "name": "task_finish",
-            "description": "Finish a feature of yours, in one line: what was asked, what changed, what you checked and how, any gap you know of. Its one result goes to the Chief, and you are free for your next. It does what the command `cf4 task finish` does.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": text("The feature (T-<n>): needed when one was sent back to you; without it, the one you hold"),
-                    "result": text("The result, in one line")
-                },
-                "required": ["result"]
-            }
-        }),
-    ];
-    let open = json!({
-        "name": "feature_open",
-        "description": "Put the feature you were briefed on onto the board: you hold it, and its one result goes to the Chief when you finish it. It does what the command `cf4 feature open` does.",
-        "inputSchema": {
-            "type": "object",
-            "properties": { "title": text("A short title"), "brief": text("What was asked, complete") },
-            "required": ["title", "brief"]
-        }
-    });
-    let mut list = vec![
-        inbox,
-        json!({ "name": "board_show", "description": "See the team members, their live status, and the tasks.", "inputSchema": nothing }),
-        json!({
-            "name": "task_new",
-            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a role and tier holds one team member and the task goes to it (to the nearest tier of the role held where that one is not, never into critical unless asked), or waits for it while there is none or it is stopped; or with `to`, to one member by name. A task its member cannot run goes to that member's backup. A member is given each task at once, beside what it holds, in a terminal of its own. Members work in the project's folder.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "title": text("A short title"),
-                    "brief": text("What to do, complete enough to be done alone"),
-                    "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
-                    "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"], "description": "Who does it: a worker changes the project's files; a frontend designer decides and builds how screens look; an architect designs before it is built; a researcher finds what is asked and says where; an advisor answers a question; a reviewer reviews and reports; a tester runs and tests; an integrator brings accepted work together; the image designer draws an image to a drawing order (no tier). A worker when none is named" },
-                    "to": text("A member's name, to give it to that member instead")
-                },
-                "required": ["title", "brief"]
-            }
-        }),
-        json!({
-            "name": "task_assign",
-            "description": "Give a task that is in the backlog to a worker.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "task_id": text("The task (T-<n>)"), "member": text("The worker's name") },
-                "required": ["task_id", "member"]
-            }
-        }),
-        task(
-            "task_accept",
-            "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there.",
-        ),
-        json!({
-            "name": "task_rework",
-            "description": "Send a done task back to its worker with what to change; or, for the Chief, a lead's finished feature back to its lead with the defect, beside what it holds now.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "task_id": text("The task (T-<n>)"), "note": text("What to change") },
-                "required": ["task_id", "note"]
-            }
-        }),
-        json!({
-            "name": "answer",
-            "description": "Answer a question that was put to you.",
-            "inputSchema": {
-                "type": "object",
-                "properties": { "message_id": text("The question (m-<n>)"), "body": text("Your answer") },
-                "required": ["message_id", "body"]
-            }
-        }),
-        ask,
-        say,
-    ];
-    if role == MemberRole::Lead {
-        list.insert(2, open);
-        list.extend(held);
-    }
-    if role == MemberRole::Chief {
-        list.insert(
-            6,
-            json!({
-                "name": "task_check",
-                "description": "Record what you verified yourself of a lead's finished feature: it is shown checked, and the person is told. It does what the command `cf4 task check` does.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": { "task_id": text("The feature (T-<n>)"), "what": text("What you verified yourself, and how") },
-                    "required": ["task_id", "what"]
-                }
-            }),
-        );
-    }
-    Value::Array(list)
-}
-
-fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, String> {
-    let offered = tools(role).as_array().is_some_and(|list| list.iter().any(|tool| tool["name"] == name));
-    if !offered {
-        return Err(format!("the board has no tool named {name} for this team member"));
-    }
-    let need = |key: &str| {
-        arguments.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("{name} needs {key}"))
-    };
-    // An argument that may be left out. One that is given and is not text is refused, not
-    // taken as left out: a name of work passed as a number would otherwise merge whatever
-    // the board last showed.
-    let may = |key: &str| match arguments.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.clone())),
-        Some(other) => {
-            Err(format!("{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done."))
-        }
-    };
-    Ok(match name {
-        "inbox_read" => BoardCall::Inbox,
-        "board_show" => BoardCall::Show,
-        "task_show" => BoardCall::TaskShow { task_id: None },
-        "task_finish" => BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")? },
-        "task_check" => BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")? },
-        "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
-        "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
-        "say" => BoardCall::Say { to: need("to")?, body: need("body")? },
-        "task_new" => BoardCall::TaskNew {
-            title: need("title")?,
-            brief: need("brief")?,
-            assignee: may("to")?,
-            tier: may("tier")?
-                .map(|word| {
-                    Tier::from_word(&word)
-                        .ok_or(format!("a work tier is critical, complex, standard or light, not {word}"))
-                })
-                .transpose()?,
-            role: may("role")?
-                .map(|word| {
-                    MemberRole::from_word(&word)
-                        .filter(|role| role.takes_tasks())
-                        .ok_or(format!("a task's role is {}, not {word}", MemberRole::taking_words()))
-                })
-                .transpose()?,
-        },
-        "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
-        "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")? },
-        "feature_open" => BoardCall::FeatureOpen { title: need("title")?, brief: need("brief")? },
-        "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
-        other => return Err(format!("the board has no tool named {other} for this team member")),
-    })
+/// Negotiates the MCP protocol version: echoes the client's requested version when supported,
+/// otherwise returns the server's preferred [`PROTOCOL`].
+fn negotiate_protocol(requested: Option<&str>) -> &'static str {
+    requested
+        .and_then(|version| SUPPORTED_PROTOCOLS.iter().copied().find(|supported| *supported == version))
+        .unwrap_or(PROTOCOL)
 }
 
 /// Whom the server serves, and what its harness needs of it.
@@ -291,8 +76,9 @@ pub fn serve_as(
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
             "initialize" => {
+                let protocol = negotiate_protocol(params.get("protocolVersion").and_then(Value::as_str));
                 let mut result = json!({
-                    "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL),
+                    "protocolVersion": protocol,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "cf-board", "version": env!("CARGO_PKG_VERSION") }
                 });
@@ -310,17 +96,23 @@ pub fn serve_as(
                 Ok(result)
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools(role) })),
+            "tools/list" => Ok(json!({ "tools": catalog::tools_for(role) })),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
                 let session = session_key.and_then(|key| params.get("_meta")?.get(key)?.as_str()).map(str::to_owned);
-                let called = call_for(role, name, &arguments).and_then(|call| board(call, session));
-                let (text, failed) = match called {
-                    Ok(text) => (text, false),
-                    Err(why) => (why, true),
+                let outcome = match catalog::call_for(role, name, &arguments) {
+                    Ok(call) => board(call, session).map_err(|why| CatalogError::new(CatalogError::BOARD_REFUSED, why)),
+                    Err(err) => Err(err),
                 };
-                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": failed }))
+                match outcome {
+                    Ok(text) => Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false })),
+                    Err(err) => Ok(json!({
+                        "content": [{ "type": "text", "text": err.display_text() }],
+                        "isError": true,
+                        "_meta": { "errorCode": err.code }
+                    })),
+                }
             }
             other => Err(json!({ "code": -32601, "message": format!("no method {other}") })),
         };
@@ -378,12 +170,25 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["inbox_read", "task_show", "task_finish", "ask", "say"]);
-        let say = &answers[1]["result"]["tools"][4]["description"];
+        assert_eq!(names, ["inbox_read", "role_read", "task_show", "task_finish", "ask", "say"]);
+        let say = &answers[1]["result"]["tools"][5]["description"];
         assert!(say.as_str().unwrap().contains(cf_engine::text::NOTES_GO), "{say}");
         assert_eq!(answers[2]["result"]["isError"], false);
         assert_eq!(answers[2]["result"]["content"][0]["text"], "T-1  done  w1  Say hi");
         assert_eq!(seen, vec![BoardCall::TaskFinish { task_id: None, result: "hello.txt says hi".to_owned() }]);
+    }
+
+    #[test]
+    fn unsupported_protocol_version_negotiates_to_server_preferred_version() {
+        let answers = talk(
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}),
+                json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            ],
+            &mut |_| Ok(String::new()),
+        );
+        assert_eq!(answers[0]["result"]["protocolVersion"], PROTOCOL);
+        assert_eq!(answers[1]["result"]["protocolVersion"], "2024-11-05");
     }
 
     #[test]
@@ -414,7 +219,7 @@ mod tests {
 
     #[test]
     fn a_coordinator_is_told_a_task_by_role_and_tier_goes_to_its_slots_member_or_waits_for_it() {
-        let tools = tools(MemberRole::Chief);
+        let tools = catalog::tools_for(MemberRole::Chief);
         let task_new = tools.as_array().unwrap().iter().find(|tool| tool["name"] == "task_new").unwrap();
         let told = task_new["description"].as_str().unwrap();
         for said in [told, crate::args::USAGE] {
@@ -439,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_and_a_bad_call_come_back_as_the_tools_own_error() {
+    fn a_refusal_and_a_bad_call_come_back_as_structured_tool_errors() {
         let answers = talk(
             &[
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_finish","arguments":{"result":"x"}}}),
@@ -450,9 +255,15 @@ mod tests {
             &mut |_| Err("this team member holds no such task".to_owned()),
         );
         assert_eq!(answers[0]["result"]["isError"], true);
-        assert_eq!(answers[0]["result"]["content"][0]["text"], "this team member holds no such task");
-        assert_eq!(answers[1]["result"]["content"][0]["text"], "ask needs question");
+        assert_eq!(answers[0]["result"]["_meta"]["errorCode"], CatalogError::BOARD_REFUSED);
+        assert!(answers[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("this team member holds no such task"));
+        assert_eq!(answers[1]["result"]["_meta"]["errorCode"], CatalogError::MISSING_ARGUMENT);
+        assert!(answers[1]["result"]["content"][0]["text"].as_str().unwrap().contains("ask needs question"));
         assert_eq!(answers[2]["result"]["isError"], true);
+        assert_eq!(answers[2]["result"]["_meta"]["errorCode"], CatalogError::UNKNOWN_TOOL);
         assert_eq!(answers[3]["error"]["code"], -32601);
     }
 
@@ -479,12 +290,16 @@ mod tests {
             names(&chief[0]),
             [
                 "inbox_read",
+                "role_read",
                 "board_show",
+                "history",
                 "task_new",
                 "task_assign",
+                "task_show",
                 "task_accept",
                 "task_rework",
                 "task_check",
+                "task_cancel",
                 "answer",
                 "ask",
                 "say"
@@ -505,8 +320,7 @@ mod tests {
         assert_eq!(worker[1]["result"]["isError"], true);
         assert_eq!(asked, 0);
 
-        // A lead coordinates and holds its feature: the Chief's tools, opening a feature, and
-        // reading and finishing the one it holds.
+        // A lead coordinates and holds its feature: the coordinator tools plus feature_open and task_finish.
         let open = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"feature_open","arguments":{"title":"Say hi","brief":"hello.txt"}}});
         let mut called = Vec::new();
         let lead = talk_as(
@@ -521,17 +335,20 @@ mod tests {
             names(&lead[0]),
             [
                 "inbox_read",
+                "role_read",
                 "board_show",
+                "history",
                 "feature_open",
                 "task_new",
                 "task_assign",
+                "task_show",
+                "task_finish",
                 "task_accept",
                 "task_rework",
+                "task_cancel",
                 "answer",
                 "ask",
-                "say",
-                "task_show",
-                "task_finish"
+                "say"
             ]
         );
         assert_eq!(

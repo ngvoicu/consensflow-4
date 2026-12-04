@@ -3,20 +3,38 @@
 
 use cf_proto::{MemberRole, MessageKind};
 
-/// The one short line that tells a pane it has something to read. It is the only text the
-/// board ever puts into a terminal or a harness's own door; the message itself is fetched.
+/// The one short line that tells a CLI-only pane it has something to read.
 pub const POINTER: &str = "Read your board inbox with cf4 inbox.";
 
+/// The one short line that tells an MCP-enabled pane it has something to read (`ARCH-19`).
+pub const POINTER_MCP: &str = "Read your board inbox with inbox_read.";
+
+/// Returns the appropriate inbox pointer line for a harness based on whether it receives
+/// the `cf-board` MCP server at launch (`ARCH-19`).
+pub fn pointer(supports_mcp: bool) -> &'static str {
+    if supports_mcp {
+        POINTER_MCP
+    } else {
+        POINTER
+    }
+}
+
+/// Whether `line` (already trimmed) is one of the board's inbox pointer lines.
+pub fn is_pointer(line: &str) -> bool {
+    line == POINTER || line == POINTER_MCP
+}
+
+/// The delivery channel through which an agent called the board (`ARCH-18`), so tool guidance
+/// recommends MCP tool names for MCP calls and `cf4` commands for CLI calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Cli,
+    Mcp,
+}
+
 /// What a team member's agent is told about its place on the board, once, when it is
-/// started: one file for each role, in `roles/`, as ConsensFlow 3 keeps them, and the rule
-/// for the one folder everybody works in after it. Each adapter adds it to the harness's
-/// own instructions the way that harness allows.
-///
-/// A Chief's and a lead's say whether it does the work with its own hands (`own_hands`) or
-/// has it done by workers; a worker's says nothing of it.
-///
-/// A Chief's and a lead's say which roles it may ask for, and when to ask for each: only the
-/// roles its team holds (`held`), as ConsensFlow 3 tells its chief only of roles a member holds.
+/// started: one file for each role in `roles/`, deduplicated via `shared-taking.md` for all
+/// taking roles, and `one-folder.md` after it (`ARCH-20`).
 pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> String {
     let (text, folder) = (
         match role {
@@ -34,15 +52,21 @@ pub fn role_brief(role: MemberRole, own_hands: bool, held: &[MemberRole]) -> Str
         },
         include_str!("../roles/one-folder.md"),
     );
-    let text = text.replace("{notes}", NOTES_GO);
     if role.coordinates() {
+        let has_leads = held.contains(&MemberRole::Lead);
+        let has_chief = held.contains(&MemberRole::Chief);
+        let delegation = coordinator_delegation(role, own_hands, held, has_leads);
+        let lead_check = if role == MemberRole::Chief && has_leads { LEAD_CHECK } else { "" };
+        let chief_or_person = if has_chief { "the Chief" } else { "the person" };
         let text = text
-            .replace("{roles}", &roles_asked(held))
-            .replace("{role_uses}", &role_uses(held))
-            .replace("{leads}", if held.contains(&MemberRole::Lead) { LEADS } else { "" });
+            .replace("{delegation}", &delegation)
+            .replace("{lead_check}", lead_check)
+            .replace("{chief_or_person}", chief_or_person)
+            .replace("{notes}", NOTES_GO);
         format!("{text}- {}\n{folder}", own_hands_brief(role, own_hands))
     } else {
-        format!("{text}{folder}")
+        let shared = include_str!("../roles/shared-taking.md").replace("{notes}", NOTES_GO);
+        format!("{text}{shared}{folder}")
     }
 }
 
@@ -57,10 +81,52 @@ const LEADS: &str = "\n- Your team has leads. A feature, a part of the project a
                      asked, complete enough to be done alone>\" --to <the lead's name>. The lead gives its \
                      tasks out to the team itself, and its one result comes to you when it finishes.";
 
-/// The roles a coordinator's team holds, in the team's order, as `--role` takes them.
+/// Shown to a Chief only when the project has at least one Lead (`ARCH-20`).
+const LEAD_CHECK: &str = "\n- When a lead finishes a feature, its one result is brought to you, and the lead has gone \
+                          on to its next. What you check of it, and when, is yours to decide: read the actual files, \
+                          and run what shows it works. When you have verified it yourself, record what you verified: \
+                          cf4 task check <T-n> \"<what you verified, and how>\". The board shows it checked and tells \
+                          the person; a lead's feature is checked, not accepted. If you find a defect, now or later, \
+                          send it to the lead: cf4 task rework <T-n> \"<the defect, and how to see it>\". The lead \
+                          fixes it beside whatever it is doing now, and its new finish brings you one new result.";
+
+/// Coordinator delegation bullet: full routing & role-uses catalog when `own_hands` is off,
+/// or trimmed concise form when `own_hands` is on at launch (`ARCH-20`).
+fn coordinator_delegation(role: MemberRole, own_hands: bool, held: &[MemberRole], has_leads: bool) -> String {
+    let roles = roles_asked(held);
+    let leads = if role == MemberRole::Chief && has_leads { LEADS } else { "" };
+    if own_hands {
+        return format!(
+            "- If the person asks you to delegate work, use: cf4 task new \"<title>\" --brief \"<what to do>\" \
+             --tier <critical|complex|standard|light> --role <{roles}> (or --to <name> [--role <role>], and \
+             --needs <T-1,T-2> for prerequisite tasks).{leads}\n"
+        );
+    }
+    let shared_note = if role == MemberRole::Lead {
+        "Team members are shared with the other leads; each task runs in its own concurrent terminal, and a task waits in line only when its slot is empty, its member is stopped, or prerequisites named with --needs are unfinished."
+    } else {
+        "Each task runs in its own concurrent terminal on the slot's member; a task waits in line only when its slot is empty, its member is stopped, or prerequisites named with --needs are unfinished."
+    };
+    let uses = role_uses(held);
+    format!(
+        "- To have work done, name the role and the tier it needs: cf4 task new \"<title>\" --brief \"<what to do, \
+         complete enough to be done alone>\" --tier <critical|complex|standard|light> --role <{roles}>. With no \
+         --role it is a worker's. A task goes to critical only when you ask for critical: keep it for a critical \
+         review, architecture, a hard problem, or an important question; another tier nobody holds goes to the \
+         nearest one held below critical. cf4 board shows each member's role and tier. To give a task to one member \
+         by name instead: --to <name> [--role <role>]. To wait on prerequisite tasks before starting: --needs \
+         <T-1,T-2>. {shared_note} To assign a backlog or waiting task manually: cf4 task assign <T-n> <name>{uses}{leads}\n"
+    )
+}
+
+/// The tiered roles a coordinator's team holds, in the team's order, as `--tier ... --role` takes them.
+/// Excludes `designer` because an image designer has no tier and uses its own tier-less command (`ARCH-20`).
 fn roles_asked(held: &[MemberRole]) -> String {
-    let words: Vec<&str> =
-        MemberRole::TAKING.iter().filter(|role| held.contains(role)).map(|role| role.word()).collect();
+    let words: Vec<&str> = MemberRole::TAKING
+        .iter()
+        .filter(|role| **role != MemberRole::Designer && held.contains(role))
+        .map(|role| role.word())
+        .collect();
     if words.is_empty() {
         "worker".to_owned()
     } else {
@@ -117,12 +183,18 @@ fn own_hands_brief(role: MemberRole, on: bool) -> String {
     }
 }
 
-/// Written to a Chief or a lead when the person turns its "do with your own hands" on or off.
-pub fn own_hands_note(on: bool) -> String {
+/// Written to a Chief or a lead when the person turns its "do with your own hands" on or off (`ARCH-20`).
+pub fn own_hands_note(role: MemberRole, on: bool) -> String {
+    let finish = if role == MemberRole::Lead && on {
+        " You still put each feature on the board and finish it there: cf4 feature open, then cf4 task finish."
+    } else {
+        ""
+    };
     if on {
-        "The person turned \"do with your own hands\" on: from now on, do the work yourself, \
-         in this folder. Give a task to a worker only when the person asks you to."
-            .to_owned()
+        format!(
+            "The person turned \"do with your own hands\" on: from now on, do the work yourself, \
+             in this folder. Give a task to a worker only when the person asks you to.{finish}"
+        )
     } else {
         "The person turned \"do with your own hands\" off: from now on, have the work done by \
          workers, as tasks. Do not do a worker's task yourself unless the person asks you to."
@@ -194,12 +266,15 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
         [one] => (
             one.clone(),
             "it",
-            format!("cf4 task finish {one} \"<one line: what was asked, what changed, what you checked and how>\""),
+            format!(
+                "cf4 task finish {one} \"<what was asked, what changed, what you checked and how, and any known gap>\""
+            ),
         ),
         _ => (
             and_list(features),
             "each",
-            "cf4 task finish <T-n> \"<one line: what was asked, what changed, what you checked and how>\"".to_owned(),
+            "cf4 task finish <T-n> \"<what was asked, what changed, what you checked and how, and any known gap>\""
+                .to_owned(),
         ),
     };
     format!(
@@ -207,6 +282,36 @@ pub fn finished_yet_body(features: &[String], to: &str) -> String {
          finish {them}: {finish}. Only that brings the result to {to}. If there is more to do, go on \
          with it."
     )
+}
+
+/// Sent once to the Chief (or person when there is no Chief) when a Lead stays silent after
+/// its `finished_yet_body` nudge (`ARCH-21`).
+pub fn lead_silent_escalation_body(lead: &str, features: &[String], for_person: bool) -> String {
+    let named = and_list(features);
+    let follow = if for_person {
+        format!("Write to it with: cf4 say {lead} \"<what to do>\", or inspect its terminal with: cf4 screen {lead}.")
+    } else {
+        format!("Write to it with: cf4 say {lead} \"<what to do>\".")
+    };
+    format!(
+        "Lead {lead} ended its turn again with {named} open and no delegated tasks running, after one reminder \
+         to finish. {follow}"
+    )
+}
+
+/// Durable attention alert sent to the person when a coordinator (Chief or Lead) hits a
+/// standing harness error or quota/credit refusal (`ARCH-21`).
+pub fn coordinator_attention_body(role: MemberRole, name: &str, why: &str, said: Option<&str>) -> String {
+    let who = role_subject(role, name);
+    let head = format!("Coordinator needs attention: {who} cannot continue ({why}).");
+    let tail = format!(
+        "Look at its terminal with: cf4 screen {name}, or switch its model/harness with: cf4 team switch {name} \
+         --harness <harness> --model <model>."
+    );
+    match said.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(said) => format!("{head}\nWhat its harness said:\n{}\n{tail}", quoted(said)),
+        None => format!("{head} {tail}"),
+    }
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -256,7 +361,7 @@ pub fn standing_task(task: &str, title: &str, brief: &str, sent_back: &[&str], r
         )),
         None => text.push_str(
             "\n\nGo on with it in this folder; what you had done is still here. When the work \
-             is done, run: cf4 task finish \"<the result in one line>\". If you are blocked, \
+             is done, run: cf4 task finish \"<result>\". If you are blocked, \
              run: cf4 ask \"<your question>\".",
         ),
     }
@@ -278,6 +383,8 @@ pub enum Unread {
 pub struct TroubleWith<'a> {
     pub task: &'a str,
     pub worker: &'a str,
+    /// Actual role of the member (`ARCH-20`), so leads/reviewers/designers are never mislabelled "Worker".
+    pub role: MemberRole,
     /// What of the task its worker has not read.
     pub unread: Unread,
     /// The person reads this; else the Chief does.
@@ -287,13 +394,42 @@ pub struct TroubleWith<'a> {
     pub reported_before: bool,
 }
 
-/// What the reader of a note of a worker's harness may do about it: the person looks at its
-/// terminal; the Chief cannot, and asks the person, or writes to the worker once it is over.
-fn look_at(worker: &str, task: &str, with: &TroubleWith<'_>) -> String {
+/// Capitalized subject phrase for a member in board notices (`ARCH-20`):
+/// e.g. `"The Chief (chief)"`, `"Lead lead1"`, `"Worker w1"`, `"Reviewer r1"`, `"Frontend designer fe1"`.
+fn role_subject(role: MemberRole, name: &str) -> String {
+    match role {
+        MemberRole::Chief => format!("The Chief ({name})"),
+        other => format!("{} {name}", capitalised(other.name())),
+    }
+}
+
+/// Lowercase role phrase for mid-sentence references: `"the Chief (chief)"`, `"lead lead1"`, `"worker w1"`.
+fn role_object(role: MemberRole, name: &str) -> String {
+    match role {
+        MemberRole::Chief => format!("the Chief ({name})"),
+        other => format!("{} {name}", other.name()),
+    }
+}
+
+/// How to address a member with `cf4 say`: includes `--task <T-n>` for taking members (`ARCH-19`).
+fn say_to_cmd(member: &str, role: MemberRole, task: Option<&str>) -> String {
+    match (role.takes_tasks(), task) {
+        (true, Some(task)) => format!("cf4 say {member} --task {task} \"<what to do>\""),
+        _ => format!("cf4 say {member} \"<what to do>\""),
+    }
+}
+
+/// What the reader of a note of a member's harness may do about it: the person looks at its
+/// terminal; the Chief cannot, and asks the person, or writes to the member once it is over.
+fn look_at(worker: &str, role: MemberRole, task: &str, with: &TroubleWith<'_>) -> String {
     if with.for_the_person {
-        format!("Look at its terminal: cf4 screen {worker} {task}.")
+        if role.takes_tasks() {
+            format!("Look at its terminal: cf4 screen {worker} {task}.")
+        } else {
+            format!("Look at its terminal: cf4 screen {worker}.")
+        }
     } else {
-        "What its terminal shows is the person's to look at: cf4 say you \"<what you want of them>\".".to_owned()
+        "What its terminal shows is the person's to look at: cf4 say person \"<what you want of them>\".".to_owned()
     }
 }
 
@@ -307,22 +443,25 @@ fn reported(with: &TroubleWith<'_>) -> &'static str {
     }
 }
 
-/// What whoever decides on a task is told when its worker is not getting on. Each command
+/// What whoever decides on a task is told when its holder is not getting on. Each command
 /// named is one the reader may run: the Chief cannot look at a terminal or start a member.
-/// What is offered is what would help: a line to a worker whose terminal is stuck is not
+/// What is offered is what would help: a line to a member whose terminal is stuck is not
 /// told to it, and is not offered.
 pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>) -> String {
     use crate::board::Trouble;
-    let TroubleWith { task, worker, .. } = *with;
+    let TroubleWith { task, worker, role, .. } = *with;
+    let subj = role_subject(role, worker);
+    let obj = role_object(role, worker);
+    let say_cmd = say_to_cmd(worker, role, Some(task));
     match trouble {
         Trouble::Silent { said_then, said_after, first_line } => {
             let head = format!(
-                "Worker {worker} ended its turn on {task} without reporting a result or \
+                "{subj} ended its turn on {task} without reporting a result or \
                  asking a question, after one reminder."
             );
             let tail = format!(
-                "{task} is still open: only its worker's own report marks it done. \
-                 Write to it with: cf4 say {worker} \"<what to do>\"."
+                "{task} is still open: only its assignee's own report marks it done. \
+                 Write to it with: {say_cmd}."
             );
             // The same words twice are said once.
             let said_after = said_after.filter(|after| Some(*after) != *said_then);
@@ -375,10 +514,10 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
                 (false, _) => why,
             };
             let what = match with.unread {
-                Unread::Given => format!("{task} has not reached worker {worker}: {why}."),
-                Unread::SentBack => format!("{task}, sent back to worker {worker}, has not reached it: {why}."),
+                Unread::Given => format!("{task} has not reached {obj}: {why}."),
+                Unread::SentBack => format!("{task}, sent back to {obj}, has not reached it: {why}."),
                 Unread::Later => format!(
-                    "Worker {worker}, in the middle of {task}, has not read what was last \
+                    "{subj}, in the middle of {task}, has not read what was last \
                      written to it: {why}."
                 ),
             };
@@ -387,19 +526,20 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             } else {
                 "The board has stopped trying by itself."
             };
-            // Its task's own terminal: a worker has one for each task it holds.
-            let next = what_would_help(worker, &format!("{worker} {task}"), *gave_up, with.for_the_person);
+            // Its task's own terminal: a taking member has one for each task it holds.
+            let terminal = if role.takes_tasks() { format!("{worker} {task}") } else { worker.to_owned() };
+            let next = what_would_help(worker, role, Some(task), &terminal, *gave_up, with.for_the_person);
             format!("{what} {gave_up_how} {next}")
         }
         Trouble::HarnessError { said } => {
             let head = format!(
-                "Worker {worker}'s harness reported an error while it held {task}. This is \
+                "{subj}'s harness reported an error while it held {task}. This is \
                  the harness's own error, not a question that waits for an answer."
             );
-            let (look, reported) = (look_at(worker, task, with), reported(with));
+            let (look, reported) = (look_at(worker, role, task, with), reported(with));
             let tail = format!(
                 "{task} is still open: {reported}. {look} Once the error is over, a \
-                 line to it starts a turn: cf4 say {worker} \"<what to do>\"."
+                 line to it starts a turn: {say_cmd}."
             );
             match said {
                 Some(said) if !said.trim().is_empty() => format!(
@@ -411,26 +551,26 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
             }
         }
         Trouble::Refused { why, said } => {
-            let (look, reported) = (look_at(worker, task, with), reported(with));
+            let (look, reported) = (look_at(worker, role, task, with), reported(with));
             format!(
-                "Worker {worker}'s provider refused its turn while it held {task}: {why}.\nWhat \
+                "{subj}'s provider refused its turn while it held {task}: {why}.\nWhat \
                  its harness said (not a report, and not the board's words):\n{}\n{task} is still \
                  open: {reported}. {look} Once the limit resets or credit is added, a line to it \
-                 starts a turn: cf4 say {worker} \"<what to do>\".",
+                 starts a turn: {say_cmd}.",
                 quoted(said)
             )
         }
         Trouble::TerminalEnded => {
             // A line to it gives it something to read, and a member with something to read
             // is started: the Chief's own line does it, and so does the person's.
-            let line = format!("A line to it starts it again: cf4 say {worker} \"<what to do>\"");
+            let line = format!("A line to it starts it again: {say_cmd}");
             let next = if with.for_the_person {
                 format!("{line}; or start it with: cf4 team start {worker}.")
             } else {
                 format!("{line}.")
             };
             format!(
-                "Worker {worker}'s terminal ended while {task} was under way, and nothing \
+                "{subj}'s terminal ended while {task} was under way, and nothing \
                  waits that would start it. {next}"
             )
         }
@@ -442,16 +582,27 @@ pub fn trouble_body(with: &TroubleWith<'_>, trouble: &crate::board::Trouble<'_>)
 /// began, or its harness did not take the message, nothing more is told until the person
 /// has had a hand in its terminal; one that could not be started, the person starts.
 /// `terminal`: how `cf4 screen` names its terminal (`w1 T-7` for a task's).
-fn what_would_help(member: &str, terminal: &str, gave_up: crate::delivery::GaveUp, for_the_person: bool) -> String {
+fn what_would_help(
+    member: &str,
+    role: MemberRole,
+    task: Option<&str>,
+    terminal: &str,
+    gave_up: crate::delivery::GaveUp,
+    for_the_person: bool,
+) -> String {
     use crate::delivery::GaveUp;
-    let ask_the_person = "cf4 say you \"<what you want of them>\"";
+    let ask_the_person = "cf4 say person \"<what you want of them>\"";
+    let say_cmd = match (role.takes_tasks(), task) {
+        (true, Some(task)) => format!("cf4 say {member} --task {task} \"<text>\""),
+        _ => format!("cf4 say {member} \"<text>\""),
+    };
     match (gave_up, for_the_person) {
         (GaveUp::NotRead, true) => format!(
-            "A new line to it is told to it once more: cf4 say {member} \"<text>\". Its \
+            "A new line to it is told to it once more: {say_cmd}. Its \
              terminal: cf4 screen {terminal}."
         ),
         (GaveUp::NotRead, false) => format!(
-            "A new line to it is told to it once more: cf4 say {member} \"<text>\". Only the \
+            "A new line to it is told to it once more: {say_cmd}. Only the \
              person can look at its terminal: {ask_the_person}."
         ),
         (GaveUp::Stuck, true) => format!(
@@ -473,8 +624,8 @@ fn what_would_help(member: &str, terminal: &str, gave_up: crate::delivery::GaveU
 
 /// What whoever was told a member was not reached is told when it reads after all: what was
 /// said before is over, and nobody need look into it.
-pub fn read_after_all_body(member: &str, is_chief: bool, task: Option<&str>) -> String {
-    let who = if is_chief { format!("The Chief ({member})") } else { format!("Worker {member}") };
+pub fn read_after_all_body(member: &str, role: MemberRole, task: Option<&str>) -> String {
+    let who = role_subject(role, member);
     match task {
         Some(task) => format!(
             "{who} has now read what had not got to it: {task} is with it. What was said of \
@@ -486,16 +637,16 @@ pub fn read_after_all_body(member: &str, is_chief: bool, task: Option<&str>) -> 
 
 /// What is said of a member that holds no work under way and has not read what was written
 /// to it: of the Chief to the person, since whatever its workers report waits there; of a
-/// worker to whoever leads it.
+/// lead or worker to whoever leads it.
 pub fn unread_body(
     member: &str,
-    is_chief: bool,
+    role: MemberRole,
     why: &str,
     gave_up: crate::delivery::GaveUp,
     for_the_person: bool,
 ) -> String {
-    let who = if is_chief { format!("The Chief ({member})") } else { format!("Worker {member}") };
-    let waits = if is_chief { " What its workers report waits there until it reads." } else { "" };
+    let who = role_subject(role, member);
+    let waits = if role == MemberRole::Chief { " What its workers report waits there until it reads." } else { "" };
     let stopped = gave_up == crate::delivery::GaveUp::Stopped;
     let why = match (stopped, for_the_person) {
         (true, true) => "you stopped it",
@@ -509,7 +660,7 @@ pub fn unread_body(
     };
     format!(
         "{who} has not read what was last written to it: {why}.{waits} {gave_up_how} {}",
-        what_would_help(member, member, gave_up, for_the_person)
+        what_would_help(member, role, None, member, gave_up, for_the_person)
     )
 }
 
@@ -585,7 +736,7 @@ fn quoted(said: &str) -> String {
 pub fn nudge_body(task: &str) -> String {
     format!(
         "Your turn ended and {task} is not finished. Reading it was not the work: do it now, in \
-         this folder. When the work is done, run: cf4 task finish \"<the result in one line>\". \
+         this folder. When the work is done, run: cf4 task finish \"<result>\". \
          If you are blocked, run: cf4 ask \"<your question>\"."
     )
 }
@@ -596,7 +747,7 @@ pub fn nudge_body(task: &str) -> String {
 pub fn started_again_body(task: &str) -> String {
     format!(
         "Your terminal was started again while {task} was under way. Go on with it now. When \
-         the work is done, run: cf4 task finish \"<the result in one line>\". If you are \
+         the work is done, run: cf4 task finish \"<result>\". If you are \
          blocked, run: cf4 ask \"<your question>\"."
     )
 }
@@ -615,29 +766,68 @@ pub fn ended_at_start_body(ended: &str) -> String {
     )
 }
 
-/// Said to an agent under a note the person wrote to it.
+/// Said to an agent under a note the person wrote to it (CLI default).
 pub const FROM_THE_PERSON: &str = "The person you work for wrote this to you. Do what it asks \
-of you now. To tell the person something, run: cf4 say you \"<text>\".";
+of you now. To tell the person something, run: cf4 say person \"<text>\".";
 
-/// What an agent can do about a message it has just read, when there is something to do.
-/// `from_lead`: the message is from a lead, whose result is its feature's.
+/// Channel-aware footer under a note the person wrote (`ARCH-18`).
+pub fn from_the_person(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Cli => FROM_THE_PERSON,
+        Channel::Mcp => {
+            "The person you work for wrote this to you. Do what it asks of you now. To tell the \
+             person something, call `say` with `to: \"person\"`."
+        }
+    }
+}
+
+/// What an agent can do about a message it has just read, when there is something to do (CLI default).
 pub fn guidance(kind: MessageKind, task: Option<&str>, message: &str, from_lead: bool) -> Option<String> {
-    match (kind, task) {
-        (MessageKind::Task, Some(task)) => Some(format!(
+    guidance_for(Channel::Cli, kind, task, message, from_lead)
+}
+
+/// Channel-aware action guidance (`ARCH-18`): recommends MCP tool calls on `Channel::Mcp`
+/// and `cf4` commands on `Channel::Cli`.
+pub fn guidance_for(
+    channel: Channel,
+    kind: MessageKind,
+    task: Option<&str>,
+    message: &str,
+    from_lead: bool,
+) -> Option<String> {
+    match (channel, kind, task) {
+        (Channel::Cli, MessageKind::Task, Some(task)) => Some(format!(
             "This is yours to do now: reading it is not the work. Work in this folder, the \
-             project's own. When the work is done, run: cf4 task finish {task} \"<the \
-             result in one line>\". If you are blocked, run: cf4 ask \"<your question>\"."
+             project's own. When the work is done, run: cf4 task finish {task} \"<result>\". \
+             If you are blocked, run: cf4 ask \"<your question>\"."
         )),
-        (MessageKind::Result, Some(task)) if from_lead => Some(format!(
+        (Channel::Mcp, MessageKind::Task, Some(task)) => Some(format!(
+            "This is yours to do now: reading it is not the work. Work in this folder, the \
+             project's own. When the work is done, call `task_finish` (for {task}). \
+             If you are blocked, call `ask`."
+        )),
+        (Channel::Cli, MessageKind::Result, Some(task)) if from_lead => Some(format!(
             "When you have verified it yourself, record what you verified with: cf4 task check \
              {task} \"<what you verified, and how>\". To send a defect back: cf4 task rework {task} \
              \"<the defect, and how to see it>\"."
         )),
-        (MessageKind::Result, Some(task)) => Some(format!(
+        (Channel::Mcp, MessageKind::Result, Some(task)) if from_lead => Some(format!(
+            "When you have verified it yourself, record what you verified by calling `task_check` \
+             with `task_id: \"{task}\"`. To send a defect back, call `task_rework` with `task_id: \"{task}\"`."
+        )),
+        (Channel::Cli, MessageKind::Result, Some(task)) => Some(format!(
             "Accept it with: cf4 task accept {task}, or send it back with: cf4 task rework \
              {task} \"<what to change>\"."
         )),
-        (MessageKind::Question, _) => Some(format!("Answer with: cf4 answer {message} \"<your answer>\".")),
+        (Channel::Mcp, MessageKind::Result, Some(task)) => Some(format!(
+            "Accept it by calling `task_accept` with `task_id: \"{task}\"`, or send it back with `task_rework`."
+        )),
+        (Channel::Cli, MessageKind::Question, _) => {
+            Some(format!("Answer with: cf4 answer {message} \"<your answer>\"."))
+        }
+        (Channel::Mcp, MessageKind::Question, _) => {
+            Some(format!("Answer by calling `answer` with `message_id: \"{message}\"`."))
+        }
         _ => None,
     }
 }
@@ -753,11 +943,138 @@ pub fn handover_body(h: &Handover<'_>) -> String {
             out.push_str(&format!("- {line}\n"));
         }
     }
-    out.push_str("\nThen tell the person, in one line, that you have taken over and what you see as next.");
+    out.push_str("\nThen tell the person that you have taken over and what you see as next.");
     out
 }
 
 fn capitalised(words: &str) -> String {
     let mut chars = words.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delivery::GaveUp;
+    use crate::Trouble;
+
+    /// Rendered-prompt matrix verifying every role × (`own_hands`, `has_chief`, `has_leads`,
+    /// `has_designer`) has zero unfilled placeholders, zero false concurrency claims, zero
+    /// `"in one line"` constraints, and exact role/team accuracy (`ARCH-20`, `ARCH-22`).
+    #[test]
+    fn prompt_matrix_renders_cleanly_for_every_role_and_configuration() {
+        let team_shapes: &[(&str, &[MemberRole])] = &[
+            ("empty", &[]),
+            ("chief_only", &[MemberRole::Chief]),
+            ("lead_only", &[MemberRole::Lead]),
+            ("chief_and_lead", &[MemberRole::Chief, MemberRole::Lead]),
+            (
+                "full_team_with_designer",
+                &[MemberRole::Chief, MemberRole::Lead, MemberRole::Worker, MemberRole::Reviewer, MemberRole::Designer],
+            ),
+        ];
+        let all_roles = std::iter::once(MemberRole::Chief)
+            .chain(std::iter::once(MemberRole::Lead))
+            .chain(MemberRole::TAKING.iter().copied());
+        for role in all_roles {
+            for own_hands in [false, true] {
+                for &(shape, held) in team_shapes {
+                    let rendered = role_brief(role, own_hands, held);
+                    assert!(!rendered.is_empty(), "{role:?} / {own_hands} / {shape}");
+                    for bad in ["{", "}", "in one line", "one task at a time", "cf4 say you"] {
+                        assert!(
+                            !rendered.contains(bad),
+                            "{role:?} (own_hands={own_hands}, {shape}) contained forbidden {bad:?}:\n{rendered}"
+                        );
+                    }
+                    // Designer must NEVER appear inside `--tier ... --role <...>`!
+                    if let Some(after) = rendered.split("--role <").nth(1) {
+                        if let Some(inside) = after.split('>').next() {
+                            assert!(
+                                !inside.contains("designer"),
+                                "designer leaked into --tier --role list for {role:?} ({shape}): {inside}"
+                            );
+                        }
+                    }
+                    // Reviewers must have numbered-findings instruction.
+                    if role == MemberRole::Reviewer {
+                        assert!(rendered.contains("numbered"), "reviewer missing numbered findings: {rendered}");
+                    }
+                    // Coordinators always have history, task show, task cancel, and role commands.
+                    if role.coordinates() {
+                        for cmd in ["cf4 history", "cf4 task show", "cf4 task cancel", "cf4 role"] {
+                            assert!(rendered.contains(cmd), "{role:?} missing {cmd}:\n{rendered}");
+                        }
+                        let has_leads = held.contains(&MemberRole::Lead);
+                        if role == MemberRole::Chief {
+                            assert_eq!(rendered.contains("cf4 task check"), has_leads, "chief lead_check ({shape})");
+                        }
+                        if role == MemberRole::Lead {
+                            let has_chief = held.contains(&MemberRole::Chief);
+                            if has_chief {
+                                assert!(rendered.contains("goes to the Chief"), "lead with chief ({shape})");
+                            } else {
+                                assert!(rendered.contains("goes to the person"), "lead without chief ({shape})");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_aware_guidance_and_pointers_match_cli_vs_mcp() {
+        assert_eq!(pointer(false), POINTER);
+        assert_eq!(pointer(true), POINTER_MCP);
+        assert!(is_pointer(POINTER) && is_pointer(POINTER_MCP) && !is_pointer("hello"));
+
+        let cli_task = guidance_for(Channel::Cli, MessageKind::Task, Some("T-1"), "m-1", false).unwrap();
+        assert!(cli_task.contains("cf4 task finish") && cli_task.contains("cf4 ask"), "{cli_task}");
+        let mcp_task = guidance_for(Channel::Mcp, MessageKind::Task, Some("T-1"), "m-1", false).unwrap();
+        assert!(
+            mcp_task.contains("`task_finish`") && mcp_task.contains("`ask`") && !mcp_task.contains("cf4 "),
+            "{mcp_task}"
+        );
+
+        let mcp_result = guidance_for(Channel::Mcp, MessageKind::Result, Some("T-2"), "m-2", false).unwrap();
+        assert!(mcp_result.contains("`task_accept`") && mcp_result.contains("`task_rework`"), "{mcp_result}");
+        let mcp_lead_result = guidance_for(Channel::Mcp, MessageKind::Result, Some("T-2"), "m-2", true).unwrap();
+        assert!(
+            mcp_lead_result.contains("`task_check`") && mcp_lead_result.contains("`task_rework`"),
+            "{mcp_lead_result}"
+        );
+
+        assert!(from_the_person(Channel::Cli).contains("cf4 say person"));
+        assert!(from_the_person(Channel::Mcp).contains("`say`") && !from_the_person(Channel::Mcp).contains("cf4 "));
+    }
+
+    #[test]
+    fn role_labels_and_own_hands_note_are_accurate() {
+        let lead_note = own_hands_note(MemberRole::Lead, true);
+        assert!(lead_note.contains("cf4 feature open") && lead_note.contains("cf4 task finish"), "{lead_note}");
+        let chief_note = own_hands_note(MemberRole::Chief, true);
+        assert!(!chief_note.contains("feature open"), "{chief_note}");
+
+        let unread = unread_body("lead1", MemberRole::Lead, "stopped", GaveUp::Stopped, true);
+        assert!(unread.starts_with("Lead lead1 has not read") && !unread.contains("Worker lead1"), "{unread}");
+
+        let read_back = read_after_all_body("r1", MemberRole::Reviewer, Some("T-4"));
+        assert!(read_back.starts_with("Reviewer r1 has now read"), "{read_back}");
+
+        let trouble = trouble_body(
+            &TroubleWith {
+                task: "T-3",
+                worker: "r1",
+                role: MemberRole::Reviewer,
+                unread: Unread::Given,
+                for_the_person: false,
+                reported_before: false,
+            },
+            &Trouble::HarnessError { said: Some("boom") },
+        );
+        assert!(trouble.starts_with("Reviewer r1's harness reported"), "{trouble}");
+        assert!(trouble.contains("cf4 say r1 --task T-3"), "{trouble}");
+        assert!(trouble.contains("cf4 say person"), "{trouble}");
+    }
 }

@@ -40,4 +40,4 @@ more: number,
  * again because it asked again: an answer that was lost on its way is not a
  * message lost. Nothing new is among them.
  */
-again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, };
+again: boolean, } | { "reply": "accept", task: TaskView, } | { "reply": "taskCancelled", task: TaskView, } | { "reply": "roleBrief", brief: string, revision: number, };

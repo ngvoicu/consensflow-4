@@ -9,41 +9,58 @@ cf4: the ConsensFlow board from the command line
 
 For an agent on the team
   cf4 inbox                           read what is new for you
-  cf4 task show                       read the task you hold again
-  cf4 task finish \"<result>\"          report your task's result, in one line
-  cf4 ask [T-n] \"<question>\"          ask whoever gave you your work (the Chief asks the
+  cf4 role                            read your live role brief and team capabilities
+  cf4 task show [T-n]                 read the task you hold (or a named task) again
+  cf4 task finish [\"<result>\"|-|--file <path>]
+                                      report your task's result (summary, verification, gaps)
+  cf4 ask [T-n] [\"<question>\"|-|--file <path>]
+                                      ask whoever gave you your work (the Chief asks the
                                       person); a lead names the feature it is about when one
                                       was sent back to it
-  cf4 answer <m-n> \"<answer>\"         answer a question put to you
-  cf4 say <name|you> \"<text>\"         write to a team member, or to the person (\"you\"). But for
-                                      the Chief and a lead, it goes to whoever gave you your
-                                      task, whatever name you write
+  cf4 answer <m-n> [\"<answer>\"|-|--file <path>]
+                                      answer a question put to you
+  cf4 say <name|person> [--task <T-n>] [\"<text>\"|-|--file <path>]
+                                      write to a team member (pass --task when a worker holds
+                                      several open tasks), or to the person (\"person\", or
+                                      \"you\"/\"human\"). For taking members, it goes to whoever
+                                      gave you your task, whatever name you write
 
 For a lead
-  cf4 feature open \"<title>\" [--brief \"<text>\"]
+  cf4 feature open \"<title>\" [--brief \"<text>\"|- | --file <path>]
                                       put the feature you were briefed on onto the board: you
                                       hold it
-  cf4 task finish [T-n] \"<result>\"    finish it: its one result goes to the Chief, and you
-                                      are free for your next. Name it when one was sent back
+  cf4 task finish [T-n] [\"<result>\"|-|--file <path>]
+                                      finish it: its result goes to the Chief (or person),
+                                      freeing you for your next. Name it when one was sent back
 
 For the Chief, a lead, and for you
   cf4 board [--watch]                 the team, its live status, and tasks
-  cf4 task new \"<title>\" [--brief \"<text>\"] [--to <name> | --tier <tier> [--role <role>]]
-                                      give it to a member by name, or by tier (critical,
-                                      complex, standard, light) and role (worker, reviewer,
-                                      advisor, tester; a worker with none): a role and tier
-                                      holds one team member, and the task goes to it, or
-                                      waits for it while there is none or it is stopped.
-                                      Each task a member holds has a terminal of its own
+  cf4 task new \"<title>\" [--brief \"<text>\"|- | --file <path>]
+               [--to <name> [--role <role>] | --tier <tier> [--role <role>]]
+               [--needs <T-1,T-2>]
+                                      give it to a member by name (optionally selecting one of
+                                      its roles), or by tier (critical, complex, standard,
+                                      light) and role (worker, frontend, architect, researcher,
+                                      advisor, reviewer, tester, integrator, designer; a worker
+                                      with none): a role and tier holds one team member, and
+                                      the task goes to it, or waits for it while there is none
+                                      or it is stopped. --needs holds the task until
+                                      prerequisites finish. Each task a member holds has a
+                                      terminal of its own
   cf4 task assign <T-n> <name>        give a task to a worker
   cf4 task show [T-n]
   cf4 task accept <T-n>               accept a done task's result: it is finished. The work is
                                       in the project's folder already
-  cf4 task rework <T-n> \"<note>\"      send a done task back, or a lead's finished feature
+  cf4 task rework <T-n> [\"<note>\"|-|--file <path>]
+                                      send a done task back, or a lead's finished feature
                                       to its lead, beside what it holds now
+  cf4 task cancel <T-n> [\"<reason>\"|-|--file <path>]
+                                      cancel an unfinished task or feature, revoking its
+                                      terminal grant and freeing any blocked slot
 
 For the Chief, and for you
-  cf4 task check <T-n> \"<what>\"       record what you verified yourself of a lead's finished
+  cf4 task check <T-n> [\"<what>\"|-|--file <path>]
+                                      record what you verified yourself of a lead's finished
                                       feature: it is shown checked, and the person is told
 
 You only, from a terminal of your own
@@ -149,12 +166,20 @@ pub enum Command {
     Call(BoardCall),
 }
 
+/// External source for a command's text payload (`--file <path>` or `-` stdin, `ARCH-19`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextSource {
+    File(PathBuf),
+    Stdin,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
     pub socket: Option<PathBuf>,
     pub project: Option<String>,
     pub json: bool,
     pub command: Command,
+    pub text_source: Option<TextSource>,
 }
 
 /// The options every command takes: which host, which project, and how to print.
@@ -172,7 +197,6 @@ struct Shape {
 }
 
 fn shape_of(verb: &[&str]) -> Shape {
-    let text = |from| Shape { text_from: Some(from), ..Shape::default() };
     match verb {
         ["board" | "status", ..] => Shape { switches: &["--watch"], ..Shape::default() },
         ["messages", ..] => Shape { switches: &["--all"], ..Shape::default() },
@@ -187,13 +211,19 @@ fn shape_of(verb: &[&str]) -> Shape {
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
         }
-        ["task", "new"] => {
-            Shape { values: &["--brief", "--to", "--tier", "--role"], text_from: Some(2), ..Shape::default() }
+        ["task", "new"] => Shape {
+            values: &["--brief", "--file", "--to", "--tier", "--role", "--needs"],
+            text_from: Some(2),
+            ..Shape::default()
+        },
+        ["feature", "open"] => Shape { values: &["--brief", "--file"], text_from: Some(2), ..Shape::default() },
+        ["ask", ..] => Shape { values: &["--file"], text_from: Some(1), ..Shape::default() },
+        ["say", ..] => Shape { values: &["--task", "--file"], text_from: Some(2), ..Shape::default() },
+        ["answer", ..] | ["task", "finish"] => Shape { values: &["--file"], text_from: Some(2), ..Shape::default() },
+        ["project", "rename" | "describe"] => Shape { text_from: Some(2), ..Shape::default() },
+        ["task", "rework" | "check" | "cancel"] => {
+            Shape { values: &["--file"], text_from: Some(3), ..Shape::default() }
         }
-        ["feature", "open"] => Shape { values: &["--brief"], text_from: Some(2), ..Shape::default() },
-        ["ask", ..] => text(1),
-        ["say" | "answer", ..] | ["project", "rename" | "describe"] | ["task", "finish"] => text(2),
-        ["task", "rework" | "check"] => text(3),
         _ => Shape::default(),
     }
 }
@@ -412,14 +442,76 @@ fn no_more(words: &[String], most: usize, written: &str) -> Result<(), String> {
     }
 }
 
+fn parse_text_or_source(
+    before: &[String],
+    after: &[String],
+    file: Option<String>,
+    what: &str,
+    required: bool,
+) -> Result<(String, Option<TextSource>), String> {
+    if let Some(path) = file {
+        if !before.is_empty() || !after.is_empty() {
+            return Err(format!("pass {what} inline or with --file, not both"));
+        }
+        if path.trim().is_empty() {
+            return Err("--file needs a path".to_owned());
+        }
+        return Ok((String::new(), Some(TextSource::File(PathBuf::from(path)))));
+    }
+    if after.is_empty() && before.len() == 1 && before[0] == "-" {
+        return Ok((String::new(), Some(TextSource::Stdin)));
+    }
+    let combined = [before, after].concat();
+    if required {
+        Ok((text_of(&combined, what)?, None))
+    } else {
+        Ok((combined.join(" "), None))
+    }
+}
+
+fn parse_brief_or_source(brief: Option<String>, file: Option<String>) -> Result<(String, Option<TextSource>), String> {
+    if brief.is_some() && file.is_some() {
+        return Err("pass --brief or --file, not both".to_owned());
+    }
+    if let Some(path) = file {
+        if path.trim().is_empty() {
+            return Err("--file needs a path".to_owned());
+        }
+        return Ok((String::new(), Some(TextSource::File(PathBuf::from(path)))));
+    }
+    if brief.as_deref() == Some("-") {
+        return Ok((String::new(), Some(TextSource::Stdin)));
+    }
+    Ok((brief.unwrap_or_default(), None))
+}
+
+fn parse_needs(raw: Option<String>) -> Result<Option<Vec<String>>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut ids = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err("--needs takes comma-separated task IDs like T-1,T-2".to_owned());
+        }
+        ids.push(trimmed.to_owned());
+    }
+    if ids.is_empty() {
+        return Err("--needs takes comma-separated task IDs like T-1,T-2".to_owned());
+    }
+    Ok(Some(ids))
+}
+
 pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let mut line = Line::read(args)?;
     let socket = line.option("--socket").map(PathBuf::from);
     let project = line.option("--project");
     let json = line.switch("--json");
     if line.asks_for_help() {
-        return Ok(Invocation { socket, project, json, command: Command::Help });
+        return Ok(Invocation { socket, project, json, command: Command::Help, text_source: None });
     }
+    let mut text_source: Option<TextSource> = None;
 
     // The command as it was written, for what is said of it afterwards.
     let written = line.words.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
@@ -438,6 +530,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 project,
                 json,
                 command: Command::SessionRole { role: words.get(1).map(PathBuf::from) },
+                text_source: None,
             })
         }
         ["mcp", ..] => {
@@ -482,6 +575,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 1, "inbox")?;
             Command::Call(BoardCall::Inbox)
         }
+        ["role", ..] => {
+            no_more(&all, 1, "role")?;
+            Command::Call(BoardCall::RoleBrief)
+        }
         ["messages", ..] => {
             no_more(&all, 1, "messages")?;
             if line.switch("--all") {
@@ -491,28 +588,49 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             }
         }
         ["ask", ..] => {
+            let file = line.option("--file");
             // A lead names the feature its question is about first, as a finish does; named
             // before `--` only.
             let before = words.get(1..).unwrap_or(&[]);
             let (task_id, before) = match before.split_first() {
-                Some((first, more)) if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) => {
+                Some((first, more))
+                    if looks_like_a_task(first) && (file.is_some() || !(more.is_empty() && after.is_empty())) =>
+                {
                     (Some(first.clone()), more)
                 }
                 _ => (None, before),
             };
-            Command::Call(BoardCall::Ask {
-                question: text_of(&[before, after.as_slice()].concat(), "the question")?,
-                task_id,
-            })
+            let (question, src) = parse_text_or_source(before, &after, file, "the question", true)?;
+            text_source = src;
+            Command::Call(BoardCall::Ask { question, task_id })
         }
-        ["say", ..] => Command::Call(BoardCall::Say {
-            to: one(&all, 1, "who to write to")?.to_owned(),
-            body: text_of(all.get(2..).unwrap_or(&[]), "the text")?,
-        }),
-        ["answer", ..] => Command::Call(BoardCall::Answer {
-            message_id: one(&all, 1, "which question (m-<n>)")?.to_owned(),
-            body: text_of(all.get(2..).unwrap_or(&[]), "the answer")?,
-        }),
+        ["say", ..] => {
+            let task_id = line.option("--task");
+            let file = line.option("--file");
+            let to = one(&all, 1, "who to write to")?.to_owned();
+            // Words after `<to>`: if `<to>` was before `--`, inline body comes from `words[2..]` + `after`;
+            // if `<to>` itself came after `--`, inline body comes from `after[1..]`.
+            let (before_body, after_body): (&[String], &[String]) = if words.len() >= 2 {
+                (words.get(2..).unwrap_or(&[]), &after)
+            } else {
+                (&[], after.get(1..).unwrap_or(&[]))
+            };
+            let (body, src) = parse_text_or_source(before_body, after_body, file, "the text", true)?;
+            text_source = src;
+            Command::Call(BoardCall::Say { to, body, task_id })
+        }
+        ["answer", ..] => {
+            let file = line.option("--file");
+            let message_id = one(&all, 1, "which question (m-<n>)")?.to_owned();
+            let (before_body, after_body): (&[String], &[String]) = if words.len() >= 2 {
+                (words.get(2..).unwrap_or(&[]), &after)
+            } else {
+                (&[], after.get(1..).unwrap_or(&[]))
+            };
+            let (body, src) = parse_text_or_source(before_body, after_body, file, "the answer", true)?;
+            text_source = src;
+            Command::Call(BoardCall::Answer { message_id, body })
+        }
         ["project", "list"] => {
             no_more(&all, 2, &written)?;
             Command::Call(BoardCall::ProjectList)
@@ -700,22 +818,26 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             })
         }
         ["task", "new"] => {
-            let brief = line.option("--brief").unwrap_or_default();
+            let (brief, src) = parse_brief_or_source(line.option("--brief"), line.option("--file"))?;
+            text_source = src;
             let assignee = line.option("--to");
             let tier = tier_of(line.option("--tier"))?;
             let role = line.option("--role").map(|word| role_of(Some(word))).transpose()?;
+            let needs = parse_needs(line.option("--needs"))?;
             Command::Call(BoardCall::TaskNew {
                 title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
                 brief,
                 assignee,
                 tier,
                 role,
+                needs,
             })
         }
-        ["feature", "open"] => Command::Call(BoardCall::FeatureOpen {
-            title: text_of(all.get(2..).unwrap_or(&[]), "the title")?,
-            brief: line.option("--brief").unwrap_or_default(),
-        }),
+        ["feature", "open"] => {
+            let (brief, src) = parse_brief_or_source(line.option("--brief"), line.option("--file"))?;
+            text_source = src;
+            Command::Call(BoardCall::FeatureOpen { title: text_of(all.get(2..).unwrap_or(&[]), "the title")?, brief })
+        }
         ["task", "assign"] => {
             no_more(&all, 4, &written)?;
             Command::Call(BoardCall::TaskAssign {
@@ -732,29 +854,61 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
             no_more(&all, 3, &written)?;
             Command::Call(BoardCall::TaskAccept { task_id: one(&all, 2, "which task (T-<n>)")?.to_owned() })
         }
-        ["task", "rework"] => Command::Call(BoardCall::TaskRework {
-            task_id: one(&all, 2, "which task (T-<n>)")?.to_owned(),
-            note: text_of(all.get(3..).unwrap_or(&[]), "what to change")?,
-        }),
-        ["task", "check"] => Command::Call(BoardCall::TaskCheck {
-            task_id: one(&all, 2, "which feature (T-<n>)")?.to_owned(),
-            what: text_of(all.get(3..).unwrap_or(&[]), "what you verified yourself, and how")?,
-        }),
+        ["task", "rework"] => {
+            let file = line.option("--file");
+            let task_id = one(&all, 2, "which task (T-<n>)")?.to_owned();
+            let (before_body, after_body): (&[String], &[String]) = if words.len() >= 3 {
+                (words.get(3..).unwrap_or(&[]), &after)
+            } else {
+                (&[], after.get(3 - words.len()..).unwrap_or(&[]))
+            };
+            let (note, src) = parse_text_or_source(before_body, after_body, file, "what to change", true)?;
+            text_source = src;
+            Command::Call(BoardCall::TaskRework { task_id, note })
+        }
+        ["task", "check"] => {
+            let file = line.option("--file");
+            let task_id = one(&all, 2, "which feature (T-<n>)")?.to_owned();
+            let (before_body, after_body): (&[String], &[String]) = if words.len() >= 3 {
+                (words.get(3..).unwrap_or(&[]), &after)
+            } else {
+                (&[], after.get(3 - words.len()..).unwrap_or(&[]))
+            };
+            let (what, src) =
+                parse_text_or_source(before_body, after_body, file, "what you verified yourself, and how", true)?;
+            text_source = src;
+            Command::Call(BoardCall::TaskCheck { task_id, what })
+        }
+        ["task", "cancel"] => {
+            let file = line.option("--file");
+            let task_id = one(&all, 2, "which task (T-<n>)")?.to_owned();
+            let (before_body, after_body): (&[String], &[String]) = if words.len() >= 3 {
+                (words.get(3..).unwrap_or(&[]), &after)
+            } else {
+                (&[], after.get(3 - words.len()..).unwrap_or(&[]))
+            };
+            let (reason_text, src) = parse_text_or_source(before_body, after_body, file, "the reason", false)?;
+            text_source = src;
+            let reason = (!reason_text.trim().is_empty()).then_some(reason_text);
+            Command::Call(BoardCall::TaskCancel { task_id, reason })
+        }
         ["task", "finish"] => {
+            let file = line.option("--file");
             // A task may be named first; without one it is the task the member holds. Named
             // before `--` only: after it every word is the result's, one that looks like a
             // task's name too.
             let before = words.get(2..).unwrap_or(&[]);
             let (task_id, before) = match before.split_first() {
-                Some((first, more)) if looks_like_a_task(first) && !(more.is_empty() && after.is_empty()) => {
+                Some((first, more))
+                    if looks_like_a_task(first) && (file.is_some() || !(more.is_empty() && after.is_empty())) =>
+                {
                     (Some(first.clone()), more)
                 }
                 _ => (None, before),
             };
-            Command::Call(BoardCall::TaskFinish {
-                task_id,
-                result: text_of(&[before, after.as_slice()].concat(), "the result")?,
-            })
+            let (result, src) = parse_text_or_source(before, &after, file, "the result", true)?;
+            text_source = src;
+            Command::Call(BoardCall::TaskFinish { task_id, result })
         }
         other => return Err(format!("cf4 has no command {:?}", other.join(" "))),
     };
@@ -763,7 +917,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     if let Some(unread) = line.options.first().map(|(name, _)| *name).or_else(|| line.switches.first().copied()) {
         return Err(format!("cf4 {written} takes no {unread}. To write {unread} as text, put it after --"));
     }
-    Ok(Invocation { socket, project, json, command })
+    Ok(Invocation { socket, project, json, command, text_source })
 }
 
 #[cfg(test)]
@@ -831,7 +985,7 @@ mod tests {
         // name or like an option too.
         assert_eq!(
             call(&["say", "w1", "--", "-v", "is", "a", "flag", "and", "so", "is", "--json"]),
-            BoardCall::Say { to: "w1".to_owned(), body: "-v is a flag and so is --json".to_owned() }
+            BoardCall::Say { to: "w1".to_owned(), body: "-v is a flag and so is --json".to_owned(), task_id: None }
         );
         assert_eq!(
             call(&["task", "finish", "--", "Implemented", "--dry-run", "support"]),
@@ -888,6 +1042,7 @@ mod tests {
                 assignee: Some("alpha".to_owned()),
                 tier: None,
                 role: None,
+                needs: None,
             })
         );
         assert_eq!(
@@ -897,7 +1052,8 @@ mod tests {
                 brief: "--to".to_owned(),
                 assignee: Some("w1".to_owned()),
                 tier: None,
-                role: None
+                role: None,
+                needs: None,
             }
         );
         assert_eq!(
@@ -907,7 +1063,8 @@ mod tests {
                 brief: "--".to_owned(),
                 assignee: None,
                 tier: None,
-                role: None
+                role: None,
+                needs: None,
             }
         );
         assert_eq!(
@@ -917,7 +1074,8 @@ mod tests {
                 brief: "As said.".to_owned(),
                 assignee: Some("w1".to_owned()),
                 tier: None,
-                role: None
+                role: None,
+                needs: None,
             }
         );
 
@@ -956,7 +1114,7 @@ mod tests {
         // In quotes, the text holds what it holds.
         assert_eq!(
             call(&["say", "w1", "the --json flag is broken"]),
-            BoardCall::Say { to: "w1".to_owned(), body: "the --json flag is broken".to_owned() }
+            BoardCall::Say { to: "w1".to_owned(), body: "the --json flag is broken".to_owned(), task_id: None }
         );
 
         // One given twice, a switch with a value, an option with none.
@@ -973,7 +1131,7 @@ mod tests {
 
     #[test]
     fn the_help_says_where_a_task_takers_notes_go() {
-        let say = USAGE.lines().skip_while(|line| !line.contains("cf4 say")).take(3).collect::<Vec<_>>().join(" ");
+        let say = USAGE.lines().skip_while(|line| !line.contains("cf4 say")).take(5).collect::<Vec<_>>().join(" ");
         let say = say.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(say.contains("whoever gave you your task"), "{say}");
     }
@@ -1013,7 +1171,7 @@ mod tests {
         // A word of the text that is `-h` is a word.
         assert_eq!(
             call(&["say", "w1", "-h", "prints", "help"]),
-            BoardCall::Say { to: "w1".to_owned(), body: "-h prints help".to_owned() }
+            BoardCall::Say { to: "w1".to_owned(), body: "-h prints help".to_owned(), task_id: None }
         );
     }
 
@@ -1153,6 +1311,7 @@ mod tests {
                 assignee: Some("w1".to_owned()),
                 tier: None,
                 role: None,
+                needs: None,
             }
         );
         assert_eq!(
@@ -1205,7 +1364,8 @@ mod tests {
                 brief: String::new(),
                 assignee: None,
                 tier: Some(Tier::Light),
-                role: Some(MemberRole::Reviewer)
+                role: Some(MemberRole::Reviewer),
+                needs: None,
             }
         );
         assert!(parsed(&["task", "new", "Look", "--tier", "hard"]).is_err());

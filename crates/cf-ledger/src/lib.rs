@@ -476,6 +476,9 @@ pub struct Task {
     pub first_given_to: Option<i64>,
     /// The role and tier it was given by, when the board picked its member.
     pub route: Option<Route>,
+    /// Explicit role requested on a named assignment (`--to <name> --role <role>`, `ARCH-21`),
+    /// stored in `route_role` with `route_tier IS NULL` so failover rules stay unchanged.
+    pub named_role: Option<MemberRole>,
     /// The lead's feature that spawned this subtask, when given by a lead holding a feature.
     pub parent_feature_id: Option<i64>,
 }
@@ -764,6 +767,7 @@ fn state_text(state: TaskState) -> &'static str {
         TaskState::Finished => "finished",
         TaskState::Checked => "checked",
         TaskState::Reopened => "reopened",
+        TaskState::Cancelled => "cancelled",
     }
 }
 
@@ -778,6 +782,7 @@ fn state_from(text: &str) -> Result<TaskState, LedgerError> {
         "finished" => Ok(TaskState::Finished),
         "checked" => Ok(TaskState::Checked),
         "reopened" => Ok(TaskState::Reopened),
+        "cancelled" => Ok(TaskState::Cancelled),
         other => Err(LedgerError::Unknown(format!("task state {other:?}"))),
     }
 }
@@ -943,15 +948,21 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
     let (route_role, route_tier, route_asked): (Option<String>, Option<String>, Option<String>) =
         (row.get(15)?, row.get(16)?, row.get(17)?);
     let parent_feature_id: Option<i64> = row.get(18)?;
-    let route = (|| -> Result<Option<Route>, LedgerError> {
-        let (Some(role), Some(tier)) = (route_role, tier_from(route_tier)?) else {
-            return Ok(None);
-        };
-        Ok(Some(Route { role: role_from(&role)?, tier, asked: tier_from(route_asked)? }))
-    })();
-    let route = match route {
-        Ok(route) => route,
-        Err(e) => return Ok(Err(e)),
+    let parsed_role = match route_role.as_deref() {
+        Some(role) => match role_from(role) {
+            Ok(role) => Some(role),
+            Err(e) => return Ok(Err(e)),
+        },
+        None => None,
+    };
+    let (route, named_role) = match (parsed_role, tier_from(route_tier)) {
+        (Some(role), Ok(Some(tier))) => match tier_from(route_asked) {
+            Ok(asked) => (Some(Route { role, tier, asked }), None),
+            Err(e) => return Ok(Err(e)),
+        },
+        (Some(role), Ok(None)) => (None, Some(role)),
+        (_, Err(e)) => return Ok(Err(e)),
+        (None, Ok(_)) => (None, None),
     };
     Ok(state_from(&state).map(|state| Task {
         id,
@@ -972,6 +983,7 @@ fn task_row(row: &Row<'_>) -> Raw<Task> {
         }),
         first_given_to: (first_given_to != 0).then_some(first_given_to),
         route,
+        named_role,
         parent_feature_id,
     }))
 }
@@ -1071,8 +1083,9 @@ pub fn inspect_readonly(path: &Path) -> Result<LedgerHealth, LedgerError> {
     let integrity_ok = integrity_detail.eq_ignore_ascii_case("ok");
     let count_of = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap_or(0) };
     let projects_count = count_of("SELECT COUNT(*) FROM projects");
-    let open_tasks_count =
-        count_of("SELECT COUNT(*) FROM tasks WHERE state NOT IN ('backlog', 'lined', 'finished', 'checked')");
+    let open_tasks_count = count_of(
+        "SELECT COUNT(*) FROM tasks WHERE state NOT IN ('backlog', 'lined', 'finished', 'checked', 'cancelled')",
+    );
     let active_run_grants = count_of("SELECT COUNT(*) FROM run_grants WHERE revoked_at_ms IS NULL");
     let pending_handoffs = count_of("SELECT COUNT(*) FROM pending_handoffs");
     Ok(LedgerHealth {
@@ -1455,6 +1468,7 @@ impl Ledger {
             check: None,
             first_given_to: None,
             route: None,
+            named_role: None,
             parent_feature_id: None,
         })
     }
@@ -1481,7 +1495,7 @@ impl Ledger {
         self.one(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened')
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened', 'cancelled')
                  ORDER BY id LIMIT 1"
             ),
             [member_id],
@@ -1495,7 +1509,7 @@ impl Ledger {
         self.many(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened')
+                 WHERE assignee = ?1 AND state NOT IN ('backlog', 'lined', 'finished', 'checked', 'reopened', 'cancelled')
                  ORDER BY id"
             ),
             [member_id],
@@ -1527,13 +1541,23 @@ impl Ledger {
         )
     }
 
+    /// All tasks waiting in a member's own line, in FIFO order (`lined_seq, id`).
+    pub fn lined_for(&self, member_id: i64) -> Result<Vec<Task>, LedgerError> {
+        self.many(
+            &format!("SELECT {TASK_COLS} FROM tasks WHERE state = 'lined' AND assignee = ?1 ORDER BY lined_seq, id"),
+            [member_id],
+            task_row,
+        )
+    }
+
     /// The tasks of a project that wait for a slot (given by role and tier while it was empty,
     /// or its member stopped), nobody's yet, in the order they went in.
     pub fn waiting_for_a_slot(&self, project_id: i64) -> Result<Vec<Task>, LedgerError> {
         self.many(
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
-                 WHERE project_id = ?1 AND state = 'lined' AND assignee IS NULL AND route_role IS NOT NULL
+                 WHERE project_id = ?1 AND state = 'lined' AND assignee IS NULL
+                   AND route_role IS NOT NULL AND route_tier IS NOT NULL
                  ORDER BY lined_seq, id"
             ),
             [project_id],
@@ -1560,6 +1584,26 @@ impl Ledger {
                 route.map(|route| route.tier.word()),
                 route.and_then(|route| route.asked).map(Tier::word)
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Writes down an explicit role for a named assignment (`--to <name> --role <role>`, `ARCH-21`),
+    /// leaving `route_tier` NULL so the task remains a named assignment.
+    pub fn task_set_named_role(&self, id: i64, role: Option<MemberRole>) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE tasks SET route_role = ?2, route_tier = NULL, route_asked = NULL WHERE id = ?1",
+            params![id, role.map(role_text)],
+        )?;
+        Ok(())
+    }
+
+    /// Marks all unread messages belonging to `task_id` for `member_id` as read (used when
+    /// cancelling a task so its terminal is never woken for cancelled work, `ARCH-21`).
+    pub fn mark_task_messages_read(&self, member_id: i64, task_id: i64, now_ms: u64) -> Result<(), LedgerError> {
+        self.conn()?.execute(
+            "UPDATE messages SET read_at_ms = ?3 WHERE to_member = ?1 AND task_id = ?2 AND read_at_ms IS NULL",
+            params![member_id, task_id, ms(now_ms)],
         )?;
         Ok(())
     }
@@ -1592,7 +1636,7 @@ impl Ledger {
             &format!(
                 "SELECT {TASK_COLS} FROM tasks
                  WHERE given_by = ?1 AND assignee IS NOT NULL AND assignee != ?1
-                   AND state NOT IN ('backlog', 'finished', 'checked') ORDER BY id"
+                   AND state NOT IN ('backlog', 'finished', 'checked', 'cancelled') ORDER BY id"
             ),
             [member_id],
             task_row,

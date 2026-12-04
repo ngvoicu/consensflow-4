@@ -78,7 +78,7 @@ fn kept_lines(entries: &[Entry]) -> Vec<SaidLine> {
     let mut unreadable_kept = false;
     entries
         .iter()
-        .filter(|entry| !(entry.who == Who::Person && entry.text.trim() == cf_engine::text::POINTER))
+        .filter(|entry| !(entry.who == Who::Person && cf_engine::text::is_pointer(entry.text.trim())))
         .filter(|entry| {
             let unreadable = entry.who == Who::Reasoning && entry.text.trim().is_empty();
             !(unreadable && std::mem::replace(&mut unreadable_kept, true))
@@ -161,6 +161,7 @@ mod tests {
     fn the_boards_pointer_is_not_kept_as_the_persons_words_and_each_entry_keeps_who_said_it() {
         let lines = kept_lines(&[
             entry(Who::Person, cf_engine::text::POINTER),
+            entry(Who::Person, cf_engine::text::POINTER_MCP),
             entry(Who::Person, "  Decide the name.  "),
             entry(Who::Agent, "quill"),
             entry(Who::Summary, "The person asked for a name."),

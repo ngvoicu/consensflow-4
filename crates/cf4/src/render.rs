@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use cf_engine::text::guidance;
+use cf_engine::text::{from_the_person, guidance_for, Channel};
 use cf_proto::board::PERSON;
 use cf_proto::{
     BoardReply, BoardView, MemberRole, MemberView, MessageKind, MessageView, ProgramState, RouteView, TaskState,
@@ -20,6 +20,7 @@ fn state_word(state: TaskState) -> &'static str {
         TaskState::Finished => "finished",
         TaskState::Checked => "checked",
         TaskState::Reopened => "reopened",
+        TaskState::Cancelled => "cancelled",
     }
 }
 
@@ -75,9 +76,10 @@ fn terminal_status(
 /// A task's state as the board says it: a lead's feature is finished by its lead, and
 /// checked by whoever checked it.
 fn task_state(task: &TaskView, members: &[MemberView]) -> String {
-    let by_a_lead = members
-        .iter()
-        .any(|member| Some(member.name.as_str()) == task.assignee.as_deref() && member.role == MemberRole::Lead);
+    let by_a_lead = task.assignee_role == Some(MemberRole::Lead)
+        || members
+            .iter()
+            .any(|member| Some(member.name.as_str()) == task.assignee.as_deref() && member.role == MemberRole::Lead);
     match (task.state, &task.checked) {
         (TaskState::Checked, Some(check)) => format!("checked by {}", check.by),
         (TaskState::Finished, _) if by_a_lead => {
@@ -169,6 +171,7 @@ pub fn board(view: &BoardView) -> String {
                             | TaskState::Finished
                             | TaskState::Checked
                             | TaskState::Reopened
+                            | TaskState::Cancelled
                     )
             })
             .map(|task| task.id.as_str())
@@ -231,7 +234,7 @@ pub fn board(view: &BoardView) -> String {
     out
 }
 
-fn message(message: &MessageView) -> String {
+fn message_for(channel: Channel, message: &MessageView) -> String {
     // To the agent that reads it, "you" is the agent: the person is named.
     let to_agent = message.to != PERSON;
     let from = if to_agent && message.from == PERSON { "the person" } else { message.from.as_str() };
@@ -246,10 +249,10 @@ fn message(message: &MessageView) -> String {
     // What to do next is said to an agent; the person knows their own commands.
     if to_agent {
         let from_lead = message.from_role == Some(MemberRole::Lead);
-        if let Some(next) = guidance(message.kind, message.task_id.as_deref(), &message.id, from_lead) {
+        if let Some(next) = guidance_for(channel, message.kind, message.task_id.as_deref(), &message.id, from_lead) {
             let _ = write!(out, "\n{next}\n");
         } else if message.from == PERSON && message.kind == MessageKind::Note {
-            let _ = write!(out, "\n{}\n", cf_engine::text::FROM_THE_PERSON);
+            let _ = write!(out, "\n{}\n", from_the_person(channel));
         }
     } else if message.kind == MessageKind::Question {
         let _ = write!(out, "\nAnswer with: cf4 answer {} \"<your answer>\"\n", message.id);
@@ -326,10 +329,18 @@ fn runs_on(member: &cf_proto::MemberView) -> String {
 }
 
 pub fn reply(reply: &BoardReply) -> String {
+    reply_for(Channel::Cli, reply)
+}
+
+/// Renders a [`BoardReply`] tailored for either the CLI (`cf4 ...`) or MCP (`task_finish`, etc.)
+/// channel (`ARCH-18`).
+pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
     match reply {
         BoardReply::Heard => String::new(),
         BoardReply::ForYou { messages } if messages.is_empty() => "Nothing was written to you here.\n".to_owned(),
-        BoardReply::ForYou { messages } => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
+        BoardReply::ForYou { messages } => {
+            messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")
+        }
         BoardReply::Log { messages } if messages.is_empty() => "Nothing was written here yet.\n".to_owned(),
         // Every message, with who it went to: the log is the person's, of everyone's.
         BoardReply::Log { messages } => messages.iter().fold(String::new(), |mut out, m| {
@@ -480,9 +491,17 @@ pub fn reply(reply: &BoardReply) -> String {
         }
         BoardReply::Board { board: view } => board(view),
         BoardReply::Task { task } => {
-            // Shown alone, without the team: its state in the board's own word.
+            // Shown alone, without the team: `task.assignee_role` still preserves Lead labels.
             let mut out = task_line(task, &[]);
             out.push('\n');
+            if let Some(parent) = &task.parent_feature_id {
+                let _ = writeln!(out, "Feature: {parent}");
+            }
+            if let Some(needs) = &task.needs {
+                if !needs.is_empty() {
+                    let _ = writeln!(out, "Needs: {}", needs.join(", "));
+                }
+            }
             if let Some(route) = route_line(task) {
                 let _ = writeln!(out, "{route}");
             }
@@ -497,6 +516,7 @@ pub fn reply(reply: &BoardReply) -> String {
             }
             out
         }
+        BoardReply::TaskCancelled { task } => format!("{} is cancelled.\n", task.id),
         BoardReply::Message { message } => format!("{} is sent to {}.\n", message.id, message.to),
         BoardReply::Inbox { messages, brief, standing, more, again } => {
             // A member is brought one message a turn: what waits is said, so that it ends
@@ -517,9 +537,11 @@ pub fn reply(reply: &BoardReply) -> String {
             let read = match (messages.is_empty(), *more, *again) {
                 (true, 0, _) => "Nothing new.\n".to_owned(),
                 (true, _, _) => format!("Nothing more for this turn. {waits}"),
-                (false, 0, false) => messages.iter().map(message).collect::<Vec<_>>().join("\n---\n"),
+                (false, 0, false) => {
+                    messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n")
+                }
                 (false, _, _) => {
-                    let read = messages.iter().map(message).collect::<Vec<_>>().join("\n---\n");
+                    let read = messages.iter().map(|m| message_for(channel, m)).collect::<Vec<_>>().join("\n---\n");
                     format!("{}\n---\n{same}{waits}", read.trim_end())
                 }
             };
@@ -630,7 +652,15 @@ mod tests {
         });
         assert!(text.starts_with("m-4 · note from the person\nPlease add a hello file.\n"), "{text}");
         assert!(text.contains("The person you work for wrote this to you. Do what it asks"), "{text}");
-        assert!(text.contains("cf4 say you"), "{text}");
+        assert!(text.contains("cf4 say person"), "{text}");
+
+        // MCP channel recommends MCP tool names rather than bash commands (`ARCH-18`).
+        let mcp_text = reply_for(
+            Channel::Mcp,
+            &BoardReply::Inbox { messages: vec![asked.clone()], brief: None, standing: None, more: 0, again: false },
+        );
+        assert!(mcp_text.contains("call `say` with `to: \"person\"`"), "{mcp_text}");
+        assert!(!mcp_text.contains("cf4 say"), "{mcp_text}");
 
         // The person reading their own board is still "you".
         asked.from = "chief".to_owned();
@@ -727,6 +757,9 @@ mod tests {
                 brief: String::new(),
                 state: TaskState::Queued,
                 assignee: Some("w1".to_owned()),
+                assignee_role: Some(MemberRole::Worker),
+                parent_feature_id: None,
+                needs: None,
                 result: None,
                 changed_at_ms: 0,
                 checked: None,
@@ -750,6 +783,9 @@ mod tests {
             brief: String::new(),
             state,
             assignee: Some("w1".to_owned()),
+            assignee_role: Some(MemberRole::Worker),
+            parent_feature_id: None,
+            needs: None,
             result: None,
             changed_at_ms: 0,
             checked: None,
@@ -796,6 +832,9 @@ mod tests {
             brief: String::new(),
             state: TaskState::Lined,
             assignee: None,
+            assignee_role: None,
+            parent_feature_id: None,
+            needs: None,
             result: None,
             changed_at_ms: 0,
             checked: None,

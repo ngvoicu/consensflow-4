@@ -2120,7 +2120,7 @@ fn a_lead_switched_after_its_turn_is_handed_what_is_open_on_a_new_conversation_a
         "You are lead lead1 now. The person switched lead lead1 from scripted (m-1 · low) to you, other (m-2 · high).",
         "cf4 history",
         "The person's last message to the earlier lead on the board, not answered on the board: \"Think about it.\"",
-        "Then tell the person, in one line",
+        "Then tell the person that you have taken over and what you see as next.",
     ] {
         assert!(handover.contains(words), "{words:?} in {handover}");
     }
@@ -5472,19 +5472,23 @@ fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
         "chief",
         "chief",
         &[
-            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.before'"),
-            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.after'"),
+            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.before.tmp' && mv '{out_file}.before.tmp' '{out_file}.before'"),
+            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.after.tmp' && mv '{out_file}.after.tmp' '{out_file}.after'"),
         ],
     );
     scene.cf4(&["say", "chief", "Check your role before."]);
-    wait(20, "before role hook output", || Path::new(&format!("{out_file}.before")).exists());
+    wait(20, "before role hook output", || {
+        !std::fs::read_to_string(format!("{out_file}.before")).unwrap_or_default().trim().is_empty()
+    });
     let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
     assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
     assert!(before.contains("Do with your own hands is off"), "own_hands starts off: {before}");
 
     scene.cf4(&["team", "hands", "chief", "on"]);
     scene.cf4(&["say", "chief", "Check your role after."]);
-    wait(20, "after role hook output", || Path::new(&format!("{out_file}.after")).exists());
+    wait(20, "after role hook output", || {
+        !std::fs::read_to_string(format!("{out_file}.after")).unwrap_or_default().trim().is_empty()
+    });
     let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
     assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
     assert!(after.contains("Do with your own hands is on"), "live role brief must reflect own_hands=on: {after}");
@@ -6066,7 +6070,7 @@ fn work_given_to_a_worker_the_person_stopped_is_told_of_to_the_chief() {
     wait(20, "the Chief to be told its worker is stopped", || notes_from_the_board(&chief_read()) >= 1);
     let read = chief_read();
     assert!(
-        read.contains("T-1 has not reached worker w1: the person stopped it. The board starts no team member that was stopped. Only the person can start it: cf4 say you "),
+        read.contains("T-1 has not reached worker w1: the person stopped it. The board starts no team member that was stopped. Only the person can start it: cf4 say person "),
         "{read}"
     );
     std::thread::sleep(Duration::from_millis(2500));
@@ -8132,8 +8136,7 @@ fn a_harness_that_names_its_conversation_in_its_record_is_followed_and_taken_up_
     };
     scene.cf4(&["say", "chief", "Hello."]);
     wait(10, "the Chief's conversation named as its record names it", || named(&scene, "rec-1"));
-    let history = scene.cf4(&["history", "--of", "chief"]);
-    assert!(history.contains("turn 1"), "{history}");
+    wait(10, "its first turn in its history", || scene.cf4(&["history", "--of", "chief"]).contains("turn 1"));
 
     scene.kill_host();
     scene.open_again(&harness);
@@ -8396,7 +8399,7 @@ fn a_leads_finish_and_its_result_are_kept_whole_or_not_at_all() {
     scene.cf4(&["say", "lead1", "Finish it again."]);
     wait(30, "the lead's finish made again", || scene.out("finish-2.txt").contains("finished already"));
     let said = scene.out("finish-2.txt");
-    assert!(said.starts_with("T-1  finished  lead1  Say hi"), "{said}");
+    assert!(said.starts_with("T-1  finished by lead1  lead1  Say hi"), "{said}");
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
     // One result for the Chief; the finish made a second time was refused, and queued none.
     assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Result, Some(1))]);
@@ -9499,11 +9502,15 @@ fn a_lead_quiet_with_its_feature_open_is_asked_once(scene: Scene) {
     wait(20, "the board's question", || scene.out("asked.txt").contains("Is it finished?"));
     let said = scene.out("asked.txt");
     assert!(said.contains("nudge from board · T-1") && said.contains("cf4 task finish T-1"), "{said}");
-    // Once: quiet again, the lead is asked nothing more, and nothing reaches the Chief.
-    std::thread::sleep(Duration::from_millis(2500));
+    // Once: quiet again after its one nudge, the lead is asked nothing more, and the Chief
+    // receives one escalation note (`ARCH-21`).
+    wait(10, "Chief to receive one silence escalation note", || {
+        waiting_for(&scene, "chief") == [(cf_proto::MessageKind::Note, Some(1))]
+    });
+    std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(scene.task_state("T-1"), Some(TaskState::Working), "asking finishes nothing");
     assert!(waiting_for(&scene, "lead1").is_empty());
-    assert!(waiting_for(&scene, "chief").is_empty());
+    assert_eq!(waiting_for(&scene, "chief"), [(cf_proto::MessageKind::Note, Some(1))]);
     let store = store_of(&scene);
     let project = store.projects().unwrap()[0].id;
     let nudges = store.messages_of(project).unwrap().iter().filter(|m| m.kind == cf_proto::MessageKind::Nudge).count();

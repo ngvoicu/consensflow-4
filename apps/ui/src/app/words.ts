@@ -22,12 +22,12 @@ export const COLUMNS: Array<{ state: TaskState; title: string }> = [
  * queued.
  */
 export function columnOf(state: TaskState): TaskState {
-  return state === "checked" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
+  return state === "checked" || state === "cancelled" ? "finished" : state === "reopened" ? "working" : state === "lined" ? "queued" : state;
 }
 
-/** Whether a task is in its holder's hand: given to it, and not in line, finished, checked or sent back. */
+/** Whether a task is in its holder's hand: given to it, and not in line, finished, checked, cancelled or sent back. */
 export function inHand(task: TaskView): boolean {
-  return task.state !== "lined" && task.state !== "finished" && task.state !== "checked" && task.state !== "reopened";
+  return task.state !== "lined" && task.state !== "finished" && task.state !== "checked" && task.state !== "reopened" && task.state !== "cancelled";
 }
 
 /**
@@ -46,6 +46,8 @@ export function stateWords(task: TaskView, holder?: MemberView | null): string {
       return holder ? `In line for @${holder.name}` : task.routed ? `In line for the ${task.routed.tier} ${task.routed.role}` : "In line";
     case "finished":
       return holder?.role === "lead" ? "Finished by Lead" : "Finished";
+    case "cancelled":
+      return "Cancelled";
     default:
       return COLUMNS.find((column) => column.state === task.state)?.title ?? task.state;
   }

@@ -11,6 +11,7 @@ use cf_host::HostClient;
 use cf_proto::{BoardCall, BoardReply, HostEvent, HostRequest, HostResponse};
 
 pub mod args;
+pub mod catalog;
 pub mod demo;
 pub mod doctor;
 pub mod mcp;
@@ -18,7 +19,67 @@ pub mod mcp;
 pub mod remote;
 pub mod render;
 
-use args::{Command, Invocation};
+use args::{Command, Invocation, TextSource};
+
+/// Maximum text size read via `--file <path>` or `-` stdin (2 MiB, `ARCH-19`).
+const TEXT_INPUT_MAX: u64 = 2 * 1024 * 1024;
+
+fn read_text_source(source: &TextSource, cwd: &Path, input: &mut dyn BufRead) -> Result<String, String> {
+    let bytes = match source {
+        TextSource::File(path) => {
+            let full = cwd.join(path);
+            let file = std::fs::File::open(&full).map_err(|e| format!("could not read {}: {e}", full.display()))?;
+            let mut buf = Vec::new();
+            file.take(TEXT_INPUT_MAX + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("could not read {}: {e}", full.display()))?;
+            buf
+        }
+        TextSource::Stdin => {
+            let mut buf = Vec::new();
+            let mut input = input;
+            std::io::Read::take(&mut input, TEXT_INPUT_MAX + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("could not read stdin: {e}"))?;
+            buf
+        }
+    };
+    if bytes.len() as u64 > TEXT_INPUT_MAX {
+        return Err(format!("input exceeds the {} MiB limit", TEXT_INPUT_MAX / (1024 * 1024)));
+    }
+    String::from_utf8(bytes).map_err(|_| "input is not valid UTF-8 text".to_owned())
+}
+
+fn apply_text_source(invocation: &mut Invocation, cwd: &Path, input: &mut dyn BufRead) -> Result<(), String> {
+    let Some(source) = invocation.text_source.take() else {
+        return Ok(());
+    };
+    let text = read_text_source(&source, cwd, input)?;
+    let trimmed = text.trim_end_matches(['\r', '\n']).to_owned();
+    let require_non_empty = |what: &str| {
+        if trimmed.trim().is_empty() {
+            Err(format!("{what} is empty"))
+        } else {
+            Ok(trimmed.clone())
+        }
+    };
+    if let Command::Call(call) = &mut invocation.command {
+        match call {
+            BoardCall::TaskNew { brief, .. } | BoardCall::FeatureOpen { brief, .. } => *brief = trimmed,
+            BoardCall::TaskFinish { result, .. } => *result = require_non_empty("the result")?,
+            BoardCall::TaskRework { note, .. } => *note = require_non_empty("what to change")?,
+            BoardCall::TaskCheck { what, .. } => *what = require_non_empty("what you verified yourself")?,
+            BoardCall::TaskCancel { reason, .. } => {
+                *reason = (!trimmed.trim().is_empty()).then_some(trimmed);
+            }
+            BoardCall::Say { body, .. } => *body = require_non_empty("the text")?,
+            BoardCall::Ask { question, .. } => *question = require_non_empty("the question")?,
+            BoardCall::Answer { body, .. } => *body = require_non_empty("the answer")?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// Where a call goes and who it is from.
 struct Line {
@@ -241,6 +302,10 @@ pub fn run(
         let _ = write!(out, "{}", args::USAGE);
         return 0;
     }
+    if let Err(why) = apply_text_source(&mut invocation, cwd, input) {
+        let _ = writeln!(err, "cf4: {why}");
+        return 2;
+    }
     if env.os("CF4_MEMBER").is_some_and(|pass| pass.is_empty()) {
         // An empty pass is no pass, and no pass is the person. An agent whose pass was
         // emptied on the way (a subshell, a script) must not become the person by it.
@@ -316,11 +381,13 @@ pub fn run(
         Err(_) if env.text("CF4_MEMBER").is_some() => {
             // An agent in a member: its host runs, or it would not have been started. A harness
             // that runs commands in a sandbox keeps them from the host's socket.
+            let role =
+                env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);
+            let tools = catalog::tool_names_for(role).join(", ");
             let _ = writeln!(
                 err,
                 "cf4: the board cannot be reached from this shell ({}); a sandbox may be in \
-                 the way. Use the tools of cf-board instead: inbox_read, task_show, task_finish, ask, \
-                 say.",
+                 the way. Use the tools of cf-board instead: {tools}.",
                 socket.display()
             );
             return 2;
@@ -370,7 +437,7 @@ pub fn run(
             }
             mcp::serve_as(input, out, &served, &mut |call, session| {
                 let reply = runtime.block_on(line.call_from(call, session))?;
-                let text = render::reply(&reply);
+                let text = render::reply_for(cf_engine::text::Channel::Mcp, &reply);
                 if not_done(&reply) {
                     Err(text)
                 } else {

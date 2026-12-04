@@ -86,6 +86,7 @@ describe("the board's rows", () => {
       finished: ["T-5"],
       checked: [],
       reopened: [],
+      cancelled: [],
     });
   });
 

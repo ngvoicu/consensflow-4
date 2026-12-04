@@ -1,0 +1,624 @@
+//! Single member-facing command catalog for CLI and MCP parity (`ARCH-18`).
+//!
+//! Every board operation available to a team member is declared once here with its MCP tool name,
+//! CLI verb, role visibility, JSON schema, argument validation, and structured error code. Both
+//! `cf4 mcp` and parity tests read from this single table so CLI and MCP can never drift apart.
+
+use cf_proto::{BoardCall, MemberRole, Tier};
+use serde_json::{json, Value};
+
+/// Structured error returned when validating or dispatching a catalog operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl CatalogError {
+    pub const UNKNOWN_TOOL: &'static str = "UNKNOWN_TOOL";
+    pub const MISSING_ARGUMENT: &'static str = "MISSING_ARGUMENT";
+    pub const INVALID_ARGUMENT: &'static str = "INVALID_ARGUMENT";
+    pub const BOARD_REFUSED: &'static str = "BOARD_REFUSED";
+
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+
+    /// Formats the error as `[CODE] message` for tool output text.
+    pub fn display_text(&self) -> String {
+        format!("[{}] {}", self.code, self.message)
+    }
+}
+
+/// Which team roles are offered an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// Every team member (Chief, Lead, and all taking roles).
+    All,
+    /// Coordinators only (Chief and Lead).
+    Coordinators,
+    /// Chief only.
+    ChiefOnly,
+    /// Lead only.
+    LeadOnly,
+    /// Members that hold a task or feature (Lead and all taking roles).
+    Holders,
+}
+
+impl Visibility {
+    pub fn allows(self, role: MemberRole) -> bool {
+        match self {
+            Self::All => true,
+            Self::Coordinators => role.coordinates(),
+            Self::ChiefOnly => role == MemberRole::Chief,
+            Self::LeadOnly => role == MemberRole::Lead,
+            Self::Holders => role == MemberRole::Lead || role.takes_tasks(),
+        }
+    }
+}
+
+/// One member-facing board operation in the canonical catalog.
+#[derive(Debug, Clone, Copy)]
+pub struct Operation {
+    pub mcp_name: &'static str,
+    pub cli_verb: &'static [&'static str],
+    pub visibility: Visibility,
+}
+
+/// All member-facing board operations, in canonical display order.
+pub const OPERATIONS: &[Operation] = &[
+    Operation { mcp_name: "inbox_read", cli_verb: &["inbox"], visibility: Visibility::All },
+    Operation { mcp_name: "role_read", cli_verb: &["role"], visibility: Visibility::All },
+    Operation { mcp_name: "board_show", cli_verb: &["board"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "history", cli_verb: &["history"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "feature_open", cli_verb: &["feature", "open"], visibility: Visibility::LeadOnly },
+    Operation { mcp_name: "task_new", cli_verb: &["task", "new"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_assign", cli_verb: &["task", "assign"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_show", cli_verb: &["task", "show"], visibility: Visibility::All },
+    Operation { mcp_name: "task_finish", cli_verb: &["task", "finish"], visibility: Visibility::Holders },
+    Operation { mcp_name: "task_accept", cli_verb: &["task", "accept"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_rework", cli_verb: &["task", "rework"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "task_check", cli_verb: &["task", "check"], visibility: Visibility::ChiefOnly },
+    Operation { mcp_name: "task_cancel", cli_verb: &["task", "cancel"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "answer", cli_verb: &["answer"], visibility: Visibility::Coordinators },
+    Operation { mcp_name: "ask", cli_verb: &["ask"], visibility: Visibility::All },
+    Operation { mcp_name: "say", cli_verb: &["say"], visibility: Visibility::All },
+];
+
+/// Returns every operation visible to `role`.
+pub fn operations_for(role: MemberRole) -> Vec<Operation> {
+    OPERATIONS.iter().copied().filter(|op| op.visibility.allows(role)).collect()
+}
+
+/// Returns the MCP tool names visible to `role`, in canonical order.
+pub fn tool_names_for(role: MemberRole) -> Vec<&'static str> {
+    operations_for(role).into_iter().map(|op| op.mcp_name).collect()
+}
+
+/// Returns the JSON array of MCP tool definitions visible to `role`.
+pub fn tools_for(role: MemberRole) -> Value {
+    Value::Array(operations_for(role).into_iter().map(|op| tool_schema(role, op.mcp_name)).collect())
+}
+
+fn text_prop(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+fn tool_schema(role: MemberRole, name: &str) -> Value {
+    let nothing = json!({ "type": "object", "properties": {} });
+    match name {
+        "inbox_read" => json!({
+            "name": "inbox_read",
+            "description": "Read what is new for you on the ConsensFlow board. Call this when you are told to read your board inbox: it does what `cf4 inbox` does, and reaches the board where a sandbox keeps commands from it.",
+            "inputSchema": nothing
+        }),
+        "role_read" => json!({
+            "name": "role_read",
+            "description": "Read your current role brief and team capabilities live from the board. It does what `cf4 role` does.",
+            "inputSchema": nothing
+        }),
+        "board_show" => json!({
+            "name": "board_show",
+            "description": "See the team members, their live status, and the tasks. It does what `cf4 board` does.",
+            "inputSchema": nothing
+        }),
+        "history" => json!({
+            "name": "history",
+            "description": "Read your past and current conversations (newest page first), search them with `find`, or include tool calls with `tools`. It does what `cf4 history` does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page": { "type": "integer", "minimum": 1, "description": "Page number (1 is the most recent)" },
+                    "find": text_prop("Search words to filter matching conversation entries"),
+                    "tools": { "type": "boolean", "description": "Include tool calls alongside conversation text" }
+                }
+            }
+        }),
+        "feature_open" => json!({
+            "name": "feature_open",
+            "description": "Put the feature you were briefed on onto the board: you hold it, and its result goes to the Chief (or the person, with no Chief) when you finish it. It does what `cf4 feature open` does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": text_prop("A short title"),
+                    "brief": text_prop("What was asked, complete")
+                },
+                "required": ["title", "brief"]
+            }
+        }),
+        "task_new" => json!({
+            "name": "task_new",
+            "description": "Write a task and give it: by `tier` (and `role`, a worker when none is named), where a role and tier holds one team member and the task goes to it (to the nearest tier of the role held where that one is not, never into critical unless asked), or waits for it while there is none or it is stopped; or with `to` (optionally with `role` for multi-role members), to one member by name. Use `needs` to hold the task until prerequisite tasks finish. A task its member cannot run goes to that member's backup. A member is given each task at once, beside what it holds, in a terminal of its own. Members work in the project's folder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": text_prop("A short title"),
+                    "brief": text_prop("What to do, complete enough to be done alone"),
+                    "tier": { "type": "string", "enum": ["critical", "complex", "standard", "light"], "description": "The work tier it needs" },
+                    "role": { "type": "string", "enum": ["worker", "frontend", "architect", "researcher", "advisor", "reviewer", "tester", "integrator", "designer"], "description": "Who does it: worker changes files; frontend builds UI; architect designs before building; researcher investigates; advisor answers questions; reviewer reviews and reports; tester tests; integrator merges work; designer generates images (no tier). Defaults to worker." },
+                    "to": text_prop("A member's name, to give it to that member instead"),
+                    "needs": { "type": "array", "items": { "type": "string" }, "description": "Optional prerequisite tasks (e.g. [\"T-1\", \"T-2\"]) that must finish before this task starts" }
+                },
+                "required": ["title", "brief"]
+            }
+        }),
+        "task_assign" => json!({
+            "name": "task_assign",
+            "description": "Give a task that is in the backlog to a team member.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text_prop("The task (T-<n>)"),
+                    "member": text_prop("The team member's name")
+                },
+                "required": ["task_id", "member"]
+            }
+        }),
+        "task_show" => match role {
+            MemberRole::Chief => json!({
+                "name": "task_show",
+                "description": "Read a task's brief, state, dependencies, and result. It does what `cf4 task show <T-n>` does.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "task_id": text_prop("The task (T-<n>)") },
+                    "required": ["task_id"]
+                }
+            }),
+            MemberRole::Lead => json!({
+                "name": "task_show",
+                "description": "Read a task or your open feature: its brief, state, dependencies, and result. Omit `task_id` for the feature you hold.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "task_id": text_prop("The task or feature (T-<n>); omit for the feature you hold") }
+                }
+            }),
+            _ => json!({
+                "name": "task_show",
+                "description": "Read the task you hold (or another task by id): its brief, state, dependencies, and result.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "task_id": text_prop("Optional task (T-<n>); omit for the task you hold") }
+                }
+            }),
+        },
+        "task_finish" => match role {
+            MemberRole::Lead => json!({
+                "name": "task_finish",
+                "description": "Finish a feature of yours: summarize what was asked, what changed, what you verified and how, and any remaining gap. Its result goes to the Chief (or person), freeing you for the next feature. It does what `cf4 task finish` does.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": text_prop("The feature (T-<n>): needed when one was sent back to you; omit for the one you hold"),
+                        "result": text_prop("Complete summary of what changed, what you verified, and any gap")
+                    },
+                    "required": ["result"]
+                }
+            }),
+            _ => json!({
+                "name": "task_finish",
+                "description": "Report the result of the task you hold: summarize what you changed or found, how you verified it, and any remaining gap. It does what `cf4 task finish` does.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "result": text_prop("Your complete task result (concise summary, verification, or findings)")
+                    },
+                    "required": ["result"]
+                }
+            }),
+        },
+        "task_accept" => json!({
+            "name": "task_accept",
+            "description": "Accept a done task's result: the task is finished. The work is in the project's folder already, and accepting changes nothing there.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task_id": text_prop("The task (T-<n>)") },
+                "required": ["task_id"]
+            }
+        }),
+        "task_rework" => json!({
+            "name": "task_rework",
+            "description": "Send a done task back to its member with what to change; or, for the Chief, send a lead's finished feature back to its lead with the defect, beside what it holds now.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text_prop("The task (T-<n>)"),
+                    "note": text_prop("What to change")
+                },
+                "required": ["task_id", "note"]
+            }
+        }),
+        "task_check" => json!({
+            "name": "task_check",
+            "description": "Record what you verified yourself of a lead's finished feature: it is shown checked, and the person is told. It does what `cf4 task check` does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text_prop("The feature (T-<n>)"),
+                    "what": text_prop("What you verified yourself, and how")
+                },
+                "required": ["task_id", "what"]
+            }
+        }),
+        "task_cancel" => json!({
+            "name": "task_cancel",
+            "description": "Cancel an unfinished task or feature, revoking its terminal grant and freeing any blocked slot. It does what `cf4 task cancel` does.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": text_prop("The task or feature (T-<n>)"),
+                    "reason": text_prop("Optional reason for cancelling")
+                },
+                "required": ["task_id"]
+            }
+        }),
+        "answer" => json!({
+            "name": "answer",
+            "description": "Answer a question that was put to you.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": text_prop("The question (m-<n>)"),
+                    "body": text_prop("Your answer")
+                },
+                "required": ["message_id", "body"]
+            }
+        }),
+        "ask" => {
+            let description = match role {
+                MemberRole::Chief => "Ask the person a question.",
+                MemberRole::Lead => {
+                    "Ask the Chief (or the person, when there is no Chief) a question when you are blocked."
+                }
+                _ => "Ask whoever gave you your task a question when you are blocked.",
+            };
+            let schema = if role == MemberRole::Lead {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "question": text_prop("Your question"),
+                        "task_id": text_prop("The feature it is about (T-<n>): needed when one was sent back to you; omit for the one you hold")
+                    },
+                    "required": ["question"]
+                })
+            } else {
+                json!({
+                    "type": "object",
+                    "properties": { "question": text_prop("Your question") },
+                    "required": ["question"]
+                })
+            };
+            json!({ "name": "ask", "description": description, "inputSchema": schema })
+        }
+        "say" => {
+            let description = if role.coordinates() {
+                "Write to a team member by its name (pass `task_id` when a taking member holds multiple open tasks), or to the person as \"person\" (\"you\" and \"human\" are accepted aliases).".to_owned()
+            } else {
+                format!(
+                    "Write to whoever gave you your task something that needs no answer. {}",
+                    cf_engine::text::NOTES_GO
+                )
+            };
+            let schema = if role.coordinates() {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "to": text_prop("A team member's name, or \"person\""),
+                        "body": text_prop("The text"),
+                        "task_id": text_prop("Optional target task (T-<n>) when messaging a member holding multiple open tasks")
+                    },
+                    "required": ["to", "body"]
+                })
+            } else {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "to": text_prop("A team member's name, or \"person\""),
+                        "body": text_prop("The text")
+                    },
+                    "required": ["to", "body"]
+                })
+            };
+            json!({ "name": "say", "description": description, "inputSchema": schema })
+        }
+        other => unreachable!("unknown catalog tool: {other}"),
+    }
+}
+
+/// Validates and converts an MCP tool call into a [`BoardCall`], enforcing role visibility and
+/// strict argument typing.
+pub fn call_for(role: MemberRole, name: &str, arguments: &Value) -> Result<BoardCall, CatalogError> {
+    let offered = OPERATIONS.iter().any(|op| op.mcp_name == name && op.visibility.allows(role));
+    if !offered {
+        return Err(CatalogError::new(
+            CatalogError::UNKNOWN_TOOL,
+            format!("the board has no tool named {name} for this team member"),
+        ));
+    }
+    let need = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => {
+            Err(CatalogError::new(CatalogError::MISSING_ARGUMENT, format!("{name} needs {key}")))
+        }
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a string; got {other}. Nothing was done."),
+        )),
+    };
+    let may = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} is given as text, in quotes; it was given as {other}. Nothing was done."),
+        )),
+    };
+    let may_bool = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a boolean; got {other}. Nothing was done."),
+        )),
+    };
+    let may_page = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(num)) => match num.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0) {
+            Some(page) => Ok(Some(page)),
+            None => Err(CatalogError::new(
+                CatalogError::INVALID_ARGUMENT,
+                format!("{name}'s {key} must be a positive integer (1 is the most recent); got {num}."),
+            )),
+        },
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be a positive integer; got {other}."),
+        )),
+    };
+    let may_string_list = |key: &str| match arguments.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(text) if !text.trim().is_empty() => out.push(text.trim().to_owned()),
+                    _ => {
+                        return Err(CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            format!("{name}'s {key} must be an array of task IDs like [\"T-1\"]; got {item}."),
+                        ))
+                    }
+                }
+            }
+            Ok((!out.is_empty()).then_some(out))
+        }
+        Some(other) => Err(CatalogError::new(
+            CatalogError::INVALID_ARGUMENT,
+            format!("{name}'s {key} must be an array of task IDs like [\"T-1\"]; got {other}."),
+        )),
+    };
+
+    Ok(match name {
+        "inbox_read" => BoardCall::Inbox,
+        "role_read" => BoardCall::RoleBrief,
+        "board_show" => BoardCall::Show,
+        "history" => {
+            BoardCall::History { of: None, page: may_page("page")?, find: may("find")?, tools: may_bool("tools")? }
+        }
+        "feature_open" => BoardCall::FeatureOpen { title: need("title")?, brief: need("brief")? },
+        "task_new" => BoardCall::TaskNew {
+            title: need("title")?,
+            brief: need("brief")?,
+            assignee: may("to")?,
+            tier: may("tier")?
+                .map(|word| {
+                    Tier::from_word(&word).ok_or_else(|| {
+                        CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            format!("a work tier is critical, complex, standard or light, not {word}"),
+                        )
+                    })
+                })
+                .transpose()?,
+            role: may("role")?
+                .map(|word| {
+                    MemberRole::from_word(&word).filter(|role| role.takes_tasks()).ok_or_else(|| {
+                        CatalogError::new(
+                            CatalogError::INVALID_ARGUMENT,
+                            format!("a task's role is {}, not {word}", MemberRole::taking_words()),
+                        )
+                    })
+                })
+                .transpose()?,
+            needs: may_string_list("needs")?,
+        },
+        "task_assign" => BoardCall::TaskAssign { task_id: need("task_id")?, member: need("member")? },
+        "task_show" => {
+            let task_id = if role == MemberRole::Chief { Some(need("task_id")?) } else { may("task_id")? };
+            BoardCall::TaskShow { task_id }
+        }
+        "task_finish" => BoardCall::TaskFinish { task_id: may("task_id")?, result: need("result")? },
+        "task_accept" => BoardCall::TaskAccept { task_id: need("task_id")? },
+        "task_rework" => BoardCall::TaskRework { task_id: need("task_id")?, note: need("note")? },
+        "task_check" => BoardCall::TaskCheck { task_id: need("task_id")?, what: need("what")? },
+        "task_cancel" => BoardCall::TaskCancel { task_id: need("task_id")?, reason: may("reason")? },
+        "answer" => BoardCall::Answer { message_id: need("message_id")?, body: need("body")? },
+        "ask" => BoardCall::Ask { question: need("question")?, task_id: may("task_id")? },
+        "say" => BoardCall::Say { to: need("to")?, body: need("body")?, task_id: may("task_id")? },
+        other => {
+            return Err(CatalogError::new(
+                CatalogError::UNKNOWN_TOOL,
+                format!("the board has no tool named {other} for this team member"),
+            ))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// Every catalog operation must have a valid CLI parser counterpart and produce the same
+    /// [`BoardCall`] variant across CLI and MCP (`ARCH-18`, `ARCH-22`).
+    #[test]
+    fn cli_and_mcp_catalog_have_full_parity_for_every_operation() {
+        let cwd = Path::new("/work/demo");
+        let cases: Vec<(&str, MemberRole, Vec<&str>, Value)> = vec![
+            ("inbox_read", MemberRole::Worker, vec!["inbox"], json!({})),
+            ("role_read", MemberRole::Worker, vec!["role"], json!({})),
+            ("board_show", MemberRole::Chief, vec!["board"], json!({})),
+            (
+                "history",
+                MemberRole::Chief,
+                vec!["history", "--page", "2", "--find", "sql", "--tools"],
+                json!({ "page": 2, "find": "sql", "tools": true }),
+            ),
+            (
+                "feature_open",
+                MemberRole::Lead,
+                vec!["feature", "open", "Auth", "--brief", "Add login"],
+                json!({ "title": "Auth", "brief": "Add login" }),
+            ),
+            (
+                "task_new",
+                MemberRole::Chief,
+                vec![
+                    "task",
+                    "new",
+                    "Build API",
+                    "--brief",
+                    "Expose /health",
+                    "--tier",
+                    "standard",
+                    "--role",
+                    "worker",
+                    "--needs",
+                    "T-1,T-2",
+                ],
+                json!({
+                    "title": "Build API",
+                    "brief": "Expose /health",
+                    "tier": "standard",
+                    "role": "worker",
+                    "needs": ["T-1", "T-2"]
+                }),
+            ),
+            (
+                "task_assign",
+                MemberRole::Chief,
+                vec!["task", "assign", "T-1", "w1"],
+                json!({ "task_id": "T-1", "member": "w1" }),
+            ),
+            ("task_show", MemberRole::Chief, vec!["task", "show", "T-1"], json!({ "task_id": "T-1" })),
+            ("task_show", MemberRole::Worker, vec!["task", "show"], json!({})),
+            (
+                "task_finish",
+                MemberRole::Worker,
+                vec!["task", "finish", "All tests pass"],
+                json!({ "result": "All tests pass" }),
+            ),
+            ("task_accept", MemberRole::Chief, vec!["task", "accept", "T-1"], json!({ "task_id": "T-1" })),
+            (
+                "task_rework",
+                MemberRole::Chief,
+                vec!["task", "rework", "T-1", "Handle empty input"],
+                json!({ "task_id": "T-1", "note": "Handle empty input" }),
+            ),
+            (
+                "task_check",
+                MemberRole::Chief,
+                vec!["task", "check", "T-1", "Ran cargo test"],
+                json!({ "task_id": "T-1", "what": "Ran cargo test" }),
+            ),
+            (
+                "task_cancel",
+                MemberRole::Chief,
+                vec!["task", "cancel", "T-1", "Superseded"],
+                json!({ "task_id": "T-1", "reason": "Superseded" }),
+            ),
+            (
+                "answer",
+                MemberRole::Chief,
+                vec!["answer", "m-3", "Use SQLite"],
+                json!({ "message_id": "m-3", "body": "Use SQLite" }),
+            ),
+            ("ask", MemberRole::Worker, vec!["ask", "Which port?"], json!({ "question": "Which port?" })),
+            (
+                "say",
+                MemberRole::Chief,
+                vec!["say", "w1", "--task", "T-1", "Use tabs"],
+                json!({ "to": "w1", "task_id": "T-1", "body": "Use tabs" }),
+            ),
+        ];
+
+        // Every operation declared in OPERATIONS must be covered in the parity matrix above.
+        for op in OPERATIONS {
+            assert!(
+                cases.iter().any(|(name, _, _, _)| *name == op.mcp_name),
+                "catalog operation {} missing from CLI/MCP parity test",
+                op.mcp_name
+            );
+        }
+
+        for (mcp_name, role, cli_words, mcp_args) in cases {
+            let cli_args: Vec<String> = cli_words.iter().map(|s| (*s).to_owned()).collect();
+            let cli_inv =
+                crate::args::parse(&cli_args, cwd).unwrap_or_else(|e| panic!("CLI parse failed for {mcp_name}: {e}"));
+            let cli_call = match cli_inv.command {
+                crate::args::Command::Call(call) => call,
+                crate::args::Command::Board { watch: false } => BoardCall::Show,
+                other => panic!("unexpected command for {mcp_name}: {other:?}"),
+            };
+            let mcp_call = call_for(role, mcp_name, &mcp_args)
+                .unwrap_or_else(|e| panic!("MCP call_for failed for {mcp_name}: {e:?}"));
+            assert_eq!(cli_call, mcp_call, "CLI vs MCP mismatch for {mcp_name}");
+        }
+    }
+
+    #[test]
+    fn every_role_has_accurate_descriptions_without_stale_wording() {
+        let all_roles = std::iter::once(MemberRole::Chief)
+            .chain(std::iter::once(MemberRole::Lead))
+            .chain(MemberRole::TAKING.iter().copied());
+        for role in all_roles {
+            let tools = tools_for(role);
+            let list = tools.as_array().unwrap();
+            assert!(list.iter().any(|t| t["name"] == "task_show"), "{role:?} missing task_show");
+            assert!(list.iter().any(|t| t["name"] == "role_read"), "{role:?} missing role_read");
+            if role.coordinates() {
+                assert!(list.iter().any(|t| t["name"] == "history"), "{role:?} missing history");
+                assert!(list.iter().any(|t| t["name"] == "task_cancel"), "{role:?} missing task_cancel");
+            }
+            for tool in list {
+                let desc = tool["description"].as_str().unwrap();
+                assert!(!desc.contains("its copy"), "{role:?} {} still mentions stale git copy: {desc}", tool["name"]);
+                assert!(!desc.contains("in one line"), "{role:?} {} still enforces one line: {desc}", tool["name"]);
+            }
+            let ask = list.iter().find(|t| t["name"] == "ask").unwrap()["description"].as_str().unwrap();
+            if role.takes_tasks() {
+                assert!(ask.contains("whoever gave you your task"), "{role:?} ask desc: {ask}");
+            }
+        }
+    }
+}

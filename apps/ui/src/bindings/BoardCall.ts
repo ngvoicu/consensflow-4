@@ -46,4 +46,14 @@ tools: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "cal
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, args: Array<string>, } | { "call": "memberRemove", name: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "show" } | { "call": "say", to: string, body: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" };
+read: string | null, args: Array<string>, } | { "call": "memberRemove", name: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "show" } | { "call": "say", to: string, body: string, 
+/**
+ * For a taking member holding multiple concurrent tasks, routes the note to that task's
+ * terminal (`ARCH-19`).
+ */
+task_id?: string, } | { "call": "taskNew", title: string, brief: string, assignee: string | null, tier: Tier | null, role: MemberRole | null, 
+/**
+ * Optional prerequisite tasks (`T-<n>`) that must reach Finished/Checked before this task
+ * is released from `lined` (`ARCH-21`).
+ */
+needs?: Array<string>, } | { "call": "taskAssign", task_id: string, member: string, } | { "call": "featureOpen", title: string, brief: string, } | { "call": "taskShow", task_id: string | null, } | { "call": "taskAccept", task_id: string, } | { "call": "taskRework", task_id: string, note: string, } | { "call": "taskCheck", task_id: string, what: string, } | { "call": "taskFinish", task_id: string | null, result: string, } | { "call": "taskCancel", task_id: string, reason?: string, } | { "call": "inbox" } | { "call": "forYou" } | { "call": "started" } | { "call": "log" } | { "call": "ask", question: string, task_id: string | null, } | { "call": "answer", message_id: string, body: string, } | { "call": "roleBrief" };

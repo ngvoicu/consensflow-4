@@ -128,6 +128,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             assignee: None,
             tier: None,
             role: None,
+            needs: None,
         },
     )
     .await;
@@ -154,6 +155,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             assignee: None,
             tier: None,
             role: None,
+            needs: None,
         },
     )
     .await;
@@ -177,6 +179,7 @@ async fn op_id_replays_after_reconnect_and_refuses_digest_mismatch() {
             assignee: None,
             tier: None,
             role: None,
+            needs: None,
         },
     )
     .await;
@@ -251,6 +254,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             assignee: Some("w1".to_owned()),
             tier: None,
             role: None,
+            needs: None,
         },
     )
     .await;
@@ -266,6 +270,7 @@ async fn task_scoped_grant_blocks_sibling_mutation_and_rejects_after_revocation(
             assignee: Some("w1".to_owned()),
             tier: None,
             role: None,
+            needs: None,
         },
     )
     .await;
@@ -333,6 +338,7 @@ async fn cf4_doctor_is_content_free_and_works_with_host_up_or_down() {
             assignee: None,
             tier: None,
             role: None,
+            needs: None,
         },
     )
     .await;

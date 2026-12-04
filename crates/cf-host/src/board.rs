@@ -213,6 +213,9 @@ struct LivePane {
     /// What it was started on: the member's harness, and what that runs on, at that moment.
     /// A member changed since runs this until its next start.
     started_on: (String, RunsOn),
+    /// Whether this terminal's harness has the `cf-board` MCP server attached, selecting the
+    /// MCP-aware inbox pointer (`ARCH-19`).
+    supports_mcp: bool,
     /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
     last_reply: Option<LastReply>,
     /// Cursor of the last `Who::Agent` entry already seen in this terminal's transcript record
@@ -972,13 +975,12 @@ impl BoardRuntime {
     }
 
     /// The role a terminal of `member`'s works in: a task's terminal, the role the task was
-    /// given by, where the member holds it (a member may hold several at its tier) or is a
-    /// backup, which works a task moved to it as its member would; else its role.
+    /// given by (routed or explicit `--to <name> --role <role>`, `ARCH-21`), where the member
+    /// holds it or is a backup, which works a task moved to it as its member would; else its role.
     fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
         key.and_then(|key| key.task)
             .and_then(|task| self.board.ledger().task(task).ok().flatten())
-            .and_then(|task| task.route)
-            .map(|route| route.role)
+            .and_then(|task| task.route.map(|route| route.role).or(task.named_role))
             .filter(|role| member.roles.contains(role) || member.backup_of.is_some())
             .unwrap_or(member.role)
     }
@@ -1791,6 +1793,8 @@ impl BoardRuntime {
             BoardCall::MemberStart { name } => {
                 let member = board.member_to_stop_or_start(caller, project, &name, "start a team member")?;
                 board.ledger().member_set_stopped(member.id, false)?;
+                // Manual start clears any active quota cooldown early (`ARCH-21`).
+                warn_err("clear_cooldown", board.clear_cooldown(member.id));
                 // It takes what waits in line for it: what was given by its tier while each of
                 // the tier was stopped.
                 board.member_started(member.id)?;
@@ -1819,43 +1823,63 @@ impl BoardRuntime {
             BoardCall::Show => Ok(BoardReply::Board { board: self.view(project, caller)? }),
             // The session it names was heard above, with the call.
             BoardCall::Started => Ok(BoardReply::Heard),
-            BoardCall::Say { to, body } => message(board.say(caller, project, &to, &body)?),
-            BoardCall::TaskNew { title, brief, assignee, tier, role } => match (assignee, tier) {
-                (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
-                // Written and given in one change, or not at all.
-                (Some(member), None) => {
-                    if role.is_some() {
-                        return Err(refused(
-                            "a role is named with a tier (--tier); to give it to a member, name only the member",
-                        ));
+            BoardCall::Say { to, body, task_id } => {
+                let tid = task_id.as_deref().map(Self::task_id).transpose()?;
+                message(board.say_about(caller, project, &to, &body, tid)?)
+            }
+            BoardCall::TaskNew { title, brief, assignee, tier, role, needs } => {
+                let need_ids: Vec<i64> =
+                    needs.unwrap_or_default().iter().map(|t| Self::task_id(t)).collect::<Result<_, _>>()?;
+                match (assignee, tier) {
+                    (Some(_), Some(_)) => Err(refused("name a member (--to), or a role and tier (--tier), not both")),
+                    // Written and given in one change, optionally selecting one of the member's roles (`ARCH-21`).
+                    (Some(member), None) => {
+                        let given =
+                            board.task_new_given_as(caller, project, &title, &brief, &member, role, &need_ids)?;
+                        task(given)
                     }
-                    let given = board.task_new_given(caller, project, &title, &brief, &member)?;
-                    task(given)
-                }
-                // The board picks the member: one of the role (a worker's with none) and tier.
-                (None, Some(tier)) => {
-                    let given =
-                        board.task_new_routed(caller, project, &title, &brief, role.unwrap_or_default(), tier)?;
-                    task(given)
-                }
-                // The image designer's task has no tier: it goes to the project's one.
-                (None, None) if role == Some(MemberRole::Designer) => {
-                    let designer = board
-                        .ledger()
-                        .members(project.id)?
-                        .into_iter()
-                        .find(|member| member.role == MemberRole::Designer)
-                        .ok_or_else(|| refused("this project has no image designer: the person adds one, on Codex"))?;
-                    let given = board.task_new_given(caller, project, &title, &brief, &designer.name)?;
-                    task(given)
-                }
-                (None, None) => {
-                    if role.is_some() {
-                        return Err(refused("name the tier too (--tier critical, complex, standard or light)"));
+                    // The board picks the member: one of the role (a worker's with none) and tier.
+                    (None, Some(tier)) => {
+                        let given = board.task_new_routed_with_needs(
+                            caller,
+                            project,
+                            &title,
+                            &brief,
+                            role.unwrap_or_default(),
+                            tier,
+                            &need_ids,
+                        )?;
+                        task(given)
                     }
-                    task(board.task_new(caller, project, &title, &brief)?)
+                    // The image designer's task has no tier: it goes to the project's one.
+                    (None, None) if role == Some(MemberRole::Designer) => {
+                        let designer = board
+                            .ledger()
+                            .members(project.id)?
+                            .into_iter()
+                            .find(|member| member.role == MemberRole::Designer)
+                            .ok_or_else(|| {
+                                refused("this project has no image designer: the person adds one, on Codex")
+                            })?;
+                        let given = board.task_new_given_as(
+                            caller,
+                            project,
+                            &title,
+                            &brief,
+                            &designer.name,
+                            Some(MemberRole::Designer),
+                            &need_ids,
+                        )?;
+                        task(given)
+                    }
+                    (None, None) => {
+                        if role.is_some() {
+                            return Err(refused("name the tier too (--tier critical, complex, standard or light)"));
+                        }
+                        task(board.task_new_with_needs(caller, project, &title, &brief, &need_ids)?)
+                    }
                 }
-            },
+            }
             BoardCall::FeatureOpen { title, brief } => task(board.feature_open(caller, project, &title, &brief)?),
             BoardCall::TaskAssign { task_id, member } => {
                 task(self.assign(caller, project, Self::task_id(&task_id)?, &member)?)
@@ -1880,6 +1904,27 @@ impl BoardRuntime {
             }
             BoardCall::TaskCheck { task_id, what } => {
                 task(board.task_check(caller, project, Self::task_id(&task_id)?, &what)?)
+            }
+            BoardCall::TaskCancel { task_id, reason } => {
+                let id = Self::task_id(&task_id)?;
+                let cancelled = board.task_cancel(caller, project, id, reason.as_deref())?;
+                warn_err("pending_handoff_clear_cancel", board.ledger().pending_handoff_clear(cancelled.id));
+                if let Some(assignee_id) = cancelled.assignee {
+                    let is_coordinator =
+                        board.ledger().member(assignee_id)?.is_some_and(|member| member.role.coordinates());
+                    if !is_coordinator {
+                        let now = SystemClock.now_ms();
+                        warn_err(
+                            "revoke_grant_cancel",
+                            board.ledger().run_grant_revoke_for(assignee_id, Some(cancelled.id), now),
+                        );
+                        let key = PaneKey { member: assignee_id, task: Some(cancelled.id) };
+                        self.end_pane(key);
+                        self.forget_slot(key);
+                    }
+                }
+                self.wake.notify_one();
+                Ok(BoardReply::TaskCancelled { task: board.task_view(&cancelled)? })
             }
             BoardCall::TaskFinish { task_id, result } => {
                 let id = task_id.as_deref().map(Self::task_id).transpose()?;
@@ -2905,13 +2950,12 @@ impl BoardRuntime {
             return;
         }
         let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
+        let pointer = text::pointer(live.supports_mcp);
         match live.telling.next(now, newest, door_full) {
             Step::Nothing => return,
             Step::TypeLine { upto } => {
-                let typed = self
-                    .panes
-                    .get(&live.pane_id)
-                    .is_some_and(|pane| pane.write_input(text::POINTER.as_bytes()).is_ok());
+                let typed =
+                    self.panes.get(&live.pane_id).is_some_and(|pane| pane.write_input(pointer.as_bytes()).is_ok());
                 if !typed {
                     return;
                 }
@@ -2932,8 +2976,7 @@ impl BoardRuntime {
                 // Whole or not at all: the extension never reads half a line.
                 let mut partial = path.clone().into_os_string();
                 partial.push(".partial");
-                let written =
-                    std::fs::write(&partial, text::POINTER).is_ok() && std::fs::rename(&partial, path).is_ok();
+                let written = std::fs::write(&partial, pointer).is_ok() && std::fs::rename(&partial, path).is_ok();
                 if !written {
                     return;
                 }
@@ -2944,10 +2987,8 @@ impl BoardRuntime {
                 let DeliveryDoor::Command { program, args, .. } = &live.door else {
                     return;
                 };
-                let filled: Vec<String> = args
-                    .iter()
-                    .map(|arg| arg.replace("{session}", &session).replace("{line}", text::POINTER))
-                    .collect();
+                let filled: Vec<String> =
+                    args.iter().map(|arg| arg.replace("{session}", &session).replace("{line}", pointer)).collect();
                 let program = find_program(&self.cfg.env, program);
                 let path = crate::found::programs_path(&self.cfg.env);
                 let pane_id = live.pane_id.clone();
@@ -3466,6 +3507,7 @@ impl BoardRuntime {
                 briefed: spec.briefed,
                 has_read: false,
                 started_on: (member.harness.clone(), runs),
+                supports_mcp: harness.meta().capabilities.supports_mcp,
                 last_reply: spec.last_reply,
                 last_seen_reply: None,
                 read_this_turn: None,
@@ -3573,6 +3615,9 @@ impl BoardRuntime {
         };
         // A turn that ended without refusal check whose reply is read from the harness transcript.
         let mut from_record_turn_end = None;
+        // A coordinator's turn that ended cleanly: check its record asynchronously for a provider
+        // quota/credit refusal so the person receives a durable attention alert (`ARCH-21`).
+        let mut coordinator_refusal = None;
         // A worker's turn that ended in the middle of its task with nothing to say of it: its
         // provider may have refused it (quota, credit), as its harness's record says. That is
         // read first, outside everything held, and the board's rule waits for it.
@@ -3681,6 +3726,9 @@ impl BoardRuntime {
                     Some((live.last_reply.clone(), live.turn_began_ms, live.refusal_seq, live.last_seen_reply));
             } else if turn_ended {
                 live.read_this_turn = None;
+                if key.task.is_none() && !closing {
+                    coordinator_refusal = Some((live.turn_began_ms, live.refusal_seq));
+                }
                 // A turn that ended with the task unfinished is nudged, once, by the board's
                 // rule. Done while this pane is still known to be the member's: a report that
                 // comes late does not count for the pane that follows it.
@@ -3704,6 +3752,9 @@ impl BoardRuntime {
         }
         if let Some((began, prev)) = from_record_turn_end {
             self.rt.spawn(Arc::clone(self).turn_ended_from_record(key, pane_id.to_owned(), line.clone(), began, prev));
+        }
+        if let Some((began, seq)) = coordinator_refusal {
+            self.rt.spawn(Arc::clone(self).check_coordinator_refusal(key, pane_id.to_owned(), began, seq));
         }
         if let Some((of_task, harness, model, effort)) = named_in_log {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Log);
@@ -3790,7 +3841,13 @@ impl BoardRuntime {
             if !still {
                 return;
             }
-            let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, SystemClock.now_ms()));
+            let now_ms = SystemClock.now_ms();
+            let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, now_ms));
+            if let (Some(refusal), Some(refused)) = (refusal.as_ref(), refused.as_ref()) {
+                if let Some(until) = refusal.resets_at_ms.filter(|at| *at > now_ms) {
+                    warn_err("record_cooldown_error", me.board.record_cooldown(key.member, until, &refused.reason));
+                }
+            }
             let why = match (&refused, said.as_deref()) {
                 (Some(refused), _) => refused.why(),
                 (None, Some(said)) => format!("its harness reported an error: {said}"),
@@ -3798,6 +3855,13 @@ impl BoardRuntime {
             };
             if matches!(me.moved_to_backup(key, &why), FailoverOutcome::Moved | FailoverOutcome::Blocked) {
                 return;
+            }
+            if key.task.is_none() {
+                let attention_said = refused.as_ref().map(|r| r.said.as_str()).or(said.as_deref());
+                warn_err(
+                    "tell_coordinator_attention_error",
+                    me.board.tell_coordinator_attention(key.member, &why, attention_said),
+                );
             }
             let trouble = match &refused {
                 Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
@@ -3973,7 +4037,11 @@ impl BoardRuntime {
             }
         }
         if let Some(refusal) = refusal {
-            let refused = Refused::of(&refusal, SystemClock.now_ms());
+            let now_ms = SystemClock.now_ms();
+            let refused = Refused::of(&refusal, now_ms);
+            if let Some(until) = refusal.resets_at_ms.filter(|at| *at > now_ms) {
+                warn_err("record_cooldown_turn_end", self.board.record_cooldown(key.member, until, &refused.reason));
+            }
             if self.moved_to_backup(key, &refused.why()) == FailoverOutcome::NotEligible {
                 warn_err(
                     "tell_of_refused",
@@ -4083,6 +4151,44 @@ impl BoardRuntime {
             }
         }
         (Some(trimmed.to_owned()), cursor)
+    }
+
+    /// Non-blocking check after a coordinator's turn ends for a quota/credit refusal recorded in
+    /// its transcript, alerting the person if one stands (`ARCH-21`).
+    async fn check_coordinator_refusal(
+        self: Arc<Self>,
+        key: PaneKey,
+        pane_id: String,
+        began: Option<u64>,
+        refusal_seq: u64,
+    ) {
+        tokio::time::sleep(REFUSAL_LOOK).await;
+        let me = Arc::clone(&self);
+        let mut refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        if refusal.is_some() {
+            tokio::time::sleep(ERROR_STANDS.saturating_sub(REFUSAL_LOOK)).await;
+            let me = Arc::clone(&self);
+            refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        }
+        let Some(refusal) = refusal else {
+            return;
+        };
+        let me = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || {
+            let still = me.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
+                live.pane_id == pane_id && live.refusal_seq == refusal_seq && !live.telling.in_turn()
+            });
+            if !still {
+                return;
+            }
+            let refused = Refused::of(&refusal, SystemClock.now_ms());
+            warn_err(
+                "tell_coordinator_attention_refusal",
+                me.board.tell_coordinator_attention(key.member, &refused.why(), Some(&refused.said)),
+            );
+            me.announce(key.member);
+        })
+        .await;
     }
 
     /// Off-lock turn-end reply reader for non-refusal-checked turns (`LastReply::FromRecord`).

@@ -1,0 +1,529 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Phase 3 (`ARCH-18`–`ARCH-22`) end-to-end workflow integration tests against a real `HostServer`,
+//! real PTYs, real SQLite ledger, `cf4` CLI, and `cf4 mcp`.
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use cf_base::env::Env;
+use cf_harness::{
+    DeliveryDoor, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LaunchFile, LaunchSpec,
+    MemberLaunch, StatusSource,
+};
+use cf_host::{BoardConfig, HostClient, HostServer, Leftovers};
+use cf_ledger::Ledger;
+use cf_proto::{BoardCall, BoardReply, HostRequest, HostResponse, MemberRole, TaskState, Tier};
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+/// Minimal test harness that emits OSC 7501 `idle`, logs whatever lines are typed into it, and
+/// waits quietly so tests can run real `cf4` / `cf4 mcp` calls using the real `rg-...` grants
+/// issued by `cf-host`.
+struct IdleHarness {
+    meta: HarnessMeta,
+}
+
+impl IdleHarness {
+    fn boxed(id: &'static str, supports_mcp: bool) -> Arc<dyn Harness> {
+        Arc::new(Self {
+            meta: HarnessMeta {
+                id,
+                display_name: id,
+                program: "sh",
+                capabilities: HarnessCapabilities { supports_mcp, ..HarnessCapabilities::default() },
+                timing: HarnessTiming { settle_ms: 50, enter_again: 1, sign_in_stands_ms: 4_000 },
+                install: InstallPaths::default(),
+                session_env_exact: &[],
+            },
+        })
+    }
+}
+
+impl Harness for IdleHarness {
+    fn id(&self) -> &'static str {
+        self.meta.id
+    }
+
+    fn meta(&self) -> HarnessMeta {
+        self.meta
+    }
+
+    fn flags(&self) -> &'static [cf_harness::Flag] {
+        &[]
+    }
+
+    fn launch(&self, launch: &MemberLaunch<'_>) -> LaunchSpec {
+        let log_file = launch.launch_dir.join("typed.log");
+        let grant_file = launch.launch_dir.join("grant.txt");
+        let grant =
+            launch.agent_env.iter().find(|(k, _)| k == "CF4_MEMBER").map(|(_, v)| v.clone()).unwrap_or_default();
+        let script = format!(
+            "printf '\\033]7501;state=idle\\007'; while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done",
+            log_file.display()
+        );
+        let mut env = launch.agent_env.to_vec();
+        env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
+        LaunchSpec {
+            program: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script],
+            env,
+            files: vec![LaunchFile { path: grant_file, contents: grant }],
+            door: DeliveryDoor::TypedLine { enter_after_ms: 50 },
+            status: StatusSource { settle_ms: 50 },
+            briefed: true,
+            last_reply: None,
+            conversation: cf_harness::Named::NotKept,
+        }
+    }
+}
+
+struct MiniHost {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    socket: PathBuf,
+    ledger_path: PathBuf,
+    project_dir: PathBuf,
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MiniHost {
+    async fn start() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let socket = home.join("host.sock");
+        let ledger_path = home.join("board.sqlite3");
+        let env = Env::from_pairs([
+            ("HOME", home.to_string_lossy().as_ref()),
+            ("CONSENSFLOW4_HOME", home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+        ]);
+        let server = HostServer::new(&socket).with_board(BoardConfig {
+            ledger_path: ledger_path.clone(),
+            launches_root: home.join("launches"),
+            cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
+            env,
+            harnesses: vec![IdleHarness::boxed("mcp-idle", true), IdleHarness::boxed("cli-idle", false)],
+            leftovers: Leftovers::ListOnly,
+            crash_at: None,
+        });
+        let shutdown = server.shutdown_handle();
+        let task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if HostClient::connect(&socket, "ready").await.is_ok() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "MiniHost failed to start");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Self { _tmp: tmp, home, socket, ledger_path, project_dir, shutdown, task }
+    }
+
+    async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = self.task.await;
+    }
+
+    fn base_env(&self, extra: &[(&str, &str)]) -> Env {
+        let home = self.home.to_string_lossy().into_owned();
+        let socket = self.socket.to_string_lossy().into_owned();
+        let mut pairs: Vec<(&str, String)> = vec![
+            ("HOME", home.clone()),
+            ("CONSENSFLOW4_HOME", home),
+            ("CF4_SOCKET", socket),
+            ("PATH", "/usr/bin:/bin".to_owned()),
+        ];
+        for (k, v) in extra {
+            pairs.push((k, (*v).to_owned()));
+        }
+        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        Env::from_pairs(borrowed)
+    }
+
+    async fn run_cf4(&self, args: &[&str], extra_env: &[(&str, &str)], stdin_text: &str) -> (u8, String, String) {
+        let env = self.base_env(extra_env);
+        let cwd = self.project_dir.clone();
+        let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let stdin_bytes = stdin_text.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut input = Cursor::new(stdin_bytes);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = cf4::run(&args, &env, &cwd, &mut input, &mut out, &mut err);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        })
+        .await
+        .unwrap()
+    }
+}
+
+async fn board_call(client: &HostClient, member: Option<&str>, project: Option<&str>, call: BoardCall) -> HostResponse {
+    client
+        .request(HostRequest::Board {
+            member: member.map(str::to_owned),
+            project: project.map(str::to_owned),
+            call,
+            session: None,
+            op_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+/// Waits until `IdleHarness` has launched a terminal for `(member_name, task_id)` and written its
+/// live `rg-...` grant token into `launches/<slug>/<member>[/T-n]/grant.txt`.
+async fn wait_live_grant(home: &Path, slug: &str, member_name: &str, task_id: Option<i64>) -> String {
+    let name = match task_id {
+        Some(tid) => format!("{member_name}.T-{tid}"),
+        None => member_name.to_owned(),
+    };
+    let grant_file = home.join("launches").join(slug).join(name).join("grant.txt");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(token) = std::fs::read_to_string(&grant_file) {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for live grant at {}", grant_file.display());
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+/// Waits until `file` exists and contains `needle`.
+async fn wait_file_contains(file: &Path, needle: &str) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            if text.contains(needle) {
+                return text;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {} to contain {needle:?}",
+            file.display()
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+/// Tests `ARCH-18` (MCP parity, `role_read`, `task_show`, `task_cancel`, MCP-channel guidance),
+/// `ARCH-19` (`say --task` targeting & ambiguity refusal, `person`/`you`/`human` aliases,
+/// `--file` & `-` stdin across commands, MCP-aware `Inbox Pointer`), and `ARCH-21` (`task cancel`
+/// revoking grants & freeing Lead slot, `parent_feature_id`, `--to <name> --role <role>`,
+/// `--needs` DAG release, cooldown routing + early clear).
+#[tokio::test]
+async fn phase3_cli_mcp_and_workflow_features_end_to_end() {
+    let host = MiniHost::start().await;
+    let dir = host.project_dir.to_string_lossy().into_owned();
+    let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
+
+    // Create project and add Chief (`mcp-idle`), Lead (`cli-idle`), multi-role Worker+Reviewer w1
+    // (`mcp-idle`), and backup w1-backup (`cli-idle`).
+    let slug = match board_call(&client, None, None, BoardCall::ProjectAdd { dir, name: Some("P3".to_owned()) }).await {
+        HostResponse::Board { reply } => match *reply {
+            BoardReply::Project { project } => project.slug,
+            other => panic!("unexpected: {other:?}"),
+        },
+        other => panic!("unexpected: {other:?}"),
+    };
+    for (name, role, tier, harness) in [
+        ("chief", MemberRole::Chief, None, "mcp-idle"),
+        ("lead1", MemberRole::Lead, None, "cli-idle"),
+        ("w1", MemberRole::Worker, Some(Tier::Standard), "mcp-idle"),
+    ] {
+        let resp = board_call(
+            &client,
+            None,
+            Some(&slug),
+            BoardCall::MemberAdd {
+                name: name.to_owned(),
+                role,
+                tier,
+                harness: harness.to_owned(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+        )
+        .await;
+        assert!(matches!(resp, HostResponse::Board { .. }), "{name}: {resp:?}");
+    }
+    let _ = board_call(
+        &client,
+        None,
+        Some(&slug),
+        BoardCall::MemberRole { name: "w1".to_owned(), role: MemberRole::Reviewer, add: true },
+    )
+    .await;
+    let _ = board_call(
+        &client,
+        None,
+        Some(&slug),
+        BoardCall::MemberBackup {
+            of: "w1".to_owned(),
+            name: Some("w1-backup".to_owned()),
+            harness: "cli-idle".to_owned(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .await;
+
+    // Start Chief and Lead terminals so they receive live grants and we can verify MCP-aware pointers!
+    let _ = board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: "chief".to_owned() }).await;
+    let _ = board_call(&client, None, Some(&slug), BoardCall::MemberStart { name: "lead1".to_owned() }).await;
+    let chief_grant = wait_live_grant(&host.home, &slug, "chief", None).await;
+    let lead_grant = wait_live_grant(&host.home, &slug, "lead1", None).await;
+
+    // Verify MCP-aware Inbox Pointer (`ARCH-19`):
+    // - Chief (`mcp-idle`, supports_mcp=true) receives `POINTER_MCP` (`inbox_read`)
+    // - Lead (`cli-idle`, supports_mcp=false) receives `POINTER` (`cf4 inbox`)
+    let (code, _, err) = host.run_cf4(&["say", "chief", "Start check"], &[], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, _, err) = host.run_cf4(&["say", "lead1", "Brief for lead"], &[], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let chief_log = host.home.join("launches").join(&slug).join("chief").join("typed.log");
+    let lead_log = host.home.join("launches").join(&slug).join("lead1").join("typed.log");
+    let chief_typed = wait_file_contains(&chief_log, cf_engine::text::POINTER_MCP).await;
+    assert!(!chief_typed.contains(cf_engine::text::POINTER), "MCP harness got CLI pointer: {chief_typed}");
+    let lead_typed = wait_file_contains(&lead_log, cf_engine::text::POINTER).await;
+    assert!(!lead_typed.contains(cf_engine::text::POINTER_MCP), "CLI harness got MCP pointer: {lead_typed}");
+
+    // Read Chief's inbox via `cf4 mcp` and verify MCP-channel guidance recommends MCP tools!
+    let inbox_req = format!(
+        "{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inbox_read","arguments":{}}})
+    );
+    let (code, mcp_inbox, err) =
+        host.run_cf4(&["mcp"], &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")], &inbox_req).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let inbox_reply: Value = serde_json::from_str(mcp_inbox.trim()).unwrap();
+    let inbox_text = inbox_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(inbox_text.contains("call `say` with `to: \"person\"`"), "{inbox_text}");
+    assert!(!inbox_text.contains("cf4 say"), "{inbox_text}");
+
+    // 1. Feature open via `--file` + `parent_feature_id` provenance + `--to w1 --role reviewer`!
+    let feature_file = host.project_dir.join("feature-brief.txt");
+    std::fs::write(&feature_file, "Full feature spec with \"quotes\" and $vars\nLine 2").unwrap();
+    let (code, out, err) = host
+        .run_cf4(
+            &["feature", "open", "Auth feature", "--file", "feature-brief.txt"],
+            &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-1"), "{out}");
+
+    // Lead creates T-2 assigned to w1 explicitly as `reviewer` via stdin `--brief -`!
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "Review auth", "--brief", "-", "--to", "w1", "--role", "reviewer"],
+            &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
+            "Check every edge case with `backticks`.",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-2") && out.contains("Feature: T-1"), "{out}");
+
+    // Grant issued for w1's T-2 terminal receives Reviewer role brief via `cf4 role`!
+    let w1_t2_grant = wait_live_grant(&host.home, &slug, "w1", Some(2)).await;
+    let (code, role_out, err) =
+        host.run_cf4(&["role"], &[("CF4_MEMBER", &w1_t2_grant), ("CF4_ROLE", "reviewer")], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(role_out.contains("You are a reviewer on a ConsensFlow board."), "{role_out}");
+    assert!(role_out.contains("numbered"), "{role_out}");
+
+    // 2. Second concurrent task T-3 on w1: `say w1` without `--task` must refuse as ambiguous,
+    //    while `say w1 --task T-3 --file ...` succeeds and targets T-3!
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "Build login", "--brief", "Write login.", "--to", "w1"],
+            &[("CF4_MEMBER", &lead_grant), ("CF4_ROLE", "lead")],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-3"), "{out}");
+    let w1_t3_grant = wait_live_grant(&host.home, &slug, "w1", Some(3)).await;
+
+    let (code, _, err) = host.run_cf4(&["say", "w1", "Ambiguous note"], &[("CF4_MEMBER", &lead_grant)], "").await;
+    assert_eq!(code, 1);
+    assert!(err.contains("--task"), "{err}");
+
+    let note_file = host.project_dir.join("note.txt");
+    std::fs::write(&note_file, "Specific guidance for T-3").unwrap();
+    let (code, out, err) =
+        host.run_cf4(&["say", "w1", "--task", "T-3", "--file", "note.txt"], &[("CF4_MEMBER", &lead_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("is sent to w1"), "{out}");
+
+    // `person`, `you`, and `human` aliases all reach the person!
+    for alias in ["person", "you", "human"] {
+        let (code, out, err) =
+            host.run_cf4(&["say", alias, "-"], &[("CF4_MEMBER", &chief_grant)], &format!("Hi via {alias}")).await;
+        assert_eq!(code, 0, "{alias}: {err}");
+        assert!(out.contains("is sent to you"), "{alias}: {out}");
+    }
+
+    // 3. `--needs` DAG holding dependent task T-4 in `lined`, plus missing-dep rejection!
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "Deploy login", "--brief", "Ship after T-3.", "--to", "w1", "--needs", "T-3"],
+            &[("CF4_MEMBER", &lead_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-4") && out.contains("in line") && out.contains("Needs: T-3"), "{out}");
+
+    let (code, _, err) = host
+        .run_cf4(
+            &["task", "new", "Bad dep", "--brief", "Missing.", "--needs", "T-999"],
+            &[("CF4_MEMBER", &lead_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 1, "expected missing dep error");
+    assert!(err.contains("T-999"), "{err}");
+
+    // Finish T-3 via `--file`, accept T-3 -> T-4 auto-releases to `queued`!
+    let finish_file = host.project_dir.join("result.txt");
+    std::fs::write(&finish_file, "Login built and unit-tested.").unwrap();
+    let (code, _, err) =
+        host.run_cf4(&["task", "finish", "--file", "result.txt"], &[("CF4_MEMBER", &w1_t3_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, _, err) = host.run_cf4(&["task", "accept", "T-3"], &[("CF4_MEMBER", &lead_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let (code, show_t4, err) = host.run_cf4(&["task", "show", "T-4"], &[("CF4_MEMBER", &lead_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(show_t4.contains("T-4  queued  w1"), "{show_t4}");
+
+    // 4. `task cancel` cancels T-2, stops its terminal, and revokes `w1_t2_grant` immediately!
+    let (code, out, err) =
+        host.run_cf4(&["task", "cancel", "T-2", "-"], &[("CF4_MEMBER", &lead_grant)], "No longer needed").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-2 is cancelled"), "{out}");
+    let (code, _, err) = host.run_cf4(&["task", "show"], &[("CF4_MEMBER", &w1_t2_grant)], "").await;
+    assert_eq!(code, 1, "cancelled task grant must be revoked");
+    assert!(err.contains("revoked"), "{err}");
+
+    // Cancelling Lead's own feature T-1 frees Lead's feature slot so Lead can open a new feature!
+    let (code, _, err) =
+        host.run_cf4(&["task", "cancel", "T-1", "Scope changed"], &[("CF4_MEMBER", &lead_grant)], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let (code, out, err) = host
+        .run_cf4(&["feature", "open", "Second feature", "--brief", "New scope"], &[("CF4_MEMBER", &lead_grant)], "")
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("T-5"), "{out}");
+
+    // 5. Quota cooldown routes new standard worker tasks straight to w1-backup; manual `team start w1`
+    //    clears the cooldown early so subsequent tasks route back to w1!
+    {
+        let ledger = Ledger::open(&host.ledger_path).unwrap();
+        let proj = ledger.project_by_slug(&slug).unwrap().unwrap();
+        let w1 = ledger.member_by_name(proj.id, "w1").unwrap().unwrap();
+        ledger.member_cooldown_set(w1.id, u64::MAX / 2, "quota exhausted").unwrap();
+    }
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "During cooldown", "--brief", "Do it.", "--tier", "standard"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("w1-backup"), "expected backup during cooldown, got: {out}");
+
+    let (code, _, err) = host.run_cf4(&["team", "start", "w1"], &[], "").await;
+    assert_eq!(code, 0, "stderr: {err}");
+
+    let (code, out, err) = host
+        .run_cf4(
+            &["task", "new", "After manual start", "--brief", "Do it.", "--tier", "standard"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(out.contains("  w1  ") && !out.contains("w1-backup"), "expected primary after cooldown clear: {out}");
+
+    // 6. MCP server parity (`cf4 mcp`) live over host socket: `role_read`, `task_show`, `task_cancel`.
+    let mcp_requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"role_read","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_show","arguments":{"task_id":"T-5"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_cancel","arguments":{"task_id":"T-4","reason":"Done via MCP"}}}),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    let (code, mcp_out, err) =
+        host.run_cf4(&["mcp"], &[("CF4_MEMBER", &chief_grant), ("CF4_ROLE", "chief")], &mcp_requests).await;
+    assert_eq!(code, 0, "stderr: {err}");
+    let replies: Vec<Value> = mcp_out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(replies.len(), 4, "{mcp_out}");
+    assert_eq!(replies[1]["result"]["isError"], false);
+    assert!(replies[1]["result"]["content"][0]["text"].as_str().unwrap().contains("You are the Chief"));
+    assert_eq!(replies[2]["result"]["isError"], false);
+    assert!(replies[2]["result"]["content"][0]["text"].as_str().unwrap().contains("T-5"));
+    assert_eq!(replies[3]["result"]["isError"], false);
+    assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("T-4 is cancelled"));
+
+    host.stop().await;
+}
+
+/// Verifies DAG cycle detection (direct and transitive) and coordinator attention alerts at the engine boundary (`ARCH-21`).
+#[test]
+fn dag_cycle_detection_and_coordinator_attention_work() {
+    let ledger = Ledger::in_memory().unwrap();
+    let clock = Arc::new(cf_base::time::ManualClock::at(10_000));
+    let board = cf_engine::Board::new(ledger, clock);
+    let tmp = tempfile::tempdir().unwrap();
+    let project = board.project_add(&cf_engine::Caller::Person, tmp.path().to_str().unwrap(), Some("Dag")).unwrap();
+    let chief = board
+        .member_add(&cf_engine::Caller::Person, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-c")
+        .unwrap();
+    let w1 = board
+        .member_add(&cf_engine::Caller::Person, &project, "w1", MemberRole::Worker, "pi", None, &[], "p-w1")
+        .unwrap();
+    let chief_caller = cf_engine::Caller::Member(chief.clone());
+
+    let t1 = board.task_new_given(&chief_caller, &project, "Step 1", "First", "w1").unwrap();
+    let t2 = board.task_new_given_as(&chief_caller, &project, "Step 2", "Second", "w1", None, &[t1.id]).unwrap();
+    assert_eq!(t2.state, TaskState::Lined);
+
+    // Transitive cycle: making t1 depend on t2 (when t2 -> t1) must be refused!
+    let err = board.task_add_dependencies(&chief_caller, &project, t1.id, &[t2.id]).unwrap_err();
+    assert!(err.to_string().contains("cycle"), "{err}");
+
+    // Coordinator attention alert delivers a durable note to the person.
+    assert!(board.tell_coordinator_attention(chief.id, "quota ran out", Some("429 rate limit")).unwrap());
+    assert!(!board.tell_coordinator_attention(w1.id, "not a coordinator", None).unwrap());
+    let notes = board.ledger().unread_for_person(project.id).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].body.contains("Coordinator needs attention")
+            && notes[0].body.contains("The Chief (chief)")
+            && notes[0].body.contains("429 rate limit"),
+        "{}",
+        notes[0].body
+    );
+}

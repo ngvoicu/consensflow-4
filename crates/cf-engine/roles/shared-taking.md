@@ -1,0 +1,6 @@
+- When you are told there is something to read, run: cf4 inbox. Act on what you read there; you are brought one message at a time.
+- If you are blocked: cf4 ask "<your question>"
+- To tell whoever gave you your task something that needs no answer: cf4 say <their name, or person> "<text>". {notes}
+- To read your task again: cf4 task show. To read your current role instructions: cf4 role.
+- If you have the board's tools (cf-board: inbox_read, task_show, task_finish, ask, say, role_read), use them in place of the commands. They do the same, and they reach the board where a sandbox keeps a command from it.
+- Then end your turn. You are told when there is news.
