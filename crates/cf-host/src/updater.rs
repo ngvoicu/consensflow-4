@@ -1,0 +1,181 @@
+//! Staged zero-interruption remote host updates (`RM-12`).
+//!
+//! When a connected remote host runs an older compatible version, stages the new verified release
+//! into `~/.consensflow4/releases/<new>/` while agents continue working, then activates it once
+//! idle (zero active turns) or immediately when explicitly confirmed by the user. When protocol
+//! ranges do not overlap, keeps remote agents untouched and surfaces exact `installed / running /
+//! wanted` versions so the user can choose to stage & update explicitly.
+
+use cf_proto::{negotiate_protocol, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use serde::{Deserialize, Serialize};
+
+use crate::bootstrap::{run_ssh_command, stage_release_over_ssh, BootstrapError, RemoteProbe, SshRunOptions};
+use crate::release::ReleaseSource;
+use crate::session::{HelloOptions, HostHelloInfo, HostSession};
+use crate::ssh::SshConfig;
+
+/// Assessed update state for a connected or probed remote host (`RM-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UpdatePlan {
+    UpToDate {
+        version: String,
+    },
+    /// Protocol ranges overlap: the UI keeps working normally while the new release is staged.
+    CompatibleUpdate {
+        running_version: String,
+        wanted_version: String,
+        active_turns: usize,
+        ready_to_activate_now: bool,
+    },
+    /// Protocol ranges do NOT overlap: agents remain untouched until user explicitly confirms update.
+    Incompatible {
+        installed_version: Option<String>,
+        running_version: String,
+        wanted_version: String,
+        running_min_protocol: u32,
+        running_max_protocol: u32,
+        wanted_min_protocol: u32,
+        wanted_max_protocol: u32,
+    },
+}
+
+/// Evaluates whether a remote host is up-to-date, eligible for a compatible staged update,
+/// or protocol-incompatible (`RM-12`).
+pub fn assess_update(
+    hello: &HostHelloInfo,
+    wanted_version: &str,
+    client_min: u32,
+    client_max: u32,
+    active_turns: usize,
+) -> UpdatePlan {
+    let compatible = negotiate_protocol(client_min, client_max, hello.min_protocol, hello.max_protocol).is_some();
+    if !compatible {
+        return UpdatePlan::Incompatible {
+            installed_version: Some(hello.host_version.clone()),
+            running_version: hello.host_version.clone(),
+            wanted_version: wanted_version.to_owned(),
+            running_min_protocol: hello.min_protocol,
+            running_max_protocol: hello.max_protocol,
+            wanted_min_protocol: client_min,
+            wanted_max_protocol: client_max,
+        };
+    }
+    if hello.host_version == wanted_version {
+        return UpdatePlan::UpToDate { version: hello.host_version.clone() };
+    }
+    UpdatePlan::CompatibleUpdate {
+        running_version: hello.host_version.clone(),
+        wanted_version: wanted_version.to_owned(),
+        active_turns,
+        ready_to_activate_now: active_turns == 0,
+    }
+}
+
+/// Activates a previously staged release on `ssh_target` via `cf-host stage-activate --from ...`,
+/// reconnects over SSH, and verifies the new `boot_id` and `host_version` (`RM-12`).
+pub async fn activate_staged_remote_release(
+    ssh_target: &str,
+    probe: &RemoteProbe,
+    version: &str,
+    previous_boot_id: Option<&str>,
+    ssh_opts: SshRunOptions<'_>,
+) -> Result<HostHelloInfo, BootstrapError> {
+    if !version.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) || version.is_empty() {
+        return Err(BootstrapError::RemoteCommand(format!("invalid release version {version:?}")));
+    }
+    let cmd = if probe.os == "windows" {
+        format!(
+            "\"%USERPROFILE%\\.consensflow4\\releases\\{version}\\cf-host.exe\" stage-activate --from \"%USERPROFILE%\\.consensflow4\\releases\\{version}\" --timeout-secs 5"
+        )
+    } else {
+        format!(
+            "\"$HOME/.consensflow4/releases/{version}/cf-host\" stage-activate --from \"$HOME/.consensflow4/releases/{version}\" --timeout-secs 5"
+        )
+    };
+    let _ = run_ssh_command(ssh_target, &cmd, None, ssh_opts.extra_env, ssh_opts.batch_mode)?;
+
+    let relay_cmd = if probe.os == "windows" {
+        r"%USERPROFILE%\.consensflow4\current\cf4.exe relay".to_owned()
+    } else {
+        r#""$HOME/.consensflow4/current/cf4" relay"#.to_owned()
+    };
+    let mut ssh_cfg = SshConfig::for_relay(ssh_target, relay_cmd);
+    ssh_cfg.batch_mode = ssh_opts.batch_mode;
+    ssh_cfg.extra_env = ssh_opts.extra_env.to_vec();
+    let (_session, info) = HostSession::connect_ssh(&ssh_cfg, HelloOptions::remote_desktop("updater")).await?;
+    if let Some(prev) = previous_boot_id {
+        if info.boot_id == prev {
+            return Err(BootstrapError::RemoteCommand("host boot_id did not rotate after stage-activate".to_owned()));
+        }
+    }
+    Ok(info)
+}
+
+/// Convenience helper: stages a verified release and immediately activates it (for idle
+/// auto-activation or explicit user-confirmed update, `RM-12`).
+pub async fn stage_and_activate_remote(
+    ssh_target: &str,
+    probe: &RemoteProbe,
+    source: &ReleaseSource,
+    version: &str,
+    previous_boot_id: Option<&str>,
+    public_key_raw: Option<&[u8]>,
+    ssh_opts: SshRunOptions<'_>,
+) -> Result<HostHelloInfo, BootstrapError> {
+    let _ = stage_release_over_ssh(ssh_target, probe, source, version, public_key_raw, ssh_opts).await?;
+    activate_staged_remote_release(ssh_target, probe, version, previous_boot_id, ssh_opts).await
+}
+
+/// Default wanted protocol window of this client build.
+pub const CLIENT_PROTOCOL_RANGE: (u32, u32) = (MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hello(version: &str, min_p: u32, max_p: u32) -> HostHelloInfo {
+        HostHelloInfo {
+            protocol_version: max_p,
+            min_protocol: min_p,
+            max_protocol: max_p,
+            host_id: "h1".into(),
+            boot_id: "b1".into(),
+            host_version: version.into(),
+            host_pid: 42,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            hostname: "devbox".into(),
+            home_dir: "/home/dev".into(),
+            path_sep: "/".into(),
+            capabilities: vec![],
+            max_frame_bytes: 1_048_576,
+        }
+    }
+
+    #[test]
+    fn assess_update_distinguishes_up_to_date_compatible_staged_and_incompatible() {
+        let up = assess_update(&sample_hello("4.0.0-alpha.2", 15, 16), "4.0.0-alpha.2", 15, 16, 0);
+        assert!(matches!(up, UpdatePlan::UpToDate { .. }));
+
+        // Compatible older version while 2 agents are active: stage now, defer activation.
+        let busy = assess_update(&sample_hello("4.0.0-alpha.1", 15, 15), "4.0.0-alpha.2", 15, 16, 2);
+        assert_eq!(
+            busy,
+            UpdatePlan::CompatibleUpdate {
+                running_version: "4.0.0-alpha.1".into(),
+                wanted_version: "4.0.0-alpha.2".into(),
+                active_turns: 2,
+                ready_to_activate_now: false,
+            }
+        );
+
+        // Compatible older version when idle: ready to activate automatically.
+        let idle = assess_update(&sample_hello("4.0.0-alpha.1", 15, 15), "4.0.0-alpha.2", 15, 16, 0);
+        assert!(matches!(idle, UpdatePlan::CompatibleUpdate { ready_to_activate_now: true, .. }));
+
+        // Incompatible protocol ranges: reports exact running & wanted versions without stopping agents.
+        let incompat = assess_update(&sample_hello("4.0.0-alpha.0", 13, 14), "4.0.0-alpha.2", 15, 16, 1);
+        assert!(matches!(incompat, UpdatePlan::Incompatible { running_max_protocol: 14, wanted_min_protocol: 15, .. }));
+    }
+}

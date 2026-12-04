@@ -105,6 +105,11 @@ impl Env {
         self.path(HOME_VAR).or_else(|| self.user_home().map(|home| home.join(HOME_FOLDER)))
     }
 
+    /// Updates or inserts one variable in this environment snapshot.
+    pub fn set(&mut self, name: impl Into<OsString>, value: impl Into<OsString>) {
+        self.vars.insert(name.into(), value.into());
+    }
+
     /// Every variable, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
         self.vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str()))

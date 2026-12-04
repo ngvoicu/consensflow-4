@@ -51,8 +51,12 @@ uuid = { version = "1", default-features = false, features = ["v4"] }
 # that codec, through flate2 (its default backend, miniz_oxide, in Rust), as ConsensFlow 3
 # pins it.
 flate2 = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 ruzstd = "0.9"
 sha2 = "0.10"
+tar = "0.4"
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 
 [workspace.lints.rust]

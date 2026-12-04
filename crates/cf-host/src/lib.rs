@@ -1,4 +1,5 @@
 pub mod board;
+pub mod bootstrap;
 pub mod client;
 pub mod found;
 pub mod fs;
@@ -14,11 +15,14 @@ pub mod proxy;
 pub mod readiness;
 pub mod registry;
 pub mod relay;
+pub mod release;
 mod said;
 pub mod server;
+pub mod service;
 pub mod session;
 pub mod ssh;
 pub mod suggested;
+pub mod updater;
 pub mod wire;
 
 pub use board::{BoardConfig, BoardRuntime, Leftovers};
