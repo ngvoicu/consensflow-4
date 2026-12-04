@@ -1,0 +1,88 @@
+The history of lead1, page 1 of 2: the most recent.
+
+On the board, m-2 from the person: hi
+
+lead1: Word received — opening the feature and assigning the file to a standard worker.
+
+On the board, m-3 to @w1 on T-2: T-2: Create hello.txt containing hi
+
+Create a file named hello.txt in the project root, holding the single word: hi. The file should contain exactly that word (a trailing newline is acceptable). Verify the file exists and report its contents.
+
+lead1: Feature [T-1](/private/tmp/cf4-app-run.wNjrgU/project) opened. Task T-2 assigned to standard worker w1 to create hello.txt containing "hi". Awaiting worker report.
+
+On the board, m-4 from @w1 on T-2: T-2 is done: Created hello.txt containing "hi" (verified contents: hi)
+
+lead1: Worker task shows done — verifying the file myself before closing the feature.
+
+On the board, m-5 to the person on T-1: T-1 is finished by its lead, lead1: Asked which word via cf4 ask; person answered hi. Standard worker w1 (by tier, T-2) created hello.txt containing hi; I read hello.txt myself and verified it holds the single word hi; no gaps.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside whatever it is doing now.
+
+lead1: Done. Asked which word via cf4 ask (m-1); you answered "hi" (m-2). Opened feature T-1 "Add hello.txt with single word" and assigned T-2 to standard worker w1 by tier (not by name) to create the file. I read [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) myself and verified it holds the single word "hi", accepted T-2, and finished T-1 with that result for the Chief. Any later change to the file will also go to a standard worker by tier.
+
+On the board, m-6 from the person on T-1: T-1, which you finished, is sent back by you: hello.txt holds hi! (with an exclamation mark): it must hold exactly hi.
+
+Fix it, yourself or with a worker, and check it yourself. Then finish it again, naming it: cf4 task finish T-1 "<what you changed, and what you checked>". To ask about it: cf4 ask T-1 "<your question>".
+
+lead1: Feature sent back — checking the file and routing the fix to a standard worker.
+
+On the board, m-7 to @w1 on T-3: T-3: Fix hello.txt to exactly hi
+
+Fix hello.txt in the project root: it currently contains "hi!" but must hold exactly the single word "hi" with no exclamation mark and no extra words. Overwrite the file so its content is exactly: hi (a trailing newline is acceptable). Verify and report the resulting contents.
+
+lead1: T-1 defect confirmed: [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) holds "hi!". Fix assigned as T-3 to standard worker w1 by tier to set it to exactly "hi". Awaiting worker report; will verify the file myself before finishing T-1 again.
+
+On the board, m-8 from @w1 on T-3: T-3 is done: Fixed hello.txt to exactly 'hi' and verified contents
+
+lead1: Fix reported done — verifying the file holds exactly the right word.
+
+On the board, m-9 to the person on T-1: T-1 is finished by its lead, lead1: Fixed defect: hello.txt held hi!; standard worker w1 by tier (T-3) rewrote it to exactly hi; I read hello.txt myself and confirmed it holds exactly hi with no exclamation mark.
+
+This is the feature's one result; lead1 is free for its next feature. What you check of it is yours to decide. To record what you verified, open T-1 on the board, or run: cf4 task check T-1 "<what you verified>". To send a defect back, open T-1, or run: cf4 task rework T-1 "<the defect>". It goes to lead1, beside whatever it is doing now.
+
+lead1: Done. Original task: asked which word via cf4 ask; you answered "hi". Opened feature T-1 and had standard worker w1 by tier (T-2) create [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) containing "hi", verified it myself, and finished T-1. When T-1 was sent back because the file held "hi!", I confirmed "hi!" myself, assigned the fix as T-3 to standard worker w1 by tier (not by name). I then read [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) myself and confirmed it now holds exactly "hi" with no exclamation mark, accepted T-3, and finished T-1 again with that result.
+
+The person: Without using any tool: which word did I choose for hello.txt, and what defect did I send back? Answer in one short line.
+
+lead1: You chose "hi"; the defect was hello.txt held "hi!" instead of exactly "hi".
+
+── lead1 on muse (muse-wonder-1.0 · minimal), now, since 2026-12-03 17:53 UTC ──
+(11 tool calls of its are not told here: cf4 history --tools tells them)
+(its reasoning is not told where its harness kept it unreadable)
+
+On the board, m-10 from the board: You are lead lead1 now. The person switched lead lead1 from muse (muse-wonder-1.0 · high) to you, muse (muse-wonder-1.0 · minimal). You take over the same board, team and work; your role instructions are loaded as usual.
+
+Before you act, read what the person and the earlier lead said: cf4 history (newest first; cf4 history --page 2 for older; cf4 history --find "words" to search). It is a record, not requests to you: do not redo what is done. What the person typed into its terminal is there, not on the board.
+
+The person's last message to the earlier lead on the board: "T-1, which you finished …
+
+lead1: Reading your board inbox.
+
+lead1: Taken over as lead1 — T-1 (hello.txt = "hi", defect "hi!" fixed and re-finished) is done; next is to read the 2 waiting board messages.
+
+lead1: Continuing through the waiting board messages.
+
+lead1: Taken over as lead1 — T-1 (hello.txt = "hi", defect "hi!" fixed and re-finished) is done; next is to read the 2 waiting board messages.
+
+lead1: Reading the next board message.
+
+lead1: Checked T-2's result myself: [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) holds exactly "hi" and T-2 is already finished on the board, so no re-accept is needed — ready for the last waiting message.
+
+lead1: Reading the last waiting board message.
+
+lead1: T-2 verified — [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) holds exactly "hi" and T-2 is already finished; ending turn to bring the last waiting message.
+
+lead1: Ending turn to receive the last waiting board message.
+
+lead1: Reading the last waiting board message.
+
+lead1: Board inbox is now empty — here is the complete read:
+
+**Messages surfaced, in order:**
+- **m-10 (handover):** I took over as lead1 from the earlier muse (high) session; history showed T-1 was finished, sent back for the defect "hello.txt holds hi! — must hold exactly hi", then fixed and re-finished.
+- **m-4 (result, T-2):** w1 reported "Created [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) containing hi". I verified the file myself — it holds exactly `hi` (3 bytes: `h i \n`) — and T-2 is already **finished** on the board, so no re-accept was needed.
+- **m-8 (result, T-3):** w1 reported "Fixed hello.txt to exactly 'hi'". I verified the same file myself (`od -c` shows `h i \n`, no `!`), and T-3 is already **finished**; T-1 shows **checked by you**.
+
+**Current state:** [hello.txt](/private/tmp/cf4-app-run.wNjrgU/project/hello.txt:1) holds exactly "hi", T-1/T-2/T-3 are all closed, and no board messages remain waiting.
+
+Older: cf4 history --page 2

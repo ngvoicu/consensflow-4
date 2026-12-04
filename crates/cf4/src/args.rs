@@ -124,6 +124,11 @@ pub enum Command {
     TurnSaid {
         to: Option<PathBuf>,
     },
+    /// Run by a harness's own hook as a session starts, and by nobody else: it prints the
+    /// member's role, in this file, for a session of the terminal's own. Never an error.
+    SessionRole {
+        role: Option<PathBuf>,
+    },
     Board {
         watch: bool,
     },
@@ -434,6 +439,14 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
                 project,
                 json,
                 command: Command::TurnSaid { to: words.get(1).map(PathBuf::from) },
+            })
+        }
+        ["session-role", ..] => {
+            return Ok(Invocation {
+                socket,
+                project,
+                json,
+                command: Command::SessionRole { role: words.get(1).map(PathBuf::from) },
             })
         }
         ["mcp", ..] => {

@@ -505,6 +505,7 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 
@@ -542,6 +543,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "",
+            own_settings: crate::OwnSettings::None,
         });
         let at = taken_up.args.iter().position(|arg| arg == bypass).unwrap();
         assert!(at < taken_up.args.len() - 2, "an option of Codex's, before its resume: {:?}", taken_up.args);
@@ -576,6 +578,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 

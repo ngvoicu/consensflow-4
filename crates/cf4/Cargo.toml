@@ -18,6 +18,7 @@ path = "src/bin/demo_verdict.rs"
 base64.workspace = true
 cf-base.workspace = true
 cf-engine.workspace = true
+cf-harness.workspace = true
 cf-host.workspace = true
 # ssh, for a host on another computer (cf4 remote).
 cf-process.workspace = true
@@ -28,7 +29,6 @@ vt100.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-cf-harness.workspace = true
 cf-ledger.workspace = true
 cf-process.workspace = true
 tempfile.workspace = true

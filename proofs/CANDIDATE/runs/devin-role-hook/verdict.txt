@@ -1,0 +1,14 @@
+PASS  1 team: one Lead (devin) and one standard worker from the New project form, no Chief; model picked from devin's list: "adaptive at its own effort (81 listed)"; no arguments
+PASS  2 brief typed; lead1 asked you first: Which single word should hello.txt hold?
+PASS  3 pending work intact: app quit and host stopped with lead1's question waiting (host process 54431 ended); opened again, it still waits, shown in For you: ["One message was written to you on the board."]
+PASS  4 question answered in the inbox after the restart
+PASS  5 assign: lead1 gave the writing to w1, by role and tier: yes; w1 started
+PASS  6 T-1 finished by lead1 with hello.txt holding hi; its one result read in the inbox
+PASS  7 wrong file sent back from T-1's card; T-1 reopened
+PASS  8 correction finished by lead1 and checked by you from its card
+PASS  9 reopened with history intact (host process 56630 ended): 9 messages the same byte for byte; T-1 still checked; lead1 still on adaptive 
+PASS  10 lead1 remembers the word and the defect after the reopen: You chose the word "hi"; the defect was that the file held "hi!" instead of exactly "hi". ⏺ /private/tmp/cf4-app-run.XTp
+PASS  11 no team member waited on its harness's question: each was started without asking
+PASS  12 Switch: closed alone inside Project settings; sent from lead1's card, adaptive  to swe-2-1 ; the new conversation took the hand-over; cf4 history tells the earlier one
+NOTE  harness settings files: each kept its time
+VERDICT: passed

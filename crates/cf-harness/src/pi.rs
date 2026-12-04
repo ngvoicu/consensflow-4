@@ -203,6 +203,7 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 
@@ -358,6 +359,7 @@ console.log(JSON.stringify(out))
             agent_env: &[],
             mcp: Some(&mcp),
             role_brief: "",
+            own_settings: crate::OwnSettings::None,
         });
         let listed = |what: &str| Pi.flags().iter().any(|flag| flag.flag.starts_with(what));
         for arg in spec.args.iter().filter(|arg| arg.starts_with("--")) {

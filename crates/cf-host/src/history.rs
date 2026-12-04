@@ -34,6 +34,9 @@ pub struct Folders {
     pub codex_home: PathBuf,
     pub pi_sessions: PathBuf,
     pub data_home: PathBuf,
+    /// `XDG_CONFIG_HOME`, else `<home>/.config`: where a harness's settings that a launch
+    /// carries along are (Devin's, Muse Code's).
+    pub config_home: PathBuf,
     /// On Windows, `USERPROFILE` (agy's home there).
     pub profile: Option<PathBuf>,
 }
@@ -46,6 +49,7 @@ impl Folders {
             codex_home: env.path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
             pi_sessions: env.path("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| home.join(".pi/agent/sessions")),
             data_home: env.path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share")),
+            config_home: env.path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
             profile: if cfg!(windows) { env.path("USERPROFILE") } else { None },
             home,
         })

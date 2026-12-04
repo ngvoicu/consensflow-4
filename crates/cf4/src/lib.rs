@@ -152,6 +152,27 @@ fn leave_what_was_said(input: &mut dyn BufRead, to: Option<&Path>) {
     }
 }
 
+/// What a harness's own hook is handed as a session starts, answered with the member's role in
+/// `role` for a session of the terminal's own (`cf_harness::session_role`): nothing for any
+/// other, or where there is no role to say.
+fn say_the_role(input: &mut dyn BufRead, out: &mut dyn Write, role: Option<&Path>) {
+    let Some(role) = role else {
+        return;
+    };
+    let mut event = Vec::new();
+    let mut input = input;
+    if std::io::Read::take(&mut input, cf_harness::session_role::EVENT_MOST + 1).read_to_end(&mut event).is_err() {
+        return;
+    }
+    let Ok(role) = std::fs::read(role) else {
+        return;
+    };
+    if let Some(said) = cf_harness::session_role::answer_to(&event, &String::from_utf8_lossy(&role)) {
+        let _ = out.write_all(said.as_bytes());
+        let _ = out.flush();
+    }
+}
+
 /// Whether these arguments run `cf4 relay`, which reads and writes its own input and output.
 pub fn is_relay(args: &[String], cwd: &Path) -> bool {
     args::parse(args, cwd).is_ok_and(|invocation| invocation.command == Command::Relay)
@@ -205,6 +226,10 @@ pub fn run(
     };
     if let Command::TurnSaid { to } = &invocation.command {
         leave_what_was_said(input, to.as_deref());
+        return 0;
+    }
+    if let Command::SessionRole { role } = &invocation.command {
+        say_the_role(input, out, role.as_deref());
         return 0;
     }
     // A folder written from the person's home is under the home of whoever typed it.
@@ -303,7 +328,11 @@ pub fn run(
     };
     match invocation.command {
         // Each was done above, with no line of cf4's own to the host.
-        Command::Help | Command::TurnSaid { .. } | Command::Relay | Command::Remote { .. } => 0,
+        Command::Help
+        | Command::TurnSaid { .. }
+        | Command::SessionRole { .. }
+        | Command::Relay
+        | Command::Remote { .. } => 0,
         Command::Mcp => {
             let role =
                 env.text("CF4_ROLE").and_then(cf_proto::MemberRole::from_word).unwrap_or(cf_proto::MemberRole::Worker);

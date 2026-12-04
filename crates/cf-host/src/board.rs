@@ -118,6 +118,12 @@ struct LivePane {
     /// a provider's refusal: nothing is typed to it until that is known, so that a message
     /// is not typed again into turns its provider refuses.
     refusal_check: bool,
+    /// Its harness just reported an error, and the host is waiting to see whether it stands
+    /// (`ERROR_STANDS`) and checking for a refusal or backup move: nothing is typed meanwhile.
+    error_check: bool,
+    /// Counts each error spell on this pane so a standing-error check that wakes after the
+    /// pane moved on (or after a newer error spell began) does nothing.
+    error_seq: u64,
     /// Whether the agent has been given the member's role text.
     briefed: bool,
     /// Whether the agent has read its inbox in this pane. With its first read it is told
@@ -2494,7 +2500,7 @@ impl BoardRuntime {
         let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
             return;
         };
-        if live.command_running || live.refusal_check {
+        if live.command_running || live.refusal_check || live.error_check {
             return;
         }
         let door_full = matches!(&live.door, DeliveryDoor::File { path } if path.exists());
@@ -2788,6 +2794,13 @@ impl BoardRuntime {
             })
         };
         let runs = self.runs_on(member);
+        // The person's own settings, for a harness whose launch carries them along: read now,
+        // never written.
+        let own = crate::launch_files::OwnRead::of(
+            crate::history::Folders::of(&self.cfg.env)
+                .and_then(|folders| harness.own_settings(&folders.config_home))
+                .as_deref(),
+        );
         let spec = harness.launch(&MemberLaunch {
             conversation,
             model: runs.model.as_deref(),
@@ -2799,18 +2812,18 @@ impl BoardRuntime {
             agent_env: &agent_env,
             mcp: Some(&mcp),
             role_brief: &brief,
+            own_settings: own.as_own(),
         });
         let program =
             find_program(&self.cfg.env, &spec.program).ok_or_else(|| format!("{} is not installed", spec.program))?;
-        // The launch's own files, written fresh each time.
+        // The launch's own files, written fresh each time, its owner's alone (a copy of the
+        // person's settings may be among them). A file may be in a folder of the launch
+        // folder's (agy's role rule is).
         let _ = std::fs::remove_dir_all(&launch_dir);
-        std::fs::create_dir_all(&launch_dir).map_err(|e| format!("its launch folder could not be made: {e}"))?;
+        crate::launch_files::make_folder(&launch_dir)
+            .map_err(|e| format!("its launch folder could not be made: {e}"))?;
         for file in &spec.files {
-            // A file may be in a folder of the launch folder's (agy's role rule is).
-            if let Some(folder) = file.path.parent() {
-                std::fs::create_dir_all(folder).map_err(|e| format!("{} could not be made: {e}", folder.display()))?;
-            }
-            std::fs::write(&file.path, &file.contents)
+            crate::launch_files::write_file(&file.path, &file.contents)
                 .map_err(|e| format!("{} could not be written: {e}", file.path.display()))?;
         }
 
@@ -2892,6 +2905,8 @@ impl BoardRuntime {
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,
+                error_check: false,
+                error_seq: 0,
                 briefed: spec.briefed,
                 has_read: false,
                 started_on: (member.harness.clone(), runs),
@@ -2986,8 +3001,8 @@ impl BoardRuntime {
         // provider may have refused it (quota, credit), as its harness's record says. That is
         // read first, outside everything held, and the board's rule waits for it.
         let mut refusal_first = None;
-        // Its harness reports an error of its own.
-        let errored;
+        // Its harness just entered an error spell of its own, named by its sequence number.
+        let mut errored = None;
         // A turn of a harness that names its conversation in its record ended: whose
         // conversation, its harness, and the model and effort its terminal was started on.
         let mut named_in_record = None;
@@ -3004,6 +3019,7 @@ impl BoardRuntime {
             // it waits, and that it works again once it is answered: the turn that asked
             // goes on (the telling knows; see `Telling::in_turn`). Taken for a new turn, what
             // the turn was brought was forgotten, and a second read brought the next message.
+            let before_state = live.telling.state();
             let was_in_turn = live.telling.in_turn();
             let turn_ended = live.telling.status(self.now_ms(), state);
             // Its harness is up: the conversation it was started on is one to come back to.
@@ -3061,7 +3077,18 @@ impl BoardRuntime {
                 }
                 _ => {}
             }
-            errored = state == Some(ProgramState::Error);
+            if state == Some(ProgramState::Error) {
+                if before_state != Some(ProgramState::Error) {
+                    live.error_seq = live.error_seq.wrapping_add(1);
+                    live.error_check = true;
+                    errored = Some(live.error_seq);
+                }
+            } else {
+                live.error_check = false;
+                if before_state == Some(ProgramState::Error) {
+                    live.error_seq = live.error_seq.wrapping_add(1);
+                }
+            }
             if turn_ended && key.task.is_some() && self.board.work_under_way(member_id, key.task).unwrap_or(false) {
                 live.read_this_turn = None;
                 live.refusal_check = true;
@@ -3126,8 +3153,8 @@ impl BoardRuntime {
         // first report: a harness that tries again by itself a moment later has got over
         // it, and a note of an error ahead of the worker's result would send whoever reads
         // it after something that is over. It is told when the error still stands.
-        if errored {
-            self.rt.spawn(Arc::clone(self).told_of_an_error_that_stands(key, pane_id.to_owned(), line));
+        if let Some(error_seq) = errored {
+            self.rt.spawn(Arc::clone(self).told_of_an_error_that_stands(key, pane_id.to_owned(), line, error_seq));
         }
         self.wake.notify_one();
         self.announce(member_id);
@@ -3135,24 +3162,49 @@ impl BoardRuntime {
 
     /// Tells of a harness's own error once it has stood for a moment: the same terminal
     /// still reports it. The board's rule says whether there is work under way, and whether
-    /// the round was told of already.
-    async fn told_of_an_error_that_stands(self: Arc<Self>, key: PaneKey, pane_id: String, said: Option<String>) {
+    /// the round was told of already. Once the check is done and the task was not moved away,
+    /// the turn the error ended is closed and the pane may take a new message (harnesses such
+    /// as Devin stay in `error` at their prompt until the next message is sent).
+    async fn told_of_an_error_that_stands(
+        self: Arc<Self>,
+        key: PaneKey,
+        pane_id: String,
+        said: Option<String>,
+        error_seq: u64,
+    ) {
         tokio::time::sleep(ERROR_STANDS).await;
         // When the turn the error ended began, where one did in this terminal.
         let Some(began) = self
             .slots()
             .get(&key)
             .and_then(|slot| slot.live.as_ref())
-            .filter(|live| live.pane_id == pane_id && live.telling.state() == Some(ProgramState::Error))
+            .filter(|live| {
+                live.pane_id == pane_id
+                    && live.error_seq == error_seq
+                    && live.telling.state() == Some(ProgramState::Error)
+            })
             .map(|live| live.turn_began_ms)
         else {
             return;
         };
+        let said = self
+            .panes
+            .get(&pane_id)
+            .and_then(|pane| pane.snapshot().root_status)
+            .filter(|root| root.state == ProgramState::Error)
+            .and_then(|root| root.msg)
+            .or(said);
         // Its member cannot run the task: it goes to the member's backup, and whoever owns
         // it is told of that instead. Where its provider refused it for quota or credit, as
         // its harness's record says, that is why.
         let me = Arc::clone(&self);
         let refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
+        let still = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
+            live.pane_id == pane_id && live.error_seq == error_seq && live.telling.state() == Some(ProgramState::Error)
+        });
+        if !still {
+            return;
+        }
         let refused = refusal.as_ref().map(|refusal| Refused::of(refusal, SystemClock.now_ms()));
         let why = match (&refused, said.as_deref()) {
             (Some(refused), _) => refused.why(),
@@ -3166,12 +3218,53 @@ impl BoardRuntime {
             Some(refused) => Trouble::Refused { why: &refused.reason, said: &refused.said },
             None => Trouble::HarnessError { said: said.as_deref() },
         };
-        let told = self.board.tell_of(key.member, key.task, &trouble);
-        if let Ok(true) = told {
-            self.announce(key.member);
-            // Whoever was written to is told in turn.
-            self.wake.notify_one();
+        let _ = self.board.tell_of(key.member, key.task, &trouble);
+        let closing = self.closing.load(std::sync::atomic::Ordering::SeqCst);
+        let mut named_in_record = None;
+        let mut copy_now = None;
+        {
+            let mut slots = self.slots();
+            if let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()).filter(|live| {
+                live.pane_id == pane_id
+                    && live.error_seq == error_seq
+                    && live.telling.state() == Some(ProgramState::Error)
+            }) {
+                live.error_check = false;
+                let ended_turn = live.telling.error_stood(refused.is_none());
+                if ended_turn {
+                    live.read_this_turn = None;
+                    if !closing {
+                        named_in_record = live.named_by_its_record.clone().map(|(of_task, harness)| {
+                            (of_task, harness, live.started_on.1.model.clone(), live.started_on.1.effort.clone())
+                        });
+                        if key.task.is_none() {
+                            let _ = self.board.ledger().turn_ended(key.member);
+                            if named_in_record.is_none() {
+                                if let Ok(Some((harness, name))) = self.board.ledger().conversation_of(key.member, None)
+                                {
+                                    copy_now = Some(said::Conversation { member_id: key.member, harness, name });
+                                }
+                            }
+                            if refused.is_none() {
+                                // A lead whose turn ended in a non-refusal error (such as Devin's
+                                // empty response) while holding an open feature with nothing out
+                                // gets the same single reminder as at a normal turn's end.
+                                let _ = self.board.turn_ended(key.member, None);
+                            }
+                        }
+                    }
+                }
+            }
         }
+        if let Some((of_task, harness, model, effort)) = named_in_record {
+            self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
+        }
+        if let Some(conversation) = copy_now {
+            self.copy_said_soon(vec![conversation]);
+        }
+        self.announce(key.member);
+        // Whoever was written to (and this member, if a new message waits) is told in turn.
+        self.wake.notify_one();
     }
 
     /// The end of a worker's turn in the middle of its task, with nothing to read and nothing

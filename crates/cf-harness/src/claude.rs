@@ -369,6 +369,7 @@ mod tests {
             agent_env: &agent_env,
             mcp,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 

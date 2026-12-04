@@ -305,6 +305,7 @@ mod tests {
             agent_env: &agent_env,
             mcp: None,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 
@@ -334,6 +335,7 @@ mod tests {
             agent_env: &[],
             mcp: None,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 
@@ -410,6 +412,7 @@ mod tests {
             agent_env: &agent_env,
             mcp: None,
             role_brief: "You are a worker.",
+            own_settings: crate::OwnSettings::None,
         })
     }
 

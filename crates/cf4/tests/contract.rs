@@ -26,6 +26,9 @@ const STANDIN: &str = r#"#!/bin/sh
 steps="$1"
 # Where a step leaves what the agent says in its turn.
 SAY="$steps.say"; export SAY
+# When a step touches this file, the turn ends reporting `error` instead of `done`, and the
+# stand-in returns to its prompt waiting for the next line (as Devin does after an empty response).
+END_IN_ERROR="$steps.end-in-error"; export END_IN_ERROR
 report() { printf '\033]7501;state=%s:app=standin\007' "$1"; }
 # Its own record of the conversation it is in, as a harness keeps one: who, when, what.
 record() {
@@ -60,6 +63,11 @@ turn() {
     # With the report itself, as its line of text.
     printf '\033]7501;state=done:app=standin:msg=%s\007' "$(base64 < "$SAY" | tr -d '\n')"
     rm -f "$SAY"
+    return
+  fi
+  if [ -f "$END_IN_ERROR" ]; then
+    rm -f "$END_IN_ERROR"
+    report error
     return
   fi
   report done
@@ -265,6 +273,11 @@ impl Harness for Scripted {
         "sh"
     }
 
+    /// As Devin's and Muse Code's: a file in the person's config folder, carried along.
+    fn own_settings(&self, config_home: &Path) -> Option<PathBuf> {
+        Some(config_home.join("scripted").join("settings.json"))
+    }
+
     fn model_read(&self, _place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
         Some(cf_harness::models::ModelRead {
             program: "sh".to_owned(),
@@ -405,6 +418,13 @@ impl Harness for Scripted {
         env.push(("STANDIN_MODEL".to_owned(), member.model.unwrap_or_default().to_owned()));
         env.push(("STANDIN_EFFORT".to_owned(), member.effort.unwrap_or_default().to_owned()));
         env.push(("STANDIN_ARGS".to_owned(), own_args.join(" ")));
+        // The person's own settings, as the host handed them.
+        let own = match member.own_settings {
+            cf_harness::OwnSettings::None => "none".to_owned(),
+            cf_harness::OwnSettings::Read(text) => format!("read {text}"),
+            cf_harness::OwnSettings::Unread => "unread".to_owned(),
+        };
+        env.push(("STANDIN_OWN_SETTINGS".to_owned(), own));
         match self.start {
             // Its record is set below, with the conversation.
             Start::Normal | Start::NamesInItsRecord => {}
@@ -5326,6 +5346,94 @@ fn what_was_said_in_an_earlier_turn_is_never_passed_off_as_a_later_turns() {
 }
 
 #[test]
+fn the_persons_own_settings_are_handed_to_the_launch_and_its_folder_and_files_are_theirs_alone() {
+    // Devin and Muse Code take a hook for one run only in place of the person's own settings,
+    // so the launch carries them: the host reads the file the harness names, in the person's
+    // config folder, at each launch. A copy of them may be among the launch's files (Devin's
+    // config), so the launch's folder and files are its owner's alone.
+    let scene = Scene::new(Door::TypedLine);
+    let own = scene.root.join("home/.config/scripted/settings.json");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(&own, r#"{"hooks":{}} // the person's"#).unwrap();
+    let seen = scene.o("own-settings.txt");
+    scene.member("chief", "chief", &[&format!("printf '%s' \"$STANDIN_OWN_SETTINGS\" > {seen}")]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "what the Chief's launch was handed", || {
+        std::fs::read_to_string(&seen).is_ok_and(|said| !said.is_empty())
+    });
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), r#"read {"hooks":{}} // the person's"#);
+    // Read, never written.
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), r#"{"hooks":{}} // the person's"#);
+
+    let mut programs = Vec::new();
+    let mut folders = vec![scene.root.join("launches")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            if entry.path().is_dir() {
+                folders.push(entry.path());
+            } else if entry.file_name() == "standin.sh" {
+                programs.push(entry.path());
+            }
+        }
+    }
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    let mode =
+        |path: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777;
+    let program = &programs[0];
+    assert_eq!(mode(program), 0o600, "{}", program.display());
+    // Its folder (`bin`) and the launch's.
+    assert_eq!(mode(program.parent().unwrap()), 0o700);
+    assert_eq!(mode(program.parent().unwrap().parent().unwrap()), 0o700);
+}
+
+#[test]
+fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_own_and_is_never_an_error() {
+    // What Devin's and Muse Code's own hook runs as a session starts. It asks no host and needs
+    // no pass: none is set here.
+    let tmp = tempfile::tempdir().unwrap();
+    let role = tmp.path().join("a launch folder").join("role.md");
+    std::fs::create_dir_all(role.parent().unwrap()).unwrap();
+    std::fs::write(&role, "You are a lead on a ConsensFlow board.\nSay \"hi\".").unwrap();
+    let handed_in = tmp.path().join("handed.json");
+    let hook = |args: &[&str], handed: &str| -> String {
+        std::fs::write(&handed_in, handed).unwrap();
+        let done = Program::new("/bin/sh")
+            .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
+            .args(args.iter().copied())
+            .env("HANDED", &handed_in)
+            .env("CF4_SOCKET", tmp.path().join("no-host.sock"))
+            .output()
+            .unwrap();
+        // Never an error, and nothing on its error output: a hook that fails can hold a
+        // session's start up.
+        assert_eq!(done.code, Some(0), "{args:?} {handed:?}");
+        assert!(done.stderr.is_empty(), "{args:?} {handed:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    let file = role.to_string_lossy().into_owned();
+    let said =
+        hook(&["session-role", &file], r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s-1"}"#);
+    // The answer Claude Code's hooks give, which Devin and Muse Code read, with no line after it.
+    assert_eq!(said, cf_harness::session_role::answer("You are a lead on a ConsensFlow board.\nSay \"hi\"."));
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(said["hookSpecificOutput"]["additionalContext"], "You are a lead on a ConsensFlow board.\nSay \"hi\".");
+    // A helper agent's session, another event, no JSON, nothing: not a word.
+    for handed in [
+        r#"{"hook_event_name":"SessionStart","session_id":"s-2","agent_id":"a-1"}"#,
+        r#"{"hook_event_name":"SessionStart","session_id":"s-2","parent_session_id":"s-1"}"#,
+        r#"{"hook_event_name":"Stop"}"#,
+        "not json at all",
+        "",
+    ] {
+        assert_eq!(hook(&["session-role", &file], handed), "", "{handed:?}");
+    }
+    // No role file named, or one that is not there: not a word.
+    let start = r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#;
+    assert_eq!(hook(&["session-role"], start), "");
+    assert_eq!(hook(&["session-role", &tmp.path().join("none.md").to_string_lossy()], start), "");
+}
+
+#[test]
 fn the_hooks_command_leaves_the_reply_whole_says_nothing_and_is_never_an_error() {
     // What a harness's own hook runs as a turn ends. It asks no host: none runs here.
     let tmp = tempfile::tempdir().unwrap();
@@ -10226,4 +10334,49 @@ fn a_job_a_worker_left_in_a_group_of_its_own_is_still_its_members_and_ends_with_
 
     let accepted = scene.accept("T-1");
     assert!(accepted.contains("T-1 is accepted"), "{accepted}");
+}
+
+#[test]
+fn a_lead_whose_turn_ended_in_an_error_reads_the_reopened_feature_after_the_error_stands() {
+    // Reproduces the Devin desktop run: after finishing T-1, the model ends its turn with an
+    // empty response, so the harness emits `state=error` and stays there at its prompt until the
+    // next message is sent. When the person sends T-1 back (whether after ERROR_STANDS or right
+    // away), the lead must still be told of the reopened feature, read it, and finish it again;
+    // and a Switch after a standing error must neither hang nor claim the turn was cut off.
+    let scene = Scene::new(Door::TypedLine);
+    let read_rework = scene.o("lead-rework.txt");
+    let read_rework_fast = scene.o("lead-rework-fast.txt");
+    let handover = scene.o("handover.txt");
+    a_lead_with_steps(
+        &scene,
+        &[
+            "cf4 inbox > /dev/null; cf4 feature open 'Add hello.txt' --brief 'Write hi.'; \
+             cf4 task finish 'Wrote hello.txt'; touch \"$END_IN_ERROR\"",
+            &format!("cf4 inbox > {read_rework}; cf4 task finish 'Fixed hello.txt'; touch \"$END_IN_ERROR\""),
+            &format!("cf4 inbox > {read_rework_fast}; cf4 task finish 'Fixed again'; touch \"$END_IN_ERROR\""),
+            &format!("cf4 inbox > {handover}"),
+        ],
+    );
+    scene.cf4(&["say", "lead1", "Add hello.txt holding hi."]);
+    scene.wait_task("T-1", TaskState::Finished);
+    // Case 1: reopened after ERROR_STANDS has passed.
+    std::thread::sleep(Duration::from_secs(3));
+    scene.cf4(&["task", "rework", "T-1", "hello.txt holds hi!, must be hi."]);
+    wait(15, "lead1 to read the reopened feature after standing error", || {
+        scene.out("lead-rework.txt").contains("hello.txt holds hi!, must be hi.")
+            && scene.task_state("T-1") == Some(TaskState::Finished)
+    });
+    // Case 2: reopened immediately while the new error is still within ERROR_STANDS.
+    scene.cf4(&["task", "rework", "T-1", "Still needs a newline check."]);
+    wait(15, "lead1 to read the second rework once ERROR_STANDS passes", || {
+        scene.out("lead-rework-fast.txt").contains("Still needs a newline check.")
+            && scene.task_state("T-1") == Some(TaskState::Finished)
+    });
+    // Case 3: Switch ("after its turn") while sitting in a standing error completes cleanly
+    // and does not report the earlier turn as cut off.
+    scene.cf4(&["team", "switch", "lead1", "--harness", "other", "--model", "m-2", "--effort", "high"]);
+    wait(15, "switched lead to read handover after standing error", || !scene.out("handover.txt").is_empty());
+    let handover_text = scene.out("handover.txt");
+    assert!(handover_text.contains("from scripted (m-1 · low) to you, other (m-2 · high)"), "{handover_text}");
+    assert!(!handover_text.contains("cut off"), "standing error falsely marked as cut off: {handover_text}");
 }

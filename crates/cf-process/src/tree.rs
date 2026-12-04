@@ -263,7 +263,14 @@ fn tree_of(all: &[Listed], root: &Root, me: u32) -> Vec<Listed> {
     let mut found: HashSet<u32> = HashSet::new();
     if alive(all, root) {
         found.insert(root.pid);
-        let terminal = all.iter().find(|p| p.pid == root.pid).and_then(|p| p.tty.as_deref());
+        // Only a root that leads a session of its own (a pane's PTY) owns its terminal: a
+        // piped child (`Program::converse`) inherits its starter's controlling terminal, and
+        // must not treat sibling processes on that terminal as part of its tree.
+        let my_tty = all.iter().find(|p| p.pid == me).and_then(|p| p.tty.as_deref());
+        let terminal = (root.session == root.pid)
+            .then(|| all.iter().find(|p| p.pid == root.pid).and_then(|p| p.tty.as_deref()))
+            .flatten()
+            .filter(|t| Some(*t) != my_tty);
         if let Some(terminal) = terminal {
             for p in all {
                 if p.pid > 1 && p.pid != me && p.tty.as_deref() == Some(terminal) {
@@ -322,11 +329,16 @@ fn may_signal(all: &[Listed], pid: u32, me: u32) -> bool {
 /// terminal `pid` is attached to: a process left on a running root's own terminal is that
 /// root's, whoever started it has ended since.
 fn under(all: &[Listed], pid: u32, on_terminal: Option<&str>, roots: &[Root], me: u32) -> bool {
+    let my_tty = all.iter().find(|p| p.pid == me).and_then(|p| p.tty.as_deref());
     roots.iter().any(|root| {
         tree_of(all, root, me).iter().any(|member| member.pid == pid)
             // A terminal's name is used again once its program has ended: it says whose a
-            // process is only while that program runs.
-            || (alive(all, root) && on_terminal.is_some() && on_terminal == root.tty.as_deref())
+            // process is only while that program runs, and only when it owns that terminal.
+            || (alive(all, root)
+                && root.session == root.pid
+                && on_terminal.is_some()
+                && on_terminal != my_tty
+                && on_terminal == root.tty.as_deref())
     })
 }
 
@@ -684,6 +696,11 @@ mod tests {
         assert!(!pids(&tree_of(&all(), &pane_200(), 100)).contains(&401));
         assert!(!pids(&tree_of(&all(), &pane_200(), 100)).contains(&402));
         assert!(!pids(&tree_of(&all(), &pane_300(), 100)).contains(&400));
+        // A piped child that did not start its own session (as `Program::converse` runs)
+        // inherits its starter's controlling terminal and must not claim siblings on it.
+        let piped = Root { session: 100, ..pane_200() };
+        assert!(!pids(&tree_of(&all(), &piped, 100)).contains(&400));
+        assert!(pids(&tree_of(&all(), &piped, 100)).contains(&200));
     }
 
     #[test]

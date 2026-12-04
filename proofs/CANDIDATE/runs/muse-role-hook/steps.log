@@ -1,0 +1,12 @@
+picked from muse's list: "muse-wonder-1.0 at high (4 listed)"
+stop 1: the host's process before it: 85726
+stop 1: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 1: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.wNjrgU/home/host.sock)
+stop 1: the host's process 85726 has ended (looked 0 more s after the board went quiet)
+the reopened window's For you: ["One message was written to you on the board."]
+pressed Resume after the restart
+stop 2: the host's process before it: 88195
+stop 2: cf4 host stop exited 0: The host is ending, with every terminal it ran. 
+stop 2: the board stopped answering within 0 s (cf4 project list exited 2: cf4: no ConsensFlow host is running on /tmp/cf4-app-run.wNjrgU/home/host.sock)
+stop 2: the host's process 88195 has ended (looked 1 more s after the board went quiet)
+switched lead1 from muse-wonder-1.0 high to muse-wonder-1.0 minimal

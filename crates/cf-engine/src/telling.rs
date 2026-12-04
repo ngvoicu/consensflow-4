@@ -121,6 +121,12 @@ pub struct Telling {
     /// The harness's own command was stopped at its limit: whether it handed the line in is
     /// not known.
     unsure: bool,
+    /// The harness's error has stood (not a retry in the middle of a turn, and the host's
+    /// look at it is done): `Some(true)` when the pane may be told of a new message (a harness
+    /// such as Devin stays in `error` at its prompt until the next message is sent);
+    /// `Some(false)` when its provider refused the turn for quota or credit, until whoever
+    /// leads the member writes to it.
+    error_stood: Option<bool>,
 }
 
 impl Telling {
@@ -144,6 +150,7 @@ impl Telling {
             screen_open: false,
             door_stuck: false,
             unsure: false,
+            error_stood: None,
         }
     }
 
@@ -156,6 +163,7 @@ impl Telling {
             self.changed_at_ms = now_ms;
             // The harness is doing something else now: no screen of the person's is up.
             self.screen_open = false;
+            self.error_stood = None;
         }
         match state {
             Some(ProgramState::Idle | ProgramState::Done) => self.idle_seen = true,
@@ -192,13 +200,29 @@ impl Telling {
         self.in_turn
     }
 
+    /// The harness's error has stood: it did not recover by itself, and the host's look at it
+    /// (refusal, backup) is done. If a turn was under way when the error came, that turn is
+    /// over (`true` returned). `may_tell`: whether the pane may be told of a new message while
+    /// it still reports this error (`false` when its provider refused the turn for quota or
+    /// credit).
+    pub fn error_stood(&mut self, may_tell: bool) -> bool {
+        if self.state != Some(ProgramState::Error) {
+            return false;
+        }
+        self.error_stood = Some(may_tell);
+        std::mem::take(&mut self.in_turn)
+    }
+
     /// Whether the pane may be ended and started again now with nothing cut: its harness has
     /// reported idle and stayed so for its settle time, no turn is under way, nothing of the
     /// board's is being told to it, the person has nothing in its prompt and has left it
     /// alone, and no screen of the harness's own is open. A coordinator whose model was
     /// changed within its harness is started again on its conversation then.
     pub fn at_rest(&self, now_ms: u64) -> bool {
-        self.idle_seen && !self.in_turn && self.told.is_none() && self.may_write(now_ms).is_ok()
+        self.idle_seen
+            && !self.in_turn
+            && self.told.is_none()
+            && self.may_write_with(now_ms, self.error_stood.is_some()).is_ok()
     }
 
     /// Keys the person typed into the pane.
@@ -240,6 +264,10 @@ impl Telling {
         if self.told.is_none() {
             self.told_upto = None;
             self.told_again = 0;
+        }
+        // Whoever leads the member wrote to it after a standing refusal: try once more.
+        if self.error_stood == Some(false) {
+            self.error_stood = Some(true);
         }
     }
 
@@ -301,7 +329,17 @@ impl Telling {
 
     /// Whether a key of the board's may go into the pane now.
     fn may_write(&self, now_ms: u64) -> Result<(), Hold> {
-        may_point(&self.facts(now_ms))?;
+        self.may_write_with(now_ms, self.error_stood == Some(true))
+    }
+
+    fn may_write_with(&self, now_ms: u64, allow_stood_error: bool) -> Result<(), Hold> {
+        let mut facts = self.facts(now_ms);
+        // Once an error has stood (not a retry in the middle of a turn), harnesses such as
+        // Devin stay in `error` at their prompt until the next message is sent.
+        if facts.state == Some(ProgramState::Error) && allow_stood_error {
+            facts.state = Some(ProgramState::Done);
+        }
+        may_point(&facts)?;
         if self.keys_at_ms.is_some_and(|at| now_ms.saturating_sub(at) < PERSON_QUIET_MS) {
             return Err(Hold::PersonAtIt);
         }
@@ -376,11 +414,13 @@ impl Telling {
         }
 
         // What there is to tell: something no pane was told of, or, once more, something
-        // this pane was told of and did not read.
+        // this pane was told of and did not read. A message whose turn ended in an error is
+        // not told again on its own: whoever leads the member hears of the error, and writing
+        // to it tries again.
         let owed = self.owed(newest);
         let upto = match (owed, newest) {
             (Some(owed), _) => owed,
-            (None, Some(newest)) if self.told_again < TOLD_AGAIN => newest,
+            (None, Some(newest)) if self.told_again < TOLD_AGAIN && self.state != Some(ProgramState::Error) => newest,
             _ => return Step::Nothing,
         };
         if self.may_write(now_ms).is_err() {
@@ -473,8 +513,13 @@ impl Telling {
                 _ => None,
             };
         }
-        if self.owed(newest).is_none() && self.told_again >= TOLD_AGAIN {
-            return Some(Hold::ToldNotRead);
+        if self.owed(newest).is_none() {
+            if self.state == Some(ProgramState::Error) {
+                return Some(Hold::Errored);
+            }
+            if self.told_again >= TOLD_AGAIN {
+                return Some(Hold::ToldNotRead);
+            }
         }
         self.may_write(now_ms).err()
     }
@@ -1193,5 +1238,77 @@ mod tests {
         t.status(100, Some(Blocked));
         assert_eq!(t.next(60_000, Some(1), false), Step::Nothing);
         assert_eq!(t.held(60_000, Some(1)), Some(Hold::Starting));
+        // An error before the harness has ever reported idle stays held at startup even once it stands.
+        t.status(200, Some(ProgramState::Error));
+        t.error_stood(true);
+        assert_eq!(t.next(60_000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(60_000, Some(1)), Some(Hold::Starting));
+    }
+
+    #[test]
+    fn a_new_message_reaches_a_pane_whose_earlier_turn_ended_in_a_standing_error() {
+        // Devin stays in `error` at its prompt after an empty response until the next message is
+        // sent. Once the error has stood, the turn it was in is over and a new message (such as a
+        // reopened feature) is typed and sent; a message whose own turn errored without being read
+        // is not retried on its own.
+        use ProgramState::Error;
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(4), false), Step::TypeLine { upto: 4 });
+        t.line_typed(1000, 4);
+        assert_eq!(t.next(1300, Some(4), false), Step::PressEnter);
+        t.enter_pressed(1300);
+        t.status(1400, Some(Working));
+        t.read();
+        // Turn ends in `error` after reading m-4.
+        assert!(!t.status(5000, Some(Error)));
+        assert!(t.in_turn());
+        assert!(!t.at_rest(6000));
+        // Before the error has stood, a new message waits (the harness may still retry).
+        assert_eq!(t.next(6000, Some(6), false), Step::Nothing);
+        assert_eq!(t.held(6000, Some(6)), Some(Hold::Errored));
+        // Once the error stands, the turn is over, the pane is at rest, and m-6 is told.
+        assert!(t.error_stood(true));
+        assert!(!t.in_turn());
+        assert!(t.at_rest(7500));
+        assert_eq!(t.held(7500, Some(6)), None);
+        assert_eq!(t.next(7500, Some(6), false), Step::TypeLine { upto: 6 });
+        t.line_typed(7500, 6);
+        assert_eq!(t.next(7800, Some(6), false), Step::PressEnter);
+        t.enter_pressed(7800);
+        // The harness accepts the line and begins a fresh turn.
+        assert!(!t.status(8000, Some(Working)));
+        assert!(t.in_turn());
+        t.read();
+        assert!(t.status(12_000, Some(Done)));
+        assert!(!t.in_turn());
+
+        // Same message whose turn errored BEFORE reading: not retried on its own, held as errored,
+        // until whoever leads the member writes to it.
+        let mut t = idle(TYPED);
+        assert_eq!(t.next(1000, Some(1), false), Step::TypeLine { upto: 1 });
+        t.line_typed(1000, 1);
+        t.enter_pressed(1300);
+        t.status(1400, Some(Working));
+        t.status(2000, Some(Error));
+        assert!(t.error_stood(true));
+        assert_eq!(t.next(5000, Some(1), false), Step::Nothing);
+        assert_eq!(t.held(5000, Some(1)), Some(Hold::Errored));
+        t.more_arrived();
+        assert_eq!(t.next(5100, Some(1), false), Step::TypeLine { upto: 1 });
+
+        // A standing provider refusal (quota/credit): the turn is over and the pane is at rest
+        // (so Switch does not wait), but an already-queued message waits until whoever leads it
+        // writes to it.
+        let mut t = idle(TYPED);
+        t.status(1000, Some(Working));
+        t.read();
+        t.status(2000, Some(Error));
+        assert!(t.error_stood(false));
+        assert!(!t.in_turn());
+        assert!(t.at_rest(5000));
+        assert_eq!(t.next(5000, Some(2), false), Step::Nothing);
+        assert_eq!(t.held(5000, Some(2)), Some(Hold::Errored));
+        t.more_arrived();
+        assert_eq!(t.next(5100, Some(2), false), Step::TypeLine { upto: 2 });
     }
 }

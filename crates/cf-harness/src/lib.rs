@@ -22,6 +22,7 @@ pub mod muse;
 pub mod pi;
 pub mod pick;
 pub mod record;
+pub mod session_role;
 
 pub use agy::Agy;
 pub use claude::Claude;
@@ -42,6 +43,20 @@ pub struct McpServer {
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+/// The person's own settings for a harness whose only way to add a hook for one run replaces
+/// them for that run (Devin's `--config`, Muse Code's `-c hooks`): the launch carries them
+/// along. Read by the host at each launch, never written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnSettings<'a> {
+    /// The harness keeps none, or the person has none.
+    None,
+    /// What the person's settings file holds.
+    Read(&'a str),
+    /// The file is there and could not be read (or is past what is read of one): nothing of
+    /// the person's is replaced.
+    Unread,
 }
 
 /// What the host asks an adapter to launch.
@@ -70,6 +85,9 @@ pub struct MemberLaunch<'a> {
     /// What the agent is told about its place on the board, added to the harness's own
     /// instructions for this launch.
     pub role_brief: &'a str,
+    /// The person's own settings the launch carries along, for an adapter that names a file
+    /// ([`Harness::own_settings`]).
+    pub own_settings: OwnSettings<'a>,
     /// The conversation this launch is to be in. `None` when the host adds none: the member's
     /// own arguments name one.
     pub conversation: Option<Conversation<'a>>,
@@ -211,6 +229,12 @@ pub trait Harness: Send + Sync {
     /// Whether the person's own arguments for a member already say which conversation the
     /// harness is to be in (a session to resume, to continue, or not to keep). The host
     /// then adds none of its own.
+    /// The person's own settings file that a launch carries along, in the person's config
+    /// folder (`XDG_CONFIG_HOME`, else `<home>/.config`): for a harness that takes a hook for one
+    /// run only in place of them. The host reads it at each launch ([`MemberLaunch::own_settings`]).
+    fn own_settings(&self, _config_home: &Path) -> Option<PathBuf> {
+        None
+    }
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
         false
     }
@@ -338,6 +362,7 @@ mod tests {
                 agent_env: &[],
                 mcp: None,
                 role_brief: "You are the Chief.",
+                own_settings: crate::OwnSettings::None,
             })
         };
         let with = |spec: &LaunchSpec, option: &str| {
@@ -458,6 +483,7 @@ mod tests {
                     agent_env: &agent_env,
                     mcp: Some(&mcp),
                     role_brief: "You are a worker.",
+                    own_settings: crate::OwnSettings::None,
                 });
                 for addition in added(&spec, &agent_env) {
                     if !additions.contains(&addition) {
@@ -500,6 +526,7 @@ mod tests {
                     agent_env: &[],
                     mcp: None,
                     role_brief: "",
+                    own_settings: crate::OwnSettings::None,
                 })
                 .args
         };
@@ -585,6 +612,7 @@ mod tests {
                 agent_env: &[],
                 mcp: None,
                 role_brief: "",
+                own_settings: crate::OwnSettings::None,
             });
             let once = |option: &str| spec.args.iter().filter(|arg| arg.as_str() == option).count() <= 1;
             assert!(once("--model") && once("--effort") && once("--thinking"), "{}: {:?}", harness.id(), spec.args);
