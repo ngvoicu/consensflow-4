@@ -1,0 +1,310 @@
+//! Fast unit tests for `BoardRuntime` using in-memory `Ledger`, mock `Harness`, and `ManualClock`
+//! (`ARCH-23`).
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cf_base::env::Env;
+use cf_base::time::ManualClock;
+use cf_engine::{Step, Telling, Way};
+use cf_harness::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, Named, StatusSource};
+use cf_ledger::Ledger;
+use cf_proto::{BoardCall, BoardReply, MemberRole, ProgramState, Tier};
+
+use super::*;
+
+struct MockHarness(&'static str);
+
+impl Harness for MockHarness {
+    fn id(&self) -> &'static str {
+        self.0
+    }
+
+    fn flags(&self) -> &'static [Flag] {
+        &[]
+    }
+
+    fn launch(&self, _member: &MemberLaunch<'_>) -> LaunchSpec {
+        LaunchSpec {
+            program: "/usr/bin/true".to_owned(),
+            args: Vec::new(),
+            env: Vec::new(),
+            files: Vec::new(),
+            door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+            status: StatusSource { settle_ms: 400 },
+            briefed: true,
+            last_reply: None,
+            conversation: Named::NotKept,
+        }
+    }
+}
+
+fn make_runtime(tmp: &Path, clock: Arc<ManualClock>) -> Arc<BoardRuntime> {
+    let cfg = BoardConfig {
+        ledger_path: tmp.join("unused.sqlite3"),
+        launches_root: tmp.join("launches"),
+        cf4: PathBuf::from("/usr/bin/true"),
+        env: Env::from_pairs([("HOME", tmp.as_os_str().to_os_string())]),
+        harnesses: vec![Arc::new(MockHarness("mock"))],
+        leftovers: Leftovers::End,
+        #[cfg(feature = "fault-inject")]
+        crash_at: None,
+    };
+    BoardRuntime::open_with(
+        Ledger::in_memory().unwrap(),
+        clock,
+        cfg,
+        &tmp.join("host.sock"),
+        Arc::new(PaneRegistry::new()),
+        tokio::runtime::Handle::current(),
+    )
+    .unwrap()
+}
+
+fn dummy_live_pane(pane_id: &str, grant: &str, telling: Telling) -> LivePane {
+    LivePane {
+        pane_id: pane_id.to_owned(),
+        grant: grant.to_owned(),
+        door: DeliveryDoor::TypedLine { enter_after_ms: 250 },
+        telling,
+        command_running: false,
+        refusal_check: false,
+        refusal_seq: 0,
+        error_check: false,
+        error_seq: 0,
+        briefed: true,
+        has_read: false,
+        started_on: ("mock".to_owned(), RunsOn { model: None, model_name: None, effort: None, args: Vec::new() }),
+        supports_mcp: false,
+        last_reply: None,
+        last_seen_reply: None,
+        read_this_turn: None,
+        took_up: None,
+        to_keep: None,
+        named_by_the_agent: None,
+        named_by_its_record: None,
+        turn_began_ms: None,
+        left: None,
+        ended_at_start: Vec::new(),
+        others_at_start: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn notify_driven_delivery_sleeps_indefinitely_when_idle_and_computes_exact_deadlines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::at(10_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+    let base = Instant::now();
+
+    // Idle runtime with no live panes has NO timer deadline: run() sleeps indefinitely on Notify.
+    assert_eq!(rt.next_delivery_deadline(1_000, base), None);
+
+    // Insert a settling idle pane -> exact settle_ms deadline, then None once settled.
+    let mut telling = Telling::new(Way::Typed { enter_after_ms: 300 }, 500, 0);
+    telling.status(0, Some(ProgramState::Idle));
+    let key = PaneKey::own(1);
+    rt.slots().insert(key, TerminalSlot { live: Some(dummy_live_pane("p1", "rg-1", telling)), ..Default::default() });
+    assert_eq!(rt.next_delivery_deadline(100, base), Some(base + Duration::from_millis(400)));
+    assert_eq!(rt.next_delivery_deadline(600, base), None);
+
+    // After typing a line at 600ms, next deadline is exact enter_after_ms (600 + 300 = 900 -> +300ms).
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+        assert_eq!(live.telling.next(600, Some(1), false), Step::TypeLine { upto: 1 });
+        live.telling.line_typed(600, 1);
+    }
+    assert_eq!(rt.next_delivery_deadline(600, base), Some(base + Duration::from_millis(300)));
+
+    // After person keys at 700ms, Enter at 900ms (+200ms) is earlier than PERSON_QUIET_MS (+10_000ms).
+    {
+        let mut slots = rt.slots();
+        let live = slots.get_mut(&key).unwrap().live.as_mut().unwrap();
+        live.telling.keys(700, b"x");
+    }
+    assert_eq!(rt.next_delivery_deadline(700, base), Some(base + Duration::from_millis(200)));
+    // Past enter_after_ms (at 950ms), only PERSON_QUIET_MS (700 + 10_000 = 10_700 -> +9750ms) remains.
+    assert_eq!(rt.next_delivery_deadline(950, base), Some(base + Duration::from_millis(9_750)));
+}
+
+#[tokio::test]
+async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project_dir = tmp.path().join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let clock = Arc::new(ManualClock::at(50_000));
+    let rt = make_runtime(tmp.path(), Arc::clone(&clock));
+
+    let project = match rt
+        .handle(
+            None,
+            None,
+            None,
+            None,
+            BoardCall::ProjectAdd { dir: project_dir.to_string_lossy().into_owned(), name: Some("Demo".into()) },
+        )
+        .unwrap()
+    {
+        BoardReply::Project { project } => project,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    rt.handle(
+        None,
+        Some(&project.slug),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "chief".into(),
+            role: MemberRole::Chief,
+            tier: None,
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some(&project.slug),
+        None,
+        None,
+        BoardCall::MemberAdd {
+            name: "w1".into(),
+            role: MemberRole::Worker,
+            tier: Some(Tier::Standard),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+    rt.handle(
+        None,
+        Some(&project.slug),
+        None,
+        None,
+        BoardCall::MemberBackup {
+            of: "w1".into(),
+            name: Some("w1-backup".into()),
+            harness: "mock".into(),
+            model: None,
+            effort: None,
+            read: None,
+            args: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let proj_row = rt.board.ledger().project_by_slug(&project.slug).unwrap().unwrap();
+    let chief = rt.board.ledger().member_by_name(proj_row.id, "chief").unwrap().unwrap();
+    let w1 = rt.board.ledger().member_by_name(proj_row.id, "w1").unwrap().unwrap();
+    let backup = rt.board.ledger().member_by_name(proj_row.id, "w1-backup").unwrap().unwrap();
+
+    // Give chief a live slot so member-scoped calls from chief are accepted by dispatch.
+    rt.slots().insert(
+        PaneKey::own(chief.id),
+        TerminalSlot {
+            live: Some(dummy_live_pane(
+                "chief-pane",
+                "rg-chief",
+                Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0),
+            )),
+            ..Default::default()
+        },
+    );
+
+    let task = match rt
+        .handle(
+            Some(&chief.pass),
+            Some(&project.slug),
+            None,
+            None,
+            BoardCall::TaskNew {
+                title: "Build".into(),
+                brief: "Do the thing".into(),
+                role: Some(MemberRole::Worker),
+                tier: Some(Tier::Standard),
+                assignee: None,
+                needs: None,
+            },
+        )
+        .unwrap()
+    {
+        BoardReply::Task { task } => task,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let task_id = parse_label('T', &task.id).unwrap();
+
+    // Issue a per-run grant for w1's live slot (no OS process running -> end_pane confirms stopped).
+    let grant = "rg-test-failover-1";
+    rt.board.ledger().run_grant_issue(grant, w1.id, Some(task_id), 1, 50_000).unwrap();
+    let key = PaneKey { member: w1.id, task: Some(task_id) };
+    rt.slots().insert(
+        key,
+        TerminalSlot {
+            live: Some(dummy_live_pane("dead-pane", grant, Telling::new(Way::Typed { enter_after_ms: 100 }, 0, 0))),
+            ..Default::default()
+        },
+    );
+
+    let outcome = rt.moved_to_backup(key, "quota ran out");
+    assert_eq!(outcome, FailoverOutcome::Moved);
+
+    // Old grant must be revoked, pending handoff cleared, and task now owned by backup.
+    assert!(rt.board.ledger().run_grant_lookup(grant).unwrap().unwrap().revoked_at_ms.is_some());
+    assert!(rt.board.ledger().pending_handoff_get(task_id).unwrap().is_none());
+    assert_eq!(rt.board.ledger().task(task_id).unwrap().unwrap().assignee, Some(backup.id));
+}
+
+#[tokio::test]
+async fn lifecycle_channel_never_drops_status_transitions_under_heavy_pty_output_flood() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = concat!(
+        "printf '\\033]7501;state=idle\\007'; ",
+        "printf '\\033]7501;state=working\\007'; ",
+        "i=0; while [ $i -lt 1000 ]; do printf 'flood-line-%04d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; ",
+        "printf '\\033]7501;state=done\\007'; ",
+        "exit 0"
+    );
+    let mut cfg = PaneConfig::new("/bin/sh", tmp.path().to_string_lossy().into_owned());
+    cfg.args = vec!["-c".to_owned(), script.to_owned()];
+    cfg.inherit = Some(Vec::new());
+    let pane = cf_panes::PaneHandle::spawn(cfg).unwrap();
+    let mut lifecycle = pane.subscribe_lifecycle();
+    // Intentionally leave the raw output channel unconsumed so it overflows while lifecycle stays lossless.
+    let _unconsumed_output = pane.subscribe();
+
+    let mut states = Vec::new();
+    let mut exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !exited {
+        match tokio::time::timeout_at(deadline, lifecycle.recv()).await {
+            Ok(Ok(PaneLifecycleEvent::StatusChanged { root: Some(root), .. })) => states.push(root.state),
+            Ok(Ok(PaneLifecycleEvent::Exited { .. })) => exited = true,
+            Ok(Ok(PaneLifecycleEvent::StatusChanged { root: None, .. })) => {}
+            Ok(Err(broadcast::error::RecvError::Lagged(n))) => panic!("lifecycle channel lagged by {n} events"),
+            Ok(Err(broadcast::error::RecvError::Closed)) => exited = true,
+            Err(_) => panic!("timed out waiting for pane lifecycle events; saw states={states:?}"),
+        }
+    }
+    let snap = pane.snapshot();
+    assert!(!snap.alive);
+    assert!(
+        states.contains(&ProgramState::Done)
+            || snap.root_status.as_ref().is_some_and(|r| r.state == ProgramState::Done),
+        "expected Done state across output flood; observed states={states:?}, snap={:?}",
+        snap.root_status
+    );
+    if let Some(work_pos) = states.iter().position(|s| *s == ProgramState::Working) {
+        assert!(
+            states[work_pos..].contains(&ProgramState::Done),
+            "Working transition observed without subsequent Done: {states:?}"
+        );
+    }
+}

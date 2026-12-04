@@ -1,0 +1,990 @@
+use super::*;
+
+impl BoardRuntime {
+    /// The person's start of one terminal of a member's (Start, or a project resumed): what was
+    /// said of what did not reach it is said anew; a terminal not running is started, and a
+    /// worker in the middle of that terminal's task with nothing to read there is written one
+    /// line, so that it reads its task with it (a terminal is told only of what is unread).
+    /// Says why it did not come up, when it did not: of a task's terminal, with the task.
+    pub(super) fn start_by_the_person(
+        self: &Arc<Self>,
+        member: &Member,
+        key: PaneKey,
+    ) -> Result<Option<String>, BoardError> {
+        if let Some(slot) = self.slots().get_mut(&key) {
+            slot.told_unread = false;
+        }
+        let has_pane = self.slots().get(&key).is_some_and(|slot| slot.live.is_some());
+        if !has_pane {
+            self.board.started_again(member.id, key.task)?;
+            self.start_pane(member, key);
+        }
+        let failed = self
+            .slots()
+            .get(&key)
+            .filter(|slot| slot.live.is_none())
+            .map(|slot| slot.start_error.clone().unwrap_or_else(|| "its terminal did not come up".to_owned()));
+        Ok(failed.map(|why| match key.task {
+            Some(task) => format!("{}'s terminal: {why}", cf_proto::board::task_label(task)),
+            None => why,
+        }))
+    }
+
+    /// Ends every terminal of a member's, as a Stop or a Close does, with everything they
+    /// started; what was said of their starts is over. Says whether any of them was running,
+    /// and whether all of what they started is seen to be gone.
+    pub(super) fn end_panes_of(&self, member_id: i64) -> (bool, bool) {
+        let mut keys: Vec<PaneKey> = self.slots().keys().filter(|key| key.member == member_id).copied().collect();
+        let had_pane = keys.iter().any(|key| self.slots().get(key).is_some_and(|slot| slot.live.is_some()));
+        // Its own last, pane or no pane: what its earlier terminals left is ended there too.
+        keys.retain(|key| *key != PaneKey::own(member_id));
+        keys.push(PaneKey::own(member_id));
+        let mut gone = true;
+        for key in keys {
+            gone &= self.end_pane(key);
+            if let Some(slot) = self.slots().get_mut(&key) {
+                slot.failed_starts = 0;
+                slot.start_error = None;
+            }
+        }
+        (had_pane, gone)
+    }
+
+    // Panes
+
+    /// Frees an ended pane from `PaneRegistry` and drops its per-pane input gate (`ARCH-09`).
+    pub(super) fn drop_ended_pane(&self, ended: Option<String>) {
+        if let Some(pane_id) = ended {
+            self.panes.kill(&pane_id);
+            self.input_owner.forget(&pane_id);
+        }
+    }
+
+    /// Removes one slot and frees any ended pane buffer it still held (`ARCH-09`).
+    pub(super) fn forget_slot(&self, key: PaneKey) {
+        let ended = self.slots().remove(&key).and_then(|slot| slot.ended_pane);
+        self.drop_ended_pane(ended);
+    }
+
+    /// Removes all slots of `member_id` and frees every ended pane buffer they held (`ARCH-09`).
+    pub(super) fn forget_slots_of(&self, member_id: i64) {
+        let ended: Vec<String> = {
+            let mut slots = self.slots();
+            let keys: Vec<PaneKey> = slots.keys().filter(|key| key.member == member_id).copied().collect();
+            keys.into_iter().filter_map(|key| slots.remove(&key).and_then(|slot| slot.ended_pane)).collect()
+        };
+        for pane_id in ended {
+            self.drop_ended_pane(Some(pane_id));
+        }
+    }
+
+    /// Ends a terminal's pane and comes back only when everything it started has ended; so
+    /// too for whatever an earlier pane of the member left running, but never what a pane of
+    /// the member that runs now in another terminal (another task's) started. Says whether
+    /// all of it is seen to be gone.
+    pub(super) fn end_pane(&self, key: PaneKey) -> bool {
+        let member_id = key.member;
+        let live = self.slots().get_mut(&key).and_then(|slot| slot.live.take());
+        // Revoke the outgoing run's board grant immediately before signalling its process tree
+        // so any late CLI/MCP call during shutdown is rejected (`ARCH-02`).
+        let now = SystemClock.now_ms();
+        if let Some(live) = &live {
+            warn_err("revoke_live_grant", self.board.ledger().run_grant_revoke_token(&live.grant, now));
+        }
+        warn_err("revoke_slot_grants", self.board.ledger().run_grant_revoke_for(member_id, key.task, now));
+        // A Chief's or a lead's terminal ended in the middle of its turn: that turn is kept as
+        // cut, with the brief it read in it, until a start of the member uses it up (a Switch
+        // before then tells of it). By the person, unless the Switch ending it says otherwise.
+        if key.task.is_none() {
+            match live.as_ref().filter(|live| live.telling.in_turn()) {
+                Some(live) => {
+                    warn_err(
+                        "turn_cut",
+                        self.board.ledger().turn_cut(
+                            member_id,
+                            live.turn_began_ms.unwrap_or_else(|| SystemClock.now_ms()),
+                            live.read_this_turn.as_ref().and_then(|brought| brought.message),
+                            text::CutBy::Person.code(),
+                        ),
+                    );
+                }
+                None => {
+                    warn_err("turn_ended_on_end_pane", self.board.ledger().turn_ended(member_id));
+                }
+            }
+        }
+        let live = live.map(|live| live.pane_id);
+        // The member's panes that run on in its other terminals: what they started is theirs.
+        let others: HashSet<String> = self
+            .slots()
+            .iter()
+            .filter(|(other, _)| other.member == member_id && **other != key)
+            .filter_map(|(_, slot)| slot.live.as_ref().map(|live| live.pane_id.clone()))
+            .collect();
+        // The terminal the host is about to end, when its own program still runs: one
+        // that ended by itself already is not the host's doing, whatever is ended below.
+        let ends_now: Option<u64> = live.as_ref().and_then(|pane_id| {
+            self.programs()
+                .known
+                .iter()
+                .find(|known| &known.pane_id == pane_id)
+                .and_then(|known| known.identity)
+                .filter(|its| cf_process::identity::of(its.pid).is_some_and(|now| now.unique == its.unique))
+                .map(|its| its.unique)
+        });
+        let mut gone = true;
+        let mut done_with = None;
+        if let Some(pane_id) = live {
+            match self.panes.kill_and_wait(&pane_id) {
+                Some(true) => {
+                    self.forget_program(&pane_id);
+                    self.input_owner.forget(&pane_id);
+                }
+                Some(false) => {
+                    gone = false;
+                    done_with = Some(pane_id);
+                }
+                // No longer held as a pane: its program is ended below, by what the system
+                // knows of it.
+                None => {
+                    self.input_owner.forget(&pane_id);
+                }
+            }
+        }
+        // Every program a terminal of this member was started with and that is not yet seen
+        // to be gone, pane or no pane: the last one's when it ended by itself, and any
+        // before it that left something the board could not end then. Not those of the
+        // member's panes that run on.
+        let programs: Vec<(String, cf_process::tree::Root)> = self
+            .programs()
+            .known
+            .iter()
+            .filter(|known| {
+                known.member_id == member_id
+                    && Some(&known.pane_id) != done_with.as_ref()
+                    && !others.contains(&known.pane_id)
+            })
+            .map(|known| (known.pane_id.clone(), known.program.clone()))
+            .collect();
+        for (pane_id, program) in programs {
+            if end_program(&program) {
+                self.forget_program(&pane_id);
+            } else {
+                gone = false;
+            }
+        }
+        // A terminal whose program the system could not name: nothing can be looked for
+        // under it, so nothing is known to be gone.
+        if self.programs().unknown.iter().any(|(member, pane_id)| *member == member_id && !others.contains(pane_id)) {
+            gone = false;
+        }
+        self.ended_by_the_host(member_id, ends_now);
+        gone
+    }
+
+    /// Ends whatever a pane's program left running, and says whether all of it is gone.
+    pub(super) fn end_leftovers(&self, pane: &PaneHandle) -> bool {
+        pane.kill();
+        let gone = pane.wait_ended();
+        if gone {
+            self.forget_program(pane.pane_id());
+        }
+        gone
+    }
+
+    /// Ends the terminals of tasks their members no longer hold, and forgets them: one whose
+    /// task was accepted is ended by the accept itself; this is for whatever else took a task
+    /// out of a member's hand. Not waited for: whoever holds the board's turn may be doing it.
+    pub(super) fn end_what_is_held_no_more(&self) {
+        let of_tasks: Vec<PaneKey> = self.slots().keys().filter(|key| key.task.is_some()).copied().collect();
+        let held_no_more: Vec<PaneKey> = of_tasks
+            .into_iter()
+            .filter(|key| {
+                let held = self
+                    .board
+                    .ledger()
+                    .open_tasks_of(key.member)
+                    .map(|open| open.iter().any(|task| Some(task.id) == key.task));
+                matches!(held, Ok(false))
+            })
+            .collect();
+        if held_no_more.is_empty() {
+            return;
+        }
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        for key in held_no_more {
+            let still = self
+                .board
+                .ledger()
+                .open_tasks_of(key.member)
+                .map(|open| open.iter().any(|task| Some(task.id) == key.task));
+            if matches!(still, Ok(false)) {
+                self.end_pane(key);
+                self.forget_slot(key);
+                self.announce(key.member);
+            }
+        }
+    }
+
+    /// Does the Switch that waits in the store for a Chief or a lead: its terminal, if it has
+    /// one, is ended as a Close ends one (whether a turn was under way, and what it had read in
+    /// it, are noted first); then the board's change is made in one go
+    /// (`Board::member_switch`): the conversation it leaves kept for its history, what it runs
+    /// on changed, and the hand-over written to it. The board then starts it on a new
+    /// conversation for the hand-over, as for anything it is to read, unless the person stopped
+    /// it or its project is paused. Called with the board's turn held.
+    pub(super) fn switch_member(self: &Arc<Self>, member_id: i64) -> Result<(), BoardError> {
+        let ledger = self.board.ledger();
+        let Some(switch) = ledger.switch_of(member_id)? else {
+            return Ok(());
+        };
+        let Some(member) = ledger.member(member_id)? else {
+            ledger.switch_clear(member_id)?;
+            return Ok(());
+        };
+        let was = self.runs_on(&member);
+        let key = PaneKey::own(member_id);
+        let live_cut = self.slots().get(&key).and_then(|slot| slot.live.as_ref()).map(|live| {
+            let cut = live.telling.in_turn();
+            (
+                cut,
+                live.turn_began_ms.filter(|_| cut),
+                live.read_this_turn.as_ref().and_then(|brought| brought.message).filter(|_| cut),
+            )
+        });
+        let had_terminal = live_cut.is_some();
+        let (cut, cut_began_ms, read_in_cut_turn, cut_by) = match live_cut {
+            Some((cut, began, read)) => (cut, began, read, text::CutBy::Switch),
+            // No terminal: one ended in the middle of its turn (by the host's ending, the person,
+            // or an earlier Switch), as the store kept that turn.
+            None => match ledger.turn_under_way(member_id)? {
+                Some((began, read, by)) => (true, Some(began), read, text::CutBy::from_code(by)),
+                None => (false, None, None, text::CutBy::Host),
+            },
+        };
+        if had_terminal {
+            self.end_pane(key);
+        }
+        let next = RunsOn {
+            model: switch.model.clone(),
+            model_name: switch.model_name.clone(),
+            effort: switch.effort.clone(),
+            args: Vec::new(),
+        };
+        // The conversation the Switch ends: what was said in it to the last is copied after.
+        let ended = ledger.conversation_of(member_id, None)?;
+        self.board.member_switch(
+            member_id,
+            &cf_engine::Switching {
+                to: cf_engine::Runs {
+                    harness: &switch.harness,
+                    model: switch.model.as_deref(),
+                    effort: switch.effort.as_deref(),
+                    model_name: switch.model_name.as_deref(),
+                    // Within its harness, its own arguments but those that name a model or an
+                    // effort (they would win over the ones it is switched to); none of another.
+                    args: &was.args,
+                },
+                from_words: &was.words(&member.harness),
+                to_words: &next.words(&switch.harness),
+                from_model: was.model_name.as_deref().or(was.model.as_deref()),
+                from_effort: was.effort.as_deref(),
+                cut,
+                cut_began_ms,
+                cut_by,
+                read_in_cut_turn,
+            },
+        )?;
+        if let Some((harness, name)) = ended {
+            self.copy_said_soon(vec![said::Conversation { member_id, harness, name }]);
+        }
+        if let Some(slot) = self.slots().get_mut(&key) {
+            // A new harness, and a new start: what was said of the last ones is over.
+            slot.failed_starts = 0;
+            slot.start_error = None;
+            slot.note = None;
+            slot.change_at_rest = false;
+            slot.told_unread = false;
+        }
+        self.wake.notify_one();
+        self.announce(member_id);
+        Ok(())
+    }
+
+    /// A Switch asked for after the turn: done once the Chief's or lead's terminal is at rest,
+    /// or at once where it has none (a host started again has none).
+    pub(super) fn switch_when_at_rest(self: &Arc<Self>, member_id: i64) {
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let now = self.now_ms();
+        let waits = self
+            .slots()
+            .get(&PaneKey::own(member_id))
+            .and_then(|slot| slot.live.as_ref())
+            .is_some_and(|live| live.command_running || !live.telling.at_rest(now));
+        if !waits {
+            if let Err(why) = self.switch_member(member_id) {
+                tracing::error!(member_id, error = %why, "deferred member switch failed; clearing pending switch");
+                warn_err("switch_clear_after_failure", self.board.ledger().switch_clear(member_id));
+                self.slots().entry(PaneKey::own(member_id)).or_default().start_error =
+                    Some(format!("its Switch could not be done: {why}"));
+                self.announce(member_id);
+            }
+        }
+    }
+
+    /// A Chief or a lead changed within its harness while its terminal runs (its model, its
+    /// effort, or the arguments it runs with): that terminal is to be started again on its own
+    /// conversation, which goes on with what the harness is given now (a flag wins over the
+    /// conversation's own model: ConsensFlow 3's probe), as soon as it is at rest. Not where
+    /// its conversation is not kept (a new terminal would begin a new one), nor for another
+    /// harness (that is a Switch), nor for a member that takes tasks (each task's terminal is
+    /// started on what its member runs on then).
+    pub(super) fn change_when_at_rest(&self, member: &Member) {
+        let runs = self.runs_on(member);
+        // Its conversation is written down once its harness has reported idle; until then the
+        // terminal holds its name.
+        let written = self
+            .board
+            .ledger()
+            .conversation_of(member.id, None)
+            .ok()
+            .flatten()
+            .is_some_and(|(on, _)| on == member.harness);
+        let mut slots = self.slots();
+        let Some(slot) = slots.get_mut(&PaneKey::own(member.id)) else {
+            return;
+        };
+        slot.change_at_rest = member.role.coordinates()
+            && slot.live.as_ref().is_some_and(|live| {
+                let (harness, was) = &live.started_on;
+                *harness == member.harness
+                    && *was != runs
+                    && (written
+                        || live.to_keep.is_some()
+                        || live.named_by_the_agent.is_some()
+                        || live.named_by_its_record.is_some())
+            });
+        drop(slots);
+        self.wake.notify_one();
+    }
+
+    /// Starts a changed Chief's or lead's terminal again on its own conversation, if it is at
+    /// rest now; one that is not is looked at again on the next pass. A conversation that is
+    /// not written down by now (its harness never named it) is not taken up: the terminal goes
+    /// on as it was started, and the member's line says so.
+    pub(super) fn change_at_rest(self: &Arc<Self>, member_id: i64) {
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let now = self.now_ms();
+        let Ok(Some(member)) = self.board.ledger().member(member_id) else {
+            return;
+        };
+        let kept = self
+            .board
+            .ledger()
+            .conversation_of(member_id, None)
+            .ok()
+            .flatten()
+            .is_some_and(|(on, _)| on == member.harness);
+        let key = PaneKey::own(member_id);
+        {
+            let mut slots = self.slots();
+            let Some(slot) = slots.get_mut(&key) else {
+                return;
+            };
+            let Some(live) = slot.live.as_ref() else {
+                slot.change_at_rest = false;
+                return;
+            };
+            if live.command_running || !live.telling.at_rest(now) {
+                return;
+            }
+            slot.change_at_rest = false;
+            if !kept || member.stopped {
+                drop(slots);
+                self.announce(member_id);
+                return;
+            }
+        }
+        self.end_pane(key);
+        self.start_pane(&member, key);
+    }
+
+    pub(super) fn start_as_new(self: &Arc<Self>, key: PaneKey) {
+        // Not waited for: whoever holds the turn may be changing this member, and the next
+        // pass comes in a moment.
+        let _turn = match self.turn.try_lock() {
+            Ok(turn) => turn,
+            Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let wanted = self
+            .slots()
+            .get_mut(&key)
+            .is_some_and(|slot| slot.live.is_none() && std::mem::take(&mut slot.start_as_new));
+        if !wanted {
+            return;
+        }
+        if let Ok(Some(member)) = self.board.ledger().member(key.member) {
+            if !member.stopped && self.has_place_for(&member, key) {
+                self.start_pane(&member, key);
+            }
+        }
+    }
+
+    /// Starts a terminal that has something to read and no pane running. This is a change of
+    /// the board, made with the board's turn held from the look to the terminal being the
+    /// member's: a task is never accepted in between. Leftover cleanup runs before taking
+    /// `self.turn` so waiting on stubborn earlier processes never stalls concurrent board calls.
+    pub(super) fn start_for(self: &Arc<Self>, key: PaneKey) {
+        let can_start = || -> Option<Member> {
+            if self.slots().get(&key).is_some_and(|slot| slot.live.is_some() || slot.failed_starts >= START_TRIES) {
+                return None;
+            }
+            self.next_unread(key)?;
+            if let Some(task_id) = key.task {
+                // Do not auto-restart a task whose failover is held pending human stop confirmation.
+                if self.board.ledger().pending_handoff_get(task_id).ok().flatten().is_some() {
+                    return None;
+                }
+            }
+            let member = self.board.ledger().member(key.member).ok().flatten()?;
+            (!member.stopped && self.has_place_for(&member, key) && !self.is_paused(member.project_id))
+                .then_some(member)
+        };
+        // Claim start eligibility under a quick `self.turn.try_lock()` first so we NEVER race
+        // with `ProjectResume` / `MemberStart` (which hold `self.turn` while starting members),
+        // then drop `self.turn` during `see_to_what_was_left` so slow leftover cleanup never
+        // stalls concurrent board calls (`ARCH-09`).
+        {
+            let _turn = match self.turn.try_lock() {
+                Ok(turn) => turn,
+                Err(std::sync::TryLockError::Poisoned(held)) => held.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            if can_start().is_none() {
+                return;
+            }
+        }
+        // Clean up leftovers from crashed earlier terminals OUTSIDE `self.turn` (`ARCH-09`).
+        let seen_to = self.see_to_what_was_left(key.member).unwrap_or_default();
+        let _turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Looked at again, now that nothing else changes.
+        if let Some(member) = can_start() {
+            self.start_pane_with(&member, key, Some(seen_to));
+        } else if !seen_to.ended.is_empty() {
+            // Preserve any processes we just ended so the next start still tells the agent.
+            self.slots().entry(key).or_default().ended_before.extend(seen_to.ended);
+        }
+    }
+
+    /// Whether a member has work to be started for: a coordinator (the Chief, a lead) always,
+    /// a worker while it holds a task. Each is started in the project's folder.
+    pub(super) fn has_place(&self, member: &Member) -> bool {
+        member.role.coordinates() || self.board.ledger().open_task_of(member.id).is_ok_and(|task| task.is_some())
+    }
+
+    /// Whether this terminal of a member's has work to be started for: the Chief's or a lead's
+    /// own always; a task's while its member holds the task.
+    pub(super) fn has_place_for(&self, member: &Member, key: PaneKey) -> bool {
+        if member.role.coordinates() {
+            return key.task.is_none();
+        }
+        key.task.is_some_and(|task| {
+            self.board.ledger().open_tasks_of(member.id).is_ok_and(|open| open.iter().any(|held| held.id == task))
+        })
+    }
+
+    /// Where a member's pane runs: in the project's folder, every member. The board makes no
+    /// folder for anybody. A worker's terminal is a task's, for as long as it holds the task.
+    pub(super) fn place(&self, member: &Member, project: &Project, key: PaneKey) -> Result<PathBuf, String> {
+        if !self.has_place_for(member, key) {
+            return Err(match key.task {
+                Some(task) => format!("it does not hold {}", cf_proto::board::task_label(task)),
+                None => "it holds no task".to_owned(),
+            });
+        }
+        Ok(PathBuf::from(&project.dir))
+    }
+
+    /// Where a terminal's launch writes its own files: the member's folder for the Chief's or
+    /// a lead's own; one beside it for each task's (`w1.T-7`), so that two terminals of a
+    /// member never write over each other's.
+    pub(super) fn launch_dir(&self, project: &Project, member: &Member, key: PaneKey) -> PathBuf {
+        let name = match key.task {
+            Some(task) => format!("{}.{}", member.name, cf_proto::board::task_label(task)),
+            None => member.name.clone(),
+        };
+        self.cfg.launches_root.join(&project.slug).join(name)
+    }
+
+    pub(super) fn start_pane(self: &Arc<Self>, member: &Member, key: PaneKey) {
+        self.start_pane_with(member, key, None);
+    }
+
+    pub(super) fn start_pane_with(self: &Arc<Self>, member: &Member, key: PaneKey, pre_seen: Option<SeenTo>) {
+        // A Chief or a lead taking its conversation up keeps the model the person picked in its
+        // terminal (the harness's own /model), as ConsensFlow 3 does.
+        let own = self.own_model_at_reopen(member);
+        let member = own.as_ref().unwrap_or(member);
+        if self.slots().get(&key).is_some_and(|slot| slot.failed_starts >= START_TRIES) {
+            return;
+        }
+        let started = self.try_start(member, key, pre_seen);
+        let mut slots = self.slots();
+        let slot = slots.entry(key).or_default();
+        match started {
+            Ok((live, pane)) => {
+                tracing::info!(
+                    member_id = member.id,
+                    task_id = key.task,
+                    pane_id = %live.pane_id,
+                    harness = %member.harness,
+                    "member terminal started"
+                );
+                let old = slot.ended_pane.take();
+                slot.start_error = None;
+                slot.told_unread = false;
+                // Started on what the member runs on now: a change waiting for rest is in it.
+                slot.change_at_rest = false;
+                // A turn an earlier terminal or a Switch left cut is over: this one starts afresh.
+                if key.task.is_none() {
+                    let _ = self.board.ledger().turn_ended(member.id);
+                }
+                let mut live = live;
+                let mut ended = std::mem::take(&mut slot.ended_before);
+                if !ended.is_empty() {
+                    ended.append(&mut live.ended_at_start);
+                    live.left = said_line(&ended, &live.others_at_start);
+                    live.ended_at_start = ended;
+                }
+                slot.live = Some(live);
+                drop(slots);
+                self.drop_ended_pane(old);
+                self.rt.spawn(Arc::clone(self).watch(key, pane));
+            }
+            Err(why) => {
+                tracing::warn!(
+                    member_id = member.id,
+                    task_id = key.task,
+                    harness = %member.harness,
+                    failed_starts = slot.failed_starts + 1,
+                    "member terminal start failed"
+                );
+                // Counted like a harness that ended at start: not tried over and over.
+                slot.failed_starts += 1;
+                // On one line, whatever the system wrote: a member is shown on one.
+                let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+                slot.start_error = Some(why.clone());
+                // Given up on: its member cannot run the task, which goes to its backup.
+                // `start_pane` is always invoked with `self.turn` held, so use `_under_turn`.
+                if slot.failed_starts >= START_TRIES {
+                    slot.moving = key.task.is_some();
+                    drop(slots);
+                    self.moved_to_backup_under_turn(key, &format!("its terminal could not be started: {why}"));
+                }
+            }
+        }
+    }
+
+    /// Two-phase stop-confirmed backup failover (`ARCH-03`) for callers NOT holding `self.turn`:
+    ///
+    /// - Phase A (short `self.turn`): verify failover eligibility, persist `pending_handoffs`,
+    ///   and revoke outgoing `run_grants`.
+    /// - Phase B (no `self.turn`): call `end_pane(key)` and inspect its confirmation `bool`.
+    /// - Phase C (short `self.turn`): re-verify the pending handoff wasn't superseded by `accept`,
+    ///   `MemberStop`, or `ProjectClose`. If exit was NOT confirmed, keep `pending_handoffs` and
+    ///   emit a durable `failover_blocked_notice` to the person & owner. Only when exit IS
+    ///   confirmed, commit `moved_to_backup` + clear `pending_handoffs` atomically.
+    pub(super) fn moved_to_backup(&self, key: PaneKey, why: &str) -> FailoverOutcome {
+        let outcome = self.move_to_backup_two_phase(key, why, false);
+        self.finish_failover_slot(key, outcome);
+        outcome
+    }
+
+    /// Same two-phase stop-confirmed failover for callers that already hold `self.turn`
+    /// (`start_pane` when `try_start` failed `START_TRIES` times).
+    pub(super) fn moved_to_backup_under_turn(&self, key: PaneKey, why: &str) -> FailoverOutcome {
+        let outcome = self.move_to_backup_two_phase(key, why, true);
+        self.finish_failover_slot(key, outcome);
+        outcome
+    }
+
+    pub(super) fn finish_failover_slot(&self, key: PaneKey, outcome: FailoverOutcome) {
+        if outcome == FailoverOutcome::NotEligible {
+            let was_moving = self.slots().get_mut(&key).is_some_and(|slot| std::mem::take(&mut slot.moving));
+            if was_moving {
+                self.announce(key.member);
+            }
+        }
+    }
+
+    pub(super) fn move_to_backup_two_phase(&self, key: PaneKey, why: &str, holds_turn: bool) -> FailoverOutcome {
+        let Some(task) = key.task else {
+            return FailoverOutcome::NotEligible;
+        };
+        let ledger = self.board.ledger();
+
+        // Phase A: validate eligibility, persist pending_handoffs, and revoke outgoing grant.
+        let prepared: Option<Member> = {
+            let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+                return FailoverOutcome::NotEligible;
+            }
+            let Ok(Some(member)) = ledger.member(key.member) else {
+                return FailoverOutcome::NotEligible;
+            };
+            if member.stopped || self.is_paused(member.project_id) {
+                return FailoverOutcome::NotEligible;
+            }
+            let Ok(Some(backup)) = self.board.failover_candidate(key.member, task) else {
+                return FailoverOutcome::NotEligible;
+            };
+            let now = SystemClock.now_ms();
+            let staged = ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                ledger.pending_handoff_set(task, key.member, backup.id, why, now)?;
+                ledger.run_grant_revoke_for(key.member, Some(task), now)
+            });
+            if staged.is_err() {
+                return FailoverOutcome::NotEligible;
+            }
+            Some(backup)
+        };
+        let Some(backup) = prepared else {
+            return FailoverOutcome::NotEligible;
+        };
+
+        // Phase B: stop the outgoing terminal and verify its process tree exited (`self.turn` free
+        // unless caller already held it).
+        let stopped = self.end_pane(key);
+
+        // Phase C: commit assignment ONLY if stop was confirmed and state was not superseded.
+        let _turn = (!holds_turn).then(|| self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        }
+        let Ok(Some(pending)) = ledger.pending_handoff_get(task) else {
+            // Superseded while stopping (e.g. task accepted or cancelled).
+            return FailoverOutcome::NotEligible;
+        };
+        if pending.from_member != key.member || pending.to_member != backup.id {
+            return FailoverOutcome::NotEligible;
+        }
+        let Ok(Some(member)) = ledger.member(key.member) else {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        };
+        if member.stopped || self.is_paused(member.project_id) {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        }
+        if !stopped {
+            // Outgoing writer could not be confirmed stopped: keep `pending_handoffs` durable,
+            // refuse to start the backup on the shared project folder, and alert the person.
+            tracing::warn!(
+                member_id = key.member,
+                task_id = task,
+                backup_id = backup.id,
+                "failover blocked: outgoing terminal process tree not confirmed stopped"
+            );
+            warn_err(
+                "failover_blocked_notice",
+                self.board.failover_blocked_notice(key.member, task, &backup.name, why),
+            );
+            if let Some(slot) = self.slots().get_mut(&key) {
+                slot.moving = false;
+                slot.told_unread = true;
+                slot.start_error = Some(format!(
+                    "failover to {} held: previous terminal processes could not be confirmed stopped",
+                    backup.name
+                ));
+            }
+            self.announce(key.member);
+            return FailoverOutcome::Blocked;
+        }
+        let committed = ledger.atomic(|| -> Result<Option<Member>, BoardError> {
+            let moved = self.board.moved_to_backup(key.member, task, why)?;
+            ledger.pending_handoff_clear(task)?;
+            Ok(moved)
+        });
+        let Ok(Some(backup)) = committed else {
+            let _ = ledger.pending_handoff_clear(task);
+            return FailoverOutcome::NotEligible;
+        };
+        self.forget_slot(key);
+        tracing::info!(
+            from_member = key.member,
+            to_member = backup.id,
+            task_id = task,
+            "failover committed after confirmed stop"
+        );
+        self.announce(key.member);
+        self.announce(backup.id);
+        // Its backup's terminal is started for it.
+        self.wake.notify_one();
+        FailoverOutcome::Moved
+    }
+
+    pub(super) fn try_start(
+        &self,
+        member: &Member,
+        key: PaneKey,
+        pre_seen: Option<SeenTo>,
+    ) -> Result<(LivePane, Arc<PaneHandle>), String> {
+        let ledger = self.board.ledger();
+        let project = ledger.project(member.project_id).map_err(|e| e.to_string())?.ok_or("its project is gone")?;
+        let place = self.place(member, &project, key)?;
+        // A member works in its own folder or is not started: a harness started anywhere else
+        // would do there whatever it may do without asking.
+        if !place.is_dir() {
+            return Err(format!("its project's folder, {}, is not a folder", place.display()));
+        }
+        let harness = self
+            .harnesses
+            .get(member.harness.as_str())
+            .ok_or_else(|| format!("this host has no harness named {}", member.harness))?;
+
+        let launch_dir = self.launch_dir(&project, member, key);
+
+        let socket = self.socket_path.to_string_lossy().into_owned();
+        let cf4_dir = self.cfg.cf4.parent().unwrap_or(Path::new("/"));
+        let path = cf_base::paths::with_first(cf4_dir, Some(&crate::found::programs_path(&self.cfg.env)));
+        let role_in = self.role_in(member, Some(key));
+        let role = role_in.word();
+        // Whether it does the work with its own hands, as it was at this start: told to the
+        // board's tools too, which hand the role's text to a harness that reads it there.
+        let own_hands = if member.own_hands { "1" } else { "0" };
+        // Issue an opaque revocable per-run grant (`ARCH-02`) bound to `(member.id, key.task, gen)`
+        // so a worker terminal can neither forge a sibling task's pass nor call the board after
+        // its terminal is accepted, stopped, or failed over.
+        let run_gen = self.run_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let grant = format!("rg-{}", Uuid::new_v4());
+        let grant_now = SystemClock.now_ms();
+        ledger
+            .atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                ledger.run_grant_revoke_for(member.id, key.task, grant_now)?;
+                ledger.run_grant_issue(&grant, member.id, key.task, run_gen, grant_now)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut agent_env = vec![
+            ("CF4_SOCKET".to_owned(), socket.clone()),
+            ("CF4_MEMBER".to_owned(), grant.clone()),
+            ("CF4_ROLE".to_owned(), role.to_owned()),
+            ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
+            ("PATH".to_owned(), path.to_string_lossy().into_owned()),
+        ];
+        if let Some(task) = key.task {
+            // Informational task number for scripts/diagnostics; never trusted for auth.
+            agent_env.push(("CF4_TASK".to_owned(), task.to_string()));
+        }
+        let held = self.roles_held(member.project_id);
+        let mcp = McpServer {
+            name: "cf-board".to_owned(),
+            command: self.cfg.cf4.to_string_lossy().into_owned(),
+            args: vec!["mcp".to_owned()],
+            env: vec![
+                ("CF4_SOCKET".to_owned(), socket),
+                ("CF4_MEMBER".to_owned(), grant.clone()),
+                ("CF4_ROLE".to_owned(), role.to_owned()),
+                ("CF4_OWN_HANDS".to_owned(), own_hands.to_owned()),
+                // The roles its team holds, for a coordinator's text the board's tools give.
+                ("CF4_ROLES".to_owned(), held.iter().map(|role| role.word()).collect::<Vec<_>>().join(",")),
+            ],
+        };
+        let brief = text::role_brief(role_in, member.own_hands, &held);
+        // As the harness itself will resolve it: a folder trusted for the launch is named so.
+        let cwd = cf_base::paths::canonical(&place).unwrap_or_else(|_| place.clone());
+        // The conversation it comes back to: its own for a member that outlives its tasks (the
+        // Chief, a lead across its features), its task's for a worker's terminal of that task.
+        // One that was kept under this harness is taken up; with none, a new one is named. None
+        // is added when the member's own arguments already say which conversation it is to be
+        // in.
+        let of_task = key.task;
+        let kept = ledger
+            .conversation_of(member.id, of_task)
+            .map_err(|e| e.to_string())?
+            .filter(|(on, _)| *on == member.harness)
+            .map(|(_, name)| name);
+        let fresh = Uuid::new_v4().to_string();
+        let conversation = if harness.names_a_conversation(&member.args) {
+            None
+        } else {
+            Some(match &kept {
+                Some(name) => Conversation::TakeUp { name },
+                None => Conversation::New { name: &fresh },
+            })
+        };
+        let runs = self.runs_on(member);
+        // The person's own settings, for a harness whose launch carries them along: read now,
+        // never written.
+        let own = crate::launch_files::OwnRead::of(
+            crate::history::Folders::of(&self.cfg.env)
+                .and_then(|folders| harness.own_settings(&folders.host_env()))
+                .as_deref(),
+        );
+        let spec = harness.launch(&MemberLaunch {
+            conversation,
+            model: runs.model.as_deref(),
+            effort: runs.effort.as_deref(),
+            args: &runs.args,
+            cwd: &cwd,
+            launch_dir: &launch_dir,
+            cf4: &self.cfg.cf4,
+            agent_env: &agent_env,
+            mcp: Some(&mcp),
+            role_brief: &brief,
+            own_settings: own.as_own(),
+        });
+        let Some(program) = find_program(&self.cfg.env, &spec.program) else {
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err(format!("{} is not installed", spec.program));
+        };
+        // The launch's own files, written fresh each time, its owner's alone (a copy of the
+        // person's settings may be among them). A file may be in a folder of the launch
+        // folder's (agy's role rule is).
+        let _ = std::fs::remove_dir_all(&launch_dir);
+        if let Err(e) = crate::launch_files::make_folder(&launch_dir) {
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err(format!("its launch folder could not be made: {e}"));
+        }
+        for file in &spec.files {
+            if let Err(e) = crate::launch_files::write_file(&file.path, &file.contents) {
+                let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+                return Err(format!("{} could not be written: {e}", file.path.display()));
+            }
+        }
+
+        let mut config = PaneConfig::new(program.to_string_lossy().into_owned(), cwd.to_string_lossy().into_owned());
+        config.args = spec.args;
+        config.env = spec.env;
+        // The program is written down as a member's in the same moment it is started: nobody
+        // who asks whose a caller is gets an answer while it is half done.
+        // What the member's earlier terminals left running is seen to first: see
+        // [`BoardRuntime::see_to_what_was_left`]. The member is started whatever comes of it.
+        let seen_to = pre_seen.unwrap_or_else(|| self.see_to_what_was_left(member.id).unwrap_or_default());
+        // What was written down of the member's earlier terminals is forgotten when nothing
+        // of theirs is running; while something is, it stays, and this terminal's is added.
+        if self.running_of(member.id).is_some_and(|running| running.is_empty()) {
+            let _ = self.board.ledger().member_processes_forget(member.id);
+        }
+        let mut programs = self.programs();
+        let pane_id = match self.panes.spawn(config) {
+            Ok(id) => id,
+            Err(e) => {
+                drop(programs);
+                let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+                return Err(e.to_string());
+            }
+        };
+        let Some(pane) = self.panes.get(&pane_id) else {
+            drop(programs);
+            let _ = ledger.run_grant_revoke_token(&grant, SystemClock.now_ms());
+            return Err("its pane ended at once".to_owned());
+        };
+        let mut started_as = None;
+        match pane.program() {
+            Some(program) => {
+                // Read at once, and taken only if it names this host as its starter: a
+                // number that has already passed to another process names someone else.
+                let identity = self.identities.as_ref().and_then(|identities| {
+                    cf_process::identity::of(program.pid).filter(|its| its.starter == identities.me)
+                });
+                started_as = identity;
+                programs.known.push(MemberProgram {
+                    member_id: member.id,
+                    pane_id: pane_id.clone(),
+                    program,
+                    identity,
+                });
+            }
+            None => programs.unknown.push((member.id, pane_id.clone())),
+        }
+        drop(programs);
+        // Written down in the store as it starts: everything it starts is known by it, to
+        // this host and to one that comes after it.
+        if let (Some(identities), Some(its)) = (self.identities.as_ref(), started_as) {
+            let _ = self.board.ledger().member_process_seen(
+                member.id,
+                &cf_ledger::SeenProcess {
+                    boot: identities.boot.clone(),
+                    pid: its.pid,
+                    unique: its.unique,
+                    version: its.version,
+                    closed: cf_ledger::Closed::No,
+                    // The terminal's own program: its rows are known by it.
+                    terminal: its.unique,
+                },
+            );
+        }
+        // The conversation it is started on is written down once its harness has got as far
+        // as idle, where the harness is in the one the launch asked for: one that ended as
+        // it started began no conversation to come back to.
+        let to_keep = match (spec.conversation, conversation) {
+            (Named::AsAsked, Some(Conversation::New { name })) => {
+                Some((of_task, member.harness.clone(), name.to_owned()))
+            }
+            _ => None,
+        };
+        // A conversation taken up: what this terminal is started on is written down with it, to
+        // tell the person's own /model in it from the board's at the next reopen.
+        if spec.conversation != Named::NotKept && matches!(conversation, Some(Conversation::TakeUp { .. })) {
+            let _ = ledger.conversation_launched(
+                member.id,
+                of_task,
+                runs.model.as_deref(),
+                runs.effort.as_deref(),
+                SystemClock.now_ms(),
+            );
+        }
+        Ok((
+            LivePane {
+                pane_id,
+                grant,
+                telling: Telling::with_enter_again(
+                    way_of(&spec.door),
+                    spec.status.settle_ms,
+                    harness.meta().timing.enter_again,
+                    self.now_ms(),
+                ),
+                door: spec.door,
+                command_running: false,
+                refusal_check: false,
+                refusal_seq: 0,
+                error_check: false,
+                error_seq: 0,
+                briefed: spec.briefed,
+                has_read: false,
+                started_on: (member.harness.clone(), runs),
+                supports_mcp: harness.meta().capabilities.supports_mcp,
+                last_reply: spec.last_reply,
+                last_seen_reply: None,
+                read_this_turn: None,
+                to_keep,
+                named_by_the_agent: (spec.conversation == Named::FromTheAgent && conversation.is_some())
+                    .then(|| (of_task, member.harness.clone())),
+                named_by_its_record: (spec.conversation == Named::FromItsRecord && conversation.is_some())
+                    .then(|| (of_task, member.harness.clone())),
+                took_up: (spec.conversation != Named::NotKept
+                    && matches!(conversation, Some(Conversation::TakeUp { .. })))
+                .then_some(of_task),
+                turn_began_ms: None,
+                left: said_line(&seen_to.ended, &seen_to.others),
+                ended_at_start: seen_to.ended,
+                others_at_start: seen_to.others,
+            },
+            pane,
+        ))
+    }
+}

@@ -530,6 +530,44 @@ impl Telling {
         }
         self.may_write(now_ms).err()
     }
+
+    /// Earliest future monotonic timestamp (`> now_ms`) at which a time-based transition could
+    /// become eligible without any external event (`ARCH-23` — replaces 10 Hz idle polling).
+    /// Returns `None` when the pane can sleep indefinitely until woken by an event (`Notify`).
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        let mut consider = |at: u64| {
+            if at > now_ms {
+                earliest = Some(earliest.map_or(at, |cur| cur.min(at)));
+            }
+        };
+        if let Some(told) = self.told {
+            match told.how {
+                How::LineInPrompt => {
+                    if let Way::Typed { enter_after_ms } | Way::Command { enter_after_ms, .. } = self.way {
+                        consider(told.at_ms.saturating_add(enter_after_ms));
+                    }
+                }
+                How::Entered(_) => {
+                    if !self.not_started {
+                        consider(told.at_ms.saturating_add(TYPED_GRACE_MS));
+                    }
+                }
+                How::Door { grace_ms } => {
+                    consider(told.at_ms.saturating_add(grace_ms));
+                }
+            }
+        }
+        if matches!(self.state, Some(ProgramState::Idle | ProgramState::Done))
+            || (self.state == Some(ProgramState::Error) && self.error_stood.is_some())
+        {
+            consider(self.changed_at_ms.saturating_add(self.settle_ms));
+        }
+        if let Some(at) = self.keys_at_ms {
+            consider(at.saturating_add(PERSON_QUIET_MS));
+        }
+        earliest
+    }
 }
 
 #[cfg(test)]

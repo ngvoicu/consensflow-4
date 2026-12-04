@@ -1,0 +1,1203 @@
+//! The board as the host runs it: the rules (`cf-engine`) joined to real panes and each
+//! harness's adapter.
+//!
+//! A terminal is started when there is something to read in it and no pane is running there, in
+//! the project's own folder: the Chief's and a lead's own one always; for a member that takes
+//! tasks, one for each task it holds, on that task's own conversation, started when the task is
+//! given and ended when it is accepted. A pane is told it has something to read only when
+//! `cf_engine::may_point` allows it; the receipt is the agent's own `cf4 inbox` call.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cf_base::env::Env;
+use cf_base::time::{Clock as _, SystemClock};
+use cf_engine::{text, Board, BoardError, Caller, GaveUp, Hold, Step, Telling, Trouble, Way};
+use cf_harness::{Conversation, DeliveryDoor, Harness, LastReply, McpServer, MemberLaunch, Named};
+use cf_ledger::{Ledger, Member, Party, Project};
+use cf_panes::{PaneConfig, PaneHandle, PaneLifecycleEvent};
+use cf_proto::board::{parse_label, HarnessView};
+use cf_proto::{BoardCall, BoardReply, BoardView, MemberRole, MemberView, ProgramState, TerminalView};
+use tokio::sync::{broadcast, Notify};
+use uuid::Uuid;
+
+use crate::registry::PaneRegistry;
+use crate::said;
+
+mod delivery_loop;
+mod dispatch;
+mod input_owner;
+mod lifecycle;
+mod recovery;
+mod views;
+mod watchers;
+
+#[cfg(test)]
+mod tests;
+
+use input_owner::PaneInputOwner;
+use recovery::{said_line, Identities, SeenTo};
+
+/// How long a harness's own command for handing a message in is waited for. One that hangs
+/// must not hold up the telling of anyone else.
+const COMMAND_LIMIT: Duration = Duration::from_secs(5);
+/// Poll interval ONLY while a `DeliveryDoor::File` file exists on disk waiting for an external
+/// harness extension (Pi) to unlink it; zero polling otherwise (`ARCH-23`).
+const DOOR_POLL: Duration = Duration::from_millis(150);
+/// How many times in a row a member's harness may end with nothing read before the board
+/// stops starting it: at start, or after a turn in which it did not read. Each start may be
+/// a paid turn of a model.
+const START_TRIES: u32 = 2;
+/// Why a member is down when its harness never got as far as idle. Where to look is added
+/// for whoever reads it: the person can look at its last screen, a member's agent cannot.
+const ENDED_AS_IT_STARTED: &str = "its harness ended as it started";
+/// How long an accept waits for the member's turn to end. A member reports its task from inside
+/// its turn, so whoever accepts at once arrives a moment before that turn is over.
+const ACCEPT_WAIT: Duration = Duration::from_secs(30);
+
+/// Outcome of a two-phase stop-confirmed backup failover attempt (`ARCH-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailoverOutcome {
+    /// Previous terminal was confirmed stopped and the task was assigned to the backup.
+    Moved,
+    /// Previous terminal could not be confirmed stopped; handoff kept pending and notice emitted.
+    Blocked,
+    /// Task/member is not eligible for backup failover (no backup, stopped, named task, etc.).
+    NotEligible,
+}
+
+/// Logs a non-fatal board/ledger/filesystem side-effect error instead of swallowing it silently (`ARCH-10`).
+fn warn_err<T, E: std::fmt::Display>(op: &'static str, res: Result<T, E>) {
+    if let Err(err) = res {
+        tracing::warn!(op, error = %err, "board side-effect failed");
+    }
+}
+
+/// The exit code of a host a test stopped at a step of a change (`BoardConfig::crash_at`).
+#[cfg(feature = "fault-inject")]
+pub const CRASHED: i32 = 86;
+
+/// What the host needs to run a board.
+pub struct BoardConfig {
+    pub ledger_path: PathBuf,
+    /// Where each launch's own files are written.
+    pub launches_root: PathBuf,
+    /// The `cf4` command a member's agent runs.
+    pub cf4: PathBuf,
+    pub env: Env,
+    pub harnesses: Vec<Arc<dyn Harness>>,
+    /// What is done about what a member's earlier terminals left running.
+    pub leftovers: Leftovers,
+    /// A named step of a change at which the host ends at once, as a crash does: for a test
+    /// of what a crash there leaves. Only compiled in tests / `fault-inject` builds (`ARCH-24`).
+    #[cfg(feature = "fault-inject")]
+    pub crash_at: Option<String>,
+}
+
+/// What is done, just before a member's terminal starts, about what its earlier terminals
+/// left running: the terminals of a host that was killed, most of all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Leftovers {
+    /// What was written down for a terminal of the member's while it lived, and that no host
+    /// ended itself, is ended. What else was found is left alone and said.
+    #[default]
+    End,
+    /// Nothing is ended. What was found is said on the member's line.
+    ListOnly,
+}
+
+/// What a read brought a member: kept while its turn goes on, and given again if it asks
+/// again, since the answer to a read may be lost on its way and the read is done by then.
+#[derive(Clone)]
+struct Brought {
+    /// The message, when there was one.
+    message: Option<i64>,
+    /// The member's place on the board and the task it holds as it stands, when that read
+    /// carried them: each is said once for a terminal, and that once was this read.
+    brief: Option<String>,
+    standing: Option<String>,
+}
+
+struct LivePane {
+    pane_id: String,
+    /// Opaque revocable per-run grant passed to this terminal as `CF4_MEMBER` (`ARCH-02`).
+    grant: String,
+    door: DeliveryDoor,
+    /// Everything that decides when and how this pane is told: `cf_engine::telling`.
+    telling: Telling,
+    /// The harness's own command is being run for this pane; nothing else is done meanwhile.
+    command_running: bool,
+    /// Its turn just ended with its task under way, and its harness's record is being read for
+    /// a provider's refusal: nothing is typed to it until that is known, so that a message
+    /// is not typed again into turns its provider refuses.
+    refusal_check: bool,
+    /// Counts each refusal check / turn start on this pane so a stale check cannot overwrite a
+    /// newer turn's `refusal_check` flag (`ARCH-09`).
+    refusal_seq: u64,
+    /// Its harness just reported an error, and the host is waiting to see whether it stands
+    /// (`ERROR_STANDS`) and checking for a refusal or backup move: nothing is typed meanwhile.
+    error_check: bool,
+    /// Counts each error spell on this pane so a standing-error check that wakes after the
+    /// pane moved on (or after a newer error spell began) does nothing.
+    error_seq: u64,
+    /// Whether the agent has been given the member's role text.
+    briefed: bool,
+    /// Whether the agent has read its inbox in this pane. With its first read it is told
+    /// the task its member holds, as it stands; and a pane that ends with nothing read did not
+    /// do what it was started for.
+    has_read: bool,
+    /// What it was started on: the member's harness, and what that runs on, at that moment.
+    /// A member changed since runs this until its next start.
+    started_on: (String, RunsOn),
+    /// Whether this terminal's harness has the `cf-board` MCP server attached, selecting the
+    /// MCP-aware inbox pointer (`ARCH-19`).
+    supports_mcp: bool,
+    /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
+    last_reply: Option<LastReply>,
+    /// Cursor of the last `Who::Agent` entry already seen in this terminal's transcript record
+    /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing an earlier turn's transcript
+    /// entry from ever being re-reported as a later silent turn's reply (`ARCH-14`).
+    last_seen_reply: Option<ReplyCursor>,
+    /// What the agent was brought since it was last told, while its turn goes on: it is
+    /// brought one message a turn, and another read in the same turn brings that one again
+    /// and no other, with whatever came beside it. Taken back whenever a turn begins or
+    /// ends and whenever the board tells the pane, so that nothing a harness fails to
+    /// report can leave it set.
+    read_this_turn: Option<Brought>,
+    /// The conversation this terminal was started to take up, by whose it is (a task's, or
+    /// the member's own): `None` when it was started on a new one, or on none.
+    took_up: Option<Option<i64>>,
+    /// The new conversation this terminal was started on, to be written down once its
+    /// harness has reported idle: whose it is, the harness, and its name.
+    to_keep: Option<(Option<i64>, String, String)>,
+    /// Its harness names its own session, and the board hears the name with the agent's
+    /// calls: whose conversation it is, and the harness, for writing the name down then.
+    named_by_the_agent: Option<(Option<i64>, String)>,
+    /// Its harness names its own session in the record its launch tells it to keep (Devin's
+    /// export), and the board reads the name there as each turn ends: whose conversation it
+    /// is, and the harness, for writing the name down then.
+    named_by_its_record: Option<(Option<i64>, String)>,
+    /// When the turn it is in, or was last in, began, by the time of day: what the agent
+    /// said counts for a turn only when it was left since that turn began. Whether a turn
+    /// is under way is the telling's to know (`Telling::in_turn`): it begins when work is
+    /// reported after idle, done or nothing, and a question in the middle of it is the
+    /// same turn.
+    turn_began_ms: Option<u64>,
+    /// What was done, as this terminal was started, about what the member's terminals before
+    /// it left running; said on the member's line while this one runs.
+    left: Option<String>,
+    /// What of that was asked to end and is gone, each by its program's name and number:
+    /// told to the agent with its first read in this terminal.
+    ended_at_start: Vec<String>,
+    /// The rest of what was said of it.
+    others_at_start: Vec<String>,
+}
+
+/// Single brief retry window when a harness flushes its transcript record slightly after
+/// reporting OSC 7501 turn-end (`ARCH-14`), replacing the old 15×100ms polling loop.
+const RECORD_FLUSH_WAIT: Duration = Duration::from_millis(300);
+/// What a coordinator said is copied as its turn ends, and once more this much later: a harness
+/// may write the turn's last words to its record after it says the turn ended.
+const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
+
+/// Where the name of a conversation its harness names itself is read
+/// ([`Named::FromItsRecord`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedIn {
+    /// The log the harness writes in the launch folder, as a turn begins.
+    Log,
+    /// The record the launch told it to keep, as a turn ends.
+    Record,
+}
+
+/// A Chief's or a lead's conversation that its terminal left for another of the same harness
+/// (one begun anew in it, `/new`: heard from the agent, or read in the harness's record), kept
+/// for its history, as one a Switch ends is: by its name, on what the terminal was started on,
+/// from when it was written down to `now`. Nothing for a task's terminal, for the first name
+/// of a conversation, for the same name again, or for one of another harness.
+#[allow(clippy::too_many_arguments, reason = "what the conversation left is kept with, each from its own place")]
+fn keep_the_conversation_left(
+    ledger: &Ledger,
+    member: &Member,
+    key: PaneKey,
+    (harness, name): (&str, &str),
+    written: Option<(String, String)>,
+    began_at_ms: Option<u64>,
+    (model, effort): (Option<&str>, Option<&str>),
+    now: u64,
+) -> Result<(), cf_ledger::LedgerError> {
+    let Some((on, left)) = written.filter(|(on, left)| key.task.is_none() && on == harness && left != name) else {
+        return Ok(());
+    };
+    ledger.earlier_conversation_add(
+        member.id,
+        &cf_ledger::EarlierConversation {
+            harness: on,
+            name: Some(left),
+            model: member.model_name.clone().or_else(|| model.map(str::to_owned)),
+            effort: effort.map(str::to_owned),
+            began_at_ms,
+            ended_at_ms: now,
+            cut: false,
+        },
+    )
+}
+/// Cursor of the last `Who::Agent` entry already seen in a terminal's transcript record
+/// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing stale earlier-turn replies.
+type ReplyCursor = (usize, Option<u64>, u64);
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// The programs of the members' terminals: what a member's own commands are started under. One
+/// is written down in the same moment its program is started, and stays until everything
+/// that program started is seen to be gone. So whoever asks "is this caller inside a member's
+/// terminal" is never answered from a list that a starting or an ending terminal is not in.
+#[derive(Default)]
+struct MemberPrograms {
+    known: Vec<MemberProgram>,
+    /// Terminals whose program the system could not name when it was started, each with
+    /// its member.
+    unknown: Vec<(i64, String)>,
+}
+
+struct MemberProgram {
+    member_id: i64,
+    pane_id: String,
+    program: cf_process::tree::Root,
+    /// The program as the system itself tells it from every other, when that was read as
+    /// it was started and it named this host as its starter.
+    identity: Option<cf_process::identity::Identity>,
+}
+
+/// Ends everything a program started, the program included, and says whether all of it is
+/// seen to be gone.
+fn end_program(program: &cf_process::tree::Root) -> bool {
+    match cf_process::tree::end(program) {
+        cf_process::tree::Ending::Nothing => true,
+        cf_process::tree::Ending::Under(done) => done.join().unwrap_or(false),
+        cf_process::tree::Ending::Unknown => false,
+    }
+}
+
+/// On the line of a member whose terminal is on a new conversation because its own could not
+/// be taken up.
+const NEW_CONVERSATION: &str = "its conversation could not be taken up; it was started on a new one";
+
+/// How long a harness's own error stands before whoever decides is told of it: one that
+/// the harness gets over by itself (it tries again) is over well within this.
+const ERROR_STANDS: Duration = Duration::from_secs(2);
+/// How long after a turn's end its harness's record is read for a provider's refusal: the
+/// harness writes it as the turn ends.
+const REFUSAL_LOOK: Duration = Duration::from_millis(500);
+/// How much of a record's end is read for a refusal: the last turn is there.
+const REFUSAL_MOST: u64 = 1024 * 1024;
+/// How far a harness's clock, as its record says the time, may be behind the host's.
+const REFUSAL_CLOCK_SLACK_MS: u64 = 2_000;
+
+/// Why a member cannot go on, from its provider's refusal, in the board's words (when a limit
+/// resets, where its record says), and what its harness wrote of it, masked.
+struct Refused {
+    reason: String,
+    said: String,
+}
+
+impl Refused {
+    fn of(refusal: &cf_harness::record::Refusal, now_ms: u64) -> Self {
+        let reason = match refusal.refused {
+            cf_harness::record::Refused::Quota => match refusal.resets_at_ms.filter(|at| *at > now_ms) {
+                Some(at) => {
+                    let minutes = (at - now_ms).div_ceil(60_000);
+                    format!("its quota ran out, and resets in about {} h {} min", minutes / 60, minutes % 60)
+                }
+                None => "its quota ran out".to_owned(),
+            },
+            cf_harness::record::Refused::Credits => "its account is out of credit".to_owned(),
+        };
+        Self { reason, said: cf_harness::models::masked(&refusal.said) }
+    }
+
+    /// Both, on one line, for a task moved to a backup.
+    fn why(&self) -> String {
+        format!("{}: {}", self.reason, self.said)
+    }
+}
+
+/// How long a harness may wait to be signed in before its member is taken not to be able to
+/// run its task: agy asks to sign in for a moment as it starts, and gets over it by itself.
+const SIGN_IN_STANDS: Duration = Duration::from_secs(4);
+
+fn way_of(door: &DeliveryDoor) -> Way {
+    match door {
+        DeliveryDoor::TypedLine { enter_after_ms } => Way::Typed { enter_after_ms: *enter_after_ms },
+        DeliveryDoor::File { .. } => Way::File,
+        DeliveryDoor::Command { enter_after_ms, taken_within_ms, .. } => {
+            Way::Command { enter_after_ms: *enter_after_ms, taken_within_ms: *taken_within_ms }
+        }
+    }
+}
+
+/// One terminal as the board shows it ([`TerminalView`]): its pane, running or ended with its
+/// last screen kept; what its harness reports; and why it is not getting on, when it is not.
+#[derive(Default)]
+struct Shown {
+    pane_id: Option<String>,
+    running: bool,
+    status: Option<cf_proto::Osc7501Record>,
+    held: Option<String>,
+}
+
+/// One terminal of the board's: the Chief's or a lead's own (`task: None`), or one task's of a
+/// member that takes tasks, which holds as many as it is given, each in a terminal of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PaneKey {
+    member: i64,
+    task: Option<i64>,
+}
+
+impl PaneKey {
+    /// The Chief's or a lead's one terminal.
+    fn own(member: i64) -> Self {
+        Self { member, task: None }
+    }
+}
+
+/// What the board knows of one terminal ([`PaneKey`]): the pane that runs in it, and what was
+/// said of its starts and of what did not reach it.
+#[derive(Default)]
+struct TerminalSlot {
+    live: Option<LivePane>,
+    /// A Chief or a lead was changed within its harness while this terminal runs: it is
+    /// started again on its own conversation, on what the member runs on now, as soon as it
+    /// is at rest (`Telling::at_rest`): between turns, nothing being told to it, the person
+    /// away from it. A start of any other kind takes the change with it.
+    change_at_rest: bool,
+    /// The member's last pane, kept so its last screen can still be read.
+    ended_pane: Option<String>,
+    failed_starts: u32,
+    start_error: Option<String>,
+    /// Its member was given up on, and its task is being moved to the member's backup
+    /// ([`BoardRuntime::moved_to_backup`]): set before the lock that saw it is let go, so that
+    /// nobody is told meanwhile that the task has not reached the member. Cleared where it was
+    /// not moved.
+    moving: bool,
+    /// Somebody was told that what is unread did not get to this member: told once for each
+    /// such spell, until the member reads, is being told again, or is started.
+    told_unread: bool,
+    /// How the board had given up when that was said: told and not read is tried anew by
+    /// a line from whoever leads the member.
+    told_kind: Option<GaveUp>,
+    /// The newest message that was seen to wait for this member: one after it is news.
+    newest_seen: Option<i64>,
+    /// Its terminal was started to take its conversation up and ended at once: it is to be
+    /// started once more, on a new conversation.
+    start_as_new: bool,
+    /// What its reader should know of the terminal that runs now: it is on a new
+    /// conversation because its own could not be taken up.
+    note: Option<String>,
+    /// What the terminal that could not take its conversation up had asked to end, of what
+    /// the terminals before it left running, and is gone: said on the line, and told to the
+    /// agent, of the terminal started in its place. The rest is seen to again by that start
+    /// itself, and said by it once.
+    ended_before: Vec<String>,
+}
+
+pub struct BoardRuntime {
+    board: Board,
+    cfg: BoardConfig,
+    socket_path: PathBuf,
+    panes: Arc<PaneRegistry>,
+    harnesses: HashMap<&'static str, Arc<dyn Harness>>,
+    /// Each terminal, by whose it is.
+    terminals: Mutex<HashMap<PaneKey, TerminalSlot>>,
+    /// Single per-pane ordered input gate serializing human input, resizes, and automated delivery (`ARCH-04`).
+    input_owner: PaneInputOwner,
+    /// Monotonic generation counter for per-run revocable grants (`ARCH-02`).
+    run_gen: std::sync::atomic::AtomicI64,
+    programs: Mutex<MemberPrograms>,
+    /// See [`Identities`]. Read once, as the host opens.
+    identities: Option<Identities>,
+    /// When the processes of the members in a turn were last written down.
+    written_down: Mutex<Instant>,
+    /// Held by whoever is writing the members' processes down: one at a time.
+    recording: Mutex<()>,
+    /// The terminals that lived when this host began to stop: see [`BoardRuntime::closed`].
+    lived_at_closing: Mutex<Vec<(i64, u64)>>,
+    /// Held by the one call that is changing the board. A change checks, then acts, with the
+    /// system in between: two at once would both pass the check. Starting a member's terminal
+    /// is such a change too: it is never under way while a task is being accepted.
+    turn: Mutex<()>,
+    /// The projects whose members the board does not start: every project that was on the
+    /// board when this host opened it, until the person resumes it; and one the person
+    /// closed. Kept for this run of the host and nowhere else: a host that is started
+    /// again opens every project paused. A project added in this run is not in it.
+    paused: Mutex<HashSet<i64>>,
+    wake: Notify,
+    /// What the telling of panes counts its time from.
+    began: Instant,
+    /// The host is ending, and its terminals with it: a terminal that ends now did not end
+    /// by itself, and nobody is told of it.
+    closing: std::sync::atomic::AtomicBool,
+    /// Each change of a board: which, its number, and whether the list of projects changed
+    /// with it.
+    changed: broadcast::Sender<(String, u64, bool)>,
+    /// How many changes of any board have been announced since the host began.
+    changes: std::sync::atomic::AtomicU64,
+    rt: tokio::runtime::Handle,
+    /// Each harness's model lists, as read when asked.
+    models: crate::models::ModelReads,
+}
+
+/// A member's model as its launch passes it, its effort, and the model as its harness's list
+/// names it: none of them the harness's own.
+type CheckedRuns = (Option<String>, Option<String>, Option<String>);
+
+/// What a member's harness runs on: its model as the launch passes it, the model as its list
+/// names it, its effort, and the rest of the member's own arguments. Where those arguments
+/// name the model or the effort (given before models were picked from lists), theirs is what
+/// the harness runs on, as they come last: they are read out ([`Harness::own_pick`]), shown
+/// as the member's model and effort, and passed once. Those that would make the harness ask
+/// before it acts, or undo the folder's trust, are dropped: every team member acts without
+/// asking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunsOn {
+    model: Option<String>,
+    model_name: Option<String>,
+    effort: Option<String>,
+    args: Vec<String>,
+}
+
+impl RunsOn {
+    /// "pi (openai/gpt-5.6-luna · low)", as a terminal started on it is said to run.
+    fn words(&self, harness: &str) -> String {
+        let model = self.model_name.as_deref().or(self.model.as_deref());
+        match (model, self.effort.as_deref()) {
+            (Some(model), Some(effort)) => format!("{harness} ({model} · {effort})"),
+            (Some(model), None) => format!("{harness} ({model})"),
+            (None, Some(effort)) => format!("{harness} ({effort})"),
+            (None, None) => harness.to_owned(),
+        }
+    }
+}
+
+fn refused(why: impl std::fmt::Display) -> BoardError {
+    BoardError::Refused(why.to_string())
+}
+
+/// A harness's program, where ConsensFlow 3 finds one ([`crate::found`]).
+fn find_program(env: &Env, name: &str) -> Option<PathBuf> {
+    crate::found::program(env, name)
+}
+
+/// A folder as the board names it: resolved, so that two spellings of one folder are one.
+fn resolved(dir: &str) -> String {
+    cf_base::paths::canonical(dir).map(|path| path.to_string_lossy().into_owned()).unwrap_or_else(|_| dir.to_owned())
+}
+
+impl BoardRuntime {
+    pub fn open(
+        cfg: BoardConfig,
+        socket_path: &Path,
+        panes: Arc<PaneRegistry>,
+        rt: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>, BoardError> {
+        let ledger = Ledger::open(&cfg.ledger_path)?;
+        Self::open_with(ledger, Arc::new(SystemClock), cfg, socket_path, panes, rt)
+    }
+
+    /// Opens a `BoardRuntime` with an explicit `Ledger` and `Clock` (used by `open` and by fast
+    /// in-memory unit tests with `ManualClock`, `ARCH-23`).
+    pub(crate) fn open_with(
+        ledger: Ledger,
+        clock: Arc<dyn cf_base::time::Clock>,
+        cfg: BoardConfig,
+        socket_path: &Path,
+        panes: Arc<PaneRegistry>,
+        rt: tokio::runtime::Handle,
+    ) -> Result<Arc<Self>, BoardError> {
+        #[cfg_attr(not(feature = "fault-inject"), allow(unused_mut))]
+        let mut board = Board::new(ledger, clock);
+        #[cfg(feature = "fault-inject")]
+        if let Some(at) = cfg.crash_at.clone() {
+            // At once, with nothing run on the way out: a change not yet kept is not kept.
+            board = board.stopping_at(Arc::new(move |step| {
+                if step == at {
+                    std::process::exit(CRASHED);
+                }
+            }));
+        }
+        let harnesses = cfg.harnesses.iter().map(|harness| (harness.id(), Arc::clone(harness))).collect();
+        let (changed, _) = broadcast::channel(64);
+        // Every project the store holds opens paused: its members come back on the person's
+        // word, each in its own conversation, and not by themselves for what is unread.
+        let paused: HashSet<i64> = board
+            .ledger()
+            .projects()
+            .map(|projects| projects.iter().map(|project| project.id).collect())
+            .unwrap_or_default();
+        // What an earlier run of the machine wrote down of the members' terminals names
+        // nothing that runs now.
+        let identities = Identities::read();
+        if let Some(identities) = &identities {
+            warn_err(
+                "member_processes_forget_other_runs",
+                board.ledger().member_processes_forget_other_runs(&identities.boot),
+            );
+        }
+        let runtime = Self {
+            board,
+            cfg,
+            socket_path: socket_path.to_path_buf(),
+            panes,
+            harnesses,
+            terminals: Mutex::new(HashMap::new()),
+            input_owner: PaneInputOwner::new(),
+            run_gen: std::sync::atomic::AtomicI64::new(0),
+            programs: Mutex::new(MemberPrograms::default()),
+            identities,
+            written_down: Mutex::new(Instant::now()),
+            recording: Mutex::new(()),
+            lived_at_closing: Mutex::new(Vec::new()),
+            turn: Mutex::new(()),
+            paused: Mutex::new(paused),
+            wake: Notify::new(),
+            began: Instant::now(),
+            models: crate::models::ModelReads::new(),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            changed,
+            changes: std::sync::atomic::AtomicU64::new(0),
+            rt,
+        };
+        let runtime = Arc::new(runtime);
+        // A Switch that waited for a turn to end, kept across the host that ended: no terminal
+        // runs now, so it is done before anything else.
+        for (member_id, _) in runtime.board.ledger().switches()? {
+            if let Err(why) = runtime.switch_member(member_id) {
+                // Said on the member's line; the host opens whatever comes of one switch.
+                runtime.slots().entry(PaneKey::own(member_id)).or_default().start_error =
+                    Some(format!("its Switch could not be done: {why}"));
+            }
+        }
+        // What the coordinators said while no host ran, or before this build copied it, is
+        // copied now, while their records are there.
+        let mut all = Vec::new();
+        for project in runtime.board.ledger().projects()? {
+            for member in runtime.board.ledger().members(project.id)? {
+                if member.role.coordinates() {
+                    all.extend(runtime.said_conversations(member.id));
+                }
+            }
+        }
+        runtime.copy_said_soon(all);
+        // What the host that ended had under way is kept: a Switch asked before the member is
+        // started again tells of the turn that was cut. A start uses it up.
+        Ok(runtime)
+    }
+
+    /// A coordinator's conversations whose said lines the board copies: the earlier ones and
+    /// the one it is in, each by its harness's own name for it (one never named has no record
+    /// to copy).
+    fn said_conversations(&self, member_id: i64) -> Vec<said::Conversation> {
+        let ledger = self.board.ledger();
+        let mut all: Vec<said::Conversation> = ledger
+            .earlier_conversations(member_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|one| Some(said::Conversation { member_id, harness: one.harness, name: one.name? }))
+            .collect();
+        if let Ok(Some((harness, name))) = ledger.conversation_of(member_id, None) {
+            all.push(said::Conversation { member_id, harness, name });
+        }
+        all.dedup();
+        all
+    }
+
+    /// Copies what was said in each of `conversations` into the store, from each harness's own
+    /// record ([`said::copy`]). It reads files, so never with the board's turn held: a history
+    /// told (a call that only looks) copies first, and so do a turn's end and a Switch, after.
+    fn copy_said(&self, conversations: &[said::Conversation]) {
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
+            return;
+        };
+        let ledger = self.board.ledger();
+        for one in conversations {
+            // Only a Chief's or a lead's: a member that takes tasks has no history.
+            let Ok(Some(member)) = ledger.member(one.member_id) else { continue };
+            if !member.role.coordinates() {
+                continue;
+            }
+            let Ok(Some(project)) = ledger.project(member.project_id) else { continue };
+            let cwd =
+                cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+            let harness = self.harnesses.get(one.harness.as_str()).cloned();
+            let launch_dir = self.launch_dir(&project, &member, PaneKey::own(member.id));
+            warn_err(
+                "said_copy",
+                said::copy(
+                    ledger,
+                    harness.as_deref(),
+                    &folders.place(&cwd, Some(&launch_dir)),
+                    one,
+                    SystemClock.now_ms(),
+                ),
+            );
+        }
+    }
+
+    /// [`BoardRuntime::copy_said`] off the board's own work: now, and once more a little later.
+    fn copy_said_soon(self: &Arc<Self>, conversations: Vec<said::Conversation>) {
+        if conversations.is_empty() {
+            return;
+        }
+        let runtime = Arc::clone(self);
+        self.rt.spawn(async move {
+            for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
+                tokio::time::sleep(wait).await;
+                let (runtime, conversations) = (Arc::clone(&runtime), conversations.clone());
+                let _ = tokio::task::spawn_blocking(move || runtime.copy_said(&conversations)).await;
+            }
+        });
+    }
+
+    /// A turn of a harness that names its conversation itself began, or ended
+    /// ([`Named::FromItsRecord`]): the name is read in its log, or in its record, off the
+    /// board's own work, now and once more a little later
+    /// ([`BoardRuntime::name_from_its_record`]).
+    fn name_from_its_record_soon(
+        self: &Arc<Self>,
+        key: PaneKey,
+        of_task: Option<i64>,
+        harness: String,
+        runs: (Option<String>, Option<String>),
+        named_in: NamedIn,
+    ) {
+        let runtime = Arc::clone(self);
+        self.rt.spawn(async move {
+            for wait in [Duration::ZERO, SAID_COPY_AGAIN] {
+                tokio::time::sleep(wait).await;
+                let (runtime, harness, runs) = (Arc::clone(&runtime), harness.clone(), runs.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    runtime.name_from_its_record(key, of_task, &harness, &runs, named_in);
+                })
+                .await;
+            }
+        });
+    }
+
+    /// The name of the conversation the terminal of `key` is in, read in the log its harness
+    /// writes in the launch folder as a turn begins (the harness has taken a line in it: there
+    /// is something to take up), or in the record its launch told the harness to keep as a turn
+    /// ends; written down where it is not the one written already: the first turn of a new
+    /// conversation, or one begun anew in its terminal. With it, what that terminal was started
+    /// on, as for a name heard from the agent. A Chief's or a lead's is copied as its turn ends.
+    /// Not where the member has moved to another harness since.
+    fn name_from_its_record(
+        &self,
+        key: PaneKey,
+        of_task: Option<i64>,
+        harness_id: &str,
+        (model, effort): &(Option<String>, Option<String>),
+        named_in: NamedIn,
+    ) {
+        let ledger = self.board.ledger();
+        let Ok(Some(member)) = ledger.member(key.member) else { return };
+        if member.harness != harness_id {
+            return;
+        }
+        let Ok(Some(project)) = ledger.project(member.project_id) else { return };
+        let (Some(harness), Some(folders)) =
+            (self.harnesses.get(harness_id), crate::history::Folders::of(&self.cfg.env))
+        else {
+            return;
+        };
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, &member, key);
+        let name = match named_in {
+            NamedIn::Log => crate::history::name_in_log(harness.as_ref(), &launch_dir),
+            NamedIn::Record => {
+                crate::history::name_in_record(harness.as_ref(), &folders.place(&cwd, Some(&launch_dir)))
+            }
+        };
+        let Some(name) = name else {
+            return;
+        };
+        let written = ledger.conversation_of(member.id, of_task).ok().flatten();
+        if written.as_ref().is_none_or(|(on, was)| on != harness_id || *was != name) {
+            let now = SystemClock.now_ms();
+            let began_at_ms = ledger.conversation_began(member.id, of_task).ok().flatten();
+            warn_err(
+                "record_conversation_set",
+                ledger.atomic(|| -> Result<(), cf_ledger::LedgerError> {
+                    keep_the_conversation_left(
+                        ledger,
+                        &member,
+                        key,
+                        (harness_id, &name),
+                        written,
+                        began_at_ms,
+                        (model.as_deref(), effort.as_deref()),
+                        now,
+                    )?;
+                    ledger.conversation_set(member.id, of_task, harness_id, &name, now)?;
+                    ledger.conversation_launched(member.id, of_task, model.as_deref(), effort.as_deref(), now)
+                }),
+            );
+        }
+        if key.task.is_none() && named_in == NamedIn::Record {
+            self.copy_said(&[said::Conversation { member_id: member.id, harness: harness_id.to_owned(), name }]);
+        }
+    }
+
+    fn is_paused(&self, project_id: i64) -> bool {
+        self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&project_id)
+    }
+
+    fn set_paused(&self, project_id: i64, paused: bool) {
+        let mut all = self.paused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if paused {
+            all.insert(project_id);
+        } else {
+            all.remove(&project_id);
+        }
+    }
+
+    /// The host is ending every terminal: none of them ends by itself from here on. Which
+    /// of them live now is kept, for [`BoardRuntime::closed`].
+    pub fn closing(&self) {
+        self.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+        *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.terminals_that_live();
+    }
+
+    /// Every terminal that lived when this host began to stop was ended by it, with
+    /// whatever it ends of what they started. What still runs of them was left on purpose
+    /// or was out of the host's reach (a command that had lost its starter): a later host says it at the member's next start, and ends
+    /// none of it. **Not** the rows of a terminal that had ended by itself before: nobody
+    /// ended that one, and its command is ended at the member's next start.
+    pub fn closed(&self) {
+        let lived: Vec<(i64, u64)> =
+            std::mem::take(&mut *self.lived_at_closing.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        for (member_id, terminal) in lived {
+            warn_err("member_processes_closed", self.board.ledger().member_processes_closed(member_id, terminal));
+        }
+    }
+
+    /// Each change of a board as it happens: which board, the change's number, and whether
+    /// the list of projects changed with it.
+    pub fn subscribe(&self) -> broadcast::Receiver<(String, u64, bool)> {
+        self.changed.subscribe()
+    }
+
+    /// Every board with the number of the last change announced: what a client that fell
+    /// behind is sent, so that it asks again for whichever board it shows, and for the list
+    /// of projects, which may have changed meanwhile.
+    pub fn all_changed(&self) -> Vec<(String, u64, bool)> {
+        let now = self.changes.load(std::sync::atomic::Ordering::SeqCst);
+        self.board
+            .ledger()
+            .projects()
+            .map(|projects| projects.into_iter().map(|project| (project.slug, now, true)).collect())
+            .unwrap_or_default()
+    }
+
+    fn touched(&self, project: &Project) {
+        self.announce_change(project, false);
+    }
+
+    /// A change that the list of projects shows: a project added, renamed or described.
+    fn touched_in_the_list(&self, project: &Project) {
+        self.announce_change(project, true);
+    }
+
+    fn announce_change(&self, project: &Project, listed: bool) {
+        let number = self.changes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let _ = self.changed.send((project.slug.clone(), number, listed));
+        self.wake.notify_one();
+    }
+
+    /// A Chief or a lead about to take its own conversation up, whose harness's record says the
+    /// conversation last ran on another model than its last terminal was started on: the person
+    /// picked that one in its terminal (the harness's own /model). It is kept: written as the
+    /// member's model and effort, said on its line, and passed to the launch. Not where the
+    /// board's own model was changed since that terminal started (the later act stands), nor a
+    /// model the harness moved to by itself (a fallback), nor where the record cannot be read.
+    fn own_model_at_reopen(&self, member: &Member) -> Option<Member> {
+        if !member.role.coordinates() {
+            return None;
+        }
+        let ledger = self.board.ledger();
+        let (on, name) = ledger.conversation_of(member.id, None).ok().flatten()?;
+        if on != member.harness {
+            return None;
+        }
+        let launched = ledger.conversation_launched_on(member.id, None).ok().flatten()?;
+        let (launched_model, launched_effort) = (launched.model, launched.effort);
+        let runs = self.runs_on(member);
+        if runs.model != launched_model || runs.effort != launched_effort {
+            return None;
+        }
+        let harness = self.harnesses.get(member.harness.as_str())?;
+        // Only a model picked from the harness's own list, which its record spells the same: one
+        // that reached the launch from the member's old arguments (an alias the list does not
+        // hold) may be spelled otherwise there, and is no change of the person's.
+        if member.model_name.is_none() || harness.own_pick(&member.args).model.is_some() {
+            return None;
+        }
+        let folders = crate::history::Folders::of(&self.cfg.env)?;
+        let project = ledger.project(member.project_id).ok().flatten()?;
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, member, PaneKey::own(member.id));
+        let (text, _) = crate::history::record_text(
+            harness.as_ref(),
+            &folders.place(&cwd, Some(&launch_dir)),
+            &name,
+            crate::history::LAST_USED_MOST,
+        )
+        .ok()?;
+        // Launched on the harness's own model, any model its record names is the harness's own
+        // as well as the person's: they cannot be told apart, and nothing is kept.
+        let launched_as = launched_model.as_deref()?;
+        let used = harness.record_last_used(&text)?;
+        // Only what the record says since that terminal started: before, its launch's own model
+        // won over the conversation's.
+        if !used.at_ms.is_some_and(|at| at > launched.at_ms) {
+            return None;
+        }
+        let effort = if used.model == launched_as {
+            // The same model: its effort is the person's only where the launch passed one (a
+            // launch on the harness's own effort runs at whatever the record names).
+            match (&launched_effort, &used.effort) {
+                (Some(was), Some(now)) if was != now => Some(now.clone()),
+                _ => return None,
+            }
+        } else {
+            used.effort.clone().or(launched_effort.clone())
+        };
+        // A model its harness moved to by itself is never the person's; one the launch asked
+        // for is no change either way.
+        if used.by_harness {
+            return None;
+        }
+        ledger
+            .member_change(
+                member.id,
+                &member.harness,
+                Some(&used.model),
+                effort.as_deref(),
+                Some(&used.model),
+                &runs.args,
+            )
+            .ok()?;
+        let changed = ledger.member(member.id).ok().flatten()?;
+        let mut slots = self.slots();
+        slots.entry(PaneKey::own(member.id)).or_default().note = Some(format!(
+            "on {}, the model picked in its terminal (its harness's own /model), kept at this reopen",
+            RunsOn { model: Some(used.model.clone()), model_name: Some(used.model), effort, args: Vec::new() }
+                .words(&member.harness)
+        ));
+        Some(changed)
+    }
+
+    /// The roles a project's team members hold, each once.
+    fn roles_held(&self, project_id: i64) -> Vec<MemberRole> {
+        // Each role a member holds: one of several roles counts as the role of a member alone.
+        let mut held: Vec<MemberRole> = self
+            .board
+            .ledger()
+            .members(project_id)
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|member| if member.roles.is_empty() { vec![member.role] } else { member.roles.clone() })
+            .collect();
+        held.sort_by_key(|role| role.word());
+        held.dedup();
+        held
+    }
+
+    /// The role a terminal of `member`'s works in: a task's terminal, the role the task was
+    /// given by (routed or explicit `--to <name> --role <role>`, `ARCH-21`), where the member
+    /// holds it or is a backup, which works a task moved to it as its member would; else its role.
+    fn role_in(&self, member: &Member, key: Option<PaneKey>) -> MemberRole {
+        key.and_then(|key| key.task)
+            .and_then(|task| self.board.ledger().task(task).ok().flatten())
+            .and_then(|task| task.route.map(|route| route.role).or(task.named_role))
+            .filter(|role| member.roles.contains(role) || member.backup_of.is_some())
+            .unwrap_or(member.role)
+    }
+
+    /// What `member`'s harness runs on ([`RunsOn`]). A harness this host does not know is
+    /// taken as the member has it.
+    fn runs_on(&self, member: &Member) -> RunsOn {
+        let own = self
+            .harnesses
+            .get(member.harness.as_str())
+            .map(|harness| harness.own_pick(&member.args))
+            .unwrap_or_else(|| cf_harness::pick::OwnPick { rest: member.args.clone(), ..Default::default() });
+        RunsOn {
+            model_name: if own.model.is_some() { own.model.clone() } else { member.model_name.clone() },
+            model: own.model.or_else(|| member.model.clone()),
+            effort: own.effort.or_else(|| member.effort.clone()),
+            args: own.rest,
+        }
+    }
+
+    /// What `harness` lists now, and the read's name; read anew on a Refresh.
+    fn models_of(&self, harness: &str, refresh: bool) -> (cf_proto::ModelListing, Option<String>) {
+        let Some(adapter) = self.harnesses.get(harness) else {
+            return (cf_proto::ModelListing::failed(format!("no harness is named {harness}")), None);
+        };
+        let env = &self.cfg.env;
+        let home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
+        let folders = crate::history::Folders::of(env);
+        let place = cf_harness::models::ReadPlace {
+            home,
+            env: folders.as_ref().map(crate::history::Folders::host_env),
+            refresh,
+        };
+        let Some(read) = adapter.model_read(&place) else {
+            return (cf_proto::ModelListing::failed(format!("ConsensFlow 4 reads no model list of {harness}")), None);
+        };
+        self.models.read(harness, refresh, || {
+            let wall = i64::try_from(SystemClock.now_ms()).unwrap_or(i64::MAX);
+            crate::models::run(env, read, wall)
+        })
+    }
+
+    /// A member's model and effort, checked as its harness lists them: against the read the
+    /// pick was made from while it is kept, else against a new read; what its launch passes,
+    /// its effort, and the model's listed name. None of them is the harness's own. A harness
+    /// this host reads no list of keeps what it is given, as it is. `was`: the member's own,
+    /// kept as it is when it is picked again unchanged (its list may not be readable now).
+    fn checked(
+        &self,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        read: Option<&str>,
+        was: Option<&Member>,
+        prefetched: Option<&cf_proto::ModelListing>,
+    ) -> Result<CheckedRuns, BoardError> {
+        let Some(model) = model else {
+            if let Some(effort) = effort {
+                return Err(refused(format!("an effort ({effort}) is a model's: name the model too")));
+            }
+            return Ok((None, None, None));
+        };
+        if let Some(was) = was.filter(|was| was.harness == harness) {
+            // As it runs: a model or an effort its own arguments name is its own too.
+            let was = self.runs_on(was);
+            let named = was.model_name.as_deref().or(was.model.as_deref());
+            if named == Some(model) && was.effort.as_deref() == effort {
+                return Ok((was.model, was.effort, was.model_name));
+            }
+        }
+        let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
+        let reads_none = self.harnesses.get(harness).is_none_or(|adapter| {
+            adapter.model_read(&cf_harness::models::ReadPlace { home: place_home, env: None, refresh: false }).is_none()
+        });
+        if reads_none {
+            return Ok((Some(model.to_owned()), effort.map(str::to_owned), None));
+        }
+        let listing = match read.and_then(|read| self.models.kept(harness, read)) {
+            Some(listing) => listing,
+            None => match prefetched {
+                Some(listing) => listing.clone(),
+                None => self.models_of(harness, false).0,
+            },
+        };
+        let checked = crate::models::check(harness, &listing, model, effort).map_err(refused)?;
+        Ok((Some(checked.launch), checked.effort, Some(checked.name)))
+    }
+
+    /// Runs any required `models_of` subprocess reads BEFORE `self.turn` is acquired (`ARCH-09`)
+    /// so slow model-list probes never stall concurrent board operations.
+    fn prefetch_models(
+        &self,
+        caller: &Caller,
+        project: Option<&str>,
+        call: &BoardCall,
+    ) -> HashMap<String, cf_proto::ModelListing> {
+        let mut needed: Vec<String> = Vec::new();
+        let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
+        let needs_read = |harness: &str, model: Option<&str>, read: Option<&str>| -> bool {
+            let Some(_) = model else { return false };
+            if read.and_then(|r| self.models.kept(harness, r)).is_some() {
+                return false;
+            }
+            self.harnesses.get(harness).is_some_and(|adapter| {
+                adapter
+                    .model_read(&cf_harness::models::ReadPlace { home: place_home, env: None, refresh: false })
+                    .is_some()
+            })
+        };
+        match call {
+            BoardCall::ProjectStart { members, .. } => {
+                for m in members {
+                    if needs_read(&m.harness, m.model.as_deref(), m.read.as_deref()) {
+                        needed.push(m.harness.clone());
+                    }
+                }
+            }
+            BoardCall::MemberAdd { harness, model, read, .. }
+            | BoardCall::MemberBackup { harness, model, read, .. }
+            | BoardCall::MemberSwitch { harness, model, read, .. } => {
+                if needs_read(harness, model.as_deref(), read.as_deref()) {
+                    needed.push(harness.clone());
+                }
+            }
+            BoardCall::MemberChange { name, harness, model, effort, read, .. }
+                if needs_read(harness, model.as_deref(), read.as_deref()) =>
+            {
+                // Skip probing if the member already runs on this exact model & effort.
+                let unchanged = self
+                    .project_for(caller, project)
+                    .ok()
+                    .and_then(|p| self.board.ledger().member_by_name(p.id, name).ok().flatten())
+                    .filter(|was| was.harness == *harness)
+                    .is_some_and(|was| {
+                        let runs = self.runs_on(&was);
+                        let named = runs.model_name.as_deref().or(runs.model.as_deref());
+                        named == model.as_deref() && runs.effort.as_deref() == effort.as_deref()
+                    });
+                if !unchanged {
+                    needed.push(harness.clone());
+                }
+            }
+            _ => {}
+        }
+        needed.sort();
+        needed.dedup();
+        let mut out = HashMap::new();
+        for harness in needed {
+            let (listing, _) = self.models_of(&harness, false);
+            out.insert(harness, listing);
+        }
+        out
+    }
+
+    /// Refuses a harness this host does not know, naming the ones it does.
+    fn known_harness(&self, harness: &str) -> Result<(), BoardError> {
+        if self.harnesses.contains_key(harness) {
+            return Ok(());
+        }
+        let mut known: Vec<&str> = self.harnesses.keys().copied().collect();
+        known.sort_unstable();
+        Err(refused(format!("no harness is named {harness:?}; this host knows: {}", known.join(", "))))
+    }
+
+    /// Resolves a project by caller, slug, or canonicalized directory path (keeping filesystem
+    /// access in `cf-host` rather than `cf-engine`, `ARCH-24`).
+    fn project_for(&self, caller: &Caller, named: Option<&str>) -> Result<Project, BoardError> {
+        let resolved_dir = named
+            .filter(|n| Path::new(n).is_absolute())
+            .and_then(|n| cf_base::paths::canonical(n).ok())
+            .filter(|p| p.is_dir());
+        self.board.project_for(caller, named, resolved_dir.as_deref())
+    }
+
+    /// A folder that can be a project: any folder there is. It is written from the top, or
+    /// from the person's home (`~`): a folder named any other way would be looked for in the
+    /// place this host happens to run in.
+    fn project_folder(&self, dir: &str) -> Result<String, BoardError> {
+        let home = self.cfg.env.path("HOME");
+        let dir = cf_base::paths::from_home(dir, home.as_deref())
+            .map_or_else(|| dir.to_owned(), |path| path.to_string_lossy().into_owned());
+        if !Path::new(&dir).is_absolute() {
+            return Err(refused(format!(
+                "{dir} is not written from the top: name the project's folder by its whole \
+                 path, like /Users/you/work/project or ~/work/project"
+            )));
+        }
+        let dir = resolved(&dir);
+        if !Path::new(&dir).is_dir() {
+            return Err(refused(format!("{dir} is not a folder")));
+        }
+        Ok(dir)
+    }
+
+    fn programs(&self) -> std::sync::MutexGuard<'_, MemberPrograms> {
+        self.programs.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The program of every member's terminal that may still have something running under it,
+    /// and whether there is a member's terminal whose program is not known: with one of those
+    /// running, a caller that is under none of the known programs may still be an agent's.
+    /// A terminal that is not a member's is not among them.
+    pub fn member_programs(&self) -> (Vec<cf_process::tree::Root>, bool) {
+        let mut programs = self.programs();
+        programs.unknown.retain(|(_, pane_id)| self.panes.get(pane_id).is_some_and(|pane| pane.snapshot().alive));
+        (programs.known.iter().map(|known| known.program.clone()).collect(), !programs.unknown.is_empty())
+    }
+
+    /// Everything a member's terminal started is seen to be gone: its program holds nobody.
+    fn forget_program(&self, pane_id: &str) {
+        let mut programs = self.programs();
+        programs.known.retain(|known| known.pane_id != pane_id);
+        programs.unknown.retain(|(_, id)| id != pane_id);
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<PaneKey, TerminalSlot>> {
+        // A panic while the map was held leaves the map as it was; it is still the truth.
+        self.terminals.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_working(&self, key: PaneKey) -> bool {
+        self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| live.telling.is_working())
+    }
+
+    /// The terminal a member's call comes from: the Chief's or a lead's own; for a member that
+    /// takes tasks, the task's it names ([`cf_ledger::Member::scope`]), or with none its oldest
+    /// task's.
+    fn key_of_caller(&self, member: &Member) -> PaneKey {
+        if member.role.coordinates() {
+            return PaneKey::own(member.id);
+        }
+        let task =
+            member.scope.or_else(|| self.board.ledger().open_task_of(member.id).ok().flatten().map(|task| task.id));
+        PaneKey { member: member.id, task }
+    }
+
+    /// The terminal a task is worked on in: its member's, that task's for a member that takes
+    /// tasks. None for a task nobody holds.
+    fn key_of_task(&self, task: &cf_ledger::Task) -> Option<PaneKey> {
+        let member = self.board.ledger().member(task.assignee?).ok().flatten()?;
+        Some(if member.role.coordinates() {
+            PaneKey::own(member.id)
+        } else {
+            PaneKey { member: member.id, task: Some(task.id) }
+        })
+    }
+
+    /// A member's terminals as the board has them now, oldest task first: the Chief's or a
+    /// lead's own; one for each open task of a member that takes tasks. A member that takes
+    /// tasks and holds none has one with no task, which is never started: what waits for it is
+    /// read with its next task.
+    fn keys_of(&self, member: &Member) -> Vec<PaneKey> {
+        if member.role.coordinates() {
+            return vec![PaneKey::own(member.id)];
+        }
+        let open = self.board.ledger().open_tasks_of(member.id).unwrap_or_default();
+        if open.is_empty() {
+            return vec![PaneKey::own(member.id)];
+        }
+        open.iter().map(|task| PaneKey { member: member.id, task: Some(task.id) }).collect()
+    }
+
+    fn announce(&self, member_id: i64) {
+        if let Ok(Some(member)) = self.board.ledger().member(member_id) {
+            if let Ok(Some(project)) = self.board.ledger().project(member.project_id) {
+                self.touched(&project);
+            }
+        }
+    }
+}

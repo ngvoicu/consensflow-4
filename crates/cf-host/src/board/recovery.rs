@@ -163,7 +163,7 @@ fn open_by_terminal(rows: &[SeenRow]) -> std::collections::BTreeMap<u64, Vec<cf_
 /// turn, beside each time its harness reports: a command's shell that lives this long is
 /// seen, and what it started is then known by it after it has gone. One snapshot serves all
 /// active members and commits in one SQLite transaction.
-const WRITE_DOWN_EVERY: Duration = Duration::from_millis(500);
+pub(super) const WRITE_DOWN_EVERY: Duration = Duration::from_millis(500);
 
 impl BoardRuntime {
     /// The terminals whose own program runs now: each member's, by the unique id of that

@@ -74,6 +74,14 @@ pub enum PaneEvent {
     Exited { pane_id: String, exit_code: Option<i32> },
 }
 
+/// Sequenced pane lifecycle events delivered on a dedicated channel independent of high-volume
+/// PTY byte output so `watchers` never miss status transitions under output floods (`ARCH-23`).
+#[derive(Debug, Clone)]
+pub enum PaneLifecycleEvent {
+    StatusChanged { pane_id: String, root: Option<Osc7501Record>, subs: Vec<Osc7501Record> },
+    Exited { pane_id: String, exit_code: Option<i32> },
+}
+
 #[derive(Debug, Clone)]
 pub struct PaneSnapshot {
     pub pane_id: String,
@@ -125,6 +133,7 @@ pub struct PaneHandle {
     attached_clients: Arc<AtomicUsize>,
     closed: Arc<AtomicBool>,
     events: broadcast::Sender<PaneEvent>,
+    lifecycle_events: broadcast::Sender<PaneLifecycleEvent>,
 }
 
 impl PaneHandle {
@@ -201,11 +210,13 @@ impl PaneHandle {
         let attached_clients = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
         let (events, _) = broadcast::channel(512);
+        let (lifecycle_events, _) = broadcast::channel(256);
 
         let reader_state = Arc::clone(&state);
         let reader_writer = Arc::clone(&writer);
         let reader_attached = Arc::clone(&attached_clients);
         let reader_events = events.clone();
+        let reader_lifecycle = lifecycle_events.clone();
         let reader_pane_id = pane_id.clone();
 
         thread::Builder::new()
@@ -254,6 +265,11 @@ impl PaneHandle {
                                 bytes: chunk.to_vec(),
                             });
                             for (root, subs) in status_events {
+                                let _ = reader_lifecycle.send(PaneLifecycleEvent::StatusChanged {
+                                    pane_id: reader_pane_id.clone(),
+                                    root: root.clone(),
+                                    subs: subs.clone(),
+                                });
                                 let _ = reader_events.send(PaneEvent::StatusChanged {
                                     pane_id: reader_pane_id.clone(),
                                     root,
@@ -270,6 +286,8 @@ impl PaneHandle {
                     guard.alive = false;
                     guard.exit_code = exit_code;
                 }
+                let _ =
+                    reader_lifecycle.send(PaneLifecycleEvent::Exited { pane_id: reader_pane_id.clone(), exit_code });
                 let _ = reader_events.send(PaneEvent::Exited { pane_id: reader_pane_id, exit_code });
             })
             .map_err(|e| PaneError::Spawn(e.to_string()))?;
@@ -285,6 +303,7 @@ impl PaneHandle {
             attached_clients,
             closed,
             events,
+            lifecycle_events,
         })
     }
 
@@ -299,6 +318,12 @@ impl PaneHandle {
 
     pub fn subscribe(&self) -> broadcast::Receiver<PaneEvent> {
         self.events.subscribe()
+    }
+
+    /// Subscribes only to sequenced lifecycle transitions (`StatusChanged`, `Exited`), never
+    /// sharing queue capacity with high-volume PTY byte output (`ARCH-23`).
+    pub fn subscribe_lifecycle(&self) -> broadcast::Receiver<PaneLifecycleEvent> {
+        self.lifecycle_events.subscribe()
     }
 
     pub fn inc_attached(&self) {
