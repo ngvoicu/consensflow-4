@@ -3,12 +3,14 @@ import type { ProjectView } from "../../bindings/ProjectView";
 import type { Tier } from "../../bindings/Tier";
 import { ask } from "../../host/board";
 import type { Bridge } from "../../host/bridge";
+import type { HostIdentityInfo } from "../../host/link";
 import { pickWaits, useModels } from "../models";
 import { Dialog } from "../parts";
 import { DESIGNER_HARNESS, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, specOf, TAKING_ROLES, type TakingRole } from "../projectForms";
 import { type SlotCard, SlotGrid } from "../SlotGrid";
 import { fillSuggested } from "../suggested";
 import { harnessName } from "../words";
+import { FolderPickerDialog } from "./FolderPickerDialog";
 import { emptyDraft, MemberFields, nextName, OwnHands, RoleAndTier, SuggestLine, useHarnesses } from "./MemberFields";
 
 interface KeyedLead {
@@ -30,15 +32,30 @@ interface KeyedWorker {
 export function NewProjectDialog({
   bridge,
   chooseFolder,
+  host,
+  isRemote,
+  hostLabel,
   onStarted,
   onClose,
 }: {
   bridge: Bridge;
-  /** Asks the person for a folder with the system's own dialog; not there in a browser. */
+  /** Asks the person for a folder with the system's own dialog; bypassed when connected to a remote host. */
   chooseFolder?: (() => Promise<string | null>) | undefined;
+  /** Connected host metadata (OS/home/path separator) for OS-appropriate folder placeholders (`RM-07`). */
+  host?: HostIdentityInfo | undefined;
+  isRemote?: boolean | undefined;
+  hostLabel?: string | undefined;
   onStarted: (project: ProjectView, said: string) => void;
   onClose: () => void;
 }) {
+  const [browsingRemote, setBrowsingRemote] = useState(false);
+  const folderPlaceholder =
+    host?.os === "windows"
+      ? "C:\\Users\\you\\work\\project"
+      : host?.os === "linux"
+        ? "/home/you/work/project"
+        : "/Users/you/work/project";
+  const canBrowseRemote = Boolean(isRemote && host?.capabilities.includes("fs-browse"));
   const { harnesses, problem: harnessProblem } = useHarnesses(bridge);
   const models = useModels(bridge, harnesses);
   const nextIdRef = useRef(1);
@@ -225,8 +242,12 @@ export function NewProjectDialog({
         <label>
           Project folder
           <span className="folder-pick">
-            <input name="directory" value={dir} onChange={(event) => setDir(event.target.value)} required placeholder="/Users/you/work/project" autoComplete="off" spellCheck={false} autoFocus />
-            {chooseFolder ? (
+            <input name="directory" value={dir} onChange={(event) => setDir(event.target.value)} required placeholder={folderPlaceholder} autoComplete="off" spellCheck={false} autoFocus />
+            {canBrowseRemote ? (
+              <button type="button" className="quiet-button" onClick={() => setBrowsingRemote(true)}>
+                Browse host…
+              </button>
+            ) : chooseFolder ? (
               <button
                 type="button"
                 className="quiet-button"
@@ -243,6 +264,15 @@ export function NewProjectDialog({
             ) : null}
           </span>
         </label>
+        {browsingRemote ? (
+          <FolderPickerDialog
+            bridge={bridge}
+            initialPath={dir}
+            hostLabel={hostLabel}
+            onPick={(picked) => setDir(picked)}
+            onClose={() => setBrowsingRemote(false)}
+          />
+        ) : null}
         <label>
           Name
           <input name="name" value={name} onChange={(event) => setName(event.target.value)} maxLength={NAME_MOST} placeholder={nameFromFolder(dir.trim()) || "the folder's name, when left empty"} autoComplete="off" spellCheck={false} />

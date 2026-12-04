@@ -99,6 +99,8 @@ impl HostIdentity {
                 "chunked-replay".to_owned(),
                 "control-priority".to_owned(),
                 "op-id".to_owned(),
+                "fs-browse".to_owned(),
+                "login-pane".to_owned(),
             ],
             max_frame_bytes: MAX_FRAME_BYTES as u64,
         }
@@ -293,12 +295,13 @@ impl HostServer {
             .ok()
             .and_then(|slot| slot.as_ref().and_then(|cfg| cfg.ledger_path.parent().map(Path::to_path_buf)))
             .or_else(|| self.socket_path.parent().map(Path::to_path_buf));
-        let host_env = self
-            .board
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|cfg| cfg.env.clone()))
-            .unwrap_or_else(cf_base::env::Env::from_process);
+        let host_env = Arc::new(
+            self.board
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|cfg| cfg.env.clone()))
+                .unwrap_or_else(cf_base::env::Env::from_process),
+        );
         let identity = Arc::new(HostIdentity::load(identity_dir.as_deref(), &host_env));
 
         let board = match self.board.lock().ok().and_then(|mut slot| slot.take()) {
@@ -329,6 +332,15 @@ impl HostServer {
             }
         });
 
+        let ctx = Arc::new(ClientContext {
+            identity,
+            host_env,
+            panes: Arc::clone(&self.panes),
+            leases: Arc::clone(&self.leases),
+            board: board.clone(),
+            shutdown_tx: self.shutdown_tx.clone(),
+        });
+
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -339,22 +351,9 @@ impl HostServer {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((stream, peer)) => {
-                            let panes = Arc::clone(&self.panes);
-                            let leases = Arc::clone(&self.leases);
-                            let shutdown = self.shutdown_tx.clone();
-                            let board = board.clone();
-                            let identity = Arc::clone(&identity);
+                            let ctx = Arc::clone(&ctx);
                             tokio::spawn(async move {
-                                handle_client(
-                                    stream,
-                                    CallerPrincipal::LocalPeer { pid: peer },
-                                    identity,
-                                    panes,
-                                    leases,
-                                    board,
-                                    shutdown,
-                                )
-                                .await;
+                                handle_client(stream, CallerPrincipal::LocalPeer { pid: peer }, ctx).await;
                             });
                         }
                         Err(e) if is_transient_accept_error(&e) => {
@@ -421,6 +420,10 @@ pub(crate) fn persons_alone(req: &HostRequest) -> bool {
         | HostRequest::PaneResize { .. }
         | HostRequest::PaneKill { .. }
         | HostRequest::DesktopLeaseForceStop
+        | HostRequest::FsRoots
+        | HostRequest::FsList { .. }
+        | HostRequest::FsCheck { .. }
+        | HostRequest::LoginPaneSpawn { .. }
         | HostRequest::Shutdown => true,
     }
 }
@@ -589,15 +592,23 @@ async fn check_peer_inside_pane(
     }
 }
 
-async fn handle_client(
-    stream: Accepted,
-    mut principal: CallerPrincipal,
+struct ClientContext {
     identity: Arc<HostIdentity>,
+    host_env: Arc<cf_base::env::Env>,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
-) {
+}
+
+async fn handle_client(stream: Accepted, mut principal: CallerPrincipal, ctx: Arc<ClientContext>) {
+    let ClientContext { identity, host_env, panes, leases, board, shutdown_tx } = &*ctx;
+    let identity = Arc::clone(identity);
+    let host_env = Arc::clone(host_env);
+    let panes = Arc::clone(panes);
+    let leases = Arc::clone(leases);
+    let board = board.clone();
+    let shutdown_tx = shutdown_tx.clone();
     let mut from_a_pane: Option<bool> = match &principal {
         CallerPrincipal::RemoteDesktop { .. } => Some(false),
         CallerPrincipal::LocalPeer { .. } => None,
@@ -1054,6 +1065,86 @@ async fn handle_client(
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
                 continue;
+            }
+            HostRequest::FsRoots => {
+                let env = Arc::clone(&host_env);
+                let tx_clone = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let res =
+                        tokio::task::spawn_blocking(move || crate::fs::fs_roots(&env)).await.unwrap_or_else(|e| {
+                            HostResponse::Error {
+                                code: HostErrorCode::FsError.as_str().to_owned(),
+                                message: e.to_string(),
+                            }
+                        });
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
+            }
+            HostRequest::FsList { path, cursor, limit } => {
+                let env = Arc::clone(&host_env);
+                let tx_clone = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || crate::fs::fs_list(&env, &path, cursor, limit))
+                        .await
+                        .unwrap_or_else(|e| HostResponse::Error {
+                            code: HostErrorCode::FsError.as_str().to_owned(),
+                            message: e.to_string(),
+                        });
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
+            }
+            HostRequest::FsCheck { path } => {
+                let env = Arc::clone(&host_env);
+                let tx_clone = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(move || crate::fs::fs_check(&env, &path))
+                        .await
+                        .unwrap_or_else(|e| HostResponse::Error {
+                            code: HostErrorCode::FsError.as_str().to_owned(),
+                            message: e.to_string(),
+                        });
+                    let _ = tx_clone.send(WireFrame::Response { id, res }).await;
+                });
+                continue;
+            }
+            HostRequest::LoginPaneSpawn { harness, cols, rows } => {
+                // Private ephemeral login PTY: never linked to the board, ledger, or history (`RM-08`).
+                let Some((program, args)) = crate::readiness::login_command_for(&harness) else {
+                    let res = HostResponse::Error {
+                        code: HostErrorCode::SpawnFailed.as_str().to_owned(),
+                        message: format!("unknown harness {harness:?} for login terminal"),
+                    };
+                    if ctrl_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let resolved = crate::found::program(&host_env, program)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| program.to_owned());
+                let cwd = host_env.user_home().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        r"C:\".to_owned()
+                    } else {
+                        "/".to_owned()
+                    }
+                });
+                let mut cfg = PaneConfig::new(resolved, cwd).with_env(&host_env);
+                cfg.args = args.iter().map(|s| (*s).to_owned()).collect();
+                cfg.cols = cols.max(20);
+                cfg.rows = rows.max(5);
+                match panes.spawn(cfg) {
+                    Ok(pane_id) => {
+                        tracing::info!(%harness, %pane_id, "spawned private login terminal");
+                        HostResponse::PaneSpawned { pane_id }
+                    }
+                    Err(e) => HostResponse::Error {
+                        code: HostErrorCode::SpawnFailed.as_str().to_owned(),
+                        message: e.to_string(),
+                    },
+                }
             }
             HostRequest::Shutdown => {
                 let _ = shutdown_tx.send(true);

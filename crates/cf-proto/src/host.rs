@@ -118,6 +118,25 @@ pub fn negotiate_protocol(c_min: u32, c_max: u32, h_min: u32, h_max: u32) -> Opt
     (low <= high).then_some(high)
 }
 
+/// One directory or file entry returned by `HostRequest::FsList` (`RM-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+}
+
+/// One filesystem root or quick-jump location returned by `HostRequest::FsRoots` (`RM-07`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FsRoot {
+    pub label: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -222,6 +241,29 @@ pub enum HostRequest {
         #[ts(optional)]
         op_id: Option<String>,
     },
+    /// Lists the host's home folder and filesystem roots for remote folder browsing (`RM-07`).
+    FsRoots,
+    /// Lists directory entries on the host (expanding `~` on the host, paginated, `RM-07`).
+    FsList {
+        path: String,
+        #[serde(default)]
+        #[ts(optional)]
+        cursor: Option<u32>,
+        #[serde(default)]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
+    /// Checks whether a path exists and is a readable/writable directory on the host (`RM-07`).
+    FsCheck {
+        path: String,
+    },
+    /// Spawns a private ephemeral PTY running a harness's interactive login command on the host
+    /// (excluded from ledger history, board events, and logs, `RM-08`).
+    LoginPaneSpawn {
+        harness: String,
+        cols: u16,
+        rows: u16,
+    },
     Shutdown,
 }
 
@@ -291,6 +333,26 @@ pub enum HostResponse {
     Board {
         // In a box: a board's answer is several times the size of any other.
         reply: Box<BoardReply>,
+    },
+    FsRoots {
+        home: String,
+        path_sep: String,
+        roots: Vec<FsRoot>,
+    },
+    FsList {
+        path: String,
+        parent: Option<String>,
+        entries: Vec<FsEntry>,
+        next_cursor: Option<u32>,
+        error: Option<String>,
+    },
+    FsCheck {
+        path: String,
+        exists: bool,
+        is_dir: bool,
+        readable: bool,
+        writable: bool,
+        error: Option<String>,
     },
     Ok,
     Error {

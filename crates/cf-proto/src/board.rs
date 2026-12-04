@@ -312,6 +312,18 @@ pub struct SuggestedMember {
     pub designer: bool,
 }
 
+/// Auth/login readiness of a harness on this host, probed without reading credentials (`RM-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum HarnessReadiness {
+    Ready,
+    NeedsLogin,
+    NeedsLoggedInUser,
+    #[default]
+    Unknown,
+}
+
 /// A harness this host can run a member on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -330,6 +342,18 @@ pub struct HarnessView {
     /// Whether this harness receives the `cf-board` MCP server at launch.
     #[serde(default)]
     pub supports_mcp: bool,
+    /// Detected harness CLI version string, when quickly available (`RM-08`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub version: Option<String>,
+    /// Content-free login/session readiness (`RM-08`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub readiness: Option<HarnessReadiness>,
+    /// Short human-readable readiness detail (never secrets or token values, `RM-08`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

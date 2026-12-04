@@ -105,6 +105,42 @@ dialog.settings { width: min(560px, calc(100vw - 48px)); }
   box-shadow: 0 4px 12px var(--shadow);
 }
 .row-tools .icon-button { width: 30px; height: 28px; border-radius: 6px; }
+/* Remote host folder picker & private login terminal dialogs (`RM-07`, `RM-08`). */
+.folder-picker-dialog { min-width: min(560px, 84vw); }
+.folder-picker-roots { display: flex; flex-wrap: wrap; gap: 6px; }
+.folder-picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: var(--deep);
+}
+.folder-picker-entry {
+  width: 100%;
+  text-align: left;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: 13px var(--mono);
+  cursor: pointer;
+}
+.folder-picker-entry:hover { background: var(--panel-raised); }
+.folder-picker-empty { padding: 10px 8px; color: var(--muted); font-size: 12px; }
+.login-terminal-dialog { width: min(760px, 88vw); }
+.login-terminal-box {
+  height: 360px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--deep);
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
 /* Words for a screen reader only: what a mark says to the eye by where it is. */
 .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 

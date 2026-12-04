@@ -441,6 +441,55 @@ describe("what the person types", () => {
     expect(truncatedCount).toBeGreaterThanOrEqual(1);
   });
 
+  it("resumes incrementally when (hostId, bootId) match and resets cleanly when bootId rotates", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen, hostId: "h1", bootId: "b1" });
+    const a1 = session.attach();
+    host.answer(attachedWith("one", 3, 1));
+    await a1;
+
+    // Same host & boot -> incremental since_seq: 3.
+    const r1 = session.resyncFor("h1", "b1");
+    await settle();
+    expect(host.asked.at(-1)).toEqual({ op: "paneAttach", pane_id: "p1", since_seq: 3 });
+    host.answer(attachedWith(" two", 7, 2), "paneAttach");
+    await r1;
+    expect(screen.log).toEqual(["one", " two"]);
+
+    // Rotated bootId -> full fresh attach with since_seq: null and reset.
+    const r2 = session.resyncFor("h1", "b2");
+    await settle();
+    expect(host.asked.at(-1)).toEqual({ op: "paneAttach", pane_id: "p1", since_seq: null });
+    host.answer(attachedWith("fresh", 2, 3), "paneAttach");
+    await r2;
+    expect(screen.log).toEqual(["one", " two", "<reset>", "fresh"]);
+  });
+
+  it("pipelines bounded ordered batches up to maxInFlight for WAN remote typing", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen, maxInFlight: 8 });
+    const a = session.attach();
+    host.answer(attachedWith("", 0, 1));
+    await a;
+
+    for (let i = 0; i < 10; i += 1) {
+      session.typed(text(String(i)));
+    }
+    await settle();
+    // Bounded at 8 concurrent in-flight writes while 2 remain queued in order.
+    expect(host.inputs()).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
+    host.answer({ kind: "ok" }, "paneInput");
+    host.answer({ kind: "ok" }, "paneInput");
+    await settle();
+    expect(host.inputs()).toEqual(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+    for (let i = 0; i < 8; i += 1) {
+      host.answer({ kind: "ok" }, "paneInput");
+    }
+    await session.sent();
+  });
+
   it("is not sent before the pane is shown, or after the showing has ended", async () => {
     const host = new FakeHost();
     const session = new PaneSession({ bridge: host, paneId: "p1", screen: new Shown() });

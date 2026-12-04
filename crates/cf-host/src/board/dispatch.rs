@@ -277,12 +277,16 @@ impl BoardRuntime {
                         .values()
                         .map(|harness| {
                             let meta = harness.meta();
+                            let probe = crate::readiness::probe_harness(&self.cfg.env, meta.id, meta.program);
                             HarnessView {
                                 id: meta.id.to_owned(),
                                 display_name: meta.display_name.to_owned(),
-                                installed: find_program(&self.cfg.env, meta.program).is_some(),
+                                installed: probe.installed,
                                 can_generate_images: meta.capabilities.can_generate_images,
                                 supports_mcp: meta.capabilities.supports_mcp,
+                                version: probe.version,
+                                readiness: Some(probe.readiness),
+                                detail: probe.detail,
                             }
                         })
                         .collect();

@@ -286,6 +286,9 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     can_generate_images: false,
                     supports_mcp: false,
+                    version: None,
+                    readiness: Some(cf_proto::HarnessReadiness::NeedsLogin),
+                    detail: Some("sign in on this host to use this harness".to_owned()),
                 },
                 cf_proto::board::HarnessView {
                     id: "other".to_owned(),
@@ -293,6 +296,9 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     can_generate_images: false,
                     supports_mcp: false,
+                    version: None,
+                    readiness: Some(cf_proto::HarnessReadiness::Unknown),
+                    detail: None,
                 },
                 cf_proto::board::HarnessView {
                     id: "scripted".to_owned(),
@@ -300,6 +306,9 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
                     installed: true,
                     can_generate_images: false,
                     supports_mcp: false,
+                    version: None,
+                    readiness: Some(cf_proto::HarnessReadiness::Unknown),
+                    detail: None,
                 },
             ]
         }

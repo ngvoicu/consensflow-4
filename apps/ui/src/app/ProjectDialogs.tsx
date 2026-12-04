@@ -1,7 +1,9 @@
 // Re-exports for modular dialog components (`ARCH-27`).
 export { DescribeDialog } from "./dialogs/DescribeDialog";
 export { FieldDialog } from "./dialogs/FieldDialog";
+export { FolderPickerDialog } from "./dialogs/FolderPickerDialog";
 export { HistoryDialog } from "./dialogs/HistoryDialog";
+export { LoginTerminalDialog } from "./dialogs/LoginTerminalDialog";
 export { MemberFields, OwnHands, RoleAndTier } from "./dialogs/MemberFields";
 export { NewProjectDialog } from "./dialogs/NewProjectDialog";
 export { ProjectSettingsDialog } from "./dialogs/ProjectSettingsDialog";

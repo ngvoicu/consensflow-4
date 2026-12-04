@@ -1,6 +1,6 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Bridge } from "../host/bridge";
 import { PaneSession } from "./paneSession";
 import { drawDimWords, pageTheme, TERMINAL_FONT } from "./look";
@@ -11,24 +11,34 @@ export interface TerminalPaneProps {
   paneId: string;
   /** Counts up when the pane is to be shown afresh: after the host was lost, or fell behind. */
   since: number;
+  /** Host identity for boot-aware incremental `since_seq` resume (`RM-06`). */
+  hostId?: string | undefined;
+  bootId?: string | undefined;
+  /** Enables bounded ordered input pipelining (`maxInFlight = 8`) for WAN remote panes (`RM-06`). */
+  isRemote?: boolean | undefined;
   /** A pane that is only looked at: nothing typed here goes into it. */
   readOnly: boolean;
   /** Input that did not go into the pane, and why. */
-  onNotSent?: (why: string) => void;
+  onNotSent?: ((why: string) => void) | undefined;
+  /** Called when the pane exits (used by ephemeral login terminals, `RM-08`). */
+  onExited?: ((exitCode: number | null) => void) | undefined;
 }
 
 /**
  * One of the host's panes as a terminal in the window. The terminal shows what the pane
  * writes and sends what the person types; it answers none of the program's questions.
  */
-export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: TerminalPaneProps) {
+export function TerminalPane({ bridge, paneId, since, hostId, bootId, isRemote, readOnly, onNotSent, onExited }: TerminalPaneProps) {
   const holder = useRef<HTMLDivElement>(null);
   const session = useRef<PaneSession | null>(null);
   const mountedSince = useRef<number>(since);
   const notSent = useRef(onNotSent);
   notSent.current = onNotSent;
+  const exitedRef = useRef(onExited);
+  exitedRef.current = onExited;
   const lookOnly = useRef(readOnly);
   lookOnly.current = readOnly;
+  const [partialRestored, setPartialRestored] = useState(false);
 
   useEffect(() => {
     const element = holder.current;
@@ -58,15 +68,21 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
     terminal.open(element);
     drawDimWords(element.ownerDocument, colours);
 
+    setPartialRestored(false);
     const shown = new PaneSession({
       bridge,
       paneId,
+      hostId,
+      bootId,
+      maxInFlight: isRemote ? 8 : 1,
       screen: {
         write: (data) => terminal.write(data),
         reset: () => terminal.reset(),
       },
       readOnly: lookOnly.current,
       onNotSent: (why) => notSent.current?.(why),
+      onExited: (code) => exitedRef.current?.(code),
+      onTruncated: () => setPartialRestored(true),
     });
     session.current = shown;
 
@@ -150,8 +166,8 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
       return;
     }
     mountedSince.current = since;
-    void session.current?.resync().catch(() => undefined);
-  }, [since]);
+    void session.current?.resyncFor(hostId, bootId).catch(() => undefined);
+  }, [since, hostId, bootId]);
 
   useEffect(() => {
     if (session.current) {
@@ -159,5 +175,17 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
     }
   }, [readOnly]);
 
-  return <div ref={holder} className="terminal-host" />;
+  return (
+    <div className="terminal-wrap">
+      {partialRestored ? (
+        <div className="partial-scrollback-badge" role="status">
+          <span>Partial scrollback restored</span>
+          <button type="button" className="badge-dismiss" aria-label="Dismiss partial scrollback notice" onClick={() => setPartialRestored(false)}>
+            ×
+          </button>
+        </div>
+      ) : null}
+      <div ref={holder} className="terminal-host" />
+    </div>
+  );
 }

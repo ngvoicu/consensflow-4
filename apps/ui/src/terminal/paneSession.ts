@@ -29,6 +29,11 @@ export interface PaneSessionOptions {
   bridge: Bridge;
   paneId: string;
   screen: Screen;
+  /** Host identity of the connection; enables incremental `since_seq` resume when `bootId` matches (`RM-06`). */
+  hostId?: string | undefined;
+  bootId?: string | undefined;
+  /** Bounded ordered input pipeline depth (1 for local, up to 8 for WAN remote typing, `RM-06`). */
+  maxInFlight?: number | undefined;
   /** A pane that is only looked at: nothing typed in the window goes into it. */
   readOnly?: boolean;
   onStatus?: (root: Osc7501Record | null, subs: Osc7501Record[]) => void;
@@ -60,10 +65,16 @@ export class PaneSession {
   private ending: Promise<void> | null = null;
   /** Whether what is typed now is still taken: not once the showing is being ended. */
   private taking = false;
-  /** The writes into the pane, one behind the other. */
-  private writes: Promise<void> = Promise.resolve();
+  /** Ordered bounded input queue (`maxInFlight`, `RM-06`). */
+  private readonly maxInFlight: number;
+  private readonly pendingWrites: Array<{ data: Uint8Array; failuresBefore: number }> = [];
+  private inFlightWrites = 0;
+  private drainResolvers: Array<() => void> = [];
   /** Counts up when a write fails: what was typed behind it is not sent. */
   private failures = 0;
+  /** Last attached host identity so reconnects to the same `bootId` resume via `since_seq` (`RM-06`). */
+  private attachedHostId: string | undefined;
+  private attachedBootId: string | undefined;
   /** Buffered chunks while a `paneReplayChunk` stream is being reassembled (`RM-02`/`RM-06`). */
   private replayChunks: Uint8Array[] = [];
   private waitingReplayChunks = false;
@@ -75,6 +86,9 @@ export class PaneSession {
     this.paneId = options.paneId;
     this.screen = options.screen;
     this.readOnly = options.readOnly ?? false;
+    this.maxInFlight = Math.max(1, Math.min(8, options.maxInFlight ?? 1));
+    this.attachedHostId = options.hostId;
+    this.attachedBootId = options.bootId;
   }
 
   /** Shows the pane's history and, from then on, what it writes. */
@@ -87,6 +101,24 @@ export class PaneSession {
    * using `since_seq = shownUpTo`, avoiding full terminal teardown/flicker (`ARCH-27`).
    */
   async resync(): Promise<PaneSummary> {
+    return this.attachFrom(this.shownUpTo);
+  }
+
+  /**
+   * Boot-aware reconnect (`RM-06`): resumes incrementally via `since_seq` when `(hostId, bootId)`
+   * matches the last attach, and falls back to a full fresh attach when the host rebooted or changed.
+   */
+  async resyncFor(hostId?: string, bootId?: string): Promise<PaneSummary> {
+    const sameBoot =
+      (this.attachedHostId === undefined && hostId === undefined && this.attachedBootId === undefined && bootId === undefined) ||
+      (this.attachedHostId === hostId && this.attachedBootId === bootId && bootId !== undefined && bootId !== "");
+    this.attachedHostId = hostId;
+    this.attachedBootId = bootId;
+    if (!sameBoot) {
+      this.screen.reset();
+      this.shownUpTo = null;
+      return this.attachFrom(null);
+    }
     return this.attachFrom(this.shownUpTo);
   }
 
@@ -263,8 +295,8 @@ export class PaneSession {
 
   /**
    * What the person typed, pasted or did with the mouse, as the terminal gave it: one call,
-   * one write into the pane, in the order of the calls. Nothing is sent for a pane that is
-   * only looked at, or after the session has ended.
+   * one write into the pane, in the order of the calls. Supports bounded ordered pipelining
+   * (`maxInFlight` up to 8 for WAN remote sessions, `RM-06`) while keeping exact chunk boundaries.
    */
   typed(data: Uint8Array): void {
     if (!this.taking || this.readOnly || data.length === 0) {
@@ -277,25 +309,53 @@ export class PaneSession {
       );
       return;
     }
-    const request = { op: "paneInput", pane_id: this.paneId, data_base64: toBase64(data) } as const;
-    const failuresBefore = this.failures;
-    this.writes = this.writes.then(async () => {
-      // Typed behind a write that failed: it was meant to follow that one.
-      if (this.failures !== failuresBefore || !this.attached) {
-        return;
+    this.pendingWrites.push({ data, failuresBefore: this.failures });
+    this.pumpWrites();
+  }
+
+  private pumpWrites(): void {
+    while (this.inFlightWrites < this.maxInFlight && this.pendingWrites.length > 0) {
+      const next = this.pendingWrites.shift();
+      if (!next) {
+        break;
       }
-      try {
-        const reply = await this.bridge.request(request);
-        if (reply.kind === "error") {
-          this.failed(reply.message);
-        }
-      } catch (error) {
-        // Mid-flight transport drop: never auto-retype; honestly surface delivery uncertainty (`RM-04`).
-        const why = error instanceof Error ? error.message : String(error);
-        this.failures += 1;
-        this.options.onNotSent?.(`Input delivery unknown (connection dropped): ${why}`);
+      if (this.failures !== next.failuresBefore || !this.attached) {
+        continue;
       }
-    });
+      const request = { op: "paneInput", pane_id: this.paneId, data_base64: toBase64(next.data) } as const;
+      this.inFlightWrites += 1;
+      void this.bridge
+        .request(request)
+        .then((reply) => {
+          if (reply.kind === "error") {
+            this.failed(reply.message);
+          }
+        })
+        .catch((error: unknown) => {
+          // Mid-flight transport drop: never auto-retype; honestly surface delivery uncertainty (`RM-04`).
+          const why = error instanceof Error ? error.message : String(error);
+          this.failures += 1;
+          this.options.onNotSent?.(`Input delivery unknown (connection dropped): ${why}`);
+        })
+        .finally(() => {
+          this.inFlightWrites -= 1;
+          this.pumpWrites();
+          if (this.inFlightWrites === 0 && this.pendingWrites.length === 0) {
+            const waiters = this.drainResolvers;
+            this.drainResolvers = [];
+            for (const resolve of waiters) {
+              resolve();
+            }
+          }
+        });
+    }
+    if (this.inFlightWrites === 0 && this.pendingWrites.length === 0 && this.drainResolvers.length > 0) {
+      const waiters = this.drainResolvers;
+      this.drainResolvers = [];
+      for (const resolve of waiters) {
+        resolve();
+      }
+    }
   }
 
   private failed(why: string): void {
@@ -305,7 +365,12 @@ export class PaneSession {
 
   /** Resolves when everything typed so far has gone into the pane, or was given up. */
   sent(): Promise<void> {
-    return this.writes;
+    if (this.inFlightWrites === 0 && this.pendingWrites.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.drainResolvers.push(resolve);
+    });
   }
 
   /** Tells the pane's program how much room its terminal has in the window. */
@@ -334,7 +399,7 @@ export class PaneSession {
     if (!this.attached) {
       return;
     }
-    await this.writes;
+    await this.sent();
     this.attached = false;
     const showing = this.showing;
     this.showing = null;

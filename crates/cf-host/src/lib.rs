@@ -1,6 +1,7 @@
 pub mod board;
 pub mod client;
 pub mod found;
+pub mod fs;
 pub mod history;
 pub mod images;
 mod launch_files;
@@ -10,6 +11,7 @@ pub mod login;
 pub mod machines;
 pub mod models;
 pub mod proxy;
+pub mod readiness;
 pub mod registry;
 pub mod relay;
 mod said;

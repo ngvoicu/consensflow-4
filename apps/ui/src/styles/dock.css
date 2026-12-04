@@ -86,8 +86,34 @@
 /* The terminal's room is the host's content box: xterm's fit reads its parent's `height`
    and `width`, which under border-box take in the padding, and so would the rows: the last
    row would go under the card's edge, the live prompt with it. */
+.terminal-wrap { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; min-width: 0; overflow: hidden; }
 .terminal-host { position: relative; min-height: 0; min-width: 0; padding: 4px 2px 2px 6px; box-sizing: content-box; overflow: hidden; }
 .terminal-host .xterm { height: 100%; }
+.partial-scrollback-badge {
+  position: absolute;
+  top: 6px;
+  right: 14px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.92);
+  color: var(--amber);
+  font: 11px var(--ui);
+}
+.partial-scrollback-badge .badge-dismiss {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.partial-scrollback-badge .badge-dismiss:hover { color: var(--text); }
 /* What is left under the last whole row is the card's well, not xterm's own black. */
 .terminal-host .xterm-viewport { background-color: transparent !important; }
 /* A member with no terminal running: what it is, what it waits for, and the way to start it. */
