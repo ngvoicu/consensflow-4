@@ -117,7 +117,7 @@ export class PaneSession {
     this.showing = reply.attach;
     this.taking = true;
     this.screen.write(fromBase64(reply.replay_base64));
-    this.shownUpTo = reply.pane.seq;
+    this.shownUpTo = reply.replay_end_seq;
     this.options.onStatus?.(reply.pane.rootStatus, reply.pane.subStatuses);
     const early = this.early;
     this.early = [];

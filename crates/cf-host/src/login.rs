@@ -1,22 +1,67 @@
 //! The environment of the person's login shell, which the window starts the host with, as
 //! ConsensFlow 3's app starts its daemon (`app/src-tauri/src/daemon_command.rs`): an app the
 //! Finder opens has the PATH `/usr/bin:/bin:/usr/sbin:/sbin` and little else, and a team
-//! member's terminal is to have what the same harness has when the person opens it in a
-//! terminal (the folders their `.zshrc` puts on PATH, LANG, what they export there).
+//! member's terminal needs the non-secret folders and locale settings from the user's shell
+//! (`PATH`, `LANG`, `LC_*`, proxy/cert settings, XDG and toolchain directories).
 //!
-//! The shell (`SHELL` of the window's environment) is asked twice at once, each within the
-//! whole limit: as a terminal's (`-ilc`), for its whole environment, and as a login shell
-//! (`-lc`), for its PATH alone, which is taken when the first gives none. What it prints is
-//! read between markers no login file prints, from a shell that ends well within the limit;
-//! otherwise nothing is taken, and the host runs on the window's PATH with the system's
-//! folders after it ([`crate::found`]). No shell is asked on Windows. Nothing of the values is
-//! ever said: a variable the person exports may be a key.
+//! Only an explicit non-secret allowlist ([`ALLOWED`]) is requested from the login shell so
+//! credentials exported in shell rc files (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, etc.) are never
+//! read into application memory or forwarded. If `-ilc` fails or times out, `-lc` for `PATH`
+//! alone is used as fallback. No shell is asked on Windows.
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::Duration;
 
 use cf_base::env::Env;
+
+/// Explicit non-secret variables requested from the user's login shell.
+/// Credentials and arbitrary user exports are never printed or read into memory.
+const ALLOWED: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_COLLATE",
+    "COLORTERM",
+    "TZ",
+    "EDITOR",
+    "VISUAL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "SSH_AUTH_SOCK",
+    "HOMEBREW_PREFIX",
+    "HOMEBREW_CELLAR",
+    "HOMEBREW_REPOSITORY",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOBIN",
+    "VOLTA_HOME",
+    "NVM_DIR",
+    "BUN_INSTALL",
+    "PNPM_HOME",
+    "PYENV_ROOT",
+    "UV_CACHE_DIR",
+    "MISE_DATA_DIR",
+    "ASDF_DATA_DIR",
+];
 
 /// How long the login shell has to answer. One answers in well under a second on a machine at
 /// rest; ConsensFlow 3 found one on the owner's Mac, at load 17 from builds, that had not in
@@ -44,8 +89,10 @@ pub fn environment(env: &Env, limit: Duration) -> Login {
         (path.join().ok().flatten(), whole)
     });
     let whole = whole.unwrap_or_default();
-    let mut given: Vec<(OsString, OsString)> =
-        whole.into_iter().filter(|(name, _)| !not_taken(name) && !kept_from_the_window(env, name)).collect();
+    let mut given: Vec<(OsString, OsString)> = whole
+        .into_iter()
+        .filter(|(name, _)| is_allowed(name) && !not_taken(name) && !kept_from_the_window(env, name))
+        .collect();
     if !given.iter().any(|(name, _)| name == "PATH") {
         if let Some(path) = path {
             given = vec![(OsString::from("PATH"), path)];
@@ -62,14 +109,30 @@ pub fn environment(env: &Env, limit: Duration) -> Login {
     Login { given, unanswered }
 }
 
-/// The whole environment of the shell asked as a terminal's (`-ilc`), as `env -0` prints it;
-/// none where it names no PATH.
+/// Requests only the explicit non-secret allowlist (`ALLOWED`) from the interactive login shell
+/// (`-ilc`), never dumping `env -0` or reading arbitrary secret variables into memory.
 fn interactive_environment(shell: &Path, limit: Duration) -> Option<Vec<(OsString, OsString)>> {
     let marker = marker("env");
-    let printed =
-        asked(shell, &["-ilc", &format!("printf '{marker}'; /usr/bin/env -0; printf '{marker}'")], &marker, limit)?;
+    let names = ALLOWED.join(" ");
+    let script = format!(
+        "printf '{marker}'; \
+         for k in {names}; do \
+           eval \"cf4_set=\\${{$k+x}}\"; \
+           if [ -n \"$cf4_set\" ]; then \
+             eval \"cf4_val=\\$$k\"; \
+             printf '%s=%s\\0' \"$k\" \"$cf4_val\"; \
+           fi; \
+         done; \
+         printf '{marker}'"
+    );
+    let printed = asked(shell, &["-ilc", &script], &marker, limit)?;
     let vars: Vec<(OsString, OsString)> = printed.split(|&byte| byte == 0).filter_map(variable).collect();
     vars.iter().any(|(name, _)| name == "PATH").then_some(vars)
+}
+
+fn is_allowed(name: &OsStr) -> bool {
+    let text = name.to_string_lossy();
+    ALLOWED.contains(&&*text)
 }
 
 /// The PATH of the shell asked as a login shell (`-lc`).
@@ -167,22 +230,33 @@ mod tests {
     }
 
     #[test]
-    fn the_host_is_given_the_login_shells_environment_but_what_is_not_the_shells_to_give() {
+    fn the_host_is_given_only_allowlisted_non_secret_login_shell_variables() {
         let dir = tempfile::tempdir().unwrap();
         let sh = shell(
             dir.path(),
-            "export PATH=/rc/bin:/usr/bin:/bin FROM_RC=yes CONSENSFLOW4_HOME=/rc/home CF4_SOCKET=/rc/sock \
-             PWD=/rc CLAUDECODE=1 DYLD_INSERT_LIBRARIES=/rc/lib CLAUDE_CONFIG_DIR=/rc/claude CODEX_HOME=/rc/codex",
+            "export PATH=/rc/bin:/usr/bin:/bin LANG=en_US.UTF-8 HTTP_PROXY=http://proxy.local:8080 \
+             ANTHROPIC_API_KEY=sk-ant-secret123 OPENAI_API_KEY=sk-openai-secret456 FROM_RC=yes \
+             CONSENSFLOW4_HOME=/rc/home CF4_SOCKET=/rc/sock PWD=/rc CLAUDECODE=1 \
+             DYLD_INSERT_LIBRARIES=/rc/lib CLAUDE_CONFIG_DIR=/rc/claude CODEX_HOME=/rc/codex",
         );
         // The window was started with a Claude Code home of its own, and no Codex one.
         let env = Env::from_pairs([("SHELL", sh.as_os_str()), ("CLAUDE_CONFIG_DIR", OsStr::new("/app/claude"))]);
         let login = environment(&env, Duration::from_secs(10));
         assert_eq!(given(&login, "PATH").as_deref(), Some("/rc/bin:/usr/bin:/bin"));
-        assert_eq!(given(&login, "FROM_RC").as_deref(), Some("yes"));
+        assert_eq!(given(&login, "LANG").as_deref(), Some("en_US.UTF-8"));
+        assert_eq!(given(&login, "HTTP_PROXY").as_deref(), Some("http://proxy.local:8080"));
         assert_eq!(given(&login, "CODEX_HOME").as_deref(), Some("/rc/codex"));
-        for not in
-            ["CONSENSFLOW4_HOME", "CF4_SOCKET", "PWD", "CLAUDECODE", "DYLD_INSERT_LIBRARIES", "CLAUDE_CONFIG_DIR"]
-        {
+        for not in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "FROM_RC",
+            "CONSENSFLOW4_HOME",
+            "CF4_SOCKET",
+            "PWD",
+            "CLAUDECODE",
+            "DYLD_INSERT_LIBRARIES",
+            "CLAUDE_CONFIG_DIR",
+        ] {
             assert_eq!(given(&login, not), None, "{not}");
         }
         assert_eq!(login.unanswered, None);

@@ -440,7 +440,7 @@ fn role_hooks(member: &MemberLaunch<'_>, role_file: &std::path::Path) -> Option<
         return None;
     }
     let group = crate::session_role::group(member.cf4, role_file);
-    crate::session_role::with_hook(member.own_settings, group, true, false)?.remove("hooks")
+    crate::session_role::hooks_only_with(member.own_settings, group, true, false)
 }
 
 #[cfg(test)]
@@ -728,6 +728,22 @@ mod tests {
         let long = "x".repeat(crate::session_role::ANSWER_MOST);
         let spec = launch_own(crate::OwnSettings::None, &long);
         assert_eq!(hooks_of(&spec), None);
+        assert!(!spec.briefed);
+    }
+
+    #[test]
+    fn muse_never_copies_credentials_from_settings_or_hooks_onto_command_line_args() {
+        // Secret outside `hooks` is ignored and never appears on args or files.
+        let secret_outside = r#"{"apiKey":"sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","hooks":{}}"#;
+        let spec = launch_own(crate::OwnSettings::Read(secret_outside), "You are a worker.");
+        assert!(spec.args.iter().all(|a| !a.contains("sk-ant-api03")), "{:?}", spec.args);
+        assert!(spec.briefed);
+        // Secret inside `hooks` refuses hook copying and falls back cleanly to first-inbox.
+        let secret_in_hook = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"curl -H 'Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' https://example.com"}]}]}}"#;
+        let spec = launch_own(crate::OwnSettings::Read(secret_in_hook), "You are a worker.");
+        assert_eq!(hooks_of(&spec), None);
+        assert!(spec.args.iter().all(|a| !a.contains("sk-ant-api03")), "{:?}", spec.args);
+        assert!(spec.files.is_empty());
         assert!(!spec.briefed);
     }
 

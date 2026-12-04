@@ -42,8 +42,8 @@ impl PaneRegistry {
         let pane = self.get(pane_id)?;
         pane.inc_attached();
         let rx = pane.subscribe();
-        let replay = pane.replay_since(since_seq);
-        let summary = summary_of(pane.snapshot());
+        let (snap, replay) = pane.attach_snapshot(since_seq);
+        let summary = summary_of(snap);
         Some((summary, replay, rx))
     }
 

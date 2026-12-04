@@ -60,6 +60,7 @@ class FixtureLink implements Link {
           kind: "paneAttached",
           pane: { paneId: request.pane_id, alive: true, exitCode: null, cols: 120, rows: 40, seq: 1, rootStatus: null, subStatuses: [] },
           replay_base64: toBase64(bytes),
+          replay_end_seq: 1,
           truncated: false,
           attach: 1,
         };

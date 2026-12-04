@@ -72,6 +72,48 @@ pub fn group(cf4: &Path, role_file: &Path) -> Value {
     })
 }
 
+/// Extracts ONLY the `hooks` object from the person's settings, verifies none of the copied
+/// user hooks hold a credential-shaped string, and inserts `group` into `SessionStart` first or
+/// last. Returns `None` if settings cannot be parsed safely or if any existing hook entry looks
+/// like it contains a secret (in which case the launch falls back to first-inbox role delivery
+/// rather than placing user secrets onto command-line arguments).
+pub fn hooks_only_with(own: OwnSettings<'_>, group: Value, first: bool, commented: bool) -> Option<Value> {
+    let mut settings = match own {
+        OwnSettings::None => Map::new(),
+        OwnSettings::Unread => return None,
+        OwnSettings::Read(text) => {
+            let text = if commented { uncommented(text) } else { text.to_owned() };
+            match serde_json::from_str(&text).ok()? {
+                Value::Object(settings) => settings,
+                _ => return None,
+            }
+        }
+    };
+    let mut hooks = match settings.remove("hooks") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(hooks)) => {
+            let serialized = Value::Object(hooks.clone()).to_string();
+            if crate::models::may_hold_a_credential(&serialized) {
+                return None;
+            }
+            hooks
+        }
+        Some(_) => return None,
+    };
+    let mut starts = match hooks.remove("SessionStart") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(starts)) => starts,
+        Some(_) => return None,
+    };
+    if first {
+        starts.insert(0, group);
+    } else {
+        starts.push(group);
+    }
+    hooks.insert("SessionStart".to_owned(), Value::Array(starts));
+    Some(Value::Object(hooks))
+}
+
 /// The person's settings with `group` added to their SessionStart hooks, first or last; none
 /// where they cannot be read as they are meant (a file that could not be read, text that is
 /// no object, hooks that are no object, SessionStart hooks that are no list). `commented`:

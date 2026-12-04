@@ -130,6 +130,7 @@ dependencies = [
  "cf-panes",
  "cf-process",
  "cf-proto",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

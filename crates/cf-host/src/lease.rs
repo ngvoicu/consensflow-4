@@ -20,11 +20,14 @@ pub enum LeaseError {
 }
 
 struct ActiveLease {
+    /// Private renewal/release grant — never placed inside public `DesktopLeaseHolder` snapshots.
+    lease_id: String,
     holder: DesktopLeaseHolder,
     ttl_ms: u64,
 }
 
 struct QueuedRequest {
+    waiter_id: u64,
     waiter: DesktopLeaseWaiter,
     ttl_ms: u64,
     tx: oneshot::Sender<Result<(String, DesktopLeaseSnapshot), LeaseError>>,
@@ -32,6 +35,7 @@ struct QueuedRequest {
 
 #[derive(Default)]
 struct Inner {
+    next_waiter_id: u64,
     active: Option<ActiveLease>,
     queue: VecDeque<QueuedRequest>,
 }
@@ -68,8 +72,12 @@ impl DesktopLeaseManager {
         let Ok(mut guard) = self.inner.lock() else {
             return DesktopLeaseSnapshot::default();
         };
-        reap_expired(&mut guard, self.clock.now_ms());
-        make_snapshot(&guard)
+        let reaped = reap_expired(&mut guard, self.clock.now_ms());
+        let snap = make_snapshot(&guard);
+        if reaped {
+            let _ = self.events.send(snap.clone());
+        }
+        snap
     }
 
     pub async fn acquire(
@@ -79,15 +87,15 @@ impl DesktopLeaseManager {
         ttl_ms: Option<u64>,
     ) -> Result<(String, DesktopLeaseSnapshot), LeaseError> {
         let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_TTL_MS).clamp(100, 300_000);
-        let rx_opt = {
+        let (waiter_id, rx) = {
             let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
             let now = self.clock.now_ms();
             reap_expired(&mut guard, now);
             if guard.active.is_none() {
                 let lease_id = Uuid::new_v4().to_string();
                 guard.active = Some(ActiveLease {
+                    lease_id: lease_id.clone(),
                     holder: DesktopLeaseHolder {
-                        lease_id: lease_id.clone(),
                         task_id,
                         participant,
                         acquired_at_ms: now,
@@ -99,21 +107,61 @@ impl DesktopLeaseManager {
                 let _ = self.events.send(snap.clone());
                 return Ok((lease_id, snap));
             }
+            guard.next_waiter_id = guard.next_waiter_id.wrapping_add(1);
+            let waiter_id = guard.next_waiter_id;
             let (tx, rx) = oneshot::channel();
             guard.queue.push_back(QueuedRequest {
+                waiter_id,
                 waiter: DesktopLeaseWaiter { task_id, participant, queued_at_ms: now },
                 ttl_ms: ttl,
                 tx,
             });
             let snap = make_snapshot(&guard);
             let _ = self.events.send(snap);
-            Some(rx)
+            (waiter_id, rx)
         };
 
-        let Some(rx) = rx_opt else {
-            return Err(LeaseError::Revoked);
+        // Ensures dropping/aborting a waiting acquire removes it from the queue (or releases a
+        // lease promoted right at the drop boundary) so disconnected clients never lock out others.
+        struct WaiterGuard<'a> {
+            mgr: &'a DesktopLeaseManager,
+            waiter_id: u64,
+            rx: Option<oneshot::Receiver<Result<(String, DesktopLeaseSnapshot), LeaseError>>>,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                let Some(mut rx) = self.rx.take() else {
+                    return;
+                };
+                if !self.mgr.cancel_waiter(self.waiter_id) {
+                    if let Ok(Ok((lease_id, _))) = rx.try_recv() {
+                        let _ = self.mgr.release(&lease_id);
+                    }
+                }
+            }
+        }
+
+        let mut guard = WaiterGuard { mgr: self, waiter_id, rx: Some(rx) };
+        let res = match guard.rx.as_mut() {
+            Some(rx) => rx.await.map_err(|_| LeaseError::Revoked)?,
+            None => Err(LeaseError::Revoked),
         };
-        rx.await.map_err(|_| LeaseError::Revoked)?
+        guard.rx = None;
+        res
+    }
+
+    fn cancel_waiter(&self, waiter_id: u64) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        if let Some(pos) = guard.queue.iter().position(|q| q.waiter_id == waiter_id) {
+            guard.queue.remove(pos);
+            let snap = make_snapshot(&guard);
+            let _ = self.events.send(snap);
+            true
+        } else {
+            false
+        }
     }
 
     /// Extends the lease its holder still has, by `ttl_ms` or by the time it was granted for,
@@ -124,7 +172,7 @@ impl DesktopLeaseManager {
         let now = self.clock.now_ms();
         let reaped = reap_expired(&mut guard, now);
         let renewed = match guard.active.as_mut() {
-            Some(active) if active.holder.lease_id == lease_id => {
+            Some(active) if active.lease_id == lease_id => {
                 let ttl = ttl_ms.unwrap_or(active.ttl_ms).clamp(100, 300_000);
                 active.ttl_ms = ttl;
                 active.holder.expires_at_ms = now.saturating_add(ttl);
@@ -144,12 +192,17 @@ impl DesktopLeaseManager {
 
     pub fn release(&self, lease_id: &str) -> Result<DesktopLeaseSnapshot, LeaseError> {
         let mut guard = self.inner.lock().map_err(|_| LeaseError::Poisoned)?;
-        let matches = guard.active.as_ref().is_some_and(|a| a.holder.lease_id == lease_id);
+        let now = self.clock.now_ms();
+        let reaped = reap_expired(&mut guard, now);
+        let matches = guard.active.as_ref().is_some_and(|a| a.lease_id == lease_id);
         if !matches {
+            if reaped {
+                let _ = self.events.send(make_snapshot(&guard));
+            }
             return Err(LeaseError::UnknownLease(lease_id.to_owned()));
         }
         guard.active = None;
-        promote_next(&mut guard, self.clock.now_ms());
+        promote_next(&mut guard, now);
         let snap = make_snapshot(&guard);
         let _ = self.events.send(snap.clone());
         Ok(snap)
@@ -197,8 +250,8 @@ fn promote_next(inner: &mut Inner, now: u64) {
     while let Some(next) = inner.queue.pop_front() {
         let lease_id = Uuid::new_v4().to_string();
         inner.active = Some(ActiveLease {
+            lease_id: lease_id.clone(),
             holder: DesktopLeaseHolder {
-                lease_id: lease_id.clone(),
                 task_id: next.waiter.task_id,
                 participant: next.waiter.participant,
                 acquired_at_ms: now,
@@ -281,15 +334,41 @@ mod tests {
         // 800 ms after the grant: the first 600 ms have passed, the renewal holds it.
         clock.advance(400);
         assert_eq!(
-            mgr.snapshot().holder.map(|h| h.lease_id),
-            Some(lease.clone()),
+            mgr.snapshot().holder.map(|h| h.task_id),
+            Some("T-1".to_owned()),
             "a renewed lease must still be held after its first expiry"
         );
         assert!(matches!(mgr.renew("not-a-lease", None), Err(LeaseError::UnknownLease(_))));
 
-        // Not renewed again: it runs out, and renewing it then does not bring it back.
+        // Not renewed again: it runs out, and snapshot broadcasts the expiry.
+        let mut events = mgr.subscribe();
         clock.advance(700);
         assert!(mgr.snapshot().holder.is_none());
+        let ev = events.try_recv().unwrap();
+        assert!(ev.holder.is_none());
         assert!(matches!(mgr.renew(&lease, None), Err(LeaseError::UnknownLease(_))));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_waiter_removes_it_and_never_locks_out_later_acquires() {
+        let mgr = Arc::new(DesktopLeaseManager::new());
+        let (lease1, _) = mgr.acquire("T-1".into(), "claude".into(), Some(10_000)).await.unwrap();
+
+        let mgr2 = Arc::clone(&mgr);
+        let ghost = tokio::spawn(async move { mgr2.acquire("T-ghost".into(), "codex".into(), Some(60_000)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(mgr.snapshot().queue.len(), 1);
+
+        // Ghost client disconnects: aborting its acquire task removes it from queue immediately.
+        ghost.abort();
+        let _ = ghost.await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(mgr.snapshot().queue.is_empty(), "aborted waiter must be removed from queue");
+
+        // Releasing T-1 leaves the lease free rather than promoting the dead waiter.
+        let released = mgr.release(&lease1).unwrap();
+        assert!(released.holder.is_none());
+        let (_lease3, snap3) = mgr.acquire("T-3".into(), "pi".into(), Some(10_000)).await.unwrap();
+        assert_eq!(snap3.holder.unwrap().task_id, "T-3");
     }
 }

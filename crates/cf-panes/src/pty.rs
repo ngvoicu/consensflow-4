@@ -354,6 +354,44 @@ impl PaneHandle {
         }
     }
 
+    /// Reads both the pane snapshot and scrollback replay under a single state lock so
+    /// `snapshot.seq == replay.seq` atomically and live chunks cannot slip between them.
+    pub fn attach_snapshot(&self, since_seq: Option<u64>) -> (PaneSnapshot, ReplayChunk) {
+        let Ok(guard) = self.state.lock() else {
+            return (
+                PaneSnapshot {
+                    pane_id: self.pane_id.clone(),
+                    alive: false,
+                    exit_code: None,
+                    cols: 0,
+                    rows: 0,
+                    seq: 0,
+                    root_status: None,
+                    sub_statuses: Vec::new(),
+                    osc7501_queries_seen: 0,
+                    da1_queries_seen: 0,
+                    dsr_queries_seen: 0,
+                },
+                ReplayChunk { bytes: Vec::new(), seq: 0, truncated: false },
+            );
+        };
+        let replay = guard.ring.replay_since(since_seq);
+        let snapshot = PaneSnapshot {
+            pane_id: self.pane_id.clone(),
+            alive: guard.alive,
+            exit_code: guard.exit_code,
+            cols: guard.cols,
+            rows: guard.rows,
+            seq: replay.seq,
+            root_status: guard.status.root(),
+            sub_statuses: guard.status.subs(),
+            osc7501_queries_seen: guard.osc7501_queries_seen,
+            da1_queries_seen: guard.da1_queries_seen,
+            dsr_queries_seen: guard.dsr_queries_seen,
+        };
+        (snapshot, replay)
+    }
+
     pub fn write_input(&self, data: &[u8]) -> Result<(), PaneError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(PaneError::Closed);

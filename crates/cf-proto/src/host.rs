@@ -26,7 +26,9 @@ use crate::osc7501::Osc7501Record;
 // roles; a Switch's recovery; a cut turn.
 // 14: a role and tier holds one team member, its slot; a member may hold several roles at its
 // tier (`MemberView::roles`); a backup of a member (`MemberView::backup_of`); the suggested team.
-pub const PROTOCOL_VERSION: u32 = 14;
+// 15: atomic `PaneAttached::replay_end_seq` watermark; private `DesktopLease` renewal token
+// removed from public `DesktopLeaseHolder` snapshots.
+pub const PROTOCOL_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -138,6 +140,10 @@ pub enum HostResponse {
     PaneAttached {
         pane: PaneSummary,
         replay_base64: String,
+        /// Exact byte sequence at the end of `replay_base64`, taken under the same pane lock as
+        /// `replay_base64` so clients deduplicate live `PaneOutput` without dropping chunks.
+        #[ts(type = "number")]
+        replay_end_seq: u64,
         truncated: bool,
         /// This showing's number, to end it by. A client that shows a pane again while an
         /// earlier showing of it is still being ended has two; each ends only its own.

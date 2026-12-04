@@ -9,13 +9,22 @@ use cf_panes::{PaneConfig, PaneEvent, PaneHandle};
 use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::board::{BoardConfig, BoardRuntime};
 use crate::lease::DesktopLeaseManager;
 use crate::registry::PaneRegistry;
-use crate::wire::{Accepted, Listener};
+use crate::wire::{self, Accepted, LineRead, Listener};
+
+/// Authenticated identity of an IPC client connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerPrincipal {
+    /// Local Unix socket or Windows named pipe connection authenticated by OS peer credentials.
+    LocalPeer { pid: Option<u32> },
+    /// Authenticated remote desktop session (never inferred from a relay process's PID).
+    RemoteDesktop { session_id: String },
+}
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -186,11 +195,6 @@ impl HostServer {
         }
         let mut listener = Listener::bind(&self.socket_path)
             .map_err(|source| ServerError::Bind { path: self.socket_path.clone(), source })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&self.socket_path, std::fs::Permissions::from_mode(0o600));
-        }
 
         let board = match self.board.lock().ok().and_then(|mut slot| slot.take()) {
             Some(config) => {
@@ -235,8 +239,21 @@ impl HostServer {
                             let shutdown = self.shutdown_tx.clone();
                             let board = board.clone();
                             tokio::spawn(async move {
-                                handle_client(stream, peer, panes, leases, board, shutdown).await;
+                                handle_client(
+                                    stream,
+                                    CallerPrincipal::LocalPeer { pid: peer },
+                                    panes,
+                                    leases,
+                                    board,
+                                    shutdown,
+                                )
+                                .await;
                             });
+                        }
+                        Err(e) if is_transient_accept_error(&e) => {
+                            // Never exit the host and kill live agent terminals on transient
+                            // accept errors (e.g. EMFILE, ECONNABORTED, or rejected peer UID).
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                         Err(_) => break,
                     }
@@ -256,6 +273,18 @@ impl HostServer {
         let _ = std::fs::remove_file(&self.socket_path);
         Ok(())
     }
+}
+
+fn is_transient_accept_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::PermissionDenied
+    ) || matches!(e.raw_os_error(), Some(23 | 24)) // ENFILE / EMFILE
 }
 
 /// How long a host asks again for a lock it found held, before it takes another host to be
@@ -357,15 +386,20 @@ async fn forward_pane(
 
 async fn handle_client(
     stream: Accepted,
-    // Who is on the other end, as the system says: an agent's commands are started under a
-    // pane's program, the person's are not.
-    peer: Option<u32>,
+    principal: CallerPrincipal,
     panes: Arc<PaneRegistry>,
     leases: Arc<DesktopLeaseManager>,
     board: Option<Arc<BoardRuntime>>,
     shutdown_tx: watch::Sender<bool>,
 ) {
-    let mut from_a_pane: Option<bool> = None;
+    let mut from_a_pane: Option<bool> = match &principal {
+        CallerPrincipal::RemoteDesktop { .. } => Some(false),
+        CallerPrincipal::LocalPeer { .. } => None,
+    };
+    let peer = match principal {
+        CallerPrincipal::LocalPeer { pid } => pid,
+        CallerPrincipal::RemoteDesktop { .. } => None,
+    };
     let (read_half, mut write_half) = tokio::io::split(stream);
     let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(256);
 
@@ -428,24 +462,57 @@ async fn handle_client(
     // Each showing is given a number, and is ended by it: an ending that arrives after the
     // pane was shown afresh names the showing that is already gone, and ends nothing.
     let mut attached: HashMap<String, (u64, tokio::task::JoinHandle<()>)> = HashMap::new();
-    let mut lines = BufReader::new(read_half).lines();
+    let mut lease_waiters: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut reader = BufReader::new(read_half);
+    let mut line_buf = Vec::new();
     // A host that is stopping lets go of its clients: each is sent what is already on its
     // way and then finds the connection closed, which is how it learns the host is gone.
     let mut stopping = shutdown_tx.subscribe();
 
     loop {
-        let line = tokio::select! {
-            line = lines.next_line() => match line {
-                Ok(Some(line)) => line,
-                _ => break,
+        let read = tokio::select! {
+            line = wire::read_bounded_line(&mut reader, &mut line_buf, wire::MAX_REQUEST_LINE_BYTES) => match line {
+                Ok(read) => read,
+                Err(_) => break,
             },
             _ = stopping.wait_for(|stop| *stop) => break,
+        };
+        let line = match read {
+            LineRead::Line(line) => line,
+            LineRead::TooLong => {
+                let res = HostResponse::Error {
+                    code: "frame-too-large".to_owned(),
+                    message: format!("IPC frame exceeded {} bytes", wire::MAX_REQUEST_LINE_BYTES),
+                };
+                let _ = out_tx.send(WireFrame::Response { id: 0, res }).await;
+                break;
+            }
+            LineRead::Eof => break,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(WireFrame::Request { id, req }) = serde_json::from_str::<WireFrame>(trimmed) else {
+        let WireFrame::Request { id, req } = (match serde_json::from_str::<WireFrame>(trimmed) {
+            Ok(frame @ WireFrame::Request { .. }) => frame,
+            Ok(_) => continue,
+            Err(err) => {
+                // Report malformed frames explicitly when an id is recoverable, then drop unknown garbage.
+                if let Some(id) =
+                    serde_json::from_str::<serde_json::Value>(trimmed).ok().and_then(|v| v.get("id")?.as_u64())
+                {
+                    let res = HostResponse::Error {
+                        code: "invalid-frame".to_owned(),
+                        message: format!("malformed request frame: {err}"),
+                    };
+                    if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }) else {
             continue;
         };
 
@@ -473,10 +540,11 @@ async fn handle_client(
                 }
                 (None, None) => None,
             };
-            // A caller found inside stays inside. One found outside is asked about again
-            // next time, since a member's terminal may have started since.
-            if inside == Some(true) {
-                from_a_pane = Some(true);
+            // Process ancestry is immutable after fork(): once verified inside OR outside member
+            // terminals, cache the decision for the lifetime of this IPC connection so typing
+            // does not re-fork `/bin/ps` on every keystroke.
+            if let Some(known) = inside {
+                from_a_pane = Some(known);
             }
             let refusal = match inside {
                 Some(false) => None,
@@ -529,19 +597,29 @@ async fn handle_client(
             HostRequest::PaneAttach { pane_id, since_seq } => {
                 match panes.attach(&pane_id, since_seq) {
                     Some((pane, replay, rx)) => {
-                        let forwarder = tokio::spawn(forward_pane(rx, panes.get(&pane_id), out_tx.clone(), replay.seq));
                         let showing = SHOWINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let replay_end_seq = replay.seq;
+                        let res = HostResponse::PaneAttached {
+                            pane,
+                            replay_base64: STANDARD.encode(replay.bytes),
+                            replay_end_seq,
+                            truncated: replay.truncated,
+                            attach: showing,
+                        };
+                        // Enqueue PaneAttached BEFORE spawning forward_pane so live output chunks
+                        // never overtake the attach reply on the wire.
+                        if out_tx.send(WireFrame::Response { id, res }).await.is_err() {
+                            panes.detach(&pane_id);
+                            break;
+                        }
+                        let forwarder =
+                            tokio::spawn(forward_pane(rx, panes.get(&pane_id), out_tx.clone(), replay_end_seq));
                         if let Some((_, before)) = attached.insert(pane_id.clone(), (showing, forwarder)) {
                             // Counted once as a client of the pane, however often it asks.
                             before.abort();
                             panes.detach(&pane_id);
                         }
-                        HostResponse::PaneAttached {
-                            pane,
-                            replay_base64: STANDARD.encode(replay.bytes),
-                            truncated: replay.truncated,
-                            attach: showing,
-                        }
+                        continue;
                     }
                     None => HostResponse::Error {
                         code: "pane-not-found".to_owned(),
@@ -607,15 +685,17 @@ async fn handle_client(
                 }
             }
             HostRequest::DesktopLeaseAcquire { task_id, participant, ttl_ms } => {
+                lease_waiters.retain(|h| !h.is_finished());
                 let leases_clone = Arc::clone(&leases);
                 let tx_clone = out_tx.clone();
-                tokio::spawn(async move {
+                let waiter = tokio::spawn(async move {
                     let res = match leases_clone.acquire(task_id, participant, ttl_ms).await {
                         Ok((lease_id, snapshot)) => HostResponse::DesktopLeaseGranted { lease_id, snapshot },
                         Err(e) => HostResponse::Error { code: "lease-failed".to_owned(), message: e.to_string() },
                     };
                     let _ = tx_clone.send(WireFrame::Response { id, res }).await;
                 });
+                lease_waiters.push(waiter);
                 continue;
             }
             HostRequest::DesktopLeaseRenew { lease_id, ttl_ms } => match leases.renew(&lease_id, ttl_ms) {
@@ -667,6 +747,9 @@ async fn handle_client(
         }
     }
 
+    for waiter in lease_waiters {
+        waiter.abort();
+    }
     for (pane_id, (_, forwarder)) in attached {
         forwarder.abort();
         panes.detach(&pane_id);

@@ -3,7 +3,12 @@ import type { BoardReply } from "./BoardReply";
 import type { DesktopLeaseSnapshot } from "./DesktopLeaseSnapshot";
 import type { PaneSummary } from "./PaneSummary";
 
-export type HostResponse = { "kind": "hello", protocol_version: number, host_version: string, host_pid: number, } | { "kind": "pong" } | { "kind": "paneSpawned", pane_id: string, } | { "kind": "paneList", panes: Array<PaneSummary>, } | { "kind": "paneAttached", pane: PaneSummary, replay_base64: string, truncated: boolean, 
+export type HostResponse = { "kind": "hello", protocol_version: number, host_version: string, host_pid: number, } | { "kind": "pong" } | { "kind": "paneSpawned", pane_id: string, } | { "kind": "paneList", panes: Array<PaneSummary>, } | { "kind": "paneAttached", pane: PaneSummary, replay_base64: string, 
+/**
+ * Exact byte sequence at the end of `replay_base64`, taken under the same pane lock as
+ * `replay_base64` so clients deduplicate live `PaneOutput` without dropping chunks.
+ */
+replay_end_seq: number, truncated: boolean, 
 /**
  * This showing's number, to end it by. A client that shows a pane again while an
  * earlier showing of it is still being ended has two; each ends only its own.

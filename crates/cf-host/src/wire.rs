@@ -8,6 +8,67 @@
 use std::io;
 use std::path::Path;
 
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _};
+
+/// Hard ceiling on a single NDJSON IPC line (16 MiB) so a runaway or malformed peer can never
+/// exhaust host/client memory.
+pub(crate) const MAX_IPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum size of an inbound client request line (2 MiB, covering 1 MiB raw base64 pastes).
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LineRead {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+/// Reads one newline-terminated UTF-8 line up to `max_bytes`. If a line exceeds `max_bytes`,
+/// returns `LineRead::TooLong` immediately without buffering unbounded data.
+pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<LineRead> {
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            let text =
+                String::from_utf8(std::mem::take(buf)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(LineRead::Line(text));
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                buf.clear();
+                return Ok(LineRead::TooLong);
+            }
+            buf.extend_from_slice(&available[..nl]);
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            reader.consume(take);
+            let text =
+                String::from_utf8(std::mem::take(buf)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(LineRead::Line(text));
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            buf.clear();
+            return Ok(LineRead::TooLong);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
 /// The named pipe a path stands for on Windows: `\\.\pipe\consensflow4-` and a hash of the
 /// path, written the same way however its slashes and letters were written. Defined on every
 /// system so that it can be checked anywhere.
@@ -38,14 +99,31 @@ mod system {
 
     impl Listener {
         pub fn bind(path: &Path) -> io::Result<Self> {
-            UnixListener::bind(path).map(Self)
+            use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+            if let Some(parent) = path.parent() {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(parent)?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            let listener = UnixListener::bind(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            Ok(Self(listener))
         }
 
-        /// The next connection, and the number of the process that made it when the system
-        /// says.
+        /// The next connection, verifying same-UID peer credentials on Unix and returning the
+        /// connecting process's PID when available.
         pub async fn accept(&mut self) -> io::Result<(Accepted, Option<u32>)> {
             let (stream, _) = self.0.accept().await?;
-            let peer = stream.peer_cred().ok().and_then(|cred| cred.pid()).and_then(|pid| u32::try_from(pid).ok());
+            let cred = stream.peer_cred()?;
+            let expected_uid = rustix::process::geteuid().as_raw();
+            if cred.uid() != expected_uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing IPC peer with uid {} (expected {expected_uid})", cred.uid()),
+                ));
+            }
+            let peer = cred.pid().and_then(|pid| u32::try_from(pid).ok());
             Ok((stream, peer))
         }
     }
@@ -77,12 +155,52 @@ mod system {
     }
 
     fn instance(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-        ServerOptions::new()
-            // A host made the first instance: another host on the same name is refused.
-            .first_pipe_instance(first)
-            // Only this computer's own programs.
-            .reject_remote_clients(true)
-            .create(name)
+        use std::ffi::c_void;
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+
+        // Protected DACL: Generic All only for Creator/Owner Rights (OW), SYSTEM (SY), and
+        // Built-in Administrators (BA). Denies other local users on shared Windows machines.
+        let sddl: Vec<u16> = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)\0".encode_utf16().collect();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `sddl` is a NUL-terminated UTF-16 string and `sd` is an out-pointer valid for
+        // this call; on success Windows allocates `sd` which we free via `LocalFree` below.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut attrs = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(std::mem::size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        // SAFETY: `attrs` and `sd` stay live and valid throughout `create_with_security_attributes_raw`.
+        let created = unsafe {
+            ServerOptions::new()
+                // A host made the first instance: another host on the same name is refused.
+                .first_pipe_instance(first)
+                // Only this computer's own programs.
+                .reject_remote_clients(true)
+                .create_with_security_attributes_raw(name, (&mut attrs as *mut SECURITY_ATTRIBUTES).cast::<c_void>())
+        };
+        // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+        // and is no longer referenced after pipe creation returns.
+        unsafe {
+            let _ = LocalFree(sd);
+        }
+        created
     }
 
     impl Listener {

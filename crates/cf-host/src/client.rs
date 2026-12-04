@@ -2,13 +2,18 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cf_proto::{HostEvent, HostRequest, HostResponse, PROTOCOL_VERSION};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::server::WireFrame;
+use crate::wire::{self, LineRead};
+
+/// Timeout for the initial `Hello` handshake.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -18,16 +23,24 @@ pub enum ClientError {
     Json(#[from] serde_json::Error),
     #[error("host connection closed")]
     Closed,
+    #[error("host request timed out after {0:?}")]
+    Timeout(Duration),
     /// The host here is of another ConsensFlow 4: it speaks another protocol, and what is asked
     /// of it may be taken otherwise (a field it does not know, dropped without a word).
     #[error("the host here is of another ConsensFlow 4 ({0})")]
     Protocol(String),
 }
 
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    map: HashMap<u64, oneshot::Sender<HostResponse>>,
+}
+
 pub struct HostClient {
     next_id: AtomicU64,
     out_tx: mpsc::Sender<WireFrame>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>>,
+    pending: Arc<Mutex<PendingState>>,
     events: broadcast::Sender<HostEvent>,
     /// Set once the host's end of the connection is gone.
     gone: tokio::sync::watch::Receiver<bool>,
@@ -62,7 +75,7 @@ impl HostClient {
         let stream = crate::wire::connect(socket_path.as_ref()).await?;
         let (read_half, mut write_half) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = mpsc::channel::<WireFrame>(128);
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<HostResponse>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
         let (events, _) = broadcast::channel(256);
         let (gone_tx, gone) = tokio::sync::watch::channel(false);
 
@@ -81,14 +94,17 @@ impl HostClient {
         let pending_reader = Arc::clone(&pending);
         let events_reader = events.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(read_half).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut reader = BufReader::new(read_half);
+            let mut line_buf = Vec::new();
+            while let Ok(LineRead::Line(line)) =
+                wire::read_bounded_line(&mut reader, &mut line_buf, wire::MAX_IPC_LINE_BYTES).await
+            {
                 let Ok(frame) = serde_json::from_str::<WireFrame>(&line) else {
                     continue;
                 };
                 match frame {
                     WireFrame::Response { id, res } => {
-                        let tx = pending_reader.lock().ok().and_then(|mut map| map.remove(&id));
+                        let tx = pending_reader.lock().ok().and_then(|mut state| state.map.remove(&id));
                         if let Some(tx) = tx {
                             let _ = tx.send(res);
                         }
@@ -99,17 +115,21 @@ impl HostClient {
                     WireFrame::Request { .. } => {}
                 }
             }
-            // Whoever waits for an answer is refused, and whoever asks whether the host is
-            // still there is told.
-            let _ = gone_tx.send(true);
-            if let Ok(mut map) = pending_reader.lock() {
-                map.clear();
+            // Mark closed under the same lock that guards `pending.map` so no concurrent
+            // `request()` can insert a waiter after `map.clear()`.
+            if let Ok(mut state) = pending_reader.lock() {
+                state.closed = true;
+                state.map.clear();
             }
+            let _ = gone_tx.send(true);
         });
 
         let client = Self { next_id: AtomicU64::new(1), out_tx, pending, events, gone };
         let hello = client
-            .request(HostRequest::Hello { protocol_version: PROTOCOL_VERSION, client_name: client_name.into() })
+            .request_timeout(
+                HostRequest::Hello { protocol_version: PROTOCOL_VERSION, client_name: client_name.into() },
+                HELLO_TIMEOUT,
+            )
             .await?;
         Ok((client, hello))
     }
@@ -126,16 +146,36 @@ impl HostClient {
     }
 
     pub async fn request(&self, req: HostRequest) -> Result<HostResponse, ClientError> {
-        if *self.gone.borrow() {
-            return Err(ClientError::Closed);
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(id, tx);
+        {
+            let Ok(mut state) = self.pending.lock() else {
+                return Err(ClientError::Closed);
+            };
+            if state.closed {
+                return Err(ClientError::Closed);
+            }
+            state.map.insert(id, tx);
         }
+        // Always remove `id` from `pending` if `out_tx.send` fails or the future is cancelled.
+        struct PendingGuard<'a> {
+            pending: &'a Mutex<PendingState>,
+            id: u64,
+        }
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut state) = self.pending.lock() {
+                    state.map.remove(&self.id);
+                }
+            }
+        }
+        let _guard = PendingGuard { pending: &self.pending, id };
         self.out_tx.send(WireFrame::Request { id, req }).await.map_err(|_| ClientError::Closed)?;
         rx.await.map_err(|_| ClientError::Closed)
+    }
+
+    pub async fn request_timeout(&self, req: HostRequest, timeout: Duration) -> Result<HostResponse, ClientError> {
+        tokio::time::timeout(timeout, self.request(req)).await.map_err(|_| ClientError::Timeout(timeout))?
     }
 }
 
@@ -146,6 +186,7 @@ mod tests {
 
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
+    use tokio::io::AsyncBufReadExt as _;
     use tokio::net::UnixStream;
 
     use super::*;
@@ -792,6 +833,104 @@ mod tests {
             "a client that fell behind never saw the end of the pane's output (resyncs={resyncs})"
         );
         assert!(resyncs > 0, "the client fell behind, so it must have been resynced");
+
+        let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_lease_waiter_is_cancelled_and_never_locks_out_the_desktop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("lease-drop.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+
+        let (holder, _) = connect_when_ready(&sock, "holder").await;
+        let lease1 = match holder
+            .request(HostRequest::DesktopLeaseAcquire {
+                task_id: "T-1".into(),
+                participant: "claude".into(),
+                ttl_ms: Some(30_000),
+            })
+            .await
+            .unwrap()
+        {
+            HostResponse::DesktopLeaseGranted { lease_id, .. } => lease_id,
+            other => panic!("expected DesktopLeaseGranted, got {other:?}"),
+        };
+
+        // Raw client queues for the lease and disconnects abruptly without releasing.
+        let mut raw = UnixStream::connect(&sock).await.unwrap();
+        let req = WireFrame::Request {
+            id: 1,
+            req: HostRequest::DesktopLeaseAcquire {
+                task_id: "T-ghost".into(),
+                participant: "codex".into(),
+                ttl_ms: Some(60_000),
+            },
+        };
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        raw.write_all(line.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(raw);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Releasing holder must leave the lease free for the next real client immediately.
+        holder.request(HostRequest::DesktopLeaseRelease { lease_id: lease1 }).await.unwrap();
+        let (next, _) = connect_when_ready(&sock, "next").await;
+        let granted = next
+            .request_timeout(
+                HostRequest::DesktopLeaseAcquire {
+                    task_id: "T-2".into(),
+                    participant: "pi".into(),
+                    ttl_ms: Some(10_000),
+                },
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(granted, HostResponse::DesktopLeaseGranted { .. }), "{granted:?}");
+
+        let _ = shutdown.send(true);
+        let _ = srv_task.await;
+    }
+
+    #[tokio::test]
+    async fn malformed_and_oversized_frames_return_structured_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("bad-frames.sock");
+        let server = Arc::new(HostServer::new(&sock));
+        let shutdown = server.shutdown_handle();
+        let srv_task = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move { srv.run().await })
+        };
+        let _ = connect_when_ready(&sock, "ready").await;
+
+        let raw = UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = tokio::io::split(raw);
+        let mut lines = BufReader::new(r).lines();
+        w.write_all(b"{\"frame\":\"request\",\"id\":42,\"req\":{\"op\":\"bogus\"}}\n").await.unwrap();
+        let reply = lines.next_line().await.unwrap().unwrap();
+        let parsed: WireFrame = serde_json::from_str(&reply).unwrap();
+        assert!(
+            matches!(parsed, WireFrame::Response { id: 42, res: HostResponse::Error { ref code, .. } } if code == "invalid-frame"),
+            "{parsed:?}"
+        );
+
+        let huge = "x".repeat(crate::wire::MAX_REQUEST_LINE_BYTES + 128) + "\n";
+        w.write_all(huge.as_bytes()).await.unwrap();
+        let reply = lines.next_line().await.unwrap().unwrap();
+        let parsed: WireFrame = serde_json::from_str(&reply).unwrap();
+        assert!(
+            matches!(parsed, WireFrame::Response { id: 0, res: HostResponse::Error { ref code, .. } } if code == "frame-too-large"),
+            "{parsed:?}"
+        );
 
         let _ = shutdown.send(true);
         let _ = srv_task.await;

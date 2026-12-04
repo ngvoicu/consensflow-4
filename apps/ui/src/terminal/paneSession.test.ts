@@ -68,10 +68,11 @@ const pane = (seq: number): PaneSummary => ({
   rootStatus: null,
   subStatuses: [],
 });
-const attachedWith = (history: string, seq: number, attach = 1): HostResponse => ({
+const attachedWith = (history: string, seq: number, attach = 1, replayEndSeq = seq): HostResponse => ({
   kind: "paneAttached",
   pane: pane(seq),
   replay_base64: b64(history),
+  replay_end_seq: replayEndSeq,
   truncated: false,
   attach,
 });
@@ -95,7 +96,7 @@ class HostOfOneWindow implements Bridge {
     if (request.op === "paneAttach") {
       this.showings += 1;
       this.sendings.set(request.pane_id, this.showings);
-      return { kind: "paneAttached", pane: { ...pane(this.seq), paneId: request.pane_id }, replay_base64: b64("history "), truncated: false, attach: this.showings };
+      return { kind: "paneAttached", pane: { ...pane(this.seq), paneId: request.pane_id }, replay_base64: b64("history "), replay_end_seq: this.seq, truncated: false, attach: this.showings };
     }
     if (request.op === "paneDetach") {
       const there = this.sendings.get(request.pane_id);
@@ -167,6 +168,19 @@ describe("a pane shown afresh", () => {
     // And its own ending ends it.
     await fresh.detach();
     expect(host.shownTo("p1")).toBe(false);
+  });
+
+  it("deduplicates live chunks using replay_end_seq so chunks arriving between replay and snapshot are never dropped", async () => {
+    const host = new FakeHost();
+    const screen = new Shown();
+    const session = new PaneSession({ bridge: host, paneId: "p1", screen });
+    const attaching = session.attach();
+    // Live chunk B (seq 2) arrives while attach is in flight; replay only covers A (replay_end_seq 1)
+    // even if pane.seq has already advanced to 2.
+    host.say(output(2, "B"));
+    host.answer(attachedWith("A", 2, 1, 1));
+    await attaching;
+    expect(screen.log.join("")).toBe("AB");
   });
 
   it("is ended at the host when its terminal went before its history came", async () => {
