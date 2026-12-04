@@ -122,6 +122,8 @@ pub struct SshConfig {
     pub batch_mode: bool,
     /// Optional explicit SSH binary path (defaults to system `ssh` / Windows OpenSSH).
     pub ssh_program: Option<PathBuf>,
+    /// Optional explicit SSH config file passed via `-F <path>` (also honored when supplied in `extra_env` as `CF4_SSH_CONFIG`).
+    pub ssh_config: Option<PathBuf>,
     /// Extra environment variables (e.g. `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE=force`).
     pub extra_env: Vec<(String, String)>,
     /// Connect timeout in seconds (`-o ConnectTimeout=...`).
@@ -135,6 +137,7 @@ impl SshConfig {
             remote_command: remote_command.into(),
             batch_mode: true,
             ssh_program: None,
+            ssh_config: None,
             extra_env: Vec::new(),
             connect_timeout_secs: 15,
         }
@@ -165,6 +168,18 @@ impl SshConfig {
         if self.batch_mode {
             args.push("-o".to_owned());
             args.push("BatchMode=yes".to_owned());
+        }
+        let cfg_path = self
+            .ssh_config
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| self.extra_env.iter().find(|(k, _)| k == "CF4_SSH_CONFIG").map(|(_, v)| v.clone()));
+        if let Some(cfg) = cfg_path {
+            let trimmed = cfg.trim();
+            if !trimmed.is_empty() {
+                args.push("-F".to_owned());
+                args.push(trimmed.to_owned());
+            }
         }
         args.push("--".to_owned());
         args.push(self.target.clone());
@@ -205,31 +220,77 @@ impl SshStream {
     pub fn spawn(config: &SshConfig) -> Result<Self, SshError> {
         let args = config.build_args()?;
         let program = config.resolve_program();
+        type PipedStdio = (
+            std::process::Child,
+            Box<dyn std::io::Write + Send>,
+            Box<dyn std::io::Read + Send>,
+            Option<Box<dyn std::io::Read + Send>>,
+        );
         let mut proc = Program::new(&program).args(args);
         for (k, v) in &config.extra_env {
             proc = proc.env(k, v);
         }
-        let mut child = proc
-            .spawn_piped_all()
-            .map_err(|err| SshError::SpawnFailed { program: program.display().to_string(), detail: err.to_string() })?;
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SshError::SpawnFailed {
-                program: program.display().to_string(),
-                detail: "ssh stdin was not piped".to_owned(),
-            });
+        #[cfg(windows)]
+        let (child, mut stdin, mut stdout, stderr_opt): PipedStdio = {
+            let use_overlapped =
+                config.ssh_program.is_none() || program.to_string_lossy().to_ascii_lowercase().contains("openssh");
+            if use_overlapped {
+                let (child, stdin, stdout, stderr) = proc.spawn_piped_win32_ssh().map_err(|err| {
+                    SshError::SpawnFailed { program: program.display().to_string(), detail: err.to_string() }
+                })?;
+                (child, Box::new(stdin), Box::new(stdout), Some(Box::new(stderr)))
+            } else {
+                let mut child = proc.spawn_piped_all().map_err(|err| SshError::SpawnFailed {
+                    program: program.display().to_string(),
+                    detail: err.to_string(),
+                })?;
+                let Some(stdin) = child.stdin.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SshError::SpawnFailed {
+                        program: program.display().to_string(),
+                        detail: "ssh stdin was not piped".to_owned(),
+                    });
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SshError::SpawnFailed {
+                        program: program.display().to_string(),
+                        detail: "ssh stdout was not piped".to_owned(),
+                    });
+                };
+                let stderr = child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
+                (child, Box::new(stdin), Box::new(stdout), stderr)
+            }
         };
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SshError::SpawnFailed {
+        #[cfg(not(windows))]
+        let (child, mut stdin, mut stdout, stderr_opt): PipedStdio = {
+            let mut child = proc.spawn_piped_all().map_err(|err| SshError::SpawnFailed {
                 program: program.display().to_string(),
-                detail: "ssh stdout was not piped".to_owned(),
-            });
+                detail: err.to_string(),
+            })?;
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SshError::SpawnFailed {
+                    program: program.display().to_string(),
+                    detail: "ssh stdin was not piped".to_owned(),
+                });
+            };
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SshError::SpawnFailed {
+                    program: program.display().to_string(),
+                    detail: "ssh stdout was not piped".to_owned(),
+                });
+            };
+            let stderr = child.stderr.take().map(|s| Box::new(s) as Box<dyn std::io::Read + Send>);
+            (child, Box::new(stdin), Box::new(stdout), stderr)
         };
         let stderr_buf = Arc::new(Mutex::new(String::new()));
-        if let Some(mut stderr) = child.stderr.take() {
+        if let Some(mut stderr) = stderr_opt {
             let capture = Arc::clone(&stderr_buf);
             let _ = std::thread::Builder::new().name("cf-ssh-stderr".into()).spawn(move || {
                 let mut chunk = [0u8; 2048];

@@ -151,6 +151,37 @@ impl Program {
         while_starting(|| command.spawn())
     }
 
+    /// Starts the program on Windows with `FILE_FLAG_OVERLAPPED` named-pipe handles for child
+    /// `stdin`/`stdout` (synchronous `std::fs::File` handles on the parent side, `CREATE_NO_WINDOW`),
+    /// which prevents `Win32-OpenSSH` (`C:\Windows\System32\OpenSSH\ssh.exe`) from deadlocking its
+    /// IOCP loop on synchronous anonymous pipes (`RM-16`).
+    #[cfg(windows)]
+    #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
+    pub fn spawn_piped_win32_ssh(
+        &self,
+    ) -> std::io::Result<(std::process::Child, std::fs::File, std::fs::File, std::fs::File)> {
+        let (parent_stdin, child_stdin) = overlapped_pipe_pair(true)?;
+        let (parent_stdout, child_stdout) = overlapped_pipe_pair(false)?;
+        let (parent_stderr, child_stderr) = overlapped_pipe_pair(false)?;
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).stdin(child_stdin).stdout(child_stdout).stderr(child_stderr);
+        if let Some(dir) = &self.cwd {
+            command.current_dir(dir);
+        }
+        for name in &self.without {
+            command.env_remove(name);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let child = while_starting(|| command.spawn())?;
+        Ok((child, parent_stdin, parent_stdout, parent_stderr))
+    }
+
     /// As [`Program::output`], for a program that must not be waited for longer than `limit`:
     /// one still running then is ended, and `None` is returned. What it wrote is not kept.
     #[allow(clippy::disallowed_methods, reason = "the single place a process is started")]
@@ -461,6 +492,62 @@ pub fn raise_open_files() {
 
 #[cfg(not(unix))]
 pub fn raise_open_files() {}
+
+/// Creates a single-instance local Windows named-pipe pair whose child handle is opened with
+/// `FILE_FLAG_OVERLAPPED` and `bInheritHandle = TRUE`, while the parent handle stays synchronous
+/// and non-inheritable. This satisfies `Win32-OpenSSH`'s IOCP stdio loop without hanging (`RM-16`).
+#[cfg(windows)]
+fn overlapped_pipe_pair(child_reads: bool) -> std::io::Result<(std::fs::File, Stdio)> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+        PIPE_ACCESS_OUTBOUND,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"\\.\pipe\cf4-ssh-io-{}-{n}", std::process::id());
+    let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(std::iter::once(0)).collect();
+
+    let open_mode =
+        (if child_reads { PIPE_ACCESS_OUTBOUND } else { PIPE_ACCESS_INBOUND }) | FILE_FLAG_FIRST_PIPE_INSTANCE;
+    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+
+    // SAFETY: `wide` is NUL-terminated; `CreateNamedPipeW` returns `INVALID_HANDLE_VALUE` on error.
+    let server =
+        unsafe { CreateNamedPipeW(wide.as_ptr(), open_mode, pipe_mode, 1, 65_536, 65_536, 0, std::ptr::null()) };
+    if server == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `server` is a valid, exclusively owned handle just returned by `CreateNamedPipeW`.
+    let parent_owned = unsafe { OwnedHandle::from_raw_handle(server) };
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    let access = if child_reads { GENERIC_READ } else { GENERIC_WRITE };
+    // SAFETY: `wide` is NUL-terminated and `sa` is initialized for handle inheritance.
+    let client = unsafe {
+        CreateFileW(wide.as_ptr(), access, 0, &mut sa, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, std::ptr::null_mut())
+    };
+    if client == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `client` is a valid, exclusively owned handle just returned by `CreateFileW`.
+    let child_owned = unsafe { OwnedHandle::from_raw_handle(client) };
+    Ok((std::fs::File::from(parent_owned), Stdio::from(child_owned)))
+}
 
 #[cfg(test)]
 mod tests {

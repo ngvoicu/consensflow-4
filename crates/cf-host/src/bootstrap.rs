@@ -347,6 +347,13 @@ fn upload_via_sftp(
         args.push("-o".to_owned());
         args.push("BatchMode=yes".to_owned());
     }
+    if let Some((_, cfg)) = extra_env.iter().find(|(k, _)| k == "CF4_SSH_CONFIG") {
+        let trimmed = cfg.trim();
+        if !trimmed.is_empty() {
+            args.push("-F".to_owned());
+            args.push(trimmed.to_owned());
+        }
+    }
     args.push("--".to_owned());
     args.push(ssh_target.to_owned());
 
@@ -737,7 +744,7 @@ mod tests {
         let encoded = cmd.strip_prefix("powershell -NoProfile -EncodedCommand ").unwrap();
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
         assert_eq!(bytes.len() % 2, 0);
-        let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
         assert_eq!(String::from_utf16(&units).unwrap(), "Write-Output 'hi'");
     }
 }

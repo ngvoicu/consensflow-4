@@ -405,6 +405,7 @@ pub fn uninstall_service(cf_home: &Path, mode: MachineRunMode, env: &cf_base::en
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        let _ = mode;
         let home = env.user_home().unwrap_or_else(|| cf_home.to_path_buf());
         let unit_path = home.join(".config/systemd/user").join(LINUX_SERVICE_UNIT);
         let _ = Program::new("systemctl").args(["--user", "disable", "--now", LINUX_SERVICE_UNIT]).output();

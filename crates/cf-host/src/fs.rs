@@ -38,6 +38,23 @@ fn default_root() -> &'static str {
     }
 }
 
+/// Formats a canonical path cleanly for display and harness launch args, stripping the Windows
+/// `\\?\` / `\\?\UNC\` verbatim prefix added by `std::fs::canonicalize`.
+fn clean_display_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    strip_windows_verbatim(&raw)
+}
+
+fn strip_windows_verbatim(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
 /// Lists the host's home directory and top-level filesystem roots (`RM-07`).
 pub fn fs_roots(env: &Env) -> HostResponse {
     let path_sep = if cfg!(windows) { "\\" } else { "/" }.to_owned();
@@ -78,9 +95,8 @@ pub fn fs_roots(env: &Env) -> HostResponse {
 pub fn fs_list(env: &Env, raw_path: &str, cursor: Option<u32>, limit: Option<u32>) -> HostResponse {
     let target = resolve_host_path(env, raw_path);
     let canonical = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-    let path_str = canonical.to_string_lossy().into_owned();
-    let parent =
-        canonical.parent().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.is_empty() && p != &path_str);
+    let path_str = clean_display_path(&canonical);
+    let parent = canonical.parent().map(clean_display_path).filter(|p| !p.is_empty() && p != &path_str);
 
     let read = match std::fs::read_dir(&canonical) {
         Ok(rd) => rd,
@@ -103,7 +119,7 @@ pub fn fs_list(env: &Env, raw_path: &str, cursor: Option<u32>, limit: Option<u32
         }
         let full = entry.path();
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or_else(|_| full.is_dir());
-        all.push(FsEntry { name, path: full.to_string_lossy().into_owned(), is_dir });
+        all.push(FsEntry { name, path: clean_display_path(&full), is_dir });
     }
     // Directories first, then case-insensitive name order.
     all.sort_by(|a, b| {
@@ -126,8 +142,9 @@ pub fn fs_list(env: &Env, raw_path: &str, cursor: Option<u32>, limit: Option<u32
 /// Checks whether a path exists and is a readable/writable directory on the host (`RM-07`).
 pub fn fs_check(env: &Env, raw_path: &str) -> HostResponse {
     let target = resolve_host_path(env, raw_path);
-    let display_path = std::fs::canonicalize(&target).unwrap_or(target).to_string_lossy().into_owned();
-    let p = Path::new(&display_path);
+    let canonical = std::fs::canonicalize(&target).unwrap_or(target);
+    let display_path = clean_display_path(&canonical);
+    let p = canonical.as_path();
     let meta = match std::fs::metadata(p) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -203,5 +220,12 @@ mod tests {
             panic!("expected FsCheck");
         };
         assert!(!missing);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_removes_drive_and_unc_prefixes() {
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\Users\AGV"), r"C:\Users\AGV");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\server\share\dir"), r"\\server\share\dir");
+        assert_eq!(strip_windows_verbatim("/Users/gab"), "/Users/gab");
     }
 }
