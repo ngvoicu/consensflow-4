@@ -109,6 +109,37 @@ impl Ledger {
         )
     }
 
+    /// The questions put to a member that nobody has answered yet (whether already read or not),
+    /// oldest first (`LEAD-15`).
+    pub fn unanswered_questions_to(&self, member_id: i64) -> Result<Vec<Message>, LedgerError> {
+        self.many(
+            &format!(
+                "SELECT {MESSAGE_COLS} FROM messages AS q
+                 WHERE q.to_member = ?1 AND q.kind = 'question' AND q.withheld = 0
+                   AND NOT EXISTS (SELECT 1 FROM messages AS a WHERE a.reply_to = q.id AND a.kind = 'answer')
+                 ORDER BY q.id"
+            ),
+            [member_id],
+            message_row,
+        )
+    }
+
+    /// Reassigns pending inbox messages / unanswered questions to `to_member` and marks them
+    /// unread so the inheriting coordinator receives and can answer them (`LEAD-15`).
+    pub fn messages_transfer_to(&self, ids: &[i64], to_member: i64) -> Result<(), LedgerError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "UPDATE messages SET to_member = ?2, read_at_ms = NULL, said_unreached = 0 WHERE id = ?1",
+        )?;
+        for &id in ids {
+            stmt.execute(params![id, to_member])?;
+        }
+        Ok(())
+    }
+
     /// Every message of a project, to anyone, oldest first.
     pub fn messages_of(&self, project_id: i64) -> Result<Vec<Message>, LedgerError> {
         self.many(

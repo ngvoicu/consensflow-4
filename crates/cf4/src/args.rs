@@ -216,6 +216,7 @@ fn shape_of(verb: &[&str]) -> Shape {
         }
         ["team", "change"] => Shape { values: &["--harness", "--model", "--effort"], ..Shape::default() },
         ["team", "backup"] => Shape { values: &["--harness", "--model", "--effort", "--name"], ..Shape::default() },
+        ["team", "remove"] => Shape { values: &["--handover"], ..Shape::default() },
         ["history", ..] => Shape { values: &["--page", "--find", "--of"], switches: &["--tools"], ..Shape::default() },
         ["team", "switch"] => {
             Shape { values: &["--harness", "--model", "--effort"], switches: &["--now"], ..Shape::default() }
@@ -821,7 +822,10 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
         }
         ["team", "remove"] => {
             no_more(&all, 3, &written)?;
-            Command::Call(BoardCall::MemberRemove { name: one(&all, 2, "the team member's name")?.to_owned() })
+            Command::Call(BoardCall::MemberRemove {
+                name: one(&all, 2, "the team member's name")?.to_owned(),
+                handover_to: line.option("--handover"),
+            })
         }
         ["team", "hands"] => {
             no_more(&all, 4, &written)?;
@@ -1373,7 +1377,14 @@ mod tests {
             matches!(call(&["team", "backup", "w1", "--harness", "pi", "--name", "spare"]), BoardCall::MemberBackup { name: Some(n), .. } if n == "spare")
         );
         assert!(parsed(&["team", "backup", "w1"]).is_err());
-        assert_eq!(call(&["team", "remove", "w1"]), BoardCall::MemberRemove { name: "w1".to_owned() });
+        assert_eq!(
+            call(&["team", "remove", "w1"]),
+            BoardCall::MemberRemove { name: "w1".to_owned(), handover_to: None }
+        );
+        assert_eq!(
+            call(&["team", "remove", "lead1", "--handover", "chief"]),
+            BoardCall::MemberRemove { name: "lead1".to_owned(), handover_to: Some("chief".to_owned()) }
+        );
         assert!(parsed(&["team", "tier", "w1", "hard"]).is_err());
         assert_eq!(
             call(&["task", "new", "Look", "--tier", "light", "--role", "reviewer"]),

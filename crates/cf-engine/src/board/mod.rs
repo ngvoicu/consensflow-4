@@ -52,6 +52,15 @@ impl BoardError {
     }
 }
 
+/// Result of removing a team member, including any atomic coordinator handover (`LEAD-15`).
+#[derive(Debug, Clone)]
+pub struct MemberRemoval {
+    pub member: Member,
+    pub handed_over_to: Option<Member>,
+    pub handed_over_tasks: usize,
+    pub handed_over_messages: usize,
+}
+
 /// The refusal of a slot `name` holds: `role` at `tier` (the image designer's at none).
 fn slot_taken(role: MemberRole, tier: Option<Tier>, name: &str) -> BoardError {
     BoardError::SlotTaken(match tier {

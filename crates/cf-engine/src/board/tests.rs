@@ -898,11 +898,7 @@ fn a_member_is_taken_off_the_team_with_its_backup_and_not_while_it_holds_work() 
     board.member_backup(&you, &project, "w2", None, &runs_on("codex"), "p-b2").unwrap();
     board.member_remove(&you, &project, "w2-backup").unwrap();
     assert!(board.ledger().member_by_name(project.id, "w2").unwrap().is_some());
-    assert!(board
-        .member_remove(&you, &project, "lead1")
-        .unwrap_err()
-        .to_string()
-        .contains("a lead is not taken off the team"));
+    assert!(board.member_remove(&you, &project, "lead1").unwrap_err().to_string().contains("at least one coordinator"));
     assert!(board.member_remove(&lead, &project, "w2").is_err(), "the person's alone");
 }
 
@@ -3439,4 +3435,183 @@ fn batch_task_views_and_message_views_match_single_item_views_including_departed
     let expected_msgs: Vec<_> = messages.iter().map(|m| demo.board.message_view(m).unwrap()).collect();
     let batched_msgs = demo.board.message_views(demo.project.id, &messages).unwrap();
     assert_eq!(batched_msgs, expected_msgs);
+}
+
+#[test]
+fn adding_a_chief_to_a_leads_only_project_takes_no_existing_work_from_leads() {
+    let (board, project, lead1) = tiered(&[("w1", MemberRole::Worker, Tier::Standard, "pi")]);
+    let you = Caller::Person;
+    let lead2 =
+        Caller::Member(board.member_add(&you, &project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap());
+    let f1 = board.ledger().open_task_of(member_of(&lead1).id).unwrap().unwrap();
+    let w_task =
+        board.task_new_routed(&lead1, &project, "Subtask 1", "Do it", MemberRole::Worker, Tier::Standard).unwrap();
+    let w1 = board.caller(Some("p-w1")).unwrap();
+    let q = board.ask(&w1, Some(w_task.id), "Which format?").unwrap();
+    assert_eq!(q.to, Party::Member(member_of(&lead1).id));
+
+    // Add a Chief mid-flight: neither lead1's feature nor its worker task moves away.
+    let chief =
+        Caller::Member(board.member_add(&you, &project, "chief", MemberRole::Chief, "pi", None, &[], "p-ch").unwrap());
+    assert_eq!(board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(member_of(&lead1).id));
+    assert_eq!(
+        board.owner_of(&board.ledger().task(w_task.id).unwrap().unwrap()).unwrap(),
+        Party::Member(member_of(&lead1).id)
+    );
+
+    // lead1 still answers its worker, accepts its worker's task, and finishes F1; F1's result now
+    // routes to the newly added Chief!
+    board.answer(&lead1, &project, q.id, "JSON").unwrap();
+    board.task_finish(&w1, Some(w_task.id), "done").unwrap();
+    let acc = board.may_accept(&lead1, &project, w_task.id).unwrap();
+    board.accepted(acc.id).unwrap();
+    board.task_finish(&lead1, Some(f1.id), "F1 complete").unwrap();
+    let chief_unread = board.ledger().unread_for_member(member_of(&chief).id).unwrap();
+    assert_eq!(chief_unread.len(), 1);
+    assert_eq!(chief_unread[0].kind, MessageKind::Result);
+    assert_eq!(chief_unread[0].task_id, Some(f1.id));
+    // lead2 was untouched.
+    assert!(board.ledger().unread_for_member(member_of(&lead2).id).unwrap().is_empty());
+}
+
+#[test]
+fn removing_a_coordinator_requires_another_coordinator_and_explicit_handover_for_open_work() {
+    let demo = demo();
+    let you = Caller::Person;
+    let lead1_m =
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap();
+    let lead2_m =
+        demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap();
+    let lead1 = Caller::Member(lead1_m.clone());
+    let lead2 = Caller::Member(lead2_m.clone());
+
+    // Create a reopened feature F0, an open feature F1, a delegated worker task W1, a worker
+    // question Q1 that lead1 has ALREADY read (but not answered!), and an unread note N1.
+    let f0 = demo.board.feature_open(&lead1, &demo.project, "Reopened feat", "Old").unwrap();
+    demo.board.task_finish(&lead1, Some(f0.id), "first try").unwrap();
+    demo.board.rework(&demo.chief, &demo.project, f0.id, "fix edge case").unwrap();
+
+    let f1 = demo.board.feature_open(&lead1, &demo.project, "Active feat", "New").unwrap();
+    let w_task = demo.board.task_new_given(&lead1, &demo.project, "Worker job", "Do it", "w1").unwrap();
+    let q1 = demo.board.ask(&demo.worker, Some(w_task.id), "Which port?").unwrap();
+    // Simulate lead1 reading Q1 without answering it yet!
+    demo.board.ledger().mark_read(&[q1.id], 5_000).unwrap();
+    let n1 = demo.board.say(&demo.chief, &demo.project, "lead1", "Keep it simple").unwrap();
+
+    // Without --handover, removal is refused and names what is open.
+    let err = demo.board.member_remove_with(&you, &demo.project, "lead1", None).unwrap_err().to_string();
+    assert!(err.contains(&task_label(f0.id)), "{err}");
+    assert!(err.contains(&task_label(f1.id)), "{err}");
+    assert!(err.contains(&task_label(w_task.id)), "{err}");
+    assert!(err.contains("--handover"), "{err}");
+
+    // Handover to self or to a worker is refused.
+    assert!(demo.board.member_remove_with(&you, &demo.project, "lead1", Some("lead1")).is_err());
+    assert!(demo.board.member_remove_with(&you, &demo.project, "lead1", Some("w1")).is_err());
+
+    // Handover to lead2 transfers everything atomically and sends a Handover summary message.
+    let removal = demo.board.member_remove_with(&you, &demo.project, "lead1", Some("lead2")).unwrap();
+    assert_eq!(removal.handed_over_to.as_ref().map(|m| m.name.as_str()), Some("lead2"));
+    assert_eq!(removal.handed_over_tasks, 3);
+    assert!(removal.handed_over_messages >= 2);
+    assert!(demo.board.ledger().member_by_name(demo.project.id, "lead1").unwrap().is_none());
+
+    // Features and delegated task now belong to lead2.
+    assert_eq!(demo.board.ledger().task(f0.id).unwrap().unwrap().assignee, Some(lead2_m.id));
+    assert_eq!(demo.board.ledger().task(f1.id).unwrap().unwrap().assignee, Some(lead2_m.id));
+    let w_after = demo.board.ledger().task(w_task.id).unwrap().unwrap();
+    assert_eq!(w_after.given_by, Some(lead2_m.id));
+    assert_eq!(demo.board.owner_of(&w_after).unwrap(), Party::Member(lead2_m.id));
+
+    // lead2's inbox contains the Handover message, Q1 (marked unread again!), and N1.
+    let l2_unread = demo.board.ledger().unread_for_member(lead2_m.id).unwrap();
+    assert!(l2_unread.iter().any(|m| m.kind == MessageKind::Handover && m.body.contains("lead1")));
+    assert!(l2_unread.iter().any(|m| m.id == q1.id));
+    assert!(l2_unread.iter().any(|m| m.id == n1.id));
+
+    // lead2 can answer the read-but-unanswered question Q1, accept W1, and finish both F0 and F1!
+    demo.board.answer(&lead2, &demo.project, q1.id, "Use 8080").unwrap();
+    demo.board.task_finish(&demo.worker, Some(w_task.id), "port 8080 set").unwrap();
+    let acc = demo.board.may_accept(&lead2, &demo.project, w_task.id).unwrap();
+    demo.board.accepted(acc.id).unwrap();
+    // Holding two open/reopened features requires naming which one to finish.
+    assert!(demo.board.task_finish(&lead2, None, "ambiguous").is_err());
+    demo.board.task_finish(&lead2, Some(f0.id), "F0 fixed").unwrap();
+    demo.board.task_finish(&lead2, Some(f1.id), "F1 done").unwrap();
+
+    // Idle coordinator (chief, once inbox read) can be removed when lead2 remains; removing the
+    // last coordinator (lead2) is refused.
+    let ch_msgs: Vec<i64> =
+        demo.board.ledger().unread_for_member(member_of(&demo.chief).id).unwrap().iter().map(|m| m.id).collect();
+    demo.board.ledger().mark_read(&ch_msgs, 6_000).unwrap();
+    demo.board.member_remove_with(&you, &demo.project, "chief", None).unwrap();
+    let last_err = demo.board.member_remove_with(&you, &demo.project, "lead2", None).unwrap_err().to_string();
+    assert!(last_err.contains("at least one coordinator"), "{last_err}");
+}
+
+#[test]
+fn chief_inheriting_a_leads_feature_can_finish_it_and_deliver_result_to_person() {
+    let demo = demo();
+    let you = Caller::Person;
+    let lead1 = Caller::Member(
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap(),
+    );
+    let f1 = demo.board.feature_open(&lead1, &demo.project, "Core feature", "Ship it").unwrap();
+    demo.board.member_remove_with(&you, &demo.project, "lead1", Some("chief")).unwrap();
+
+    let finished = demo.board.task_finish(&demo.chief, Some(f1.id), "shipped by chief").unwrap();
+    assert_eq!(finished.state, TaskState::Finished);
+    let for_you = demo.board.ledger().unread_for_person(demo.project.id).unwrap();
+    assert_eq!(for_you.len(), 1);
+    assert_eq!(for_you[0].kind, MessageKind::Result);
+    assert_eq!(for_you[0].task_id, Some(f1.id));
+    assert!(demo
+        .board
+        .ledger()
+        .unread_for_member(member_of(&demo.chief).id)
+        .unwrap()
+        .iter()
+        .all(|m| m.kind != MessageKind::Result));
+}
+
+#[test]
+fn two_leads_with_overlapping_work_cannot_accept_or_rework_each_others_tasks() {
+    let demo = demo();
+    let you = Caller::Person;
+    let lead1 = Caller::Member(
+        demo.board.member_add(&you, &demo.project, "lead1", MemberRole::Lead, "pi", None, &[], "p-l1").unwrap(),
+    );
+    let lead2 = Caller::Member(
+        demo.board.member_add(&you, &demo.project, "lead2", MemberRole::Lead, "pi", None, &[], "p-l2").unwrap(),
+    );
+    let f1 = demo.board.feature_open(&lead1, &demo.project, "Edit shared.rs part A", "A").unwrap();
+    let f2 = demo.board.feature_open(&lead2, &demo.project, "Edit shared.rs part B", "B").unwrap();
+    let t1 = demo.board.task_new_given(&lead1, &demo.project, "Shared A", "Edit shared.rs", "w1").unwrap();
+    let t2 = demo.board.task_new_given(&lead2, &demo.project, "Shared B", "Edit shared.rs", "w1").unwrap();
+    demo.board.task_finish(&demo.worker, Some(t1.id), "A done").unwrap();
+    demo.board.task_finish(&demo.worker, Some(t2.id), "B done").unwrap();
+
+    // Neither lead can accept or rework the other's worker task; refusal names the actual owner.
+    let e1 = demo.board.may_accept(&lead2, &demo.project, t1.id).unwrap_err().to_string();
+    assert!(e1.contains("lead1"), "{e1}");
+    let e2 = demo.board.rework(&lead2, &demo.project, t1.id, "nope").unwrap_err().to_string();
+    assert!(e2.contains("lead1"), "{e2}");
+    let e3 = demo.board.may_accept(&lead1, &demo.project, t2.id).unwrap_err().to_string();
+    assert!(e3.contains("lead2"), "{e3}");
+    let e4 = demo.board.rework(&lead1, &demo.project, t2.id, "nope").unwrap_err().to_string();
+    assert!(e4.contains("lead2"), "{e4}");
+
+    // Each lead accepts its own task and finishes its own feature; neither can check the other's.
+    demo.board.accepted(demo.board.may_accept(&lead1, &demo.project, t1.id).unwrap().id).unwrap();
+    demo.board.accepted(demo.board.may_accept(&lead2, &demo.project, t2.id).unwrap().id).unwrap();
+    demo.board.task_finish(&lead1, Some(f1.id), "A shipped").unwrap();
+    demo.board.task_finish(&lead2, Some(f2.id), "B shipped").unwrap();
+    let e5 = demo.board.task_check(&lead1, &demo.project, f2.id, "tried").unwrap_err().to_string();
+    assert!(e5.contains("chief"), "{e5}");
+
+    // Chief independently checks both.
+    let c1 = demo.board.task_check(&demo.chief, &demo.project, f1.id, "verified A in shared.rs").unwrap();
+    let c2 = demo.board.task_check(&demo.chief, &demo.project, f2.id, "verified B in shared.rs").unwrap();
+    assert_eq!(c1.state, TaskState::Checked);
+    assert_eq!(c2.state, TaskState::Checked);
 }

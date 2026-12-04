@@ -216,6 +216,21 @@ describe("Project settings: the team's slots", () => {
     expect(calls.filter((call) => call.call === "memberStart")).toEqual([{ call: "memberStart", name: "w1" }]);
     expect(words(page.querySelector("[role=status]"))).toBe("w1 is ready to take tasks again.");
   });
+
+  it("removes a coordinator with explicit handover when another coordinator remains", async () => {
+    const multi = [
+      member("chief", { role: "chief", tier: null, roles: ["chief"] }),
+      member("lead1", { role: "lead", tier: null, roles: ["lead"] }),
+      member("lead2", { role: "lead", tier: null, roles: ["lead"] }),
+    ];
+    const page = await drawn(<ProjectSettingsDialog bridge={bridge} board={board(multi)} onChanged={() => undefined} onClose={() => undefined} />);
+    await press(page, "Remove lead1");
+    const select = field(page, "Hand over work from lead1 to") as HTMLSelectElement;
+    expect([...select.options].map((o) => o.value)).toEqual(["chief", "lead2"]);
+    set(select, "lead2");
+    await press(page, "Confirm removing lead1");
+    expect(calls.filter((call) => call.call === "memberRemove")).toEqual([{ call: "memberRemove", name: "lead1", handover_to: "lead2" }]);
+  });
 });
 
 describe("Project settings: an empty slot given to a member of its tier", () => {

@@ -564,7 +564,7 @@ impl BoardRuntime {
                 let backup = board.member_backup(caller, project, &of, name.as_deref(), &runs, &pass)?;
                 Ok(BoardReply::Member { member: self.member_view(&backup, true)? })
             }
-            BoardCall::MemberRemove { name } => {
+            BoardCall::MemberRemove { name, handover_to } => {
                 let backup = board
                     .ledger()
                     .member_by_name(project.id, &name)?
@@ -572,15 +572,24 @@ impl BoardRuntime {
                     .map(|member| board.ledger().backup_of(member.id))
                     .transpose()?
                     .flatten();
-                let member = board.member_remove(caller, project, &name)?;
+                let removal = board.member_remove_with(caller, project, &name, handover_to.as_deref())?;
                 // What its terminals left on the screen goes with it, and all grants are revoked.
                 let now = SystemClock.now_ms();
-                for gone in std::iter::once(&member).chain(backup.as_ref()) {
+                for gone in std::iter::once(&removal.member).chain(backup.as_ref()) {
                     warn_err("revoke_member_grants", board.ledger().run_grant_revoke_all_for_member(gone.id, now));
                     self.end_panes_of(gone.id);
                     self.forget_slots_of(gone.id);
                 }
-                Ok(BoardReply::MemberRemoved { name: member.name, backup: backup.map(|backup| backup.name) })
+                if removal.handed_over_to.is_some() {
+                    self.wake.notify_one();
+                }
+                Ok(BoardReply::MemberRemoved {
+                    name: removal.member.name,
+                    backup: backup.map(|backup| backup.name),
+                    handed_over_to: removal.handed_over_to.map(|to| to.name),
+                    handed_over_tasks: u32::try_from(removal.handed_over_tasks).unwrap_or(u32::MAX),
+                    handed_over_messages: u32::try_from(removal.handed_over_messages).unwrap_or(u32::MAX),
+                })
             }
             BoardCall::MemberAdd { name, role, tier, harness, model, effort, read, args } => {
                 self.known_harness(&harness)?;

@@ -1,9 +1,10 @@
-use cf_ledger::{Member, NewMember, NewMessage, Party, Project};
-use cf_proto::board::{task_label, BOARD, PERSON};
+use cf_ledger::{Member, NewMember, NewMessage, Party, Project, Task};
+use cf_proto::board::{message_label, task_label, BOARD, PERSON};
 use cf_proto::{MemberRole, MessageKind, TaskState, Tier};
 
 use super::{
-    image_designer_runs, member_name_is_plain, refused, slot_taken, Board, BoardError, Caller, Runs, MOST_LEADS,
+    image_designer_runs, member_name_is_plain, refused, slot_taken, Board, BoardError, Caller, MemberRemoval, Runs,
+    MOST_LEADS,
 };
 use crate::text;
 
@@ -441,12 +442,24 @@ impl Board {
         Ok(self.ledger.member_add(&new, self.now())?)
     }
 
-    /// Takes a member that takes tasks off the team, its backup with it, or a backup alone.
-    /// Its row is kept, for what it did on the board, and its pass is no one's: the same name
-    /// added again comes back as it. Not while it or its backup holds a task not yet accepted.
-    /// A task waiting for a slot it held waits on, for whoever takes the slot. Not the Chief
-    /// or a lead. The person's alone.
+    /// Takes a member off the team (a taking member with its backup, a backup alone, or an idle
+    /// coordinator when another active coordinator remains). For removing a coordinator with open
+    /// work or pending messages, use [`Board::member_remove_with`]. The person's alone.
     pub fn member_remove(&self, caller: &Caller, project: &Project, name: &str) -> Result<Member, BoardError> {
+        Ok(self.member_remove_with(caller, project, name, None)?.member)
+    }
+
+    /// Takes a member off the team, with explicit atomic handover (`handover_to`) when removing
+    /// a Chief or a lead that holds open/reopened features, owns open tasks, or has unread
+    /// messages or unanswered questions (`LEAD-15`). Refused if it would leave the project with
+    /// zero active coordinators or strand open work/messages. The person's alone.
+    pub fn member_remove_with(
+        &self,
+        caller: &Caller,
+        project: &Project,
+        name: &str,
+        handover_to: Option<&str>,
+    ) -> Result<MemberRemoval, BoardError> {
         Self::person_only(caller, "take a team member off the team")?;
         self.ledger.atomic(|| {
             let member = self
@@ -454,10 +467,10 @@ impl Board {
                 .member_by_name(project.id, name)?
                 .ok_or_else(|| BoardError::NotFound(format!("no team member is named {name}")))?;
             if member.role.coordinates() {
-                return refused(format!(
-                    "a {} is not taken off the team: its work is the project's. Stop it (cf4 team stop {name}) to keep it from being started",
-                    member.role.name()
-                ));
+                return self.remove_coordinator_as_one(project, member, handover_to);
+            }
+            if handover_to.is_some() {
+                return refused("handover (--handover) applies only when removing the Chief or a lead");
             }
             let backup = match member.backup_of {
                 Some(_) => None,
@@ -493,8 +506,151 @@ impl Board {
             }
             self.ledger.member_leave(member.id, self.now())?;
             self.place_waiting(project.id)?;
-            Ok(member)
+            Ok(MemberRemoval { member, handed_over_to: None, handed_over_tasks: 0, handed_over_messages: 0 })
         })
+    }
+
+    fn remove_coordinator_as_one(
+        &self,
+        project: &Project,
+        member: Member,
+        handover_to: Option<&str>,
+    ) -> Result<MemberRemoval, BoardError> {
+        let active_coordinators: Vec<Member> =
+            self.ledger.members(project.id)?.into_iter().filter(|m| m.role.coordinates()).collect();
+        if active_coordinators.len() <= 1 {
+            return refused(format!(
+                "cannot remove {}: a project must keep at least one coordinator (add another lead or Chief first, or stop it with: cf4 team stop {})",
+                member.name, member.name
+            ));
+        }
+        let mut features = self.ledger.open_tasks_of(member.id)?;
+        features.extend(self.ledger.reopened_of(member.id)?);
+        features.sort_by_key(|task| task.id);
+
+        let all_tasks = self.ledger.tasks(project.id)?;
+        let delegated: Vec<Task> = all_tasks
+            .into_iter()
+            .filter(|task| {
+                task.given_by == Some(member.id)
+                    && task.assignee != Some(member.id)
+                    && !matches!(task.state, TaskState::Finished | TaskState::Checked | TaskState::Cancelled)
+            })
+            .collect();
+
+        // Collect all unread inbox messages PLUS any unanswered questions addressed to this
+        // coordinator (even if already read) so no inbox or worker question is ever stranded.
+        let mut pending_msgs = self.ledger.unread_for_member(member.id)?;
+        let mut seen_msg_ids: std::collections::HashSet<i64> = pending_msgs.iter().map(|m| m.id).collect();
+        for question in self.ledger.unanswered_questions_to(member.id)? {
+            if seen_msg_ids.insert(question.id) {
+                pending_msgs.push(question);
+            }
+        }
+        pending_msgs.sort_by_key(|m| m.id);
+
+        let has_work = !features.is_empty() || !delegated.is_empty() || !pending_msgs.is_empty();
+
+        let target = match handover_to.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target_name) => {
+                let to = self
+                    .ledger
+                    .member_by_name(project.id, target_name)?
+                    .ok_or_else(|| BoardError::NotFound(format!("no team member is named {target_name}")))?;
+                if to.id == member.id {
+                    return refused(format!("cannot hand {}'s work over to itself", member.name));
+                }
+                if !to.role.coordinates() {
+                    return refused(format!(
+                        "{} is not a coordinator: hand open work over to the Chief or another lead",
+                        to.name
+                    ));
+                }
+                Some(to)
+            }
+            None => {
+                if has_work {
+                    let mut open_parts = Vec::new();
+                    if !features.is_empty() {
+                        let list: Vec<String> = features.iter().map(|t| task_label(t.id)).collect();
+                        open_parts.push(format!("open features: {}", list.join(", ")));
+                    }
+                    if !delegated.is_empty() {
+                        let list: Vec<String> = delegated.iter().map(|t| task_label(t.id)).collect();
+                        open_parts.push(format!("delegated tasks: {}", list.join(", ")));
+                    }
+                    if !pending_msgs.is_empty() {
+                        open_parts.push(format!(
+                            "{} unread/unanswered inbox message{}",
+                            pending_msgs.len(),
+                            if pending_msgs.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    let others: Vec<&str> =
+                        active_coordinators.iter().filter(|c| c.id != member.id).map(|c| c.name.as_str()).collect();
+                    return refused(format!(
+                        "cannot remove {} without a handover ({}): name the coordinator that inherits it with: cf4 team remove {} --handover <{}>",
+                        member.name,
+                        open_parts.join("; "),
+                        member.name,
+                        others.join("|")
+                    ));
+                }
+                None
+            }
+        };
+
+        let now = self.now();
+        let (handed_over_to, handed_over_tasks, handed_over_messages) = if let Some(to) = target.filter(|_| has_work) {
+            let mut feature_lines = Vec::with_capacity(features.len());
+            for task in &features {
+                self.ledger.task_set_assignee(task.id, Some(to.id), now)?;
+                feature_lines.push(format!("{} ({:?}): {}", task_label(task.id), task.state, task.title));
+            }
+            let mut delegated_lines = Vec::with_capacity(delegated.len());
+            for task in &delegated {
+                self.ledger.task_set_given_by(task.id, Some(to.id))?;
+                let holder = match task.assignee {
+                    Some(id) => format!("@{}", self.party_name(Party::Member(id))?),
+                    None => "unassigned".to_owned(),
+                };
+                delegated_lines.push(format!("{} ({:?}, {holder}): {}", task_label(task.id), task.state, task.title));
+            }
+            let pending_ids: Vec<i64> = pending_msgs.iter().map(|m| m.id).collect();
+            self.ledger.messages_transfer_to(&pending_ids, to.id)?;
+            let mut msg_lines = Vec::with_capacity(pending_msgs.len());
+            for msg in &pending_msgs {
+                let from = self.party_name(msg.from)?;
+                let first = msg.body.lines().next().unwrap_or("").trim();
+                msg_lines.push(format!("{} ({:?} from {from}): {first}", message_label(msg.id), msg.kind));
+            }
+            let body = text::coordinator_removal_handover(
+                member.role,
+                &member.name,
+                &feature_lines,
+                &delegated_lines,
+                &msg_lines,
+            );
+            self.send(
+                &NewMessage {
+                    project_id: project.id,
+                    to: Party::Member(to.id),
+                    from: Party::Board,
+                    task_id: None,
+                    kind: MessageKind::Handover,
+                    body: &body,
+                    reply_to: None,
+                },
+                now,
+            )?;
+            (Some(to), features.len() + delegated.len(), pending_msgs.len())
+        } else {
+            (None, 0, 0)
+        };
+
+        self.ledger.switch_clear(member.id)?;
+        self.ledger.member_leave(member.id, now)?;
+        Ok(MemberRemoval { member, handed_over_to, handed_over_tasks, handed_over_messages })
     }
 
     /// Turns a Chief's or a lead's "do with your own hands" on or off. When it changes, the

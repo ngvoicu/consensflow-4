@@ -441,8 +441,8 @@ describe("a project's menu and its dialogs", () => {
     const members = [member("w1", { args: ["-a", "never"] }), chief(), member("lead1", { role: "lead" }), member("w2", { harness: "pi", model: null, tier: "complex" })];
     const page = drawn(<ProjectSettingsDialog bridge={bridge} board={board(members)} onChanged={nothing} onClose={nothing} />);
     expect(text(page.querySelector("h2"))).toBe("Project settings");
-    expect(texts(page, ".staff tbody tr")).toEqual(["Chief of Staff chiefClaude Code · opusChange", "@lead1 leadCodex · smallChange"]);
-    expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Change lead1"]);
+    expect(texts(page, ".staff tbody tr")).toEqual(["Chief of Staff chiefClaude Code · opusChangeRemove", "@lead1 leadCodex · smallChangeRemove"]);
+    expect([...page.querySelectorAll(".staff button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Change chief", "Remove chief", "Change lead1", "Remove lead1"]);
     expect(texts(page, "td[aria-label='the standard worker slot'] .slot-card .member-meta")).toEqual(["Codex · small · its own arguments: -a never", "not running"]);
     expect(texts(page, "td[aria-label='the complex worker slot'] .slot-card .member-meta")).toEqual(["Pi · its own model", "not running"]);
     expect(page.querySelector("button[aria-label='Edit w1']")).not.toBeNull();

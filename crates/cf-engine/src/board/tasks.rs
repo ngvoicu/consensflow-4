@@ -439,15 +439,22 @@ impl Board {
     /// A task a lead holds is its feature: it answers to the project's Chief, or with no
     /// Chief to the person, and never to the lead itself, whoever opened it.
     pub fn owner_of(&self, task: &Task) -> Result<Party, BoardError> {
-        let held_by_a_lead = match task.assignee {
-            Some(holder) => self.ledger.member(holder)?.is_some_and(|member| member.role == MemberRole::Lead),
-            None => false,
+        let held_by_coordinator = match task.assignee {
+            Some(holder) => self.ledger.member(holder)?.filter(|member| member.role.coordinates()),
+            None => None,
         };
-        if let Some(giver) = task.given_by.filter(|_| !held_by_a_lead) {
+        if let Some(holder) = held_by_coordinator {
+            if holder.role == MemberRole::Chief {
+                return Ok(Party::Person);
+            }
+            return Ok(self.ledger.chief(task.project_id)?.map_or(Party::Person, |chief| Party::Member(chief.id)));
+        }
+        if let Some(giver) = task.given_by {
             let still_coordinates = self
                 .ledger
-                .member(giver)?
-                .is_some_and(|member| member.project_id == task.project_id && member.role.coordinates());
+                .members(task.project_id)?
+                .into_iter()
+                .any(|member| member.id == giver && member.role.coordinates());
             if still_coordinates {
                 return Ok(Party::Member(giver));
             }
@@ -647,12 +654,12 @@ impl Board {
                 "this team member holds no such task".to_owned()
             }));
         };
-        let a_lead = member.role == MemberRole::Lead;
+        let is_feature = member.role.coordinates();
         match task.state {
             TaskState::Queued | TaskState::Working | TaskState::Waiting => {}
-            TaskState::Reopened if a_lead => {}
+            TaskState::Reopened if is_feature => {}
             TaskState::Done => return refused(format!("{} is already reported as done", task_label(task.id))),
-            TaskState::Finished | TaskState::Checked if a_lead => {
+            TaskState::Finished | TaskState::Checked if is_feature => {
                 return refused(format!(
                     "{} is finished already: its result went on when you finished it. It comes back \
                      to you only if it is sent back",
@@ -670,9 +677,9 @@ impl Board {
         }
         let now = self.now();
         self.ledger.task_set_result(task.id, result.trim(), now)?;
-        // A lead's explicit finish is the feature's: it is finished, and the lead is free for
-        // its next at once. A worker's is a report, for whoever gave it to accept.
-        let reported = if a_lead { TaskState::Finished } else { TaskState::Done };
+        // A coordinator's explicit finish is the feature's: it is finished, and the coordinator
+        // is free for its next at once. A worker's is a report, for whoever gave it to accept.
+        let reported = if is_feature { TaskState::Finished } else { TaskState::Done };
         self.ledger.task_set_state(task.id, reported, now)?;
         self.step("a task reported, its result not yet queued");
         self.ledger.task_set_told(task.id, false)?;
@@ -686,7 +693,7 @@ impl Board {
                 from: Party::Member(member.id),
                 task_id: Some(task.id),
                 kind: MessageKind::Result,
-                body: &if member.role == MemberRole::Lead {
+                body: &if is_feature {
                     text::feature_result_body(&task_label(task.id), &member.name, result.trim(), to == Party::Person)
                 } else {
                     text::result_body(&task_label(task.id), result.trim())
@@ -695,7 +702,7 @@ impl Board {
             },
             now,
         )?;
-        if a_lead {
+        if is_feature {
             self.release_unblocked_dependents(task.id)?;
         }
         self.reread(task.id)
@@ -711,11 +718,10 @@ impl Board {
         name_it: &str,
         command: impl Fn(&str) -> String,
     ) -> Result<Option<Task>, BoardError> {
-        let in_hand = self.held_task(member)?;
-        if member.role != MemberRole::Lead {
-            return Ok(in_hand);
+        if !member.role.coordinates() {
+            return self.held_task(member);
         }
-        let mut open: Vec<Task> = in_hand.into_iter().collect();
+        let mut open = self.ledger.open_tasks_of(member.id)?;
         open.extend(self.ledger.reopened_of(member.id)?);
         if open.len() < 2 {
             return Ok(open.pop());

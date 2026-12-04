@@ -963,6 +963,42 @@ pub fn handover_body(h: &Handover<'_>) -> String {
     out
 }
 
+/// Hand-over message delivered to the inheriting coordinator when the person removes another
+/// coordinator (`Chief` or `Lead`) with open work or pending messages (`LEAD-15`).
+pub fn coordinator_removal_handover(
+    removed_role: MemberRole,
+    removed_name: &str,
+    features: &[String],
+    delegated: &[String],
+    messages: &[String],
+) -> String {
+    let who = role_object(removed_role, removed_name);
+    let mut out = format!(
+        "The person removed {who} from the team and handed its open work over to you. You now own \
+         what is listed below and receive all results, questions and follow-ups for it.\n"
+    );
+    if !features.is_empty() {
+        out.push_str("\nFeatures now assigned to you:\n");
+        for line in features {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !delegated.is_empty() {
+        out.push_str("\nDelegated tasks now owned by you:\n");
+        for line in delegated {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    if !messages.is_empty() {
+        out.push_str("\nPending messages and unanswered questions moved to your inbox:\n");
+        for line in messages {
+            out.push_str(&format!("- {line}\n"));
+        }
+    }
+    out.push_str("\nInspect the board (`cf4 board`) and continue or answer each item in order.");
+    out
+}
+
 fn capitalised(words: &str) -> String {
     let mut chars = words.chars();
     chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()

@@ -439,10 +439,18 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             ),
             None => format!("Team member {} ({}) is on the board.\n", member.name, member.harness),
         },
-        BoardReply::MemberRemoved { name, backup } => match backup {
-            Some(backup) => format!("{name} is taken off the team, and its backup {backup} with it.\n"),
-            None => format!("{name} is taken off the team.\n"),
-        },
+        BoardReply::MemberRemoved { name, backup, handed_over_to, handed_over_tasks, handed_over_messages } => {
+            match (backup, handed_over_to) {
+                (Some(backup), _) => format!("{name} is taken off the team, and its backup {backup} with it.\n"),
+                (None, Some(to)) => format!(
+                    "{name} is taken off the team; open work handed over to @{to} ({handed_over_tasks} task{}, \
+                     {handed_over_messages} message{}).\n",
+                    if *handed_over_tasks == 1 { "" } else { "s" },
+                    if *handed_over_messages == 1 { "" } else { "s" },
+                ),
+                (None, None) => format!("{name} is taken off the team.\n"),
+            }
+        }
         BoardReply::History { text, .. } => text.clone(),
         BoardReply::MemberSwitched { member } => match &member.switching_to {
             Some(to) => format!(

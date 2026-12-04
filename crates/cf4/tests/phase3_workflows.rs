@@ -128,6 +128,39 @@ impl MiniHost {
         Self { _tmp: tmp, home, socket, ledger_path, project_dir, shutdown, task }
     }
 
+    async fn restart(&mut self) {
+        let _ = self.shutdown.send(true);
+        let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
+        let _ = task.await;
+        let _ = std::fs::remove_file(&self.socket);
+        let env = Env::from_pairs([
+            ("HOME", self.home.to_string_lossy().as_ref()),
+            ("CONSENSFLOW4_HOME", self.home.to_string_lossy().as_ref()),
+            ("PATH", "/usr/bin:/bin"),
+        ]);
+        let server = HostServer::new(&self.socket).with_board(BoardConfig {
+            ledger_path: self.ledger_path.clone(),
+            launches_root: self.home.join("launches"),
+            cf4: PathBuf::from(env!("CARGO_BIN_EXE_cf4")),
+            env,
+            harnesses: vec![IdleHarness::boxed("mcp-idle", true), IdleHarness::boxed("cli-idle", false)],
+            leftovers: Leftovers::ListOnly,
+            crash_at: None,
+        });
+        self.shutdown = server.shutdown_handle();
+        self.task = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if HostClient::connect(&self.socket, "ready").await.is_ok() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "MiniHost failed to restart");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn stop(self) {
         let _ = self.shutdown.send(true);
         let _ = self.task.await;
@@ -526,4 +559,143 @@ fn dag_cycle_detection_and_coordinator_attention_work() {
         "{}",
         notes[0].body
     );
+}
+
+/// End-to-end host + CLI verification of `LEAD-15` (coordinator removal with explicit atomic
+/// handover) and `LEAD-11` (host restart preserving stopped Chief and pending offline feature
+/// results delivered exactly once on resume).
+#[tokio::test]
+async fn coordinator_removal_handover_and_offline_chief_recovery_over_real_host() {
+    let mut host = MiniHost::start().await;
+    let dir = host.project_dir.to_string_lossy().into_owned();
+    let (client, _) = HostClient::connect(&host.socket, "person").await.unwrap();
+
+    let slug =
+        match board_call(&client, None, None, BoardCall::ProjectAdd { dir, name: Some("Leads15".to_owned()) }).await {
+            HostResponse::Board { reply } => match *reply {
+                BoardReply::Project { project } => project.slug,
+                other => panic!("unexpected: {other:?}"),
+            },
+            other => panic!("unexpected: {other:?}"),
+        };
+    for (name, role, tier) in [
+        ("chief", MemberRole::Chief, None),
+        ("lead1", MemberRole::Lead, None),
+        ("lead2", MemberRole::Lead, None),
+        ("w1", MemberRole::Worker, Some(Tier::Standard)),
+    ] {
+        let resp = board_call(
+            &client,
+            None,
+            Some(&slug),
+            BoardCall::MemberAdd {
+                name: name.to_owned(),
+                role,
+                tier,
+                harness: "cli-idle".to_owned(),
+                model: None,
+                effort: None,
+                read: None,
+                args: Vec::new(),
+            },
+        )
+        .await;
+        assert!(matches!(resp, HostResponse::Board { .. }), "{name}: {resp:?}");
+    }
+
+    // Start chief, lead1, and lead2, then stop chief so feature finishes queue offline.
+    for who in ["chief", "lead1", "lead2"] {
+        let (code, _, err) = host.run_cf4(&["team", "start", who], &[], "").await;
+        assert_eq!(code, 0, "start {who} failed: {err}");
+    }
+    let lead1_grant = wait_live_grant(&host.home, &slug, "lead1", None).await;
+    let lead2_grant = wait_live_grant(&host.home, &slug, "lead2", None).await;
+    let _ = wait_live_grant(&host.home, &slug, "chief", None).await;
+    let (code, _, err) = host.run_cf4(&["team", "stop", "chief"], &[], "").await;
+    assert_eq!(code, 0, "stop chief failed: {err}");
+    let _ = std::fs::remove_file(host.home.join("launches").join(&slug).join("chief").join("grant.txt"));
+
+    // lead1 opens feature T-1 and delegates task T-2 to w1; w1 asks lead1 a question.
+    let (code, _, err) = host
+        .run_cf4(&["feature", "open", "Auth", "--brief", "Implement auth"], &[("CF4_MEMBER", &lead1_grant)], "")
+        .await;
+    assert_eq!(code, 0, "feature open failed: {err}");
+    let (code, _, err) = host
+        .run_cf4(
+            &["task", "new", "Token helper", "--brief", "Write token helper", "--tier", "standard"],
+            &[("CF4_MEMBER", &lead1_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "task new failed: {err}");
+    let w1_grant = wait_live_grant(&host.home, &slug, "w1", Some(2)).await;
+    let (code, _, err) = host.run_cf4(&["ask", "HS256 or EdDSA?"], &[("CF4_MEMBER", &w1_grant)], "").await;
+    assert_eq!(code, 0, "worker ask failed: {err}");
+
+    // Removing lead1 WITHOUT --handover must be refused, naming T-1 and T-2.
+    let (code, _, err) = host.run_cf4(&["team", "remove", "lead1"], &[], "").await;
+    assert_ne!(code, 0, "expected refusal without --handover");
+    assert!(err.contains("T-1") && err.contains("T-2") && err.contains("--handover"), "{err}");
+
+    // Removing lead1 WITH --handover lead2 succeeds, revokes lead1's grant, and hands over to lead2.
+    let (code, out, err) = host.run_cf4(&["team", "remove", "lead1", "--handover", "lead2"], &[], "").await;
+    assert_eq!(code, 0, "remove with handover failed: {err}");
+    assert!(out.contains("handed over to @lead2"), "{out}");
+
+    // lead1's revoked grant is now refused on mutations.
+    let (code, _, _) = host.run_cf4(&["say", "person", "still alive?"], &[("CF4_MEMBER", &lead1_grant)], "").await;
+    assert_ne!(code, 0, "departed coordinator's grant must be rejected");
+
+    // lead2 reads its inbox: receives the Handover first, then w1's question, answers it, accepts T-2, and finishes T-1.
+    let (code, inbox1, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &lead2_grant)], "").await;
+    assert_eq!(code, 0, "lead2 inbox 1 failed: {err}");
+    assert!(inbox1.contains("lead1") && inbox1.contains("T-1"), "{inbox1}");
+
+    // Answer the transferred worker question from lead2 (find its m-<id> in the ledger).
+    let q_id = {
+        let ledger = Ledger::open(&host.ledger_path).unwrap();
+        let lead2 = ledger.member_by_name(1, "lead2").unwrap().unwrap();
+        let qs = ledger.unanswered_questions_to(lead2.id).unwrap();
+        assert_eq!(qs.len(), 1);
+        qs[0].id
+    };
+    let (code, _, err) =
+        host.run_cf4(&["answer", &format!("m-{q_id}"), "Use EdDSA"], &[("CF4_MEMBER", &lead2_grant)], "").await;
+    assert_eq!(code, 0, "lead2 answer failed: {err}");
+    let (code, _, err) =
+        host.run_cf4(&["task", "finish", "Implemented EdDSA helper"], &[("CF4_MEMBER", &w1_grant)], "").await;
+    assert_eq!(code, 0, "w1 finish failed: {err}");
+    let (code, _, err) = host.run_cf4(&["task", "accept", "T-2"], &[("CF4_MEMBER", &lead2_grant)], "").await;
+    assert_eq!(code, 0, "lead2 accept failed: {err}");
+    let (code, _, err) =
+        host.run_cf4(&["task", "finish", "T-1", "Auth complete"], &[("CF4_MEMBER", &lead2_grant)], "").await;
+    assert_eq!(code, 0, "lead2 finish T-1 failed: {err}");
+
+    // Restart the host completely while chief is still stopped with T-1's feature result pending (`LEAD-11`).
+    drop(client);
+    host.restart().await;
+
+    // After restart, project opens paused and chief stays stopped even after `project resume`.
+    let (code, out, err) = host.run_cf4(&["project", "resume"], &[], "").await;
+    assert_eq!(code, 0, "project resume failed: {err}");
+    assert!(!out.contains("chief"), "stopped chief must not start on resume: {out}");
+
+    // Starting chief brings the pending feature result once, allowing independent `task check`.
+    let (code, _, err) = host.run_cf4(&["team", "start", "chief"], &[], "").await;
+    assert_eq!(code, 0, "chief start failed: {err}");
+    let chief_grant = wait_live_grant(&host.home, &slug, "chief", None).await;
+    let (code, ch_inbox, err) = host.run_cf4(&["inbox"], &[("CF4_MEMBER", &chief_grant)], "").await;
+    assert_eq!(code, 0, "chief inbox failed: {err}");
+    assert!(ch_inbox.contains("T-1") && ch_inbox.contains("Auth complete"), "{ch_inbox}");
+
+    let (code, _, err) = host
+        .run_cf4(
+            &["task", "check", "T-1", "Verified EdDSA auth helper after restart"],
+            &[("CF4_MEMBER", &chief_grant)],
+            "",
+        )
+        .await;
+    assert_eq!(code, 0, "chief task check failed: {err}");
+
+    host.stop().await;
 }

@@ -702,11 +702,16 @@ pub enum BoardCall {
         #[serde(default)]
         args: Vec<String>,
     },
-    /// Takes a member that takes tasks off the team, its backup with it, or a backup alone;
-    /// not while it holds a task not yet accepted. The Chief and a lead are not taken off. The
-    /// person's alone.
+    /// Takes a member off the team (a taking member with its backup, a backup alone, or a
+    /// coordinator with explicit `handover_to` whenever it holds open work or unread messages,
+    /// provided another active coordinator remains, `LEAD-15`). The person's alone.
     MemberRemove {
         name: String,
+        /// Active coordinator that inherits open features, owned tasks, and pending messages
+        /// when removing a Chief or a lead (`LEAD-15`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        handover_to: Option<String>,
     },
     /// Ends a member's terminal and keeps it from being started for a message, until
     /// `MemberStart`. The person's alone.
@@ -909,10 +914,18 @@ pub enum BoardReply {
         /// could not be ended, or the board could not tell.
         all_ended: bool,
     },
-    /// A team member taken off the team, and its backup that went with it.
+    /// A team member taken off the team, its backup that went with it, and any coordinator
+    /// handover summary (`LEAD-15`).
     MemberRemoved {
         name: String,
         backup: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        handed_over_to: Option<String>,
+        #[serde(default)]
+        handed_over_tasks: u32,
+        #[serde(default)]
+        handed_over_messages: u32,
     },
     /// The member is no longer stopped. Its terminal is up when `member.running`; when it could
     /// not be started, `failed` says why, and that is a failure to whoever asked.

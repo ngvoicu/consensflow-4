@@ -25,7 +25,7 @@ const runsOnLine = (member: MemberView) => {
   ].join("");
 };
 
-function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void }) {
+function MemberLine({ member, onEdit, onRemove }: { member: MemberView; onEdit: () => void; onRemove?: (() => void) | undefined }) {
   return (
     <tr>
       <td>
@@ -40,6 +40,11 @@ function MemberLine({ member, onEdit }: { member: MemberView; onEdit: () => void
         <button type="button" className="quiet-button" onClick={onEdit} aria-label={`Change ${member.name}`}>
           Change
         </button>
+        {onRemove ? (
+          <button type="button" className="quiet-button" onClick={onRemove} aria-label={`Remove ${member.name}`}>
+            Remove
+          </button>
+        ) : null}
       </td>
     </tr>
   );
@@ -155,6 +160,37 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
   // The Chief or a lead whose Switch is being asked for.
   const [switching, setSwitching] = useState<string | null>(null);
   const switchingMember = board.members.find((member) => member.name === switching);
+  // Coordinator being removed with explicit handover target (`LEAD-15`).
+  const [removingCoord, setRemovingCoord] = useState<{ name: string; handoverTo: string } | null>(null);
+
+  const confirmRemoveCoordinator = async () => {
+    if (!removingCoord) {
+      return;
+    }
+    setBusy(true);
+    setRefusal(null);
+    setSaid(null);
+    const call: Parameters<typeof ask>[2] = removingCoord.handoverTo
+      ? { call: "memberRemove", name: removingCoord.name, handover_to: removingCoord.handoverTo }
+      : { call: "memberRemove", name: removingCoord.name };
+    const answer = await ask(bridge, project.slug, call);
+    setBusy(false);
+    if (!answer.ok) {
+      setRefusal(answer.why);
+      return;
+    }
+    if (answer.reply.reply === "memberRemoved" && answer.reply.handed_over_to) {
+      const tasks = answer.reply.handed_over_tasks;
+      const msgs = answer.reply.handed_over_messages;
+      setSaid(
+        `${removingCoord.name} is taken off the team; open work handed over to @${answer.reply.handed_over_to} (${tasks} task${tasks === 1 ? "" : "s"}, ${msgs} message${msgs === 1 ? "" : "s"}).`,
+      );
+    } else {
+      setSaid(`${removingCoord.name} is taken off the team.`);
+    }
+    setRemovingCoord(null);
+    onChanged();
+  };
 
   const save = async () => {
     if (!open || waits) {
@@ -353,10 +389,63 @@ export function ProjectSettingsDialog({ bridge, board, onChanged, onClose }: { b
               </thead>
               <tbody>
                 {coordinators.map((member) => (
-                  <MemberLine key={member.name} member={member} onEdit={() => setOpen({ member: member.name, draft: draftOf(member), role: member.role })} />
+                  <MemberLine
+                    key={member.name}
+                    member={member}
+                    onEdit={() => {
+                      setRemovingCoord(null);
+                      setOpen({ member: member.name, draft: draftOf(member), role: member.role });
+                    }}
+                    onRemove={
+                      coordinators.length > 1
+                        ? () => {
+                            const fallback = coordinators.find((c) => c.name !== member.name)?.name ?? "";
+                            setOpen(null);
+                            setRefusal(null);
+                            setRemovingCoord({ name: member.name, handoverTo: fallback });
+                          }
+                        : undefined
+                    }
+                  />
                 ))}
               </tbody>
             </table>
+          ) : null}
+          {removingCoord ? (
+            <form
+              className="staff-add"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void confirmRemoveCoordinator();
+              }}
+            >
+              <span className="staff-add-title">Remove {removingCoord.name}</span>
+              <p className="dialog-help">
+                Any open or reopened features, delegated tasks, unread messages, and unanswered questions move atomically to the coordinator you pick.
+              </p>
+              <label>
+                Hand over open work to
+                <select
+                  aria-label={`Hand over work from ${removingCoord.name} to`}
+                  value={removingCoord.handoverTo}
+                  onChange={(event) => setRemovingCoord({ ...removingCoord, handoverTo: event.target.value })}
+                >
+                  {coordinators
+                    .filter((c) => c.name !== removingCoord.name)
+                    .map((c) => (
+                      <option key={c.name} value={c.name}>
+                        @{c.name} ({c.role})
+                      </option>
+                    ))}
+                </select>
+              </label>
+              <button type="submit" className="primary-button" disabled={busy} aria-label={`Confirm removing ${removingCoord.name}`}>
+                Confirm remove
+              </button>
+              <button type="button" className="quiet-button" onClick={() => setRemovingCoord(null)}>
+                Cancel
+              </button>
+            </form>
           ) : null}
           <p className="dialog-help">
             The members that take tasks, by slot: a role and tier holds one team member, and a task given by role and tier goes to its slot&apos;s. A backup takes its member&apos;s task only when the member cannot run it.

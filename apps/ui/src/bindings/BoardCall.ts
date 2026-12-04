@@ -46,7 +46,12 @@ tools: boolean, } | { "call": "memberTier", name: string, tier: Tier, } | { "cal
 /**
  * The read of the harness's models the model was picked from.
  */
-read: string | null, args: Array<string>, } | { "call": "memberRemove", name: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "show" } | { "call": "say", to: string, body: string, 
+read: string | null, args: Array<string>, } | { "call": "memberRemove", name: string, 
+/**
+ * Active coordinator that inherits open features, owned tasks, and pending messages
+ * when removing a Chief or a lead (`LEAD-15`).
+ */
+handover_to?: string, } | { "call": "memberStop", name: string, } | { "call": "memberStart", name: string, } | { "call": "memberHands", name: string, own_hands: boolean, } | { "call": "show" } | { "call": "say", to: string, body: string, 
 /**
  * For a taking member holding multiple concurrent tasks, routes the note to that task's
  * terminal (`ARCH-19`).
