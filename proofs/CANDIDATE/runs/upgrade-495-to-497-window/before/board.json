@@ -1,0 +1,99 @@
+{
+  "reply": "board",
+  "board": {
+    "project": {
+      "slug": "upgrade-check",
+      "name": "Upgrade check",
+      "dir": "<run>/project",
+      "description": null,
+      "paused": false
+    },
+    "members": [
+      {
+        "name": "chief",
+        "role": "chief",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "chief"
+        ],
+        "backupOf": null,
+        "harness": "pi",
+        "model": "openai/gpt-5.6-luna",
+        "effort": null,
+        "modelName": "openai/gpt-5.6-luna",
+        "args": [],
+        "paneId": "ad47ea1b-8e54-48a0-9b7f-3a23fc8389c2",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "pi"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "ad47ea1b-8e54-48a0-9b7f-3a23fc8389c2",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "pi"
+            },
+            "held": null
+          }
+        ]
+      },
+      {
+        "name": "lead1",
+        "role": "lead",
+        "ownHands": false,
+        "tier": null,
+        "roles": [
+          "lead"
+        ],
+        "backupOf": null,
+        "harness": "devin",
+        "model": "adaptive",
+        "effort": null,
+        "modelName": "adaptive",
+        "args": [],
+        "paneId": "26dd2b83-f919-4841-823b-cffbf0bd4f59",
+        "running": true,
+        "status": {
+          "state": "done",
+          "app": "devin",
+          "msg": "Devin finished"
+        },
+        "unread": 0,
+        "held": null,
+        "stopped": false,
+        "startedOn": null,
+        "restartsAtRest": false,
+        "switchingTo": null,
+        "note": null,
+        "terminals": [
+          {
+            "task": null,
+            "paneId": "26dd2b83-f919-4841-823b-cffbf0bd4f59",
+            "running": true,
+            "status": {
+              "state": "done",
+              "app": "devin",
+              "msg": "Devin finished"
+            },
+            "held": null
+          }
+        ]
+      }
+    ],
+    "tasks": [],
+    "unreadForYou": 1,
+    "change": 22
+  }
+}

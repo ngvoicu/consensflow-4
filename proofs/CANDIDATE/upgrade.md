@@ -72,3 +72,17 @@ The same run on this build ([record](runs/upgrade-conversations-94a60f3/)): **pa
 **Then once more, for one fix.** After the install, the board was made to take Devin's export name only where Devin's log names the same session (`9e9c5c7`). The live Devin run passed again on it, 12 of 12. The upgrade run then started from the build now installed, 484, and put build 488 (`5367193`) over a copy of it ([record](runs/upgrade-484-to-head/)): **passed, U1 to U5.** The store's layout was 30 in both, so there was nothing to bring up and no copy to keep. The script now expects a copy only when the layout changes (`5367193`); it had failed on that assumption once. Build 489 (`c217112`: 488 and this proof's text) was installed over yours as before, and `codesign --verify --deep --strict` passed. Your Candidate was still not running. Your board is still at layout 28, made by build 382, so at its first open it is brought up as in the run with build 484 above, with a copy kept.
 
 **Build 495 (`b157dce`), installed on your "3 yes".** It adds agy's role as a standing rule and the host's fix for launch files in folders ([roles](role-as-instructions.md)). Nothing in the store changed since build 489, so the upgrade rehearsed above is the same one your board will take. Your Candidate was not running. Build 495 was put over it with `ditto`, and `codesign --verify --deep --strict` passed. Your board is still at layout 28, until you open the app.
+
+## Resume from the upgraded Candidate window (build 495 → 497, Mac, 2026-12-04)
+
+Verified **Resume** inside the real packaged `ConsensFlow4 Candidate.app` window (no test door, starting its own bundled `cf-host`) on a scratch copy of installed build 495 (`b157dce`) upgraded in place with `ditto` to packaged **build 497 (`f98850e`)** ([record](runs/upgrade-495-to-497-window/)): **passed, U1 to U5.** Your installed app (`/Applications/ConsensFlow4 Candidate.app`, build 495) and your board (`~/.consensflow4-candidate`, layout 28) were not touched.
+
+| Step | What happened |
+|---|---|
+| U1 | **Build 495 (`b157dce`)** on a scratch home created "Upgrade check" with a Pi Chief (`openai/gpt-5.6-luna`, conversation `b46a6ff4-7175-43d0-91c2-4f397af4e202`) and a Devin `lead1` (`adaptive`, conversation `exultant-brie`); each was given a word ("amber", "cobalt") and replied `KEPT`. |
+| U2 | Build 495's host was stopped cleanly (`cf4 host stop`, layout 30). |
+| U3 | Packaged **build 497 (`f98850e`)** (`target/candidate/ConsensFlow4 Candidate.app`) was put over the scratch copy with `ditto`; `codesign --verify --deep --strict` passed. |
+| U4 | Launched the real upgraded Candidate window (`ConsensFlow4 Candidate.app/Contents/MacOS/cf-desktop`) with `CONSENSFLOW4_HOME` set to the scratch home. Its bundled host opened the board with messages and project list byte-for-byte identical, project paused, and the **Resume** button visible in the `ConsensFlow4 Candidate` window. |
+| U5 | Pressed the real **Resume** button in the `ConsensFlow4 Candidate` window (`AXPress`). The project unpaused, both members resumed on the exact same conversation IDs (Devin now receiving its `SessionStart` role hook), the Pi Chief answered **AMBER** and Devin `lead1` answered **COBALT**, and each `cf4 history` showed `KEPT` then the recalled word in one continuous conversation. |
+
+**Settings files:** each kept its time. **Packaged build:** `target/candidate/ConsensFlow4 Candidate.app` (build 497 from `f98850e`, the exact build verified above; not yet installed over `/Applications/ConsensFlow4 Candidate.app`).

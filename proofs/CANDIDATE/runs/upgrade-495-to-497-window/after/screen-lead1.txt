@@ -1,0 +1,25 @@
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.16.16
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+❭ Read your board inbox with cf4 inbox.
+
+ ✓ cf4 inbox
+ ✓ cf4 say you "KEPT"
+
+ KEPT
+
+❭ Read your board inbox with cf4 inbox.
+
+ ✓ cf4 inbox
+ ✓ cf4 say you "COBALT"
+
+ COBALT
+
+ ⏺ <run>/project
+─────────────────────────── Read the Board Inbox with cf4 inbox ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+─────────────────────────────────────────────────────────────────
+Adaptive · bypass                             Context: 19k tokens

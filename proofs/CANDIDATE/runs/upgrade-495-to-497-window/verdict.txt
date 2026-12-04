@@ -1,0 +1,7 @@
+PASS  U1 old Candidate (build 495, b157dce): Pi Chief and Devin lead1 each kept a word in an existing conversation (1|pi|b46a6ff4-7175-43d0-91c2-4f397af4e202;2|devin|exultant-brie;)
+PASS  U2 old host stopped cleanly (layout 30)
+PASS  U3 upgraded scratch Candidate to build 497, f98850e with ditto; codesign --verify --deep --strict passed
+PASS  U4 upgraded Candidate window (build 497, f98850e, pid 27934) opened on old board (layout 30 -> 30): messages/projects identical, paused, Resume button visible (window=ConsensFlow4 Candidate buttons=Inbox (1) | New task | Project settings | Close | New project | Resume | Read it | LEADS AND TEAM 1 team member | Show @lead1's terminal | LEADS AND TEAM 1 team member | Show @lead1's terminal | LEADS AND TEAM 1 team member | LEADS AND TEAM 1 team member | LEADS AND TEAM 1 team member | LEADS AND TEAM 1 team member | LEADS AND TEAM 1 team member | LEADS AND TEAM 1 team member | Switch | History | Start it | Switch | History | Start it |  |  | )
+PASS  U5 pressed Resume inside upgraded Candidate window (pressed Resume in ConsensFlow4 Candidate): unpaused, same conversation IDs kept, Pi Chief answered AMBER and Devin lead1 answered COBALT, each history shows KEPT then the word
+NOTE  harness settings files: each kept its time
+VERDICT: passed

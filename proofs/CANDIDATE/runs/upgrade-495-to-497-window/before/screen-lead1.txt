@@ -1,0 +1,20 @@
+
+⠀⣴⣾⣶⡄⠀⠀⠀⠀
+⠀⠛⠿⠟⠻⣶⣾⣶⡄  Devin CLI
+⠀⣤⣶⣦⣴⠿⢿⠿⠃  v3000.16.16
+⠀⠻⢿⠿⠃⠀⠀⠀⠀
+
+ Pro · 78% remaining (resets in 1d 20h)
+
+❭ Read your board inbox with cf4 inbox.
+
+ ✓ cf4 inbox
+ ✓ cf4 say you "KEPT"
+
+ KEPT
+
+ ⏺ <run>/project
+────────────────────────────────────────────────────────────────────────────────── Read the Board Inbox with cf4 inbox ─
+❭ Ask Devin to build features, fix bugs, or work on your code
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Adaptive · bypass                                                                                    Context: 17k tokens

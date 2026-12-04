@@ -1,0 +1,9 @@
+m-1 · note from you to chief
+Keep this word for later: amber. Start no task and write to no one. Reply with exactly one line: KEPT.
+---
+m-2 · note from you to lead1
+Keep this word for later: cobalt. Start no task and write to no one. Reply with exactly one line: KEPT.
+---
+m-3 · note from lead1 to you
+KEPT
+---
