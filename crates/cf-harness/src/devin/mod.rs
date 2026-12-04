@@ -23,7 +23,7 @@ use cf_proto::models::{ModelChoice, ModelListing};
 use serde_json::Value;
 
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LaunchSpec,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LastReply, LaunchSpec,
     MemberLaunch, StatusSource,
 };
 
@@ -303,7 +303,7 @@ impl Harness for Devin {
             files: Vec::new(),
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
-            last_reply: None,
+            last_reply: Some(LastReply::FromRecord),
         }
     }
 }

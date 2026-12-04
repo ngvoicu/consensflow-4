@@ -12,7 +12,7 @@
 //! the session with the agent's first call, and takes it up with `muse resume`.
 
 use crate::{
-    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LaunchSpec,
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LastReply, LaunchSpec,
     MemberLaunch, StatusSource,
 };
 
@@ -95,12 +95,15 @@ const TAKES_A_VALUE: &[&str] = &[
 const MAY_TAKE_A_VALUE: &[&str] = &["-w", "--worktree"];
 
 /// The person's own arguments without their startup prompt: every option, with its value,
-/// and no word that is no option's. After a bare `--` all is the prompt. An option this list
-/// does not know is taken to have no value.
+/// and no word that is no option's. After a bare `--` all is the prompt. For an unknown flag,
+/// a following non-flag word is kept as its value when another flag (or `--`) appears later in
+/// the argument list, while a trailing non-flag word is dropped as a startup prompt (`ARCH-16`).
 fn options_only(own: &[String]) -> Vec<String> {
     let mut kept = Vec::with_capacity(own.len());
-    let mut words = own.iter().peekable();
-    while let Some(word) = words.next() {
+    let mut i = 0;
+    while i < own.len() {
+        let word = &own[i];
+        i += 1;
         if word == "--" {
             break;
         }
@@ -114,10 +117,14 @@ fn options_only(own: &[String]) -> Vec<String> {
         }
         let takes = TAKES_A_VALUE.contains(&word.as_str());
         let may = MAY_TAKE_A_VALUE.contains(&word.as_str());
-        if takes || (may && words.peek().is_some_and(|next| !next.starts_with('-'))) {
-            if let Some(value) = words.next() {
-                kept.push(value.clone());
-            }
+        let next_is_value = own.get(i).is_some_and(|next| !next.starts_with('-'));
+        let unknown_with_later_option = !takes
+            && !may
+            && next_is_value
+            && own.get(i + 1..).is_some_and(|rest| rest.iter().any(|w| w.starts_with('-')));
+        if (takes && i < own.len()) || (may && next_is_value) || unknown_with_later_option {
+            kept.push(own[i].clone());
+            i += 1;
         }
     }
     kept
@@ -126,7 +133,7 @@ fn options_only(own: &[String]) -> Vec<String> {
 /// How Muse Code's models are read, as the person could run it: its host, `muse serve`, over
 /// its own wire (MSP: JSON-RPC 2.0, one object a line), asked `model/list` after its
 /// `initialize`. No turn is asked for, and no allowance is spent.
-const MODELS_HOW: &str = "muse serve --provider meta --no-session-log: model/list";
+const MODELS_HOW: &str = "muse serve --no-session-log: model/list";
 
 /// What a failure of the read names the program as.
 const MODELS_WHAT: &str = "muse serve";
@@ -136,10 +143,9 @@ const MODELS_WHAT: &str = "muse serve";
 const MODELS_BUNDLED: &str =
     "Muse listed the models it ships, not the account's: it has no login here, or has not fetched its catalog yet";
 
-/// What `muse serve` is started with: its host with no log of its own session, which keeps it
-/// from writing a session's folder for a conversation that has none (ConsensFlow 3's
-/// `serve_args`). Muse Code's own login and config are read as the person's `muse` reads them.
-const SERVE_ARGS: [&str; 4] = ["serve", "--provider", "meta", "--no-session-log"];
+/// What `muse serve` is started with: its host with no log of its own session, letting Muse
+/// select whichever provider the user's own config chooses (`ARCH-16`).
+const SERVE_ARGS: [&str; 2] = ["serve", "--no-session-log"];
 
 /// Whether the model `id` names is a contributor model: `-contributor` ends it, or its
 /// description says what Meta does with what it sees.
@@ -462,7 +468,7 @@ impl Harness for Muse {
             files,
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
-            last_reply: None,
+            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -599,6 +605,11 @@ mod tests {
         assert_eq!(taken_up(&["--provider=auto", "--", "--not-an-option"]), with(&["--provider=auto"]));
         // Nothing of the person's is left out where there is no prompt.
         assert_eq!(taken_up(&["--echo-delay-ms", "5"]), with(&["--echo-delay-ms", "5"]));
+        // Unknown value-taking flags followed by another option retain their value (`ARCH-16`).
+        assert_eq!(
+            taken_up(&["--future-flag", "custom-value", "--verbose", "trailing prompt"]),
+            with(&["--future-flag", "custom-value", "--verbose"])
+        );
     }
 
     /// A first launch keeps the person's startup prompt: it begins the conversation.
@@ -896,7 +907,7 @@ mod tests {
         fn the_list_is_asked_of_a_host_after_its_initialize() {
             let mut read = read();
             assert_eq!(read.program, "muse");
-            assert_eq!(read.args, ["serve", "--provider", "meta", "--no-session-log"]);
+            assert_eq!(read.args, ["serve", "--no-session-log"]);
             assert_eq!(read.env, [("MUSE_NO_AUTO_UPDATE".to_owned(), "1".to_owned())]);
             assert!(
                 read.cwd.is_none()

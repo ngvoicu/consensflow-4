@@ -312,11 +312,13 @@ pub struct LaunchSpec {
     pub conversation: Named,
 }
 
-/// Where the agent's last reply is found as a turn ends.
+/// Where the agent's last reply is found as a turn ends (`ARCH-14`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LastReply {
-    /// In this file: its text, whole, put there in one move by something this launch added.
-    File(PathBuf),
+    /// Read the last `Who::Agent` entry from the harness's own conversation record via
+    /// `Harness::record_entries`, falling back to the OSC 7501 status line when the conversation
+    /// id is not yet known (e.g. turn 1 before session capture).
+    FromRecord,
     /// In the harness's own report that the turn ended, as that report's line of text:
     /// the first line of what the agent said.
     WithReport,
@@ -793,8 +795,11 @@ mod tests {
                     assert!(matches!(at, Ok(record::RecordAt::Under { .. })), "{id}: {at:?}");
                     assert!(harness.record_last_used(ran_on(id)).is_some(), "{id}");
                 }
-                // Its transcript, in the conversation's own folder; what model it ran on is not read.
-                "agy" => assert!(matches!(at, Ok(record::RecordAt::File(_))), "agy: {at:?}"),
+                "agy" => {
+                    assert!(matches!(at, Ok(record::RecordAt::File(_))), "agy: {at:?}");
+                    let agy_log = include_str!("../tests/fixtures/records/agy.jsonl");
+                    assert!(harness.record_last_used(agy_log).is_some(), "agy");
+                }
                 // Its export, beside the terminal's launch folder: none where no folder is named.
                 // What model it ran on is not read.
                 id => {
@@ -827,5 +832,42 @@ mod tests {
         // Listed, with another value: one more command allowed, a setting turned round.
         assert!(!listed(&flags, "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 *)"));
         assert!(!listed(&flags, "-c check=true"));
+    }
+
+    #[test]
+    fn all_six_adapters_satisfy_uniform_registry_and_last_reply_contract() {
+        let adapters = all();
+        assert_eq!(adapters.len(), 6);
+        let agent_env = vec![("CF4_MEMBER".to_owned(), "grant-1".to_owned())];
+        for harness in adapters {
+            let meta = harness.meta();
+            assert_eq!(meta.id, harness.id());
+            assert_eq!(meta.program, harness.program());
+            assert!(!meta.display_name.is_empty());
+            assert!(by_id(meta.id).is_some(), "by_id lookup failed for {}", meta.id);
+            assert!(meta.capabilities.has_model_listing, "{} lists models", meta.id);
+            assert!(meta.capabilities.has_history_record, "{} reads history records", meta.id);
+            assert!(meta.capabilities.has_refusal_detection, "{} detects quota/credit refusals", meta.id);
+            assert_eq!(meta.capabilities.can_generate_images, meta.id == "codex");
+            let spec = harness.launch(&MemberLaunch {
+                conversation: Some(Conversation::New { name: "sess-1" }),
+                model: None,
+                effort: None,
+                args: &[],
+                cwd: Path::new("/work/demo"),
+                launch_dir: Path::new("/launch/w1"),
+                cf4: Path::new("/bin/cf4"),
+                agent_env: &agent_env,
+                mcp: None,
+                role_brief: "You are a worker.",
+                own_settings: OwnSettings::None,
+            });
+            assert_eq!(
+                spec.last_reply,
+                Some(LastReply::FromRecord),
+                "{} must use unified LastReply::FromRecord",
+                meta.id
+            );
+        }
     }
 }

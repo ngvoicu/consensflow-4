@@ -536,6 +536,7 @@ pub fn reply(reply: &BoardReply) -> String {
             "{} is accepted: it is finished. Nothing in the project's folder was changed by accepting it.\n",
             task.id
         ),
+        BoardReply::RoleBrief { brief, .. } => format!("{}\n", brief.trim_end()),
     }
 }
 

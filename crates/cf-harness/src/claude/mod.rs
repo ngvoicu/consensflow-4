@@ -9,8 +9,8 @@
 mod record;
 
 use crate::{
-    sh_quoted, Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming,
-    InstallPaths, LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
+    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
+    LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
 };
 
 const FLAGS: &[Flag] = &[
@@ -19,7 +19,7 @@ const FLAGS: &[Flag] = &[
         why: "the board's MCP server, beside the person's own",
     },
     Flag {
-        flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
+        flag: "--allowedTools mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
         why: "the board's own tools, and the cf4 commands a team member has, named as allowed; \
               in the mode below nothing asks anyway",
     },
@@ -27,6 +27,11 @@ const FLAGS: &[Flag] = &[
         flag: "--append-system-prompt <the team member's role text>",
         why: "adds the team member's place on the board to Claude Code's own instructions; nothing \
               of them is replaced",
+    },
+    Flag {
+        flag: "--system-prompt-snapshot off",
+        why: "ensures an updated --append-system-prompt takes effect on --resume after team or \
+              own-hands edits instead of replaying a snapshotted prompt from turn 1",
     },
     Flag {
         flag: "--permission-mode bypassPermissions",
@@ -37,12 +42,11 @@ const FLAGS: &[Flag] = &[
               acceptance dialog)",
     },
     Flag {
-        flag: "--settings {\"hooks\":{\"Stop\":[run: cf4 turn-said <launch folder>/said.txt]}, \"permissions\":{\"defaultMode\":\"bypassPermissions\"}, \"skipDangerousModePermissionPrompt\":true}",
-        why: "settings for this launch, beside the person's own: one hook, which as a turn ends \
-              leaves the agent's last reply in a file so that the Chief can be told in the \
-              worker's own words (it prints nothing and never holds a turn); and, with the mode \
-              above, that mode without its one-time acceptance dialog. Claude Code takes one \
-              --settings: the team member's own is dropped",
+        flag: "--settings {\"permissions\":{\"defaultMode\":\"bypassPermissions\"}, \"skipDangerousModePermissionPrompt\":true}",
+        why: "settings for this launch, beside the person's own: enables bypassPermissions without \
+              its one-time acceptance dialog, without injecting Stop hooks that could clobber the \
+              user's own hooks (replies are read directly from Claude's transcript). Claude Code \
+              takes one --settings: the team member's own is dropped",
     },
     Flag {
         flag: "--session-id <a name the board made>",
@@ -65,7 +69,7 @@ const FLAGS: &[Flag] = &[
 ];
 
 /// The `cf4` commands a member's agent runs, as Claude Code's allow rules name them.
-const MEMBER_COMMANDS: &[&str] = &["inbox", "task *", "ask *", "answer *", "say *", "board"];
+const MEMBER_COMMANDS: &[&str] = &["inbox", "task *", "feature *", "history *", "ask *", "answer *", "say *", "board"];
 
 /// How Claude Code's models are read, as the person could run it: one `claude -p` over
 /// stream-json, asked its SDK's `initialize`, which lists the models and the efforts each takes.
@@ -328,22 +332,20 @@ impl Harness for Claude {
         args.push(allowed.join(","));
         args.push("--append-system-prompt".to_owned());
         args.push(member.role_brief.to_owned());
-        // What the agent said as its turn ended, by a hook in the launch's own settings (Claude
-        // Code takes one --settings). Acting without asking first, always: a member's own mode or settings are dropped
-        // before the launch (`pick_flags`). The mode's one-time acceptance dialog is skipped by
-        // the launch's own settings.
-        let said = member.launch_dir.join("said.txt");
+        // Disable system prompt snapshotting so updated role briefs (own_hands/team changes) take
+        // effect on --resume (`ARCH-15`). (Claude 2.1.336 only exposes `--append-system-prompt`
+        // interactively; `--append-system-prompt-file` is not a standalone interactive option.)
+        args.extend(["--system-prompt-snapshot".to_owned(), "off".to_owned()]);
+        // Acting without asking first, always: a member's own mode or settings are dropped before
+        // the launch (`pick_flags`). The mode's one-time acceptance dialog is skipped by the
+        // launch's own settings. No Stop hook is injected (`ARCH-14`): replies are read directly
+        // from Claude Code's own JSONL transcript so user hooks are never clobbered.
         args.extend(["--permission-mode".to_owned(), "bypassPermissions".to_owned()]);
         {
-            let command = format!(
-                "{} turn-said {}",
-                sh_quoted(&member.cf4.to_string_lossy()),
-                sh_quoted(&said.to_string_lossy())
-            );
-            let hook = serde_json::json!({ "type": "command", "command": command, "timeout": 5 });
-            let mut settings = serde_json::json!({ "hooks": { "Stop": [{ "hooks": [hook] }] } });
-            settings["permissions"] = serde_json::json!({ "defaultMode": "bypassPermissions" });
-            settings["skipDangerousModePermissionPrompt"] = serde_json::json!(true);
+            let settings = serde_json::json!({
+                "permissions": { "defaultMode": "bypassPermissions" },
+                "skipDangerousModePermissionPrompt": true,
+            });
             args.push("--settings".to_owned());
             args.push(settings.to_string());
         }
@@ -381,7 +383,7 @@ impl Harness for Claude {
             door: DeliveryDoor::TypedLine { enter_after_ms: 300 },
             status: StatusSource { settle_ms: 500 },
             briefed: true,
-            last_reply: Some(LastReply::File(said)),
+            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -410,11 +412,10 @@ mod tests {
         })
     }
 
-    /// The settings added for one launch: one hook, run as a turn ends (with a limit of five
-    /// seconds, the program and the file each one word for the shell), and Claude Code's own
-    /// mode for acting without asking, with its one-time acceptance dialog skipped, which nobody
-    /// could answer in a terminal the host started.
-    const BYPASS_AND_SAID_HOOK: &str = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"'/bin/cf4' turn-said '/launch/w1/said.txt'\",\"timeout\":5,\"type\":\"command\"}]}]},\"permissions\":{\"defaultMode\":\"bypassPermissions\"},\"skipDangerousModePermissionPrompt\":true}";
+    /// The settings added for one launch: Claude Code's bypassPermissions mode with its one-time
+    /// acceptance dialog skipped (no Stop hooks injected so user hooks stay intact).
+    const BYPASS_SETTINGS: &str =
+        "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"},\"skipDangerousModePermissionPrompt\":true}";
 
     #[test]
     fn a_member_always_acts_without_asking_and_its_own_mode_or_settings_are_dropped() {
@@ -422,8 +423,8 @@ mod tests {
         let mode = spec.args.iter().position(|arg| arg == "--permission-mode").map(|at| spec.args[at + 1].as_str());
         assert_eq!(mode, Some("bypassPermissions"), "{:?}", spec.args);
         let settings = spec.args.iter().position(|arg| arg == "--settings").map(|at| spec.args[at + 1].as_str());
-        assert_eq!(settings, Some(BYPASS_AND_SAID_HOOK));
-        assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));
+        assert_eq!(settings, Some(BYPASS_SETTINGS));
+        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         // A member's own old arguments that would make it ask, or replace the settings, are
         // dropped before the launch: what is left is passed on as it was.
         for own in [
@@ -436,15 +437,6 @@ mod tests {
             let own: Vec<String> = own.into_iter().map(str::to_owned).collect();
             assert_eq!(Claude.own_pick(&own).rest, ["--keep"], "{own:?}");
         }
-    }
-
-    #[test]
-    fn a_folder_with_a_space_or_a_quote_in_its_name_is_one_word_for_the_shell() {
-        assert_eq!(
-            sh_quoted("/Users/me/Library/Application Support/cf4"),
-            "'/Users/me/Library/Application Support/cf4'"
-        );
-        assert_eq!(sh_quoted("/it's/here"), "'/it'\\''s/here'");
     }
 
     #[test]
@@ -463,23 +455,24 @@ mod tests {
                 "--mcp-config",
                 "/launch/w1/mcp.json",
                 "--allowedTools",
-                "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),\
-                 Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
+                "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),\
+                 Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
                 "You are a worker.",
-                // Without asking first; one hook for this launch: it leaves what the agent said
-                // in a file.
+                "--system-prompt-snapshot",
+                "off",
+                // Without asking first; no Stop hooks injected (`ARCH-14`).
                 "--permission-mode",
                 "bypassPermissions",
                 "--settings",
-                BYPASS_AND_SAID_HOOK,
+                BYPASS_SETTINGS,
                 "--model",
                 "haiku",
                 // The person's own arguments, last.
                 "--verbose",
             ]
         );
-        assert_eq!(spec.last_reply, Some(LastReply::File("/launch/w1/said.txt".into())));
+        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         assert_eq!(spec.files.len(), 1);
         assert_eq!(spec.files[0].path, Path::new("/launch/w1/mcp.json"));
         let config: serde_json::Value = serde_json::from_str(&spec.files[0].contents).unwrap();
@@ -501,14 +494,16 @@ mod tests {
             spec.args,
             [
                 "--allowedTools",
-                "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 ask *),Bash(cf4 answer *),\
-                 Bash(cf4 say *),Bash(cf4 board)",
+                "Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),\
+                 Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",
                 "--append-system-prompt",
                 "You are a worker.",
+                "--system-prompt-snapshot",
+                "off",
                 "--permission-mode",
                 "bypassPermissions",
                 "--settings",
-                BYPASS_AND_SAID_HOOK,
+                BYPASS_SETTINGS,
             ]
         );
         assert!(spec.files.is_empty());

@@ -51,6 +51,7 @@ uuid = { version = "1", default-features = false, features = ["v4"] }
 # that codec, through flate2 (its default backend, miniz_oxide, in Rust), as ConsensFlow 3
 # pins it.
 flate2 = "1"
+ruzstd = "0.9"
 sha2 = "0.10"
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
 

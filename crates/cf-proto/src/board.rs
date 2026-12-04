@@ -749,6 +749,8 @@ pub enum BoardCall {
         message_id: String,
         body: String,
     },
+    /// Asks the host for the calling member's live role brief and its content revision (`ARCH-15`/`ARCH-16`/`ARCH-18`).
+    RoleBrief,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -888,6 +890,12 @@ pub enum BoardReply {
     /// A task whose result was accepted.
     Accept {
         task: TaskView,
+    },
+    /// The calling member's current live role brief and content revision.
+    RoleBrief {
+        brief: String,
+        #[ts(type = "number")]
+        revision: u64,
     },
 }
 

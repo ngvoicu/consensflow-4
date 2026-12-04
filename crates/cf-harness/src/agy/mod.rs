@@ -167,6 +167,14 @@ impl Harness for Agy {
         record::entries(text)
     }
 
+    fn record_last_used(&self, text: &str) -> Option<crate::record::LastUsed> {
+        record::last_used(text)
+    }
+
+    fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
+        record::refusal(text)
+    }
+
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
         let mut args = Vec::new();
         if let Some(model) = member.model {
@@ -219,10 +227,9 @@ impl Harness for Agy {
             // Starting, `agy` asks to sign in for a moment before it reports idle.
             status: StatusSource { settle_ms: 500 },
             briefed: true,
-            // `agy` sends the first line of the agent's last reply with its own report that
-            // the turn ended (seen: a reply of five lines, and its first in the report).
-            // (Its hook for the end of a turn is handed a transcript's path and no reply.)
-            last_reply: Some(LastReply::WithReport),
+            // Unified last reply from agy's transcript, falling back to the OSC 7501 status line
+            // when the conversation id is not yet known on turn 1 (`ARCH-14`, `ARCH-16`).
+            last_reply: Some(LastReply::FromRecord),
         }
     }
 }
@@ -271,36 +278,44 @@ mod tests {
         assert!(Agy.record_at(&default_place, "../x").is_err());
     }
 
-    /// What agy 1.5.13 wrote (ConsensFlow 3's `live/interrupted`): the person's words inside
-    /// `<USER_REQUEST>`, with no metadata after them; the model's words; no error of agy's, no
-    /// step with no words.
+    /// What agy wrote (`agy.jsonl`): person's `<USER_REQUEST>`, model's reasoning (`Who::Reasoning`),
+    /// model's reply (`Who::Agent`), last used model, and no false refusal for stream interruptions.
     #[test]
     fn its_record_tells_the_persons_words_and_the_models() {
+        use crate::record::Who;
         let text = include_str!("../../tests/fixtures/records/agy.jsonl");
-        let said: Vec<(crate::record::Who, String)> =
-            Agy.record_entries(text).into_iter().map(|entry| (entry.who, entry.text)).collect();
-        assert_eq!(said.len(), 3, "{said:?}");
-        assert_eq!(said[0].0, crate::record::Who::Person);
-        assert!(said[0].1.starts_with("Write the numbers from 1 to 300"), "{said:?}");
-        assert!(!said[0].1.contains("USER_REQUEST") && !said[0].1.contains("METADATA"), "{said:?}");
+        let all = Agy.record_entries(text);
+        let words: Vec<(Who, String)> = all
+            .iter()
+            .filter(|e| matches!(e.who, Who::Person | Who::Agent))
+            .map(|entry| (entry.who, entry.text.clone()))
+            .collect();
+        assert_eq!(words.len(), 3, "{words:?}");
+        assert_eq!(words[0].0, Who::Person);
+        assert!(words[0].1.starts_with("Write the numbers from 1 to 300"), "{words:?}");
+        assert!(!words[0].1.contains("USER_REQUEST") && !words[0].1.contains("METADATA"), "{words:?}");
         assert_eq!(
-            said[1..],
-            [
-                (crate::record::Who::Person, "Reply with exactly the word: after".to_owned()),
-                (crate::record::Who::Agent, "after".to_owned())
-            ]
+            words[1..],
+            [(Who::Person, "Reply with exactly the word: after".to_owned()), (Who::Agent, "after".to_owned())]
         );
-        assert!(Agy.record_entries(text).iter().all(|entry| entry.at_ms.is_some()));
+        assert_eq!(all.iter().filter(|e| e.who == Who::Reasoning).count(), 2);
+        assert!(all.iter().all(|entry| entry.at_ms.is_some()));
+        let used = Agy.record_last_used(text).expect("last model read from agy transcript");
+        assert_eq!(used.model, "gpt-oss-120b-medium");
+        assert!(!used.by_harness);
+        // "The stream was interrupted" is not a quota/credit refusal.
+        assert_eq!(Agy.record_refusal(text), None);
     }
 
-    /// A step said again as it goes on is the one step, as said last; the words beside a call
-    /// are the model's words too; its thinking is not.
+    /// A step said again as it goes on is replaced cleanly; reasoning, text, and tool calls are
+    /// each emitted with their `Who` kind; quota/credit `ERROR_MESSAGE` lines are detected as refusals.
     #[test]
-    fn a_step_said_again_is_one_and_the_words_beside_a_call_are_told() {
+    fn a_step_said_again_is_one_and_emits_reasoning_words_tools_and_refusals() {
+        use crate::record::{Refused, Who};
         let line = |step: u64, status: &str, content: &str, calls: bool| {
             let mut value = serde_json::json!({
                 "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": status,
-                "created_at": "2026-12-03T10:00:00Z", "content": content, "thinking": "secret plans",
+                "created_at": "2026-12-03T10:00:00Z", "content": content, "thinking": "checking directory",
             });
             if calls {
                 value["tool_calls"] = serde_json::json!([{ "name": "run_command", "args": { "CommandLine": "ls" } }]);
@@ -313,8 +328,24 @@ mod tests {
             line(2, "DONE", "Done.", false),
         ]
         .join("\n");
-        let said: Vec<String> = Agy.record_entries(&text).into_iter().map(|entry| entry.text).collect();
-        assert_eq!(said, ["Looking at the folder.", "Done."]);
+        let entries = Agy.record_entries(&text);
+        let agent_words: Vec<&str> = entries.iter().filter(|e| e.who == Who::Agent).map(|e| e.text.as_str()).collect();
+        assert_eq!(agent_words, ["Looking at the folder.", "Done."]);
+        let tools: Vec<&str> = entries.iter().filter(|e| e.who == Who::Tool).map(|e| e.text.as_str()).collect();
+        assert_eq!(tools, ["run_command CommandLine: ls"]);
+        let reasoning: Vec<&str> =
+            entries.iter().filter(|e| e.who == Who::Reasoning).map(|e| e.text.as_str()).collect();
+        assert_eq!(reasoning, ["checking directory", "checking directory"]);
+
+        let quota = serde_json::json!({
+            "step_index": 3, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+            "created_at": "2026-12-03T10:00:05Z",
+            "error": "Resource exhausted: 429 rate limit exceeded for quota",
+        })
+        .to_string();
+        let refusal = Agy.record_refusal(&format!("{text}\n{quota}")).expect("quota refusal");
+        assert_eq!(refusal.refused, Refused::Quota);
+        assert!(refusal.said.contains("429"));
     }
 
     fn launch(model: Option<&str>, own: &[String]) -> LaunchSpec {
@@ -338,7 +369,7 @@ mod tests {
     fn what_the_agent_said_is_taken_from_agys_own_report_and_nothing_is_added_for_it() {
         // No hook, no file, no flag: the reply is in the report that the turn ended.
         let spec = launch(None, &[]);
-        assert_eq!(spec.last_reply, Some(LastReply::WithReport));
+        assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         // Its one file is the role's rule.
         assert!(
             spec.files.iter().all(|file| file.path.ends_with(".agents/rules/consensflow-role.md")),

@@ -56,11 +56,17 @@ impl<'a> Folders<'a> {
     }
 }
 
-/// The one file under `dir`, at most `depth` folders down, whose path ends with `ends_with`.
+/// The most decompressed bytes read from a `.zst` record before refusing it (guards against
+/// decompression bombs while keeping Codex rollouts readable, `ARCH-15`).
+const ZST_DECOMPRESS_MOST: u64 = 64 * 1024 * 1024;
+
+/// The one file under `dir`, at most `depth` folders down, whose path ends with `ends_with`
+/// (preferring an uncompressed match, and falling back to `<ends_with>.zst` when present).
 fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, String> {
     let mut looked = 0;
     let mut folders = vec![(dir.to_path_buf(), 0)];
-    let mut compressed = false;
+    let mut compressed: Option<PathBuf> = None;
+    let zst_suffix = format!("{ends_with}.zst");
     while let Some((folder, down)) = folders.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else { continue };
         for entry in entries.flatten() {
@@ -73,23 +79,27 @@ fn find_under(dir: &Path, depth: usize, ends_with: &str) -> Result<PathBuf, Stri
             if shown.ends_with(ends_with) && path.is_file() {
                 return Ok(path);
             }
-            if shown.ends_with(&format!("{ends_with}.zst")) {
-                compressed = true;
+            if compressed.is_none() && shown.ends_with(&zst_suffix) && path.is_file() {
+                compressed = Some(path.clone());
             }
             if down < depth && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 folders.push((path, down + 1));
             }
         }
     }
-    if compressed {
-        return Err("its record is compressed: not read".to_owned());
+    if let Some(path) = compressed {
+        return Ok(path);
     }
     Err(format!("its record was not found under {}", dir.display()))
 }
 
 /// A record's text: all of it, or its last `most` bytes, with whether its front was left out.
+/// Transparently decompresses `.zst` rollouts (Codex) via pure-Rust `ruzstd` (`ARCH-15`).
 fn read_end(path: &Path, most: u64) -> Result<(String, bool), String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("its record could not be read: {e}"))?;
+    if path.extension().and_then(std::ffi::OsStr::to_str) == Some("zst") {
+        return read_end_zst(file, most);
+    }
     let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let cut = size > most;
     if cut {
@@ -98,6 +108,41 @@ fn read_end(path: &Path, most: u64) -> Result<(String, bool), String> {
     let mut bytes = Vec::new();
     file.take(most).read_to_end(&mut bytes).map_err(|e| format!("its record could not be read: {e}"))?;
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
+}
+
+fn read_end_zst(file: std::fs::File, most: u64) -> Result<(String, bool), String> {
+    let cap = usize::try_from(most).unwrap_or(usize::MAX);
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file))
+        .map_err(|e| format!("its compressed record could not be read: {e}"))?;
+    let mut tail = std::collections::VecDeque::new();
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let n = decoder.read(&mut buf).map_err(|e| format!("its compressed record could not be read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > ZST_DECOMPRESS_MOST {
+            return Err("its compressed record is larger than the read limit".to_owned());
+        }
+        if cap == 0 {
+            continue;
+        }
+        let slice = &buf[..n];
+        if slice.len() >= cap {
+            tail.clear();
+            tail.extend(&slice[slice.len() - cap..]);
+        } else {
+            let overflow = (tail.len() + slice.len()).saturating_sub(cap);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend(slice);
+        }
+    }
+    let bytes: Vec<u8> = tail.into_iter().collect();
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), total > most))
 }
 
 /// Why a record was not read.
@@ -536,16 +581,41 @@ mod tests {
         assert_eq!(firsts.last().copied(), Some("On the board, m-2 from the person"));
     }
 
+    /// Builds a valid RFC 8878 single-raw-block Zstandard frame for `payload` without needing an
+    /// external compressor in unit tests.
+    fn zst_raw_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(9 + payload.len());
+        // Zstandard magic number (little-endian 0xFD2FB528).
+        frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+        // Frame Header Descriptor: Single_Segment_Flag=1 (0x20), FCS_Field_Size=0 (1-byte FCS for <=255 bytes).
+        assert!(payload.len() <= 255);
+        frame.push(0x20);
+        frame.push(payload.len() as u8);
+        // Block Header (3 bytes LE): Last_Block=1, Block_Type=0 (Raw_Block), Block_Size=payload.len().
+        let header: u32 = ((payload.len() as u32) << 3) | 1;
+        frame.extend_from_slice(&header.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
     #[test]
-    fn a_record_is_found_under_its_folder_by_its_exact_name_and_a_compressed_one_is_said() {
+    fn a_record_is_found_under_its_folder_by_its_exact_name_and_compressed_zst_is_decompressed() {
         let tmp = tempfile::tempdir().unwrap();
         let day = tmp.path().join("2026/12/02");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(day.join("rollout-1-abc.jsonl"), "{}").unwrap();
         std::fs::write(day.join("rollout-1-abcd.jsonl"), "{}").unwrap();
-        std::fs::write(day.join("rollout-2-old.jsonl.zst"), "").unwrap();
+        let line = br#"{"type":"event_msg","payload":{"type":"agent_message","message":"from zst"}}"#;
+        std::fs::write(day.join("rollout-2-old.jsonl.zst"), zst_raw_frame(line)).unwrap();
         assert_eq!(find_under(tmp.path(), 3, "-abc.jsonl").unwrap(), day.join("rollout-1-abc.jsonl"));
-        assert_eq!(find_under(tmp.path(), 3, "-old.jsonl").unwrap_err(), "its record is compressed: not read");
+        let zst_path = find_under(tmp.path(), 3, "-old.jsonl").unwrap();
+        assert_eq!(zst_path, day.join("rollout-2-old.jsonl.zst"));
+        let (text, cut) = read_end(&zst_path, 4096).unwrap();
+        assert!(!cut);
+        assert_eq!(text, std::str::from_utf8(line).unwrap());
+        let (tail, cut) = read_end(&zst_path, 16).unwrap();
+        assert!(cut);
+        assert_eq!(tail, r#"ge":"from zst"}}"#);
         assert!(find_under(tmp.path(), 2, "-abc.jsonl").unwrap_err().starts_with("its record was not found under"));
     }
 

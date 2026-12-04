@@ -1,21 +1,25 @@
 //! agy's record of a conversation: `transcript_full.jsonl` in the conversation's brain folder
 //! (`~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/`), one JSON line a
-//! step, as ConsensFlow 3 reads it (`cf-harness/src/agy/record.rs` there; agy 1.5.13):
+//! step (`ARCH-16`):
 //!
 //! - `USER_INPUT`: the person's message, its words inside `<USER_REQUEST>…</USER_REQUEST>`,
-//!   followed by metadata (the local time, a setting changed) that is no one's words;
-//! - `PLANNER_RESPONSE`: the model's step, `content` its words (beside the calls it makes, in
-//!   `tool_calls`, which are not told), `thinking` its thinking (not told);
-//! - any other step: a tool's result, or one of agy's own errors (an Escape writes "The stream
-//!   was interrupted"): no one's words.
+//!   followed by metadata that is no one's words;
+//! - `PLANNER_RESPONSE`: the model's step — `thinking` (`Who::Reasoning`), `content` (`Who::Agent`),
+//!   `tool_calls` (`Who::Tool`), and `model` (`LastUsed`);
+//! - `ERROR_MESSAGE`: provider/quota/credit refusals (`Refusal`), while ordinary interruptions
+//!   (e.g. Escape) are ignored.
 //!
-//! A step the transcript says again as it goes on (by its `step_index`) is the one step, as it
-//! was said last. ConsensFlow 4 opens agy on no prompt of its own, so the record holds every
-//! exchange from the first.
+//! A step the transcript says again as it goes on (by its `step_index`) is replaced by its latest
+//! snapshot.
 
 use std::collections::HashMap;
 
-use crate::record::{iso_ms, lines, plain_name, text_of, Draft, Entry, RecordAt, RecordPlace, Who};
+use serde_json::Value;
+
+use crate::record::{
+    iso_ms, lines, one_line, plain_name, refused_for, text_of, tool_call, Draft, Entry, LastUsed, RecordAt,
+    RecordPlace, Refusal, Who,
+};
 
 /// Where agy keeps the transcript of conversation `name`: under the profile folder on Windows,
 /// else under the home.
@@ -31,31 +35,107 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
     ))
 }
 
-/// What a transcript says.
+/// What a transcript says: person messages, agent reasoning, agent replies, and tool calls
+/// (replacing earlier snapshots of the same `step_index`).
 pub(super) fn entries(text: &str) -> Vec<Entry> {
-    let mut drafts: Vec<Draft> = Vec::new();
+    let mut ordered: Vec<Vec<Draft>> = Vec::new();
     let mut steps: HashMap<u64, usize> = HashMap::new();
     for (index, step) in lines(text).enumerate() {
-        let said = match text_of(Some(&step), "type") {
-            Some("USER_INPUT") => (Who::Person, request(text_of(Some(&step), "content").unwrap_or_default())),
-            Some("PLANNER_RESPONSE") => (Who::Agent, text_of(Some(&step), "content").unwrap_or_default().trim()),
+        let at_ms = text_of(Some(&step), "created_at").and_then(iso_ms);
+        let step_drafts = match text_of(Some(&step), "type") {
+            Some("USER_INPUT") => {
+                vec![Draft {
+                    who: Some(Who::Person),
+                    text: request(text_of(Some(&step), "content").unwrap_or_default()).to_owned(),
+                    at_ms,
+                }]
+            }
+            Some("PLANNER_RESPONSE") => {
+                let mut out = Vec::new();
+                if let Some(thinking) = text_of(Some(&step), "thinking").map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(Draft { who: Some(Who::Reasoning), text: thinking.to_owned(), at_ms });
+                }
+                if let Some(content) = text_of(Some(&step), "content").map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push(Draft { who: Some(Who::Agent), text: content.to_owned(), at_ms });
+                }
+                for call in step.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                    if let Some(name) = text_of(Some(call), "name") {
+                        let args = call.get("args").or_else(|| call.get("arguments"));
+                        out.push(Draft { who: Some(Who::Tool), text: tool_call(name, args), at_ms });
+                    }
+                }
+                out
+            }
             _ => continue,
         };
-        let draft = Draft {
-            who: Some(said.0),
-            text: said.1.to_owned(),
-            at_ms: text_of(Some(&step), "created_at").and_then(iso_ms),
-        };
-        let place = step.get("step_index").and_then(serde_json::Value::as_u64).unwrap_or(u64::MAX - index as u64);
+        let place = step.get("step_index").and_then(Value::as_u64).unwrap_or(u64::MAX - index as u64);
         match steps.get(&place) {
-            Some(&at) => drafts[at] = draft,
+            Some(&at) => ordered[at] = step_drafts,
             None => {
-                steps.insert(place, drafts.len());
-                drafts.push(draft);
+                steps.insert(place, ordered.len());
+                ordered.push(step_drafts);
             }
         }
     }
-    crate::record::said(drafts)
+    crate::record::said(ordered.into_iter().flatten().collect())
+}
+
+/// The model `agy` last ran on in this transcript (`PLANNER_RESPONSE.model`).
+pub(super) fn last_used(text: &str) -> Option<LastUsed> {
+    let mut latest = None;
+    for step in lines(text) {
+        if text_of(Some(&step), "type") != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Some(model) = text_of(Some(&step), "model").map(str::trim).filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        let at_ms = text_of(Some(&step), "created_at").and_then(iso_ms);
+        latest = Some(LastUsed { model: model.to_owned(), effort: None, at_ms, by_harness: false });
+    }
+    latest
+}
+
+/// Extracts a quota or credit refusal from `ERROR_MESSAGE` steps in `agy`'s transcript (`ARCH-16`).
+/// Cleared by any later `USER_INPUT` or successful `PLANNER_RESPONSE` with content or tool calls.
+pub(super) fn refusal(text: &str) -> Option<Refusal> {
+    let mut last = None;
+    for step in lines(text) {
+        match text_of(Some(&step), "type") {
+            Some("USER_INPUT") => last = None,
+            Some("PLANNER_RESPONSE") => {
+                let has_content = text_of(Some(&step), "content").is_some_and(|c| !c.trim().is_empty());
+                let has_tools = step.get("tool_calls").and_then(Value::as_array).is_some_and(|t| !t.is_empty());
+                if has_content || has_tools {
+                    last = None;
+                }
+            }
+            Some("ERROR_MESSAGE") => {
+                let words = text_of(Some(&step), "error")
+                    .or_else(|| text_of(Some(&step), "content"))
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty());
+                if let Some(words) = words {
+                    let status = step
+                        .get("status_code")
+                        .or_else(|| step.get("status"))
+                        .and_then(Value::as_u64)
+                        .and_then(|s| u16::try_from(s).ok());
+                    let code = text_of(Some(&step), "code");
+                    if let Some(refused) = refused_for(status, code, words) {
+                        last = Some(Refusal {
+                            refused,
+                            said: one_line(words),
+                            at_ms: text_of(Some(&step), "created_at").and_then(iso_ms),
+                            resets_at_ms: None,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    last
 }
 
 /// The words of a person's message: what is inside `<USER_REQUEST>`, else the whole of it.

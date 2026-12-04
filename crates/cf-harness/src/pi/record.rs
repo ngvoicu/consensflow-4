@@ -15,7 +15,7 @@
 //!
 //! What the session last ran on is its last answer's model and thinking ([`last_used`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -34,17 +34,27 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
     Ok(RecordAt::Under { dir: sessions, depth: DEPTH, path_ends_with: format!("_{name}.jsonl") })
 }
 
-/// What a session file says.
+/// What a session file says, following the active `parentId` branch from the last entry (`ARCH-16`)
+/// so abandoned `/tree` branches are excluded from history and last-reply reads.
 pub(super) fn entries(text: &str) -> Vec<Entry> {
+    let parsed: Vec<Value> = lines(text).collect();
+    let active_branch = active_tree_branch(&parsed);
     let mut drafts = Vec::new();
     // Each step of the agent's among the drafts, by its line's id.
     let mut steps: Vec<(String, usize)> = Vec::new();
     // The steps Pi left out of the model's context.
     let mut omitted: HashSet<String> = HashSet::new();
-    for line in lines(text) {
-        let message = field(Some(&line), "message").filter(|message| !message.is_null());
-        let at_ms = written_ms(&line, message);
-        match text_of(Some(&line), "type") {
+    for line in &parsed {
+        if let Some(ref active) = active_branch {
+            if let Some(id) = text_of(Some(line), "id") {
+                if text_of(Some(line), "type") != Some("session") && !active.contains(id) {
+                    continue;
+                }
+            }
+        }
+        let message = field(Some(line), "message").filter(|message| !message.is_null());
+        let at_ms = written_ms(line, message);
+        match text_of(Some(line), "type") {
             Some("message") => match text_of(message, "role") {
                 Some("user") => {
                     drafts.push(Draft { who: Some(Who::Person), text: pi_text(field(message, "content")), at_ms })
@@ -52,18 +62,18 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
                 Some("assistant") => {
                     let first = drafts.len();
                     agent_blocks(field(message, "content"), at_ms, &mut drafts);
-                    if let Some(id) = text_of(Some(&line), "id") {
+                    if let Some(id) = text_of(Some(line), "id") {
                         steps.extend((first..drafts.len()).map(|entry| (id.to_owned(), entry)));
                     }
                 }
                 _ => {}
             },
             Some("compaction") => {
-                let summary = text_of(Some(&line), "summary").unwrap_or_default().to_owned();
+                let summary = text_of(Some(line), "summary").unwrap_or_default().to_owned();
                 drafts.push(Draft { who: Some(Who::Summary), text: summary, at_ms });
             }
             Some("context_edit") if matches!(line.get("replacement"), None | Some(Value::Null)) => {
-                if let Some(target) = text_of(Some(&line), "targetId") {
+                if let Some(target) = text_of(Some(line), "targetId") {
                     omitted.insert(target.to_owned());
                 }
             }
@@ -76,6 +86,38 @@ pub(super) fn entries(text: &str) -> Vec<Entry> {
         }
     }
     crate::record::said(drafts)
+}
+
+/// Walks `id -> parentId` backward from the last non-session entry with an `id` when the file
+/// contains explicit `parentId` links (Pi's `/tree` session format). Returns `None` when no entry
+/// carries `parentId` (e.g. minimal synthetic records), keeping all entries.
+fn active_tree_branch(parsed: &[Value]) -> Option<HashSet<String>> {
+    let mut parent_of: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut has_parent_links = false;
+    let mut leaf: Option<&str> = None;
+    for line in parsed {
+        if text_of(Some(line), "type") == Some("session") {
+            continue;
+        }
+        let Some(id) = text_of(Some(line), "id") else { continue };
+        if line.get("parentId").is_some() {
+            has_parent_links = true;
+        }
+        parent_of.insert(id, text_of(Some(line), "parentId"));
+        leaf = Some(id);
+    }
+    if !has_parent_links {
+        return None;
+    }
+    let mut active = HashSet::new();
+    let mut cur = leaf;
+    while let Some(id) = cur {
+        if !active.insert(id.to_owned()) {
+            break;
+        }
+        cur = parent_of.get(id).copied().flatten();
+    }
+    Some(active)
 }
 
 /// When a line was written: its own time first, else its message's.
@@ -296,6 +338,32 @@ mod tests {
             json!({"type": "context_edit", "id": "e2", "targetId": "a2", "replacement": {"text": "x"}}),
         ];
         assert_eq!(said(&entries(&text(&lines))), [(Who::Agent, "kept", None)]);
+    }
+
+    #[test]
+    fn abandoned_tree_branches_are_excluded_from_active_history() {
+        let user = |id: &str, parent: Option<&str>, words: &str| json!({"type": "message", "id": id, "parentId": parent, "message": {"role": "user", "content": [{"type": "text", "text": words}]}});
+        let asst = |id: &str, parent: &str, words: &str| json!({"type": "message", "id": id, "parentId": parent, "message": {"role": "assistant", "content": [{"type": "text", "text": words}]}});
+        let lines = [
+            json!({"type": "session", "id": "s1"}),
+            user("u1", None, "root prompt"),
+            asst("a1-dead", "u1", "abandoned reply"),
+            user("u2-dead", Some("a1-dead"), "abandoned follow-up"),
+            asst("a2-dead", "u2-dead", "abandoned second reply"),
+            // Switched back to u1 via /tree and continued:
+            asst("a1-live", "u1", "active reply"),
+            user("u2-live", Some("a1-live"), "active follow-up"),
+            asst("a2-live", "u2-live", "active second reply"),
+        ];
+        assert_eq!(
+            said(&entries(&text(&lines))),
+            [
+                (Who::Person, "root prompt", None),
+                (Who::Agent, "active reply", None),
+                (Who::Person, "active follow-up", None),
+                (Who::Agent, "active second reply", None),
+            ]
+        );
     }
 
     /// An answer of the assistant's, as Pi 1.4.0 writes one.

@@ -56,9 +56,14 @@ turn() {
   report working
   step=$(sed -n "${turn_no}p" "$steps")
   if [ -n "$step" ]; then sh -c "$step"; fi
-  record agent "turn $turn_no"
-  # What the agent said in this turn, handed over whole as the turn ends.
-  if [ -n "$STANDIN_SAID" ] && [ -f "$SAY" ]; then mv "$SAY" "$STANDIN_SAID"; fi
+  if [ -n "$STANDIN_RECORDS_SAID" ]; then
+    if [ -f "$SAY" ]; then
+      record agent "$(tr '\n' '\037' < "$SAY")"
+      rm -f "$SAY"
+    fi
+  else
+    record agent "turn $turn_no"
+  fi
   if [ -n "$STANDIN_SAYS_WITH_REPORT" ] && [ -f "$SAY" ]; then
     # With the report itself, as its line of text.
     printf '\033]7501;state=done:app=standin:msg=%s\007' "$(base64 < "$SAY" | tr -d '\n')"
@@ -227,7 +232,7 @@ impl Scripted {
             briefed: briefed == "true",
             says: match says {
                 "Nothing" => Says::Nothing,
-                "InAFile" => Says::InAFile,
+                "FromRecord" => Says::FromRecord,
                 "WithItsReport" => Says::WithItsReport,
                 other => panic!("no such way of saying: {other}"),
             },
@@ -238,9 +243,9 @@ impl Scripted {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Says {
     Nothing,
-    /// Left in a file as the turn ends, as Pi and Claude Code do.
-    InAFile,
-    /// Sent with its own report that the turn ended, as `agy` does.
+    /// Read from the harness's own transcript record as the turn ends (`ARCH-14`).
+    FromRecord,
+    /// Sent with its own report that the turn ended.
     WithItsReport,
 }
 
@@ -386,7 +391,7 @@ impl Harness for Scripted {
                     _ => return None,
                 };
                 let at_ms = parts.next()?.parse().ok();
-                Some(cf_harness::record::Entry { who, text: parts.next()?.to_owned(), at_ms })
+                Some(cf_harness::record::Entry { who, text: parts.next()?.replace('\x1f', "\n"), at_ms })
             })
             .collect()
     }
@@ -477,10 +482,9 @@ impl Harness for Scripted {
         };
         let last_reply = match self.says {
             Says::Nothing => None,
-            Says::InAFile => {
-                let said = member.launch_dir.join("said.txt");
-                env.push(("STANDIN_SAID".to_owned(), said.to_string_lossy().into_owned()));
-                Some(cf_harness::LastReply::File(said))
+            Says::FromRecord => {
+                env.push(("STANDIN_RECORDS_SAID".to_owned(), "1".to_owned()));
+                Some(cf_harness::LastReply::FromRecord)
             }
             Says::WithItsReport => {
                 env.push(("STANDIN_SAYS_WITH_REPORT".to_owned(), "1".to_owned()));
@@ -873,9 +877,9 @@ impl Scene {
         Self::with(Scripted { door, start: Start::Normal, briefed: true, says: Says::Nothing })
     }
 
-    /// A scene whose stand-in hands over what the agent said as a turn ends.
+    /// A scene whose stand-in records what the agent said in its conversation transcript (`ARCH-14`).
     fn saying() -> Self {
-        Self::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::InAFile })
+        Self::with(Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::FromRecord })
     }
 
     /// A scene whose stand-in sends what the agent said with its report of the turn's end.
@@ -5325,7 +5329,7 @@ fn a_reply_handed_over_a_moment_after_the_turn_ended_is_still_the_turns() {
         "w1",
         "worker",
         &[
-            "cf4 inbox > /dev/null; (sleep 0.4; printf 'Said a moment late.' > \"$STANDIN_SAID.partial\"; mv \"$STANDIN_SAID.partial\" \"$STANDIN_SAID\") > /dev/null 2>&1 &",
+            "cf4 inbox > /dev/null; (sleep 0.35; mkdir -p \"$(dirname \"$STANDIN_RECORD\")\"; printf 'agent\\t%s\\tSaid a moment late.\\n' \"$(perl -MTime::HiRes=time -e 'printf \"%d\", time*1000')\" >> \"$STANDIN_RECORD\") > /dev/null 2>&1 &",
             "cf4 inbox > /dev/null",
         ],
     );
@@ -5454,56 +5458,36 @@ fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_o
 }
 
 #[test]
-fn the_hooks_command_leaves_the_reply_whole_says_nothing_and_is_never_an_error() {
-    // What a harness's own hook runs as a turn ends. It asks no host: none runs here.
-    let tmp = tempfile::tempdir().unwrap();
-    let said = tmp.path().join("a launch folder").join("said.txt");
-    std::fs::create_dir_all(said.parent().unwrap()).unwrap();
-    let handed_in = tmp.path().join("handed.json");
-    let hook = |args: &[&str], handed: &str| {
-        // What the harness hands its hook comes in as the hook's input.
-        std::fs::write(&handed_in, handed).unwrap();
-        let done = Program::new("/bin/sh")
-            .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
-            .args(args.iter().copied())
-            .env("HANDED", &handed_in)
-            // No host is named, and no member: it asks nobody.
-            .env("CF4_SOCKET", tmp.path().join("no-host.sock"))
-            .output()
-            .unwrap();
-        // Never an error, and not a word: a hook that fails or speaks can hold a turn up.
-        assert_eq!(done.code, Some(0), "{args:?} {handed:?}");
-        assert!(done.stdout.is_empty() && done.stderr.is_empty(), "{args:?} {handed:?}: {done:?}");
-    };
-    let to = said.to_string_lossy().into_owned();
-    let left = || std::fs::read_to_string(&said).ok();
-
-    hook(
-        &["turn-said", &to],
-        r#"{"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"I wrote it.\nTwo lines, and a \"quote\"."}"#,
+fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
+    // Live Muse session-role refresh (`ARCH-16`): toggling `own-hands` on the Chief updates the
+    // role text returned by `cf4 session-role` without restarting the harness, even when the
+    // cached `role.md` on disk still contains stale text.
+    let scene = Scene::new(Door::TypedLine);
+    let out_file = scene.o("session-role-live.txt");
+    let stale_role = scene.o("stale-role.md");
+    std::fs::write(&stale_role, "STALE CACHED ROLE").unwrap();
+    let hook_input = scene.o("session-start.json");
+    std::fs::write(&hook_input, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#).unwrap();
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.before'"),
+            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.after'"),
+        ],
     );
-    assert_eq!(left().as_deref(), Some("I wrote it.\nTwo lines, and a \"quote\"."));
-    assert!(!Path::new(&format!("{to}.partial")).exists());
+    scene.cf4(&["say", "chief", "Check your role before."]);
+    wait(20, "before role hook output", || Path::new(&format!("{out_file}.before")).exists());
+    let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
+    assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
+    assert!(before.contains("Do with your own hands is off"), "own_hands starts off: {before}");
 
-    // A turn that says nothing leaves nothing, and takes away what an earlier one left:
-    // no reply in what was handed over, an empty one, something that is no reply at all.
-    for handed in [
-        r#"{"hook_event_name":"Stop"}"#,
-        r#"{"last_assistant_message":"  \n "}"#,
-        r#"{"last_assistant_message":["not","text"]}"#,
-        "not json at all",
-        "",
-    ] {
-        std::fs::write(&said, "from the turn before").unwrap();
-        hook(&["turn-said", &to], handed);
-        assert_eq!(left(), None, "{handed:?}");
-    }
-
-    // Nowhere to leave it, or a folder that is not there: nothing is done, nothing made.
-    hook(&["turn-said"], r#"{"last_assistant_message":"x"}"#);
-    let nowhere = tmp.path().join("no such folder").join("said.txt");
-    hook(&["turn-said", &nowhere.to_string_lossy()], r#"{"last_assistant_message":"x"}"#);
-    assert!(!nowhere.parent().unwrap().exists());
+    scene.cf4(&["team", "hands", "chief", "on"]);
+    scene.cf4(&["say", "chief", "Check your role after."]);
+    wait(20, "after role hook output", || Path::new(&format!("{out_file}.after")).exists());
+    let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
+    assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
+    assert!(after.contains("Do with your own hands is on"), "live role brief must reflect own_hands=on: {after}");
 }
 
 #[test]

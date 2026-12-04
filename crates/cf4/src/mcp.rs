@@ -248,6 +248,9 @@ pub struct Served<'a> {
     /// The member's role text, given as the server's own instructions: for a harness that
     /// hands those to its model and has no other way to add to its instructions.
     pub brief: Option<&'a str>,
+    /// When true, `initialize` asks the host for the member's live role brief via
+    /// `BoardCall::RoleBrief`, falling back to `brief` if unavailable (`ARCH-15`).
+    pub live_brief: bool,
 }
 
 /// Serves until stdin ends. `role` says whose tools are offered. `board` makes one call and
@@ -269,7 +272,7 @@ pub fn serve_as(
     served: &Served<'_>,
     board: &mut dyn FnMut(BoardCall, Option<String>) -> Result<String, String>,
 ) -> u8 {
-    let Served { role, session_key, brief } = *served;
+    let Served { role, session_key, brief, live_brief } = *served;
     let mut line = String::new();
     loop {
         line.clear();
@@ -293,8 +296,16 @@ pub fn serve_as(
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "cf-board", "version": env!("CARGO_PKG_VERSION") }
                 });
-                if let Some(brief) = brief {
-                    result["instructions"] = json!(brief);
+                let instructions = if live_brief {
+                    board(BoardCall::RoleBrief, None)
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| brief.map(str::to_owned))
+                } else {
+                    brief.map(str::to_owned)
+                };
+                if let Some(instructions) = instructions {
+                    result["instructions"] = json!(instructions);
                 }
                 Ok(result)
             }
@@ -545,5 +556,31 @@ mod tests {
                 BoardCall::TaskFinish { task_id: Some("T-1".to_owned()), result: "fixed".to_owned() }
             ]
         );
+    }
+
+    #[test]
+    fn initialize_fetches_live_role_brief_when_enabled_and_falls_back_on_error() {
+        let init =
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}});
+        let wire = format!("{init}\n");
+        let served =
+            Served { role: MemberRole::Chief, session_key: None, brief: Some("FROZEN BRIEF"), live_brief: true };
+        let mut out = Vec::new();
+        let mut saw = Vec::new();
+        serve_as(&mut std::io::Cursor::new(&wire), &mut out, &served, &mut |call, _| {
+            saw.push(call);
+            Ok("LIVE BRIEF WITH OWN_HANDS".to_owned())
+        });
+        assert_eq!(saw, vec![BoardCall::RoleBrief]);
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["instructions"], "LIVE BRIEF WITH OWN_HANDS");
+
+        // Falls back to frozen brief if the live RoleBrief call fails.
+        let mut out_fallback = Vec::new();
+        serve_as(&mut std::io::Cursor::new(&wire), &mut out_fallback, &served, &mut |_, _| {
+            Err("host unavailable".to_owned())
+        });
+        let reply: Value = serde_json::from_slice(&out_fallback).unwrap();
+        assert_eq!(reply["result"]["instructions"], "FROZEN BRIEF");
     }
 }

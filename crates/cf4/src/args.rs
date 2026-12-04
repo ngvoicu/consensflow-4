@@ -120,13 +120,9 @@ Anywhere
 pub enum Command {
     Help,
     Mcp,
-    /// Run by a harness's own hook as a turn of the agent's ends, and by nobody else: it
-    /// leaves what the agent said in this file. Never an error, whatever it is handed.
-    TurnSaid {
-        to: Option<PathBuf>,
-    },
     /// Run by a harness's own hook as a session starts, and by nobody else: it prints the
-    /// member's role, in this file, for a session of the terminal's own. Never an error.
+    /// member's live role (falling back to this file if offline) for a session of the terminal's
+    /// own. Never an error.
     SessionRole {
         role: Option<PathBuf>,
     },
@@ -436,14 +432,6 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Invocation, String> {
     let command = match verb.as_slice() {
         [] | ["help" | "--help" | "-h", ..] => Command::Help,
         // A harness's hook is never an error, whatever it is handed.
-        ["turn-said", ..] => {
-            return Ok(Invocation {
-                socket,
-                project,
-                json,
-                command: Command::TurnSaid { to: words.get(1).map(PathBuf::from) },
-            })
-        }
         ["session-role", ..] => {
             return Ok(Invocation {
                 socket,
@@ -862,7 +850,7 @@ mod tests {
             BoardCall::TaskFinish { task_id: None, result: "--help".to_owned() }
         );
         // A harness's hook is never an error.
-        assert!(matches!(parsed(&["turn-said", "/x", "--", "y"]).unwrap().command, Command::TurnSaid { .. }));
+        assert!(matches!(parsed(&["session-role", "/x", "--", "y"]).unwrap().command, Command::SessionRole { .. }));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 
 use crate::{
     Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
-    LaunchSpec, MemberLaunch, Named, StatusSource,
+    LastReply, LaunchSpec, MemberLaunch, Named, StatusSource,
 };
 
 mod record;
@@ -173,73 +173,9 @@ fn fetched_at(cache: &str) -> Option<i64> {
     epoch_ms(cache.get("fetched_at")?.as_str()?)
 }
 
-/// Milliseconds since the epoch of an RFC 3339 time, as Codex writes `fetched_at`
-/// (`2026-10-28T19:52:23.955109Z`, or with an offset such as `+02:00`). A fraction finer than a
-/// millisecond is cut, as ConsensFlow 3's reading cuts it; a leap second counts as the second
-/// before it. None where it is no such time.
+/// Milliseconds since the epoch of an RFC 3339 time, delegated to [`crate::record::rfc3339_ms`] (`ARCH-15`).
 fn epoch_ms(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    let number = |from: usize, len: usize| -> Option<i64> {
-        let part = text.get(from..from + len)?;
-        if !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    let at = |index: usize, wanted: &[u8]| bytes.get(index).is_some_and(|byte| wanted.contains(byte));
-    if !(at(4, b"-") && at(7, b"-") && at(10, b"Tt ") && at(13, b":") && at(16, b":")) {
-        return None;
-    }
-    let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
-    let (hour, minute, second) = (number(11, 2)?, number(14, 2)?, number(17, 2)?);
-    let mut next = 19;
-    let mut millis = 0;
-    if at(next, b".") {
-        let digits = bytes[next + 1..].iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if digits == 0 {
-            return None;
-        }
-        for place in 0..3 {
-            let digit = if place < digits { i64::from(bytes[next + 1 + place] - b'0') } else { 0 };
-            millis = millis * 10 + digit;
-        }
-        next += 1 + digits;
-    }
-    let offset_minutes = match bytes.get(next) {
-        Some(b'Z' | b'z') if next + 1 == bytes.len() => 0,
-        Some(sign @ (b'+' | b'-')) if next + 6 == bytes.len() && at(next + 3, b":") => {
-            let (hours, minutes) = (number(next + 1, 2)?, number(next + 4, 2)?);
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            let offset = hours * 60 + minutes;
-            if *sign == b'-' {
-                -offset
-            } else {
-                offset
-            }
-        }
-        _ => return None,
-    };
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=month_days).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-    // Days since 1970-01-01 of a date of the Gregorian calendar, its year begun in March.
-    let shifted = if month <= 2 { year - 1 } else { year };
-    let era = shifted.div_euclid(400);
-    let of_era = shifted - era * 400;
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_minutes * 60;
-    Some(seconds * 1_000 + millis)
+    crate::record::rfc3339_ms(text)
 }
 
 /// The read's conversation, as ConsensFlow 3 holds it: `initialize`; at its answer the
@@ -507,9 +443,13 @@ impl Harness for Codex {
             // Starting, Codex reports idle, works for about a second, and reports idle again.
             status: StatusSource { settle_ms: 1500 },
             briefed: member.mcp.is_some(),
-            // Codex runs a hook only once the person has said they trust it, or with its
-            // check for that switched off for the launch: neither is ConsensFlow's to do.
-            last_reply: None,
+            // Unified last reply from Codex's rollout transcript (`ARCH-14`).
+            // Note on Codex 0.173.0 `SessionStart` hooks (`ARCH-15`): although
+            // `--dangerously-bypass-hook-trust` is available, Codex loads hook definitions from
+            // `hooks.json` in `CODEX_HOME` or `.codex/` rather than an additive per-launch CLI flag.
+            // To preserve zero user-config mutation, thread_id capture remains `Named::FromTheAgent`
+            // via `cf-board` MCP `_meta.openai/session` plus live role refresh on MCP `initialize`.
+            last_reply: Some(LastReply::FromRecord),
         }
     }
 }

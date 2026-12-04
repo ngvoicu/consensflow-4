@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use cf_base::env::Env;
 use cf_base::time::{Clock as _, SystemClock};
@@ -63,6 +63,7 @@ fn only_looks(call: &BoardCall) -> bool {
             | BoardCall::Started
             | BoardCall::Log
             | BoardCall::History { .. }
+            | BoardCall::RoleBrief
     )
 }
 
@@ -214,6 +215,10 @@ struct LivePane {
     started_on: (String, RunsOn),
     /// How its harness hands over the agent's last reply as a turn ends, when it has a way.
     last_reply: Option<LastReply>,
+    /// Cursor of the last `Who::Agent` entry already seen in this terminal's transcript record
+    /// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing an earlier turn's transcript
+    /// entry from ever being re-reported as a later silent turn's reply (`ARCH-14`).
+    last_seen_reply: Option<ReplyCursor>,
     /// What the agent was brought since it was last told, while its turn goes on: it is
     /// brought one message a turn, and another read in the same turn brings that one again
     /// and no other, with whatever came beside it. Taken back whenever a turn begins or
@@ -249,10 +254,9 @@ struct LivePane {
     others_at_start: Vec<String>,
 }
 
-/// How often, and how long apart, a reply that was not there as a turn ended is looked for
-/// again: a harness may hand it over a moment after it reports the turn's end.
-const SAID_LOOKS: u32 = 15;
-const SAID_LOOK_EVERY: Duration = Duration::from_millis(100);
+/// Single brief retry window when a harness flushes its transcript record slightly after
+/// reporting OSC 7501 turn-end (`ARCH-14`), replacing the old 15×100ms polling loop.
+const RECORD_FLUSH_WAIT: Duration = Duration::from_millis(300);
 /// What a coordinator said is copied as its turn ends, and once more this much later: a harness
 /// may write the turn's last words to its record after it says the turn ended.
 const SAID_COPY_AGAIN: Duration = Duration::from_secs(3);
@@ -299,22 +303,16 @@ fn keep_the_conversation_left(
         },
     )
 }
-/// The most of a reply's file that is read; what is kept of it is far less.
-const SAID_READ_MOST: u64 = 64 * 1024;
-
-/// What the agent said in the turn that began at `began`: the file's text, if it was left
-/// since. One left by an earlier turn says nothing of this one.
-fn said_since(path: &Path, began_ms: Option<u64>) -> Option<String> {
-    use std::io::Read as _;
-    let began_ms = u128::from(began_ms?);
-    let left = std::fs::metadata(path).ok()?.modified().ok()?;
-    let left_ms = left.duration_since(UNIX_EPOCH).ok()?.as_millis();
-    if left_ms < began_ms {
-        return None;
+/// Cursor of the last `Who::Agent` entry already seen in a terminal's transcript record
+/// (`(agent_entry_count, at_ms, fnv1a_text_hash)`), preventing stale earlier-turn replies.
+type ReplyCursor = (usize, Option<u64>, u64);
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let mut text = Vec::new();
-    std::fs::File::open(path).ok()?.take(SAID_READ_MOST).read_to_end(&mut text).ok()?;
-    Some(String::from_utf8_lossy(&text).into_owned())
+    hash
 }
 
 /// The programs of the members' terminals: what a member's own commands are started under. One
@@ -2036,6 +2034,19 @@ impl BoardRuntime {
                     .ok_or_else(|| BoardError::NotFound(format!("{message_id:?} does not name a message (m-<n>)")))?;
                 message(board.answer(caller, project, id, &body)?)
             }
+            BoardCall::RoleBrief => match caller {
+                Caller::Member(member) => {
+                    let key = self.key_of_caller(member);
+                    let brief = text::role_brief(
+                        self.role_in(member, Some(key)),
+                        member.own_hands,
+                        &self.roles_held(member.project_id),
+                    );
+                    let revision = fnv1a_64(brief.as_bytes());
+                    Ok(BoardReply::RoleBrief { brief, revision })
+                }
+                Caller::Person => Err(refused("role brief is for a team member")),
+            },
         }
     }
 
@@ -3456,6 +3467,7 @@ impl BoardRuntime {
                 has_read: false,
                 started_on: (member.harness.clone(), runs),
                 last_reply: spec.last_reply,
+                last_seen_reply: None,
                 read_this_turn: None,
                 to_keep,
                 named_by_the_agent: (spec.conversation == Named::FromTheAgent && conversation.is_some())
@@ -3559,8 +3571,8 @@ impl BoardRuntime {
             Some((state, line)) => (Some(state), line),
             None => (None, None),
         };
-        // A reply its harness has yet to hand over, and the turn it is awaited for.
-        let mut awaited = None;
+        // A turn that ended without refusal check whose reply is read from the harness transcript.
+        let mut from_record_turn_end = None;
         // A worker's turn that ended in the middle of its task with nothing to say of it: its
         // provider may have refused it (quota, credit), as its harness's record says. That is
         // read first, outside everything held, and the board's rule waits for it.
@@ -3665,7 +3677,8 @@ impl BoardRuntime {
                 live.read_this_turn = None;
                 live.refusal_seq = live.refusal_seq.wrapping_add(1);
                 live.refusal_check = true;
-                refusal_first = Some((live.last_reply.clone(), live.turn_began_ms, live.refusal_seq));
+                refusal_first =
+                    Some((live.last_reply.clone(), live.turn_began_ms, live.refusal_seq, live.last_seen_reply));
             } else if turn_ended {
                 live.read_this_turn = None;
                 // A turn that ended with the task unfinished is nudged, once, by the board's
@@ -3680,24 +3693,17 @@ impl BoardRuntime {
                     Some(LastReply::WithReport) => {
                         let _ = self.board.turn_ended_saying_its_first_line(member_id, key.task, line.as_deref());
                     }
-                    // Its harness leaves what the agent said in a file. What is there is
-                    // handed on, whatever still waits for the member: the board keeps the
-                    // first words of a round. One that is not there yet is waited for only
-                    // when the board would write something of this turn's end.
-                    Some(LastReply::File(path)) => match said_since(&path, live.turn_began_ms) {
-                        Some(said) => {
-                            let _ = self.board.turn_ended_saying(member_id, key.task, Some(&said));
-                        }
-                        None if self.board.turn_end_counts(member_id, key.task).unwrap_or(false) => {
-                            awaited = Some((path, live.turn_began_ms));
-                        }
-                        None => {}
-                    },
+                    // Unified transcript-based last reply (`ARCH-14`): read off-lock via
+                    // `spawn_blocking`, falling back to the OSC 7501 status line when the session
+                    // id is not yet known.
+                    Some(LastReply::FromRecord) => {
+                        from_record_turn_end = Some((live.turn_began_ms, live.last_seen_reply));
+                    }
                 }
             }
         }
-        if let Some((path, began)) = awaited {
-            self.rt.spawn(Arc::clone(self).turn_ended_once_said(key, pane_id.to_owned(), path, began));
+        if let Some((began, prev)) = from_record_turn_end {
+            self.rt.spawn(Arc::clone(self).turn_ended_from_record(key, pane_id.to_owned(), line.clone(), began, prev));
         }
         if let Some((of_task, harness, model, effort)) = named_in_log {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Log);
@@ -3705,7 +3711,7 @@ impl BoardRuntime {
         if let Some((of_task, harness, model, effort)) = named_in_record {
             self.name_from_its_record_soon(key, of_task, harness, (model, effort), NamedIn::Record);
         }
-        if let Some((last_reply, began, refusal_seq)) = refusal_first {
+        if let Some((last_reply, began, refusal_seq, prev)) = refusal_first {
             self.rt.spawn(Arc::clone(self).turn_ended_unless_refused(
                 key,
                 pane_id.to_owned(),
@@ -3713,6 +3719,7 @@ impl BoardRuntime {
                 line.clone(),
                 began,
                 refusal_seq,
+                prev,
             ));
         }
         // What runs under its terminal is written down at each report: its harness as it
@@ -3854,6 +3861,7 @@ impl BoardRuntime {
     /// told once; the member is not reminded, as a reminder would be refused too. Otherwise the
     /// board's rule, as at any turn's end. Not once the pane is no longer the member's, or a new
     /// turn of it began.
+    #[allow(clippy::too_many_arguments, reason = "turn-end refusal check parameters")]
     async fn turn_ended_unless_refused(
         self: Arc<Self>,
         key: PaneKey,
@@ -3862,6 +3870,7 @@ impl BoardRuntime {
         line: Option<String>,
         began: Option<u64>,
         refusal_seq: u64,
+        prev_reply: Option<ReplyCursor>,
     ) {
         // Its harness writes the refusal into its record as the turn ends.
         tokio::time::sleep(REFUSAL_LOOK).await;
@@ -3874,9 +3883,52 @@ impl BoardRuntime {
             let me = Arc::clone(&self);
             refusal = tokio::task::spawn_blocking(move || me.refusal_of(key, began)).await.ok().flatten();
         }
+        // When not refused and configured for `LastReply::FromRecord`, read the agent's last
+        // reply directly from its transcript (`ARCH-14`), with at most one brief retry if the
+        // harness flushes slightly after reporting turn-end.
+        let mut from_record: Option<String> = None;
+        let mut cursor = prev_reply;
+        if refusal.is_none() && last_reply == Some(LastReply::FromRecord) {
+            let me = Arc::clone(&self);
+            let (said, next_cursor) =
+                tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
+                    .await
+                    .ok()
+                    .unwrap_or((None, prev_reply));
+            from_record = said;
+            cursor = next_cursor;
+            if from_record.is_none() {
+                let me = Arc::clone(&self);
+                let counts = tokio::task::spawn_blocking(move || {
+                    me.board.turn_end_counts(key.member, key.task).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                if counts {
+                    tokio::time::sleep(RECORD_FLUSH_WAIT).await;
+                    let me = Arc::clone(&self);
+                    let (said, next_cursor) =
+                        tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
+                            .await
+                            .ok()
+                            .unwrap_or((None, prev_reply));
+                    from_record = said;
+                    cursor = next_cursor;
+                }
+            }
+        }
         let (me, pid) = (Arc::clone(&self), pane_id.clone());
-        let awaited = tokio::task::spawn_blocking(move || {
-            let awaited = me.turn_ended_as_known(key, &pid, refusal, last_reply, line.as_deref(), began, refusal_seq);
+        let _ = tokio::task::spawn_blocking(move || {
+            me.turn_ended_as_known(
+                key,
+                &pid,
+                refusal,
+                last_reply,
+                from_record.as_deref(),
+                line.as_deref(),
+                refusal_seq,
+                cursor,
+            );
             // Known, and done: clear `refusal_check` ONLY if this check's `refusal_seq` is still
             // current so a newer turn's check is never cleared early (`ARCH-09`).
             if let Some(live) = me
@@ -3889,19 +3941,13 @@ impl BoardRuntime {
             }
             me.wake.notify_one();
             me.announce(key.member);
-            awaited
         })
-        .await
-        .ok()
-        .flatten();
-        if let Some(path) = awaited {
-            Arc::clone(&self).turn_ended_once_said(key, pane_id, path, began).await;
-        }
+        .await;
     }
 
     /// [`Board::turn_ended_unless_refused`], once the record was read: the task moved to the
     /// backup (or whoever decides on it told) on a refusal; otherwise the board's rule for the
-    /// turn's end. The reply its harness has yet to hand over, where it is awaited.
+    /// turn's end.
     #[allow(clippy::too_many_arguments, reason = "turn-end refusal check parameters")]
     fn turn_ended_as_known(
         &self,
@@ -3909,16 +3955,22 @@ impl BoardRuntime {
         pane_id: &str,
         refusal: Option<cf_harness::record::Refusal>,
         last_reply: Option<LastReply>,
+        from_record: Option<&str>,
         line: Option<&str>,
-        began: Option<u64>,
         refusal_seq: u64,
-    ) -> Option<PathBuf> {
-        let its_turn_end =
-            self.slots().get(&key).and_then(|slot| slot.live.as_ref()).is_some_and(|live| {
-                live.pane_id == pane_id && live.refusal_seq == refusal_seq && !live.telling.in_turn()
-            });
-        if !its_turn_end {
-            return None;
+        cursor: Option<ReplyCursor>,
+    ) {
+        {
+            let mut slots = self.slots();
+            let Some(live) = slots.get_mut(&key).and_then(|slot| slot.live.as_mut()) else {
+                return;
+            };
+            if live.pane_id != pane_id || live.refusal_seq != refusal_seq || live.telling.in_turn() {
+                return;
+            }
+            if cursor.is_some() {
+                live.last_seen_reply = cursor;
+            }
         }
         if let Some(refusal) = refusal {
             let refused = Refused::of(&refusal, SystemClock.now_ms());
@@ -3932,29 +3984,170 @@ impl BoardRuntime {
                     ),
                 );
             }
-            return None;
+            return;
         }
         match last_reply {
             None => {
                 warn_err("turn_ended_known", self.board.turn_ended(key.member, key.task));
-                None
             }
             Some(LastReply::WithReport) => {
                 warn_err(
                     "turn_ended_saying_first_line",
                     self.board.turn_ended_saying_its_first_line(key.member, key.task, line),
                 );
-                None
             }
-            Some(LastReply::File(path)) => match said_since(&path, began) {
+            Some(LastReply::FromRecord) => match from_record {
                 Some(said) => {
-                    warn_err("turn_ended_saying_file", self.board.turn_ended_saying(key.member, key.task, Some(&said)));
-                    None
+                    warn_err(
+                        "turn_ended_saying_record",
+                        self.board.turn_ended_saying(key.member, key.task, Some(said)),
+                    );
                 }
-                None if self.board.turn_end_counts(key.member, key.task).unwrap_or(false) => Some(path),
-                None => None,
+                None if line.is_some() => {
+                    warn_err(
+                        "turn_ended_saying_first_line_fallback",
+                        self.board.turn_ended_saying_its_first_line(key.member, key.task, line),
+                    );
+                }
+                None => {
+                    warn_err("turn_ended_saying_none", self.board.turn_ended_saying(key.member, key.task, None));
+                }
             },
         }
+    }
+
+    /// Reads the last `Who::Agent` reply written in the current turn from the harness's own
+    /// transcript record (`ARCH-14`), returning `(reply, updated_cursor)`.
+    fn last_reply_from_record(
+        &self,
+        key: PaneKey,
+        since_ms: Option<u64>,
+        prev: Option<ReplyCursor>,
+    ) -> (Option<String>, Option<ReplyCursor>) {
+        let ledger = self.board.ledger();
+        let Some(member) = ledger.member(key.member).ok().flatten() else {
+            return (None, prev);
+        };
+        let Some(folders) = crate::history::Folders::of(&self.cfg.env) else {
+            return (None, prev);
+        };
+        let Some(project) = ledger.project(member.project_id).ok().flatten() else {
+            return (None, prev);
+        };
+        let cwd = cf_base::paths::canonical(Path::new(&project.dir)).unwrap_or_else(|_| PathBuf::from(&project.dir));
+        let launch_dir = self.launch_dir(&project, &member, key);
+        let place = folders.place(&cwd, Some(&launch_dir));
+        let (harness_id, name) = match ledger.conversation_of(member.id, key.task).ok().flatten() {
+            Some((on, name)) => (on, name),
+            None => {
+                // Harnesses that name their conversation inside their export (e.g. Devin) may
+                // write the export right as turn 1 ends before the async recorder commits it.
+                let Some(h) = self.harnesses.get(member.harness.as_str()) else {
+                    return (None, prev);
+                };
+                let Some(name) = crate::history::name_in_record(h.as_ref(), &place) else {
+                    return (None, prev);
+                };
+                (member.harness.clone(), name)
+            }
+        };
+        let Some(harness) = self.harnesses.get(harness_id.as_str()) else {
+            return (None, prev);
+        };
+        let Ok((text, cut)) = crate::history::record_text(harness.as_ref(), &place, &name, REFUSAL_MOST) else {
+            return (None, prev);
+        };
+        let entries = harness.record_entries(&text);
+        let agent_count =
+            entries.iter().filter(|e| e.who == cf_harness::record::Who::Agent && !e.text.trim().is_empty()).count();
+        // If a Person prompt appeared after the last Agent reply, this turn produced no reply.
+        let last_speaker = entries.iter().rev().find(|e| {
+            matches!(e.who, cf_harness::record::Who::Person | cf_harness::record::Who::Agent)
+                && !e.text.trim().is_empty()
+        });
+        let Some(entry) = last_speaker.filter(|e| e.who == cf_harness::record::Who::Agent) else {
+            return (None, prev);
+        };
+        let trimmed = entry.text.trim();
+        let hash = fnv1a_64(trimmed.as_bytes());
+        let cursor = Some((agent_count, entry.at_ms, hash));
+        if let Some((prev_count, _prev_at, _prev_hash)) = prev {
+            if !cut && agent_count <= prev_count {
+                return (None, cursor);
+            }
+        } else if let (Some(since), Some(at)) = (since_ms, entry.at_ms) {
+            // For harnesses with whole-second timestamps (at % 1000 == 0), allow up to 999ms rounding.
+            let slack = if at % 1000 == 0 { 999 } else { 0 };
+            if at.saturating_add(slack) < since {
+                return (None, cursor);
+            }
+        }
+        (Some(trimmed.to_owned()), cursor)
+    }
+
+    /// Off-lock turn-end reply reader for non-refusal-checked turns (`LastReply::FromRecord`).
+    async fn turn_ended_from_record(
+        self: Arc<Self>,
+        key: PaneKey,
+        pane_id: String,
+        line: Option<String>,
+        began: Option<u64>,
+        prev_reply: Option<ReplyCursor>,
+    ) {
+        let me = Arc::clone(&self);
+        let (mut said, mut cursor) =
+            tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
+                .await
+                .ok()
+                .unwrap_or((None, prev_reply));
+        if said.is_none() {
+            let me = Arc::clone(&self);
+            let counts =
+                tokio::task::spawn_blocking(move || me.board.turn_end_counts(key.member, key.task).unwrap_or(false))
+                    .await
+                    .unwrap_or(false);
+            if counts {
+                tokio::time::sleep(RECORD_FLUSH_WAIT).await;
+                let me = Arc::clone(&self);
+                let (retry_said, retry_cursor) =
+                    tokio::task::spawn_blocking(move || me.last_reply_from_record(key, began, prev_reply))
+                        .await
+                        .ok()
+                        .unwrap_or((None, prev_reply));
+                said = retry_said;
+                cursor = retry_cursor;
+            }
+        }
+        let me = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || {
+            {
+                let mut slots = me.slots();
+                let Some(live) = slots
+                    .get_mut(&key)
+                    .and_then(|slot| slot.live.as_mut())
+                    .filter(|live| live.pane_id == pane_id && !live.telling.in_turn())
+                else {
+                    return;
+                };
+                if cursor.is_some() {
+                    live.last_seen_reply = cursor;
+                }
+            }
+            match said.as_deref() {
+                Some(said) => {
+                    let _ = me.board.turn_ended_saying(key.member, key.task, Some(said));
+                }
+                None if line.is_some() => {
+                    let _ = me.board.turn_ended_saying_its_first_line(key.member, key.task, line.as_deref());
+                }
+                None => {
+                    let _ = me.board.turn_ended_saying(key.member, key.task, None);
+                }
+            }
+            me.wake.notify_one();
+            me.announce(key.member);
+        })
+        .await;
     }
 
     /// The refusal its provider ended the last turn in the terminal of `key` with (quota or
@@ -3979,39 +4172,6 @@ impl BoardRuntime {
             _ => true,
         };
         this_turns.then_some(refusal)
-    }
-
-    /// The end of a turn whose reply was not there yet: looked for a little longer, outside
-    /// everything that is held, and then the board's rule is applied with it or without.
-    /// Not at all once the pane is no longer the member's, or a new turn of it began: that
-    /// turn's own end is looked at.
-    async fn turn_ended_once_said(self: Arc<Self>, key: PaneKey, pane_id: String, path: PathBuf, began: Option<u64>) {
-        let mut said = None;
-        for _ in 0..SAID_LOOKS {
-            tokio::time::sleep(SAID_LOOK_EVERY).await;
-            let p = path.clone();
-            said = tokio::task::spawn_blocking(move || said_since(&p, began)).await.ok().flatten();
-            if said.is_some() {
-                break;
-            }
-        }
-        let me = Arc::clone(&self);
-        let _ = tokio::task::spawn_blocking(move || {
-            {
-                let slots = me.slots();
-                let still_its_turn_end = slots
-                    .get(&key)
-                    .and_then(|slot| slot.live.as_ref())
-                    .is_some_and(|live| live.pane_id == pane_id && !live.telling.in_turn());
-                if !still_its_turn_end {
-                    return;
-                }
-                let _ = me.board.turn_ended_saying(key.member, key.task, said.as_deref());
-            }
-            me.wake.notify_one();
-            me.announce(key.member);
-        })
-        .await;
     }
 
     fn pane_ended(&self, key: PaneKey, pane_id: &str) {

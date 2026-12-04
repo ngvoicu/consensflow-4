@@ -192,6 +192,16 @@ const DAY_MS: i64 = 86_400_000;
 /// fraction past the milliseconds is cut. None for anything else: a time of day with no offset,
 /// a year written with more than four digits, a time before the epoch.
 pub(crate) fn iso_ms(text: &str) -> Option<u64> {
+    parse_iso_ms(text, false).and_then(|ms| u64::try_from(ms).ok())
+}
+
+/// Milliseconds since the epoch of a full RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.fff](Z|z|+HH:MM|-HH:MM)`),
+/// allowing signed pre-epoch values and clamping a leap second (`60`) to `59` (`ARCH-15`).
+pub(crate) fn rfc3339_ms(text: &str) -> Option<i64> {
+    parse_iso_ms(text, true)
+}
+
+fn parse_iso_ms(text: &str, strict_rfc3339: bool) -> Option<i64> {
     let mut rest = text;
     let year = digits(&mut rest, 4)?;
     let month = part(&mut rest, '-', 2);
@@ -199,16 +209,26 @@ pub(crate) fn iso_ms(text: &str) -> Option<u64> {
         Some(_) => part(&mut rest, '-', 2),
         None => None,
     };
+    if strict_rfc3339 && (month.is_none() || day.is_none()) {
+        return None;
+    }
     let (month, day) = (month.unwrap_or(1), day.unwrap_or(1));
     if !(1..=12).contains(&month) || day < 1 || day > days_in(year, month) {
         return None;
     }
     let mut of_day = 0;
-    if let Some(time) = rest.strip_prefix('T') {
+    let time_after = if strict_rfc3339 { rest.strip_prefix(['T', 't', ' ']) } else { rest.strip_prefix('T') };
+    if strict_rfc3339 && time_after.is_none() {
+        return None;
+    }
+    if let Some(time) = time_after {
         rest = time;
         let hours = digits(&mut rest, 2)?;
         let minutes = part(&mut rest, ':', 2)?;
         let seconds = part(&mut rest, ':', 2);
+        if strict_rfc3339 && seconds.is_none() {
+            return None;
+        }
         let (millis, whole) = match rest.strip_prefix('.').filter(|_| seconds.is_some()) {
             Some(fraction) => {
                 let count = fraction.bytes().take_while(u8::is_ascii_digit).count();
@@ -223,15 +243,20 @@ pub(crate) fn iso_ms(text: &str) -> Option<u64> {
             }
             None => (0, true),
         };
-        let seconds = seconds.unwrap_or(0);
-        // The day's end is 24:00, and nothing past it.
-        let day_ends = hours == 24 && minutes == 0 && seconds == 0 && whole;
-        if (hours > 23 && !day_ends) || minutes > 59 || seconds > 59 {
+        let raw_seconds = seconds.unwrap_or(0);
+        let (seconds, max_sec) = if strict_rfc3339 && raw_seconds == 60 { (59, 60) } else { (raw_seconds, 59) };
+        // The day's end is 24:00 (for non-strict ISO), and nothing past it.
+        let day_ends = !strict_rfc3339 && hours == 24 && minutes == 0 && raw_seconds == 0 && whole;
+        if (hours > 23 && !day_ends) || minutes > 59 || raw_seconds > max_sec {
             return None;
         }
         of_day = ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
         let offset = match rest.as_bytes().first() {
             Some(b'Z') => {
+                rest = &rest[1..];
+                0
+            }
+            Some(b'z') if strict_rfc3339 => {
                 rest = &rest[1..];
                 0
             }
@@ -252,7 +277,7 @@ pub(crate) fn iso_ms(text: &str) -> Option<u64> {
     if !rest.is_empty() {
         return None;
     }
-    u64::try_from(days_from_civil(year, month, day) * DAY_MS + of_day).ok()
+    Some(days_from_civil(year, month, day) * DAY_MS + of_day)
 }
 
 /// `count` digits at the start of `rest`, read, and `rest` moved past them.
@@ -359,11 +384,14 @@ const CREDIT_WORDS: [&str; 6] = [
     "out of credits",
 ];
 /// The codes of a limit that resets: Claude Code's `rate_limit`, Anthropic's
-/// `rate_limit_error`, Codex's `usage_limit_exceeded` and `rate_limit_exceeded`.
-const QUOTA_CODES: [&str; 4] = ["rate_limit", "rate_limit_error", "usage_limit_exceeded", "rate_limit_exceeded"];
-/// The same in a provider's words: Anthropic's spent extra usage (sent as a 400) and a
-/// subscription's usage limit.
-const QUOTA_WORDS: [&str; 2] = ["out of extra usage", "usage limit"];
+/// `rate_limit_error`, Codex's `usage_limit_exceeded` and `rate_limit_exceeded`,
+/// and Google/Gemini's `resource_exhausted`.
+const QUOTA_CODES: [&str; 5] =
+    ["rate_limit", "rate_limit_error", "usage_limit_exceeded", "rate_limit_exceeded", "resource_exhausted"];
+/// The same in a provider's words: Anthropic's spent extra usage (sent as a 400), a
+/// subscription's usage limit, and Gemini/Devin rate-limit or quota exhaustion text.
+const QUOTA_WORDS: [&str; 5] =
+    ["out of extra usage", "usage limit", "resource_exhausted", "rate limit exceeded", "quota exceeded"];
 
 /// A refusal's words on one line, held to 300 characters.
 pub(crate) fn one_line(words: &str) -> String {

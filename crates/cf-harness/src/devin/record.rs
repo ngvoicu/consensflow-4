@@ -145,3 +145,51 @@ pub(super) fn refusal(text: &str) -> Option<Refusal> {
     }
     last
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Refused;
+    use serde_json::json;
+
+    #[test]
+    fn refusal_reads_quota_and_credits_from_atif_export_and_clears_after_agent_reply() {
+        let quota_export = json!({
+            "session_id": "s-1",
+            "steps": [
+                {"source": "user", "message": "hello", "timestamp": "2026-12-03T10:00:00Z"},
+                {"source": "system", "status_code": 429, "message": "Rate limit exceeded; try again later", "timestamp": "2026-12-03T10:00:05Z"}
+            ]
+        })
+        .to_string();
+        let r = refusal(&quota_export).expect("quota refusal detected");
+        assert_eq!(r.refused, Refused::Quota);
+        assert!(r.said.contains("Rate limit"));
+        assert!(r.at_ms.is_some());
+
+        let credits_export = json!({
+            "session_id": "s-1",
+            "steps": [
+                {"source": "user", "message": "hello", "timestamp": "2026-12-03T10:00:00Z"},
+                {"source": "agent", "error": {"status": 402, "code": "billing_error", "message": "Insufficient credits"}, "timestamp": "2026-12-03T10:00:06Z"}
+            ]
+        })
+        .to_string();
+        let r = refusal(&credits_export).expect("credits refusal detected");
+        assert_eq!(r.refused, Refused::Credits);
+
+        // A later successful agent reply clears the earlier refusal.
+        let recovered = json!({
+            "session_id": "s-1",
+            "steps": [
+                {"source": "user", "message": "hello", "timestamp": "2026-12-03T10:00:00Z"},
+                {"source": "system", "status_code": 429, "message": "Rate limit exceeded", "timestamp": "2026-12-03T10:00:05Z"},
+                {"source": "agent", "message": "All done.", "timestamp": "2026-12-03T10:00:10Z"}
+            ]
+        })
+        .to_string();
+        assert_eq!(refusal(&recovered), None);
+        let parsed = entries(&recovered);
+        assert_eq!(parsed.last().map(|e| (e.who, e.text.as_str())), Some((Who::Agent, "All done.")));
+    }
+}
