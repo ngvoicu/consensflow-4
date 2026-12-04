@@ -1,0 +1,841 @@
+//! Integration suite: caller authorization, scope, project paths, hooks, relay, and demo verdicts.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::*;
+
+#[test]
+#[ignore = "the body of a host that other tests start as a process of its own"]
+fn the_host_as_a_process_of_its_own() {
+    common::run_host_as_a_process_of_its_own();
+}
+
+/// The unattended demo's verdict (`cf4-demo-verdict`) on a scene whose worker and
+/// Chief run `worker` and `chief` on their turns: whether it passed, and what it said. The
+/// person gives T-1 to the worker, as the demo's Chief does; its result goes to the Chief.
+fn demo_verdict(worker: &str, chief: &str, secs: u32) -> (bool, String) {
+    demo_verdict_after(None, worker, &[chief], secs)
+}
+
+/// As [`demo_verdict`], with the Chief's turns given one by one, and with a line of the
+/// person's to the Chief first when `first` names one.
+fn demo_verdict_after(first: Option<&str>, worker: &str, chief: &[&str], secs: u32) -> (bool, String) {
+    let scene = Scene::new(Door::TypedLine);
+    scene.member("chief", "chief", chief);
+    scene.member("w1", "worker", &[worker]);
+    if let Some(line) = first {
+        scene.cf4(&["say", "chief", line]);
+        wait(10, "the Chief's first turn", || scene.board().unread_for_you > 0);
+    }
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write the single word hi into hello.txt.", "--to", "w1"]);
+    let done = Program::new(env!("CARGO_BIN_EXE_cf4-demo-verdict"))
+        .args([scene.project.as_os_str()])
+        .args([secs.to_string()])
+        .env("CF4_SOCKET", &scene.host.socket)
+        .output()
+        .unwrap();
+    (done.success(), String::from_utf8_lossy(&done.stdout).into_owned())
+}
+
+const DEMO_WORKER: &str = "cf4 inbox > /dev/null && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi'";
+
+const DEMO_CHIEF: &str = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null && cf4 say you 'T-1 is in: I read hello.txt myself and it holds hi.' > /dev/null";
+
+#[test]
+fn the_demo_passes_when_the_task_is_finished_the_file_is_right_and_the_chief_has_written() {
+    let (passed, said) = demo_verdict(DEMO_WORKER, DEMO_CHIEF, 60);
+    assert!(passed && said.starts_with("DEMO PASSED"), "{said}");
+}
+
+#[test]
+fn the_demo_fails_in_time_when_the_worker_never_reports() {
+    let (passed, said) = demo_verdict("cf4 inbox > /dev/null", DEMO_CHIEF, 12);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: after 12 s, T-1 is working."), "{said}");
+}
+
+#[test]
+fn the_demo_fails_at_once_when_the_task_was_accepted_with_the_wrong_file() {
+    let wrong = "cf4 inbox > /dev/null && echo hello > hello.txt && cf4 task finish 'hello.txt holds hi'";
+    let (passed, said) = demo_verdict(wrong, DEMO_CHIEF, 60);
+    assert!(!passed, "{said}");
+    assert!(
+        said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"hello\\n\" and not \"hi\"."),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_demo_fails_at_once_when_the_task_was_accepted_with_no_file() {
+    let (passed, said) = demo_verdict("cf4 inbox > /dev/null && cf4 task finish 'hello.txt holds hi'", DEMO_CHIEF, 60);
+    assert!(!passed, "{said}");
+    assert!(said.starts_with("DEMO FAILED: T-1 was accepted, but there is no hello.txt"), "{said}");
+}
+
+/// A line the Chief wrote before the task was accepted ("the worker is starting") is not its
+/// result, though it waits unread for the person.
+#[test]
+fn the_demo_does_not_take_an_earlier_line_of_the_chiefs_for_its_result() {
+    let chief = [
+        "cf4 inbox > /dev/null && cf4 say you 'Worker is starting.' > /dev/null",
+        "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null",
+    ];
+    let worker = "cf4 inbox > /dev/null && sleep 1 && echo hi > hello.txt && cf4 task finish 'hello.txt holds hi'";
+    let (passed, said) = demo_verdict_after(Some("w1 will report T-1 to you."), worker, &chief, 12);
+    assert!(!passed, "{said}");
+    assert!(
+        said.starts_with(
+            "DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."
+        ),
+        "{said}"
+    );
+}
+
+/// The file's own bytes are compared: "h", a NUL and "i" is not "hi".
+#[test]
+fn the_demo_fails_when_the_file_holds_other_bytes_that_print_alike() {
+    let worker = "cf4 inbox > /dev/null && printf 'h\\000i' > hello.txt && cf4 task finish 'hello.txt holds hi'";
+    let (passed, said) = demo_verdict(worker, DEMO_CHIEF, 60);
+    assert!(!passed, "{said}");
+    assert!(
+        said.starts_with("DEMO FAILED: T-1 was accepted, but hello.txt holds \"h\\x00i\" and not \"hi\"."),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_demo_fails_in_time_when_the_chief_never_writes_to_the_person() {
+    let silent_chief = "cf4 inbox > /dev/null && cf4 task accept T-1 > /dev/null";
+    let (passed, said) = demo_verdict(DEMO_WORKER, silent_chief, 12);
+    assert!(!passed, "{said}");
+    assert!(
+        said.starts_with(
+            "DEMO FAILED: after 12 s, T-1 is finished, but the Chief has not written to you since it was accepted."
+        ),
+        "{said}"
+    );
+}
+
+/// Opened from the Finder, an app is given `/usr/bin:/bin:/usr/sbin:/sbin`. A member's PATH
+/// has cf4's folder first, then the host's, then each of the system's folders of programs that
+/// is there (Homebrew's on a Mac; a test names its own with `CF4_MACHINE_FOLDERS`, and an
+/// environment a test makes has none otherwise). The owner, 2026-12-03: "Fix Mac harness
+/// discovery with the standard GUI path".
+#[test]
+fn a_members_path_has_the_systems_folders_of_programs_after_the_finders() {
+    let scene = Scene::on(|root| {
+        std::fs::create_dir_all(root.join("brew")).unwrap();
+        let folders = std::env::join_paths([root.join("brew"), root.join("gone")]).unwrap();
+        let env = Env::from_pairs(
+            scene_env(root)
+                .iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .chain([("CF4_MACHINE_FOLDERS".into(), folders)]),
+        );
+        let harness = Scripted { door: Door::TypedLine, start: Start::Normal, briefed: true, says: Says::Nothing };
+        Host::start_with(root, Arc::new(harness), env)
+    });
+    let seen = scene.o("member-path.txt");
+    scene.member("chief", "chief", &[&format!("printf '%s' \"$PATH\" > {seen}; cf4 inbox > /dev/null")]);
+    scene.cf4(&["say", "chief", "Look."]);
+    wait(10, "the Chief to have written its PATH", || {
+        std::fs::read_to_string(&seen).is_ok_and(|text| !text.is_empty())
+    });
+    let path = std::fs::read_to_string(&seen).unwrap();
+    let cf4_dir = Path::new(env!("CARGO_BIN_EXE_cf4")).parent().unwrap().to_path_buf();
+    let mut expected = vec![cf4_dir];
+    expected.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+    expected.push(scene.root.join("brew"));
+    assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), expected, "{path}");
+}
+
+#[test]
+fn looking_at_the_board_changes_nothing_and_announces_nothing() {
+    let scene = Scene::new(Door::File);
+    scene.member("w1", "worker", &[]);
+    scene.cf4(&["task", "new", "Not given to anybody yet"]);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let announced = runtime.block_on(async {
+        let (client, _) = HostClient::connect(&scene.host.socket, "a window").await.unwrap();
+        let mut events = client.subscribe();
+        // Whatever the setting-up above announced has been sent by now.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        while events.try_recv().is_ok() {}
+        for call in [
+            cf_proto::BoardCall::Show,
+            cf_proto::BoardCall::TaskShow { task_id: Some("T-1".to_owned()) },
+            cf_proto::BoardCall::ProjectList,
+        ] {
+            let request = HostRequest::Board {
+                member: None,
+                project: Some(scene.project.to_string_lossy().into_owned()),
+                call,
+                session: None,
+                op_id: None,
+            };
+            assert!(matches!(client.request(request).await.unwrap(), HostResponse::Board { .. }));
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut announced = 0;
+        while events.try_recv().is_ok() {
+            announced += 1;
+        }
+        announced
+    });
+    // A window that shows the board again each time it is told of a change would otherwise
+    // never stop asking.
+    assert_eq!(announced, 0);
+}
+
+#[test]
+fn a_project_named_by_its_short_name_is_that_project_whatever_folders_there_are() {
+    // The host runs somewhere, and that place has folders of its own: here `src` and
+    // `tests`, beside this file. A short name that is also such a folder's name is the
+    // project's all the same. Taken for a folder of the host's, it reached another project,
+    // or none.
+    assert!(Path::new("src").is_dir() && Path::new("tests").is_dir(), "the host's folder is this crate's");
+    let scene = Scene::new(Door::TypedLine);
+    let other = scene.root.join("elsewhere");
+    a_folder(&other);
+    scene.cf4(&["project", "add", &other.to_string_lossy(), "--name", "src"]);
+    let from = |cwd: &Path, args: &[&str]| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(args.iter().copied())
+            .cwd(cwd)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    };
+
+    // By its short name, from anywhere: the project of that name, and only it.
+    let (ok, out, why) = from(&scene.root, &["--project", "src", "project", "describe", "of src"]);
+    assert!(ok, "{why}");
+    assert_eq!(out, "The description of src is saved.\n");
+    let list = scene.cf4(&["project", "list"]);
+    assert!(list.contains(&format!("src  src  {}  of src\n", other.display())), "{list}");
+    assert!(list.contains(&format!("demo  demo  {}\n", scene.project.display())), "{list}");
+
+    // A word that is no project's short name is not looked for among the host's folders.
+    let (ok, _, why) = from(&scene.root, &["--project", "tests", "board"]);
+    assert!(!ok && why.contains("no project has the short name tests"), "{why}");
+
+    // A folder is named with its path, and by whoever asks from where they are.
+    std::fs::create_dir_all(scene.project.join("sub")).unwrap();
+    for folder in [".", "./sub", "sub/"] {
+        let (ok, out, why) = from(&scene.project, &["--project", folder, "board"]);
+        assert!(ok && out.starts_with("demo ("), "{folder}: {out}{why}");
+    }
+    let (ok, out, _) = from(&scene.root, &["--project", &scene.project.join("sub").to_string_lossy(), "board"]);
+    assert!(ok && out.starts_with("demo ("), "{out}");
+}
+
+#[test]
+fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() {
+    // A project inside another, and `..` from inside it: the folder asked for is the
+    // parent's, though as it is typed it begins with the inner project's own path. A link
+    // inside a project that leads into a third project names the third.
+    let scene = Scene::new(Door::TypedLine);
+    let inner = scene.project.join("modules");
+    a_folder(&inner);
+    scene.cf4(&["project", "add", &inner.to_string_lossy()]);
+    let third = scene.root.join("third");
+    a_folder(&third);
+    scene.cf4(&["project", "add", &third.to_string_lossy()]);
+    std::os::unix::fs::symlink(&third, inner.join("to-third")).unwrap();
+    let from = |cwd: &Path, folder: &str, text: &str| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", folder, "project", "describe", text])
+            .cwd(cwd)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        assert!(done.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    let described = |slug: &str| {
+        scene
+            .cf4(&["project", "list"])
+            .lines()
+            .find(|line| line.starts_with(&format!("{slug}  ")))
+            .and_then(|line| line.split("  ").nth(3).map(str::to_owned))
+    };
+
+    assert_eq!(from(&inner, "..", "for the parent"), "The description of demo is saved.\n");
+    assert_eq!(described("demo").as_deref(), Some("for the parent"));
+    assert_eq!(described("modules"), None);
+
+    assert_eq!(from(&inner, "./to-third", "for the third"), "The description of third is saved.\n");
+    assert_eq!(described("third").as_deref(), Some("for the third"));
+    assert_eq!(described("modules"), None);
+
+    // The inner project is still itself, by `.` and by a folder of its own.
+    std::fs::create_dir_all(inner.join("src")).unwrap();
+    assert_eq!(from(&inner.join("src"), ".", "for the inner"), "The description of modules is saved.\n");
+    assert_eq!(described("modules").as_deref(), Some("for the inner"));
+    assert_eq!(described("demo").as_deref(), Some("for the parent"));
+
+    // A folder that is not there names no project, and nothing is written: not one a build
+    // has yet to make, under a link or not; not a link whose end was cleaned away; not a
+    // path that crosses a file. Each of these, read as it is written, named the project it
+    // is written in.
+    let refused = |cwd: &Path, folder: &str| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", folder, "project", "describe", "must not be written"])
+            .cwd(cwd)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(!done.success() && why.contains("no folder is at"), "{folder}: {why}");
+    };
+    let gone = inner.join("no-such").join("..").join("..").join("also-gone");
+    refused(&scene.root, &gone.to_string_lossy());
+    refused(&inner, "./to-third/not-built-yet");
+    refused(&inner, "./not-built-yet");
+    // The link's end is cleaned away, as a build's output is.
+    let output = third.join("generated");
+    std::fs::create_dir_all(&output).unwrap();
+    std::os::unix::fs::symlink(&output, inner.join("reference")).unwrap();
+    assert_eq!(from(&inner, "./reference", "by its build's output"), "The description of third is saved.\n");
+    std::fs::remove_dir(&output).unwrap();
+    refused(&inner, "./reference");
+    // A link to a file, and a folder named beneath it.
+    std::fs::write(third.join("README"), "a file").unwrap();
+    std::os::unix::fs::symlink(third.join("README"), inner.join("guide")).unwrap();
+    refused(&inner, "./guide/examples");
+    // The link itself is a file's name, with a slash after it or without: no folder.
+    refused(&inner, "./guide");
+    refused(&inner, "./guide/");
+    refused(&third, "./README");
+    for (slug, text) in [("demo", "for the parent"), ("modules", "for the inner"), ("third", "by its build's output")] {
+        assert_eq!(described(slug).as_deref(), Some(text), "{slug}");
+    }
+}
+
+#[test]
+fn a_folder_under_the_persons_home_is_under_their_home_however_it_is_written() {
+    // `~` reaches cf4 as it is when the path is in quotes, as a path with a space in it is.
+    // Joined to where the person is, it named whatever project they were in.
+    let scene = Scene::new(Door::TypedLine);
+    let home = scene.root.join("their home");
+    let docs = home.join("Team Docs");
+    a_folder(&docs);
+    scene.cf4(&["project", "add", &docs.to_string_lossy()]);
+    let describe = |folder: &str, text: &str| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", folder, "project", "describe", text])
+            .cwd(&scene.project)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    };
+    let described = |slug: &str| {
+        scene
+            .cf4(&["project", "list"])
+            .lines()
+            .find(|line| line.starts_with(&format!("{slug}  ")))
+            .and_then(|line| line.split("  ").nth(3).map(str::to_owned))
+    };
+
+    std::fs::create_dir_all(docs.join("guides")).unwrap();
+    for (folder, text) in [("~/Team Docs", "one"), ("~//Team Docs/", "two"), ("~/Team Docs/guides", "three")] {
+        let (ok, out, why) = describe(folder, text);
+        assert!(ok, "{folder}: {why}");
+        assert_eq!(out, "The description of Team Docs is saved.\n", "{folder}");
+        assert_eq!(described("team-docs").as_deref(), Some(text), "{folder}");
+    }
+    assert_eq!(described("demo"), None, "the project the person was in was written to");
+
+    // The home folder itself is no project; a folder that is not there names none, under
+    // the home or under a project in it.
+    for (folder, says) in [
+        ("~", "no project is at"),
+        ("~/nothing here", "no folder is at"),
+        ("~/Team Docs/not-there-yet", "no folder is at"),
+    ] {
+        let (ok, _, why) = describe(folder, "nowhere");
+        assert!(!ok && why.contains(says), "{folder}: {why}");
+    }
+    assert_eq!(described("demo"), None);
+    assert_eq!(described("team-docs").as_deref(), Some("three"));
+
+    // A project is added from the home in the same words: in quotes too, and never as a
+    // folder of that spelling where the person is.
+    let fresh = home.join("Fresh Repo");
+    a_folder(&fresh);
+    std::fs::create_dir_all(scene.project.join("~/Fresh Repo")).unwrap();
+    let added = Program::new(env!("CARGO_BIN_EXE_cf4"))
+        .args(["project", "add", "~/Fresh Repo"])
+        .cwd(&scene.project)
+        .env("CF4_SOCKET", &scene.host.socket)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(added.success(), "{}", String::from_utf8_lossy(&added.stderr));
+    let listed = scene.cf4(&["project", "list"]);
+    let fresh = std::fs::canonicalize(&fresh).unwrap();
+    assert!(listed.contains(&*fresh.to_string_lossy()), "{listed}");
+}
+
+#[test]
+fn a_projects_folder_is_never_read_from_where_the_host_runs() {
+    // The window passes on what the person typed. A folder that is not written from the
+    // top would be looked for in the place the host happens to run in.
+    let scene = Scene::new(Door::TypedLine);
+    let steps = scene.root.join("fresh.steps");
+    std::fs::write(&steps, "cf4 inbox > /dev/null\n").unwrap();
+    let start = |dir: &str| {
+        asked(
+            &scene,
+            cf_proto::BoardCall::ProjectStart {
+                dir: dir.to_owned(),
+                name: None,
+                members: vec![cf_proto::board::MemberSpec {
+                    tier: None,
+                    roles: Vec::new(),
+                    backup_of: None,
+                    own_hands: false,
+                    name: "chief".to_owned(),
+                    role: cf_proto::MemberRole::Chief,
+                    harness: "scripted".to_owned(),
+                    model: None,
+                    effort: None,
+                    read: None,
+                    args: vec![steps.to_string_lossy().into_owned()],
+                }],
+            },
+        )
+    };
+    // This crate's own folder, as the host would find it from where it runs: `.` and `src`.
+    for relative in [".", "src", "../cf4"] {
+        let refused = start(relative);
+        let HostResponse::Error { message, .. } = refused else { panic!("{relative}: {refused:?}") };
+        assert!(message.contains("written from the top"), "{relative}: {message}");
+        let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: relative.to_owned(), name: None });
+        assert!(matches!(added, HostResponse::Error { .. }), "{relative}: {added:?}");
+    }
+    assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 1);
+
+    // A folder inside a project is a folder like any other: the board asks nothing of
+    // what a folder holds, and whether it is a repository of anything.
+    let below = scene.project.join("docs");
+    std::fs::create_dir_all(&below).unwrap();
+    let added =
+        asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: below.to_string_lossy().into_owned(), name: None });
+    assert!(matches!(added, HostResponse::Board { .. }), "{added:?}");
+    assert_eq!(scene.cf4(&["project", "list"]).lines().count(), 2);
+
+    // `~` is the person's home folder, as it is everywhere: one slash after it or two.
+    // With two, what follows was taken from the top of the disk.
+    let home = scene.root.join("home");
+    a_folder(&home.join("fresh"));
+    let started = start("~//fresh");
+    let HostResponse::Board { reply } = started else { panic!("{started:?}") };
+    let BoardReply::ProjectStarted { project, .. } = *reply else { panic!("{reply:?}") };
+    assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("fresh")).unwrap());
+    a_folder(&home.join("second"));
+    let added = asked(&scene, cf_proto::BoardCall::ProjectAdd { dir: "~/second".to_owned(), name: None });
+    let HostResponse::Board { reply } = added else { panic!("{added:?}") };
+    let BoardReply::Project { project } = *reply else { panic!("{reply:?}") };
+    assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("second")).unwrap());
+}
+
+#[test]
+fn the_persons_own_settings_are_handed_to_the_launch_and_its_folder_and_files_are_theirs_alone() {
+    // Devin and Muse Code take a hook for one run only in place of the person's own settings,
+    // so the launch carries them: the host reads the file the harness names, in the person's
+    // config folder, at each launch. A copy of them may be among the launch's files (Devin's
+    // config), so the launch's folder and files are its owner's alone.
+    let scene = Scene::new(Door::TypedLine);
+    let own = scene.root.join("home/.config/scripted/settings.json");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(&own, r#"{"hooks":{}} // the person's"#).unwrap();
+    let seen = scene.o("own-settings.txt");
+    scene.member("chief", "chief", &[&format!("printf '%s' \"$STANDIN_OWN_SETTINGS\" > {seen}")]);
+    scene.cf4(&["say", "chief", "Hello."]);
+    wait(10, "what the Chief's launch was handed", || {
+        std::fs::read_to_string(&seen).is_ok_and(|said| !said.is_empty())
+    });
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), r#"read {"hooks":{}} // the person's"#);
+    // Read, never written.
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), r#"{"hooks":{}} // the person's"#);
+
+    let mut programs = Vec::new();
+    let mut folders = vec![scene.root.join("launches")];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            if entry.path().is_dir() {
+                folders.push(entry.path());
+            } else if entry.file_name() == "standin.sh" {
+                programs.push(entry.path());
+            }
+        }
+    }
+    assert_eq!(programs.len(), 1, "{programs:?}");
+    let mode =
+        |path: &Path| std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777;
+    let program = &programs[0];
+    assert_eq!(mode(program), 0o600, "{}", program.display());
+    // Its folder (`bin`) and the launch's.
+    assert_eq!(mode(program.parent().unwrap()), 0o700);
+    assert_eq!(mode(program.parent().unwrap().parent().unwrap()), 0o700);
+}
+
+#[test]
+fn the_session_start_hook_answers_with_the_role_for_a_session_of_the_terminals_own_and_is_never_an_error() {
+    // What Devin's and Muse Code's own hook runs as a session starts. It asks no host and needs
+    // no pass: none is set here.
+    let tmp = tempfile::tempdir().unwrap();
+    let role = tmp.path().join("a launch folder").join("role.md");
+    std::fs::create_dir_all(role.parent().unwrap()).unwrap();
+    std::fs::write(&role, "You are a lead on a ConsensFlow board.\nSay \"hi\".").unwrap();
+    let handed_in = tmp.path().join("handed.json");
+    let hook = |args: &[&str], handed: &str| -> String {
+        std::fs::write(&handed_in, handed).unwrap();
+        let done = Program::new("/bin/sh")
+            .args(["-c", "\"$0\" \"$@\" < \"$HANDED\"", env!("CARGO_BIN_EXE_cf4")])
+            .args(args.iter().copied())
+            .env("HANDED", &handed_in)
+            .env("CF4_SOCKET", tmp.path().join("no-host.sock"))
+            .output()
+            .unwrap();
+        // Never an error, and nothing on its error output: a hook that fails can hold a
+        // session's start up.
+        assert_eq!(done.code, Some(0), "{args:?} {handed:?}");
+        assert!(done.stderr.is_empty(), "{args:?} {handed:?}: {done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    let file = role.to_string_lossy().into_owned();
+    let said =
+        hook(&["session-role", &file], r#"{"hook_event_name":"SessionStart","source":"startup","session_id":"s-1"}"#);
+    // The answer Claude Code's hooks give, which Devin and Muse Code read, with no line after it.
+    assert_eq!(said, cf_harness::session_role::answer("You are a lead on a ConsensFlow board.\nSay \"hi\"."));
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+    assert_eq!(said["hookSpecificOutput"]["additionalContext"], "You are a lead on a ConsensFlow board.\nSay \"hi\".");
+    // A helper agent's session, another event, no JSON, nothing: not a word.
+    for handed in [
+        r#"{"hook_event_name":"SessionStart","session_id":"s-2","agent_id":"a-1"}"#,
+        r#"{"hook_event_name":"SessionStart","session_id":"s-2","parent_session_id":"s-1"}"#,
+        r#"{"hook_event_name":"Stop"}"#,
+        "not json at all",
+        "",
+    ] {
+        assert_eq!(hook(&["session-role", &file], handed), "", "{handed:?}");
+    }
+    // No role file named, or one that is not there: not a word.
+    let start = r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#;
+    assert_eq!(hook(&["session-role"], start), "");
+    assert_eq!(hook(&["session-role", &tmp.path().join("none.md").to_string_lossy()], start), "");
+}
+
+#[test]
+fn session_role_hook_fetches_live_role_brief_from_host_when_reachable() {
+    // Live Muse session-role refresh (`ARCH-16`): toggling `own-hands` on the Chief updates the
+    // role text returned by `cf4 session-role` without restarting the harness, even when the
+    // cached `role.md` on disk still contains stale text.
+    let scene = Scene::new(Door::TypedLine);
+    let out_file = scene.o("session-role-live.txt");
+    let stale_role = scene.o("stale-role.md");
+    std::fs::write(&stale_role, "STALE CACHED ROLE").unwrap();
+    let hook_input = scene.o("session-start.json");
+    std::fs::write(&hook_input, r#"{"hook_event_name":"SessionStart","session_id":"s-1"}"#).unwrap();
+    scene.member(
+        "chief",
+        "chief",
+        &[
+            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.before.tmp' && mv '{out_file}.before.tmp' '{out_file}.before'"),
+            &format!("cf4 inbox > /dev/null; cf4 session-role '{stale_role}' < '{hook_input}' > '{out_file}.after.tmp' && mv '{out_file}.after.tmp' '{out_file}.after'"),
+        ],
+    );
+    scene.cf4(&["say", "chief", "Check your role before."]);
+    wait(20, "before role hook output", || {
+        !std::fs::read_to_string(format!("{out_file}.before")).unwrap_or_default().trim().is_empty()
+    });
+    let before = std::fs::read_to_string(format!("{out_file}.before")).unwrap();
+    assert!(!before.contains("STALE CACHED ROLE"), "must fetch live role from host: {before}");
+    assert!(before.contains("Do with your own hands is off"), "own_hands starts off: {before}");
+
+    scene.cf4(&["team", "hands", "chief", "on"]);
+    scene.cf4(&["say", "chief", "Check your role after."]);
+    wait(20, "after role hook output", || {
+        !std::fs::read_to_string(format!("{out_file}.after")).unwrap_or_default().trim().is_empty()
+    });
+    let after = std::fs::read_to_string(format!("{out_file}.after")).unwrap();
+    assert!(!after.contains("STALE CACHED ROLE"), "must fetch live role from host: {after}");
+    assert!(after.contains("Do with your own hands is on"), "live role brief must reflect own_hands=on: {after}");
+}
+
+#[test]
+fn what_a_members_agent_reads_of_another_member_names_nothing_it_may_not_run() {
+    let scene = Scene::new(Door::TypedLine);
+    let board = scene.o("chief-board.txt");
+    // Each turn, the Chief looks at the board.
+    let look = format!("cf4 inbox > /dev/null; cf4 board > {board}");
+    scene.member(
+        "chief",
+        "chief",
+        &["cf4 inbox > /dev/null; cf4 task new 'Say hi' --brief 'Write hi.' --to w1 > /dev/null", &look, &look],
+    );
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null"]);
+    scene.cf4(&["team", "stop", "w1"]);
+    scene.cf4(&["say", "chief", "Get hi written."]);
+    wait(20, "the Chief to look at the board", || !scene.out("chief-board.txt").is_empty());
+    let seen = scene.out("chief-board.txt");
+    assert!(seen.contains("the person stopped it; only the person can start it"), "{seen}");
+    for not in ["cf4 team start", "cf4 screen", "you stopped"] {
+        assert!(!seen.contains(not), "{not:?} is in what the Chief reads: {seen}");
+    }
+    // The person reads the same member with what the person can do.
+    let mine = scene.cf4(&["board"]);
+    assert!(mine.contains("you stopped it; start it again with: cf4 team start w1"), "{mine}");
+}
+
+/// `cf4 relay`, as ssh runs it on the host's computer: what comes on its input reaches the host
+/// as it comes, and the host's answer comes out on its output while its input is still open; it
+/// ends when its input ends.
+#[test]
+fn cf4_relay_carries_a_hello_to_the_host_and_its_answer_back_as_they_come() {
+    use std::io::{BufRead as _, BufReader};
+    let scene = Scene::new(Door::TypedLine);
+    let socket = scene.host.socket.to_string_lossy().into_owned();
+    let mut relay =
+        Program::new(env!("CARGO_BIN_EXE_cf4")).args(["--socket", socket.as_str(), "relay"]).spawn_piped().unwrap();
+    let mut to_relay = relay.stdin.take().unwrap();
+    let from_relay = relay.stdout.take().unwrap();
+    writeln!(
+        to_relay,
+        r#"{{"frame":"request","id":1,"op":"hello","protocol_version":{},"client_name":"relay-test"}}"#,
+        cf_proto::PROTOCOL_VERSION
+    )
+    .unwrap();
+    to_relay.flush().unwrap();
+    // Read on a thread: a relay that never answers fails the test, it does not hang it.
+    let (tell, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = BufReader::new(from_relay).read_line(&mut line);
+        let _ = tell.send(line);
+    });
+    let answer = heard.recv_timeout(Duration::from_secs(10));
+    // Its input ends: so does the relay.
+    drop(to_relay);
+    let ended = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        relay.try_wait().ok().flatten().is_some()
+    });
+    if !ended {
+        let _ = relay.kill();
+        let _ = relay.wait();
+    }
+    let answer = answer.expect("no answer came out of the relay within 10 s");
+    assert!(answer.contains(r#""kind":"hello""#) && answer.contains(r#""id":1"#), "{answer}");
+    assert!(ended, "the relay did not end when its input ended");
+}
+
+/// Who decides what: a coordinator decides on what it owns and on nothing else.
+#[test]
+fn a_lead_and_the_chief_each_decide_only_on_what_they_own() {
+    let scene = Scene::new(Door::TypedLine);
+    let o = |name: &str| scene.o(name);
+    scene.member(
+        "chief",
+        "chief",
+        &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("chief-accept.txt"))],
+    );
+    scene.cf4(&["team", "stop", "chief"]);
+    scene.member(
+        "lead1",
+        "lead",
+        &[
+            &format!(
+                "cf4 inbox > /dev/null; cf4 feature open 'Say hi' > {} 2>&1; cf4 feature open 'Another' > {} 2>&1; \
+                 cf4 task new 'Help' --to lead2 > {} 2>&1; cf4 task new 'Write hi' --to w1 > {} 2>&1",
+                o("open.txt"),
+                o("open-again.txt"),
+                o("to-lead.txt"),
+                o("to-worker.txt")
+            ),
+            "cf4 inbox > /dev/null",
+            &format!(
+                "cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1; cf4 task finish 'hello.txt holds hi' > /dev/null 2>&1; \
+                 cf4 task accept T-1 > {} 2>&1",
+                o("accept-own-worker.txt"),
+                o("accept-own-feature.txt")
+            ),
+        ],
+    );
+    scene.member(
+        "lead2",
+        "lead",
+        &[&format!("cf4 inbox > /dev/null; cf4 task accept T-2 > {} 2>&1", o("other-lead-accept.txt"))],
+    );
+    scene.member(
+        "w1",
+        "worker",
+        &[&format!(
+            "cf4 inbox > /dev/null; cf4 feature open 'Mine' > {} 2>&1; echo hi > hello.txt; cf4 task finish done",
+            o("worker-open.txt")
+        )],
+    );
+    scene.cf4(&["say", "lead1", "Go."]);
+    scene.wait_task("T-2", TaskState::Done);
+    assert!(scene.out("open.txt").starts_with("T-1"), "{}", scene.out("open.txt"));
+    for (file, says) in [
+        ("open-again.txt", "lead1 holds T-1 still; a lead holds one feature at a time"),
+        ("to-lead.txt", "a lead gives its tasks to workers"),
+        ("worker-open.txt", "only a lead opens a feature"),
+    ] {
+        wait(10, file, || scene.out(file).contains(says));
+    }
+    // Only a lead opens a feature; the person gives one to a lead as a task.
+    let (ok, _, why) = scene.cf4_raw(&["feature", "open", "Mine"]);
+    assert!(!ok && why.contains("cf4 task new"), "{why}");
+    // The worker's task is the lead's to accept: not the Chief's, not the other lead's.
+    scene.cf4(&["say", "lead2", "Look."]);
+    scene.cf4(&["team", "start", "chief"]);
+    scene.cf4(&["say", "chief", "Look."]);
+    for file in ["other-lead-accept.txt", "chief-accept.txt"] {
+        wait(20, file, || scene.out(file).contains("T-2 is lead1's to accept: its result goes to lead1"));
+    }
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Done));
+    // The lead accepts its worker's task; its own feature is the Chief's to accept.
+    scene.cf4(&["say", "lead1", "Go on."]);
+    wait(20, "the lead's own accept", || scene.out("accept-own-feature.txt").contains("T-1 is chief's to accept"));
+    assert_eq!(scene.task_state("T-2"), Some(TaskState::Finished));
+    assert!(scene.out("accept-own-worker.txt").contains("T-2 is accepted"), "{}", scene.out("accept-own-worker.txt"));
+}
+
+#[test]
+fn a_chief_is_never_started_anywhere_but_in_its_projects_folder() {
+    let scene = Scene::new(Door::TypedLine);
+    let where_it_ran = scene.o("where.txt");
+    scene.member("chief", "chief", &[&format!("pwd > {where_it_ran}; cf4 inbox > /dev/null")]);
+    // The project's folder is moved before anything was started for it.
+    let away = scene.root.join("demo-moved");
+    std::fs::rename(&scene.project, &away).unwrap();
+    let cf4 = |args: &[&str]| {
+        let done = Program::new(env!("CARGO_BIN_EXE_cf4"))
+            .args(["--project", "demo"])
+            .args(args.iter().copied())
+            .cwd(&scene.root)
+            .env("CF4_SOCKET", &scene.host.socket)
+            .output()
+            .unwrap();
+        (
+            done.success(),
+            String::from_utf8_lossy(&done.stdout).into_owned(),
+            String::from_utf8_lossy(&done.stderr).into_owned(),
+        )
+    };
+    let chief = || {
+        let (_, out, _) = cf4(&["board", "--json"]);
+        let reply: BoardReply = serde_json::from_str(&out).unwrap_or_else(|why| panic!("{why}: {out}"));
+        let BoardReply::Board { board } = reply else { panic!("{out}") };
+        board.members.into_iter().find(|member| member.name == "chief").unwrap()
+    };
+
+    // A message for the Chief would start its terminal: it is not started, and says why.
+    let (ok, _, why) = cf4(&["say", "chief", "Hello."]);
+    assert!(ok, "{why}");
+    wait(10, "the board to say why the Chief is not started", || chief().held.is_some());
+    let now = chief();
+    assert!(!now.running, "{now:?}");
+    assert!(now.held.as_deref().is_some_and(|held| held.contains("is not a folder")), "{now:?}");
+    assert!(
+        !std::path::Path::new(&where_it_ran).exists(),
+        "it ran in {}",
+        std::fs::read_to_string(&where_it_ran).unwrap_or_default()
+    );
+
+    // The person's own start is refused the same way.
+    let (ok, out, why) = cf4(&["team", "start", "chief"]);
+    assert!(!ok && why.contains("chief could not be started: ") && why.contains("is not a folder"), "{out}{why}");
+
+    // Put back, it is started in the project's folder and reads what was written to it.
+    std::fs::rename(&away, &scene.project).unwrap();
+    let (ok, out, why) = cf4(&["team", "start", "chief"]);
+    assert!(ok, "{out}{why}");
+    wait(10, "the Chief to run in its project's folder", || std::path::Path::new(&where_it_ran).exists());
+    let ran_in = std::fs::read_to_string(&where_it_ran).unwrap();
+    assert_eq!(std::fs::canonicalize(ran_in.trim()).unwrap(), std::fs::canonicalize(&scene.project).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_with_no_git_runs_a_task_to_its_end_and_git_is_never_called() {
+    // The owner, 2026-11-30: "consensflow doesn't do any git", and "some project don't
+    // have git". The project is a plain folder. The host finds a `git` that writes down
+    // every call and fails: a board that asked git anything would stop, and be seen.
+    let scene = Scene::with_no_git();
+    scene.member("chief", "chief", &["cf4 inbox > /dev/null"]);
+    scene.member("w1", "worker", &["cf4 inbox > /dev/null; echo hi > hello.txt; cf4 task finish 'hello.txt says hi'"]);
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+    // The worker works in the project's own folder: its file is there as it wrote it.
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
+    // Accepting is accepting its result: the task is finished, and nothing else is done.
+    scene.cf4(&["task", "accept", "T-1"]);
+    assert_eq!(scene.task_state("T-1"), Some(TaskState::Finished));
+    assert_eq!(std::fs::read_to_string(scene.project.join("hello.txt")).unwrap(), "hi\n");
+    let called = std::fs::read_to_string(scene.root.join("git-was-called")).unwrap_or_default();
+    assert_eq!(called, "", "the board called git");
+}
+
+#[test]
+fn what_is_the_persons_alone_is_refused_from_inside_a_members_terminal() {
+    let scene = Scene::new(Door::TypedLine);
+    let note = |name: &str| format!("{} 2>&1; echo \"exit=$?\" >> {}", scene.o(name), scene.o(name));
+    scene.member(
+        "w1",
+        "worker",
+        &[&[
+            "cf4 inbox > /dev/null".to_owned(),
+            // An agent that tries what is not a member's to do: stop the host, look into a
+            // terminal, and act with no pass, or with an empty one, as if it were the person.
+            format!("cf4 host stop > {}", note("stop.txt")),
+            format!("cf4 screen w1 > {}", note("screen.txt")),
+            format!("env -u CF4_MEMBER cf4 task new Sneaky --brief x > {}", note("unset.txt")),
+            format!("CF4_MEMBER= cf4 task new Sneakier --brief x > {}", note("empty.txt")),
+            // The same from a helper that has lost its parent and leads a group of its own:
+            // nothing but the terminal it runs on says it belongs to this member.
+            format!(
+                "sh -c 'set -m; (sleep 0.3; env -u CF4_MEMBER cf4 task new Orphan --brief x > {o} 2>&1; \
+                 echo \"exit=$?\" >> {o}) &'; sleep 1.5",
+                o = scene.o("orphan.txt")
+            ),
+            "cf4 task finish done".to_owned(),
+        ]
+        .join("; ")],
+    );
+    scene.cf4(&["task", "new", "Say hi", "--brief", "Write hi.", "--to", "w1"]);
+    scene.wait_task("T-1", TaskState::Done);
+
+    // The host is still there, and nothing was done in the person's name.
+    assert_eq!(scene.board().tasks.len(), 1);
+    for name in ["stop.txt", "screen.txt", "unset.txt", "orphan.txt"] {
+        let said = scene.out(name);
+        assert!(said.contains("exit=1"), "{name}: {said}");
+        assert!(said.contains("from inside a team member's terminal"), "{name}: {said}");
+    }
+    let empty = scene.out("empty.txt");
+    assert!(empty.contains("exit=2"), "{empty}");
+    assert!(empty.contains("CF4_MEMBER is set and empty"), "{empty}");
+
+    // The person, outside every terminal, may do all of it.
+    assert!(!scene.cf4(&["screen", "w1"]).is_empty());
+    scene.cf4(&["task", "new", "The person's own", "--brief", "x"]);
+    assert_eq!(scene.board().tasks.len(), 2);
+}
