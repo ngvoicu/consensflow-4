@@ -23,8 +23,8 @@ pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String
     plain_name("agy", name)?;
     Ok(RecordAt::File(
         place
-            .profile
-            .unwrap_or(place.home)
+            .env
+            .profile_or_home()
             .join(".gemini/antigravity-cli/brain")
             .join(name)
             .join(".system_generated/logs/transcript_full.jsonl"),

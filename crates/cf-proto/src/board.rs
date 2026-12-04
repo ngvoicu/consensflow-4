@@ -317,8 +317,17 @@ pub struct SuggestedMember {
 pub struct HarnessView {
     /// The short name a member names it by.
     pub id: String,
+    /// The human-facing display name (e.g. "Claude Code", "Muse Code", "agy").
+    #[serde(default)]
+    pub display_name: String,
     /// Whether its program is found where the host looks for programs.
     pub installed: bool,
+    /// Whether this harness provides native image generation (used for the `designer` role).
+    #[serde(default)]
+    pub can_generate_images: bool,
+    /// Whether this harness receives the `cf-board` MCP server at launch.
+    #[serde(default)]
+    pub supports_mcp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -24,7 +24,7 @@
 //! why, never fresh.
 //!
 //! **Pi's own words** stand after [`IT_SAID`], and are screened whole before they are told
-//! ([`super::words::quotable`]): Pi loads code of the person's (its packages and extensions),
+//! ([`crate::redact::quotable`]): Pi loads code of the person's (its packages and extensions),
 //! whose errors can echo what they were given.
 
 use cf_proto::models::{ModelChoice, ModelListing, IT_SAID, LISTING_TIMEOUT_MS, PI_UPDATE_TIMEOUT_MS, WORDS_WITHHELD};
@@ -90,13 +90,18 @@ const STUCK: &str = ". A package or extension of Pi's may be stuck";
 /// its own bound.
 pub(super) fn read(place: &ReadPlace<'_>) -> ModelRead {
     ModelRead {
+        display_name: "Pi",
         program: "pi".to_owned(),
         args: ARGS.map(str::to_owned).to_vec(),
         env: vec![("PI_OFFLINE".to_owned(), "1".to_owned())],
         cwd: None,
-        make: None,
-        also_read: None,
-        first: place.refresh.then(|| (UPDATE.map(str::to_owned).to_vec(), PI_UPDATE_TIMEOUT_MS)),
+        pre_dirs: Vec::new(),
+        pre_steps: place
+            .refresh
+            .then(|| (UPDATE.map(str::to_owned).to_vec(), PI_UPDATE_TIMEOUT_MS))
+            .into_iter()
+            .collect(),
+        post_read_files: Vec::new(),
         bound_ms: LISTING_TIMEOUT_MS,
         how: HOW,
         exchange: Box::new(Asked::default()),
@@ -329,7 +334,7 @@ impl Exchange for Asked {
                 Some(why) => listing.stale(why),
                 None => listing,
             }),
-            Err(Unlisted::Said(why)) => Err(super::words::quotable(&why)),
+            Err(Unlisted::Said(why)) => Err(crate::redact::quotable_for("Pi", &why)),
             Err(Unlisted::NoModel) => Err(match unconfirmed {
                 Some(why) => format!("{why}; {UNLISTED}"),
                 None => UNLISTED.to_owned(),
@@ -356,7 +361,7 @@ fn failed(ended: &Ended) -> String {
     } else {
         format!("{head}{IT_SAID}{said}")
     };
-    super::words::quotable(&words)
+    crate::redact::quotable_for("Pi", &words)
 }
 
 #[cfg(test)]

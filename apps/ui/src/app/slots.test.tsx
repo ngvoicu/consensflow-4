@@ -32,7 +32,7 @@ const bridge: Bridge = {
     }
     calls.push(request.call);
     if (request.call.call === "harnesses") {
-      return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", installed: true }] } };
+      return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true }] } };
     }
     if (request.call.call === "models") {
       const listing = { models: [{ id: "luna", provider: "openai", label: "Luna", efforts: ["low", "high"], defaultEffort: "low", markedDefault: true }], readAt: 1, freshness: { state: "fresh" as const }, how: "" };

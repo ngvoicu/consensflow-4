@@ -154,11 +154,23 @@ pub fn check(harness: &str, listing: &ModelListing, model: &str, effort: Option<
 /// spoken to as its exchange says, within its bound; then ended, with whatever it started.
 /// `wall_ms` is the time of day, for when the list was read.
 pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
-    let ModelRead { program, args, env: added, cwd, make, also_read, first, bound_ms, how, mut exchange } = read;
+    let ModelRead {
+        display_name,
+        program,
+        args,
+        env: added,
+        cwd,
+        pre_dirs,
+        pre_steps,
+        post_read_files,
+        bound_ms,
+        how,
+        mut exchange,
+    } = read;
     let Some(path) = crate::found::program(env, &program) else {
         return ModelListing::failed(format!("{program} is not found where programs are"));
     };
-    if let Some(folder) = &make {
+    for folder in &pre_dirs {
         if let Err(why) = std::fs::create_dir_all(folder) {
             return ModelListing::failed(format!("{} could not be made: {why}", folder.display()));
         }
@@ -178,14 +190,19 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
         }
         started
     };
-    // A Refresh's own update first, within its own bound; what it says is not read.
-    if let Some((args, bound)) = &first {
-        let _ = with(args).ended_within(Duration::from_millis(*bound));
+    // Optional pre-steps (e.g. a Refresh catalog update), each with its own bound.
+    for (step_args, bound) in &pre_steps {
+        if let Err(err) = with(step_args).ended_within(Duration::from_millis(*bound)) {
+            tracing::debug!(program = %program, error = %err, "model listing pre-step failed");
+        }
     }
     let mut talk = match with(&args).converse() {
         Ok(talk) => talk,
         Err(why) => {
-            return ModelListing::failed(cf_harness::models::told(&format!("{how} could not be started: {why}")))
+            return ModelListing::failed(cf_harness::models::told_for(
+                display_name,
+                &format!("{how} could not be started: {why}"),
+            ))
         }
     };
     let began = Instant::now();
@@ -234,7 +251,7 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
     }
     let spoken = talk.end();
     if let Some(why) = refused {
-        return ModelListing::failed(cf_harness::models::told(&why));
+        return ModelListing::failed(cf_harness::models::told_for(display_name, &why));
     }
     let ended = Ended {
         at: wall_ms,
@@ -242,17 +259,17 @@ pub fn run(env: &Env, read: ModelRead, wall_ms: i64) -> ModelListing {
         stderr: spoken.errors,
         stderr_cut: spoken.errors_cut,
         by_itself: spoken.by_itself,
-        also: also_read.and_then(|file| std::fs::read_to_string(file).ok()),
+        post_read: post_read_files.into_iter().map(|file| std::fs::read_to_string(file).ok()).collect(),
     };
     match exchange.listing(&ended) {
         Ok(listing) => match listing.freshness {
             cf_proto::Freshness::Stale { ref why } => {
-                let why = cf_harness::models::told(why);
+                let why = cf_harness::models::told_for(display_name, why);
                 listing.stale(why)
             }
             cf_proto::Freshness::Fresh => listing,
         },
-        Err(why) => ModelListing::failed(cf_harness::models::told(&why)),
+        Err(why) => ModelListing::failed(cf_harness::models::told_for(display_name, &why)),
     }
 }
 
@@ -351,13 +368,14 @@ mod tests {
     /// A read of `sh -c script`, its whole output a model a line.
     fn sh_read(script: &str, bound_ms: u64) -> ModelRead {
         ModelRead {
+            display_name: "lister",
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), script.to_owned()],
             env: Vec::new(),
             cwd: None,
-            make: None,
-            also_read: None,
-            first: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
             bound_ms,
             how: "lister",
             exchange: Box::new(cf_harness::models::Whole::new(1 << 16, "lister", lines)),

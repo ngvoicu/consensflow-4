@@ -9,8 +9,8 @@
 mod record;
 
 use crate::{
-    sh_quoted, Conversation, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named,
-    StatusSource,
+    sh_quoted, Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming,
+    InstallPaths, LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
 };
 
 const FLAGS: &[Flag] = &[
@@ -185,6 +185,42 @@ impl Harness for Claude {
         "claude"
     }
 
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: "claude",
+            display_name: "Claude Code",
+            program: "claude",
+            capabilities: HarnessCapabilities {
+                can_generate_images: false,
+                supports_mcp: true,
+                has_model_listing: true,
+                has_history_record: true,
+                has_last_used_model: true,
+                has_refusal_detection: true,
+            },
+            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            install: InstallPaths {
+                home_dirs: &[&[".local", "bin"], &[".claude", "local"]],
+                windows_local_dir: None,
+                managed_bin_env: None,
+            },
+            session_env_exact: &[
+                "CLAUDECODE",
+                "CLAUDE_CODE_ENTRYPOINT",
+                "CLAUDE_CODE_SESSION_ID",
+                "CLAUDE_CODE_CHILD_SESSION",
+                "CLAUDE_CODE_SESSION_ATTENDED",
+                "CLAUDE_CODE_MESSAGING_SOCKET",
+                "CLAUDE_CODE_MESSAGING_TOKEN",
+                "CLAUDE_CODE_BRIDGE_SESSION_ID",
+                "CLAUDE_CODE_EXECPATH",
+                "CLAUDE_PID",
+                "CLAUDE_EFFORT",
+                "CLAUDE_CODE_TOOL_USE_ID",
+            ],
+        }
+    }
+
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -226,6 +262,7 @@ impl Harness for Claude {
     fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         let config = place.home.join("model-lists").join("claude");
         Some(crate::models::ModelRead {
+            display_name: "Claude Code",
             program: "claude".to_owned(),
             args: MODELS_ARGS.map(str::to_owned).to_vec(),
             env: vec![
@@ -233,9 +270,9 @@ impl Harness for Claude {
                 ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(), "1".to_owned()),
             ],
             cwd: Some(config.clone()),
-            make: Some(config),
-            also_read: None,
-            first: None,
+            pre_dirs: vec![config],
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
             exchange: Box::<ModelsAsked>::default(),
@@ -494,7 +531,7 @@ mod tests {
 
         /// What Claude Code 2.1.312 answered `initialize` with on 2026-10-28, signed out, its
         /// `account` block dropped (ConsensFlow 3's recording).
-        const RECORDED: &str = include_str!("../tests/fixtures/models/claude-initialize.json");
+        const RECORDED: &str = include_str!("../../tests/fixtures/models/claude-initialize.json");
 
         fn recorded() -> Value {
             serde_json::from_str(RECORDED).unwrap()
@@ -548,7 +585,7 @@ mod tests {
         }
 
         fn place(home: &Path) -> ReadPlace<'_> {
-            ReadPlace { home, codex_home: None, refresh: false }
+            ReadPlace { home, env: None, refresh: false }
         }
 
         #[test]
@@ -578,8 +615,8 @@ mod tests {
                 ]
             );
             assert_eq!(read.cwd.as_deref(), Some(config.as_path()));
-            assert_eq!(read.make.as_deref(), Some(config.as_path()), "made before it starts");
-            assert!(read.also_read.is_none() && read.first.is_none());
+            assert_eq!(read.pre_dirs, vec![config.clone()], "made before it starts");
+            assert!(read.post_read_files.is_empty() && read.pre_steps.is_empty());
             assert_eq!(read.bound_ms, cf_proto::models::LISTING_TIMEOUT_MS);
             assert_eq!(read.how, MODELS_HOW);
         }

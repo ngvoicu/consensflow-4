@@ -1,6 +1,7 @@
 // What the project dialogs and the project's menu work out for themselves. The rules are
 // the board's: a name that is refused is refused there, and said where it was typed.
 
+import type { HarnessView } from "../bindings/HarnessView";
 import type { MemberRole } from "../bindings/MemberRole";
 import type { MemberSpec } from "../bindings/MemberSpec";
 import type { MemberView } from "../bindings/MemberView";
@@ -20,8 +21,13 @@ export const TAKING_ROLES: Array<{ role: TakingRole; name: string; does: string 
   { role: "designer", name: "image designer", does: "draws images with Codex's image tool (no tier; one a project)" },
 ];
 
-/** The image designer: on Codex, which draws with its own image model; no model, effort or tier. */
+/** The image designer: on a harness that can generate images (Codex), with no model, effort or tier. */
 export const DESIGNER_HARNESS = "codex";
+
+/** Returns the harness id capable of generating images, derived from host metadata with fallback. */
+export function designerHarness(harnesses?: ReadonlyArray<Pick<HarnessView, "id" | "canGenerateImages">>): string {
+  return harnesses?.find((h) => h.canGenerateImages)?.id ?? DESIGNER_HARNESS;
+}
 
 /** A role as it is said: "frontend designer" for frontend, else its word. */
 export function roleName(role: MemberRole): string {

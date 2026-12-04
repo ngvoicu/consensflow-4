@@ -121,10 +121,11 @@ export function acceptedAs(task: string): string[] {
 }
 
 /** The harnesses by the names their makers give them; one not listed is shown as it is given. */
-const HARNESSES: Record<string, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", devin: "Devin", muse: "Muse Code" };
+const HARNESSES: Record<string, string> = { claude: "Claude Code", codex: "Codex", pi: "Pi", devin: "Devin", muse: "Muse Code", agy: "agy" };
 
-export function harnessName(harness: string): string {
-  return HARNESSES[harness] ?? harness;
+export function harnessName(harness: string, known?: ReadonlyArray<{ id: string; displayName?: string }>): string {
+  const fromHost = known?.find((h) => h.id === harness)?.displayName;
+  return fromHost || HARNESSES[harness] || harness;
 }
 
 /**

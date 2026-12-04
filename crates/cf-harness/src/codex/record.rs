@@ -34,7 +34,7 @@ use crate::record::{
 /// folder of its home. Compressed, the same name ends in `.zst`.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Codex", name)?;
-    let home = place.codex_home.map_or_else(|| place.home.join(".codex"), std::path::Path::to_path_buf);
+    let home = place.env.path("CODEX_HOME").unwrap_or_else(|| place.env.home.join(".codex"));
     Ok(RecordAt::Under { dir: home.join("sessions"), depth: DEPTH, path_ends_with: format!("-{name}.jsonl") })
 }
 
@@ -562,19 +562,6 @@ mod tests {
         assert_eq!(last_used(&lines[5..lines.len() - 5]), None);
     }
 
-    fn place<'a>(home: &'a Path, codex: Option<&'a Path>) -> RecordPlace<'a> {
-        RecordPlace {
-            home,
-            claude_config: None,
-            codex_home: codex,
-            pi_sessions: None,
-            data_home: None,
-            profile: None,
-            cwd: Path::new("/made/up/project"),
-            launch_dir: None,
-        }
-    }
-
     #[test]
     fn the_rollout_is_the_file_named_for_its_thread_under_sessions() {
         let name = "01a19b7b-d0b3-7072-bcfc-176c99f2a577";
@@ -584,10 +571,18 @@ mod tests {
             path_ends_with: format!("-{name}.jsonl"),
         };
         let home = Path::new("/made/up/home");
-        assert_eq!(at(&place(home, None), name), Ok(under(home.join(".codex").join("sessions"))));
+        let default_place =
+            RecordPlace { env: crate::HostEnv::empty(home), cwd: Path::new("/made/up/project"), launch_dir: None };
+        assert_eq!(at(&default_place, name), Ok(under(home.join(".codex").join("sessions"))));
         let codex = Path::new("/made/up/codex");
-        assert_eq!(at(&place(home, Some(codex)), name), Ok(under(codex.join("sessions"))));
-        assert!(at(&place(home, None), "").is_err());
+        let lookup = |k: &str| (k == "CODEX_HOME").then(|| codex.to_path_buf());
+        let custom_place = RecordPlace {
+            env: crate::HostEnv::new(home, &lookup),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(at(&custom_place, name), Ok(under(codex.join("sessions"))));
+        assert!(at(&default_place, "").is_err());
     }
 
     fn limits(primary: f64, primary_resets: u64, secondary: f64, secondary_resets: u64, at: &str) -> Value {

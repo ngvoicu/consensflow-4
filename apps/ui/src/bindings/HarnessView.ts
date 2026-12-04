@@ -9,6 +9,18 @@ export type HarnessView = {
  */
 id: string, 
 /**
+ * The human-facing display name (e.g. "Claude Code", "Muse Code", "agy").
+ */
+displayName: string, 
+/**
  * Whether its program is found where the host looks for programs.
  */
-installed: boolean, };
+installed: boolean, 
+/**
+ * Whether this harness provides native image generation (used for the `designer` role).
+ */
+canGenerateImages: boolean, 
+/**
+ * Whether this harness receives the `cf-board` MCP server at launch.
+ */
+supportsMcp: boolean, };

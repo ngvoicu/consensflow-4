@@ -45,17 +45,19 @@ fn found(env: &Env, name: &str, machine: &[PathBuf]) -> Option<PathBuf> {
     })
 }
 
-/// The folders under the home `name`'s own installer puts it in (ConsensFlow 3's).
-/// `.claude/local` is Claude Code's old local installer's place: it still updates an install
-/// there, though nothing installs there fresh.
+/// Installer search paths declared by the harness adapter owning `name` (`ARCH-13`),
+/// avoiding any hardcoded per-harness lookup table outside `cf-harness`.
+fn install_of(name: &str) -> cf_harness::InstallPaths {
+    cf_harness::all_meta()
+        .into_iter()
+        .find(|meta| meta.program == name || meta.id == name)
+        .map(|meta| meta.install)
+        .unwrap_or_default()
+}
+
+/// The folders under the home `name`'s own installer puts it in (owned by each harness adapter).
 fn own(name: &str) -> &'static [&'static [&'static str]] {
-    match name {
-        "claude" => &[&[".local", "bin"], &[".claude", "local"]],
-        "codex" => &[&[".codex", "bin"], &[".local", "bin"]],
-        "pi" => &[&[".pi", "bin"], &[".local", "bin"]],
-        "muse" | "agy" | "devin" => &[&[".local", "bin"]],
-        _ => &[],
-    }
+    install_of(name).home_dirs
 }
 
 /// The folders under the home any of them may land in.
@@ -67,30 +69,24 @@ fn npm_global(env: &Env) -> Option<PathBuf> {
     cfg!(windows).then(|| env.path("APPDATA").map(|appdata| appdata.join("npm"))).flatten()
 }
 
-/// The folder a harness's own installer puts it in on Windows, outside the home: Muse's
-/// `%LOCALAPPDATA%\Programs\muse`, agy's `%LOCALAPPDATA%\agy\bin`.
+/// The folder a harness's own installer puts it in on Windows, outside the home
+/// (declared by each harness adapter's `InstallPaths::windows_local_dir`).
 fn windows_programs(env: &Env, name: &str) -> Option<PathBuf> {
-    let below: &[&str] = match name {
-        "muse" => &["Programs", "muse"],
-        "agy" => &["agy", "bin"],
-        _ => return None,
-    };
     if !cfg!(windows) {
         return None;
     }
+    let below = install_of(name).windows_local_dir?;
     Some(below.iter().fold(env.path("LOCALAPPDATA")?, |at, part| at.join(part)))
 }
 
-/// Pi's managed install, which its installers put on the PATH of the shell they ran in and not
-/// of an app already open: `bin` of Pi's agent folder (`PI_CODING_AGENT_DIR`, from the home
-/// when it is written `~/…` or is relative), then of the default `~/.pi/agent` when that is
-/// another. Last, so that a place looked in before never changes which Pi is found.
+/// A harness's managed install `bin` directory (e.g. Pi's `PI_CODING_AGENT_DIR` / `~/.pi/agent/bin`),
+/// declared by `InstallPaths::managed_bin_env` and searched last.
 fn managed(env: &Env, name: &str) -> Vec<PathBuf> {
-    if name != "pi" {
+    let Some((env_var, default_rel)) = install_of(name).managed_bin_env else {
         return Vec::new();
-    }
+    };
     let home = env.user_home();
-    let named = env.text("PI_CODING_AGENT_DIR").and_then(|named| {
+    let named = env.text(env_var).and_then(|named| {
         let from_home = cf_base::paths::from_home(named, home.as_deref());
         let agent = from_home.unwrap_or_else(|| PathBuf::from(named));
         if agent.is_relative() {
@@ -99,7 +95,7 @@ fn managed(env: &Env, name: &str) -> Vec<PathBuf> {
             Some(agent)
         }
     });
-    let default = home.map(|home| home.join(".pi").join("agent"));
+    let default = home.map(|home| default_rel.iter().fold(home, |at, part| at.join(part)));
     let mut folders: Vec<PathBuf> = named.into_iter().collect();
     folders.extend(default.filter(|default| !folders.contains(default)));
     folders.into_iter().map(|agent| agent.join("bin")).collect()
@@ -211,5 +207,18 @@ mod tests {
             (found(&env, "pi", &[]), found(&env, "muse", &[]), found(&env, "agy", &[])),
             (Some(pi), Some(muse), Some(agy))
         );
+    }
+
+    #[test]
+    fn every_harness_session_env_var_is_stripped_by_cf_panes() {
+        for meta in cf_harness::all_meta() {
+            for var in meta.session_env_exact {
+                assert!(
+                    cf_panes::session_variables::is_session_variable(std::ffi::OsStr::new(var)),
+                    "harness {} declares session env var {var} missing from cf-panes::session_variables",
+                    meta.id
+                );
+            }
+        }
     }
 }

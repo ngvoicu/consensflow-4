@@ -28,8 +28,9 @@ use crate::record::{
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Pi", name)?;
     let sessions = place
-        .pi_sessions
-        .map_or_else(|| place.home.join(".pi").join("agent").join("sessions"), std::path::Path::to_path_buf);
+        .env
+        .path("PI_CODING_AGENT_SESSION_DIR")
+        .unwrap_or_else(|| place.env.home.join(".pi").join("agent").join("sessions"));
     Ok(RecordAt::Under { dir: sessions, depth: DEPTH, path_ends_with: format!("_{name}.jsonl") })
 }
 
@@ -403,19 +404,6 @@ mod tests {
         assert_eq!(last_used(&FIXTURE[..FIXTURE.len() - 3]).unwrap().at_ms, Some(1_793_608_492_633));
     }
 
-    fn place<'a>(home: &'a Path, sessions: Option<&'a Path>) -> RecordPlace<'a> {
-        RecordPlace {
-            home,
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: sessions,
-            data_home: None,
-            profile: None,
-            cwd: Path::new("/made/up/project"),
-            launch_dir: None,
-        }
-    }
-
     #[test]
     fn the_session_file_is_named_for_its_session_under_the_sessions_folder() {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
@@ -425,11 +413,19 @@ mod tests {
             path_ends_with: format!("_{name}.jsonl"),
         };
         let home = Path::new("/made/up/home");
+        let default_place =
+            RecordPlace { env: crate::HostEnv::empty(home), cwd: Path::new("/made/up/project"), launch_dir: None };
         let default = home.join(".pi").join("agent").join("sessions");
-        assert_eq!(at(&place(home, None), name), Ok(under(default)));
+        assert_eq!(at(&default_place, name), Ok(under(default)));
         let sessions = Path::new("/made/up/sessions");
-        assert_eq!(at(&place(home, Some(sessions)), name), Ok(under(sessions.to_path_buf())));
-        assert!(at(&place(home, None), "a/b").is_err());
+        let lookup = |k: &str| (k == "PI_CODING_AGENT_SESSION_DIR").then(|| sessions.to_path_buf());
+        let custom_place = RecordPlace {
+            env: crate::HostEnv::new(home, &lookup),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(at(&custom_place, name), Ok(under(sessions.to_path_buf())));
+        assert!(at(&default_place, "a/b").is_err());
     }
 
     fn errored(words: &str, at: &str) -> Value {

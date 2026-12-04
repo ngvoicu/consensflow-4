@@ -499,8 +499,8 @@ describe("a project's menu and its dialogs", () => {
 
   it("marks a harness that is not found on this computer, and shows one the host does not list as it is", () => {
     const harnesses = [
-      { id: "claude", installed: true },
-      { id: "devin", installed: false },
+      { id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true },
+      { id: "devin", displayName: "Devin", installed: false, canGenerateImages: false, supportsMcp: false },
     ];
     const page = drawn(<MemberFields draft={{ name: "w1", harness: "gone", model: "", effort: "", read: null, args: [], ownHands: false, role: "worker", tier: "" }} harnesses={harnesses} models={{ reads: {}, refresh: nothing }} onChange={nothing} about="w1" />);
     expect(texts(page, "select[aria-label='Harness for w1'] option")).toEqual(["Claude Code", "Devin (not found on this computer)", "gone (not found on this computer)"]);

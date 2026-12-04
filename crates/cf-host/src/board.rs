@@ -1008,10 +1008,12 @@ impl BoardRuntime {
         };
         let env = &self.cfg.env;
         let home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
-        let codex_home = env
-            .path("CODEX_HOME")
-            .or_else(|| env.path("HOME").or_else(|| env.path("USERPROFILE")).map(|home| home.join(".codex")));
-        let place = cf_harness::models::ReadPlace { home, codex_home: codex_home.as_deref(), refresh };
+        let folders = crate::history::Folders::of(env);
+        let place = cf_harness::models::ReadPlace {
+            home,
+            env: folders.as_ref().map(crate::history::Folders::host_env),
+            refresh,
+        };
         let Some(read) = adapter.model_read(&place) else {
             return (cf_proto::ModelListing::failed(format!("ConsensFlow 4 reads no model list of {harness}")), None);
         };
@@ -1051,9 +1053,7 @@ impl BoardRuntime {
         }
         let place_home = self.cfg.ledger_path.parent().unwrap_or(Path::new("."));
         let reads_none = self.harnesses.get(harness).is_none_or(|adapter| {
-            adapter
-                .model_read(&cf_harness::models::ReadPlace { home: place_home, codex_home: None, refresh: false })
-                .is_none()
+            adapter.model_read(&cf_harness::models::ReadPlace { home: place_home, env: None, refresh: false }).is_none()
         });
         if reads_none {
             return Ok((Some(model.to_owned()), effort.map(str::to_owned), None));
@@ -1086,7 +1086,7 @@ impl BoardRuntime {
             }
             self.harnesses.get(harness).is_some_and(|adapter| {
                 adapter
-                    .model_read(&cf_harness::models::ReadPlace { home: place_home, codex_home: None, refresh: false })
+                    .model_read(&cf_harness::models::ReadPlace { home: place_home, env: None, refresh: false })
                     .is_some()
             })
         };
@@ -1405,9 +1405,15 @@ impl BoardRuntime {
                     let mut harnesses: Vec<HarnessView> = self
                         .harnesses
                         .values()
-                        .map(|harness| HarnessView {
-                            id: harness.id().to_owned(),
-                            installed: find_program(&self.cfg.env, harness.program()).is_some(),
+                        .map(|harness| {
+                            let meta = harness.meta();
+                            HarnessView {
+                                id: meta.id.to_owned(),
+                                display_name: meta.display_name.to_owned(),
+                                installed: find_program(&self.cfg.env, meta.program).is_some(),
+                                can_generate_images: meta.capabilities.can_generate_images,
+                                supports_mcp: meta.capabilities.supports_mcp,
+                            }
                         })
                         .collect();
                     harnesses.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1416,7 +1422,7 @@ impl BoardRuntime {
                 BoardCall::SuggestedTeam => {
                     // Checked against every harness ConsensFlow has an adapter for, as it is
                     // shipped with them; one this host does not run is the window's to skip.
-                    let known: Vec<&str> = cf_harness::all().iter().map(|harness| harness.id()).collect();
+                    let known = cf_harness::all_meta();
                     let team = crate::suggested::suggested_team(&known).map_err(refused)?;
                     Ok(BoardReply::SuggestedTeam { team })
                 }
@@ -3313,7 +3319,7 @@ impl BoardRuntime {
         // never written.
         let own = crate::launch_files::OwnRead::of(
             crate::history::Folders::of(&self.cfg.env)
-                .and_then(|folders| harness.own_settings(&folders.config_home))
+                .and_then(|folders| harness.own_settings(&folders.host_env()))
                 .as_deref(),
         );
         let spec = harness.launch(&MemberLaunch {
@@ -3434,7 +3440,12 @@ impl BoardRuntime {
             LivePane {
                 pane_id,
                 grant,
-                telling: Telling::new(way_of(&spec.door), spec.status.settle_ms, self.now_ms()),
+                telling: Telling::with_enter_again(
+                    way_of(&spec.door),
+                    spec.status.settle_ms,
+                    harness.meta().timing.enter_again,
+                    self.now_ms(),
+                ),
                 door: spec.door,
                 command_running: false,
                 refusal_check: false,
@@ -3515,9 +3526,15 @@ impl BoardRuntime {
         if key.task.is_none() || root.state != ProgramState::Blocked || root.kind != Some(cf_proto::BlockedKind::Auth) {
             return;
         }
+        let wait_ms = self
+            .slots()
+            .get(&key)
+            .and_then(|slot| slot.live.as_ref())
+            .and_then(|live| self.harnesses.get(live.started_on.0.as_str()))
+            .map_or(SIGN_IN_STANDS.as_millis() as u64, |h| h.meta().timing.sign_in_stands_ms);
         let (me, pane_id, pane) = (Arc::clone(self), pane_id.to_owned(), Arc::clone(pane));
         self.rt.spawn(async move {
-            tokio::time::sleep(SIGN_IN_STANDS).await;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             let _ = tokio::task::spawn_blocking(move || {
                 let still = pane.snapshot().root_status.is_some_and(|root| {
                     root.state == ProgramState::Blocked && root.kind == Some(cf_proto::BlockedKind::Auth)

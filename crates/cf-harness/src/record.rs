@@ -119,22 +119,12 @@ pub struct LastUsed {
     pub by_harness: bool,
 }
 
-/// Where the host looks for records: each folder as the environment names it, else its default
-/// (the host works these out; cf-harness never reads the environment).
+/// Where the host looks for records: the host environment view plus the project and launch
+/// folders (each adapter resolves its own env overrides via `env`; `cf-harness` never reads
+/// `std::env` directly).
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPlace<'a> {
-    pub home: &'a std::path::Path,
-    /// `CLAUDE_CONFIG_DIR`, else `<home>/.claude`.
-    pub claude_config: Option<&'a std::path::Path>,
-    /// `CODEX_HOME`, else `<home>/.codex`.
-    pub codex_home: Option<&'a std::path::Path>,
-    /// `PI_CODING_AGENT_SESSION_DIR`, else `<home>/.pi/agent/sessions`.
-    pub pi_sessions: Option<&'a std::path::Path>,
-    /// `XDG_DATA_HOME`, else `<home>/.local/share`.
-    pub data_home: Option<&'a std::path::Path>,
-    /// On Windows, `USERPROFILE`: agy keeps its folders there and does not read `HOME` (seen by
-    /// ConsensFlow 3 on zeewin2); none elsewhere.
-    pub profile: Option<&'a std::path::Path>,
+    pub env: crate::HostEnv<'a>,
     /// The project's folder, canonical.
     pub cwd: &'a std::path::Path,
     /// The launch folder of the terminal whose record is meant, where the host knows it: a

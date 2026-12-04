@@ -31,7 +31,17 @@ const bridge: Bridge = {
     }
     calls.push(request.call);
     if (request.call.call === "harnesses") {
-      return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", installed: true }, { id: "agy", installed: true }, { id: "devin", installed: false }] } };
+      return {
+        kind: "board",
+        reply: {
+          reply: "harnesses",
+          harnesses: [
+            { id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true },
+            { id: "agy", displayName: "agy", installed: true, canGenerateImages: false, supportsMcp: false },
+            { id: "devin", displayName: "Devin", installed: false, canGenerateImages: false, supportsMcp: false },
+          ],
+        },
+      };
     }
     if (request.call.call === "models") {
       reads += 1;

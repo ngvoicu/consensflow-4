@@ -38,7 +38,7 @@ mod mask;
 mod screen;
 mod secret;
 
-use cf_proto::models::{IT_SAID, WORDS_WITHHELD};
+use cf_proto::models::{words_withheld, IT_SAID};
 
 use mask::mask;
 
@@ -119,20 +119,25 @@ fn may_hold_a_credential(lines: &[&str]) -> bool {
 /// after [`IT_SAID`], those screened whole and then cut (see the module). The lines of the words
 /// that are quoted stand on lines of their own, joined with `\n`.
 pub(crate) fn quotable(reason: &str) -> String {
+    quotable_for("Pi", reason)
+}
+
+/// Same as [`quotable`], naming `display_name` when withholding words that may hold a credential (`ARCH-12`).
+pub(crate) fn quotable_for(display_name: &str, reason: &str) -> String {
     let Some((own, program)) = reason.split_once(IT_SAID) else {
         return mask(reason).text;
     };
     let own = mask(own).text;
-    match said(program) {
+    match said(display_name, program) {
         Some(said) => format!("{own}{IT_SAID}{said}"),
         None => own,
     }
 }
 
 /// The words of a program, screened whole before they are cut: none where it said nothing that
-/// is quoted, [`WORDS_WITHHELD`] where anything it said may hold a credential, else its last
+/// is quoted, `words_withheld(display_name)` where anything it said may hold a credential, else its last
 /// lines, masked.
-fn said(program: &str) -> Option<String> {
+fn said(display_name: &str, program: &str) -> Option<String> {
     let lines: Vec<&str> = program.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     // A frame is never quoted, but it is looked at: `at password: correct (native)` is the label
     // of the lines below it as much as any line.
@@ -145,7 +150,7 @@ fn said(program: &str) -> Option<String> {
     // is whole at the join (`s` / `at load (native)` / `k-fake…`).
     let holds = may_hold_a_credential(&lines) || (quoted.len() < lines.len() && may_hold_a_credential(&quoted));
     if holds {
-        return Some(WORDS_WITHHELD.to_owned());
+        return Some(words_withheld(display_name));
     }
     let kept = &quoted[quoted.len().saturating_sub(QUOTE_LINES)..];
     let joined = mask(&kept.join("\n")).text;

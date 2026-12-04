@@ -1,0 +1,147 @@
+//! Devin's conversation export (`--export <launch>.devin-conversation.json`) and wire log
+//! (`devin-wire.jsonl`) readers (`ARCH-13`, `ARCH-16`).
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::record::{iso_ms, one_line, refused_for, tool_call, Entry, RecordAt, RecordPlace, Refusal, Who};
+
+/// What follows the launch folder's name in its export's.
+pub(super) const EXPORT_AFTER: &str = ".devin-conversation.json";
+
+/// Devin's wire log, in the launch folder: it is read only while the terminal runs.
+pub(super) const WIRE_LOG: &str = "devin-wire.jsonl";
+
+/// The variable Devin writes its wire log to the file of (ConsensFlow 3's way of learning the
+/// session; still so on 3000.16.11).
+pub(super) const WIRE_LOG_IN_ENV: &str = "CHISEL_PURE_ACP_WIRE_LOG";
+
+/// Where Devin is told to export the conversation of the terminal whose launch folder is
+/// `launch_dir`: beside the folder, which is made fresh at each start, so that what was said
+/// is there to read until the next turn writes it again.
+pub(super) fn export_beside(launch_dir: &Path) -> Option<PathBuf> {
+    let name = launch_dir.file_name()?.to_string_lossy();
+    Some(launch_dir.parent()?.join(format!("{name}{EXPORT_AFTER}")))
+}
+
+/// Where Devin keeps its conversation export for the terminal.
+pub(super) fn at(place: &RecordPlace<'_>) -> Result<RecordAt, String> {
+    place.launch_dir.and_then(export_beside).map(RecordAt::File).ok_or_else(|| {
+        "Devin's record is the export it writes beside its terminal's launch folder, and no launch folder was named"
+            .to_owned()
+    })
+}
+
+/// The last session `text`, the end of Devin's wire log, names: `"sessionId": "<name>"`, a name
+/// Devin gives (letters, digits, `-` and `_`).
+pub(super) fn last_session(text: &str) -> Option<String> {
+    const KEY: &str = "\"sessionId\"";
+    let mut before = text.len();
+    while let Some(at) = text[..before].rfind(KEY) {
+        before = at;
+        let rest = text[at + KEY.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix(':').map(str::trim_start).and_then(|rest| rest.strip_prefix('"')) else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else { continue };
+        let name = &rest[..end];
+        let plain = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+        if !name.is_empty() && name.len() <= 200 && plain {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+/// Devin's export, read whole: what it calls the conversation, and its steps.
+pub(super) fn exported(text: &str) -> Result<(String, Vec<Value>), String> {
+    let not_whole =
+        |why: &str| format!("Devin's export could not be read whole ({why}): it is written again at each turn's end");
+    let mut read: Value = serde_json::from_str(text).map_err(|error| not_whole(&error.to_string()))?;
+    let name = read.get("session_id").and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned);
+    match (name, read.get_mut("steps").map(Value::take)) {
+        (Some(name), Some(Value::Array(steps))) => Ok((name, steps)),
+        _ => Err(not_whole("it names no session, or has no steps")),
+    }
+}
+
+/// What a step of Devin's export says, in its order: the person's words; or the agent's
+/// reasoning, its words, then each tool it called (its name and what was asked of it, never
+/// what the tool gave back). Devin's own text (`system` steps) is left out.
+fn step_entries(step: &Value, entries: &mut Vec<Entry>) {
+    let at_ms = step.get("timestamp").and_then(Value::as_str).and_then(iso_ms);
+    let text = |name: &str| step.get(name).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
+    let mut add = |who, text: &str| entries.push(Entry { who, text: text.to_owned(), at_ms });
+    match step.get("source").and_then(Value::as_str) {
+        Some("user") => {
+            if let Some(said) = text("message") {
+                add(Who::Person, said);
+            }
+        }
+        Some("agent") => {
+            if let Some(reasoning) = text("reasoning_content") {
+                add(Who::Reasoning, reasoning);
+            }
+            if let Some(said) = text("message") {
+                add(Who::Agent, said);
+            }
+            for call in step.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(name) = call.get("function_name").and_then(Value::as_str) {
+                    add(Who::Tool, &tool_call(name, call.get("arguments")));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn entries(text: &str) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    if let Ok((_, steps)) = exported(text) {
+        for step in &steps {
+            step_entries(step, &mut entries);
+        }
+    }
+    entries
+}
+
+/// Extracts a quota or credit refusal from the last turn of Devin's ATIF export (`ARCH-16`).
+/// Returns `None` if a later agent step completed normally without error.
+pub(super) fn refusal(text: &str) -> Option<Refusal> {
+    let (_, steps) = exported(text).ok()?;
+    let mut last = None;
+    for step in &steps {
+        let source = step.get("source").and_then(Value::as_str);
+        if source == Some("user") {
+            last = None;
+            continue;
+        }
+        let at_ms = step.get("timestamp").and_then(Value::as_str).and_then(iso_ms);
+        let error_str = step
+            .get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            .or_else(|| {
+                (source == Some("system") || source == Some("error"))
+                    .then(|| step.get("message").and_then(Value::as_str))
+                    .flatten()
+            });
+        if let Some(words) = error_str.filter(|w| !w.trim().is_empty()) {
+            let status = step
+                .get("status_code")
+                .or_else(|| step.get("error").and_then(|e| e.get("status")))
+                .and_then(Value::as_u64)
+                .and_then(|s| u16::try_from(s).ok());
+            let code = step.get("error").and_then(|e| e.get("code")).and_then(Value::as_str);
+            if let Some(refused) = refused_for(status, code, words) {
+                last = Some(Refusal { refused, said: one_line(words), at_ms, resets_at_ms: None });
+                continue;
+            }
+        }
+        if source == Some("agent") && step.get("message").and_then(Value::as_str).is_some_and(|m| !m.trim().is_empty())
+        {
+            last = None;
+        }
+    }
+    last
+}

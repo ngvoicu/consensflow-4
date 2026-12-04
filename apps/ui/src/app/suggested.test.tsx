@@ -81,7 +81,16 @@ const bridge: Bridge = {
     calls.push(request.call);
     const call = request.call;
     if (call.call === "harnesses") {
-      return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "claude", installed: true }, { id: "codex", installed: true }] } };
+      return {
+        kind: "board",
+        reply: {
+          reply: "harnesses",
+          harnesses: [
+            { id: "claude", displayName: "Claude Code", installed: true, canGenerateImages: false, supportsMcp: true },
+            { id: "codex", displayName: "Codex", installed: true, canGenerateImages: true, supportsMcp: true },
+          ],
+        },
+      };
     }
     if (call.call === "models") {
       const read = READS[call.harness];

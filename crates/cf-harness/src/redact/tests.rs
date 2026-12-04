@@ -18,7 +18,7 @@ fn pi_said(said: &str) -> String {
 /// What `quotable` keeps of Pi's words when they are withheld: the description, the code and the
 /// sentence.
 fn withheld() -> String {
-    pi_said(WORDS_WITHHELD)
+    pi_said(&words_withheld("Pi"))
 }
 
 #[test]
@@ -227,7 +227,16 @@ fn the_description_before_the_mark_is_kept_and_what_pi_was_loading_is_named() {
         ),
         "{told}"
     );
-    assert!(told.ends_with(WORDS_WITHHELD) && !told.contains("horse"), "{told}");
+    assert!(told.ends_with(&words_withheld("Pi")) && !told.contains("horse"), "{told}");
+}
+
+#[test]
+fn quotable_for_uses_the_harnesses_own_display_name() {
+    let reason = format!("codex app-server failed{IT_SAID}password: correct\nhorse");
+    let told = quotable_for("Codex", &reason);
+    assert!(told.ends_with(&words_withheld("Codex")), "{told}");
+    assert!(!told.contains("Pi's words withheld"), "{told}");
+    assert!(!told.contains("horse"), "{told}");
 }
 
 /// The first mark is where the program's words begin: a mark among them, forged to make what
@@ -391,8 +400,8 @@ fn the_labelled_values_a_policy_of_leaving_short_ones_to_the_masker_quoted_are_w
     }
 }
 
-const SETUPS: &str = include_str!("../../../tests/fixtures/pi-homes/scenarios.json");
-const RECORDED: &str = include_str!("../../../tests/fixtures/pi-homes/answers-mac.json");
+const SETUPS: &str = include_str!("../../tests/fixtures/pi-homes/scenarios.json");
+const RECORDED: &str = include_str!("../../tests/fixtures/pi-homes/answers-mac.json");
 
 /// The words the recorded Pi 1.5.0 gave for the setup that ended on a failed extension.
 fn recorded_failure() -> String {

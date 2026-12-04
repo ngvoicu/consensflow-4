@@ -31,7 +31,7 @@ use crate::record::{field, lines, plain_name, text_of, Draft, Entry, LastUsed, R
 /// its data folder. A child agent's log, further down (`subagent/<child>/`), is not it.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Muse Code", name)?;
-    let data = place.data_home.map_or_else(|| place.home.join(".local").join("share"), std::path::Path::to_path_buf);
+    let data = place.env.data_home();
     Ok(RecordAt::Under {
         dir: data.join("muse").join("sessions"),
         depth: 4,
@@ -575,29 +575,24 @@ mod tests {
         assert_eq!(last_used(&billing[line - 3..]).unwrap().model, "muse-spark-1.3");
     }
 
-    fn place<'a>(home: &'a Path, data: Option<&'a Path>) -> RecordPlace<'a> {
-        RecordPlace {
-            home,
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: data,
-            profile: None,
-            cwd: Path::new("/made/up/project"),
-            launch_dir: None,
-        }
-    }
-
     #[test]
     fn the_log_is_in_the_sessions_own_folder_in_a_folder_of_its_day() {
         let name = "01a19bbd-425c-7251-a574-dbe6e17f25a4";
         let under = |dir: PathBuf| RecordAt::Under { dir, depth: 4, path_ends_with: format!("/{name}/session.jsonl") };
         let home = Path::new("/made/up/home");
+        let default_place =
+            RecordPlace { env: crate::HostEnv::empty(home), cwd: Path::new("/made/up/project"), launch_dir: None };
         let default = home.join(".local").join("share").join("muse").join("sessions");
-        assert_eq!(at(&place(home, None), name), Ok(under(default)));
+        assert_eq!(at(&default_place, name), Ok(under(default)));
         let data = Path::new("/made/up/data");
-        assert_eq!(at(&place(home, Some(data)), name), Ok(under(data.join("muse").join("sessions"))));
-        assert!(at(&place(home, None), "..").is_err());
+        let lookup = |k: &str| (k == "XDG_DATA_HOME").then(|| data.to_path_buf());
+        let custom_place = RecordPlace {
+            env: crate::HostEnv::new(home, &lookup),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(at(&custom_place, name), Ok(under(data.join("muse").join("sessions"))));
+        assert!(at(&default_place, "..").is_err());
     }
 
     /// A real record (`muse-billing-spark.jsonl`): Muse Code on a model whose provider refused

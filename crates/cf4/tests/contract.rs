@@ -274,19 +274,20 @@ impl Harness for Scripted {
     }
 
     /// As Devin's and Muse Code's: a file in the person's config folder, carried along.
-    fn own_settings(&self, config_home: &Path) -> Option<PathBuf> {
-        Some(config_home.join("scripted").join("settings.json"))
+    fn own_settings(&self, env: &cf_harness::HostEnv<'_>) -> Option<PathBuf> {
+        Some(env.config_home().join("scripted").join("settings.json"))
     }
 
     fn model_read(&self, _place: &cf_harness::models::ReadPlace<'_>) -> Option<cf_harness::models::ModelRead> {
         Some(cf_harness::models::ModelRead {
+            display_name: "scripted",
             program: "sh".to_owned(),
             args: vec!["-c".to_owned(), format!("printf '{SCRIPTED_MODELS}'")],
             env: Vec::new(),
             cwd: None,
-            make: None,
-            also_read: None,
-            first: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
             bound_ms: 10_000,
             how: "sh -c printf",
             exchange: Box::new(cf_harness::models::Whole::new(1 << 16, "sh -c printf", scripted_models)),
@@ -313,7 +314,7 @@ impl Harness for Scripted {
             let launch_dir = place.launch_dir.ok_or("no launch folder")?;
             return Ok(cf_harness::record::RecordAt::File(record_beside(launch_dir)));
         }
-        Ok(cf_harness::record::RecordAt::File(place.home.join("records").join(format!("{name}.txt"))))
+        Ok(cf_harness::record::RecordAt::File(place.env.home.join("records").join(format!("{name}.txt"))))
     }
 
     /// Where it names its own session in its record, its log in the launch folder, which names
@@ -1798,9 +1799,27 @@ fn the_harnesses_a_host_runs_are_listed_with_whether_each_is_installed() {
         *reply,
         BoardReply::Harnesses {
             harnesses: vec![
-                cf_proto::board::HarnessView { id: "codex".to_owned(), installed: true },
-                cf_proto::board::HarnessView { id: "other".to_owned(), installed: true },
-                cf_proto::board::HarnessView { id: "scripted".to_owned(), installed: true },
+                cf_proto::board::HarnessView {
+                    id: "codex".to_owned(),
+                    display_name: "codex".to_owned(),
+                    installed: true,
+                    can_generate_images: false,
+                    supports_mcp: false,
+                },
+                cf_proto::board::HarnessView {
+                    id: "other".to_owned(),
+                    display_name: "other".to_owned(),
+                    installed: true,
+                    can_generate_images: false,
+                    supports_mcp: false,
+                },
+                cf_proto::board::HarnessView {
+                    id: "scripted".to_owned(),
+                    display_name: "scripted".to_owned(),
+                    installed: true,
+                    can_generate_images: false,
+                    supports_mcp: false,
+                },
             ]
         }
     );

@@ -15,12 +15,17 @@
 //! export is written by the time Devin reports the turn ended; a resumed launch exports the
 //! earlier turns too, and comes back in the mode it was started with.
 
+mod record;
+
 use std::path::{Path, PathBuf};
 
 use cf_proto::models::{ModelChoice, ModelListing};
 use serde_json::Value;
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
+use crate::{
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LaunchSpec,
+    MemberLaunch, StatusSource,
+};
 
 /// How Devin's models are read, as the person could run it: the account's list, fetched from
 /// Devin's server with its login. Signed out, or with no network, it fails in its own words: it
@@ -123,89 +128,6 @@ fn models_listed(text: &str, at: i64) -> Result<ModelListing, String> {
     parse(&listed, at)
 }
 
-/// Where Devin is told to export the conversation of the terminal whose launch folder is
-/// `launch_dir`: beside the folder, which is made fresh at each start, so that what was said
-/// is there to read until the next turn writes it again.
-fn export_beside(launch_dir: &Path) -> Option<PathBuf> {
-    let name = launch_dir.file_name()?.to_string_lossy();
-    Some(launch_dir.parent()?.join(format!("{name}{EXPORT_AFTER}")))
-}
-
-/// What follows the launch folder's name in its export's.
-const EXPORT_AFTER: &str = ".devin-conversation.json";
-
-/// Devin's wire log, in the launch folder: it is read only while the terminal runs.
-const WIRE_LOG: &str = "devin-wire.jsonl";
-
-/// The variable Devin writes its wire log to the file of (ConsensFlow 3's way of learning the
-/// session; still so on 3000.16.11).
-const WIRE_LOG_IN_ENV: &str = "CHISEL_PURE_ACP_WIRE_LOG";
-
-/// The last session `text`, the end of Devin's wire log, names: `"sessionId": "<name>"`, a name
-/// Devin gives (letters, digits, `-` and `_`).
-fn last_session(text: &str) -> Option<String> {
-    const KEY: &str = "\"sessionId\"";
-    let mut before = text.len();
-    while let Some(at) = text[..before].rfind(KEY) {
-        before = at;
-        let rest = text[at + KEY.len()..].trim_start();
-        let Some(rest) = rest.strip_prefix(':').map(str::trim_start).and_then(|rest| rest.strip_prefix('"')) else {
-            continue;
-        };
-        let Some(end) = rest.find('"') else { continue };
-        let name = &rest[..end];
-        let plain = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-        if !name.is_empty() && name.len() <= 200 && plain {
-            return Some(name.to_owned());
-        }
-    }
-    None
-}
-
-/// Devin's export, read whole: what it calls the conversation, and its steps.
-fn exported(text: &str) -> Result<(String, Vec<Value>), String> {
-    let not_whole =
-        |why: &str| format!("Devin's export could not be read whole ({why}): it is written again at each turn's end");
-    let mut read: Value = serde_json::from_str(text).map_err(|error| not_whole(&error.to_string()))?;
-    let name = read.get("session_id").and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned);
-    match (name, read.get_mut("steps").map(Value::take)) {
-        (Some(name), Some(Value::Array(steps))) => Ok((name, steps)),
-        _ => Err(not_whole("it names no session, or has no steps")),
-    }
-}
-
-/// What a step of Devin's export says, in its order: the person's words; or the agent's
-/// reasoning, its words, then each tool it called (its name and what was asked of it, never
-/// what the tool gave back). Devin's own text (its instructions, its rules, its skills, the
-/// session's details: the `system` steps) is left out.
-fn step_entries(step: &Value, entries: &mut Vec<crate::record::Entry>) {
-    use crate::record::{Entry, Who};
-    let at_ms = step.get("timestamp").and_then(Value::as_str).and_then(crate::record::iso_ms);
-    let text = |name: &str| step.get(name).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
-    let mut add = |who, text: &str| entries.push(Entry { who, text: text.to_owned(), at_ms });
-    match step.get("source").and_then(Value::as_str) {
-        Some("user") => {
-            if let Some(said) = text("message") {
-                add(Who::Person, said);
-            }
-        }
-        Some("agent") => {
-            if let Some(reasoning) = text("reasoning_content") {
-                add(Who::Reasoning, reasoning);
-            }
-            if let Some(said) = text("message") {
-                add(Who::Agent, said);
-            }
-            for call in step.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(name) = call.get("function_name").and_then(Value::as_str) {
-                    add(Who::Tool, &crate::record::tool_call(name, call.get("arguments")));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 const FLAGS: &[Flag] = &[
     Flag {
         flag: "--process-model in-process",
@@ -253,33 +175,27 @@ impl Harness for Devin {
         place: &crate::record::RecordPlace<'_>,
         _name: &str,
     ) -> Result<crate::record::RecordAt, String> {
-        place.launch_dir.and_then(export_beside).map(crate::record::RecordAt::File).ok_or_else(|| {
-            "Devin's record is the export it writes beside its terminal's launch folder, and no launch folder was \
-             named"
-                .to_owned()
-        })
+        record::at(place)
     }
 
     fn record_entries(&self, text: &str) -> Vec<crate::record::Entry> {
-        let mut entries = Vec::new();
-        if let Ok((_, steps)) = exported(text) {
-            for step in &steps {
-                step_entries(step, &mut entries);
-            }
-        }
-        entries
+        record::entries(text)
     }
 
     fn record_names(&self, text: &str) -> Result<Option<String>, String> {
-        exported(text).map(|(name, _)| Some(name))
+        record::exported(text).map(|(name, _)| Some(name))
+    }
+
+    fn record_refusal(&self, text: &str) -> Option<crate::record::Refusal> {
+        record::refusal(text)
     }
 
     fn session_log(&self, launch_dir: &Path) -> Option<PathBuf> {
-        Some(launch_dir.join(WIRE_LOG))
+        Some(launch_dir.join(record::WIRE_LOG))
     }
 
     fn session_in_log(&self, end: &str) -> Option<String> {
-        last_session(end)
+        record::last_session(end)
     }
 
     /// By `devin --help` (3000.16.11): the options that say which conversation it is to be in.
@@ -289,6 +205,31 @@ impl Harness for Devin {
 
     fn id(&self) -> &'static str {
         "devin"
+    }
+
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: "devin",
+            display_name: "Devin",
+            program: "devin",
+            capabilities: HarnessCapabilities {
+                can_generate_images: false,
+                supports_mcp: false,
+                has_model_listing: true,
+                has_history_record: true,
+                has_last_used_model: false,
+                has_refusal_detection: true,
+            },
+            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            install: InstallPaths { home_dirs: &[&[".local", "bin"]], windows_local_dir: None, managed_bin_env: None },
+            session_env_exact: &[
+                "WINDSURF_CASCADE_TERMINAL",
+                "DEVIN_DISABLE_HISTEXPAND",
+                "DEVIN_TRACEPARENT",
+                "CHISEL_SESSION_DB",
+                "CHISEL_PURE_ACP_WIRE_LOG",
+            ],
+        }
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -307,13 +248,14 @@ impl Harness for Devin {
     /// its own words ("Not logged in. Run `devin auth login` to authenticate.").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
+            display_name: "Devin",
             program: "devin".to_owned(),
             args: MODELS_HOW.split(' ').skip(1).map(str::to_owned).collect(),
             env: Vec::new(),
             cwd: None,
-            make: None,
-            also_read: None,
-            first: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
             exchange: Box::new(crate::models::Whole::new(MODELS_LIMIT, MODELS_HOW, models_listed)),
@@ -333,13 +275,16 @@ impl Harness for Devin {
         // The conversation: exported beside the launch folder, where the board reads Devin's
         // own name for it; taken up by that name.
         let mut env = member.agent_env.to_vec();
-        let conversation = match (member.conversation, export_beside(member.launch_dir)) {
+        let conversation = match (member.conversation, record::export_beside(member.launch_dir)) {
             (Some(conversation), Some(export)) => {
                 if let crate::Conversation::TakeUp { name } = conversation {
                     args.extend(["--resume".to_owned(), name.to_owned()]);
                 }
                 args.extend(["--export".to_owned(), export.to_string_lossy().into_owned()]);
-                env.push((WIRE_LOG_IN_ENV.to_owned(), member.launch_dir.join(WIRE_LOG).to_string_lossy().into_owned()));
+                env.push((
+                    record::WIRE_LOG_IN_ENV.to_owned(),
+                    member.launch_dir.join(record::WIRE_LOG).to_string_lossy().into_owned(),
+                ));
                 crate::Named::FromItsRecord
             }
             _ => crate::Named::NotKept,
@@ -371,12 +316,7 @@ mod tests {
 
     fn place(launch_dir: Option<&Path>) -> crate::record::RecordPlace<'_> {
         crate::record::RecordPlace {
-            home: Path::new("/made/up/home"),
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: None,
-            profile: None,
+            env: crate::HostEnv::empty(Path::new("/made/up/home")),
             cwd: Path::new("/made/up/project"),
             launch_dir,
         }
@@ -401,7 +341,7 @@ mod tests {
 
     /// What Devin 3000.16.11 exported of a conversation taken up once (the probe of 2026-12-03,
     /// in a scratch folder; Devin's own instructions left out, the home folder masked).
-    const EXPORTED: &str = include_str!("../tests/fixtures/records/devin-export.json");
+    const EXPORTED: &str = include_str!("../../tests/fixtures/records/devin-export.json");
 
     #[test]
     fn its_export_tells_what_was_said_its_reasoning_and_its_tool_calls_and_none_of_devins_own_text() {
@@ -621,7 +561,7 @@ mod tests {
 
     #[test]
     fn devin_never_reads_or_copies_the_persons_config_even_if_it_holds_credentials() {
-        assert_eq!(Devin.own_settings(Path::new("/home/me/.config")), None);
+        assert_eq!(Devin.own_settings(&crate::HostEnv::empty(Path::new("/home/me"))), None);
         let secret_config = r#"{"api_key":"sk-ant-api03-secret-token-value-1234567890","model":"m"}"#;
         let spec = launch_own(crate::OwnSettings::Read(secret_config), &[]);
         assert!(!spec.args.iter().any(|arg| arg == "--config"), "{:?}", spec.args);
@@ -639,8 +579,8 @@ mod tests {
 
     /// What Devin 3000.11.228 listed on 2026-10-28 for a Pro login, six families of 45 kept, and
     /// what it said signed out (ConsensFlow 3's recordings).
-    const RECORDED: &str = include_str!("../tests/fixtures/models/devin-models-list.json");
-    const SIGNED_OUT: &str = include_str!("../tests/fixtures/models/devin-models-list-signed-out.json");
+    const RECORDED: &str = include_str!("../../tests/fixtures/models/devin-models-list.json");
+    const SIGNED_OUT: &str = include_str!("../../tests/fixtures/models/devin-models-list-signed-out.json");
 
     fn recorded() -> ModelListing {
         parse(&serde_json::from_str(RECORDED).unwrap(), AT).unwrap()
@@ -704,7 +644,7 @@ mod tests {
 
     /// What the read made of a `devin` that printed `printed` and ended as `ended` says.
     fn read_of(printed: &str, ended: crate::models::Ended) -> Result<ModelListing, String> {
-        let place = crate::models::ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+        let place = crate::models::ReadPlace { home: Path::new("/cf"), env: None, refresh: false };
         let mut read = Devin.model_read(&place).unwrap();
         for line in printed.lines() {
             assert_eq!(read.exchange.line(line, 0)?, crate::models::Step::Read, "it reads until Devin ends");
@@ -714,11 +654,11 @@ mod tests {
 
     #[test]
     fn a_read_runs_the_list_and_a_signed_out_devins_words_are_the_reason() {
-        let place = crate::models::ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: true };
+        let place = crate::models::ReadPlace { home: Path::new("/cf"), env: None, refresh: true };
         let mut read = Devin.model_read(&place).unwrap();
         assert_eq!((read.program.as_str(), read.args.join(" ").as_str()), ("devin", "models list --format json"));
         assert_eq!(read.how, MODELS_HOW);
-        assert!(read.exchange.start().is_empty() && read.first.is_none() && read.env.is_empty());
+        assert!(read.exchange.start().is_empty() && read.pre_steps.is_empty() && read.env.is_empty());
 
         let ended =
             |code: i32| crate::models::Ended { at: AT, code: Some(code), by_itself: true, ..Default::default() };

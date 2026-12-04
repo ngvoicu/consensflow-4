@@ -22,6 +22,7 @@ pub mod muse;
 pub mod pi;
 pub mod pick;
 pub mod record;
+pub mod redact;
 pub mod session_role;
 
 pub use agy::Agy;
@@ -34,6 +35,139 @@ pub use pi::Pi;
 /// Every harness there is an adapter for.
 pub fn all() -> Vec<Arc<dyn Harness>> {
     vec![Arc::new(Claude), Arc::new(Codex), Arc::new(Pi), Arc::new(Devin), Arc::new(Muse), Arc::new(Agy)]
+}
+
+/// Looks up a built-in harness adapter by its short id.
+pub fn by_id(id: &str) -> Option<Arc<dyn Harness>> {
+    all().into_iter().find(|h| h.id() == id)
+}
+
+/// Static metadata for every built-in harness adapter (`ARCH-13`).
+pub fn all_meta() -> Vec<HarnessMeta> {
+    all().into_iter().map(|h| h.meta()).collect()
+}
+
+/// Pure environment lookup implemented by the host so `cf-harness` stays pure
+/// without ever reading `std::env` directly (`ARCH-13`).
+pub trait EnvLookup {
+    fn path(&self, name: &str) -> Option<PathBuf>;
+}
+
+impl<F: Fn(&str) -> Option<PathBuf>> EnvLookup for F {
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        self(name)
+    }
+}
+
+struct NoEnv;
+
+impl EnvLookup for NoEnv {
+    fn path(&self, _name: &str) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Pure environment view handed to adapters by the host (`ARCH-13`).
+#[derive(Clone, Copy)]
+pub struct HostEnv<'a> {
+    pub home: &'a Path,
+    lookup: &'a dyn EnvLookup,
+    windows: bool,
+}
+
+impl std::fmt::Debug for HostEnv<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostEnv").field("home", &self.home).field("windows", &self.windows).finish()
+    }
+}
+
+impl<'a> HostEnv<'a> {
+    pub fn new(home: &'a Path, lookup: &'a dyn EnvLookup) -> Self {
+        Self { home, lookup, windows: cfg!(windows) }
+    }
+
+    pub fn empty(home: &'a Path) -> Self {
+        Self { home, lookup: &NoEnv, windows: cfg!(windows) }
+    }
+
+    #[must_use]
+    pub fn with_windows(mut self, windows: bool) -> Self {
+        self.windows = windows;
+        self
+    }
+
+    pub fn path(&self, name: &str) -> Option<PathBuf> {
+        self.lookup.path(name)
+    }
+
+    pub fn config_home(&self) -> PathBuf {
+        self.path("XDG_CONFIG_HOME").unwrap_or_else(|| self.home.join(".config"))
+    }
+
+    pub fn data_home(&self) -> PathBuf {
+        self.path("XDG_DATA_HOME").unwrap_or_else(|| self.home.join(".local").join("share"))
+    }
+
+    /// On Windows, `USERPROFILE` where set, else `home`; on other OSes, `home`.
+    pub fn profile_or_home(&self) -> PathBuf {
+        if self.windows {
+            self.path("USERPROFILE").unwrap_or_else(|| self.home.to_path_buf())
+        } else {
+            self.home.to_path_buf()
+        }
+    }
+}
+
+/// Static capabilities owned by each harness adapter (`ARCH-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HarnessCapabilities {
+    pub can_generate_images: bool,
+    pub supports_mcp: bool,
+    pub has_model_listing: bool,
+    pub has_history_record: bool,
+    pub has_last_used_model: bool,
+    pub has_refusal_detection: bool,
+}
+
+/// Per-harness delivery & auth timing owned by each adapter (`ARCH-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessTiming {
+    pub settle_ms: u64,
+    /// Number of Enter retries when a typed line starts no turn (e.g. Muse = 3).
+    pub enter_again: u32,
+    /// How long a harness may stay in `Blocked(Auth)` before triggering failover.
+    pub sign_in_stands_ms: u64,
+}
+
+impl Default for HarnessTiming {
+    fn default() -> Self {
+        Self { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 }
+    }
+}
+
+/// Installer search locations owned by each harness adapter (`ARCH-13`), eliminating hardcoded
+/// per-harness tables in `cf-host/src/found.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InstallPaths {
+    /// Folders under `$HOME` searched when the program isn't on PATH.
+    pub home_dirs: &'static [&'static [&'static str]],
+    /// Folder under `%LOCALAPPDATA%` on Windows.
+    pub windows_local_dir: Option<&'static [&'static str]>,
+    /// Optional managed-install `(env_var, default_rel_under_home)` whose `bin/` subdir is searched last.
+    pub managed_bin_env: Option<(&'static str, &'static [&'static str])>,
+}
+
+/// Complete declarative metadata for one harness zone (`ARCH-13`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessMeta {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub program: &'static str,
+    pub capabilities: HarnessCapabilities,
+    pub timing: HarnessTiming,
+    pub install: InstallPaths,
+    /// Session environment variables owned by this harness that must be stripped from child panes.
+    pub session_env_exact: &'static [&'static str],
 }
 
 /// The board's MCP server, added beside the person's own servers for one launch.
@@ -223,6 +357,19 @@ pub trait Harness: Send + Sync {
     fn program(&self) -> &'static str {
         self.id()
     }
+    /// Static metadata for this harness zone (display name, capabilities, timing, install paths,
+    /// and session env vars). Real adapters override this; mock/test harnesses get neutral defaults.
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: self.id(),
+            display_name: self.id(),
+            program: self.program(),
+            capabilities: HarnessCapabilities::default(),
+            timing: HarnessTiming::default(),
+            install: InstallPaths::default(),
+            session_env_exact: &[],
+        }
+    }
     /// Everything this adapter adds to a launch, listed in one place.
     fn flags(&self) -> &'static [Flag];
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec;
@@ -232,7 +379,7 @@ pub trait Harness: Send + Sync {
     /// The person's own settings file that a launch carries along, in the person's config
     /// folder (`XDG_CONFIG_HOME`, else `<home>/.config`): for a harness that takes a hook for one
     /// run only in place of them. The host reads it at each launch ([`MemberLaunch::own_settings`]).
-    fn own_settings(&self, _config_home: &Path) -> Option<PathBuf> {
+    fn own_settings(&self, _env: &HostEnv<'_>) -> Option<PathBuf> {
         None
     }
     fn names_a_conversation(&self, _own_args: &[String]) -> bool {
@@ -627,12 +774,7 @@ mod tests {
     #[test]
     fn each_harness_says_where_its_record_is() {
         let place = record::RecordPlace {
-            home: Path::new("/made/up/home"),
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: None,
-            profile: None,
+            env: HostEnv::empty(Path::new("/made/up/home")),
             cwd: Path::new("/made/up/project"),
             launch_dir: None,
         };

@@ -8,7 +8,7 @@ import { ask } from "../host/board";
 import type { Bridge } from "../host/bridge";
 import { Dialog } from "./parts";
 import { CONTRIBUTOR_WARNING, defaultModel, modelOf, optionText, type Own, pickWaits, readWords, revalidated, useModels } from "./models";
-import { DESCRIPTION_MOST, DESIGNER_HARNESS, draftOf, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, roleName, roleWords, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
+import { DESCRIPTION_MOST, DESIGNER_HARNESS, designerHarness, draftOf, LEADS_MOST, NAME_MOST, NAME_PREFIX, nameFromFolder, type MemberDraft, roleName, roleWords, rolesOf, specOf, TAKING_ROLES, type TakingRole, takesTasks, TIERS } from "./projectForms";
 import { type SlotCard, SlotGrid } from "./SlotGrid";
 import { fillSuggested, type SuggestedFill } from "./suggested";
 import type { Tier } from "../bindings/Tier";
@@ -201,21 +201,24 @@ export function MemberFields({
   /** The image designer: on Codex, with no model or effort to pick. */
   designer?: boolean;
 }) {
-  // The image designer runs on Codex with Codex's own image model: nothing to pick.
+  const known = harnesses ?? [];
+  const designerId = designerHarness(known);
+  // The image designer runs on the image-capable harness with its own image model: nothing to pick.
   useEffect(() => {
-    if (designer && (draft.harness !== DESIGNER_HARNESS || draft.model !== "" || draft.effort !== "")) {
-      onChange({ ...draft, harness: DESIGNER_HARNESS, model: "", effort: "", read: null, args: [] });
+    if (designer && (draft.harness !== designerId || draft.model !== "" || draft.effort !== "")) {
+      onChange({ ...draft, harness: designerId, model: "", effort: "", read: null, args: [] });
     }
-  }, [designer]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [designer, designerId]); // eslint-disable-line react-hooks/exhaustive-deps
   // What a member already on the board runs on, as the form was opened on it: kept as it is
   // until another is picked, its harness's own model too.
   const [own] = useState<Own>(fresh ? null : { harness: draft.harness, model: draft.model, effort: draft.effort, read: null });
   const ownKept = own !== null && own.model === "" && own.harness === draft.harness && draft.model === "";
   // What checking the pick against a list read again changed, said beside it.
   const [changed, setChanged] = useState<string | null>(null);
-  const known = harnesses ?? [];
   // A member on a harness this host does not list is still shown as it is.
-  const listed = known.some((one) => one.id === draft.harness) || draft.harness === "" ? known : [...known, { id: draft.harness, installed: false }];
+  const listed = known.some((one) => one.id === draft.harness) || draft.harness === ""
+    ? known
+    : [...known, { id: draft.harness, displayName: harnessName(draft.harness), installed: false, canGenerateImages: false, supportsMcp: false }];
   const read = draft.harness === "" ? undefined : models.reads[draft.harness];
   const reading = draft.harness !== "" && (!read || read.state === "reading");
   const listing = read?.state === "read" ? read.listing : null;
@@ -245,7 +248,7 @@ export function MemberFields({
   const itsOwn = own !== null && own.harness === draft.harness && own.model === draft.model;
   const said = draft.harness === "" ? null : readWords(draft.harness, read);
   if (designer) {
-    return <p className="dialog-note">Runs on {harnessName(DESIGNER_HARNESS)}, which draws with its own image model: no model, effort or tier to pick.</p>;
+    return <p className="dialog-note">Runs on {harnessName(designerId, known)}, which draws with its own image model: no model, effort or tier to pick.</p>;
   }
   return (
     <>
@@ -265,7 +268,7 @@ export function MemberFields({
           {draft.harness === "" ? <option value="">choose one</option> : null}
           {listed.map((one) => (
             <option key={one.id} value={one.id}>
-              {harnessName(one.id)}
+              {harnessName(one.id, known)}
               {one.installed ? "" : " (not found on this computer)"}
             </option>
           ))}

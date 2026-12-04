@@ -45,7 +45,7 @@ function host(lists: Listed[], { held = false } = {}) {
       }
       calls.push(request.call);
       if (request.call.call === "harnesses") {
-        return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", installed: true }] } };
+        return { kind: "board", reply: { reply: "harnesses", harnesses: [{ id: "pi", displayName: "Pi", installed: true, canGenerateImages: false, supportsMcp: true }] } };
       }
       if (request.call.call === "models") {
         reads += 1;

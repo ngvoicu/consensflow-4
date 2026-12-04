@@ -88,7 +88,7 @@ fn pi_with_no_login_lists_no_model_and_says_why() {
 }
 
 fn place(refresh: bool) -> ReadPlace<'static> {
-    ReadPlace { home: Path::new("/cf"), codex_home: None, refresh }
+    ReadPlace { home: Path::new("/cf"), env: None, refresh }
 }
 
 #[test]
@@ -101,17 +101,17 @@ fn the_list_is_read_offline_with_the_packages_and_extensions_a_window_starts_wit
         "Pi's --no-extensions leaves out settings.json's packages: a provider from one lists nothing"
     );
     assert_eq!(read.env, [("PI_OFFLINE".to_owned(), "1".to_owned())]);
-    assert!(read.cwd.is_none() && read.make.is_none() && read.also_read.is_none());
+    assert!(read.cwd.is_none() && read.pre_dirs.is_empty() && read.post_read_files.is_empty());
     assert_eq!(read.bound_ms, LISTING_TIMEOUT_MS);
     assert_eq!(read.how, HOW);
 }
 
 #[test]
 fn only_the_persons_refresh_runs_pis_catalog_update_first() {
-    assert_eq!(read(&place(false)).first, None, "nothing fetched");
+    assert!(read(&place(false)).pre_steps.is_empty(), "nothing fetched");
     assert_eq!(
-        read(&place(true)).first,
-        Some((vec!["update".to_owned(), "--models".to_owned()], PI_UPDATE_TIMEOUT_MS)),
+        read(&place(true)).pre_steps,
+        vec![(vec!["update".to_owned(), "--models".to_owned()], PI_UPDATE_TIMEOUT_MS)],
         "the catalogs fetched first, with their own bound"
     );
     // The read itself is the one any read is.
@@ -188,7 +188,7 @@ fn run_cut(answers: &[String], ends: Ends, tick_ms: u64, stderr: &str, cut: bool
         stderr: stderr.to_owned(),
         stderr_cut: cut,
         by_itself,
-        also: None,
+        post_read: Vec::new(),
     };
     let finished = loop {
         let step = if answered < asks.min(answers.len()) {

@@ -63,6 +63,7 @@ const SESSION_VARIABLES: &[&str] = &[
     "TRACESTATE",
     // agy
     "GEMINI_CLI",
+    "ANTIGRAVITY_CONVERSATION_ID",
 ];
 
 /// Whether `name` marks a session of some harness's own, as the system compares names: on
@@ -90,6 +91,7 @@ mod tests {
             "CHISEL_SESSION_DB",
             "CHISEL_PURE_ACP_WIRE_LOG",
             "GEMINI_CLI",
+            "ANTIGRAVITY_CONVERSATION_ID",
         ] {
             assert!(is_session_variable(OsStr::new(name)), "{name}");
         }

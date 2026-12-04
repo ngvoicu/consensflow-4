@@ -34,7 +34,7 @@ use crate::record::{
 /// under the `projects` folder of its config folder.
 pub(super) fn at(place: &RecordPlace<'_>, name: &str) -> Result<RecordAt, String> {
     plain_name("Claude Code", name)?;
-    let config = place.claude_config.map_or_else(|| place.home.join(".claude"), std::path::Path::to_path_buf);
+    let config = place.env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| place.env.home.join(".claude"));
     Ok(RecordAt::Under { dir: config.join("projects"), depth: DEPTH, path_ends_with: format!("/{name}.jsonl") })
 }
 
@@ -723,19 +723,6 @@ mod tests {
         assert_eq!(read.at_ms, Some(1_793_606_401_000));
     }
 
-    fn place<'a>(home: &'a Path, config: Option<&'a Path>) -> RecordPlace<'a> {
-        RecordPlace {
-            home,
-            claude_config: config,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: None,
-            profile: None,
-            cwd: Path::new("/made/up/project"),
-            launch_dir: None,
-        }
-    }
-
     #[test]
     fn the_transcript_is_the_file_named_for_its_session_under_projects() {
         let name = "0d6f4f3e-1111-4222-8333-444455556666";
@@ -745,10 +732,18 @@ mod tests {
             path_ends_with: format!("/{name}.jsonl"),
         };
         let home = Path::new("/made/up/home");
-        assert_eq!(at(&place(home, None), name), Ok(under(home.join(".claude").join("projects"))));
+        let default_place =
+            RecordPlace { env: crate::HostEnv::empty(home), cwd: Path::new("/made/up/project"), launch_dir: None };
+        assert_eq!(at(&default_place, name), Ok(under(home.join(".claude").join("projects"))));
         let config = Path::new("/made/up/config");
-        assert_eq!(at(&place(home, Some(config)), name), Ok(under(config.join("projects"))));
-        assert!(at(&place(home, None), "../x").is_err());
+        let lookup = |k: &str| (k == "CLAUDE_CONFIG_DIR").then(|| config.to_path_buf());
+        let custom_place = RecordPlace {
+            env: crate::HostEnv::new(home, &lookup),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(at(&custom_place, name), Ok(under(config.join("projects"))));
+        assert!(at(&default_place, "../x").is_err());
     }
 
     fn refused(status: u16, error: &str, words: &str, at: &str) -> Value {

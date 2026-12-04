@@ -11,7 +11,10 @@
 //! the role with its first inbox. It hands the server its session's id, so the board hears
 //! the session with the agent's first call, and takes it up with `muse resume`.
 
-use crate::{DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, StatusSource};
+use crate::{
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LaunchSpec,
+    MemberLaunch, StatusSource,
+};
 
 mod record;
 
@@ -289,6 +292,38 @@ impl Harness for Muse {
         "muse"
     }
 
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: "muse",
+            display_name: "Muse Code",
+            program: "muse",
+            capabilities: HarnessCapabilities {
+                can_generate_images: false,
+                supports_mcp: true,
+                has_model_listing: true,
+                has_history_record: true,
+                has_last_used_model: true,
+                has_refusal_detection: true,
+            },
+            // Muse Code occasionally absorbs a typed line without taking its first Enter;
+            // keeping enter_again = 3 inside Muse's zone avoids applying that retry count globally.
+            timing: HarnessTiming { settle_ms: 500, enter_again: 3, sign_in_stands_ms: 4_000 },
+            install: InstallPaths {
+                home_dirs: &[&[".local", "bin"]],
+                windows_local_dir: Some(&["Programs", "muse"]),
+                managed_bin_env: None,
+            },
+            session_env_exact: &[
+                "MUSE_SESSION_ID",
+                "MUSE_THREAD_ID",
+                "MUSE_CURRENT_SESSION_LOG",
+                "MUSE_HUMAN_CONFIRMATION",
+                "MUSE_RELEASE_INFO",
+                "MUSE_TOOL_USE_ID",
+            ],
+        }
+    }
+
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -319,13 +354,14 @@ impl Harness for Muse {
     /// one an hour unless told not to.
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
+            display_name: "Muse Code",
             program: "muse".to_owned(),
             args: SERVE_ARGS.map(str::to_owned).to_vec(),
             env: vec![("MUSE_NO_AUTO_UPDATE".to_owned(), "1".to_owned())],
             cwd: None,
-            make: None,
-            also_read: None,
-            first: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
             exchange: Box::new(ModelsAsked { awaited: Awaited::Initialize, result: None }),
@@ -352,8 +388,8 @@ impl Harness for Muse {
 
     /// `muse/settings.json` in the person's config folder: its hooks are read at each launch and
     /// carried in the run's. Not on Windows, where no hook is added.
-    fn own_settings(&self, config_home: &std::path::Path) -> Option<std::path::PathBuf> {
-        (!cfg!(windows)).then(|| config_home.join("muse").join("settings.json"))
+    fn own_settings(&self, env: &crate::HostEnv<'_>) -> Option<std::path::PathBuf> {
+        (!cfg!(windows)).then(|| env.config_home().join("muse").join("settings.json"))
     }
 
     fn launch(&self, member: &MemberLaunch<'_>) -> LaunchSpec {
@@ -681,7 +717,7 @@ mod tests {
         // goes first, so that its block is the same one each time, written over when the
         // conversation is taken up again (ConsensFlow 3 found it so on 1.4.13).
         assert_eq!(
-            Muse.own_settings(Path::new("/home/me/.config")),
+            Muse.own_settings(&crate::HostEnv::empty(Path::new("/home/me"))),
             Some(std::path::PathBuf::from("/home/me/.config/muse/settings.json"))
         );
         let his = r#"{"schema_version":1,"hooks":{"SessionStart":[{"matcher":"","hooks":[{"type":"command","command":"his"}]}],"Stop":[{"hooks":[{"type":"command","command":"his stop"}]}]}}"#;
@@ -762,9 +798,9 @@ mod tests {
         /// `initialize` (ConsensFlow 3's recordings).
         fn recorded(name: &str) -> Value {
             let text = match name {
-                "account" => include_str!("../tests/fixtures/muse/msp-model-list.json"),
-                "bundled" => include_str!("../tests/fixtures/muse/msp-model-list-bundled.json"),
-                "initialize" => include_str!("../tests/fixtures/muse/msp-initialize.json"),
+                "account" => include_str!("../../tests/fixtures/muse/msp-model-list.json"),
+                "bundled" => include_str!("../../tests/fixtures/muse/msp-model-list-bundled.json"),
+                "initialize" => include_str!("../../tests/fixtures/muse/msp-initialize.json"),
                 other => panic!("no fixture {other}"),
             };
             serde_json::from_str(text).unwrap()
@@ -852,7 +888,7 @@ mod tests {
         }
 
         fn read() -> crate::models::ModelRead {
-            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let place = ReadPlace { home: Path::new("/cf"), env: None, refresh: false };
             Muse.model_read(&place).unwrap()
         }
 
@@ -862,7 +898,12 @@ mod tests {
             assert_eq!(read.program, "muse");
             assert_eq!(read.args, ["serve", "--provider", "meta", "--no-session-log"]);
             assert_eq!(read.env, [("MUSE_NO_AUTO_UPDATE".to_owned(), "1".to_owned())]);
-            assert!(read.cwd.is_none() && read.make.is_none() && read.also_read.is_none() && read.first.is_none());
+            assert!(
+                read.cwd.is_none()
+                    && read.pre_dirs.is_empty()
+                    && read.post_read_files.is_empty()
+                    && read.pre_steps.is_empty()
+            );
             let mut list = recorded("account");
             list["id"] = json!(2);
             // A notification and a reply to no request come between: passed over.

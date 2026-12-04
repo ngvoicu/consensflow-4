@@ -4,14 +4,14 @@
 //! typed, and adds an MCP server for one session from the same extension.
 
 use crate::{
-    Conversation, DeliveryDoor, Flag, Harness, LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
+    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
+    LastReply, LaunchFile, LaunchSpec, MemberLaunch, Named, StatusSource,
 };
 
 mod models;
 mod record;
-pub(crate) mod words;
 
-const DOOR_EXTENSION: &str = include_str!("../assets/pi-door.mjs");
+const DOOR_EXTENSION: &str = include_str!("../../assets/pi-door.mjs");
 
 const FLAGS: &[Flag] = &[
     Flag {
@@ -60,6 +60,36 @@ pub struct Pi;
 impl Harness for Pi {
     fn id(&self) -> &'static str {
         "pi"
+    }
+
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: "pi",
+            display_name: "Pi",
+            program: "pi",
+            capabilities: HarnessCapabilities {
+                can_generate_images: false,
+                supports_mcp: true,
+                has_model_listing: true,
+                has_history_record: true,
+                has_last_used_model: true,
+                has_refusal_detection: true,
+            },
+            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            install: InstallPaths {
+                home_dirs: &[&[".pi", "bin"], &[".local", "bin"]],
+                windows_local_dir: None,
+                managed_bin_env: Some(("PI_CODING_AGENT_DIR", &[".pi", "agent"])),
+            },
+            session_env_exact: &[
+                "PI_CODING_AGENT",
+                "PI_SESSION_ID",
+                "PI_SESSION_FILE",
+                "PI_PROVIDER",
+                "PI_MODEL",
+                "PI_REASONING_LEVEL",
+            ],
+        }
     }
 
     fn flags(&self) -> &'static [Flag] {

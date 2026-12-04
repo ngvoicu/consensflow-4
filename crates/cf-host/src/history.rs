@@ -27,47 +27,32 @@ const MESSAGE_MOST: usize = 600;
 /// The most of a coordinator's reasoning told in a history (it is kept whole).
 const REASONING_MOST: usize = 600;
 
-/// The folders records are looked for in: each as the environment names it, else its default.
-pub struct Folders {
+/// Host environment wrapper for resolving harness record and settings folders without leaking
+/// per-harness environment variable names into `cf-host` (`ARCH-13`).
+pub struct Folders<'a> {
     pub home: PathBuf,
-    pub claude_config: PathBuf,
-    pub codex_home: PathBuf,
-    pub pi_sessions: PathBuf,
-    pub data_home: PathBuf,
-    /// `XDG_CONFIG_HOME`, else `<home>/.config`: where a harness's settings that a launch
-    /// carries along are (Devin's, Muse Code's).
-    pub config_home: PathBuf,
-    /// On Windows, `USERPROFILE` (agy's home there).
-    pub profile: Option<PathBuf>,
+    env: &'a Env,
 }
 
-impl Folders {
-    pub fn of(env: &Env) -> Option<Self> {
-        let home = env.path("HOME").or_else(|| env.path("USERPROFILE"))?;
-        Some(Self {
-            claude_config: env.path("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude")),
-            codex_home: env.path("CODEX_HOME").unwrap_or_else(|| home.join(".codex")),
-            pi_sessions: env.path("PI_CODING_AGENT_SESSION_DIR").unwrap_or_else(|| home.join(".pi/agent/sessions")),
-            data_home: env.path("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share")),
-            config_home: env.path("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config")),
-            profile: if cfg!(windows) { env.path("USERPROFILE") } else { None },
-            home,
-        })
+impl cf_harness::EnvLookup for Folders<'_> {
+    fn path(&self, name: &str) -> Option<PathBuf> {
+        self.env.path(name)
+    }
+}
+
+impl<'a> Folders<'a> {
+    pub fn of(env: &'a Env) -> Option<Self> {
+        Some(Self { home: env.user_home()?, env })
+    }
+
+    pub fn host_env(&self) -> cf_harness::HostEnv<'_> {
+        cf_harness::HostEnv::new(&self.home, self)
     }
 
     /// Where records are looked for, for the terminal whose launch folder is `launch_dir`
     /// where one is meant (a harness told where to write its record writes it beside it).
-    pub fn place<'a>(&'a self, cwd: &'a Path, launch_dir: Option<&'a Path>) -> RecordPlace<'a> {
-        RecordPlace {
-            home: &self.home,
-            claude_config: Some(&self.claude_config),
-            codex_home: Some(&self.codex_home),
-            pi_sessions: Some(&self.pi_sessions),
-            data_home: Some(&self.data_home),
-            profile: self.profile.as_deref(),
-            cwd,
-            launch_dir,
-        }
+    pub fn place<'b>(&'b self, cwd: &'b Path, launch_dir: Option<&'b Path>) -> RecordPlace<'b> {
+        RecordPlace { env: self.host_env(), cwd, launch_dir }
     }
 }
 
@@ -153,7 +138,7 @@ pub(crate) fn record_text(
 ) -> Result<(String, bool), Unread> {
     // Where it was looked for, the home folder as `~`: what a history says goes to whoever reads
     // it, an agent's model too.
-    let home = place.home.display().to_string();
+    let home = place.env.home.display().to_string();
     let tilde = |why: String| if home.len() > 1 { why.replace(&home, "~") } else { why };
     let path = match harness.record_at(place, name)? {
         RecordAt::File(path) => {
@@ -569,16 +554,7 @@ mod tests {
     #[test]
     fn a_record_not_found_is_said_with_the_home_folder_as_a_tilde() {
         let tmp = tempfile::tempdir().unwrap();
-        let place = RecordPlace {
-            home: tmp.path(),
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: None,
-            profile: None,
-            cwd: tmp.path(),
-            launch_dir: None,
-        };
+        let place = RecordPlace { env: cf_harness::HostEnv::empty(tmp.path()), cwd: tmp.path(), launch_dir: None };
         let pi = cf_harness::all().into_iter().find(|harness| harness.id() == "pi").unwrap();
         let why = record_text(pi.as_ref(), &place, "abc", 100).unwrap_err().to_string();
         let looked = tmp.path().join(".pi").join("agent").join("sessions").display().to_string();
@@ -596,16 +572,8 @@ mod tests {
     fn a_record_that_names_its_conversation_is_read_only_for_that_one_and_only_whole() {
         let tmp = tempfile::tempdir().unwrap();
         let launch = tmp.path().join("launches/demo/lead1");
-        let place = RecordPlace {
-            home: tmp.path(),
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: None,
-            profile: None,
-            cwd: tmp.path(),
-            launch_dir: Some(&launch),
-        };
+        let place =
+            RecordPlace { env: cf_harness::HostEnv::empty(tmp.path()), cwd: tmp.path(), launch_dir: Some(&launch) };
         let devin = cf_harness::all().into_iter().find(|harness| harness.id() == "devin").unwrap();
         let export = tmp.path().join("launches/demo/lead1.devin-conversation.json");
         std::fs::create_dir_all(export.parent().unwrap()).unwrap();

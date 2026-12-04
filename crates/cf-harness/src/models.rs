@@ -41,8 +41,8 @@ pub struct Ended {
     pub stderr_cut: bool,
     /// The program ended by itself, before the exchange said it was done.
     pub by_itself: bool,
-    /// The contents of [`ModelRead::also_read`], where it names a file that could be read.
-    pub also: Option<String>,
+    /// The contents of [`ModelRead::post_read_files`], in the same order (`None` if unreadable).
+    pub post_read: Vec<Option<String>>,
 }
 
 /// Why a conversation that was not done gave no list, in ConsensFlow 3's words: `what` (the
@@ -58,22 +58,27 @@ pub(crate) fn unanswered(what: &str, ended: &Ended) -> String {
 
 /// `reason` as it may be told: masked, and where it carries a program's own words after
 /// [`cf_proto::models::IT_SAID`], those screened whole first (withheld where any line may hold a
-/// credential). For every harness's failure, as ConsensFlow 3 screens them.
+/// credential). For every harness's failure, naming `display_name` when withholding (`ARCH-12`).
+pub fn told_for(display_name: &str, reason: &str) -> String {
+    crate::redact::quotable_for(display_name, reason)
+}
+
+/// Same as [`told_for`] defaulting to `"Pi"` for backwards compatibility.
 pub fn told(reason: &str) -> String {
-    crate::pi::words::quotable(reason)
+    crate::redact::quotable(reason)
 }
 
 /// Whether a text, taken whole, may hold a credential, by the screen a harness's failure words
 /// go through. It takes plain talk of passwords, tokens and keys too: right for a harness's
 /// failure, where a line may be its config; wrong for what people say.
 pub fn may_hold_a_credential(text: &str) -> bool {
-    crate::pi::words::text_may_hold_a_credential(text)
+    crate::redact::text_may_hold_a_credential(text)
 }
 
 /// A text with what looks like a credential's value masked (`password: [masked]`), and
 /// nothing else changed: what a history tells of what was said.
 pub fn masked(text: &str) -> String {
-    crate::pi::words::text_masked(text)
+    crate::redact::text_masked(text)
 }
 
 /// One conversation with a harness about its models.
@@ -101,20 +106,21 @@ pub trait Exchange: Send {
     fn listing(self: Box<Self>, ended: &Ended) -> Result<ModelListing, String>;
 }
 
-/// Where a read is made: what an adapter may need to know of the host's computer.
+/// Where a read is made: what an adapter may need to know of the host's computer (`ARCH-13`).
 #[derive(Debug, Clone, Copy)]
 pub struct ReadPlace<'a> {
     /// ConsensFlow 4's own folder, for a read that needs a folder of its own.
     pub home: &'a std::path::Path,
-    /// Codex's own folder (`CODEX_HOME`, else `~/.codex`), where it records when it last
-    /// fetched its list; none where it is not known.
-    pub codex_home: Option<&'a std::path::Path>,
+    /// Pure host environment view (for harness-owned cache/config folders such as Codex's).
+    pub env: Option<crate::HostEnv<'a>>,
     /// The person asked to read anew (Refresh).
     pub refresh: bool,
 }
 
 /// A harness's model read: the program, what is added for it, and the exchange.
 pub struct ModelRead {
+    /// Display name of the harness, used when withholding program error output (`ARCH-12`).
+    pub display_name: &'static str,
     /// The harness's own program, found where programs are.
     pub program: String,
     pub args: Vec<String>,
@@ -122,16 +128,13 @@ pub struct ModelRead {
     pub env: Vec<(String, String)>,
     /// Where it runs; the host's own folder when none.
     pub cwd: Option<PathBuf>,
-    /// A folder the read needs made before it starts (Claude Code's config folder of
-    /// ConsensFlow's own).
-    pub make: Option<PathBuf>,
-    /// A file read after the run, whose contents reach [`Exchange::listing`] (Codex's record of
-    /// when it last fetched its list, to say a list is not the account's as of now).
-    pub also_read: Option<PathBuf>,
-    /// On a Refresh: the same program, run first with these arguments and its own bound in
-    /// milliseconds, so that the harness updates its own catalog (Pi's `update --models`).
-    /// What it says is not read; the read follows whatever it did.
-    pub first: Option<(Vec<String>, u64)>,
+    /// Directories to ensure exist before starting the read (e.g. Claude's isolated config folder).
+    pub pre_dirs: Vec<PathBuf>,
+    /// Optional commands of the same program run before the main read (e.g. Pi's Refresh `update --models`),
+    /// each with its own timeout in milliseconds.
+    pub pre_steps: Vec<(Vec<String>, u64)>,
+    /// Files read after the run whose contents reach [`Ended::post_read`] (e.g. Codex's `models_cache.json`).
+    pub post_read_files: Vec<PathBuf>,
     /// The bound on the whole read, in milliseconds.
     pub bound_ms: u64,
     /// How the list is read, as the person could run it.

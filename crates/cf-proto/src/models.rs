@@ -137,6 +137,14 @@ pub const IT_SAID: &str = "; it said:\n";
 pub const WORDS_WITHHELD: &str =
     "(Pi's words withheld: they may hold a credential; run Pi in a terminal to read what it says)";
 
+/// Parameterized form of [`WORDS_WITHHELD`] naming the specific harness (`ARCH-12`) so failures
+/// from Claude Code, Codex, Devin, Muse Code, or agy never claim "Pi's words withheld".
+pub fn words_withheld(display_name: &str) -> String {
+    format!(
+        "({display_name}'s words withheld: they may hold a credential; run {display_name} in a terminal to read what it says)"
+    )
+}
+
 /// Whether a listing is the account's own as of when it was read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "camelCase")]

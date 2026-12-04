@@ -8,7 +8,10 @@
 //! message goes in by `codex queue` once the board knows the thread, which every tool call
 //! names; until then the board's one line is typed.
 
-use crate::{Conversation, DeliveryDoor, Flag, Harness, LaunchSpec, MemberLaunch, Named, StatusSource};
+use crate::{
+    Conversation, DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths,
+    LaunchSpec, MemberLaunch, Named, StatusSource,
+};
 
 mod record;
 
@@ -315,7 +318,7 @@ impl crate::models::Exchange for ModelsAsked {
         if !self.done {
             return Err(crate::models::unanswered(MODELS_WHAT, ended));
         }
-        models_listed(&self.pages, ended.also.as_deref().and_then(fetched_at), ended.at)
+        models_listed(&self.pages, ended.post_read.first().and_then(|s| s.as_deref()).and_then(fetched_at), ended.at)
     }
 }
 
@@ -324,6 +327,40 @@ pub struct Codex;
 impl Harness for Codex {
     fn id(&self) -> &'static str {
         "codex"
+    }
+
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: "codex",
+            display_name: "Codex",
+            program: "codex",
+            capabilities: HarnessCapabilities {
+                can_generate_images: true,
+                supports_mcp: true,
+                has_model_listing: true,
+                has_history_record: true,
+                has_last_used_model: true,
+                has_refusal_detection: true,
+            },
+            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            install: InstallPaths {
+                home_dirs: &[&[".codex", "bin"], &[".local", "bin"]],
+                windows_local_dir: None,
+                managed_bin_env: None,
+            },
+            session_env_exact: &[
+                "CODEX_SANDBOX",
+                "CODEX_SANDBOX_NETWORK_DISABLED",
+                "CODEX_THREAD_ID",
+                "CODEX_SESSION_ID",
+                "CODEX_TOOL_CALL_ID",
+                "CODEX_CI",
+                "CODEX_VERSION",
+                "CODEX_NETWORK_PROXY_ACTIVE",
+                "CODEX_PERMISSION_PROFILE",
+                "CODEX_PLUGIN_METRICS_OUTPUT",
+            ],
+        }
     }
 
     fn flags(&self) -> &'static [Flag] {
@@ -356,13 +393,18 @@ impl Harness for Codex {
     /// stale, as one with no copy is.
     fn model_read(&self, place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
+            display_name: "Codex",
             program: "codex".to_owned(),
             args: vec!["app-server".to_owned()],
             env: Vec::new(),
             cwd: None,
-            make: None,
-            also_read: place.codex_home.map(|home| home.join("models_cache.json")),
-            first: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: place
+                .env
+                .map(|env| env.path("CODEX_HOME").unwrap_or_else(|| env.home.join(".codex")).join("models_cache.json"))
+                .into_iter()
+                .collect(),
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
             exchange: Box::<ModelsAsked>::default(),
@@ -681,8 +723,8 @@ mod tests {
         /// What Codex 0.165.0's app-server answered `model/list` with on 2026-10-28, hidden
         /// models included (ConsensFlow 3's recordings): signed in, the account's list; signed
         /// out, the one it ships.
-        const SIGNED_IN: &str = include_str!("../tests/fixtures/models/codex-model-list.json");
-        const BUNDLED: &str = include_str!("../tests/fixtures/models/codex-model-list-bundled.json");
+        const SIGNED_IN: &str = include_str!("../../tests/fixtures/models/codex-model-list.json");
+        const BUNDLED: &str = include_str!("../../tests/fixtures/models/codex-model-list-bundled.json");
 
         fn page(text: &str) -> Value {
             serde_json::from_str(text).unwrap()
@@ -802,11 +844,16 @@ mod tests {
 
         #[test]
         fn a_read_initializes_then_asks_each_page_until_no_cursor() {
-            let place = ReadPlace { home: Path::new("/cf"), codex_home: Some(Path::new("/me/.codex")), refresh: false };
+            let lookup = |k: &str| (k == "CODEX_HOME").then(|| std::path::PathBuf::from("/me/.codex"));
+            let place = ReadPlace {
+                home: Path::new("/cf"),
+                env: Some(crate::HostEnv::new(Path::new("/me"), &lookup)),
+                refresh: false,
+            };
             let mut read = Codex.model_read(&place).unwrap();
             assert_eq!((read.program.as_str(), read.args.as_slice()), ("codex", &["app-server".to_owned()][..]));
-            assert_eq!(read.also_read.as_deref(), Some(Path::new("/me/.codex").join("models_cache.json").as_path()));
-            assert!(read.env.is_empty() && read.cwd.is_none() && read.make.is_none() && read.first.is_none());
+            assert_eq!(read.post_read_files, vec![Path::new("/me/.codex").join("models_cache.json")]);
+            assert!(read.env.is_empty() && read.cwd.is_none() && read.pre_dirs.is_empty() && read.pre_steps.is_empty());
             let talked = talk(
                 &mut *read.exchange,
                 &[
@@ -832,7 +879,7 @@ mod tests {
             // Codex's copy was fetched a minute before the read: the account's list.
             let ended = Ended {
                 at: 1_793_217_203_955,
-                also: Some(r#"{"fetched_at":"2026-10-28T19:52:23.955Z"}"#.to_owned()),
+                post_read: vec![Some(r#"{"fetched_at":"2026-10-28T19:52:23.955Z"}"#.to_owned())],
                 ..Ended::default()
             };
             let listing = read.exchange.listing(&ended).unwrap();
@@ -845,7 +892,12 @@ mod tests {
         /// copy fetched a minute before the read, and the one it ships with no copy at all.
         #[test]
         fn the_recorded_pages_read_through_the_exchange_are_the_accounts_list_or_a_stale_one() {
-            let place = ReadPlace { home: Path::new("/cf"), codex_home: Some(Path::new("/me/.codex")), refresh: false };
+            let lookup = |k: &str| (k == "CODEX_HOME").then(|| std::path::PathBuf::from("/me/.codex"));
+            let place = ReadPlace {
+                home: Path::new("/cf"),
+                env: Some(crate::HostEnv::new(Path::new("/me"), &lookup)),
+                refresh: false,
+            };
             let read_of = |recorded: &str, also: Option<String>| {
                 let mut read = Codex.model_read(&place).unwrap();
                 let mut answer = json!({ "id": 2 });
@@ -853,7 +905,9 @@ mod tests {
                 let talked =
                     talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), line(&answer)]).unwrap();
                 assert!(talked.done, "one page: no next cursor");
-                read.exchange.listing(&Ended { at: 1_793_217_203_955, also, ..Ended::default() }).unwrap()
+                read.exchange
+                    .listing(&Ended { at: 1_793_217_203_955, post_read: vec![also], ..Ended::default() })
+                    .unwrap()
             };
             let fetched = Some(r#"{"fetched_at":"2026-10-28T19:52:23.955109Z","models":[]}"#.to_owned());
             let account = read_of(SIGNED_IN, fetched);
@@ -867,9 +921,9 @@ mod tests {
 
         #[test]
         fn at_most_ten_pages_are_read_and_with_no_record_of_a_fetch_the_list_is_stale() {
-            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let place = ReadPlace { home: Path::new("/cf"), env: None, refresh: false };
             let mut read = Codex.model_read(&place).unwrap();
-            assert!(read.also_read.is_none(), "Codex's folder is not known");
+            assert!(read.post_read_files.is_empty(), "Codex's folder is not known");
             let mut lines = vec![line(&json!({ "id": 1, "result": {} }))];
             lines.extend((2..20).map(|id| {
                 line(&json!({ "id": id, "result": { "data": [{ "model": format!("m{id}") }], "nextCursor": "more" } }))
@@ -884,7 +938,7 @@ mod tests {
 
         #[test]
         fn a_refusal_is_a_failure_with_codexs_words() {
-            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let place = ReadPlace { home: Path::new("/cf"), env: None, refresh: false };
             let mut read = Codex.model_read(&place).unwrap();
             let refused = talk(
                 &mut *read.exchange,
@@ -901,7 +955,7 @@ mod tests {
 
         #[test]
         fn a_codex_that_ends_or_says_nothing_before_its_last_page_is_no_list() {
-            let place = ReadPlace { home: Path::new("/cf"), codex_home: None, refresh: false };
+            let place = ReadPlace { home: Path::new("/cf"), env: None, refresh: false };
             let mut read = Codex.model_read(&place).unwrap();
             let first_page = line(&json!({ "id": 2, "result": { "data": [{ "model": "a" }], "nextCursor": "n" } }));
             talk(&mut *read.exchange, &[line(&json!({ "id": 1, "result": {} })), first_page]).unwrap();

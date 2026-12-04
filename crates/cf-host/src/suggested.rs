@@ -7,8 +7,8 @@ use cf_proto::board::{MemberRole, SuggestedTeam, Tier};
 
 const SHIPPED: &str = include_str!("suggested-team.json");
 
-/// The shipped team, checked against `harnesses` (the ids this host knows).
-pub fn suggested_team(harnesses: &[&str]) -> Result<SuggestedTeam, String> {
+/// The shipped team, checked against `harnesses` (the adapters this host knows).
+pub fn suggested_team(harnesses: &[cf_harness::HarnessMeta]) -> Result<SuggestedTeam, String> {
     let team: SuggestedTeam =
         serde_json::from_str(SHIPPED).map_err(|err| format!("the suggested team cannot be read: {err}"))?;
     check(&team, harnesses)?;
@@ -17,8 +17,9 @@ pub fn suggested_team(harnesses: &[&str]) -> Result<SuggestedTeam, String> {
 
 /// Each member takes tasks, on a harness this host knows, and holds its slots alone: a
 /// role and tier named once in the whole team, the image designer's one slot once. The image
-/// designer is Codex's, with no model, effort or tier; every other names its model and tier.
-fn check(team: &SuggestedTeam, harnesses: &[&str]) -> Result<(), String> {
+/// designer runs on a harness that can generate images (`can_generate_images`), with no model,
+/// effort or tier; every other names its model and tier.
+fn check(team: &SuggestedTeam, harnesses: &[cf_harness::HarnessMeta]) -> Result<(), String> {
     let mut slots: Vec<(MemberRole, Option<Tier>)> = Vec::new();
     let mut named = |slot: (MemberRole, Option<Tier>)| {
         !slots.contains(&slot) && {
@@ -36,14 +37,14 @@ fn check(team: &SuggestedTeam, harnesses: &[&str]) -> Result<(), String> {
                 role.word()
             ));
         }
-        if !harnesses.contains(&member.harness.as_str()) {
+        let Some(meta) = harnesses.iter().find(|h| h.id == member.harness) else {
             return Err(format!("the suggested team names a harness this host does not know: {}", member.harness));
-        }
+        };
         let designer = member.roles.contains(&MemberRole::Designer);
         if designer || member.designer {
             let alone = member.roles == [MemberRole::Designer] && member.designer;
             if !alone
-                || member.harness != "codex"
+                || !meta.capabilities.can_generate_images
                 || member.model.is_some()
                 || member.effort.is_some()
                 || member.tier.is_some()
@@ -72,11 +73,13 @@ mod tests {
     use super::*;
     use cf_proto::board::SuggestedMember;
 
-    const HARNESSES: &[&str] = &["agy", "claude", "codex", "devin", "muse", "pi"];
+    fn harnesses() -> Vec<cf_harness::HarnessMeta> {
+        cf_harness::all_meta()
+    }
 
     #[test]
     fn the_shipped_team_is_read_and_checked_with_this_hosts_harness_names() {
-        let team = suggested_team(HARNESSES).expect("the shipped team is checked");
+        let team = suggested_team(&harnesses()).expect("the shipped team is checked");
         assert!(team.about.starts_with("The team ConsensFlow itself is built with"));
         let slots: Vec<(String, Vec<MemberRole>, Option<Tier>)> =
             team.members.iter().map(|one| (one.harness.clone(), one.roles.clone(), one.tier)).collect();
@@ -115,7 +118,7 @@ mod tests {
             };
             read.lines().filter_map(|line| line.split_whitespace().next()).map(str::to_owned).collect()
         };
-        let team = suggested_team(HARNESSES).expect("the shipped team is checked");
+        let team = suggested_team(&harnesses()).expect("the shipped team is checked");
         for member in team.members.iter().filter(|member| !member.designer) {
             let model = member.model.as_deref().expect("a member of the shipped team names its model");
             assert!(
@@ -138,7 +141,8 @@ mod tests {
             designer: false,
         };
         let team = |members: Vec<SuggestedMember>| SuggestedTeam { about: String::new(), members };
-        let refused = |members: Vec<SuggestedMember>| check(&team(members), HARNESSES).expect_err("refused");
+        let all = harnesses();
+        let refused = |members: Vec<SuggestedMember>| check(&team(members), &all).expect_err("refused");
 
         assert_eq!(
             refused(vec![member("claude", Some(Tier::Light), &[MemberRole::Lead])]),
@@ -189,7 +193,7 @@ mod tests {
         );
         assert!(check(
             &team(vec![member("claude", Some(Tier::Light), &[MemberRole::Worker]), designer("codex", None)]),
-            HARNESSES
+            &all
         )
         .is_ok());
     }

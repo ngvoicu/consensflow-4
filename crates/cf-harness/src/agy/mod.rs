@@ -11,7 +11,10 @@
 
 mod record;
 
-use crate::{DeliveryDoor, Flag, Harness, LastReply, LaunchSpec, MemberLaunch, StatusSource};
+use crate::{
+    DeliveryDoor, Flag, Harness, HarnessCapabilities, HarnessMeta, HarnessTiming, InstallPaths, LastReply, LaunchSpec,
+    MemberLaunch, StatusSource,
+};
 
 const FLAGS: &[Flag] = &[
     Flag { flag: "--model <model>", why: "only when the team member names a model" },
@@ -95,6 +98,29 @@ impl Harness for Agy {
         "agy"
     }
 
+    fn meta(&self) -> HarnessMeta {
+        HarnessMeta {
+            id: "agy",
+            display_name: "agy",
+            program: "agy",
+            capabilities: HarnessCapabilities {
+                can_generate_images: false,
+                supports_mcp: false,
+                has_model_listing: true,
+                has_history_record: true,
+                has_last_used_model: true,
+                has_refusal_detection: true,
+            },
+            timing: HarnessTiming { settle_ms: 500, enter_again: 2, sign_in_stands_ms: 4_000 },
+            install: InstallPaths {
+                home_dirs: &[&[".local", "bin"]],
+                windows_local_dir: Some(&["agy", "bin"]),
+                managed_bin_env: None,
+            },
+            session_env_exact: &["GEMINI_CLI", "ANTIGRAVITY_CONVERSATION_ID"],
+        }
+    }
+
     fn flags(&self) -> &'static [Flag] {
         FLAGS
     }
@@ -118,13 +144,14 @@ impl Harness for Agy {
     /// `agy models`: signed out, it fails ("Please sign in to view available models").
     fn model_read(&self, _place: &crate::models::ReadPlace<'_>) -> Option<crate::models::ModelRead> {
         Some(crate::models::ModelRead {
+            display_name: "agy",
             program: "agy".to_owned(),
             args: vec!["models".to_owned()],
             env: Vec::new(),
             cwd: None,
-            make: None,
-            also_read: None,
-            first: None,
+            pre_dirs: Vec::new(),
+            pre_steps: Vec::new(),
+            post_read_files: Vec::new(),
             bound_ms: cf_proto::models::LISTING_TIMEOUT_MS,
             how: MODELS_HOW,
             exchange: Box::new(crate::models::Whole::new(1 << 20, MODELS_HOW, models_listed)),
@@ -213,19 +240,6 @@ mod tests {
 
     use super::*;
 
-    fn record_place<'a>(home: &'a Path, profile: Option<&'a Path>) -> crate::record::RecordPlace<'a> {
-        crate::record::RecordPlace {
-            home,
-            claude_config: None,
-            codex_home: None,
-            pi_sessions: None,
-            data_home: None,
-            profile,
-            cwd: Path::new("/made/up/project"),
-            launch_dir: None,
-        }
-    }
-
     /// `transcript_full.jsonl` in the conversation's brain folder: under the home, and on
     /// Windows under the profile folder, which agy keeps its folders in there.
     #[test]
@@ -240,10 +254,21 @@ mod tests {
             )
         };
         let home = Path::new("/made/up/home");
-        assert_eq!(Agy.record_at(&record_place(home, None), name), Ok(file("/made/up/home")));
+        let default_place = crate::record::RecordPlace {
+            env: crate::HostEnv::empty(home).with_windows(false),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(Agy.record_at(&default_place, name), Ok(file("/made/up/home")));
         let profile = Path::new("/made/up/profile");
-        assert_eq!(Agy.record_at(&record_place(home, Some(profile)), name), Ok(file("/made/up/profile")));
-        assert!(Agy.record_at(&record_place(home, None), "../x").is_err());
+        let lookup = |k: &str| (k == "USERPROFILE").then(|| profile.to_path_buf());
+        let win_place = crate::record::RecordPlace {
+            env: crate::HostEnv::new(home, &lookup).with_windows(true),
+            cwd: Path::new("/made/up/project"),
+            launch_dir: None,
+        };
+        assert_eq!(Agy.record_at(&win_place, name), Ok(file("/made/up/profile")));
+        assert!(Agy.record_at(&default_place, "../x").is_err());
     }
 
     /// What agy 1.5.13 wrote (ConsensFlow 3's `live/interrupted`): the person's words inside
@@ -251,7 +276,7 @@ mod tests {
     /// step with no words.
     #[test]
     fn its_record_tells_the_persons_words_and_the_models() {
-        let text = include_str!("../tests/fixtures/records/agy.jsonl");
+        let text = include_str!("../../tests/fixtures/records/agy.jsonl");
         let said: Vec<(crate::record::Who, String)> =
             Agy.record_entries(text).into_iter().map(|entry| (entry.who, entry.text)).collect();
         assert_eq!(said.len(), 3, "{said:?}");
@@ -483,7 +508,7 @@ gemini-3.6-flash-medium        Gemini 3.6 Flash (Medium)\n\
         );
         assert!(models_listed("", 0).is_err());
         // Signed out, agy ends with a failure: its own words.
-        let place = crate::models::ReadPlace { home: Path::new("/home"), codex_home: None, refresh: false };
+        let place = crate::models::ReadPlace { home: Path::new("/home"), env: None, refresh: false };
         let mut read = Agy.model_read(&place).unwrap();
         assert_eq!((read.program.as_str(), read.args.as_slice()), ("agy", &["models".to_owned()][..]));
         read.exchange.line("Error: Please sign in to view available models.", 0).unwrap();

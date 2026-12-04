@@ -92,6 +92,7 @@ fn closes_a_screen(bytes: &[u8]) -> bool {
 pub struct Telling {
     way: Way,
     settle_ms: u64,
+    enter_again: u32,
     idle_seen: bool,
     /// A turn of the agent's is under way: it began when work was reported after idle,
     /// done or nothing, and goes on through a question the harness asks in the middle of it
@@ -131,9 +132,15 @@ pub struct Telling {
 
 impl Telling {
     pub fn new(way: Way, settle_ms: u64, now_ms: u64) -> Self {
+        Self::with_enter_again(way, settle_ms, ENTER_AGAIN, now_ms)
+    }
+
+    /// Creates a `Telling` state machine with an explicit per-harness Enter retry budget (`ARCH-13`).
+    pub fn with_enter_again(way: Way, settle_ms: u64, enter_again: u32, now_ms: u64) -> Self {
         Self {
             way,
             settle_ms,
+            enter_again,
             idle_seen: false,
             in_turn: false,
             state: None,
@@ -379,7 +386,7 @@ impl Telling {
                     if since < TYPED_GRACE_MS {
                         return Step::Nothing;
                     }
-                    if times > ENTER_AGAIN {
+                    if times > self.enter_again {
                         self.not_started = true;
                         return Step::Nothing;
                     }
