@@ -124,10 +124,10 @@ export function Dock({
     // The cards are named by `names`; the rest is read from the page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [names]);
-  // And what each card says: its lamp, and which is lit.
+  // And what each card says: its lamp, and which is lit (`ARCH-27`: explicit deps, no every-render redraw).
   useEffect(() => {
     strip.current?.redraw();
-  });
+  }, [names, lit, board.change]);
   // A terminal the person asked to see is brought into view, and takes the keyboard.
   useEffect(() => {
     if (!reveal) {

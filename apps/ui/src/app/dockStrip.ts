@@ -350,7 +350,7 @@ export class DockStrip {
     return seen(box, { left, right: left + this.stage.clientWidth });
   }
 
-  /** The map as the row is now, at most once a frame. */
+  /** The map as the row is now, at most once a frame (batched DOM reads before writes, `ARCH-27`). */
   private draw(): void {
     if (this.map === null || this.drawing !== 0) {
       return;
@@ -358,24 +358,48 @@ export class DockStrip {
     this.drawing = requestAnimationFrame(() => {
       this.drawing = 0;
       const holding = document.activeElement?.closest?.(".terminal-card");
+      const stageLeft = this.stage.getBoundingClientRect().left + this.stage.clientLeft;
+      const stageRight = stageLeft + this.stage.clientWidth;
+      // Phase 1: Batch all layout/DOM reads before any mutations to prevent layout thrashing.
+      const snapshots: Array<{
+        chip: HTMLElement;
+        from: number;
+        to: number;
+        focused: boolean;
+        typing: boolean;
+        lampState: string;
+        chipName: string;
+      }> = [];
       for (const { card } of this.cards) {
         const chip = this.chips.get(card);
         if (chip === undefined) {
           continue;
         }
-        const [from, to] = this.seenOf(card);
+        const [from, to] = seen(card.getBoundingClientRect(), { left: stageLeft, right: stageRight });
+        snapshots.push({
+          chip,
+          from,
+          to,
+          focused: card.dataset.focused === "true",
+          typing: card === holding,
+          lampState: card.querySelector<HTMLElement>(".terminal-head .lamp")?.dataset.state ?? "closed",
+          chipName: chip.dataset.name ?? "",
+        });
+      }
+      // Phase 2: Apply all DOM writes together.
+      for (const { chip, from, to, focused, typing, lampState, chipName } of snapshots) {
         const view = viewOf(from, to);
         chip.dataset.view = view;
         chip.style.setProperty("--seen-from", from.toFixed(3));
         chip.style.setProperty("--seen-to", to.toFixed(3));
-        chip.dataset.keys = String(card.dataset.focused === "true");
-        chip.dataset.typing = String(card === holding);
+        chip.dataset.keys = String(focused);
+        chip.dataset.typing = String(typing);
         const lamp = chip.firstElementChild as HTMLElement | null;
         if (lamp) {
-          lamp.dataset.state = card.querySelector<HTMLElement>(".terminal-head .lamp")?.dataset.state ?? "closed";
+          lamp.dataset.state = lampState;
         }
         const where = view === "whole" ? "in view" : view === "part" ? "partly in view" : to <= 0 ? "out of view, to the right" : "out of view, to the left";
-        chip.title = `${chip.dataset.name}: ${where}. Ctrl+Tab and Ctrl+Shift+Tab go from window to window.`;
+        chip.title = `${chipName}: ${where}. Ctrl+Tab and Ctrl+Shift+Tab go from window to window.`;
       }
     });
   }

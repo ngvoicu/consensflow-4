@@ -25,35 +25,46 @@ export function devShell(word: string): ShellCalls {
       }
       const answer = (await hello.json()) as HostResponse;
       void (async () => {
-        const events = await fetch("/__host/events", { headers });
-        const reader = events.body?.getReader();
-        if (!reader) {
-          return;
-        }
-        const text = new TextDecoder();
-        let buffered = "";
-        // The bridge says the host is gone and then ends the stream; a stream that ends
-        // without the word (the dev server itself stopped) means the same.
         let told = false;
-        for (;;) {
-          const { value, done } = await reader.read();
-          if (done) {
-            if (!told) {
-              onMessage({ kind: "gone" });
-            }
+        try {
+          const events = await fetch("/__host/events", { headers });
+          if (!events.ok) {
+            onMessage({ kind: "gone" });
             return;
           }
-          buffered += text.decode(value, { stream: true });
-          let end = buffered.indexOf("\n");
-          while (end >= 0) {
-            const line = buffered.slice(0, end);
-            buffered = buffered.slice(end + 1);
-            end = buffered.indexOf("\n");
-            if (line !== "") {
-              const message = JSON.parse(line) as Message;
-              told ||= message.kind === "gone";
-              onMessage(message);
+          const reader = events.body?.getReader();
+          if (!reader) {
+            onMessage({ kind: "gone" });
+            return;
+          }
+          const text = new TextDecoder();
+          let buffered = "";
+          // The bridge says the host is gone and then ends the stream; a stream that ends
+          // without the word (the dev server itself stopped) means the same.
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) {
+              if (!told) {
+                onMessage({ kind: "gone" });
+              }
+              return;
             }
+            buffered += text.decode(value, { stream: true });
+            let end = buffered.indexOf("\n");
+            while (end >= 0) {
+              const line = buffered.slice(0, end);
+              buffered = buffered.slice(end + 1);
+              end = buffered.indexOf("\n");
+              if (line !== "") {
+                const message = JSON.parse(line) as Message;
+                told ||= message.kind === "gone";
+                onMessage(message);
+              }
+            }
+          }
+        } catch {
+          if (!told) {
+            onMessage({ kind: "gone" });
           }
         }
       })();

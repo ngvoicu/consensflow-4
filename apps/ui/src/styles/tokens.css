@@ -1,0 +1,99 @@
+/* The window is drawn as ConsensFlow 3's is: black with violet, white words, states in neon.
+   Both fonts are in the bundle: the window fetches nothing from the network. */
+@font-face {
+  font-family: "Geist";
+  src: url("../../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+
+:root {
+  color-scheme: dark;
+  /* The projects' panel, open: the terminals' share of the width is taken of the room beside
+     it, folded or not, so folding it moves no terminal. */
+  --projects-width: 224px;
+  /* Zinc surfaces, white words, lavender for links and focus, and a neon violet for what is
+     live: a member at work, the terminal typed into, the act a dialog is for. Green says done,
+     amber waits for the person, red failed. */
+  --ink: #09090b;
+  --deep: #0e0e11;
+  --panel: #18181b;
+  --panel-raised: #222226;
+  --line: #3f3f46;
+  --line-soft: #27272a;
+  --text: #fafafa;
+  --muted: #a1a1aa;
+  --accent: #a5b4fc;
+  --accent-dim: #3730a3;
+  --violet: #a78bfa;
+  --violet-strong: #7c3aed;
+  --glow: rgba(139, 92, 246, .45);
+  --ok: #6ee7b7;
+  --ok-dim: #065f46;
+  --amber: #fcd34d;
+  --danger: #f87171;
+  --sky: #93c5fd;
+  --slate: #3f3f46;
+  --strip: #111114;
+  --strip-hover: #18181c;
+  /* Rows take turns in shade, odd and even, so one member is told from the next at a glance. */
+  --shade-lane: rgba(255, 255, 255, .05);
+  --shadow: rgba(0, 0, 0, .55);
+  --ui: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
+  --mono: "Geist Mono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  /* The terminals' colours (terminal/look.ts reads them): their words keep the system's
+     monospace, whose glyphs a program's drawing needs, on the well of their card. The
+     sixteen are bright, to read as words on the well; a program's words on one of them as a
+     background are made readable by xterm (`minimumContrastRatio`). */
+  --term-background: #0e0e11;
+  --term-foreground: #e4e4e7;
+  --term-cursor: #c4b5fd;
+  --term-selection: rgba(139, 92, 246, .4);
+  --term-black: #27272a;
+  --term-red: #f87171;
+  --term-green: #4ade80;
+  --term-yellow: #fcd34d;
+  --term-blue: #60a5fa;
+  --term-magenta: #c084fc;
+  --term-cyan: #22d3ee;
+  --term-white: #d4d4d8;
+  /* Grey is the page's own quiet words: far enough above the dim floor below that a dim grey
+     still reads dimmer than grey. */
+  --term-bright-black: #a1a1aa;
+  --term-bright-red: #fca5a5;
+  --term-bright-green: #86efac;
+  --term-bright-yellow: #fde68a;
+  --term-bright-blue: #93c5fd;
+  --term-bright-magenta: #d8b4fe;
+  --term-bright-cyan: #67e8f9;
+  --term-bright-white: #fafafa;
+  /* A program's dim words (a harness's hints and footers): their colour at this share of its
+     opacity, and more where that would read under the contrast below on the well. */
+  --term-dim: .6;
+  --term-dim-contrast: 4.5;
+}
+
+* { box-sizing: border-box; }
+html, body, #root { width: 100%; height: 100%; }
+body {
+  margin: 0;
+  overflow: hidden;
+  /* Black, lit violet from the corner the name sits in. */
+  background:
+    radial-gradient(760px 420px at 0 0, rgba(124, 58, 237, .16), transparent 70%),
+    radial-gradient(900px 520px at 100% 100%, rgba(99, 102, 241, .06), transparent 70%),
+    var(--ink);
+  color: var(--text);
+  font: 13px/1.4 var(--ui);
+  -webkit-font-smoothing: antialiased;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }
+

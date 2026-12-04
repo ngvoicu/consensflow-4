@@ -1,0 +1,309 @@
+.shell {
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: var(--projects-width) minmax(0, 1fr);
+  grid-template-rows: 52px auto minmax(0, 1fr);
+  grid-template-areas: "bar bar" "down down" "side main";
+}
+/* Either side panel folds to a rail with its icon; the board takes the room. */
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.fold-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.fold-icon:hover { color: var(--text); border-color: var(--line); }
+.shell[data-projects="hidden"] { grid-template-columns: 34px minmax(0, 1fr); }
+.shell[data-projects="hidden"] .sidebar { padding: 10px 4px; }
+.shell[data-projects="hidden"] .sidebar-title, .shell[data-projects="hidden"] .projects { display: none; }
+.shell[data-projects="hidden"] .sidebar .panel-head { justify-content: center; }
+.shell[data-projects="hidden"] .sidebar .fold-icon svg { transform: rotate(180deg); }
+.main[data-dock="hidden"] { grid-template-columns: minmax(0, 1fr) 0 34px; }
+.main[data-dock="hidden"] .divider { display: none; }
+.main[data-board="hidden"] { grid-template-columns: 0 34px minmax(0, 1fr); }
+.main[data-board="hidden"] .board, .main[data-board="hidden"] .divider-grip { display: none; }
+.main[data-board="hidden"] .divider { border-right: 1px solid var(--line-soft); }
+.main[data-board="hidden"] .divider .fold-icon { width: 24px; }
+.main[data-board="hidden"] .divider .fold-icon svg { transform: rotate(180deg); }
+.main[data-dock="hidden"] .dock-title, .main[data-dock="hidden"] .stage { display: none; }
+.main[data-dock="hidden"] .dock-head { justify-content: center; padding: 10px 4px; }
+.main[data-dock="hidden"] .dock-head .fold-icon svg { transform: rotate(180deg); }
+
+/* Buttons: one quiet style, one primary, one for what cannot be undone. */
+.quiet-button, .primary-button, .danger-button {
+  border-radius: 6px;
+  padding: 5px 11px;
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: transparent;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.quiet-button:hover:not(:disabled) { background: var(--panel-raised); border-color: #52525b; }
+/* The primary act glows: violet under white words, lit brighter under the pointer. */
+.primary-button {
+  background: var(--violet-strong);
+  border-color: #8b5cf6;
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 0 0 1px rgba(139, 92, 246, .2), 0 4px 18px -6px var(--glow);
+}
+.primary-button:hover:not(:disabled) {
+  background: #6d28d9;
+  border-color: var(--violet);
+  box-shadow: 0 0 0 1px rgba(167, 139, 250, .45), 0 0 22px -4px var(--glow);
+}
+.danger-button { border-color: rgba(248, 113, 113, .5); color: var(--danger); }
+.danger-button:hover:not(:disabled) { background: rgba(248, 113, 113, .1); }
+button:disabled { opacity: .45; cursor: default; }
+
+/* The command bar: which project, and what waits for you. */
+.command-bar {
+  grid-area: bar;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line-soft);
+  background: rgba(14, 14, 17, .62);
+}
+.brand {
+  font: 700 11px/1 var(--mono);
+  letter-spacing: .19em;
+  text-transform: uppercase;
+  color: var(--violet);
+  text-shadow: 0 0 14px rgba(139, 92, 246, .7);
+}
+.session-id { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.session-id h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
+.project-directory {
+  font: 11px var(--mono);
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.spacer { flex: 1; }
+.quiet-button[data-waiting="true"] { border-color: var(--amber); color: var(--amber); }
+/* Said of the window itself: that what it shows is a preview, or comes through a dev server. */
+.bar-note {
+  padding: 2px 8px;
+  border: 1px solid rgba(252, 211, 77, .4);
+  border-radius: 999px;
+  font: 11px var(--mono);
+  color: var(--amber);
+  white-space: nowrap;
+}
+
+/* The host down: a line under the command bar, there until it is back. */
+.host-down {
+  grid-area: down;
+  margin: 0;
+  padding: 10px 16px;
+  border-bottom: 1px solid rgba(248, 113, 113, .45);
+  border-left: 4px solid var(--danger);
+  background: rgba(248, 113, 113, .1);
+  font-size: 13px;
+}
+.host-down strong { color: var(--danger); }
+.host-down[data-tone="waiting"] { border-color: rgba(252, 211, 77, .4); border-left-color: var(--amber); background: rgba(252, 211, 77, .07); }
+.host-down[data-tone="waiting"] strong { color: var(--amber); }
+
+/* Projects. */
+.sidebar {
+  grid-area: side;
+  border-right: 1px solid var(--line-soft);
+  background: rgba(14, 14, 17, .5);
+  overflow: auto;
+  padding: 14px 10px;
+}
+.sidebar .projects { margin-top: 10px; }
+.sidebar-title {
+  margin: 0 6px;
+  font: 700 10px var(--mono);
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.projects { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+/* A project is a card: its name on top, and what the person wrote of it under. */
+.project {
+  display: grid;
+  margin-bottom: 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .02);
+  overflow: hidden;
+}
+.project:hover { background: var(--panel); }
+/* The project shown: lit from its left edge. */
+.project[data-current="true"] {
+  border-color: rgba(167, 139, 250, .45);
+  background: linear-gradient(90deg, rgba(124, 58, 237, .2), transparent 75%), var(--panel);
+  box-shadow: inset 3px 0 0 var(--violet), 0 0 20px -8px var(--glow);
+}
+.project-select {
+  display: grid;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  padding: 10px 12px 9px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.project-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* What the person wrote under a project's name, quieter than the name, whole: on as many rows
+   as it takes, a word too long for the list broken where it must be rather than widening it. */
+.project-description { overflow-wrap: anywhere; font-size: 11px; color: var(--muted); }
+.project-name + .project-description { margin-top: -3px; }
+/* A project's menu, opened where it was asked for and over whatever the page draws: it sits
+   outside the list, which would clip it. */
+.project-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 168px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-raised);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.project-menu button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.project-menu button:hover, .project-menu button:focus-visible { background: var(--panel); }
+.project-menu button:focus-visible { outline-offset: -2px; }
+.projects-empty { color: var(--muted); padding: 6px 9px; overflow-wrap: anywhere; }
+.projects-empty code, .board-empty code { font: 12px var(--mono); color: var(--text); }
+
+/* The board on the left, the terminals on the right, the divider between them: drag it to
+   share the width, or fold either away. The terminals' share (half, unless the divider
+   moved) is of the whole window less the divider, so the projects' panel and the board have
+   the other half: opening or folding the projects gives the board the room and resizes no
+   terminal; a wider window widens both. */
+.main {
+  grid-area: main;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) 18px minmax(300px, calc((100vw - 18px) * var(--dock-share, 0.5)));
+  grid-template-rows: minmax(0, 1fr);
+}
+/* Each in its own column, so a folded neighbour leaves the others where they are. */
+.main > .board { grid-column: 1; }
+.main > .divider { grid-column: 2; }
+.main > .dock { grid-column: 3; }
+.divider {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding-top: 8px;
+  min-height: 0;
+  background: var(--ink);
+}
+.divider .fold-icon { width: 18px; padding: 0; }
+.divider .fold-icon svg { flex: none; }
+.divider-grip { flex: 1; width: 100%; cursor: col-resize; touch-action: none; }
+.divider-grip::after {
+  content: '';
+  display: block;
+  width: 2px;
+  height: 36px;
+  margin: 32px auto 0;
+  border-radius: 2px;
+  background: var(--line);
+}
+.divider-grip:hover::after, .divider-grip:focus-visible::after { background: var(--violet); box-shadow: 0 0 10px var(--glow); }
+.divider-grip:focus-visible { outline: none; }
+/* While the divider moves, the terminals under the pointer must not take it. */
+.main[data-resizing="true"] { cursor: col-resize; user-select: none; }
+.main[data-resizing="true"] .stage { pointer-events: none; }
+.dock {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+  border-left: 1px solid var(--line-soft);
+  background: var(--ink);
+}
+/* The dock's title sits at its right edge, next to the arrow that folds it that way; its
+   map takes the room to the left. */
+.dock-head { padding: 8px 10px 0; justify-content: flex-end; }
+/* The dock's map: a chip for each terminal, in the row's order, the lit bar under them the
+   part of the row in view, the chip of the terminal typed into lit as its card. A chip goes
+   to its terminal. Hidden with one terminal or none. */
+.dock-map {
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+  margin-right: auto;
+  padding-bottom: 5px;
+  margin-bottom: -5px;
+  overflow: hidden;
+}
+.dock-map[hidden], .main[data-dock="hidden"] .dock-map { display: none; }
+.dock-chip {
+  position: relative;
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 31px;
+  max-width: 20ch;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 11px var(--mono);
+  cursor: pointer;
+}
+.dock-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dock-chip .lamp { flex: none; width: 7px; height: 7px; margin: 0; }
+.dock-chip:hover { color: var(--text); border-color: var(--line); background: var(--panel-raised); }
+.dock-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dock-chip[data-view="whole"], .dock-chip[data-view="part"] { color: var(--text); }
+.dock-chip[data-view="whole"] { border-color: var(--line); background: var(--panel); }
+.dock-chip[data-keys="true"] { border-color: rgba(167, 139, 250, .7); box-shadow: 0 0 12px -5px var(--glow); }
+.dock-chip::after {
+  content: '';
+  position: absolute;
+  left: calc(var(--seen-from, 0) * 100%);
+  right: calc((1 - var(--seen-to, 0)) * 100%);
+  bottom: -5px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--violet);
+  box-shadow: 0 0 6px var(--glow);
+  transition: left 120ms ease-out, right 120ms ease-out;
+}
+.dock-chip[data-view="none"]::after { visibility: hidden; }
+.dock-title {
+  margin: 0;
+  font: 700 10px var(--mono);
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+

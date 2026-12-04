@@ -9,7 +9,7 @@ import type { ProjectView } from "./ProjectView";
 import type { SuggestedTeam } from "./SuggestedTeam";
 import type { TaskView } from "./TaskView";
 
-export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "history", text: string, } | { "reply": "memberSwitched", member: MemberView, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
+export type BoardReply = { "reply": "projects", projects: Array<ProjectView>, } | { "reply": "project", project: ProjectView, } | { "reply": "projectRenamed", project: ProjectView, was: string, } | { "reply": "projectDescribed", project: ProjectView, } | { "reply": "history", text: string, page: number, pages: number, } | { "reply": "memberSwitched", member: MemberView, } | { "reply": "memberChanged", member: MemberView, } | { "reply": "projectStarted", project: ProjectView, chief_failed: string | null, 
 /**
  * Each lead whose terminal could not be started with the project, and why.
  */

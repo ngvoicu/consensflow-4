@@ -2,8 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { channels, contrast, dimRules, dimStep, extended, themeFrom } from "./look";
 
-// The colours as the window's own stylesheet says them.
-const SHEET = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+// The colours as the window's own stylesheet says them (following relative @import layers).
+const loadSheet = (at: URL): string =>
+  readFileSync(at, "utf8").replace(/@import\s+"(\.[^"]+)";/g, (_, next: string) => loadSheet(new URL(next, at)));
+const SHEET = loadSheet(new URL("../styles.css", import.meta.url));
 const said = (name: string) => new RegExp(`${name}:\\s*([^;]+);`).exec(SHEET)?.[1] ?? "";
 const THEME = themeFrom(said);
 const SHARE = Number.parseFloat(said("--term-dim"));

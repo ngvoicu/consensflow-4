@@ -32,9 +32,10 @@ export function TaskDrawer({
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [verified, setVerified] = useState("");
-  // Who a task may be given to: a worker, or a lead for a feature of its own.
-  const workers = board.members.filter((member) => member.role !== "chief");
-  const [member, setMember] = useState(workers[0]?.name ?? "");
+  // Who a task may be given to: a worker (never a backup), or a lead for a feature of its own (`ARCH-27`).
+  const workers = board.members.filter((m) => m.role !== "chief" && m.backupOf === null);
+  const [pickedMember, setMember] = useState(workers[0]?.name ?? "");
+  const member = workers.some((w) => w.name === pickedMember) ? pickedMember : (workers[0]?.name ?? "");
   const holder = board.members.find((one) => one.name === task.assignee);
   // A lead's feature, finished by it: checked by you (or the Chief), or sent back to it.
   const leadsFinished = holder?.role === "lead" && (task.state === "finished" || task.state === "checked");

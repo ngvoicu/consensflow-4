@@ -234,6 +234,37 @@ describe("a pane shown afresh", () => {
     expect(screen.log).toEqual(["history"]);
     expect(host.asked.at(-1)).toEqual({ op: "paneDetach", pane_id: "p1", attach: 1 });
   });
+
+  it("resyncs incrementally using since_seq without resetting when not truncated, and resets only when truncated", async () => {
+    const { host, screen, session } = await attached();
+    // Initial attach brought up to seq 5 ("history"); incremental resync asks since_seq: 5.
+    const resync1 = session.resync();
+    await settle();
+    expect(host.asked.at(-1)).toEqual({ op: "paneAttach", pane_id: "p1", since_seq: 5 });
+    host.answer(attachedWith(" delta", 9, 2), "paneAttach");
+    await resync1;
+    expect(screen.log).toEqual(["history", " delta"]);
+    // Old showing (attach: 1) was detached cleanly.
+    expect(host.asked.at(-1)).toEqual({ op: "paneDetach", pane_id: "p1", attach: 1 });
+
+    // Truncated resync resets screen before writing full scrollback.
+    const resync2 = session.resync();
+    await settle();
+    expect(host.asked.at(-1)).toEqual({ op: "paneAttach", pane_id: "p1", since_seq: 9 });
+    host.answer(
+      {
+        kind: "paneAttached",
+        pane: pane(50),
+        replay_base64: b64("fresh"),
+        replay_end_seq: 50,
+        truncated: true,
+        attach: 3,
+      },
+      "paneAttach",
+    );
+    await resync2;
+    expect(screen.log).toEqual(["history", " delta", "<reset>", "fresh"]);
+  });
 });
 
 describe("what a pane writes", () => {

@@ -785,6 +785,10 @@ pub enum BoardCall {
     RoleBrief,
 }
 
+fn default_one_page() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "reply", rename_all = "camelCase")]
 #[ts(export)]
@@ -804,9 +808,13 @@ pub enum BoardReply {
     ProjectDescribed {
         project: ProjectView,
     },
-    /// A page of a history, whole, as it is printed.
+    /// A page of a history, whole, as it is printed, with structured page metadata (`ARCH-27`).
     History {
         text: String,
+        #[serde(default = "default_one_page")]
+        page: u32,
+        #[serde(default = "default_one_page")]
+        pages: u32,
     },
     /// A Chief or a lead switched: done (`member` runs on what it was switched to), or waiting
     /// for its turn to end (`member.switching_to` says to what).

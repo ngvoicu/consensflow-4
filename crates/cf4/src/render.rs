@@ -440,7 +440,7 @@ pub fn reply_for(channel: Channel, reply: &BoardReply) -> String {
             Some(backup) => format!("{name} is taken off the team, and its backup {backup} with it.\n"),
             None => format!("{name} is taken off the team.\n"),
         },
-        BoardReply::History { text } => text.clone(),
+        BoardReply::History { text, .. } => text.clone(),
         BoardReply::MemberSwitched { member } => match &member.switching_to {
             Some(to) => format!(
                 "{} is switched to {to} once its turn ends: its terminal is then closed, and a new \

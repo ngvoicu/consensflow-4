@@ -1,0 +1,125 @@
+/* The terminals: a row of cards that scrolls sideways, a card at a time. */
+.stage {
+  display: flex;
+  gap: 8px;
+  padding: 8px;
+  min-height: 0;
+  min-width: 0;
+  overflow-x: scroll;
+  overflow-y: hidden;
+  scroll-snap-type: x proximity;
+  scroll-padding-inline: 8px;
+}
+.stage .terminal-card { scroll-snap-align: start; }
+/* While the person's swipe or a glide moves the row, the page's script snaps it, at the end. */
+.stage[data-moving="true"] { scroll-snap-type: none; }
+.stage::-webkit-scrollbar { height: 0; }
+/* Nothing already in the dock changes size or place when a terminal comes in. Beside the
+   board the Chief's card is the whole dock and each other card two-thirds of it; with the
+   board folded a lone Chief's card is the whole row, and three-quarters of it once another
+   card joins. */
+.stage > .terminal-card { flex: 0 0 max(min(100%, 320px), calc((100% - 8px) * 2 / 3)); }
+.stage > .terminal-card[data-role="chief"] { flex-basis: 100%; }
+.main[data-board="hidden"] .stage > .terminal-card { flex-basis: max(min(100%, 320px), calc((100% - 8px) / 4)); }
+.main[data-board="hidden"] .stage > .terminal-card[data-role="chief"] { flex-basis: max(min(100%, 320px), calc((100% - 8px) * 3 / 4)); }
+.main[data-board="hidden"] .stage > .terminal-card[data-role="chief"]:only-child { flex-basis: 100%; }
+.stage-empty { color: var(--muted); margin: 40px auto; text-align: center; }
+/* With no card, the dock's one line is centred across it, not in a column. */
+.stage:has(> .stage-empty) { display: block; }
+.terminal-card {
+  min-width: 0;
+  min-height: 0;
+  display: grid;
+  /* The card's width, never its terminal's: a column sized by its content let a terminal
+     wider than its card hold the card open, and each fit took one column off, a resize of
+     the program every time. */
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  background: var(--deep);
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  overflow: hidden;
+}
+/* The terminal typed into is lit. */
+.terminal-card[data-focused="true"] {
+  border-color: rgba(167, 139, 250, .7);
+  box-shadow: 0 0 0 1px rgba(139, 92, 246, .3), 0 0 26px -6px var(--glow);
+}
+/* A worker's terminal that takes the person's keys for now: edged in amber until it is read
+   only again. */
+.terminal-card[data-typing="open"] { border-color: rgba(252, 211, 77, .6); box-shadow: 0 0 0 1px rgba(252, 211, 77, .2); }
+.terminal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  font: 11px var(--mono);
+}
+.terminal-name { font-weight: 700; letter-spacing: .08em; }
+.terminal-meta { color: var(--muted); }
+.terminal-name, .terminal-meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-head .icon-button { flex: none; width: 26px; height: 22px; border-radius: 5px; }
+/* At the card's right edge, a tip opens leftwards: the card would cut it off. */
+.terminal-head .icon-button[data-tip]:is(:hover, :focus-visible)::after { left: auto; right: 0; }
+/* The Chief's head takes the lines it needs: its name and its buttons, then what it is doing
+   and what it runs on, which wrap on a narrow card. */
+.terminal-card[data-role="chief"] .terminal-head { padding: 6px 10px; }
+.terminal-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 3px 8px; margin-left: auto; }
+.terminal-tools > :is(.quiet-button, .danger-button) { padding: 2px 9px; font: 12px var(--ui); }
+/* The switch that lets a worker's terminal take the person's keys: lit while it does. */
+.terminal-tools > .typing-switch[aria-checked="true"] { background: var(--amber); border-color: var(--amber); color: var(--ink); font-weight: 650; }
+/* A Chief's or a lead's "do with your own hands": on, it does the work itself. */
+.terminal-tools > .hands-switch[aria-checked="true"] { background: var(--violet); border-color: var(--violet); color: var(--ink); font-weight: 650; }
+/* The same, asked for in a form, with what it means under it. */
+.own-hands { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; align-items: center; }
+.own-hands > .dialog-help { grid-column: 2; margin: 0; }
+.terminal-about { flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 2px 10px; min-width: 0; padding-left: 18px; }
+.terminal-about:empty { display: none; }
+.terminal-status { font-weight: 600; color: var(--muted); }
+.terminal-note { color: var(--amber); overflow-wrap: anywhere; }
+.terminal-note[data-tone="bad"] { color: var(--danger); }
+.terminal-chip { padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); white-space: nowrap; }
+.terminal-chip[data-tone="unread"] { border-color: rgba(165, 180, 252, .45); color: var(--accent); }
+/* The terminal's room is the host's content box: xterm's fit reads its parent's `height`
+   and `width`, which under border-box take in the padding, and so would the rows: the last
+   row would go under the card's edge, the live prompt with it. */
+.terminal-host { position: relative; min-height: 0; min-width: 0; padding: 4px 2px 2px 6px; box-sizing: content-box; overflow: hidden; }
+.terminal-host .xterm { height: 100%; }
+/* What is left under the last whole row is the card's well, not xterm's own black. */
+.terminal-host .xterm-viewport { background-color: transparent !important; }
+/* A member with no terminal running: what it is, what it waits for, and the way to start it. */
+.terminal-off {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+}
+.terminal-off-what { color: var(--text); font-size: 13px; }
+.terminal-off-why { max-width: 46ch; font-size: 12px; overflow-wrap: anywhere; }
+/* Scrollbars that stay, not the overlay that hides between scrolls: a terminal's scrollback,
+   and a board too narrow for its columns, which would otherwise hide the last of them with
+   no sign they are there. */
+.xterm-viewport::-webkit-scrollbar, .board::-webkit-scrollbar, .drawer-body::-webkit-scrollbar, .patch::-webkit-scrollbar, .sidebar::-webkit-scrollbar, dialog ::-webkit-scrollbar { width: 10px; height: 10px; }
+.xterm-viewport::-webkit-scrollbar-track, .board::-webkit-scrollbar-track, .drawer-body::-webkit-scrollbar-track, .patch::-webkit-scrollbar-track, .sidebar::-webkit-scrollbar-track, dialog ::-webkit-scrollbar-track { background: var(--deep); }
+.xterm-viewport::-webkit-scrollbar-thumb, .board::-webkit-scrollbar-thumb, .drawer-body::-webkit-scrollbar-thumb, .patch::-webkit-scrollbar-thumb, .sidebar::-webkit-scrollbar-thumb, dialog ::-webkit-scrollbar-thumb { background: var(--line); border: 2px solid var(--deep); border-radius: 5px; }
+.xterm-viewport::-webkit-scrollbar-thumb:hover, .board::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+.board::-webkit-scrollbar-corner { background: var(--deep); }
+
+.status {
+  position: absolute;
+  left: 20px;
+  bottom: 10px;
+  margin: 0;
+  font: 11px var(--mono);
+  color: var(--muted);
+  pointer-events: none;
+}
+.status[data-tone="error"] { color: var(--danger); }
+

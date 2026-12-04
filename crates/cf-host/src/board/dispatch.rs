@@ -484,7 +484,9 @@ impl BoardRuntime {
                         if pages.len() == 1 { "" } else { "s" }
                     ))
                 })?;
-                Ok(BoardReply::History { text })
+                let page_num = u32::try_from(at).unwrap_or(1);
+                let total_pages = u32::try_from(pages.len()).unwrap_or(1);
+                Ok(BoardReply::History { text, page: page_num, pages: total_pages })
             }
             BoardCall::MemberSwitch { name, harness, model, effort, read, now } => {
                 self.known_harness(&harness)?;

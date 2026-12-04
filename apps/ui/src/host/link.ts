@@ -10,11 +10,13 @@ export type LinkState =
   | { kind: "connecting" }
   /** `since` counts up each time everything shown is to be asked for again. */
   | { kind: "connected"; hostVersion: string; since: number }
-  | { kind: "noHost"; why: string };
+  /** Distinguishes clean host stop (`stopped`) from connect/protocol failure (`error`) (`ARCH-27`). */
+  | { kind: "noHost"; why: string; reason: "stopped" | "error" };
 
 export interface Link extends Bridge {
   state(): LinkState;
   onState(listener: () => void): () => void;
+  dispose?(): void;
 }
 
 /** What the desktop shell hands the pages without being asked. */
@@ -26,13 +28,18 @@ export interface ShellCalls {
   request(request: HostRequest): Promise<HostResponse>;
 }
 
-/** A link through the desktop shell. It connects by itself, and again when the host is gone. */
+const MAX_BACKOFF_MS = 15_000;
+
+/** A link through the desktop shell. It connects by itself, and again with exponential backoff when gone. */
 export class ShellLink implements Link {
   private readonly shell: ShellCalls;
   private readonly retryMs: number;
   private current: LinkState = { kind: "connecting" };
   private since = 0;
   private tries = 0;
+  private consecutiveFailures = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
   private readonly stateListeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: HostEvent) => void>();
 
@@ -60,14 +67,47 @@ export class ShellLink implements Link {
     return this.shell.request(request);
   }
 
+  /** Stops all reconnect timers and drops listeners (`ARCH-27`). */
+  dispose(): void {
+    this.disposed = true;
+    this.tries += 1;
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    this.stateListeners.clear();
+    this.eventListeners.clear();
+  }
+
   private set(state: LinkState): void {
+    if (this.disposed) {
+      return;
+    }
     this.current = state;
     for (const listener of this.stateListeners) {
       listener();
     }
   }
 
+  private scheduleRetry(): void {
+    if (this.disposed) {
+      return;
+    }
+    if (this.retryTimer !== null) {
+      clearTimeout(this.retryTimer);
+    }
+    const factor = 2 ** Math.min(this.consecutiveFailures, 6);
+    const delay = Math.min(this.retryMs * factor, MAX_BACKOFF_MS);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.connect();
+    }, delay);
+  }
+
   private async connect(): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
     // Each try has its number. A connection's going is heard once, and only from the
     // connection this link is on: said again, or by an older one, it starts no second try.
     this.tries += 1;
@@ -75,6 +115,9 @@ export class ShellLink implements Link {
     const connection = { gone: false };
     try {
       const hello = await this.shell.connect((message) => {
+        if (this.disposed) {
+          return;
+        }
         if (message.kind === "gone") {
           if (connection.gone || mine !== this.tries) {
             return;
@@ -85,9 +128,10 @@ export class ShellLink implements Link {
       });
       // The shell hands on what the host says before it answers the hello: a host that went
       // in that moment was said to be gone first, and the next try is under way already.
-      if (connection.gone) {
+      if (this.disposed || connection.gone || mine !== this.tries) {
         return;
       }
+      this.consecutiveFailures = 0;
       this.since += 1;
       this.set({
         kind: "connected",
@@ -95,12 +139,23 @@ export class ShellLink implements Link {
         since: this.since,
       });
     } catch (error) {
-      this.set({ kind: "noHost", why: error instanceof Error ? error.message : String(error) });
-      setTimeout(() => void this.connect(), this.retryMs);
+      if (this.disposed || mine !== this.tries) {
+        return;
+      }
+      this.set({
+        kind: "noHost",
+        why: error instanceof Error ? error.message : String(error),
+        reason: "error",
+      });
+      this.scheduleRetry();
+      this.consecutiveFailures += 1;
     }
   }
 
   private heard(message: FromHost): void {
+    if (this.disposed) {
+      return;
+    }
     switch (message.kind) {
       case "event":
         for (const listener of this.eventListeners) {
@@ -115,8 +170,9 @@ export class ShellLink implements Link {
         }
         return;
       case "gone":
-        this.set({ kind: "noHost", why: "the host has stopped" });
-        setTimeout(() => void this.connect(), this.retryMs);
+        this.consecutiveFailures = 0;
+        this.set({ kind: "noHost", why: "the host has stopped", reason: "stopped" });
+        this.scheduleRetry();
         return;
     }
   }

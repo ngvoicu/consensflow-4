@@ -24,6 +24,7 @@ export interface TerminalPaneProps {
 export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: TerminalPaneProps) {
   const holder = useRef<HTMLDivElement>(null);
   const session = useRef<PaneSession | null>(null);
+  const mountedSince = useRef<number>(since);
   const notSent = useRef(onNotSent);
   notSent.current = onNotSent;
   const lookOnly = useRef(readOnly);
@@ -90,22 +91,38 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
 
     let ended = false;
     let sized = "";
-    const fitToBox = () => {
+    const fitOnly = () => {
+      if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
+        return false;
+      }
+      fit.fit();
+      return true;
+    };
+    const sendSize = () => {
       if (ended || element.clientWidth === 0 || element.clientHeight === 0) {
         return;
       }
-      fit.fit();
       const size = `${terminal.cols}x${terminal.rows}`;
       if (size !== sized) {
         sized = size;
         void shown.resize(terminal.cols, terminal.rows).catch(() => undefined);
       }
     };
+    const fitToBox = () => {
+      if (fitOnly()) {
+        sendSize();
+      }
+    };
+    // Fit BEFORE attach so replay renders directly into the real container dimensions (`ARCH-27`).
+    fitOnly();
+    mountedSince.current = since;
     shown
       .attach()
-      .then(fitToBox)
+      .then(sendSize)
       .catch((error: unknown) => {
-        terminal.write(`\r\n[this terminal cannot be shown: ${error instanceof Error ? error.message : String(error)}]\r\n`);
+        if (!ended) {
+          terminal.write(`\r\n[this terminal cannot be shown: ${error instanceof Error ? error.message : String(error)}]\r\n`);
+        }
       });
     let waiting: ReturnType<typeof setTimeout> | undefined;
     const observer = new ResizeObserver(() => {
@@ -124,7 +141,17 @@ export function TerminalPane({ bridge, paneId, since, readOnly, onNotSent }: Ter
       void shown.detach().catch(() => undefined);
       terminal.dispose();
     };
-  }, [bridge, paneId, since]);
+    // Mount once per `(bridge, paneId)`; `since` changes trigger incremental resync below (`ARCH-27`).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bridge, paneId]);
+
+  useEffect(() => {
+    if (mountedSince.current === since) {
+      return;
+    }
+    mountedSince.current = since;
+    void session.current?.resync().catch(() => undefined);
+  }, [since]);
 
   useEffect(() => {
     if (session.current) {

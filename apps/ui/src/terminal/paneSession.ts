@@ -74,14 +74,29 @@ export class PaneSession {
 
   /** Shows the pane's history and, from then on, what it writes. */
   async attach(): Promise<PaneSummary> {
+    return this.attachFrom(null);
+  }
+
+  /**
+   * Incrementally resyncs an already-mounted terminal after `FromHost::Behind` or reconnect
+   * using `since_seq = shownUpTo`, avoiding full terminal teardown/flicker (`ARCH-27`).
+   */
+  async resync(): Promise<PaneSummary> {
+    return this.attachFrom(this.shownUpTo);
+  }
+
+  private async attachFrom(sinceSeq: number | null): Promise<PaneSummary> {
     // Listening begins before the question is asked: what the pane writes while the
     // history is on its way must not be lost, and may arrive before the history does.
-    // Shown afresh: nothing of an earlier showing counts.
     // Shown again while its last showing is still being ended: that ending goes first.
     if (this.ending !== null) {
       await this.ending.catch(() => undefined);
     }
-    this.shownUpTo = null;
+    const previousShowing = this.showing;
+    const incremental = sinceSeq !== null;
+    if (!incremental) {
+      this.shownUpTo = null;
+    }
     this.early = [];
     this.ending = null;
     this.askings += 1;
@@ -90,7 +105,7 @@ export class PaneSession {
     this.stopListening = this.bridge.onEvent((event) => this.heard(event));
     let reply;
     try {
-      reply = await this.bridge.request({ op: "paneAttach", pane_id: this.paneId, since_seq: null });
+      reply = await this.bridge.request({ op: "paneAttach", pane_id: this.paneId, since_seq: sinceSeq });
     } catch (error) {
       if (asking === this.askings) {
         this.stopListening?.();
@@ -113,10 +128,19 @@ export class PaneSession {
       void this.bridge.request({ op: "paneDetach", pane_id: this.paneId, attach: reply.attach }).catch(() => undefined);
       return reply.pane;
     }
+    if (previousShowing !== null && previousShowing !== reply.attach) {
+      void this.bridge.request({ op: "paneDetach", pane_id: this.paneId, attach: previousShowing }).catch(() => undefined);
+    }
     this.attached = true;
     this.showing = reply.attach;
     this.taking = true;
-    this.screen.write(fromBase64(reply.replay_base64));
+    if (incremental && reply.truncated) {
+      this.screen.reset();
+    }
+    const bytes = fromBase64(reply.replay_base64);
+    if (bytes.length > 0) {
+      this.screen.write(bytes);
+    }
     this.shownUpTo = reply.replay_end_seq;
     this.options.onStatus?.(reply.pane.rootStatus, reply.pane.subStatuses);
     const early = this.early;

@@ -62,13 +62,13 @@ describe("the window's connection to the host", () => {
     fake.refuseWith("no host answers");
     const link = new ShellLink(fake.calls, 10);
     await settle();
-    expect(link.state()).toEqual({ kind: "noHost", why: "no host answers" });
+    expect(link.state()).toEqual({ kind: "noHost", why: "no host answers", reason: "error" });
     fake.refuseWith(null);
     await settle(40);
     expect(link.state().kind).toBe("connected");
 
     fake.say({ kind: "gone" });
-    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped" });
+    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped", reason: "stopped" });
     await settle(40);
     const again = link.state();
     expect(again.kind === "connected" && again.since).toBe(2);
@@ -136,10 +136,28 @@ describe("the window's connection to the host", () => {
     };
     const link = new ShellLink(calls, 20);
     await settle();
-    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped" });
+    expect(link.state()).toEqual({ kind: "noHost", why: "the host has stopped", reason: "stopped" });
     // The try it had begun for that goes on, and connects.
     await settle(60);
     expect(link.state()).toMatchObject({ kind: "connected", since: 1 });
     expect(begun).toBe(2);
+  });
+
+  it("stops reconnecting and drops listeners after dispose(), and backs off exponentially on repeated errors", async () => {
+    const fake = shell();
+    fake.refuseWith("refused");
+    const link = new ShellLink(fake.calls, 20);
+    await settle(5);
+    expect(link.state()).toEqual({ kind: "noHost", why: "refused", reason: "error" });
+    const countAfterFirst = fake.connects();
+    // Exponential backoff: after first failure wait 20ms, second 40ms, third 80ms -> at most 3 attempts in 50ms.
+    await settle(50);
+    const countBeforeDispose = fake.connects();
+    expect(countBeforeDispose).toBeGreaterThan(countAfterFirst);
+    expect(countBeforeDispose).toBeLessThanOrEqual(countAfterFirst + 3);
+    // Disposing cancels timers so no further attempts ever fire.
+    link.dispose();
+    await settle(100);
+    expect(fake.connects()).toBe(countBeforeDispose);
   });
 });

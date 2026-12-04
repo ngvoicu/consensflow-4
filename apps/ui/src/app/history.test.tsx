@@ -66,13 +66,13 @@ function host() {
       if (request.call.call === "history") {
         const { page, find } = request.call;
         if (find) {
-          return { kind: "board", reply: { reply: "history", text: `What lead1's history says of "${find}", page 1 of 1.\n\nThe person: call it quill.\n` } };
+          return { kind: "board", reply: { reply: "history", text: `What lead1's history says of "${find}", page 1 of 1.\n\nThe person: call it quill.\n`, page: 1, pages: 1 } };
         }
         if ((page ?? 1) > 2) {
           return { kind: "error", code: "refused", message: "lead1's history has 2 pages" };
         }
         const which = page === 2 ? "older" : "the most recent";
-        return { kind: "board", reply: { reply: "history", text: `The history of lead1, page ${page ?? 1} of 2: ${which}.\n\nlead1: page ${page ?? 1} words\n` } };
+        return { kind: "board", reply: { reply: "history", text: `The history of lead1, page ${page ?? 1} of 2: ${which}.\n\nlead1: page ${page ?? 1} words\n`, page: page ?? 1, pages: 2 } };
       }
       return { kind: "error", code: "refused", message: "not here" };
     },
