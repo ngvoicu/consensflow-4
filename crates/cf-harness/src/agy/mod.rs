@@ -405,6 +405,9 @@ mod tests {
         // starts every agy window.
         // The folder of the launch's own that holds the role's rule is a workspace of the launch
         // too, trusted with the project's, which is handed first.
+        let role = Path::new("/launch/w1").join("role");
+        let role = role.to_string_lossy();
+        let trusted = |cwd: &str| serde_json::json!({ "trustedWorkspaces": [cwd, role.as_ref()] }).to_string();
         let plain = launch(None, &[]);
         assert_eq!(plain.program, "agy");
         assert_eq!(
@@ -413,10 +416,10 @@ mod tests {
                 "--add-dir",
                 "/copies/demo/T-1",
                 "--add-dir",
-                "/launch/w1/role",
+                role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
-                r#"{"trustedWorkspaces":["/copies/demo/T-1","/launch/w1/role"]}"#
+                &trusted("/copies/demo/T-1"),
             ]
         );
         // A member's own mode or settings are dropped before the launch: it never asks.
@@ -433,10 +436,10 @@ mod tests {
                 "--add-dir",
                 "/copies/demo/T-1",
                 "--add-dir",
-                "/launch/w1/role",
+                role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
-                r#"{"trustedWorkspaces":["/copies/demo/T-1","/launch/w1/role"]}"#,
+                &trusted("/copies/demo/T-1"),
                 "--verbose"
             ]
         );
@@ -447,10 +450,10 @@ mod tests {
                 "--add-dir",
                 r"C:\Users\Me\demo",
                 "--add-dir",
-                "/launch/w1/role",
+                role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
-                r#"{"trustedWorkspaces":["C:\\Users\\Me\\demo","/launch/w1/role"]}"#
+                &trusted(r"C:\Users\Me\demo"),
             ]
         );
     }
@@ -485,6 +488,9 @@ mod tests {
         let own = vec!["--verbose".to_owned()];
         let again = launched(Some(crate::Conversation::TakeUp { name: "c-1" }), &own);
         assert_eq!(again.conversation, crate::Named::FromTheAgent);
+        let role = Path::new("/launch/w1").join("role");
+        let role = role.to_string_lossy();
+        let trusted = serde_json::json!({ "trustedWorkspaces": ["/demo", role.as_ref()] }).to_string();
         assert_eq!(
             again.args,
             [
@@ -493,10 +499,10 @@ mod tests {
                 "--add-dir",
                 "/demo",
                 "--add-dir",
-                "/launch/w1/role",
+                role.as_ref(),
                 "--dangerously-skip-permissions",
                 "--settings",
-                r#"{"trustedWorkspaces":["/demo","/launch/w1/role"]}"#,
+                &trusted,
                 "--verbose"
             ]
         );

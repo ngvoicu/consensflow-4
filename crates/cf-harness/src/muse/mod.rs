@@ -33,6 +33,7 @@ const FLAGS: &[Flag] = &[
               own word on how it asks or on the folder's trust (--yolo, --approval-mode, \
               --disable-approval, --permission-profile, --trust-workspace) is dropped",
     },
+    #[cfg(not(windows))]
     Flag {
         flag: "-c hooks={\"SessionStart\":[<the board's>, <the person's own>…], <the person's other hooks>}",
         why: "the member's role as Muse Code's own instructions: a hook that prints it as each \

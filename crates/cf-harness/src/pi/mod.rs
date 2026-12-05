@@ -231,26 +231,35 @@ mod tests {
 
     #[test]
     fn the_door_is_a_file_handed_in_by_the_extension_written_for_this_launch() {
+        let ext = Path::new("/launch/w1").join("cf4-door.mjs");
+        let role = Path::new("/launch/w1").join("role.md");
+        let door = Path::new("/launch/w1").join("door.txt");
         let spec = launch(None, &[], None);
         assert_eq!(spec.program, "pi");
         assert_eq!(
             spec.args,
-            ["--extension", "/launch/w1/cf4-door.mjs", "--append-system-prompt", "/launch/w1/role.md", "--approve"]
+            [
+                "--extension",
+                ext.to_string_lossy().as_ref(),
+                "--append-system-prompt",
+                role.to_string_lossy().as_ref(),
+                "--approve",
+            ]
         );
         // The member's place on the board is added to Pi's instructions from a file.
         assert_eq!(spec.files.len(), 2);
-        assert_eq!(spec.files[1].path, Path::new("/launch/w1/role.md"));
+        assert_eq!(spec.files[1].path, role);
         assert_eq!(spec.files[1].contents, "You are a worker.");
-        assert_eq!(spec.files[0].path, Path::new("/launch/w1/cf4-door.mjs"));
+        assert_eq!(spec.files[0].path, ext);
         assert!(spec.files[0].contents.contains("pi.sendUserMessage"));
         // Replies are read directly from Pi's session transcript (`ARCH-14`).
         assert_eq!(spec.last_reply, Some(LastReply::FromRecord));
         assert!(!spec.env.iter().any(|(k, _)| k == "CF4_LAST_REPLY"));
         assert!(spec.files[0].contents.contains(".taking"));
-        assert_eq!(spec.door, DeliveryDoor::File { path: "/launch/w1/door.txt".into() });
+        assert_eq!(spec.door, DeliveryDoor::File { path: door.clone() });
         let env = |name: &str| spec.env.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
         assert_eq!(env("PI_PROGRAM_STATUS"), Some("1"));
-        assert_eq!(env("CF4_DOOR"), Some("/launch/w1/door.txt"));
+        assert_eq!(env("CF4_DOOR"), Some(door.to_string_lossy().as_ref()));
         // What must reach the agent's commands rides in Pi's own environment.
         assert_eq!(env("CF4_MEMBER"), Some("pass"));
         assert_eq!(env("CF4_MCP"), None);
@@ -260,14 +269,16 @@ mod tests {
     fn the_projects_own_files_are_trusted_for_this_run_and_their_arguments_come_last() {
         // Pi's `--approve`: "Trust project-local files for this run" (`pi --help`, 1.7.0).
         let own = vec!["--no-session".to_owned()];
+        let ext = Path::new("/launch/w1").join("cf4-door.mjs");
+        let role = Path::new("/launch/w1").join("role.md");
         let with_its_own = launch(Some("openai/small"), &own, None);
         assert_eq!(
             with_its_own.args,
             [
                 "--extension",
-                "/launch/w1/cf4-door.mjs",
+                ext.to_string_lossy().as_ref(),
                 "--append-system-prompt",
-                "/launch/w1/role.md",
+                role.to_string_lossy().as_ref(),
                 "--approve",
                 "--model",
                 "openai/small",

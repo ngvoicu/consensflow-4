@@ -447,13 +447,14 @@ mod tests {
             args: vec!["mcp".to_owned()],
             env: vec![("CF4_MEMBER".to_owned(), "pass".to_owned())],
         };
+        let mcp_path = Path::new("/launch/w1").join("mcp.json");
         let spec = launch(Some("haiku"), &["--verbose".to_owned()], Some(&mcp));
         assert_eq!(spec.program, "claude");
         assert_eq!(
             spec.args,
             [
                 "--mcp-config",
-                "/launch/w1/mcp.json",
+                mcp_path.to_string_lossy().as_ref(),
                 "--allowedTools",
                 "mcp__cf-board,Bash(cf4 inbox),Bash(cf4 task *),Bash(cf4 feature *),Bash(cf4 history *),\
                  Bash(cf4 ask *),Bash(cf4 answer *),Bash(cf4 say *),Bash(cf4 board)",

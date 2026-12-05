@@ -425,7 +425,8 @@ mod tests {
     /// back to is taken up by it with `--resume`. Asked for none, it adds neither.
     #[test]
     fn a_kept_conversation_is_exported_beside_the_launch_folder_and_taken_up_by_its_id() {
-        let export = ["--export".to_owned(), "/launch/demo/lead1.devin-conversation.json".to_owned()];
+        let export_path = Path::new("/launch/demo").join("lead1.devin-conversation.json");
+        let export = ["--export".to_owned(), export_path.to_string_lossy().into_owned()];
         let new = launched(Some(crate::Conversation::New { name: "0d6f4f3e-1111-4222-8333-444455556666" }), &[]);
         assert_eq!(new.conversation, crate::Named::FromItsRecord);
         assert!(new.args.windows(2).any(|pair| pair == export), "{:?}", new.args);
@@ -440,7 +441,8 @@ mod tests {
         assert_eq!(none.conversation, crate::Named::NotKept);
         assert!(!none.args.iter().any(|arg| arg == "--export" || arg == "--resume"), "{:?}", none.args);
         // Its wire log, in the launch folder, names the session from the moment it is in it.
-        let log = ("CHISEL_PURE_ACP_WIRE_LOG".to_owned(), "/launch/demo/lead1/devin-wire.jsonl".to_owned());
+        let log_path = Path::new("/launch/demo/lead1").join("devin-wire.jsonl");
+        let log = ("CHISEL_PURE_ACP_WIRE_LOG".to_owned(), log_path.to_string_lossy().into_owned());
         assert!(new.env.contains(&log) && again.env.contains(&log), "{:?}", new.env);
         assert!(!none.env.iter().any(|(name, _)| name == "CHISEL_PURE_ACP_WIRE_LOG"), "{:?}", none.env);
     }
