@@ -1,0 +1,293 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    name: Verify version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          set -eu
+          VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [ "$TAG" != "v$VERSION" ]; then
+              echo "Tag $TAG does not match Cargo.toml workspace version v$VERSION" >&2
+              exit 1
+            fi
+          else
+            TAG="${{ inputs.tag }}"
+            [ -n "$TAG" ] || TAG="v$VERSION"
+          fi
+          case "$VERSION" in
+            *-*) PRERELEASE="true" ;;
+            *)   PRERELEASE="false" ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "Preparing release tag=$TAG version=$VERSION prerelease=$PRERELEASE"
+
+  macos:
+    name: macOS (${{ matrix.arch }}) desktop DMG & host archive
+    needs: verify-tag
+    runs-on: macos-14
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            host_target: darwin-arm64
+          - arch: x64
+            rust_target: x86_64-apple-darwin
+            host_target: darwin-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Rust stable + target
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-${{ matrix.arch }}
+          workspaces: |
+            . -> target
+            apps/desktop -> apps/desktop/target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Setup pnpm
+        run: npm install -g pnpm@12
+      - name: Build macOS DMG (${{ matrix.arch }})
+        run: sh scripts/package-macos-release.sh --arch "${{ matrix.arch }}" --out "$RUNNER_TEMP/out"
+      - name: Build & sign host-only archive (${{ matrix.host_target }})
+        env:
+          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          KEY_ARG=""
+          if [ -n "$CF4_RELEASE_SIGNING_KEY_B64" ]; then
+            printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/signing.pkcs8"
+            chmod 600 "$RUNNER_TEMP/signing.pkcs8"
+            KEY_ARG="--key $RUNNER_TEMP/signing.pkcs8"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
+            exit 1
+          fi
+          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" $KEY_ARG
+          rm -f "$RUNNER_TEMP/signing.pkcs8"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}.tar.gz" "$RUNNER_TEMP/out/"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.json" "$RUNNER_TEMP/out/"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.sig" "$RUNNER_TEMP/out/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 (setup exe, portable exe, portable zip & host archive)
+    needs: verify-tag
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Rust stable
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x64
+          workspaces: |
+            . -> target
+            apps/desktop -> apps/desktop/target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Setup pnpm
+        shell: bash
+        run: npm install -g pnpm@12
+      - name: Build Windows desktop installer, portable exe, portable zip & smoke-test
+        shell: pwsh
+        run: pwsh -File scripts/package-windows-native.ps1 -OutDir "$env:RUNNER_TEMP\out"
+      - name: Build & sign Windows host-only archive
+        shell: bash
+        env:
+          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          KEY_ARG=""
+          if [ -n "$CF4_RELEASE_SIGNING_KEY_B64" ]; then
+            printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/signing.pkcs8"
+            KEY_ARG="--key $RUNNER_TEMP/signing.pkcs8"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
+            exit 1
+          fi
+          sh scripts/package-host.sh --target windows-x64 --out "$RUNNER_TEMP/hosts" $KEY_ARG
+          rm -f "$RUNNER_TEMP/signing.pkcs8"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/windows-x64/consensflow4-host-windows-x64.zip" "$RUNNER_TEMP/out/"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/windows-x64/consensflow4-host-windows-x64-manifest.json" "$RUNNER_TEMP/out/"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/windows-x64/consensflow4-host-windows-x64-manifest.sig" "$RUNNER_TEMP/out/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  linux-hosts:
+    name: Linux static host archive (${{ matrix.host_target }})
+    needs: verify-tag
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host_target: linux-x64
+            rust_target: x86_64-unknown-linux-musl
+            cc_env: CC_x86_64_unknown_linux_musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
+            runner: ubuntu-latest
+          - host_target: linux-arm64
+            rust_target: aarch64-unknown-linux-musl
+            cc_env: CC_aarch64_unknown_linux_musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+      - name: Setup Rust stable + musl target
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add "${{ matrix.rust_target }}"
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.host_target }}
+      - name: Build & sign static musl host archive
+        env:
+          CF4_RELEASE_SIGNING_KEY_B64: ${{ secrets.CF4_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/out"
+          export "${{ matrix.cc_env }}=musl-gcc"
+          export "${{ matrix.linker_env }}=musl-gcc"
+          KEY_ARG=""
+          if [ -n "$CF4_RELEASE_SIGNING_KEY_B64" ]; then
+            printf '%s' "$CF4_RELEASE_SIGNING_KEY_B64" | base64 -d > "$RUNNER_TEMP/signing.pkcs8"
+            chmod 600 "$RUNNER_TEMP/signing.pkcs8"
+            KEY_ARG="--key $RUNNER_TEMP/signing.pkcs8"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            echo "CF4_RELEASE_SIGNING_KEY secret is required for tagged releases" >&2
+            exit 1
+          fi
+          sh scripts/package-host.sh --target "${{ matrix.host_target }}" --out "$RUNNER_TEMP/hosts" $KEY_ARG
+          rm -f "$RUNNER_TEMP/signing.pkcs8"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}.tar.gz" "$RUNNER_TEMP/out/"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.json" "$RUNNER_TEMP/out/"
+          cp "$RUNNER_TEMP/hosts/${{ needs.verify-tag.outputs.version }}/${{ matrix.host_target }}/consensflow4-host-${{ matrix.host_target }}-manifest.sig" "$RUNNER_TEMP/out/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.host_target }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify-tag, macos, windows, linux-hosts]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: true
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/artifacts"
+          rm -f SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name '*.sha256' -printf '%f\n' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+        run: |
+          set -eu
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          cat > "$NOTES" <<EOF
+          # ConsensFlow 4 ($TAG)
+
+          Decoupled Rust host (\`cf-host\` + \`cf4\`), real PTY terminals for six coding-agent harnesses (\`claude\`, \`codex\`, \`pi\`, \`devin\`, \`muse\`, \`agy\`) with zero screen-scraping and zero writes to user harness settings, multi-lead coordination with atomic handover, and SSH Remote Machines.
+
+          ## Desktop Downloads
+
+          - **macOS (Apple Silicon):** \`ConsensFlow4-$VERSION-macos-arm64.dmg\` *(ad-hoc signed for alpha)*
+          - **macOS (Intel):** \`ConsensFlow4-$VERSION-macos-x64.dmg\` *(ad-hoc signed for alpha)*
+          - **Windows x64 — Setup Installer:** \`ConsensFlow4-$VERSION-x64-setup.exe\` *(per-user NSIS installer, Start Menu & Desktop shortcuts)*
+          - **Windows x64 — Single-File Portable:** \`ConsensFlow4-$VERSION-x64-portable.exe\` *(self-extracting launcher, no installer)*
+          - **Windows x64 — Portable ZIP:** \`ConsensFlow4-$VERSION-x64-portable.zip\` *(unpacked portable folder)*
+
+          ## Standalone Server / Host Archives (Remote Machines Install A)
+
+          Signed with Ed25519 (\`manifest.json\` + \`manifest.sig\`) and automatically verified by the desktop app:
+
+          - \`consensflow4-host-darwin-arm64.tar.gz\`
+          - \`consensflow4-host-darwin-x64.tar.gz\`
+          - \`consensflow4-host-linux-x64.tar.gz\` *(static musl)*
+          - \`consensflow4-host-linux-arm64.tar.gz\` *(static musl)*
+          - \`consensflow4-host-windows-x64.zip\` *(includes SHA-256-verified ConPTY 1.25.260930003)*
+
+          All SHA-256 digests are listed in \`SHA256SUMS.txt\`.
+          EOF
+
+          EXTRA=""
+          [ "$PRERELEASE" = "true" ] && EXTRA="--prerelease"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/artifacts/"* --clobber
+            gh release edit "$TAG" --notes-file "$NOTES" $EXTRA
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/artifacts/"* --title "ConsensFlow 4 $TAG" --notes-file "$NOTES" $EXTRA
+          fi

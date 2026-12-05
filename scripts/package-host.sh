@@ -36,6 +36,7 @@ detect_host_target() {
         darwin/x86_64) echo "darwin-x64" ;;
         linux/x86_64|linux/amd64) echo "linux-x64" ;;
         linux/aarch64|linux/arm64) echo "linux-arm64" ;;
+        mingw*/x86_64|msys*/x86_64|cygwin*/x86_64) echo "windows-x64" ;;
         *) echo "unsupported host platform: $os/$arch" >&2; exit 1 ;;
     esac
 }
@@ -57,9 +58,22 @@ case "$TARGET" in
     *) echo "unsupported target: $TARGET" >&2; exit 2 ;;
 esac
 
+PYTHON=python3
+if ! python3 -c "import sys" >/dev/null 2>&1; then
+    PYTHON=python
+fi
+
 echo "── building host-only binaries for $TARGET ($RUST_TARGET)"
 HOST_NATIVE=$(detect_host_target)
-if [ "$TARGET" = "$HOST_NATIVE" ]; then
+native_path() {
+    if [ "$HOST_NATIVE" = "windows-x64" ] && command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+if [ "$TARGET" = "$HOST_NATIVE" ] && [ "$TARGET" != "linux-x64" ] && [ "$TARGET" != "linux-arm64" ]; then
     cargo build --release -p cf-host -p cf4 --bin cf-host --bin cf4
     BIN_DIR="$ROOT/target/release"
 elif [ "$TARGET" = "windows-x64" ]; then
@@ -75,7 +89,11 @@ fi
 
 # Always ensure native cf-host exists for Ed25519 signing/keygen.
 cargo build -q --release -p cf-host --bin cf-host
-SIGNER="$ROOT/target/release/cf-host"
+if [ "$HOST_NATIVE" = "windows-x64" ]; then
+    SIGNER="$ROOT/target/release/cf-host.exe"
+else
+    SIGNER="$ROOT/target/release/cf-host"
+fi
 
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
@@ -85,8 +103,14 @@ cp "$BIN_DIR/cf4$EXT" "$STAGE/cf4$EXT"
 if [ "$TARGET" = "windows-x64" ]; then
     echo "── bundling pinned ConPTY beside Windows host binaries"
     cargo build -q -p cf-conpty
+    CONPTY_BIN="$ROOT/target/debug/cf-conpty"
+    [ "$HOST_NATIVE" = "windows-x64" ] && CONPTY_BIN="$ROOT/target/debug/cf-conpty.exe"
     CONPTY_SEED="${CONPTY_SEED:-$ROOT/../consensflow/app/.cache/microsoft.windows.console.conpty.1.25.260930003.nupkg}"
-    "$ROOT/target/debug/cf-conpty" --cache "$ROOT/.cache/conpty" --into "$STAGE" --seed "$CONPTY_SEED"
+    if [ -f "$CONPTY_SEED" ]; then
+        "$CONPTY_BIN" --cache "$(native_path "$ROOT/.cache/conpty")" --into "$(native_path "$STAGE")" --seed "$(native_path "$CONPTY_SEED")"
+    else
+        "$CONPTY_BIN" --cache "$(native_path "$ROOT/.cache/conpty")" --into "$(native_path "$STAGE")"
+    fi
 fi
 
 DEST="$OUT_DIR/$VERSION/$TARGET"
@@ -94,7 +118,19 @@ mkdir -p "$DEST"
 DEST=$(cd "$DEST" && pwd)
 
 if [ "$TARGET" = "windows-x64" ]; then
-    (cd "$STAGE" && zip -q -r "$DEST/$ARCHIVE" .)
+    if command -v zip >/dev/null 2>&1; then
+        (cd "$STAGE" && zip -q -r "$DEST/$ARCHIVE" .)
+    else
+        "$PYTHON" - "$STAGE" "$DEST/$ARCHIVE" << 'PY'
+import os, sys, zipfile
+stage, out_zip = sys.argv[1:]
+with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(stage):
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            zf.write(full, os.path.relpath(full, stage))
+PY
+    fi
 else
     tar -czf "$DEST/$ARCHIVE" -C "$STAGE" .
 fi
@@ -110,7 +146,7 @@ sha256_of() {
 ARCHIVE_SHA=$(sha256_of "$DEST/$ARCHIVE")
 
 # Build manifest.json with per-file SHA-256 and sizes.
-python3 - "$STAGE" "$DEST/manifest.json" "$VERSION" "$MIN_PROTO" "$MAX_PROTO" "$TARGET" "$ARCHIVE" "$ARCHIVE_SHA" << 'PY'
+"$PYTHON" - "$STAGE" "$DEST/manifest.json" "$VERSION" "$MIN_PROTO" "$MAX_PROTO" "$TARGET" "$ARCHIVE" "$ARCHIVE_SHA" << 'PY'
 import hashlib, json, os, sys
 stage, out_path, version, min_p, max_p, target, archive, archive_sha = sys.argv[1:]
 files = []
@@ -135,10 +171,14 @@ PY
 
 if [ -z "$SIGNING_KEY" ]; then
     if [ ! -f "$OUT_DIR/signing.pkcs8" ]; then
-        "$SIGNER" release keygen --out "$OUT_DIR"
+        mkdir -p "$OUT_DIR"
+        "$SIGNER" release keygen --out "$(native_path "$OUT_DIR")"
     fi
     SIGNING_KEY="$OUT_DIR/signing.pkcs8"
 fi
 
-"$SIGNER" release sign --manifest "$DEST/manifest.json" --key "$SIGNING_KEY" --out "$DEST/manifest.sig"
+"$SIGNER" release sign --manifest "$(native_path "$DEST/manifest.json")" --key "$(native_path "$SIGNING_KEY")" --out "$(native_path "$DEST/manifest.sig")"
+# Also write flat GitHub Release asset filenames expected by cf-host HTTPS Install A (`RM-09`).
+cp "$DEST/manifest.json" "$DEST/consensflow4-host-$TARGET-manifest.json"
+cp "$DEST/manifest.sig" "$DEST/consensflow4-host-$TARGET-manifest.sig"
 echo "── packaged & signed $DEST/$ARCHIVE (sha256=$ARCHIVE_SHA)"

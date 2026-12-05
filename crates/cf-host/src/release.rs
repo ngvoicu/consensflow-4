@@ -19,6 +19,10 @@ use thiserror::Error;
 /// Default HTTPS base URL for published ConsensFlow 4 host-only release archives.
 pub const DEFAULT_RELEASES_BASE_URL: &str = "https://github.com/ngvoicu/consensflow-4/releases/download";
 
+/// Pinned Ed25519 verifying public key (base64, 32 bytes raw) for official ConsensFlow 4
+/// GitHub Releases host-only archives (`RM-09`).
+pub const DEFAULT_RELEASE_PUBLIC_KEY_B64: &str = "DI1k8yZadBgJWGIg38SDZUIzekpEXcqPWI7B2ZujdeQ=";
+
 static RUSTLS_RING_INIT: Once = Once::new();
 
 /// Ensures `rustls` uses strictly the `ring` crypto provider across the entire process.
@@ -452,6 +456,12 @@ mod tests {
         let dest = tmp.path().join("unpacked");
         unpack_verified_archive(&bundle, &dest).unwrap();
         assert_eq!(std::fs::read(dest.join("cf-host")).unwrap(), bin_bytes);
+    }
+
+    #[test]
+    fn default_release_public_key_decodes_to_32_ed25519_bytes() {
+        let key = decode_public_key_bytes(DEFAULT_RELEASE_PUBLIC_KEY_B64.as_bytes()).unwrap();
+        assert_eq!(key.len(), 32);
     }
 
     #[test]

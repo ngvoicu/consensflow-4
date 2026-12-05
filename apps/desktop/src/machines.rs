@@ -102,16 +102,25 @@ pub fn snapshot_machines(cf_home: Option<&Path>, active_machine_id: &str, connec
     }
 }
 
-/// Resolves an optional Ed25519 release public key from `CF4_RELEASE_PUBLIC_KEY`.
+/// Resolves the Ed25519 release verifying public key:
+/// 1. Explicit `CF4_RELEASE_PUBLIC_KEY` env override if set.
+/// 2. `None` when `CF4_HOST_RELEASES_DIR` points at a local dev directory (which carries its own `public.key`).
+/// 3. Otherwise the pinned official GitHub Releases public key (`DEFAULT_RELEASE_PUBLIC_KEY_B64`).
 pub fn release_public_key(env: &Env) -> Result<Option<Vec<u8>>, String> {
-    let Some(raw) = env.text("CF4_RELEASE_PUBLIC_KEY") else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if let Some(raw) = env.text("CF4_RELEASE_PUBLIC_KEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return decode_public_key_bytes(trimmed.as_bytes())
+                .map(Some)
+                .map_err(|e| format!("invalid CF4_RELEASE_PUBLIC_KEY: {e}"));
+        }
+    }
+    if env.path("CF4_HOST_RELEASES_DIR").is_some_and(|p| !p.as_os_str().is_empty()) {
         return Ok(None);
     }
-    decode_public_key_bytes(trimmed.as_bytes()).map(Some).map_err(|e| format!("invalid CF4_RELEASE_PUBLIC_KEY: {e}"))
+    decode_public_key_bytes(cf_host::release::DEFAULT_RELEASE_PUBLIC_KEY_B64.as_bytes())
+        .map(Some)
+        .map_err(|e| format!("invalid embedded release public key: {e}"))
 }
 
 /// Records the latest `Hello` metadata for a saved remote machine in `machines.json`.

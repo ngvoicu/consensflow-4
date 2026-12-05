@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-macos:
+    name: macOS (full check, UI, bindings, ring-only)
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop -> apps/desktop/target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Setup pnpm
+        run: |
+          npm install -g pnpm@12
+          pnpm --dir apps/ui install --frozen-lockfile
+      - name: Verify single ring TLS crypto (zero aws-lc-rs)
+        run: |
+          if cargo tree --workspace | grep -q "aws-lc"; then
+            echo "ERROR: aws-lc-rs found in workspace dependency graph" >&2
+            exit 1
+          fi
+          if (cd apps/desktop && cargo tree --features pages-inside | grep -q "aws-lc"); then
+            echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
+            exit 1
+          fi
+      - name: Format, clippy, Rust tests, UI typecheck/Vitest, and TS bindings
+        run: sh scripts/check.sh
+      - name: Production UI bundle check
+        run: pnpm --dir apps/ui build
+
+  check-linux:
+    name: Linux (clippy & host tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & transport tests
+        run: |
+          cargo test --workspace --lib
+          cargo test -p cf-host --test remote_transport
+
+  check-windows:
+    name: Windows (MSVC clippy, desktop clippy & unit tests)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Rust stable
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop -> apps/desktop/target
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build UI dist for desktop pages-inside check
+        shell: bash
+        run: |
+          npm install -g pnpm@12
+          pnpm --dir apps/ui install --frozen-lockfile
+          pnpm --dir apps/ui build
+      - name: Clippy workspace & desktop
+        shell: bash
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          (cd apps/desktop && cargo clippy --all-targets --features pages-inside -- -D warnings)
+      - name: Workspace unit tests on Windows
+        shell: bash
+        run: cargo test --workspace --lib
