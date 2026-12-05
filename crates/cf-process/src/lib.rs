@@ -682,7 +682,7 @@ mod tests {
     #[test]
     fn a_conversation_that_ends_by_itself_says_its_code_and_the_last_of_its_errors() {
         use std::time::Duration;
-        let talk = Program::new("/bin/sh")
+        let mut talk = Program::new("/bin/sh")
             .args([
                 "-c",
                 "i=0; while [ $i -lt 2000 ]; do printf 'e%04d\\n' $i >&2; i=$((i+1)); done; echo over; exit 3",
@@ -691,6 +691,7 @@ mod tests {
             .unwrap();
         assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Line("over".to_owned()));
         assert_eq!(talk.hear(Duration::from_secs(5)), Heard::Ended);
+        assert!(talk.finished_within(Duration::from_secs(5)));
         let spoken = talk.end();
         assert_eq!((spoken.code, spoken.by_itself, spoken.errors_cut), (Some(3), true, true));
         assert!(spoken.errors.len() <= 4096, "{}", spoken.errors.len());
