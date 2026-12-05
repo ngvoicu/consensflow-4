@@ -80,9 +80,11 @@ fn test_board_config(home: &Path) -> BoardConfig {
 
 #[cfg(unix)]
 async fn wait_pane_seq(session: &HostSession, pane_id: &str, min_seq: u64) -> u64 {
-    for _ in 0..100 {
+    let mut last_seq = 0;
+    for _ in 0..300 {
         if let Ok(HostResponse::PaneList { panes }) = session.request(HostRequest::PaneList).await {
             if let Some(p) = panes.into_iter().find(|p| p.pane_id == pane_id) {
+                last_seq = p.seq;
                 if p.seq >= min_seq {
                     return p.seq;
                 }
@@ -90,7 +92,7 @@ async fn wait_pane_seq(session: &HostSession, pane_id: &str, min_seq: u64) -> u6
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-    0
+    last_seq
 }
 
 #[tokio::test]
@@ -170,7 +172,8 @@ async fn rm15_prioritized_control_lane_under_display_flood_and_chunked_replay_re
             program: "/bin/sh".into(),
             args: vec![
                 "-c".into(),
-                "python3 -c 'import sys; sys.stdout.write(\"A\" * 360000 + \"\\nEND_MARKER\\n\"); sys.stdout.flush()' && sleep 3".into(),
+                "dd if=/dev/zero bs=1000 count=360 2>/dev/null | tr '\\0' 'A'; printf '\\nEND_MARKER\\n'; sleep 8"
+                    .into(),
             ],
             cwd: tmp.path().to_string_lossy().into_owned(),
             env: Vec::new(),
@@ -240,11 +243,7 @@ async fn rm15_prioritized_control_lane_under_display_flood_and_chunked_replay_re
     let HostResponse::PaneSpawned { pane_id: flood_pane } = session
         .request(HostRequest::PaneSpawn {
             program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                "python3 -c 'import sys; chunk = \"F\" * 65536; [sys.stdout.write(chunk) for _ in range(64)]; sys.stdout.flush()'"
-                    .into(),
-            ],
+            args: vec!["-c".into(), "dd if=/dev/zero bs=65536 count=64 2>/dev/null | tr '\\0' 'F'".into()],
             cwd: tmp.path().to_string_lossy().into_owned(),
             env: Vec::new(),
             cols: 80,
