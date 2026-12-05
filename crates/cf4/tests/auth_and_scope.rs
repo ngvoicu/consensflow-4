@@ -236,6 +236,7 @@ fn a_project_named_by_its_short_name_is_that_project_whatever_folders_there_are(
     assert!(ok && out.starts_with("demo ("), "{out}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_folder_names_the_project_it_is_in_after_it_is_followed_to_where_it_leads() {
     // A project inside another, and `..` from inside it: the folder asked for is the
@@ -453,6 +454,7 @@ fn a_projects_folder_is_never_read_from_where_the_host_runs() {
     assert_eq!(Path::new(&project.dir), std::fs::canonicalize(home.join("second")).unwrap());
 }
 
+#[cfg(unix)]
 #[test]
 fn the_persons_own_settings_are_handed_to_the_launch_and_its_folder_and_files_are_theirs_alone() {
     // Devin and Muse Code take a hook for one run only in place of the person's own settings,

@@ -924,6 +924,7 @@ impl Scene {
     /// A scene whose project is a plain folder, with no git in it, and whose host finds a
     /// `git` that writes down every call made of it and fails. The calls are in
     /// `<root>/git-was-called`.
+    #[cfg(unix)]
     pub fn with_no_git() -> Self {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();

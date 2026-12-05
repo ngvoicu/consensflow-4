@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
 use base64::Engine as _;
 use cf_base::env::Env;
 use cf_host::board::{BoardConfig, Leftovers};
@@ -24,9 +25,11 @@ use cf_host::session::{ConnectionHealth, HelloOptions, HostSession, SessionError
 use cf_host::ssh::{SshConfig, SshError};
 use cf_host::wire::{self, LineRead};
 use cf_proto::{
-    BoardCall, BoardReply, HostErrorCode, HostEvent, HostRequest, HostResponse, SessionMode, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, REPLAY_CHUNK_BYTES,
+    BoardCall, BoardReply, HostErrorCode, HostRequest, HostResponse, SessionMode, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION,
 };
+#[cfg(unix)]
+use cf_proto::{HostEvent, REPLAY_CHUNK_BYTES};
 use tokio::io::{AsyncWriteExt as _, BufReader};
 
 struct RunningHost {
@@ -75,6 +78,7 @@ fn test_board_config(home: &Path) -> BoardConfig {
     }
 }
 
+#[cfg(unix)]
 async fn wait_pane_seq(session: &HostSession, pane_id: &str, min_seq: u64) -> u64 {
     for _ in 0..100 {
         if let Ok(HostResponse::PaneList { panes }) = session.request(HostRequest::PaneList).await {

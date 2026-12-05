@@ -218,7 +218,7 @@ mod tests {
         let at = dir.join("zsh");
         std::fs::write(
             &at,
-            format!("#!/bin/sh\n{rc}\ncase \"$1\" in -ilc) echo 'Now using node v22';; esac\nexec /bin/sh -c \"$2\"\n"),
+            format!("#!/bin/sh\n{rc}\ncase \"$1\" in -ilc) echo 'Now using node v22';; esac\neval \"$2\"\n"),
         )
         .unwrap();
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
