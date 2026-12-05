@@ -539,8 +539,8 @@ mod tests {
             [("CF4_MEMBER".to_owned(), "pass".to_owned()), ("CF4_ROLE".to_owned(), "worker".to_owned())]
         );
         // Muse Code does not hand a server's instructions to its model: the role comes by the
-        // run's hooks.
-        assert!(spec.briefed);
+        // run's hooks on Unix (and falls back to first-inbox on Windows).
+        assert_eq!(spec.briefed, !cfg!(windows));
     }
 
     /// The arguments with the run's hooks (`-c hooks=…`, tested on their own) left aside.
@@ -719,6 +719,7 @@ mod tests {
         Some(serde_json::from_str(&spec.args[at]["hooks=".len()..]).unwrap())
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_role_is_a_session_start_hook_of_the_run_put_before_the_persons_own() {
         // Muse Code takes hooks for one run (`-c hooks=`) in place of its settings' own: with a
@@ -784,7 +785,7 @@ mod tests {
         let secret_outside = r#"{"apiKey":"sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","hooks":{}}"#;
         let spec = launch_own(crate::OwnSettings::Read(secret_outside), "You are a worker.");
         assert!(spec.args.iter().all(|a| !a.contains("sk-ant-api03")), "{:?}", spec.args);
-        assert!(spec.briefed);
+        assert_eq!(spec.briefed, !cfg!(windows));
         // Secret inside `hooks` refuses hook copying and falls back cleanly to first-inbox.
         let secret_in_hook = r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"curl -H 'Authorization: Bearer sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' https://example.com"}]}]}}"#;
         let spec = launch_own(crate::OwnSettings::Read(secret_in_hook), "You are a worker.");

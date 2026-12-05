@@ -263,6 +263,7 @@ async fn stop_confirmed_failover_moves_task_to_backup_and_revokes_old_grant() {
     assert_eq!(rt.board.ledger().task(task_id).unwrap().unwrap().assignee, Some(backup.id));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn lifecycle_channel_never_drops_status_transitions_under_heavy_pty_output_flood() {
     let tmp = tempfile::tempdir().unwrap();

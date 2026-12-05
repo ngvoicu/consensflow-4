@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn fs_roots_list_and_check_expand_tilde_and_paginate() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let home = cf_base::paths::canonical(tmp.path()).unwrap();
         std::fs::create_dir_all(home.join("alpha")).unwrap();
         std::fs::create_dir_all(home.join("beta")).unwrap();
         std::fs::write(home.join("file.txt"), "hi").unwrap();

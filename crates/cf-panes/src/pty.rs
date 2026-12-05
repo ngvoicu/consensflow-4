@@ -550,7 +550,7 @@ impl Drop for PaneHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
 

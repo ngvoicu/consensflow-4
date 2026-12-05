@@ -3144,7 +3144,7 @@ fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
     // Folders that are there: a folder names a project by where it leads, and where a
     // folder leads is the system's to say.
     let tmp = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let root = cf_base::paths::canonical(tmp.path()).unwrap();
     for folder in ["work/demo/src/deep", "work/demo/tools/inner/src", "work/demolition", "work/other", "elsewhere/demo"]
     {
         std::fs::create_dir_all(root.join(folder)).unwrap();
