@@ -94,8 +94,26 @@ fn listed() -> Option<Vec<Listed>> {
     (done.success() && !all.is_empty()).then(|| with_sessions(all))
 }
 
+/// Parses the session ID from a Linux `/proc/<pid>/stat` line (`pid (comm) state ppid pgrp session ...`).
+/// Kernel threads report session `0`, which returns `None` instead of invoking `rustix::process::getsid`
+/// (whose `Pid::from_raw_unchecked(0)` panics in debug builds and is UB in release).
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_stat_session(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    let sid: i64 = after_comm.split_whitespace().nth(3)?.parse().ok()?;
+    u32::try_from(sid).ok().filter(|&n| n > 0)
+}
+
+/// The session a process is in, as the system says now; `None` when it has ended since (or is a
+/// Linux kernel thread with session 0).
+#[cfg(target_os = "linux")]
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_stat_session(&stat)
+}
+
 /// The session a process is in, as the system says now; `None` when it has ended since.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn session_of(pid: u32) -> Option<u32> {
     let pid = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
     let session = rustix::process::getsid(Some(pid)).ok()?;
@@ -1010,5 +1028,14 @@ mod tests {
                        p901\nR900\nfcwd\nn/copies/demo/T-1\n\
                        p7\nR1\nfcwd\nn/copies/demo/T-1\n";
         assert_eq!(working_where(listing, 900, 33), Some(vec![7]));
+    }
+
+    #[test]
+    fn linux_proc_stat_session_parses_processes_and_ignores_kernel_thread_zero() {
+        // Regular process whose comm contains spaces and parentheses.
+        assert_eq!(parse_linux_stat_session("1234 (kworker (a) b) S 100 200 300 0 -1"), Some(300));
+        // Linux kernel thread (kthreadd, sid == 0) must return None rather than panic.
+        assert_eq!(parse_linux_stat_session("2 (kthreadd) S 0 0 0 0 -1"), None);
+        assert_eq!(parse_linux_stat_session("malformed"), None);
     }
 }

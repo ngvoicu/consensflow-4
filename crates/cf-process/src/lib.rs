@@ -531,7 +531,7 @@ fn overlapped_pipe_pair(child_reads: bool) -> std::io::Result<(std::fs::File, St
     // SAFETY: `server` is a valid, exclusively owned handle just returned by `CreateNamedPipeW`.
     let parent_owned = unsafe { OwnedHandle::from_raw_handle(server) };
 
-    let mut sa = SECURITY_ATTRIBUTES {
+    let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 1,
@@ -539,7 +539,7 @@ fn overlapped_pipe_pair(child_reads: bool) -> std::io::Result<(std::fs::File, St
     let access = if child_reads { GENERIC_READ } else { GENERIC_WRITE };
     // SAFETY: `wide` is NUL-terminated and `sa` is initialized for handle inheritance.
     let client = unsafe {
-        CreateFileW(wide.as_ptr(), access, 0, &mut sa, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, std::ptr::null_mut())
+        CreateFileW(wide.as_ptr(), access, 0, &sa, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, std::ptr::null_mut())
     };
     if client == INVALID_HANDLE_VALUE {
         return Err(std::io::Error::last_os_error());
