@@ -972,7 +972,7 @@ mod tests {
             added(&["project", "add", "--name", "New Source", "--", "/src/new"]),
             ("/src/new".to_owned(), Some("New Source".to_owned()))
         );
-        assert_eq!(added(&["project", "add", "--", "-odd"]).0, "/work/demo/-odd");
+        assert_eq!(added(&["project", "add", "--", "-odd"]).0, Path::new("/work/demo").join("-odd").to_string_lossy());
         assert_eq!(added(&["project", "add", "--", "~/Fresh Repo"]).0, "~/Fresh Repo");
         for two in [
             &["project", "add", "/a", "--", "/b"][..],
@@ -1244,7 +1244,10 @@ mod tests {
         assert_eq!(call(&["project", "add"]), BoardCall::ProjectAdd { dir: "/work/demo".to_owned(), name: None });
         assert_eq!(
             call(&["project", "add", "sub", "--name", "Sub Project"]),
-            BoardCall::ProjectAdd { dir: "/work/demo/sub".to_owned(), name: Some("Sub Project".to_owned()) }
+            BoardCall::ProjectAdd {
+                dir: Path::new("/work/demo").join("sub").to_string_lossy().into_owned(),
+                name: Some("Sub Project".to_owned()),
+            }
         );
         assert_eq!(
             call(&[
