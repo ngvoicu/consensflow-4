@@ -3183,21 +3183,27 @@ fn the_person_names_a_project_by_its_short_name_or_a_folder_inside_it() {
     // A folder that is not there names nothing, however it is written: under a
     // project, under a link whose end is gone, or across a file. It is never guessed.
     std::fs::write(root.join("work/demo/README"), "a file").unwrap();
-    std::os::unix::fs::symlink(root.join("elsewhere/gone"), root.join("work/demo/to-gone")).unwrap();
-    std::os::unix::fs::symlink(root.join("work/demo/README"), root.join("work/other/guide")).unwrap();
-    // Nor does a file, or a link to a file in another project.
-    std::os::unix::fs::symlink(root.join("work/demo/tools/inner/src"), root.join("work/other/to-inner")).unwrap();
-    assert_eq!(named(&at("work/other/to-inner")).unwrap(), "inner-tool", "a link to a folder leads there");
-    for missing in [
-        "work/demo/not-built-yet",
-        "work/demo/to-gone",
-        "work/demo/to-gone/..",
-        "work/other/guide/examples",
-        "work/demo/README/x",
-        "work/demo/README",
-        "work/other/guide",
-        "work/other/guide/",
-    ] {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("elsewhere/gone"), root.join("work/demo/to-gone")).unwrap();
+        std::os::unix::fs::symlink(root.join("work/demo/README"), root.join("work/other/guide")).unwrap();
+        // Nor does a file, or a link to a file in another project.
+        std::os::unix::fs::symlink(root.join("work/demo/tools/inner/src"), root.join("work/other/to-inner")).unwrap();
+        assert_eq!(named(&at("work/other/to-inner")).unwrap(), "inner-tool", "a link to a folder leads there");
+        for missing in [
+            "work/demo/to-gone",
+            "work/demo/to-gone/..",
+            "work/other/guide/examples",
+            "work/other/guide",
+            "work/other/guide/",
+        ] {
+            match named(&at(missing)) {
+                Err(BoardError::NotFound(why)) => assert!(why.contains("no folder is at"), "{missing}: {why}"),
+                other => panic!("{missing}: {other:?}"),
+            }
+        }
+    }
+    for missing in ["work/demo/not-built-yet", "work/demo/README/x", "work/demo/README"] {
         match named(&at(missing)) {
             Err(BoardError::NotFound(why)) => assert!(why.contains("no folder is at"), "{missing}: {why}"),
             other => panic!("{missing}: {other:?}"),

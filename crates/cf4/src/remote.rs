@@ -12,6 +12,21 @@ use std::thread;
 
 use cf_process::Program;
 
+/// Copies bytes between a Unix stream and a child pipe using plain `read`/`write_all` rather than
+/// `io::copy`, avoiding Linux kernel `splice` quirks on `AF_UNIX` streams.
+fn copy_stream(src: &mut impl io::Read, dst: &mut impl io::Write) -> io::Result<()> {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        dst.write_all(&buf[..n])?;
+    }
+}
+
 /// Serves `socket` until it cannot: each connection piped through its own run of `far`.
 pub fn serve(socket: &Path, far: &Program) -> io::Result<()> {
     let listener = UnixListener::bind(socket)?;
@@ -37,11 +52,11 @@ pub fn pipe_through(stream: UnixStream, far: &Program) -> io::Result<()> {
     let mut from_here = stream.try_clone()?;
     let mut to_here = stream;
     let up = thread::spawn(move || {
-        let _ = io::copy(&mut from_here, &mut to_far);
+        let _ = copy_stream(&mut from_here, &mut to_far);
         // Its input ends: so does what it carries.
         drop(to_far);
     });
-    let _ = io::copy(&mut from_far, &mut to_here);
+    let _ = copy_stream(&mut from_far, &mut to_here);
     let _ = to_here.shutdown(Shutdown::Both);
     let _ = child.kill();
     let _ = child.wait();

@@ -51,10 +51,10 @@ jobs:
             echo "ERROR: aws-lc-rs found in desktop dependency graph" >&2
             exit 1
           fi
-      - name: Format, clippy, Rust tests, UI typecheck/Vitest, and TS bindings
-        run: sh scripts/check.sh
       - name: Production UI bundle check
         run: pnpm --dir apps/ui build
+      - name: Format, clippy, Rust tests, UI typecheck/Vitest, and TS bindings
+        run: sh scripts/check.sh
 
   check-linux:
     name: Linux (clippy & host tests)

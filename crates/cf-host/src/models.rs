@@ -358,6 +358,7 @@ mod tests {
         assert!(listing.models.is_empty() && named.is_none());
     }
 
+    #[cfg(unix)]
     fn lines(text: &str, at: i64) -> Result<ModelListing, String> {
         if text.trim().is_empty() {
             return Err("it lists no model".to_owned());
@@ -366,6 +367,7 @@ mod tests {
     }
 
     /// A read of `sh -c script`, its whole output a model a line.
+    #[cfg(unix)]
     fn sh_read(script: &str, bound_ms: u64) -> ModelRead {
         ModelRead {
             display_name: "lister",
@@ -382,6 +384,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn env() -> Env {
         Env::from_pairs([("PATH", std::ffi::OsString::from("/usr/bin:/bin"))])
     }

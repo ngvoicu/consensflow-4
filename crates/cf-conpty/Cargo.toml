@@ -7,7 +7,6 @@ license.workspace = true
 description = "Microsoft's console host for ConsensFlow's terminals on Windows: the pinned, hash-checked package, unpacked beside the host"
 
 [dependencies]
-cf-base.workspace = true
 cf-process.workspace = true
 # Only to give zip's deflate its backend: flate2's default, in Rust.
 flate2.workspace = true
