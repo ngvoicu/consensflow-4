@@ -110,4 +110,20 @@ jobs:
           (cd apps/desktop && cargo clippy --all-targets --features pages-inside -- -D warnings)
       - name: Workspace unit tests on Windows
         shell: bash
-        run: cargo test --workspace --lib
+        run: |
+          panes_dir="$(cargo test --no-run -p cf-panes --lib --message-format=json | node -e '
+            const fs = require("fs"), path = require("path");
+            let dir = "";
+            for (const line of fs.readFileSync(0, "utf8").split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              const m = JSON.parse(line);
+              if (m.reason === "compiler-artifact" && m.executable && m.profile && m.profile.test) {
+                dir = path.dirname(m.executable);
+              }
+            }
+            if (!dir) process.exit(1);
+            process.stdout.write(dir);
+          ')"
+          echo "Staging pinned ConPTY into $panes_dir"
+          cargo run -p cf-conpty -- --cache .cache/conpty --into "$panes_dir"
+          cargo test --workspace --lib
